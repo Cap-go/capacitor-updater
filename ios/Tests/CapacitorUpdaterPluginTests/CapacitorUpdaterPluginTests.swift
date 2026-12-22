@@ -1,4 +1,5 @@
 import XCTest
+import WebKit
 @testable import CapacitorUpdaterPlugin
 import Capacitor
 
@@ -4845,6 +4846,95 @@ class CapacitorUpdaterTests: XCTestCase {
                 navigationCommitted: true
             )
         ))
+    }
+
+    func testNavigationCommitProxyCancelsWithoutDelegateAndForwardsDidCommitAndTermination() {
+        final class RecordingDelegationHandler: WebViewDelegationHandler {
+            var didCommitCount = 0
+
+            func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+                didCommitCount += 1
+            }
+        }
+
+        let webView = WKWebView(frame: .zero)
+        let nilTargetProxy = CapgoNavigationCommitProxy(target: nil, onDidCommit: { _ in }, onDidFail: { _ in })
+        var nilTargetPolicy: WKNavigationActionPolicy?
+        nilTargetProxy.webView(webView, decidePolicyFor: WKNavigationAction()) { policy in
+            nilTargetPolicy = policy
+        }
+        XCTAssertEqual(nilTargetPolicy, .cancel)
+
+        let handler = RecordingDelegationHandler()
+        var proxyCommitCount = 0
+        var proxyTerminateCount = 0
+        let proxy = CapgoNavigationCommitProxy(
+            target: handler,
+            onDidCommit: { _ in proxyCommitCount += 1 },
+            onDidFail: { _ in },
+            onDidTerminate: { proxyTerminateCount += 1 }
+        )
+
+        var nilUrlPolicy: WKNavigationActionPolicy?
+        proxy.webView(webView, decidePolicyFor: WKNavigationAction()) { policy in
+            nilUrlPolicy = policy
+        }
+        XCTAssertEqual(nilUrlPolicy, .cancel)
+
+        let navigation = webView.loadHTMLString("<html></html>", baseURL: nil)
+        proxy.webView(webView, didCommit: navigation)
+        XCTAssertEqual(handler.didCommitCount, 1)
+        XCTAssertEqual(proxyCommitCount, 1)
+
+        proxy.webViewWebContentProcessDidTerminate(webView)
+        XCTAssertEqual(proxyTerminateCount, 1)
+    }
+
+    func testReadyGuardAcceptsReplacementCommitAfterContentProcessTermination() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let webView = WKWebView(frame: .zero)
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        let initialNav = webView.loadHTMLString("<html><body>initial</body></html>", baseURL: nil)
+        plugin.recordPendingReloadNavigationForTesting(initialNav)
+
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+        plugin.handleWebContentProcessDidTerminate()
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+
+        let replacementNav = webView.loadHTMLString("<html><body>recovered</body></html>", baseURL: nil)
+        plugin.handleNavigationCommitted(replacementNav)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
+    }
+
+    func testReadyGuardKvoFallbackTracksCommitForCustomDelegates() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+
+        // Provisional progress (<= 0.1) must not commit the replacement navigation.
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.0, newValue: 0.1)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+
+        // Failed provisional load (0.1 -> 0.0, isLoading true -> false) must not commit.
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.0)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 0.0)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+
+        // Advancing progress past 0.1 after reload start commits the load.
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.5)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+
+        // Fast completion transitioning isLoading true -> false at 1.0 also commits.
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 1.0)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
     }
 
     func testToDictBuildersWithoutMirror() {

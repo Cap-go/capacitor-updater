@@ -11,15 +11,25 @@ type LogEventDetail = {
   message?: unknown;
 };
 
+type ListenerHandle = {
+  remove?: () => unknown;
+};
+
+type JSLoggerState = {
+  epoch: number;
+  handle: ListenerHandle | null;
+};
+
 type CapWindow = Window & {
   __capgoJSLoggerInstalled?: boolean;
   __capgoJSLoggerNativeSubscribed?: boolean;
+  __capgoJSLoggerState?: JSLoggerState;
   Capacitor?: {
     isNativePlatform?: () => boolean;
     getPlatform?: () => string;
     Plugins?: {
       CapacitorUpdater?: {
-        addListener?: (eventName: string, callback: (payload: LogEventDetail) => void) => Promise<unknown> | unknown;
+        addListener?: (eventName: string, callback: (payload: LogEventDetail) => void) => unknown;
       };
     };
   };
@@ -59,7 +69,33 @@ function forwardLogDetail(detail: LogEventDetail | null | undefined): void {
   }
 }
 
+function getLoggerState(win: CapWindow): JSLoggerState {
+  if (!win.__capgoJSLoggerState) {
+    win.__capgoJSLoggerState = { epoch: 0, handle: null };
+  }
+  return win.__capgoJSLoggerState;
+}
+
+function isThenable(value: unknown): value is Promise<ListenerHandle | undefined> {
+  return value !== null && typeof value === 'object' && typeof (value as Promise<unknown>).then === 'function';
+}
+
+function removeHandleQuietly(handle: ListenerHandle | null): void {
+  if (!handle || typeof handle.remove !== 'function') {
+    return;
+  }
+  try {
+    const res = handle.remove();
+    if (res && typeof (res as Promise<unknown>).catch === 'function') {
+      (res as Promise<unknown>).catch(() => undefined);
+    }
+  } catch {
+    // Ignore listener cleanup errors.
+  }
+}
+
 function subscribeNativeJSLogSync(win: CapWindow): void {
+  const state = getLoggerState(win);
   let retries = 0;
 
   const trySubscribe = (): boolean => {
@@ -70,13 +106,28 @@ function subscribeNativeJSLogSync(win: CapWindow): void {
     if (!plugin || typeof plugin.addListener !== 'function') {
       return false;
     }
+    const epoch = ++state.epoch;
     win.__capgoJSLoggerNativeSubscribed = true;
     try {
       const result = plugin.addListener('__capgoJSLog', (payload) => {
+        if (epoch !== state.epoch) {
+          return;
+        }
         forwardLogDetail(payload);
       });
-      if (result && typeof (result as Promise<unknown>).catch === 'function') {
-        (result as Promise<unknown>).catch(() => undefined);
+      if (isThenable(result)) {
+        result.then(
+          (handle) => {
+            if (epoch !== state.epoch) {
+              removeHandleQuietly(handle ?? null);
+              return;
+            }
+            state.handle = handle ?? null;
+          },
+          () => undefined,
+        );
+      } else if (result && typeof result === 'object') {
+        state.handle = result as ListenerHandle;
       }
     } catch {
       win.__capgoJSLoggerNativeSubscribed = false;
@@ -101,6 +152,26 @@ function subscribeNativeJSLogSync(win: CapWindow): void {
     }
     scheduleRetry();
   }
+}
+
+/**
+ * Re-subscribes the internal `__capgoJSLog` listener after public
+ * `removeAllListeners()` clears plugin listeners on iOS.
+ */
+export function resubscribeJSLogListener(): void {
+  if (typeof window === 'undefined') {
+    return;
+  }
+  const win = window as CapWindow;
+  if (!isNativeIos(win) || !win.__capgoJSLoggerInstalled) {
+    return;
+  }
+  const state = getLoggerState(win);
+  state.epoch += 1;
+  removeHandleQuietly(state.handle);
+  state.handle = null;
+  win.__capgoJSLoggerNativeSubscribed = false;
+  subscribeNativeJSLogSync(win);
 }
 
 /**

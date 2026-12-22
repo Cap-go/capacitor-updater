@@ -9,19 +9,22 @@ import Capacitor
 import UIKit
 import WebKit
 
-private final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
+final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
     weak var target: WebViewDelegationHandler?
     var onDidCommit: ((WKNavigation?) -> Void)?
     var onDidFail: ((WKNavigation?) -> Void)?
+    var onDidTerminate: (() -> Void)?
 
     init(
-        target: WebViewDelegationHandler,
+        target: WebViewDelegationHandler?,
         onDidCommit: @escaping (WKNavigation?) -> Void,
-        onDidFail: @escaping (WKNavigation?) -> Void
+        onDidFail: @escaping (WKNavigation?) -> Void,
+        onDidTerminate: (() -> Void)? = nil
     ) {
         self.target = target
         self.onDidCommit = onDidCommit
         self.onDidFail = onDidFail
+        self.onDidTerminate = onDidTerminate
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -29,6 +32,8 @@ private final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        let delegate: WKNavigationDelegate? = target
+        delegate?.webView?(webView, didCommit: navigation)
         onDidCommit?(navigation)
     }
 
@@ -37,11 +42,11 @@ private final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        if let target {
-            target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
-        } else {
-            decisionHandler(.allow)
+        guard let target, navigationAction.request.url != nil else {
+            decisionHandler(.cancel)
+            return
         }
+        target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -59,6 +64,7 @@ private final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        onDidTerminate?()
         target?.webViewWebContentProcessDidTerminate(webView)
     }
 
@@ -67,11 +73,11 @@ private final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        if let target {
-            target.webView(webView, didReceive: challenge, completionHandler: completionHandler)
-        } else {
-            completionHandler(.performDefaultHandling, nil)
+        guard let target else {
+            completionHandler(.rejectProtectionSpace, nil)
+            return
         }
+        target.webView(webView, didReceive: challenge, completionHandler: completionHandler)
     }
 }
 
@@ -194,6 +200,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         #endif
         backgroundWork?.cancel()
         backgroundWork = nil
+        kvoIsLoadingObservation?.invalidate()
+        kvoIsLoadingObservation = nil
+        kvoEstimatedProgressObservation?.invalidate()
+        kvoEstimatedProgressObservation = nil
+        kvoObservedWebView = nil
         if let proxy = navigationCommitProxy {
             let target = proxy.target
             let capturedWebView = self.webView
@@ -528,6 +539,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var readyGeneration = 0
     private var readyNavigationTracked = false
     private var readyNavigationCommitted = false
+    private var acceptNextCommitAfterTermination = false
+    private var kvoSawReloadStart = false
+    private var kvoIsLoadingObservation: NSKeyValueObservation?
+    private var kvoEstimatedProgressObservation: NSKeyValueObservation?
+    private weak var kvoObservedWebView: WKWebView?
     private weak var pendingReloadNavigation: WKNavigation?
     private var navigationCommitProxy: CapgoNavigationCommitProxy?
     private var reloadStartedAtWallMs: Double = 0
@@ -917,6 +933,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             DispatchQueue.main.async { [weak self] in
                 self?.logger.flushBufferedJSLogsAndMarkReady()
             }
+        }
+    }
+
+    @objc override public func removeAllListeners(_ call: CAPPluginCall?) {
+        self.logger.setJSLogListenerReady(false)
+        if let call {
+            super.removeAllListeners(call)
+        } else {
+            self.eventListeners?.removeAllObjects()
         }
     }
 
@@ -3879,40 +3904,112 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return context.navigationTracked && context.navigationCommitted
     }
 
+    private func invalidateKvoNavigationObservers() {
+        kvoIsLoadingObservation?.invalidate()
+        kvoIsLoadingObservation = nil
+        kvoEstimatedProgressObservation?.invalidate()
+        kvoEstimatedProgressObservation = nil
+        kvoObservedWebView = nil
+    }
+
     private func installNavigationCommitProxyIfNeeded(webView: WKWebView?) -> Bool {
         guard let webView else {
             return false
         }
         if let proxy = navigationCommitProxy, webView.navigationDelegate === proxy {
+            invalidateKvoNavigationObservers()
             return true
         }
-        guard let delegationHandler = webView.navigationDelegate as? WebViewDelegationHandler else {
-            return false
+        if let delegationHandler = webView.navigationDelegate as? WebViewDelegationHandler {
+            invalidateKvoNavigationObservers()
+            let proxy = CapgoNavigationCommitProxy(
+                target: delegationHandler,
+                onDidCommit: { [weak self] navigation in
+                    self?.handleNavigationCommitted(navigation)
+                },
+                onDidFail: { [weak self] navigation in
+                    self?.handleNavigationFailed(navigation)
+                },
+                onDidTerminate: { [weak self] in
+                    self?.handleWebContentProcessDidTerminate()
+                }
+            )
+            self.navigationCommitProxy = proxy
+            webView.navigationDelegate = proxy
+            return true
         }
-        let proxy = CapgoNavigationCommitProxy(
-            target: delegationHandler,
-            onDidCommit: { [weak self] navigation in
-                self?.handleNavigationCommitted(navigation)
-            },
-            onDidFail: { [weak self] navigation in
-                self?.handleNavigationFailed(navigation)
+        if kvoObservedWebView !== webView || kvoIsLoadingObservation == nil || kvoEstimatedProgressObservation == nil {
+            invalidateKvoNavigationObservers()
+            kvoIsLoadingObservation = webView.observe(\.isLoading, options: [.old, .new]) { [weak self] observedWebView, change in
+                self?.handleKvoIsLoadingChange(
+                    oldValue: change.oldValue,
+                    newValue: change.newValue,
+                    estimatedProgress: observedWebView.estimatedProgress
+                )
             }
-        )
-        self.navigationCommitProxy = proxy
-        webView.navigationDelegate = proxy
+            kvoEstimatedProgressObservation = webView.observe(\.estimatedProgress, options: [.old, .new]) { [weak self] _, change in
+                self?.handleKvoEstimatedProgressChange(
+                    oldValue: change.oldValue,
+                    newValue: change.newValue
+                )
+            }
+            kvoObservedWebView = webView
+        }
         return true
     }
 
-    private func handleNavigationCommitted(_ navigation: WKNavigation?) {
+    func handleWebContentProcessDidTerminate() {
         readyGuardLock.lock()
-        if readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted,
-           let expectedNav = pendingReloadNavigation,
-           let navigation,
-           navigation === expectedNav {
-            readyNavigationCommitted = true
+        if readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted {
             pendingReloadNavigation = nil
+            acceptNextCommitAfterTermination = true
         }
         readyGuardLock.unlock()
+    }
+
+    func handleNavigationCommitted(_ navigation: WKNavigation?) {
+        readyGuardLock.lock()
+        if readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted {
+            if acceptNextCommitAfterTermination {
+                readyNavigationCommitted = true
+                pendingReloadNavigation = nil
+                acceptNextCommitAfterTermination = false
+            } else if let expectedNav = pendingReloadNavigation,
+                      let navigation,
+                      navigation === expectedNav {
+                readyNavigationCommitted = true
+                pendingReloadNavigation = nil
+            }
+        }
+        readyGuardLock.unlock()
+    }
+
+    func handleKvoIsLoadingChange(oldValue: Bool?, newValue: Bool?, estimatedProgress: Double) {
+        readyGuardLock.lock()
+        defer { readyGuardLock.unlock() }
+        guard readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted else {
+            return
+        }
+        if newValue == true {
+            kvoSawReloadStart = true
+        } else if oldValue == true && newValue == false && estimatedProgress >= 1.0 {
+            readyNavigationCommitted = true
+        }
+    }
+
+    func handleKvoEstimatedProgressChange(oldValue: Double?, newValue: Double?) {
+        readyGuardLock.lock()
+        defer { readyGuardLock.unlock() }
+        guard readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted,
+              let newValue else {
+            return
+        }
+        let dropped = oldValue.map { newValue < $0 } ?? false
+        if dropped || newValue <= 0.1 {
+            kvoSawReloadStart = true
+        } else if kvoSawReloadStart && newValue > 0.1 {
+            readyNavigationCommitted = true
+        }
     }
 
     private func handleNavigationFailed(_ navigation: WKNavigation?) {
@@ -3938,6 +4035,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.readyGuardArmed = true
         self.readyNavigationTracked = navigationTracked
         self.readyNavigationCommitted = false
+        self.acceptNextCommitAfterTermination = false
+        self.kvoSawReloadStart = false
         self.pendingReloadNavigation = nil
         self.reloadStartedAtWallMs = Date().timeIntervalSince1970 * 1000
         self.reloadStartedAtMonoMs = ProcessInfo.processInfo.systemUptime * 1000
@@ -5147,6 +5246,47 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func armPendingNotifyAppReadyForTesting() {
         pendingNotifyAppReady = true
+    }
+
+    func armReadyGuardForTesting(navigationTracked: Bool) {
+        armReadyGuard(navigationTracked: navigationTracked)
+    }
+
+    func recordPendingReloadNavigationForTesting(_ navigation: WKNavigation?) {
+        recordPendingReloadNavigation(navigation)
+    }
+
+    var isReadyNavigationCommittedForTesting: Bool {
+        readyGuardLock.lock()
+        defer { readyGuardLock.unlock() }
+        return readyNavigationCommitted
+    }
+
+    func acceptsReadyCallForTesting(pageToken: String? = nil, stalePage: Bool = false) -> Bool {
+        readyGuardLock.lock()
+        let armed = self.readyGuardArmed
+        let expected = self.readyGeneration
+        let wallMs = self.reloadStartedAtWallMs
+        let monoMs = self.reloadStartedAtMonoMs
+        let staleTokens = self.stalePageTokens
+        let navigationTracked = self.readyNavigationTracked
+        let navigationCommitted = self.readyNavigationCommitted
+        readyGuardLock.unlock()
+        let context = ReadyCallContext(
+            pageToken: pageToken,
+            stalePage: stalePage,
+            reloadStartedAtWallMs: wallMs,
+            reloadStartedAtMonoMs: monoMs,
+            stalePageTokens: staleTokens,
+            navigationTracked: navigationTracked,
+            navigationCommitted: navigationCommitted
+        )
+        return CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: armed,
+            expectedGeneration: expected,
+            reportedGeneration: nil,
+            context: context
+        )
     }
 
     func resetSemaphoreWaitTestingStateForTesting() {

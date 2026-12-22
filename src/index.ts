@@ -4,11 +4,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import './history';
-import './js-logger';
-import './webview-stats';
 
 import type { AppReadyResult, CapacitorUpdaterPlugin } from './definitions';
+import { resubscribeKeepUrlPathSync } from './history';
+import { resubscribeJSLogListener } from './js-logger';
+import './webview-stats';
 
 const rawPlugin = registerPlugin<CapacitorUpdaterPlugin>('CapacitorUpdater', {
   web: () => import('./web').then((m) => new m.CapacitorUpdaterWeb()),
@@ -104,6 +104,17 @@ export function wrapCapacitorUpdaterPlugin(
     get(target, prop, receiver) {
       if (prop === 'notifyAppReady' && getPlatform() === 'ios') {
         return () => (target as PluginWithInternalReady).notifyAppReady(getReadyMetadata());
+      }
+      if (prop === 'removeAllListeners' && getPlatform() === 'ios') {
+        return async (...args: unknown[]) => {
+          const fn = Reflect.get(target, prop, receiver) as (...a: unknown[]) => Promise<unknown>;
+          try {
+            return await fn.apply(target, args);
+          } finally {
+            resubscribeJSLogListener();
+            resubscribeKeepUrlPathSync();
+          }
+        };
       }
       if (typeof prop === 'string' && getPlatform() === 'ios') {
         if (Object.prototype.hasOwnProperty.call(DISABLED_IOS_REJECTIONS, prop)) {

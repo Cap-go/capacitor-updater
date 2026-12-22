@@ -6,26 +6,59 @@ const KEEP_FLAG_KEY = '__capgo_keep_url_path_after_reload';
 const HISTORY_STORAGE_KEY = '__capgo_history_stack__';
 const MAX_STACK_ENTRIES = 100;
 
-const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined' && typeof history !== 'undefined';
+type ListenerHandle = {
+  remove?: () => unknown;
+};
 
-if (isBrowser) {
-  const win = window as typeof window & {
-    __capgoHistoryPatched?: boolean;
-    __capgoKeepUrlPathAfterReload?: boolean;
-    __capgoKeepUrlPathNativeSubscribed?: boolean;
-    Capacitor?: {
-      isNativePlatform?: () => boolean;
-      getPlatform?: () => string;
-      Plugins?: {
-        CapacitorUpdater?: {
-          addListener?: (
-            eventName: string,
-            callback: (payload: { enabled?: boolean }) => void,
-          ) => Promise<unknown> | unknown;
-        };
+type KeepUrlPathState = {
+  epoch: number;
+  handle: ListenerHandle | null;
+  resubscribe: () => void;
+};
+
+type CapHistoryWindow = Window & {
+  __capgoHistoryPatched?: boolean;
+  __capgoKeepUrlPathAfterReload?: boolean;
+  __capgoKeepUrlPathNativeSubscribed?: boolean;
+  __capgoKeepUrlPathState?: KeepUrlPathState;
+  Capacitor?: {
+    isNativePlatform?: () => boolean;
+    getPlatform?: () => string;
+    Plugins?: {
+      CapacitorUpdater?: {
+        addListener?: (eventName: string, callback: (payload: { enabled?: boolean }) => void) => unknown;
       };
     };
   };
+};
+
+const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined' && typeof history !== 'undefined';
+
+function removeListenerHandleQuietly(handle: ListenerHandle | null): void {
+  if (!handle || typeof handle.remove !== 'function') {
+    return;
+  }
+  try {
+    const res = handle.remove();
+    if (res && typeof (res as Promise<unknown>).catch === 'function') {
+      (res as Promise<unknown>).catch(() => undefined);
+    }
+  } catch {
+    // Ignore listener cleanup errors.
+  }
+}
+
+function isThenableHandle(value: unknown): value is Promise<ListenerHandle | undefined> {
+  return value !== null && typeof value === 'object' && typeof (value as Promise<unknown>).then === 'function';
+}
+
+function isNativeIosWindow(win: CapHistoryWindow): boolean {
+  const cap = win.Capacitor;
+  return cap?.isNativePlatform?.() === true && cap?.getPlatform?.() === 'ios';
+}
+
+if (isBrowser) {
+  const win = window as CapHistoryWindow;
 
   if (!win.__capgoHistoryPatched) {
     win.__capgoHistoryPatched = true;
@@ -108,6 +141,9 @@ if (isBrowser) {
     };
 
     let featureActive = false;
+    let pendingNativeFlag = false;
+    let pendingNavStack: string[] = [];
+    let pendingNavIndex = -1;
     let isRestoring = false;
     let hasRestored = false;
     let restoreScheduled = false;
@@ -115,6 +151,27 @@ if (isBrowser) {
     let ignoreNextRestorePopstate = false;
     let originalPushState: typeof history.pushState | null = null;
     let originalReplaceState: typeof history.replaceState | null = null;
+
+    const applyNavigationToStack = (stored: StoredHistory, normalized: string, replace: boolean): StoredHistory => {
+      let { stack, index } = stored;
+      if (stack.length === 0) {
+        stack.push(normalized);
+        index = stack.length - 1;
+      } else if (replace) {
+        if (index < 0 || index >= stack.length) {
+          index = stack.length - 1;
+        }
+        stack[index] = normalized;
+      } else if (index >= stack.length - 1) {
+        stack.push(normalized);
+        index = stack.length - 1;
+      } else {
+        stack = stack.slice(0, index + 1);
+        stack.push(normalized);
+        index = stack.length - 1;
+      }
+      return trimStack(stack, index);
+    };
 
     const ensureCurrentTracked = () => {
       if (!featureActive) {
@@ -133,35 +190,22 @@ if (isBrowser) {
     };
 
     const record = (url: string | URL | null | undefined, replace: boolean) => {
-      if (!featureActive || isRestoring) {
+      if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
       }
-      restoredEntryCount = 0;
       const normalized = normalize(url);
       if (!normalized) {
         return;
       }
-      let { stack, index } = readStored();
-      if (stack.length === 0) {
-        stack.push(normalized);
-        index = stack.length - 1;
-      } else if (replace) {
-        if (index < 0 || index >= stack.length) {
-          index = stack.length - 1;
-        }
-        stack[index] = normalized;
-      } else {
-        if (index >= stack.length - 1) {
-          stack.push(normalized);
-          index = stack.length - 1;
-        } else {
-          stack = stack.slice(0, index + 1);
-          stack.push(normalized);
-          index = stack.length - 1;
-        }
+      if (!featureActive && pendingNativeFlag) {
+        const updated = applyNavigationToStack({ stack: pendingNavStack, index: pendingNavIndex }, normalized, replace);
+        pendingNavStack = updated.stack;
+        pendingNavIndex = updated.index;
+        return;
       }
-      ({ stack, index } = trimStack(stack, index));
-      writeStored(stack, index);
+      restoredEntryCount = 0;
+      const updated = applyNavigationToStack(readStored(), normalized, replace);
+      writeStored(updated.stack, updated.index);
     };
 
     const finalizeRestoreNavigation = (shouldDispatchPopstate: boolean, pendingOffset: number) => {
@@ -264,18 +308,31 @@ if (isBrowser) {
     };
 
     const popstateHandler = () => {
-      if (!featureActive || isRestoring) {
+      if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
       }
       if (ignoreNextRestorePopstate) {
         ignoreNextRestorePopstate = false;
         return;
       }
-      restoredEntryCount = 0;
       const normalized = normalize();
       if (!normalized) {
         return;
       }
+      if (!featureActive && pendingNativeFlag) {
+        const idx = pendingNavStack.lastIndexOf(normalized);
+        if (idx >= 0) {
+          pendingNavIndex = idx;
+        } else {
+          pendingNavStack.push(normalized);
+          pendingNavIndex = pendingNavStack.length - 1;
+        }
+        const trimmed = trimStack(pendingNavStack, pendingNavIndex);
+        pendingNavStack = trimmed.stack;
+        pendingNavIndex = trimmed.index;
+        return;
+      }
+      restoredEntryCount = 0;
       const stored = readStored();
       const idx = stored.stack.lastIndexOf(normalized);
       if (idx >= 0) {
@@ -343,7 +400,18 @@ if (isBrowser) {
       }
     };
 
+    const discardPendingCapture = () => {
+      pendingNativeFlag = false;
+      pendingNavStack = [];
+      pendingNavIndex = -1;
+      if (!featureActive) {
+        unpatchHistory();
+      }
+    };
+
     const applyKeepUrlPathFlag = (nextEnabled: boolean) => {
+      const wasPending = pendingNativeFlag;
+      pendingNativeFlag = false;
       try {
         if (nextEnabled) {
           window.localStorage.setItem(KEEP_FLAG_KEY, '1');
@@ -354,11 +422,30 @@ if (isBrowser) {
         // ignore storage errors
       }
       if (nextEnabled) {
+        if (wasPending && pendingNavStack.length > 0 && readStored().stack.length === 0) {
+          writeStored(pendingNavStack, pendingNavIndex);
+          hasRestored = true;
+        }
+        pendingNavStack = [];
+        pendingNavIndex = -1;
         win.__capgoKeepUrlPathAfterReload = true;
-      } else {
-        delete win.__capgoKeepUrlPathAfterReload;
+        setFeatureActive(true);
+        return;
       }
-      setFeatureActive(nextEnabled);
+      pendingNavStack = [];
+      pendingNavIndex = -1;
+      delete win.__capgoKeepUrlPathAfterReload;
+      setFeatureActive(false);
+      if (wasPending) {
+        unpatchHistory();
+        clearStored();
+      }
+    };
+
+    const state: KeepUrlPathState = {
+      epoch: 0,
+      handle: null,
+      resubscribe: () => undefined,
     };
 
     const subscribeNativeKeepUrlPathSync = () => {
@@ -370,23 +457,37 @@ if (isBrowser) {
         if (win.__capgoKeepUrlPathNativeSubscribed) {
           return true;
         }
-        const cap = win.Capacitor;
-        if (cap?.isNativePlatform?.() !== true || cap?.getPlatform?.() !== 'ios') {
+        if (!isNativeIosWindow(win)) {
           return false;
         }
-        const plugin = cap.Plugins?.CapacitorUpdater;
+        const plugin = win.Capacitor?.Plugins?.CapacitorUpdater;
         if (!plugin || typeof plugin.addListener !== 'function') {
           return false;
         }
+        const epoch = ++state.epoch;
         win.__capgoKeepUrlPathNativeSubscribed = true;
         try {
           const result = plugin.addListener('__capgoKeepUrlPathAfterReload', (payload) => {
+            if (epoch !== state.epoch) {
+              return;
+            }
             if (payload && typeof payload.enabled === 'boolean') {
               applyKeepUrlPathFlag(payload.enabled);
             }
           });
-          if (result && typeof (result as Promise<unknown>).catch === 'function') {
-            (result as Promise<unknown>).catch(() => undefined);
+          if (isThenableHandle(result)) {
+            result.then(
+              (handle) => {
+                if (epoch !== state.epoch) {
+                  removeListenerHandleQuietly(handle ?? null);
+                  return;
+                }
+                state.handle = handle ?? null;
+              },
+              () => undefined,
+            );
+          } else if (result && typeof result === 'object') {
+            state.handle = result as ListenerHandle;
           }
         } catch {
           win.__capgoKeepUrlPathNativeSubscribed = false;
@@ -396,7 +497,11 @@ if (isBrowser) {
       };
 
       const scheduleRetry = () => {
-        if (trySubscribe() || retries >= MAX_RETRIES) {
+        if (trySubscribe()) {
+          return;
+        }
+        if (retries >= MAX_RETRIES) {
+          discardPendingCapture();
           return;
         }
         retries += 1;
@@ -413,15 +518,49 @@ if (isBrowser) {
       }
     };
 
+    state.resubscribe = () => {
+      state.epoch += 1;
+      removeListenerHandleQuietly(state.handle);
+      state.handle = null;
+      win.__capgoKeepUrlPathNativeSubscribed = false;
+      subscribeNativeKeepUrlPathSync();
+    };
+    win.__capgoKeepUrlPathState = state;
+
     window.addEventListener('CapacitorUpdaterKeepUrlPathAfterReload', (event) => {
       const evt = event as CustomEvent<{ enabled?: boolean }>;
       const enabled = evt?.detail?.enabled;
       applyKeepUrlPathFlag(typeof enabled === 'boolean' ? enabled : true);
     });
 
-    setFeatureActive(isFeatureConfigured());
+    const configured = isFeatureConfigured();
+    if (!configured && isNativeIosWindow(win)) {
+      pendingNativeFlag = true;
+      const initial = normalize();
+      if (initial) {
+        pendingNavStack = [initial];
+        pendingNavIndex = 0;
+      }
+      patchHistory();
+    }
+    setFeatureActive(configured);
     subscribeNativeKeepUrlPathSync();
   }
+}
+
+/**
+ * Re-subscribes the internal `__capgoKeepUrlPathAfterReload` listener after
+ * public `removeAllListeners()` clears plugin listeners on iOS.
+ */
+export function resubscribeKeepUrlPathSync(): void {
+  if (!isBrowser) {
+    return;
+  }
+  const win = window as CapHistoryWindow;
+  if (!isNativeIosWindow(win)) {
+    return;
+  }
+  win.__capgoKeepUrlPathState?.resubscribe();
 }
 
 export {};

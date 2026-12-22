@@ -704,9 +704,9 @@ describe('src/webview-stats.ts', () => {
         reason: oversizedError,
       } as unknown as MockEvent);
       const bigEntry = reported.filter((p) => p.type === 'unhandled_rejection')[1];
-      expect(bigEntry.message.length).toBe(2051);
+      expect(bigEntry.message).toHaveLength(2051);
       expect(bigEntry.message.endsWith('...')).toBe(true);
-      expect(bigEntry.stack.length).toBe(4099);
+      expect(bigEntry.stack).toHaveLength(4099);
       expect(bigEntry.stack.endsWith('...')).toBe(true);
       expect(queuedTimeouts.length).toBeGreaterThan(0);
     } finally {
@@ -783,6 +783,153 @@ describe('src/webview-stats.ts', () => {
       (globalThis as Record<string, unknown>).performance = origPerf;
     }
   });
+
+  it('emits webview_dom_content_loaded on load fallback when navigation timing is unavailable', async () => {
+    const reported: Record<string, string>[] = [];
+    const env = installMockBrowser({ initialPath: '/no-nav-timing', readyState: 'interactive' });
+    const origPerf = (globalThis as Record<string, unknown>).performance;
+    const origSetInterval = globalThis.setInterval;
+    const origSetTimeout = globalThis.setTimeout;
+    const intervalTimers: ReturnType<typeof setInterval>[] = [];
+    const docListeners = new Map<string, Listener[]>();
+
+    globalThis.setInterval = ((fn: () => void, ms?: number) => {
+      const id = origSetInterval(fn, ms);
+      intervalTimers.push(id);
+      return id;
+    }) as typeof setInterval;
+    globalThis.setTimeout = ((fn: () => void) => {
+      fn();
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    (globalThis as Record<string, unknown>).performance = {
+      timeOrigin: 1_700_000_000_000,
+      now: () => 500,
+      getEntriesByType: () => [],
+    };
+    (env.document as unknown as Record<string, unknown>).addEventListener = (type: string, fn: Listener) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(fn);
+      docListeners.set(type, list);
+    };
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          reportWebViewError: (payload: Record<string, string>) => {
+            reported.push(payload);
+          },
+        },
+      },
+    };
+
+    try {
+      await import(`../src/webview-stats.ts?test=${++importCounter}`);
+      expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toBeUndefined();
+      // Simulate load firing after DOMContentLoaded was already missed without Navigation Timing.
+      env.dispatchWindowEvent(new MockEvent('load'));
+      expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toBeDefined();
+      expect(reported.find((p) => p.type === 'webview_page_loaded')).toBeDefined();
+    } finally {
+      for (const id of intervalTimers) {
+        clearInterval(id);
+      }
+      globalThis.setInterval = origSetInterval;
+      globalThis.setTimeout = origSetTimeout;
+      (globalThis as Record<string, unknown>).performance = origPerf;
+    }
+  });
+});
+
+describe('src/webview-stats-bootstrap.ts', () => {
+  it('captures failed entry-script resource errors independently of src/index.ts', async () => {
+    const reported: Record<string, string>[] = [];
+    const env = installMockBrowser({ initialPath: '/boot', readyState: 'loading' });
+    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          reportWebViewError: (payload: Record<string, string>) => {
+            reported.push(payload);
+          },
+        },
+      },
+    };
+    await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+    env.dispatchWindowEvent({
+      type: 'error',
+      target: { src: 'https://app.local/assets/main.js', tagName: 'SCRIPT' },
+    } as unknown as MockEvent);
+    expect(reported).toHaveLength(1);
+    expect(reported[0]).toMatchObject({
+      type: 'resource_error',
+      source: 'https://app.local/assets/main.js',
+      tag_name: 'SCRIPT',
+    });
+  });
+
+  it('hands off queued startup errors to installWebViewStatsReporter without duplicate reporting', async () => {
+    const reported: Record<string, string>[] = [];
+    const env = installMockBrowser({ initialPath: '/handoff', readyState: 'loading' });
+    const origSetInterval = globalThis.setInterval;
+    const origSetTimeout = globalThis.setTimeout;
+    const intervalTimers: ReturnType<typeof setInterval>[] = [];
+    const queuedTimeouts: (() => void)[] = [];
+    globalThis.setInterval = ((fn: () => void, ms?: number) => {
+      const id = origSetInterval(fn, ms);
+      intervalTimers.push(id);
+      return id;
+    }) as typeof setInterval;
+    globalThis.setTimeout = ((fn: () => void) => {
+      queuedTimeouts.push(fn);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+
+    try {
+      await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+      env.dispatchWindowEvent({
+        type: 'error',
+        target: { src: 'https://app.local/early.js', tagName: 'SCRIPT' },
+      } as unknown as MockEvent);
+      expect(env.window.__capgoWebViewStartupQueue as unknown[]).toHaveLength(1);
+
+      // Now main bundle becomes available with reportWebViewError and installs full reporter.
+      env.window.Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          CapacitorUpdater: {
+            reportWebViewError: (payload: Record<string, string>) => {
+              reported.push(payload);
+            },
+          },
+        },
+      };
+      await import(`../src/webview-stats.ts?test=${++importCounter}`);
+      expect(reported.filter((p) => p.type === 'resource_error')).toHaveLength(1);
+
+      // Subsequent error must only be reported once (bootstrap must defer once full reporter is installed).
+      env.dispatchWindowEvent({
+        type: 'error',
+        target: { src: 'https://app.local/later.js', tagName: 'SCRIPT' },
+      } as unknown as MockEvent);
+      expect(reported.filter((p) => p.source === 'https://app.local/later.js')).toHaveLength(1);
+    } finally {
+      for (const id of intervalTimers) {
+        clearInterval(id);
+      }
+      globalThis.setInterval = origSetInterval;
+      globalThis.setTimeout = origSetTimeout;
+    }
+  });
 });
 
 describe('src/js-logger.ts', () => {
@@ -795,6 +942,7 @@ describe('src/js-logger.ts', () => {
     await import(`../src/js-logger.ts?test=${++importCounter}`);
     expect(webEnv.window.__capgoJSLoggerInstalled).toBeUndefined();
 
+    restoreGlobals();
     const androidEnv = installMockBrowser({ initialPath: '/', readyState: 'complete' });
     androidEnv.window.Capacitor = {
       isNativePlatform: () => true,
@@ -873,7 +1021,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
 
     const wrapped = wrapCapacitorUpdaterPlugin(fakePlugin, { getPlatform: () => 'ios' });
     await wrapped.notifyAppReady();
-    expect(received.length).toBe(1);
+    expect(received).toHaveLength(1);
     expect(typeof received[0].pageToken).toBe('string');
     expect((received[0].pageToken as string).length).toBeGreaterThan(0);
     expect(typeof received[0].pageOriginMs).toBe('number');
@@ -881,9 +1029,127 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
 
     env.dispatchWindowEvent(new MockCustomEvent('CapacitorUpdaterReloading', { detail: { generation: 2 } }));
     await wrapped.notifyAppReady();
-    expect(received.length).toBe(2);
+    expect(received).toHaveLength(2);
     expect(received[1].pageToken).toBe(received[0].pageToken);
     expect(received[1].stalePage).toBe(true);
+  });
+
+  it('re-subscribes internal listeners after removeAllListeners on iOS without duplicate logs', async () => {
+    const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
+    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    const listeners = new Map<string, ((payload: unknown) => void)[]>();
+    const rawPlugin = {
+      addListener: async (eventName: string, cb: (payload: unknown) => void) => {
+        const list = listeners.get(eventName) ?? [];
+        list.push(cb);
+        listeners.set(eventName, list);
+        return {
+          remove: async () => {
+            const current = listeners.get(eventName) ?? [];
+            listeners.set(
+              eventName,
+              current.filter((entry) => entry !== cb),
+            );
+          },
+        };
+      },
+      removeAllListeners: async () => {
+        listeners.clear();
+      },
+    };
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: rawPlugin,
+      },
+    };
+
+    const calls: string[] = [];
+    const origInfo = console.info;
+    console.info = (m: unknown) => calls.push(String(m));
+    try {
+      const { wrapCapacitorUpdaterPlugin } = await import(`../src/index.ts?test=${++importCounter}`);
+      await import(`../src/history.ts?test=${++importCounter}`);
+      await import(`../src/js-logger.ts?test=${++importCounter}`);
+      expect(listeners.get('__capgoJSLog') ?? []).toHaveLength(1);
+      expect(listeners.get('__capgoKeepUrlPathAfterReload') ?? []).toHaveLength(1);
+
+      const wrapped = wrapCapacitorUpdaterPlugin(rawPlugin as never, { getPlatform: () => 'ios' });
+      await wrapped.removeAllListeners();
+      expect(listeners.get('__capgoJSLog') ?? []).toHaveLength(1);
+      expect(listeners.get('__capgoKeepUrlPathAfterReload') ?? []).toHaveLength(1);
+
+      for (const cb of listeners.get('__capgoJSLog') ?? []) {
+        cb({ level: 'info', message: 'after-clear' });
+      }
+      expect(calls).toEqual(['after-clear']);
+    } finally {
+      console.info = origInfo;
+    }
+  });
+
+  it('buffers startup navigation before native keepUrlPathAfterReload flag arrives on iOS', async () => {
+    const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
+    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    let flagCallback: ((payload: { enabled?: boolean }) => void) | null = null;
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
+            if (eventName === '__capgoKeepUrlPathAfterReload') {
+              flagCallback = cb;
+            }
+            return Promise.resolve({ remove: async () => undefined });
+          },
+        },
+      },
+    };
+
+    await loadHistoryFresh();
+    expect(flagCallback).not.toBeNull();
+    env.history.pushState({}, '', '/next');
+    // Not written to sessionStorage until native confirms keepUrlPathAfterReload is enabled.
+    expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+
+    flagCallback!({ enabled: true });
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/fresh', '/next'],
+      index: 1,
+    });
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
+  });
+
+  it('discards buffered startup navigation and unpatches history when native flag is false', async () => {
+    const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
+    const origPush = env.history.pushState;
+    const origReplace = env.history.replaceState;
+    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    let flagCallback: ((payload: { enabled?: boolean }) => void) | null = null;
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
+            if (eventName === '__capgoKeepUrlPathAfterReload') {
+              flagCallback = cb;
+            }
+            return Promise.resolve({ remove: async () => undefined });
+          },
+        },
+      },
+    };
+
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/next');
+    flagCallback!({ enabled: false });
+    expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBeNull();
+    expect(env.history.pushState).toBe(origPush);
+    expect(env.history.replaceState).toBe(origReplace);
   });
 
   it('stamps ready metadata on iOS, preserves inherited object properties, and maps UNIMPLEMENTED errors for stripped methods', async () => {

@@ -17,6 +17,7 @@ type StoredSession = {
 type CapWindow = Window & {
   __capgoWebViewErrorReporterInstalled?: boolean;
   __capgoWebViewSessionStartedAt?: string;
+  __capgoWebViewStartupQueue?: ReporterPayload[];
   Capacitor?: {
     isNativePlatform?: () => boolean;
     getPlatform?: () => string;
@@ -121,13 +122,21 @@ function asString(value: unknown): string {
     if (typeof value === 'string') {
       return truncateText(value, MAX_FIELD_CHARS);
     }
+    if (
+      typeof value === 'number' ||
+      typeof value === 'boolean' ||
+      typeof value === 'bigint' ||
+      typeof value === 'symbol'
+    ) {
+      return truncateText(String(value), MAX_FIELD_CHARS);
+    }
     if (typeof value === 'object' && 'message' in value) {
       const msg = (value as { message?: unknown }).message;
       if (typeof msg === 'string') {
         return truncateText(msg, MAX_FIELD_CHARS);
       }
     }
-    return truncateText(String(value), MAX_FIELD_CHARS);
+    return truncateText(Object.prototype.toString.call(value), MAX_FIELD_CHARS);
   } catch {
     return '';
   }
@@ -288,6 +297,15 @@ export function installWebViewStatsReporter(): void {
       previous_updated_at: asString(previous.updated_at),
     });
   }
+  if (Array.isArray(win.__capgoWebViewStartupQueue) && win.__capgoWebViewStartupQueue.length > 0) {
+    const pendingStartup = win.__capgoWebViewStartupQueue.splice(0, MAX_REPORTS);
+    win.__capgoWebViewStartupQueue.length = 0;
+    for (const item of pendingStartup) {
+      if (item && typeof item === 'object') {
+        send({ ...item });
+      }
+    }
+  }
   writeSession(true);
   setInterval(() => {
     writeSession(true);
@@ -416,6 +434,9 @@ export function installWebViewStatsReporter(): void {
       'load',
       () => {
         const nav = getNavigationTiming();
+        if (!domContentLoadedSent) {
+          sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
+        }
         sendPageLoaded(nav?.loadEventEnd || nav?.loadEventStart);
       },
       true,

@@ -51,9 +51,47 @@ const FORBIDDEN_RULES = [
 
 const CALL_ASYNC_JS = /\b__callAsyncJavaScript\s*\(/g;
 const OBJC_BRIDGE_FILE = 'WKWebView+CapgoObjcBridge.swift';
-const PREFIX_KEYWORD_RE =
-  /(?:^|[\s([{},;:=+\-*%<>^~?:&|!])(?:return|throw|try|await|if|else|guard|while|switch|case|where|in|do|repeat|as|is|for|catch|defer|default)$/;
-const TRY_PREFIX_RE = /(?:^|[\s([{},;:=+\-*%<>^~?:&|!])try[!?]$/;
+const DELIMITER_CHARS = new Set([...' \t\r\n([{},;=+-*%<>^~?:&|!']);
+const OPEN_DELIMITERS = new Set([...'([{,;:']);
+const PREFIX_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'try',
+  'await',
+  'if',
+  'else',
+  'guard',
+  'while',
+  'switch',
+  'case',
+  'where',
+  'in',
+  'do',
+  'repeat',
+  'as',
+  'is',
+  'for',
+  'catch',
+  'defer',
+  'default',
+]);
+const TRY_PREFIX_RE = /(?:^|[\s([{},;=+\-*%<>^~?:&|!])try[!?]$/;
+
+function endsWithPrefixKeyword(text) {
+  let end = text.length;
+  let start = end;
+  while (start > 0 && text[start - 1] >= 'a' && text[start - 1] <= 'z') {
+    start -= 1;
+  }
+  if (start === end) {
+    return false;
+  }
+  const word = text.slice(start, end);
+  if (!PREFIX_KEYWORDS.has(word)) {
+    return false;
+  }
+  return start === 0 || DELIMITER_CHARS.has(text[start - 1]);
+}
 
 function isEscaped(source, index) {
   let backslashes = 0;
@@ -76,8 +114,18 @@ function findUnescapedDelimiter(source, start, delimiter) {
   return -1;
 }
 
+function isValidBareRegexEnd(source, pos, depth) {
+  if (depth !== 0) {
+    return false;
+  }
+  const prevCh = source[pos - 1];
+  return !((prevCh === ' ' || prevCh === '\t') && !isEscaped(source, pos - 1));
+}
+
 function findBareRegexClose(source, start) {
   let pos = start;
+  let depth = 0;
+  let inClass = false;
   while (pos < source.length) {
     const ch = source[pos];
     if (ch === '\n' || ch === '\r') {
@@ -90,35 +138,54 @@ function findBareRegexClose(source, start) {
       pos += 2;
       continue;
     }
-    if (ch === '/') {
-      const prevCh = source[pos - 1];
-      const prevIsUnescapedSpace = (prevCh === ' ' || prevCh === '\t') && !isEscaped(source, pos - 1);
-      return prevIsUnescapedSpace ? -1 : pos;
+    if (inClass) {
+      inClass = ch !== ']';
+    } else if (ch === '[') {
+      inClass = true;
+    } else if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) {
+        return -1;
+      }
+    } else if (ch === '/') {
+      return isValidBareRegexEnd(source, pos, depth) ? pos : -1;
     }
     pos += 1;
   }
   return -1;
 }
 
+function isBeforePostfixBangsDelimiter(source, slashIndex) {
+  let idx = slashIndex - 1;
+  while (idx >= 0 && source[idx] === '!') {
+    idx -= 1;
+  }
+  if (idx < 0) {
+    return true;
+  }
+  if (idx >= 1 && source[idx - 1] === '*' && source[idx] === '/') {
+    return true;
+  }
+  return DELIMITER_CHARS.has(source[idx]) && source[idx] !== '!';
+}
+
 function canStartBareRegex(emittedOut, precededBySpaceOrComment, source, slashIndex) {
   if (precededBySpaceOrComment || emittedOut.length === 0) {
     return true;
   }
-  const prev = emittedOut[emittedOut.length - 1];
-  if ('([{,;:'.includes(prev)) {
+  const prev = emittedOut.at(-1);
+  if (OPEN_DELIMITERS.has(prev)) {
     return true;
   }
   if (prev === '!' || prev === '?') {
     if (TRY_PREFIX_RE.test(emittedOut)) {
       return true;
     }
-    if (prev !== '!') {
-      return false;
-    }
-    const beforeBangs = source.slice(0, slashIndex).replace(/!+$/, '');
-    return beforeBangs.length === 0 || beforeBangs.endsWith('*/') || /[\s([{,;:=+\-*%<>^~?:&|]$/.test(beforeBangs);
+    return prev === '!' && isBeforePostfixBangsDelimiter(source, slashIndex);
   }
-  return PREFIX_KEYWORD_RE.test(emittedOut);
+  return endsWithPrefixKeyword(emittedOut);
 }
 
 function countHashes(source, start) {
@@ -170,7 +237,7 @@ function readHashToken(source, i, maskSlice, stack) {
   return null;
 }
 
-function stepCodeState(state, source, i, maskSlice) {
+function tryStepComment(source, i) {
   const ch = source[i];
   const next = source[i + 1];
   if (ch === '/' && next === '/') {
@@ -184,22 +251,37 @@ function stepCodeState(state, source, i, maskSlice) {
     const block = readBlockCommentMasked(source, i);
     return { out: block.out, next: block.next, spaceOrComment: true };
   }
+  return null;
+}
+
+function tryStepBareRegex(state, source, i, maskSlice) {
+  const next = source[i + 1];
+  if (
+    source[i] !== '/' ||
+    next === undefined ||
+    ['/', '*', ' ', '\t', '\n', '\r'].includes(next) ||
+    !canStartBareRegex(state.out, state.spaceOrComment, source, i)
+  ) {
+    return null;
+  }
+  const closeIdx = findBareRegexClose(source, i + 1);
+  if (closeIdx === -1) {
+    return null;
+  }
+  return { out: maskSlice(source.slice(i, closeIdx + 1)), next: closeIdx + 1, spaceOrComment: false };
+}
+
+function tryStepLiteral(state, source, i, maskSlice) {
+  const ch = source[i];
   if (ch === '#') {
     const hashTok = readHashToken(source, i, maskSlice, state.stack);
     if (hashTok) {
       return hashTok;
     }
   }
-  if (
-    ch === '/' &&
-    next !== undefined &&
-    !['/', '*', ' ', '\t', '\n', '\r'].includes(next) &&
-    canStartBareRegex(state.out, state.spaceOrComment, source, i)
-  ) {
-    const closeIdx = findBareRegexClose(source, i + 1);
-    if (closeIdx !== -1) {
-      return { out: maskSlice(source.slice(i, closeIdx + 1)), next: closeIdx + 1, spaceOrComment: false };
-    }
+  const regexTok = tryStepBareRegex(state, source, i, maskSlice);
+  if (regexTok) {
+    return regexTok;
   }
   if (source.slice(i, i + 3) === '"""') {
     state.stack.push({ kind: 'string', hashes: 0, multiline: true });
@@ -209,22 +291,40 @@ function stepCodeState(state, source, i, maskSlice) {
     state.stack.push({ kind: 'string', hashes: 0, multiline: false });
     return { out: maskSlice('"'), next: i + 1, spaceOrComment: false };
   }
-  const top = state.stack[state.stack.length - 1];
-  if (state.stack.length > 1) {
-    if (ch === '(') {
-      top.parenDepth += 1;
-    } else if (ch === ')') {
-      top.parenDepth -= 1;
-      if (top.parenDepth === 0) {
-        state.stack.pop();
-      }
+  return null;
+}
+
+function updateInterpolationParenDepth(stack, ch) {
+  if (stack.length <= 1) {
+    return;
+  }
+  const top = stack.at(-1);
+  if (ch === '(') {
+    top.parenDepth += 1;
+  } else if (ch === ')') {
+    top.parenDepth -= 1;
+    if (top.parenDepth === 0) {
+      stack.pop();
     }
   }
+}
+
+function stepCodeState(state, source, i, maskSlice) {
+  const commentTok = tryStepComment(source, i);
+  if (commentTok) {
+    return commentTok;
+  }
+  const literalTok = tryStepLiteral(state, source, i, maskSlice);
+  if (literalTok) {
+    return literalTok;
+  }
+  const ch = source[i];
+  updateInterpolationParenDepth(state.stack, ch);
   return { out: ch, next: i + 1, spaceOrComment: /\s/.test(ch) };
 }
 
 function stepStringState(state, source, i, maskSlice) {
-  const top = state.stack[state.stack.length - 1];
+  const top = state.stack.at(-1);
   const escPrefix = `\\${'#'.repeat(top.hashes)}`;
   if (source.startsWith(escPrefix, i)) {
     const afterEsc = i + escPrefix.length;
@@ -250,7 +350,7 @@ function maskSwift(source, maskStrings) {
   let i = 0;
 
   while (i < source.length) {
-    const top = state.stack[state.stack.length - 1];
+    const top = state.stack.at(-1);
     const step =
       top.kind === 'code'
         ? stepCodeState(state, source, i, maskSlice)
@@ -396,36 +496,51 @@ function walkSwiftFiles(dir) {
   return out.sort((a, b) => a.localeCompare(b));
 }
 
+function readRubyQuotedString(source, start) {
+  const quote = source[start];
+  let i = start + 1;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === '\\' && i + 1 < source.length) {
+      i += 2;
+      continue;
+    }
+    i += 1;
+    if (ch === quote) {
+      break;
+    }
+  }
+  return { out: source.slice(start, i), next: i };
+}
+
+function skipRubyLineComment(source, start) {
+  let i = start;
+  while (i < source.length && source[i] !== '\n') {
+    i += 1;
+  }
+  if (i < source.length) {
+    return { out: '\n', next: i + 1 };
+  }
+  return { out: '', next: i };
+}
+
 function stripRubyComments(source) {
   let out = '';
-  let quote = null;
-  for (let i = 0; i < source.length; i += 1) {
+  let i = 0;
+  while (i < source.length) {
     const ch = source[i];
-    if (quote) {
-      out += ch;
-      if (ch === '\\' && i + 1 < source.length) {
-        out += source[i + 1];
-        i += 1;
-      } else if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
     if (ch === '"' || ch === "'") {
-      quote = ch;
+      const str = readRubyQuotedString(source, i);
+      out += str.out;
+      i = str.next;
+    } else if (ch === '#') {
+      const comment = skipRubyLineComment(source, i);
+      out += comment.out;
+      i = comment.next;
+    } else {
       out += ch;
-      continue;
+      i += 1;
     }
-    if (ch === '#') {
-      while (i < source.length && source[i] !== '\n') {
-        i += 1;
-      }
-      if (i < source.length) {
-        out += '\n';
-      }
-      continue;
-    }
-    out += ch;
   }
   return out;
 }
@@ -497,7 +612,7 @@ function runSelfTest() {
   `;
   assert.deepEqual(scanSwiftSource(clean, 'Clean.swift'), []);
 
-  const flagged = `
+  const flagged = String.raw`
     let a = dlopen(nil, 0)
     let b = Mirror(reflecting: self)
     let c = WKUserScript(source: "", injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -507,7 +622,7 @@ function runSelfTest() {
     obj.setValue(v, forKeyPath: "a.b")
     let d = obj.value(forKey: "k")
     let e = obj.value(forKeyPath: "a.b")
-    let interp = "x \\(NSClassFromString("Y"))"
+    let interp = "x \(NSClassFromString("Y"))"
     webView.__callAsyncJavaScript("1", arguments: [:], inFrame: nil, in: .page, completionHandler: nil)
   `;
   const rules = scanSwiftSource(flagged, 'Bad.swift').map((v) => v.rule);
@@ -524,6 +639,19 @@ function runSelfTest() {
     'NSClassFromString',
     '__callAsyncJavaScript-outside-bridge',
   ]);
+
+  const divisionWithOperator = 'let n = [8, 2].reduce(1, /) + Mirror(reflecting: 1).children.count/2';
+  assert.deepEqual(
+    scanSwiftSource(divisionWithOperator, 'Div.swift').map((v) => v.rule),
+    ['Mirror'],
+  );
+
+  const validRegexes = `
+    let ok1 = /(a)/
+    let ok2 = /[)]/
+    let ok3 = /[/]/
+  `;
+  assert.deepEqual(scanSwiftSource(validRegexes, 'Regex.swift'), []);
 
   const bridgeAllowed = `webView.__callAsyncJavaScript("1", arguments: [:], inFrame: nil, in: .page, completionHandler: nil)`;
   assert.deepEqual(scanSwiftSource(bridgeAllowed, OBJC_BRIDGE_FILE), []);
