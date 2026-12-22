@@ -26,6 +26,8 @@ appId: app.capgo.updater
       SUMMARY_PATTERN: '${DOWNLOADED_PATTERN}'
 # Background applies the queued release; the next launch runs it.
 - pressKey: Home
+# The previous process may already have acknowledged this same release.
+- runScript: edge-case-mark-launch.js
 - launchApp:
     arguments:
       isE2E: true

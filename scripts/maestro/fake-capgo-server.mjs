@@ -80,6 +80,7 @@ function createScenarioDebugState() {
     lastStatsRequest: null,
     lastUpdateRequest: null,
     lastReadyVersion: null,
+    readyLaunchMs: 0,
     latestLaunchMs: 0,
     requestCounts: {
       channel: 0,
@@ -285,7 +286,11 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
         if (action === 'app_launch_ready' && event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version) {
-          debugState.lastReadyVersion = event.version_name;
+          const launchMs = Number(event.metadata?.launch_started_at);
+          if (Number.isSafeInteger(launchMs) && launchMs > debugState.readyLaunchMs) {
+            debugState.lastReadyVersion = event.version_name;
+            debugState.readyLaunchMs = launchMs;
+          }
         }
         if (action === 'app_launch_start' || action === 'app_launch_ready') {
           const started = Number(event.metadata?.launch_started_at);
@@ -428,7 +433,9 @@ async function handleControlState(requestUrl) {
 
   if (requestUrl.searchParams.get('waitForAppliedBundle') === '1') {
     const version = getActiveReleaseForScenario(scenario).version;
-    for (let poll = 0; poll < 50 && debugState.lastReadyVersion !== version; poll += 1) {
+    const readyAfterMs = Number(requestUrl.searchParams.get('readyAfterMs'));
+    for (let poll = 0; poll < 50; poll += 1) {
+      if (debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }

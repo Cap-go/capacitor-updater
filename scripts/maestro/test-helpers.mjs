@@ -76,14 +76,15 @@ try {
   assert.deepEqual(recoveryUpdate, update, 'Recovery must offer the same release and original checksum');
   assert.deepEqual(Buffer.from(await (await request('/bundles/edge-deferred-v1.zip')).arrayBuffer()), bytes);
   // Checking for updates and acknowledging the builtin page are both too early.
-  const reportLaunch = (version) =>
+  const reportLaunch = (version, started = 300) =>
     request('/api/stats?scenario=edge-deferred', {
       method: 'POST',
-      body: JSON.stringify([{ action: 'app_launch_ready', version_name: version }]),
+      body: JSON.stringify([{ action: 'app_launch_ready', version_name: version, metadata: { launch_started_at: String(started) } }]),
     });
   await reportLaunch('1.0');
   await request('/api/updates/edge-deferred', { method: 'POST', body: JSON.stringify({ version_name: 'edge-deferred-v1' }) });
-  const appliedPath = '/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1';
+  await reportLaunch('edge-deferred-v1', 100);
+  const appliedPath = '/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1&readyAfterMs=200';
   const appliedState = request(appliedPath).then((r) => r.json());
   const appliedSignal = AbortSignal.timeout(2000);
   while (!logs.includes(appliedPath)) {
@@ -91,9 +92,11 @@ try {
   }
   await new Promise((resolve) => setTimeout(resolve, 200));
   await reportLaunch('edge-deferred-v1');
-  assert.equal((await appliedState).debug.lastReadyVersion, 'edge-deferred-v1');
+  assert.equal((await appliedState).debug.readyLaunchMs, 300, 'An earlier launch of the same version cannot release the wait');
+  await reportLaunch('edge-deferred-v1', 100);
   await reportLaunch('1.0');
   const lateBuiltin = await (await request('/api/control/state?scenario=edge-deferred')).json();
+  assert.equal(lateBuiltin.debug.readyLaunchMs, 300, 'A late event cannot move readiness backwards');
   assert.equal(lateBuiltin.debug.lastReadyVersion, 'edge-deferred-v1', 'A delayed builtin event must not erase readiness');
   const manifestUpdate = await (
     await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })

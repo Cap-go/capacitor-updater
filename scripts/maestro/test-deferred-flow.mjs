@@ -60,6 +60,7 @@ const killRecovery = runner.split('if [[ "$edge_case_id" == "edge-kill-download"
 assert.ok(killRecovery, 'The runner must handle kill-download before Maestro starts');
 assert.match(killRecovery, /downloads\.aborted >= 1.*bundle none.*launch_example_app/s);
 assert.ok(recovery.slice(coldLaunch + 1, relaunch).some((step) => step.runFlow?.env?.SUMMARY_PATTERN === '${DOWNLOADED_PATTERN}'));
+assert.equal(recovery[relaunch - 1]?.runScript, 'edge-case-mark-launch.js');
 assert.deepEqual(recovery[relaunch + 1]?.runScript, {
   file: 'edge-case-wait-applied.js',
   env: {
