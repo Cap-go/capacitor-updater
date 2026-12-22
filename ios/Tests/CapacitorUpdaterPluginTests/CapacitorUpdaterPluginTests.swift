@@ -4762,6 +4762,89 @@ class CapacitorUpdaterTests: XCTestCase {
             reportedGeneration: nil,
             context: CapacitorUpdaterPlugin.ReadyCallContext(pageToken: "fresh-token")
         ))
+        // When navigation commit tracking is active, outgoing-page calls before didCommit are rejected
+        // even with a fresh token, wall-clock discontinuity, or missing metadata.
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "clock-jump-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 5_000,
+                nowMonoMs: 750,
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        // Once the replacement WKNavigation commits, legacy earlier-v9 OTA bundles sending no metadata
+        // are accepted, while stale tokens and stale origin timestamps remain rejected.
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-token",
+                stalePageTokens: ["old-token"],
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-origin-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750,
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
     }
 
     func testToDictBuildersWithoutMirror() {
@@ -4801,10 +4884,11 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(listChannelsDict["error"] as? String, "err")
 
         let partialEntry = ManifestEntry(file_name: "index.html", file_hash: nil, download_url: indexUrl)
-        XCTAssertEqual(partialEntry.toDict() as? [String: String], [
-            "file_name": "index.html",
-            "download_url": indexUrl
-        ])
+        let partialDict = partialEntry.toDict()
+        XCTAssertEqual(Set(partialDict.keys), Set(["file_name", "file_hash", "download_url"]))
+        XCTAssertEqual(partialDict["file_name"] as? String, "index.html")
+        XCTAssertEqual(partialDict["download_url"] as? String, indexUrl)
+        XCTAssertNil(partialDict["file_hash"] as? String)
 
         let appVersion = AppVersion()
         appVersion.version = "1.2.3"

@@ -1130,7 +1130,7 @@ import UIKit
             fatalError("Invalid public key in capacitor.config.json: failed to parse RSA key. Remove the key or provide a valid PEM-formatted RSA public key.")
         }
         #else
-        logger.error("Encryption requires publicKey to be set in capacitor.config before running cap sync; encrypted updates will fail closed")
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync; encrypted updates will fail closed")
         #endif
 
         self.publicKey = publicKey

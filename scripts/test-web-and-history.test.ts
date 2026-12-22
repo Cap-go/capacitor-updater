@@ -479,6 +479,42 @@ describe('src/history.ts', () => {
     env.dispatchWindowEvent(new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload'));
     expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
   });
+
+  it('activates history tracking on fresh iOS install via native addListener handshake', async () => {
+    let listenerCb: ((payload: { enabled?: boolean }) => void) | null = null;
+    const env = installMockBrowser({
+      initialPath: '/fresh',
+      readyState: 'complete',
+      keepFlag: false,
+      stored: null,
+    });
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
+            if (eventName === '__capgoKeepUrlPathAfterReload') {
+              listenerCb = cb;
+            }
+            return Promise.resolve({ remove: async () => undefined });
+          },
+        },
+      },
+    };
+
+    await loadHistoryFresh();
+    expect(listenerCb).not.toBeNull();
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBeNull();
+
+    listenerCb!({ enabled: true });
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
+    env.history.pushState(null, '', '/next');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').stack).toEqual([
+      '/fresh',
+      '/next',
+    ]);
+  });
 });
 
 describe('src/webview-stats.ts', () => {
@@ -562,13 +598,15 @@ describe('src/webview-stats.ts', () => {
       }
 
       const types = reported.map((p) => p.type);
-      expect(types).toContain('webview_unclean_restart');
-      expect(types).toContain('webview_dom_content_loaded');
-      expect(types).toContain('webview_page_loaded');
-      expect(types).toContain('resource_error');
-      expect(types).toContain('javascript_error');
-      expect(types).toContain('unhandled_rejection');
-      expect(types).toContain('security_policy_violation');
+      expect(types).toEqual([
+        'webview_unclean_restart',
+        'webview_dom_content_loaded',
+        'webview_page_loaded',
+        'resource_error',
+        'javascript_error',
+        'unhandled_rejection',
+        'security_policy_violation',
+      ]);
     } finally {
       for (const id of intervalTimers) {
         clearInterval(id);
@@ -577,24 +615,211 @@ describe('src/webview-stats.ts', () => {
       globalThis.setTimeout = origSetTimeout;
     }
   });
+
+  it('waits for DOMContentLoaded when interactive, uses navigation timing when complete, and limits rejection payloads', async () => {
+    const reported: Record<string, string>[] = [];
+    const docListeners = new Map<string, Set<Listener>>();
+    const env = installMockBrowser({ initialPath: '/timing', readyState: 'interactive' });
+    const origPerf = (globalThis as Record<string, unknown>).performance;
+    const origSetInterval = globalThis.setInterval;
+    const origSetTimeout = globalThis.setTimeout;
+    const intervalTimers: ReturnType<typeof setInterval>[] = [];
+    const queuedTimeouts: (() => void)[] = [];
+
+    globalThis.setInterval = ((fn: () => void, ms?: number) => {
+      const id = origSetInterval(fn, ms);
+      intervalTimers.push(id);
+      return id;
+    }) as typeof setInterval;
+    globalThis.setTimeout = ((fn: () => void) => {
+      queuedTimeouts.push(fn);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    (globalThis as Record<string, unknown>).performance = {
+      timeOrigin: 1_700_000_000_000,
+      now: () => 5000,
+      getEntriesByType: (type: string) =>
+        type === 'navigation'
+          ? [{ domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, loadEventStart: 0, loadEventEnd: 0 }]
+          : [],
+    };
+
+    try {
+      (env.document as unknown as Record<string, unknown>).addEventListener = (type: string, fn: Listener) => {
+        let set = docListeners.get(type);
+        if (!set) {
+          set = new Set();
+          docListeners.set(type, set);
+        }
+        set.add(fn);
+      };
+      env.window.Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          CapacitorUpdater: {
+            reportWebViewError: (payload: Record<string, string>) => {
+              reported.push(payload);
+            },
+          },
+        },
+      };
+
+      await import(`../src/webview-stats.ts?test=${++importCounter}`);
+      expect(reported.map((p) => p.type)).toEqual([]);
+
+      (globalThis as Record<string, unknown>).performance = {
+        timeOrigin: 1_700_000_000_000,
+        now: () => 5000,
+        getEntriesByType: (type: string) =>
+          type === 'navigation'
+            ? [
+                {
+                  domContentLoadedEventStart: 320,
+                  domContentLoadedEventEnd: 350,
+                  loadEventStart: 800,
+                  loadEventEnd: 850,
+                },
+              ]
+            : [],
+      };
+      for (const fn of docListeners.get('DOMContentLoaded') ?? []) {
+        fn({});
+      }
+      expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toMatchObject({
+        duration_ms: '350',
+        page_started_at: '1700000000000',
+      });
+
+      const secretPayload = { token: 'secret-value', nested: { big: 'x'.repeat(5000) } };
+      env.dispatchWindowEvent({
+        type: 'unhandledrejection',
+        reason: secretPayload,
+      } as unknown as MockEvent);
+      expect(reported.find((p) => p.type === 'unhandled_rejection')?.message).toBe('[object Object]');
+
+      const oversizedError = Object.assign(new Error('e'.repeat(3000)), { stack: 's'.repeat(5000) });
+      env.dispatchWindowEvent({
+        type: 'unhandledrejection',
+        reason: oversizedError,
+      } as unknown as MockEvent);
+      const bigEntry = reported.filter((p) => p.type === 'unhandled_rejection')[1];
+      expect(bigEntry.message.length).toBe(2051);
+      expect(bigEntry.message.endsWith('...')).toBe(true);
+      expect(bigEntry.stack.length).toBe(4099);
+      expect(bigEntry.stack.endsWith('...')).toBe(true);
+      expect(queuedTimeouts.length).toBeGreaterThan(0);
+    } finally {
+      for (const id of intervalTimers) {
+        clearInterval(id);
+      }
+      globalThis.setInterval = origSetInterval;
+      globalThis.setTimeout = origSetTimeout;
+      (globalThis as Record<string, unknown>).performance = origPerf;
+    }
+  });
+
+  it('uses recorded navigation completion timestamps when loaded after complete', async () => {
+    const reported: Record<string, string>[] = [];
+    const env = installMockBrowser({ initialPath: '/late', readyState: 'complete' });
+    const origPerf = (globalThis as Record<string, unknown>).performance;
+    const origSetInterval = globalThis.setInterval;
+    const origSetTimeout = globalThis.setTimeout;
+    const intervalTimers: ReturnType<typeof setInterval>[] = [];
+
+    globalThis.setInterval = ((fn: () => void, ms?: number) => {
+      const id = origSetInterval(fn, ms);
+      intervalTimers.push(id);
+      return id;
+    }) as typeof setInterval;
+    globalThis.setTimeout = ((fn: () => void) => {
+      fn();
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    (globalThis as Record<string, unknown>).performance = {
+      timeOrigin: 1_700_000_000_000,
+      now: () => 9999,
+      getEntriesByType: (type: string) =>
+        type === 'navigation'
+          ? [
+              {
+                domContentLoadedEventStart: 400,
+                domContentLoadedEventEnd: 425,
+                loadEventStart: 1200,
+                loadEventEnd: 1275,
+              },
+            ]
+          : [],
+    };
+
+    try {
+      (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+      env.window.Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          CapacitorUpdater: {
+            reportWebViewError: (payload: Record<string, string>) => {
+              reported.push(payload);
+            },
+          },
+        },
+      };
+      await import(`../src/webview-stats.ts?test=${++importCounter}`);
+      expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toMatchObject({
+        duration_ms: '425',
+        page_started_at: '1700000000000',
+      });
+      expect(reported.find((p) => p.type === 'webview_page_loaded')).toMatchObject({
+        duration_ms: '1275',
+        page_started_at: '1700000000000',
+      });
+    } finally {
+      for (const id of intervalTimers) {
+        clearInterval(id);
+      }
+      globalThis.setInterval = origSetInterval;
+      globalThis.setTimeout = origSetTimeout;
+      (globalThis as Record<string, unknown>).performance = origPerf;
+    }
+  });
 });
 
 describe('src/js-logger.ts', () => {
-  it('is a no-op outside native iOS', async () => {
-    const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
-    env.window.Capacitor = {
+  it('is a no-op outside native iOS (web and native Android)', async () => {
+    const webEnv = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    webEnv.window.Capacitor = {
       isNativePlatform: () => false,
       getPlatform: () => 'web',
     };
     await import(`../src/js-logger.ts?test=${++importCounter}`);
-    expect(env.window.__capgoJSLoggerInstalled).toBeUndefined();
+    expect(webEnv.window.__capgoJSLoggerInstalled).toBeUndefined();
+
+    const androidEnv = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    androidEnv.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+    };
+    await import(`../src/js-logger.ts?test=${++importCounter}`);
+    expect(androidEnv.window.__capgoJSLoggerInstalled).toBeUndefined();
   });
 
-  it('forwards allowlisted log levels only on native iOS', async () => {
+  it('forwards allowlisted log levels from window events and native __capgoJSLog listener on iOS', async () => {
+    let listenerCb: ((payload: { level?: unknown; message?: unknown }) => void) | null = null;
     const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
     env.window.Capacitor = {
       isNativePlatform: () => true,
       getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          addListener: (eventName: string, cb: (payload: { level?: unknown; message?: unknown }) => void) => {
+            if (eventName === '__capgoJSLog') {
+              listenerCb = cb;
+            }
+            return Promise.resolve({ remove: async () => undefined });
+          },
+        },
+      },
     };
     const calls: string[] = [];
     const origError = console.error;
@@ -607,6 +832,8 @@ describe('src/js-logger.ts', () => {
     console.debug = (m: unknown) => calls.push(`debug:${String(m)}`);
     try {
       await import(`../src/js-logger.ts?test=${++importCounter}`);
+      expect(listenerCb).not.toBeNull();
+      listenerCb!({ level: 'info', message: 'startup-buffered' });
       for (const level of ['error', 'warn', 'info', 'debug', 'toString', 'constructor', 'silent']) {
         env.dispatchWindowEvent(
           new MockCustomEvent('CapacitorUpdaterLog', { detail: { level, message: `msg-${level}` } }),
@@ -614,7 +841,13 @@ describe('src/js-logger.ts', () => {
       }
       env.dispatchWindowEvent(new MockCustomEvent('CapacitorUpdaterLog', { detail: { level: 'error', message: 123 } }));
       env.dispatchWindowEvent(new MockCustomEvent('CapacitorUpdaterLog'));
-      expect(calls).toEqual(['error:msg-error', 'warn:msg-warn', 'info:msg-info', 'debug:msg-debug']);
+      expect(calls).toEqual([
+        'info:startup-buffered',
+        'error:msg-error',
+        'warn:msg-warn',
+        'info:msg-info',
+        'debug:msg-debug',
+      ]);
     } finally {
       console.error = origError;
       console.warn = origWarn;
@@ -625,7 +858,35 @@ describe('src/js-logger.ts', () => {
 });
 
 describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
-  it('stamps ready metadata on iOS and maps UNIMPLEMENTED errors for stripped methods', async () => {
+  it('uses default ready metadata provider and marks stalePage after CapacitorUpdaterReloading', async () => {
+    const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    const { wrapCapacitorUpdaterPlugin } = await import(`../src/index.ts?test=${++importCounter}`);
+    const received: Record<string, unknown>[] = [];
+    const fakePlugin = {
+      notifyAppReady: async (arg?: Record<string, unknown>) => {
+        if (arg) {
+          received.push(arg);
+        }
+        return { bundle: { id: 'builtin' } };
+      },
+    } as never;
+
+    const wrapped = wrapCapacitorUpdaterPlugin(fakePlugin, { getPlatform: () => 'ios' });
+    await wrapped.notifyAppReady();
+    expect(received.length).toBe(1);
+    expect(typeof received[0].pageToken).toBe('string');
+    expect((received[0].pageToken as string).length).toBeGreaterThan(0);
+    expect(typeof received[0].pageOriginMs).toBe('number');
+    expect(received[0].stalePage).toBe(false);
+
+    env.dispatchWindowEvent(new MockCustomEvent('CapacitorUpdaterReloading', { detail: { generation: 2 } }));
+    await wrapped.notifyAppReady();
+    expect(received.length).toBe(2);
+    expect(received[1].pageToken).toBe(received[0].pageToken);
+    expect(received[1].stalePage).toBe(true);
+  });
+
+  it('stamps ready metadata on iOS, preserves inherited object properties, and maps UNIMPLEMENTED errors for stripped methods', async () => {
     const { wrapCapacitorUpdaterPlugin } = await import(`../src/index.ts?test=${++importCounter}`);
     let capturedReadyArg: unknown;
     const unimplemented = Object.assign(new Error('"CapacitorUpdater.x()" is not implemented on ios'), {
@@ -663,6 +924,9 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       getPlatform: () => 'ios',
       getReadyMetadata: () => ({ pageToken: 'tok-1', pageOriginMs: 1234, stalePage: false }),
     });
+    expect((iosWrapped as unknown as Record<string, unknown>).toString).toBe(Object.prototype.toString);
+    expect((iosWrapped as unknown as Record<string, unknown>).constructor).toBe(Object);
+    expect((iosWrapped as unknown as Record<string, unknown>).hasOwnProperty).toBe(Object.prototype.hasOwnProperty);
     await iosWrapped.notifyAppReady();
     expect(capturedReadyArg).toEqual({ pageToken: 'tok-1', pageOriginMs: 1234, stalePage: false });
 

@@ -491,6 +491,14 @@ extension BundleHardeningTests {
             )
         )
     }
+
+    func testSetPublicKeyDoesNotCrashWithoutLoggerWhenEncryptionStripped() {
+        let nonEmptyKey = "-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"
+        let updater = CapgoUpdater()
+        updater.setPublicKey(nonEmptyKey)
+        XCTAssertEqual(updater.publicKey, nonEmptyKey)
+        XCTAssertThrowsError(try CryptoCipher.decryptChecksum(checksum: "abc", publicKey: updater.publicKey))
+    }
     #endif
 
     // MARK: - Helper reliability: BundleInfo, DeviceIdHelper, DelayCondition/DelayUpdateUtils

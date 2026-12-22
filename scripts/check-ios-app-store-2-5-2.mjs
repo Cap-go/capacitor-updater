@@ -47,106 +47,220 @@ const FORBIDDEN_RULES = [
   { id: 'Mirror', pattern: /\bMirror\s*\(/g },
   { id: 'WKUserScript', pattern: /\bWKUserScript\b/g },
   { id: 'evaluateJavaScript', pattern: /\bevaluateJavaScript\s*\(/g },
-  { id: 'kvcSetValueForKey', pattern: /\bsetValue\s*\([^)]*,\s*forKey\s*:/g },
-  { id: 'kvcValueForKey', pattern: /\bvalue\s*\(\s*forKey\s*:/g },
 ];
 
 const CALL_ASYNC_JS = /\b__callAsyncJavaScript\s*\(/g;
 const OBJC_BRIDGE_FILE = 'WKWebView+CapgoObjcBridge.swift';
+const PREFIX_KEYWORD_RE =
+  /(?:^|[\s([{},;:=+\-*%<>^~?:&|!])(?:return|throw|try|await|if|else|guard|while|switch|case|where|in|do|repeat|as|is|for|catch|defer|default)$/;
+const TRY_PREFIX_RE = /(?:^|[\s([{},;:=+\-*%<>^~?:&|!])try[!?]$/;
 
-function readLineComment(source, start) {
-  let i = start;
-  let text = '';
-  while (i < source.length && source[i] !== '\n') {
-    text += ' ';
-    i += 1;
+function isEscaped(source, index) {
+  let backslashes = 0;
+  let pos = index - 1;
+  while (pos >= 0 && source[pos] === '\\') {
+    backslashes += 1;
+    pos -= 1;
   }
-  return { text, nextIndex: i };
+  return backslashes % 2 === 1;
 }
 
-function readBlockComment(source, start) {
+function findUnescapedDelimiter(source, start, delimiter) {
+  let pos = start;
+  while (pos < source.length) {
+    if (source.startsWith(delimiter, pos) && !isEscaped(source, pos)) {
+      return pos;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function findBareRegexClose(source, start) {
+  let pos = start;
+  while (pos < source.length) {
+    const ch = source[pos];
+    if (ch === '\n' || ch === '\r') {
+      return -1;
+    }
+    if (ch === '\\') {
+      if (pos + 1 >= source.length || source[pos + 1] === '\n' || source[pos + 1] === '\r') {
+        return -1;
+      }
+      pos += 2;
+      continue;
+    }
+    if (ch === '/') {
+      const prevCh = source[pos - 1];
+      const prevIsUnescapedSpace = (prevCh === ' ' || prevCh === '\t') && !isEscaped(source, pos - 1);
+      return prevIsUnescapedSpace ? -1 : pos;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function canStartBareRegex(emittedOut, precededBySpaceOrComment, source, slashIndex) {
+  if (precededBySpaceOrComment || emittedOut.length === 0) {
+    return true;
+  }
+  const prev = emittedOut[emittedOut.length - 1];
+  if ('([{,;:'.includes(prev)) {
+    return true;
+  }
+  if (prev === '!' || prev === '?') {
+    if (TRY_PREFIX_RE.test(emittedOut)) {
+      return true;
+    }
+    if (prev !== '!') {
+      return false;
+    }
+    const beforeBangs = source.slice(0, slashIndex).replace(/!+$/, '');
+    return beforeBangs.length === 0 || beforeBangs.endsWith('*/') || /[\s([{,;:=+\-*%<>^~?:&|]$/.test(beforeBangs);
+  }
+  return PREFIX_KEYWORD_RE.test(emittedOut);
+}
+
+function countHashes(source, start) {
+  let count = 0;
+  while (source[start + count] === '#') {
+    count += 1;
+  }
+  return count;
+}
+
+function readBlockCommentMasked(source, start) {
   let i = start + 2;
   let depth = 1;
-  let text = '  ';
+  let out = '  ';
   while (i < source.length && depth > 0) {
     const pair = source.slice(i, i + 2);
     if (pair === '/*') {
       depth += 1;
-      text += '  ';
+      out += '  ';
       i += 2;
     } else if (pair === '*/') {
       depth -= 1;
-      text += '  ';
+      out += '  ';
       i += 2;
     } else {
-      text += source[i] === '\n' ? '\n' : ' ';
+      out += source[i] === '\n' ? '\n' : ' ';
       i += 1;
     }
   }
-  return { text, nextIndex: i };
+  return { out, next: i };
 }
 
-function readMultilineString(source, start) {
-  let i = start + 3;
-  let text = '"""';
-  while (i < source.length) {
-    if (source[i] === '\\' && i + 1 < source.length) {
-      text += source.slice(i, i + 2);
-      i += 2;
-    } else if (source.slice(i, i + 3) === '"""') {
-      text += '"""';
-      return { text, nextIndex: i + 3 };
-    } else {
-      text += source[i];
-      i += 1;
+function readHashToken(source, i, maskSlice, stack) {
+  const hashes = countHashes(source, i);
+  if (source.slice(i + hashes, i + hashes + 3) === '"""') {
+    stack.push({ kind: 'string', hashes, multiline: true });
+    return { out: maskSlice(source.slice(i, i + hashes + 3)), next: i + hashes + 3, spaceOrComment: false };
+  }
+  if (source[i + hashes] === '"') {
+    stack.push({ kind: 'string', hashes, multiline: false });
+    return { out: maskSlice(source.slice(i, i + hashes + 1)), next: i + hashes + 1, spaceOrComment: false };
+  }
+  if (source[i + hashes] === '/') {
+    const closeDelim = `/${'#'.repeat(hashes)}`;
+    const closeIdx = findUnescapedDelimiter(source, i + hashes + 1, closeDelim);
+    const endIdx = closeIdx === -1 ? source.length : closeIdx + closeDelim.length;
+    return { out: maskSlice(source.slice(i, endIdx)), next: endIdx, spaceOrComment: false };
+  }
+  return null;
+}
+
+function stepCodeState(state, source, i, maskSlice) {
+  const ch = source[i];
+  const next = source[i + 1];
+  if (ch === '/' && next === '/') {
+    let end = i;
+    while (end < source.length && source[end] !== '\n') {
+      end += 1;
+    }
+    return { out: ' '.repeat(end - i), next: end, spaceOrComment: true };
+  }
+  if (ch === '/' && next === '*') {
+    const block = readBlockCommentMasked(source, i);
+    return { out: block.out, next: block.next, spaceOrComment: true };
+  }
+  if (ch === '#') {
+    const hashTok = readHashToken(source, i, maskSlice, state.stack);
+    if (hashTok) {
+      return hashTok;
     }
   }
-  return { text, nextIndex: i };
-}
-
-function readQuotedString(source, start) {
-  let i = start + 1;
-  let text = '"';
-  while (i < source.length) {
-    if (source[i] === '\\' && i + 1 < source.length) {
-      text += source.slice(i, i + 2);
-      i += 2;
-    } else {
-      text += source[i];
-      i += 1;
-      if (source[i - 1] === '"') {
-        return { text, nextIndex: i };
+  if (
+    ch === '/' &&
+    next !== undefined &&
+    !['/', '*', ' ', '\t', '\n', '\r'].includes(next) &&
+    canStartBareRegex(state.out, state.spaceOrComment, source, i)
+  ) {
+    const closeIdx = findBareRegexClose(source, i + 1);
+    if (closeIdx !== -1) {
+      return { out: maskSlice(source.slice(i, closeIdx + 1)), next: closeIdx + 1, spaceOrComment: false };
+    }
+  }
+  if (source.slice(i, i + 3) === '"""') {
+    state.stack.push({ kind: 'string', hashes: 0, multiline: true });
+    return { out: maskSlice('"""'), next: i + 3, spaceOrComment: false };
+  }
+  if (ch === '"') {
+    state.stack.push({ kind: 'string', hashes: 0, multiline: false });
+    return { out: maskSlice('"'), next: i + 1, spaceOrComment: false };
+  }
+  const top = state.stack[state.stack.length - 1];
+  if (state.stack.length > 1) {
+    if (ch === '(') {
+      top.parenDepth += 1;
+    } else if (ch === ')') {
+      top.parenDepth -= 1;
+      if (top.parenDepth === 0) {
+        state.stack.pop();
       }
     }
   }
-  return { text, nextIndex: i };
+  return { out: ch, next: i + 1, spaceOrComment: /\s/.test(ch) };
 }
 
-function stripSwiftComments(source) {
-  let result = '';
+function stepStringState(state, source, i, maskSlice) {
+  const top = state.stack[state.stack.length - 1];
+  const escPrefix = `\\${'#'.repeat(top.hashes)}`;
+  if (source.startsWith(escPrefix, i)) {
+    const afterEsc = i + escPrefix.length;
+    if (source[afterEsc] === '(') {
+      state.stack.push({ kind: 'code', parenDepth: 1 });
+      return { out: `${maskSlice(escPrefix)}(`, next: afterEsc + 1, spaceOrComment: false };
+    }
+    if (afterEsc < source.length) {
+      return { out: maskSlice(source.slice(i, afterEsc + 1)), next: afterEsc + 1, spaceOrComment: false };
+    }
+  }
+  const closeDelim = `${top.multiline ? '"""' : '"'}${'#'.repeat(top.hashes)}`;
+  if (source.startsWith(closeDelim, i)) {
+    state.stack.pop();
+    return { out: maskSlice(closeDelim), next: i + closeDelim.length, spaceOrComment: false };
+  }
+  return { out: maskSlice(source[i]), next: i + 1, spaceOrComment: false };
+}
+
+function maskSwift(source, maskStrings) {
+  const state = { out: '', spaceOrComment: true, stack: [{ kind: 'code', parenDepth: 0 }] };
+  const maskSlice = (slice) => (maskStrings ? slice.replace(/[^\n]/g, ' ') : slice);
   let i = 0;
 
   while (i < source.length) {
-    const pair = source.slice(i, i + 2);
-    let token;
-    if (pair === '//') {
-      token = readLineComment(source, i);
-    } else if (pair === '/*') {
-      token = readBlockComment(source, i);
-    } else if (source.slice(i, i + 3) === '"""') {
-      token = readMultilineString(source, i);
-    } else if (source[i] === '"') {
-      token = readQuotedString(source, i);
-    } else {
-      result += source[i];
-      i += 1;
-      continue;
-    }
-    result += token.text;
-    i = token.nextIndex;
+    const top = state.stack[state.stack.length - 1];
+    const step =
+      top.kind === 'code'
+        ? stepCodeState(state, source, i, maskSlice)
+        : stepStringState(state, source, i, maskSlice);
+    state.out += step.out;
+    state.spaceOrComment = step.spaceOrComment;
+    i = step.next;
   }
 
-  return result;
+  return state.out;
 }
 
 function lineNumberAt(text, index) {
@@ -159,15 +273,89 @@ function lineNumberAt(text, index) {
   return line;
 }
 
+function findBalancedParenEnd(text, openIndex) {
+  let depth = 0;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function extractTopLevelArgLabels(argsText) {
+  const labels = [];
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let start = 0;
+
+  const pushArg = (end) => {
+    const arg = argsText.slice(start, end).trim();
+    const labelMatch = /^([A-Za-z_]\w*)\s*:/.exec(arg);
+    if (labelMatch) {
+      labels.push(labelMatch[1]);
+    }
+  };
+
+  for (let i = 0; i < argsText.length; i += 1) {
+    const ch = argsText[i];
+    if (ch === '(') paren += 1;
+    else if (ch === ')') paren -= 1;
+    else if (ch === '[') bracket += 1;
+    else if (ch === ']') bracket -= 1;
+    else if (ch === '{') brace += 1;
+    else if (ch === '}') brace -= 1;
+    else if (ch === ',' && paren === 0 && bracket === 0 && brace === 0) {
+      pushArg(i);
+      start = i + 1;
+    }
+  }
+  pushArg(argsText.length);
+  return labels;
+}
+
+function findKvcViolations(codeOnly, lines, fileName) {
+  const violations = [];
+  const callRe = /\b(setValue|value)\s*\(/g;
+  for (const match of codeOnly.matchAll(callRe)) {
+    const methodName = match[1];
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findBalancedParenEnd(codeOnly, openIdx);
+    if (closeIdx === -1) {
+      continue;
+    }
+    const labels = extractTopLevelArgLabels(codeOnly.slice(openIdx + 1, closeIdx));
+    const hasKvcLabel = labels.includes('forKey') || labels.includes('forKeyPath');
+    if (!hasKvcLabel) {
+      continue;
+    }
+    const lineNumber = lineNumberAt(codeOnly, match.index ?? 0);
+    violations.push({
+      file: fileName,
+      line: lineNumber,
+      rule: methodName === 'setValue' ? 'kvcSetValueForKey' : 'kvcValueForKey',
+      text: (lines[lineNumber - 1] ?? '').trim(),
+    });
+  }
+  return violations;
+}
+
 export function scanSwiftSource(source, fileName) {
-  const cleaned = stripSwiftComments(source);
+  const codeOnly = maskSwift(source, true);
   const lines = source.split(/\r?\n/);
   const violations = [];
 
   for (const rule of FORBIDDEN_RULES) {
     const regex = new RegExp(rule.pattern.source, rule.pattern.flags);
-    for (const match of cleaned.matchAll(regex)) {
-      const lineNumber = lineNumberAt(cleaned, match.index ?? 0);
+    for (const match of codeOnly.matchAll(regex)) {
+      const lineNumber = lineNumberAt(codeOnly, match.index ?? 0);
       violations.push({
         file: fileName,
         line: lineNumber,
@@ -177,10 +365,12 @@ export function scanSwiftSource(source, fileName) {
     }
   }
 
+  violations.push(...findKvcViolations(codeOnly, lines, fileName));
+
   if (path.basename(fileName) !== OBJC_BRIDGE_FILE) {
     const regex = new RegExp(CALL_ASYNC_JS.source, CALL_ASYNC_JS.flags);
-    for (const match of cleaned.matchAll(regex)) {
-      const lineNumber = lineNumberAt(cleaned, match.index ?? 0);
+    for (const match of codeOnly.matchAll(regex)) {
+      const lineNumber = lineNumberAt(codeOnly, match.index ?? 0);
       violations.push({
         file: fileName,
         line: lineNumber,
@@ -190,7 +380,7 @@ export function scanSwiftSource(source, fileName) {
     }
   }
 
-  return violations;
+  return violations.sort((a, b) => a.line - b.line);
 }
 
 function walkSwiftFiles(dir) {
@@ -206,21 +396,93 @@ function walkSwiftFiles(dir) {
   return out.sort((a, b) => a.localeCompare(b));
 }
 
-function verifyDefaultExclusions(rootDir) {
-  const pkg = fs.readFileSync(path.join(rootDir, 'Package.swift'), 'utf8');
-  const podspec = fs.readFileSync(path.join(rootDir, 'CapgoCapacitorUpdater.podspec'), 'utf8');
-  const errors = [];
-
-  for (const file of DEFAULT_EXCLUDED_FILES) {
-    if (!pkg.includes(`"${file}"`)) {
-      errors.push(`Package.swift must exclude ${file} by default`);
+function stripRubyComments(source) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += source[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
     }
-    if (!podspec.includes(`ios/Sources/CapacitorUpdaterPlugin/${file}`)) {
-      errors.push(`CapgoCapacitorUpdater.podspec must exclude ${file} by default`);
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < source.length && source[i] !== '\n') {
+        i += 1;
+      }
+      if (i < source.length) {
+        out += '\n';
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractArrayStrings(blockText, fieldPattern) {
+  const match = fieldPattern.exec(blockText);
+  if (!match) {
+    return null;
+  }
+  const entries = new Set();
+  for (const strMatch of match[1].matchAll(/['"]([^'"]+)['"]/g)) {
+    entries.add(strMatch[1]);
+  }
+  return entries;
+}
+
+function extractPackagePluginTarget(pkgNoComments) {
+  const targetMatch = /\.target\s*\(\s*name:\s*"CapacitorUpdaterPlugin"([\s\S]*?)(?:\.testTarget\s*\(|swiftLanguageVersions:)/m.exec(
+    pkgNoComments,
+  );
+  return targetMatch ? targetMatch[1] : null;
+}
+
+export function verifyDefaultExclusionsContent(pkgContent, podspecContent) {
+  const errors = [];
+  const pkgNoComments = maskSwift(pkgContent, false);
+  const pluginTarget = extractPackagePluginTarget(pkgNoComments);
+  const pkgExcludes = pluginTarget ? extractArrayStrings(pluginTarget, /\bexclude\s*:\s*\[([\s\S]*?)\]/) : null;
+  if (!pkgExcludes) {
+    errors.push('Package.swift must declare exclude: [...] on the CapacitorUpdaterPlugin target');
+  } else {
+    for (const file of DEFAULT_EXCLUDED_FILES) {
+      if (!pkgExcludes.has(file)) {
+        errors.push(`Package.swift must exclude ${file} by default`);
+      }
+    }
+  }
+
+  const podNoComments = stripRubyComments(podspecContent);
+  const podExcludes = extractArrayStrings(podNoComments, /\bs\.exclude_files\s*=\s*\[([\s\S]*?)\]/);
+  if (!podExcludes) {
+    errors.push('CapgoCapacitorUpdater.podspec must declare s.exclude_files = [...]');
+  } else {
+    for (const file of DEFAULT_EXCLUDED_FILES) {
+      if (!podExcludes.has(`ios/Sources/CapacitorUpdaterPlugin/${file}`)) {
+        errors.push(`CapgoCapacitorUpdater.podspec must exclude ${file} by default`);
+      }
     }
   }
 
   return errors;
+}
+
+function verifyDefaultExclusions(rootDir) {
+  const pkg = fs.readFileSync(path.join(rootDir, 'Package.swift'), 'utf8');
+  const podspec = fs.readFileSync(path.join(rootDir, 'CapgoCapacitorUpdater.podspec'), 'utf8');
+  return verifyDefaultExclusionsContent(pkg, podspec);
 }
 
 function runSelfTest() {
@@ -228,7 +490,9 @@ function runSelfTest() {
     // dlopen("x")
     /* NSClassFromString("Y")
        /* nested Mirror(reflecting: self) */ */
+    let doc = "dlopen(nil, 0) Mirror(reflecting: self) obj.setValue(x, forKey: y)"
     request.setValue("application/json", forHTTPHeaderField: "Accept")
+    slider.setValue(defaults.float(forKey: "volume"), animated: true)
     let x = 1
   `;
   assert.deepEqual(scanSwiftSource(clean, 'Clean.swift'), []);
@@ -239,7 +503,11 @@ function runSelfTest() {
     let c = WKUserScript(source: "", injectionTime: .atDocumentStart, forMainFrameOnly: true)
     webView.evaluateJavaScript("1")
     obj.setValue("v", forKey: "k")
+    obj.setValue(String(1), forKey: "count")
+    obj.setValue(v, forKeyPath: "a.b")
     let d = obj.value(forKey: "k")
+    let e = obj.value(forKeyPath: "a.b")
+    let interp = "x \\(NSClassFromString("Y"))"
     webView.__callAsyncJavaScript("1", arguments: [:], inFrame: nil, in: .page, completionHandler: nil)
   `;
   const rules = scanSwiftSource(flagged, 'Bad.swift').map((v) => v.rule);
@@ -249,12 +517,29 @@ function runSelfTest() {
     'WKUserScript',
     'evaluateJavaScript',
     'kvcSetValueForKey',
+    'kvcSetValueForKey',
+    'kvcSetValueForKey',
     'kvcValueForKey',
+    'kvcValueForKey',
+    'NSClassFromString',
     '__callAsyncJavaScript-outside-bridge',
   ]);
 
   const bridgeAllowed = `webView.__callAsyncJavaScript("1", arguments: [:], inFrame: nil, in: .page, completionHandler: nil)`;
   assert.deepEqual(scanSwiftSource(bridgeAllowed, OBJC_BRIDGE_FILE), []);
+
+  const bogusPkg = `
+    // "AES.swift" "CapgoRawRsa.swift" "PreviewSession.swift" "RSA.swift" "ShakeMenu.swift" "WKWebView+CapgoObjcBridge.swift"
+    .target(name: "CapacitorUpdaterPlugin", exclude: ["Info.plist"])
+    .testTarget(name: "CapacitorUpdaterPluginTests")
+  `;
+  const bogusPod = `
+    # 'ios/Sources/CapacitorUpdaterPlugin/AES.swift'
+    s.exclude_files = ['ios/Sources/CapacitorUpdaterPlugin/RSA.swift']
+  `;
+  const bogusErrors = verifyDefaultExclusionsContent(bogusPkg, bogusPod);
+  assert.ok(bogusErrors.some((err) => err.includes('Package.swift must exclude AES.swift')));
+  assert.ok(bogusErrors.some((err) => err.includes('CapgoCapacitorUpdater.podspec must exclude AES.swift')));
 
   console.log('[appstore-2.5.2] Self-test passed.');
 }

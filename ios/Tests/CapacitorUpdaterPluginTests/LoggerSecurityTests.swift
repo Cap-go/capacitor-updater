@@ -146,8 +146,40 @@ final class LoggerSecurityTests: XCTestCase {
         }
     }
 
+    func testPreListenerLogBufferingFlushesInOrderAndCapsAtLimit() {
+        let logger = Logger(withTag: "CapgoUpdater")
+        var captured: [(level: String, message: String)] = []
+        logger.setJSLogListenerReady(false)
+        logger.setJSLogHandler { level, message in
+            captured.append((level, message))
+        }
+
+        let total = Logger.maxBufferedJSLogs + 5
+        for idx in 0..<total {
+            logger.log(atLevel: .info, message: "msg-\(idx)")
+        }
+        XCTAssertTrue(captured.isEmpty, "Logs emitted before listener ready must stay buffered")
+
+        logger.flushBufferedJSLogsAndMarkReady()
+        XCTAssertEqual(captured.count, Logger.maxBufferedJSLogs)
+        XCTAssertEqual(captured.first?.message, "🟢 CapgoUpdater : msg-5")
+        XCTAssertEqual(captured.last?.message, "🟢 CapgoUpdater : msg-\(total - 1)")
+
+        logger.log(atLevel: .warn, message: "live")
+        XCTAssertEqual(captured.count, Logger.maxBufferedJSLogs + 1)
+        XCTAssertEqual(captured.last?.level, "warn")
+    }
+
     private func assertRoundTripJSONEvent(level: String, message: String) throws {
         let json = try XCTUnwrap(Logger.encodeJSLogEventJSON(level: level, message: message))
+        XCTAssertFalse(json.contains("\u{2028}"))
+        XCTAssertFalse(json.contains("\u{2029}"))
+        if message.contains("\u{2028}") {
+            XCTAssertTrue(json.contains("\\u2028"))
+        }
+        if message.contains("\u{2029}") {
+            XCTAssertTrue(json.contains("\\u2029"))
+        }
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let detail = try XCTUnwrap(object["detail"] as? [String: String])
         XCTAssertEqual(level, detail["level"])

@@ -12,6 +12,19 @@ if (isBrowser) {
   const win = window as typeof window & {
     __capgoHistoryPatched?: boolean;
     __capgoKeepUrlPathAfterReload?: boolean;
+    __capgoKeepUrlPathNativeSubscribed?: boolean;
+    Capacitor?: {
+      isNativePlatform?: () => boolean;
+      getPlatform?: () => string;
+      Plugins?: {
+        CapacitorUpdater?: {
+          addListener?: (
+            eventName: string,
+            callback: (payload: { enabled?: boolean }) => void,
+          ) => Promise<unknown> | unknown;
+        };
+      };
+    };
   };
 
   if (!win.__capgoHistoryPatched) {
@@ -330,10 +343,7 @@ if (isBrowser) {
       }
     };
 
-    window.addEventListener('CapacitorUpdaterKeepUrlPathAfterReload', (event) => {
-      const evt = event as CustomEvent<{ enabled?: boolean }>;
-      const enabled = evt?.detail?.enabled;
-      const nextEnabled = typeof enabled === 'boolean' ? enabled : true;
+    const applyKeepUrlPathFlag = (nextEnabled: boolean) => {
       try {
         if (nextEnabled) {
           window.localStorage.setItem(KEEP_FLAG_KEY, '1');
@@ -349,9 +359,68 @@ if (isBrowser) {
         delete win.__capgoKeepUrlPathAfterReload;
       }
       setFeatureActive(nextEnabled);
+    };
+
+    const subscribeNativeKeepUrlPathSync = () => {
+      const MAX_RETRIES = 20;
+      const RETRY_MS = 100;
+      let retries = 0;
+
+      const trySubscribe = (): boolean => {
+        if (win.__capgoKeepUrlPathNativeSubscribed) {
+          return true;
+        }
+        const cap = win.Capacitor;
+        if (cap?.isNativePlatform?.() !== true || cap?.getPlatform?.() !== 'ios') {
+          return false;
+        }
+        const plugin = cap.Plugins?.CapacitorUpdater;
+        if (!plugin || typeof plugin.addListener !== 'function') {
+          return false;
+        }
+        win.__capgoKeepUrlPathNativeSubscribed = true;
+        try {
+          const result = plugin.addListener('__capgoKeepUrlPathAfterReload', (payload) => {
+            if (payload && typeof payload.enabled === 'boolean') {
+              applyKeepUrlPathFlag(payload.enabled);
+            }
+          });
+          if (result && typeof (result as Promise<unknown>).catch === 'function') {
+            (result as Promise<unknown>).catch(() => undefined);
+          }
+        } catch {
+          win.__capgoKeepUrlPathNativeSubscribed = false;
+          return false;
+        }
+        return true;
+      };
+
+      const scheduleRetry = () => {
+        if (trySubscribe() || retries >= MAX_RETRIES) {
+          return;
+        }
+        retries += 1;
+        setTimeout(scheduleRetry, RETRY_MS);
+      };
+
+      if (!trySubscribe()) {
+        if (typeof document.addEventListener === 'function') {
+          document.addEventListener('deviceready', () => {
+            trySubscribe();
+          });
+        }
+        scheduleRetry();
+      }
+    };
+
+    window.addEventListener('CapacitorUpdaterKeepUrlPathAfterReload', (event) => {
+      const evt = event as CustomEvent<{ enabled?: boolean }>;
+      const enabled = evt?.detail?.enabled;
+      applyKeepUrlPathFlag(typeof enabled === 'boolean' ? enabled : true);
     });
 
     setFeatureActive(isFeatureConfigured());
+    subscribeNativeKeepUrlPathSync();
   }
 }
 

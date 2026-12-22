@@ -7,6 +7,73 @@
 import Foundation
 import Capacitor
 import UIKit
+import WebKit
+
+private final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
+    weak var target: WebViewDelegationHandler?
+    var onDidCommit: ((WKNavigation?) -> Void)?
+    var onDidFail: ((WKNavigation?) -> Void)?
+
+    init(
+        target: WebViewDelegationHandler,
+        onDidCommit: @escaping (WKNavigation?) -> Void,
+        onDidFail: @escaping (WKNavigation?) -> Void
+    ) {
+        self.target = target
+        self.onDidCommit = onDidCommit
+        self.onDidFail = onDidFail
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        target?.webView(webView, didStartProvisionalNavigation: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        onDidCommit?(navigation)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if let target {
+            target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        target?.webView(webView, didFinish: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        onDidFail?(navigation)
+        target?.webView(webView, didFail: navigation, withError: error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        onDidFail?(navigation)
+        target?.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        target?.webViewWebContentProcessDidTerminate(webView)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if let target {
+            target.webView(webView, didReceive: challenge, completionHandler: completionHandler)
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
 
 /**
  * Please read the Capacitor iOS Plugin Development Guide
@@ -127,6 +194,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         #endif
         backgroundWork?.cancel()
         backgroundWork = nil
+        if let proxy = navigationCommitProxy {
+            let target = proxy.target
+            let capturedWebView = self.webView
+            if Thread.isMainThread {
+                if capturedWebView?.navigationDelegate === proxy {
+                    capturedWebView?.navigationDelegate = target
+                }
+            } else {
+                DispatchQueue.main.async {
+                    if capturedWebView?.navigationDelegate === proxy {
+                        capturedWebView?.navigationDelegate = target
+                    }
+                }
+            }
+            navigationCommitProxy = nil
+        }
         endBackGroundTask()
         implementation.shutdown()
     }
@@ -140,6 +223,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let updateCheckErrorAction = "update_check_error"
     // Single listener that receives every plugin event as { type, data }.
     static let updaterEvent = "updaterEvent"
+    static let keepUrlPathInternalEvent = "__capgoKeepUrlPathAfterReload"
+    static let jsLogInternalEvent = "__capgoJSLog"
     // Config key removed in 9.0.0. Still read once at load to warn apps that kept it.
     static let removedDirectUpdateConfigKey = "directUpdate"
     static let autoUpdateModeOff = "off"
@@ -441,6 +526,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let readyGuardLock = NSLock()
     private var readyGuardArmed = false
     private var readyGeneration = 0
+    private var readyNavigationTracked = false
+    private var readyNavigationCommitted = false
+    private weak var pendingReloadNavigation: WKNavigation?
+    private var navigationCommitProxy: CapgoNavigationCommitProxy?
     private var reloadStartedAtWallMs: Double = 0
     private var reloadStartedAtMonoMs: Double = 0
     private var lastAcceptedPageToken: String?
@@ -455,15 +544,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// unless the app opts out) and starts the updater.
     override public func load() {
         let disableJSLogging = getConfig().getBoolean("disableJSLogging", false)
-        // Forward native logs to JavaScript console via Capacitor window event instead of evaluateJavaScript.
+        // Forward native logs to JavaScript console via plugin listener (with bounded pre-listener buffering).
         if !disableJSLogging {
+            logger.setJSLogListenerReady(false)
             logger.setJSLogHandler { [weak self] level, message in
-                guard let json = Logger.encodeJSLogEventJSON(level: level, message: message) else {
-                    return
-                }
-                DispatchQueue.main.async {
-                    self?.bridge?.triggerWindowJSEvent(eventName: "CapacitorUpdaterLog", data: json)
-                }
+                self?.notifyInternalListenersOnMain(Self.jsLogInternalEvent, data: ["level": level, "message": message])
             }
         } else {
             logger.setJSLogHandler(nil)
@@ -579,6 +664,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         nativeUpdatePromptCoordinator = NativeUpdatePromptCoordinator(plugin: self)
         periodCheckDelay = Self.normalizedPeriodCheckDelaySeconds(getConfig().getInt("periodCheckDelay", 0))
 
+        // Install logger before setPublicKey so stripped builds log the warning without nil IUO dereference.
+        implementation.setLogger(logger)
+        CryptoCipher.setLogger(logger)
+
         implementation.setPublicKey(Self.normalizedConfiguredPublicKey(getConfig().getString("publicKey")))
         implementation.notifyDownloadRaw = { [weak self] id, percent, ignoreMultipleOfTen, bundle in
             self?.notifyDownload(
@@ -592,10 +681,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self?.notifyListenersOnMain(eventName, data: data)
         }
         implementation.pluginVersion = self.pluginVersion
-
-        // Set logger for shared classes
-        implementation.setLogger(logger)
-        CryptoCipher.setLogger(logger)
 
         // Log public key prefix if encryption is enabled
         if let keyId = implementation.getKeyId(), !keyId.isEmpty {
@@ -805,9 +890,40 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         #endif
     }
 
+    private func notifyInternalListenersOnMain(_ eventName: String, data: [String: Any]) {
+        let notify = {
+            self.notifyListeners(eventName, data: data, retainUntilConsumed: false)
+        }
+        if Thread.isMainThread {
+            notify()
+        } else {
+            DispatchQueue.main.async {
+                notify()
+            }
+        }
+    }
+
+    @objc override public func addListener(_ call: CAPPluginCall) {
+        super.addListener(call)
+        guard let eventName = call.getString("eventName") else {
+            return
+        }
+        if eventName == Self.keepUrlPathInternalEvent {
+            let enabled = self.keepUrlPathAfterReload
+            DispatchQueue.main.async { [weak self] in
+                self?.notifyInternalListenersOnMain(Self.keepUrlPathInternalEvent, data: ["enabled": enabled])
+            }
+        } else if eventName == Self.jsLogInternalEvent {
+            DispatchQueue.main.async { [weak self] in
+                self?.logger.flushBufferedJSLogsAndMarkReady()
+            }
+        }
+    }
+
     private func syncKeepUrlPathFlag(enabled: Bool) {
         let data = enabled ? "{\"detail\":{\"enabled\":true}}" : "{\"detail\":{\"enabled\":false}}"
         DispatchQueue.main.async { [weak self] in
+            self?.notifyInternalListenersOnMain(Self.keepUrlPathInternalEvent, data: ["enabled": enabled])
             self?.bridge?.triggerWindowJSEvent(eventName: "CapacitorUpdaterKeepUrlPathAfterReload", data: data)
         }
     }
@@ -2335,13 +2451,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         loadRequest(URLRequest(url: serverURL))
     }
 
-    private func reloadServerBasePathAtomically(path: String, capBridge: CAPBridgeProtocol) {
+    private func reloadServerBasePathAtomically(path: String, capBridge: CAPBridgeProtocol) -> WKNavigation? {
+        var navigation: WKNavigation?
         Self.reloadServerBasePathAtomically(
             path: path,
             serverURL: capBridge.config.serverURL,
             setServerBasePath: { capBridge.setServerBasePath($0) },
-            loadRequest: { _ = capBridge.webView?.load($0) }
+            loadRequest: { navigation = capBridge.webView?.load($0) }
         )
+        return navigation
     }
 
     private func applyCurrentBundleToBridge(_ bridge: CAPBridgeProtocol) -> Bool {
@@ -2357,7 +2475,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.logger.error("Cannot get capBridge")
             return false
         }
-        self.armReadyGuard(capBridge: capBridge)
+        let navigationTracked = self.installNavigationCommitProxyIfNeeded(webView: vc.webView)
+        self.logger.setJSLogListenerReady(false)
+        self.armReadyGuard(navigationTracked: navigationTracked)
+        let pendingNavigation: WKNavigation?
         if self.keepUrlPathAfterReload {
             if let currentURL = vc.webView?.url {
                 capBridge.setServerBasePath(dest.path)
@@ -2366,18 +2487,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 urlComponents.query = currentURL.query
                 urlComponents.fragment = currentURL.fragment
                 if let finalUrl = urlComponents.url {
-                    _ = vc.webView?.load(URLRequest(url: finalUrl))
+                    pendingNavigation = vc.webView?.load(URLRequest(url: finalUrl))
                 } else {
                     self.logger.error("Unable to build final URL when keeping path after reload; falling back to base path")
-                    self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
+                    pendingNavigation = self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
                 }
             } else {
                 self.logger.error("vc.webView?.url is null? Falling back to base path reload.")
-                self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
+                pendingNavigation = self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
             }
         } else {
-            self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
+            pendingNavigation = self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
         }
+        self.recordPendingReloadNavigation(pendingNavigation)
         return true
     }
 
@@ -3715,6 +3837,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         var nowWallMs: Double = Date().timeIntervalSince1970 * 1000
         var nowMonoMs: Double = ProcessInfo.processInfo.systemUptime * 1000
         var stalePageTokens: Set<String> = []
+        var navigationTracked: Bool = false
+        var navigationCommitted: Bool = false
     }
 
     static func shouldAcceptReadyCall(
@@ -3728,6 +3852,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         if let reportedGeneration {
             return reportedGeneration == expectedGeneration
+        }
+        // When tracking WKNavigation commits, never let the outgoing page confirm the new bundle
+        // before the replacement document has actually committed (prevents premature commit & wall-clock bypass).
+        if context.navigationTracked && !context.navigationCommitted {
+            return false
         }
         if context.stalePage {
             return false
@@ -3745,14 +3874,71 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if let pageToken = context.pageToken, !pageToken.isEmpty {
             return true
         }
-        return false
+        // Backward-compatibility: once the replacement WKNavigation commits, allow earlier-v9 OTA bundles
+        // that call notifyAppReady() without pageToken/loadGeneration to confirm readiness.
+        return context.navigationTracked && context.navigationCommitted
     }
 
-    private func armReadyGuard(capBridge: CAPBridgeProtocol) {
+    private func installNavigationCommitProxyIfNeeded(webView: WKWebView?) -> Bool {
+        guard let webView else {
+            return false
+        }
+        if let proxy = navigationCommitProxy, webView.navigationDelegate === proxy {
+            return true
+        }
+        guard let delegationHandler = webView.navigationDelegate as? WebViewDelegationHandler else {
+            return false
+        }
+        let proxy = CapgoNavigationCommitProxy(
+            target: delegationHandler,
+            onDidCommit: { [weak self] navigation in
+                self?.handleNavigationCommitted(navigation)
+            },
+            onDidFail: { [weak self] navigation in
+                self?.handleNavigationFailed(navigation)
+            }
+        )
+        self.navigationCommitProxy = proxy
+        webView.navigationDelegate = proxy
+        return true
+    }
+
+    private func handleNavigationCommitted(_ navigation: WKNavigation?) {
+        readyGuardLock.lock()
+        if readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted,
+           let expectedNav = pendingReloadNavigation,
+           let navigation,
+           navigation === expectedNav {
+            readyNavigationCommitted = true
+            pendingReloadNavigation = nil
+        }
+        readyGuardLock.unlock()
+    }
+
+    private func handleNavigationFailed(_ navigation: WKNavigation?) {
+        readyGuardLock.lock()
+        if let expectedNav = pendingReloadNavigation,
+           let navigation,
+           navigation === expectedNav {
+            pendingReloadNavigation = nil
+        }
+        readyGuardLock.unlock()
+    }
+
+    private func recordPendingReloadNavigation(_ navigation: WKNavigation?) {
+        readyGuardLock.lock()
+        pendingReloadNavigation = navigation
+        readyGuardLock.unlock()
+    }
+
+    private func armReadyGuard(navigationTracked: Bool) {
         readyGuardLock.lock()
         let generation = self.readyGeneration + 1
         self.readyGeneration = generation
         self.readyGuardArmed = true
+        self.readyNavigationTracked = navigationTracked
+        self.readyNavigationCommitted = false
+        self.pendingReloadNavigation = nil
         self.reloadStartedAtWallMs = Date().timeIntervalSince1970 * 1000
         self.reloadStartedAtMonoMs = ProcessInfo.processInfo.systemUptime * 1000
         if let previousToken = self.lastAcceptedPageToken, !previousToken.isEmpty {
@@ -3762,10 +3948,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.stalePageTokens.insert(previousToken)
         }
         readyGuardLock.unlock()
-        capBridge.triggerWindowJSEvent(
-            eventName: "CapacitorUpdaterReloading",
-            data: "{\"detail\":{\"generation\":\(generation)}}"
-        )
     }
 
     private func reportedReadyGeneration(_ call: CAPPluginCall) -> Int? {
@@ -3803,6 +3985,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let wallMs = self.reloadStartedAtWallMs
         let monoMs = self.reloadStartedAtMonoMs
         let staleTokens = self.stalePageTokens
+        let navigationTracked = self.readyNavigationTracked
+        let navigationCommitted = self.readyNavigationCommitted
         let context = ReadyCallContext(
             pageToken: pageToken,
             stalePage: stalePage,
@@ -3811,7 +3995,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             reloadStartedAtMonoMs: monoMs,
             nowWallMs: nowWallMs,
             nowMonoMs: nowMonoMs,
-            stalePageTokens: staleTokens
+            stalePageTokens: staleTokens,
+            navigationTracked: navigationTracked,
+            navigationCommitted: navigationCommitted
         )
         let accepted = CapacitorUpdaterPlugin.shouldAcceptReadyCall(
             guardArmed: armed,

@@ -235,17 +235,11 @@ public struct ManifestEntry: Codable {
 
 extension ManifestEntry {
     func toDict() -> [String: Any] {
-        var dict: [String: Any] = [:]
-        if let file_name {
-            dict["file_name"] = file_name
-        }
-        if let file_hash {
-            dict["file_hash"] = file_hash
-        }
-        if let download_url {
-            dict["download_url"] = download_url
-        }
-        return dict
+        return [
+            "file_name": file_name as Any,
+            "file_hash": file_hash as Any,
+            "download_url": download_url as Any
+        ]
     }
 }
 

@@ -4,6 +4,7 @@ import os.log
 
 public class Logger {
     static let maxWebViewLogPayloadChars = 4096
+    static let maxBufferedJSLogs = 200
 
     public enum LogLevel: Int {
         case silent = 0
@@ -163,11 +164,38 @@ public class Logger {
         }
     }
     private var storedJSLogHandler: ((_ level: String, _ message: String) -> Void)?
+    private var jsLogListenerReady = true
+    private var pendingJSLogs: [(level: String, message: String)] = []
 
     public func setJSLogHandler(_ handler: ((_ level: String, _ message: String) -> Void)?) {
         stateLock.lock()
         storedJSLogHandler = handler
+        if handler == nil {
+            pendingJSLogs.removeAll()
+        }
         stateLock.unlock()
+    }
+
+    public func setJSLogListenerReady(_ ready: Bool) {
+        stateLock.lock()
+        jsLogListenerReady = ready
+        stateLock.unlock()
+    }
+
+    public func flushBufferedJSLogsAndMarkReady() {
+        stateLock.lock()
+        jsLogListenerReady = true
+        let handler = storedJSLogHandler
+        let drained = pendingJSLogs
+        pendingJSLogs.removeAll()
+        stateLock.unlock()
+
+        guard let handler else {
+            return
+        }
+        for entry in drained {
+            handler(entry.level, entry.message)
+        }
     }
 
     public init(
@@ -241,7 +269,7 @@ public class Logger {
         let label = _labels[level]
         let currentTag = _tag
         let currentUseSyslog = storedUseSyslog
-        let currentJSLogHandler = storedJSLogHandler
+        let hasJSLogHandler = storedJSLogHandler != nil
         stateLock.unlock()
 
         guard allowed, let label else {
@@ -249,10 +277,24 @@ public class Logger {
         }
 
         print(atLevel: level, label: label, tag: currentTag, message: message, useSyslog: currentUseSyslog)
-        if let handler = currentJSLogHandler,
-           let entry = buildWebViewLogEntry(level: level, label: label, tag: currentTag, message: message) {
-            handler(entry.level, entry.message)
+        guard hasJSLogHandler,
+              let entry = buildWebViewLogEntry(level: level, label: label, tag: currentTag, message: message) else {
+            return
         }
+        var handlerToInvoke: ((_ level: String, _ message: String) -> Void)?
+        stateLock.lock()
+        if let handler = storedJSLogHandler {
+            if jsLogListenerReady {
+                handlerToInvoke = handler
+            } else {
+                pendingJSLogs.append((level: entry.level, message: entry.message))
+                if pendingJSLogs.count > Self.maxBufferedJSLogs {
+                    pendingJSLogs.removeFirst(pendingJSLogs.count - Self.maxBufferedJSLogs)
+                }
+            }
+        }
+        stateLock.unlock()
+        handlerToInvoke?(entry.level, entry.message)
     }
 
     public func log(atLevel level: LogLevel, label: String?, tag: String, message: String) {

@@ -32,7 +32,61 @@ const MAX_REPORTS = 20;
 const MAX_FLUSH_RETRIES = 40;
 const FLUSH_RETRY_MS = 250;
 const HEARTBEAT_MS = 15000;
+const MAX_FIELD_CHARS = 2048;
+const MAX_STACK_CHARS = 4096;
 const SESSION_KEY = 'CapacitorUpdater.webViewSession';
+
+type NavTimingLike = {
+  domContentLoadedEventStart?: number;
+  domContentLoadedEventEnd?: number;
+  loadEventStart?: number;
+  loadEventEnd?: number;
+};
+
+type LegacyTimingLike = {
+  navigationStart?: number;
+};
+
+function truncateText(text: string, maxChars: number): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}...`;
+}
+
+function getNavigationStartMs(): number {
+  try {
+    if (typeof performance !== 'undefined') {
+      if (
+        typeof performance.timeOrigin === 'number' &&
+        Number.isFinite(performance.timeOrigin) &&
+        performance.timeOrigin > 0
+      ) {
+        return Math.round(performance.timeOrigin);
+      }
+      const legacy = (performance as Performance & { timing?: LegacyTimingLike }).timing;
+      if (
+        typeof legacy?.navigationStart === 'number' &&
+        Number.isFinite(legacy.navigationStart) &&
+        legacy.navigationStart > 0
+      ) {
+        return Math.round(legacy.navigationStart);
+      }
+    }
+  } catch {
+    // ignore timing errors
+  }
+  return Date.now();
+}
+
+function getNavigationTiming(): NavTimingLike | null {
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      const entry = performance.getEntriesByType('navigation')?.[0] as NavTimingLike | undefined;
+      return entry && typeof entry === 'object' ? entry : null;
+    }
+  } catch {
+    // ignore timing errors
+  }
+  return null;
+}
 
 function isNativeIos(win: CapWindow): boolean {
   const cap = win.Capacitor;
@@ -65,21 +119,15 @@ function asString(value: unknown): string {
       return 'null';
     }
     if (typeof value === 'string') {
-      return value;
-    }
-    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
-      return String(value);
-    }
-    if (typeof value === 'symbol') {
-      return value.toString();
+      return truncateText(value, MAX_FIELD_CHARS);
     }
     if (typeof value === 'object' && 'message' in value) {
       const msg = (value as { message?: unknown }).message;
       if (typeof msg === 'string') {
-        return msg;
+        return truncateText(msg, MAX_FIELD_CHARS);
       }
     }
-    return JSON.stringify(value) ?? '';
+    return truncateText(String(value), MAX_FIELD_CHARS);
   } catch {
     return '';
   }
@@ -89,7 +137,7 @@ function asStack(value: unknown): string {
   try {
     if (typeof value === 'object' && value !== null && 'stack' in value) {
       const stack = (value as { stack?: unknown }).stack;
-      return typeof stack === 'string' ? stack : '';
+      return typeof stack === 'string' ? truncateText(stack, MAX_STACK_CHARS) : '';
     }
     return '';
   } catch {
@@ -210,12 +258,25 @@ export function installWebViewStatsReporter(): void {
     }
   };
 
-  const pageDuration = (): string => {
-    const started = Number(win.__capgoWebViewSessionStartedAt || Date.now());
-    return String(Math.max(0, Date.now() - started));
+  const navigationStartMs = getNavigationStartMs();
+  const resolveDurationMs = (recordedMs?: number): string => {
+    if (typeof recordedMs === 'number' && Number.isFinite(recordedMs) && recordedMs > 0) {
+      return String(Math.max(0, Math.round(recordedMs)));
+    }
+    try {
+      if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+        const now = performance.now();
+        if (Number.isFinite(now)) {
+          return String(Math.max(0, Math.round(now)));
+        }
+      }
+    } catch {
+      // ignore timing errors
+    }
+    return String(Math.max(0, Date.now() - navigationStartMs));
   };
 
-  win.__capgoWebViewSessionStartedAt = String(Date.now());
+  win.__capgoWebViewSessionStartedAt = String(navigationStartMs);
   const previous = readSession();
   if (previous?.active) {
     send({
@@ -291,7 +352,7 @@ export function installWebViewStatsReporter(): void {
   );
 
   let domContentLoadedSent = false;
-  const sendDomContentLoaded = (): void => {
+  const sendDomContentLoaded = (recordedMs?: number): void => {
     if (domContentLoadedSent) {
       return;
     }
@@ -299,13 +360,13 @@ export function installWebViewStatsReporter(): void {
     send({
       type: 'webview_dom_content_loaded',
       message: 'WebView DOM content loaded',
-      duration_ms: pageDuration(),
-      page_started_at: String(win.__capgoWebViewSessionStartedAt),
+      duration_ms: resolveDurationMs(recordedMs),
+      page_started_at: String(navigationStartMs),
     });
   };
 
   let pageLoadedSent = false;
-  const sendPageLoaded = (): void => {
+  const sendPageLoaded = (recordedMs?: number): void => {
     if (pageLoadedSent) {
       return;
     }
@@ -313,21 +374,52 @@ export function installWebViewStatsReporter(): void {
     send({
       type: 'webview_page_loaded',
       message: 'WebView page loaded',
-      duration_ms: pageDuration(),
-      page_started_at: String(win.__capgoWebViewSessionStartedAt),
+      duration_ms: resolveDurationMs(recordedMs),
+      page_started_at: String(navigationStartMs),
     });
   };
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', sendDomContentLoaded, true);
+  const initialNav = getNavigationTiming();
+  const domAlreadyLoaded =
+    document.readyState === 'complete' ||
+    (typeof initialNav?.domContentLoadedEventStart === 'number' && initialNav.domContentLoadedEventStart > 0);
+  if (domAlreadyLoaded) {
+    sendDomContentLoaded(initialNav?.domContentLoadedEventEnd || initialNav?.domContentLoadedEventStart);
   } else {
-    sendDomContentLoaded();
+    document.addEventListener(
+      'DOMContentLoaded',
+      () => {
+        const nav = getNavigationTiming();
+        sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
+      },
+      true,
+    );
+    if (document.readyState === 'interactive') {
+      setTimeout(() => {
+        if (!domContentLoadedSent) {
+          const nav = getNavigationTiming();
+          if (
+            document.readyState === 'complete' ||
+            (typeof nav?.domContentLoadedEventStart === 'number' && nav.domContentLoadedEventStart > 0)
+          ) {
+            sendDomContentLoaded(nav?.domContentLoadedEventEnd || nav?.domContentLoadedEventStart);
+          }
+        }
+      }, 0);
+    }
   }
 
   if (document.readyState === 'complete') {
-    sendPageLoaded();
+    sendPageLoaded(initialNav?.loadEventEnd || initialNav?.loadEventStart);
   } else {
-    win.addEventListener('load', sendPageLoaded, true);
+    win.addEventListener(
+      'load',
+      () => {
+        const nav = getNavigationTiming();
+        sendPageLoaded(nav?.loadEventEnd || nav?.loadEventStart);
+      },
+      true,
+    );
   }
 
   document.addEventListener('deviceready', scheduleFlush, false);
