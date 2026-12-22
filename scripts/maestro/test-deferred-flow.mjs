@@ -91,7 +91,13 @@ assert.equal(recovery[relaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${APPLIED_P
 assert.equal(recovery[relaunch + 2]?.runFlow?.env?.CAPGO_MAESTRO_SUMMARY_WAIT_MS, '${output.remainingSummaryMs}');
 // Each case gets fresh Maestro globals and its own module cache.
 const fixture = fileURLToPath(new URL('test-applied-wait.mjs', import.meta.url));
-for (const args of [['120000', '2', '10000'], ['120000', 'Infinity', '30000'], ['8000', 'Infinity', '0']]) {
+// Budget, first fresh launch poll, first matching version poll, expected elapsed time.
+for (const args of [
+  ['120000', '2', '1', '10000'],
+  ['120000', '1', '2', '10000'],
+  ['120000', 'Infinity', '1', '30000'],
+  ['8000', 'Infinity', '1', '0'],
+]) {
   execFileSync(process.execPath, [fixture, ...args], { timeout: 5000 });
 }
 console.log('Deferred flow checks passed, including original, queued and active recovery states.');
