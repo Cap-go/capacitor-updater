@@ -205,6 +205,14 @@ try {
   const unsettled = await debugState('manual-manifest', '&settleReleaseOffersMs=400');
   assert.deepEqual([unsettled.releaseOffers, unsettled.unansweredUpdateChecks], [2, 1]);
   assert.ok(Date.now() - unsettledStarted >= 350, 'The settle wait holds the read while an offer is unexplained');
+  const previous = (await debugState('manual-manifest')).requestCounts.update;
+  const [relaunch] = await Promise.all([
+    debugState('manual-manifest', `&afterUpdate=${previous}`),
+    new Promise((resolve) => setTimeout(resolve, 200)).then(() =>
+      request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) }),
+    ),
+  ]);
+  assert.equal(relaunch.requestCounts.update, previous + 1, 'Cold launch waits for a new check from this scenario');
   const conditions = new Map([
     ['downloads.aborted >= 1', { bundleDownloads: { aborted: 1 } }],
     ['downloads.ranged >= 1', { bundleDownloads: { ranged: 1 } }],

@@ -394,6 +394,15 @@ async function handleControlState(requestUrl) {
     return scenario;
   }
 
+  // Let a cold launch reach the updater before XCTest queries the new process.
+  const after = requestUrl.searchParams.get('afterUpdate');
+  if (after !== null) {
+    const deadline = Date.now() + 7000;
+    while ((scenarioDebugState.get(scenario.id)?.requestCounts.update ?? 0) <= Number(after) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
   // settleReleaseOffersMs waits (bounded) until the device has reported every counted offer as unanswered,
   // because its update_check_error stats can arrive after the screen already shows the failed check.
   const settleMs = Math.min(Math.max(Number(requestUrl.searchParams.get('settleReleaseOffersMs')) || 0, 0), maxReleaseOfferSettleMs);

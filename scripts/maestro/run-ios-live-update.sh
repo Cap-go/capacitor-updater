@@ -351,6 +351,9 @@ PY
 }
 
 cleanup() {
+  if [[ -f "$IOS_MAESTRO_BIN_DIR/driver-started" ]]; then
+    run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
+  fi
   rm -rf "$IOS_MAESTRO_BIN_DIR"
 
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
@@ -384,6 +387,54 @@ except subprocess.TimeoutExpired:
     sys.exit(124)
 
 sys.exit(completed.returncode)
+PY
+  return $?
+}
+
+run_driver_with_timeout() {
+  local timeout_seconds="$1"
+  shift
+
+  python3 - "$timeout_seconds" "$@" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+
+# Record cancellation even during Popen, before the group ID is available.
+cancelled = 0
+
+
+def cancel(signum, _frame):
+    global cancelled
+    cancelled = signum
+
+
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, cancel)
+
+# A stalled simulator launch must not outlive its helper and race EXIT cleanup.
+process = subprocess.Popen(sys.argv[2:], start_new_session=True)
+deadline = time.monotonic() + int(sys.argv[1])
+while not cancelled:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
+    try:
+        process.wait(timeout=min(remaining, 0.1))
+        break
+    except subprocess.TimeoutExpired:
+        continue
+
+if cancelled or process.returncode is None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+    sys.exit(128 + cancelled if cancelled else 124)
+sys.exit(process.returncode)
 PY
   return $?
 }
@@ -717,6 +768,15 @@ run_flow() {
 
   mkdir -p "$flow_results_root"
   await_ios_bootstrap_driver || return 1
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
+    local driver_start=$SECONDS
+    run_driver_with_timeout "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" bash \
+      "$ROOT_DIR/scripts/maestro/start-ios-live-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
+      "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
+    MAESTRO_TIMEOUT_SECONDS=$((MAESTRO_TIMEOUT_SECONDS - (SECONDS - driver_start)))
+    (( MAESTRO_TIMEOUT_SECONDS > 0 )) || return 124
+    IOS_MAESTRO_ENV+=("USE_XCODE_TEST_RUNNER=1")
+  fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"

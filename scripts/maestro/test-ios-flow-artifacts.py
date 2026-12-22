@@ -1,3 +1,5 @@
+import io
+import zipfile
 import os
 import pathlib
 import signal
@@ -167,6 +169,70 @@ run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDIN
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stdout, '')
 
+    def run_driver_helper(self, command):
+        return self.run_shell(runner_function('run_driver_with_timeout') + '\nrun_driver_with_timeout ' + command)
+
+    def test_live_interrupt_stops_nested_launch(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                result = self.run_driver_helper(
+                    f"""5 bash -c '(sleep 1; echo late-launch) & echo starting; kill -{sig.name[3:]} "$PPID"; wait'"""
+                )
+                self.assertEqual(result.returncode, 128 + sig, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'starting')
+
+    def test_live_timeout_stops_nested_launch(self):
+        # A surviving child keeps the output pipe open and emits a late launch marker.
+        result = self.run_driver_helper("""1 bash -c '(echo starting; sleep 3; echo late-launch) & wait'
+""")
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'starting')
+
+    def test_prebuilt_live_driver(self):
+        runner = 'maestro-driver-iosUITests-Runner'
+        lib = self.root / '.maestro/lib'
+        lib.mkdir(parents=True)
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as bundle:
+            bundle.writestr(f'{runner}.app/Info.plist', 'fixture')
+        with zipfile.ZipFile(lib / 'maestro-ios-driver.jar', 'w') as jar:
+            jar.writestr(f'driver-iPhoneSimulator/Debug-iphonesimulator/{runner}.zip', archive.getvalue())
+        for name, body in {
+            'nc': 'exit "$FREE"',
+            'curl': 'echo "$*" >> "$HOME/calls"',
+            'xcrun': '''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
+if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
+        }.items():
+            tool = self.root / name
+            tool.write_text('#!/bin/sh\n' + body + '\n')
+            tool.chmod(0o755)
+        script = pathlib.Path(__file__).with_name('start-ios-live-driver.sh')
+        calls = self.root / 'calls'
+        prepared = self.root / 'prepared'
+        prepared.mkdir()
+        subprocess.run(['bash', str(script), '--extract', str(prepared)],
+                       env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin'},
+                       check=True, timeout=5)
+        self.assertFalse(calls.exists())
+        # Launch must use the already extracted app.
+        (lib / 'maestro-ios-driver.jar').unlink()
+        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0)]:
+            work = self.root / f'work-{free}-{launch}'
+            work.mkdir()
+            calls.write_text('')
+            result = subprocess.run(['bash', str(script), 'selected', str(work), str(prepared)],
+                                    env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
+                                         'FREE': free, 'LAUNCH': launch},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            log = calls.read_text()
+            if free == '0':
+                self.assertEqual(log, '')
+                continue
+            self.assertIn(f'simctl install selected {prepared}/{runner}.app', log)
+            self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'), 1)
+            self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
+
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
             ['bash', '-c', 'set -euo pipefail\n' + script],
@@ -174,6 +240,25 @@ run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDIN
                  'ARTIFACT_DIR': str(self.artifacts), 'TEST_END': ending},
             capture_output=True, text=True, timeout=10,
         )
+
+    def test_live_driver_exhausting_flow_budget_cannot_start_a_second_attempt(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            + r"""
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+MAESTRO_DRIVER_STARTUP_TIMEOUT=9000
+run_driver_with_timeout() {
+  echo "$1 $2 $4 $5 $6"
+  SECONDS=$((SECONDS + MAESTRO_TIMEOUT_SECONDS))
+}
+run_flow live fake-flow
+"""
+        )
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(result.stdout.strip(), '9 bash fake-device /private-bin /prepared')
+        self.assertEqual(list(self.results.rglob('attempt-*')), [])
 
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
