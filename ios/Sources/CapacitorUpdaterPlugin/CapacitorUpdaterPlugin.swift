@@ -31,10 +31,36 @@ final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
         target?.webView(webView, didStartProvisionalNavigation: navigation)
     }
 
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        let delegate: WKNavigationDelegate? = target
-        delegate?.webView?(webView, didCommit: navigation)
+    func resolveNavigationPolicy(
+        hasRequestURL: Bool,
+        forward: (WebViewDelegationHandler, @escaping (WKNavigationActionPolicy) -> Void) -> Void,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let target, hasRequestURL else {
+            decisionHandler(.cancel)
+            return
+        }
+        forward(target, decisionHandler)
+    }
+
+    func handleDidCommit(_ navigation: WKNavigation?, forwardToTarget: (WKNavigationDelegate) -> Void) {
+        if let delegate: WKNavigationDelegate = target {
+            forwardToTarget(delegate)
+        }
         onDidCommit?(navigation)
+    }
+
+    func handleDidTerminate(forwardToTarget: (WebViewDelegationHandler) -> Void) {
+        onDidTerminate?()
+        if let target {
+            forwardToTarget(target)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        handleDidCommit(navigation) { delegate in
+            delegate.webView?(webView, didCommit: navigation)
+        }
     }
 
     func webView(
@@ -42,11 +68,13 @@ final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        guard let target, navigationAction.request.url != nil else {
-            decisionHandler(.cancel)
-            return
-        }
-        target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
+        resolveNavigationPolicy(
+            hasRequestURL: navigationAction.request.url != nil,
+            forward: { target, handler in
+                target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: handler)
+            },
+            decisionHandler: decisionHandler
+        )
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -64,8 +92,9 @@ final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        onDidTerminate?()
-        target?.webViewWebContentProcessDidTerminate(webView)
+        handleDidTerminate { target in
+            target.webViewWebContentProcessDidTerminate(webView)
+        }
     }
 
     func webView(
@@ -553,7 +582,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var kvoIsLoadingObservation: NSKeyValueObservation?
     private var kvoEstimatedProgressObservation: NSKeyValueObservation?
     private weak var kvoObservedWebView: WKWebView?
-    private weak var pendingReloadNavigation: WKNavigation?
+    private weak var pendingReloadNavigation: AnyObject?
     private var navigationCommitProxy: CapgoNavigationCommitProxy?
     private var reloadStartedAtWallMs: Double = 0
     private var reloadStartedAtMonoMs: Double = 0
@@ -3936,6 +3965,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         kvoObservedWebView = nil
     }
 
+    static func canWrapNavigationDelegate(_ delegate: WKNavigationDelegate?) -> Bool {
+        guard let delegationHandler = delegate as? WebViewDelegationHandler else {
+            return false
+        }
+        return type(of: delegationHandler) == WebViewDelegationHandler.self
+    }
+
     func installNavigationCommitProxyIfNeeded(webView: WKWebView?) -> NavigationTrackingMode {
         guard let webView else {
             return .none
@@ -3944,8 +3980,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             invalidateKvoNavigationObservers()
             return .delegate
         }
-        if let delegationHandler = webView.navigationDelegate as? WebViewDelegationHandler,
-           type(of: delegationHandler) == WebViewDelegationHandler.self {
+        if Self.canWrapNavigationDelegate(webView.navigationDelegate),
+           let delegationHandler = webView.navigationDelegate as? WebViewDelegationHandler {
             invalidateKvoNavigationObservers()
             let proxy = CapgoNavigationCommitProxy(
                 target: delegationHandler,
@@ -3993,6 +4029,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func handleNavigationCommitted(_ navigation: WKNavigation?) {
+        handleNavigationCommittedToken(navigation)
+    }
+
+    func handleNavigationCommittedToken(_ navigation: AnyObject?) {
         readyGuardLock.lock()
         if readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted {
             if acceptNextCommitAfterTermination {
@@ -4047,7 +4087,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         readyGuardLock.unlock()
     }
 
-    private func recordPendingReloadNavigation(_ navigation: WKNavigation?) {
+    private func recordPendingReloadNavigation(_ navigation: AnyObject?) {
         readyGuardLock.lock()
         pendingReloadNavigation = navigation
         readyGuardLock.unlock()
@@ -5286,6 +5326,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func recordPendingReloadNavigationForTesting(_ navigation: WKNavigation?) {
+        recordPendingReloadNavigation(navigation)
+    }
+
+    func recordPendingReloadNavigationTokenForTesting(_ navigation: AnyObject?) {
         recordPendingReloadNavigation(navigation)
     }
 

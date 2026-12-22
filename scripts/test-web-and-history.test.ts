@@ -1553,8 +1553,12 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     const mutableState = { from: 'initial' };
     envMut.history.pushState(mutableState, '', '/c');
     mutableState.from = 'mutated';
+    envMut.history.pushState({ from: 'tail' }, '', '/d');
     listenerMut.getCallback()!({ enabled: true });
-    expect(envMut.browserStack).toEqual(['/a', '/b', '/c']);
+    expect(envMut.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(envMut.history.state).toEqual({ from: 'tail' });
+    envMut.history.go(-1);
+    expect(envMut.browserStack[envMut.browserIndex]).toBe('/c');
     expect(envMut.history.state).toEqual({ from: 'initial' });
 
     restoreGlobals();
@@ -1573,6 +1577,29 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(envNonTail.browserStack).toEqual(['/a', '/b', '/c', '/d']);
     expect(envNonTail.browserIndex).toBe(2);
     expect(envNonTail.history.state).toEqual({ step: 'c' });
+    envNonTail.history.go(1);
+    expect(envNonTail.browserStack[envNonTail.browserIndex]).toBe('/d');
+    expect(envNonTail.history.state).toEqual({ step: 'd' });
+
+    restoreGlobals();
+    const envBranch = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listenerBranch = captureKeepUrlPathListener(envBranch);
+    await loadHistoryFresh();
+    envBranch.history.pushState({ step: 'c' }, '', '/c');
+    envBranch.history.pushState({ step: 'd' }, '', '/d');
+    envBranch.history.go(-1);
+    envBranch.history.pushState({ step: 'e' }, '', '/e');
+    listenerBranch.getCallback()!({ enabled: true });
+    expect(envBranch.browserStack).toEqual(['/a', '/b', '/c', '/e']);
+    expect(envBranch.history.state).toEqual({ step: 'e' });
+    envBranch.history.go(-1);
+    expect(envBranch.browserStack[envBranch.browserIndex]).toBe('/c');
+    expect(envBranch.history.state).toEqual({ step: 'c' });
 
     restoreGlobals();
     const envTrim = installMockBrowser({
@@ -1591,6 +1618,69 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     envTrim.flushPendingGoPopstates();
     expect(envTrim.browserStack).toHaveLength(100);
     expect(envTrim.browserStack.at(-1)).toBe('/p204');
+  });
+
+  it('preserves history.state updated by an earlier popstate listener instead of stale event.state', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = captureKeepUrlPathListener(env);
+    let capturedEventState: unknown = undefined;
+    (
+      env.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', (ev) => {
+      capturedEventState = (ev as MockEvent & { state?: unknown }).state;
+      if (String((env.window.location as { href: string }).href).endsWith('/c')) {
+        env.history.replaceState({ v: 2 }, '', '/c');
+      }
+    });
+    await loadHistoryFresh();
+    env.history.pushState({ v: 1 }, '', '/c');
+    env.history.pushState({ v: 9 }, '', '/d');
+    env.history.go(-1);
+    expect(capturedEventState).toEqual({ v: 1 });
+    listener.getCallback()!({ enabled: true });
+    expect(env.browserStack[env.browserIndex]).toBe('/c');
+    expect(env.history.state).toEqual({ v: 2 });
+  });
+
+  it('preserves repeated-URL entry identity when traversing back to the original entry and aborts when ambiguous', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState(null, '', '/c');
+    env.history.pushState(null, '', '/b');
+    env.history.go(-2);
+    listener.getCallback()!({ enabled: true });
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/b']);
+    expect(env.browserIndex).toBe(1);
+    env.history.go(-1);
+    expect(env.browserStack[env.browserIndex]).toBe('/a');
+    env.history.go(2);
+    expect(env.browserStack[env.browserIndex]).toBe('/c');
+
+    restoreGlobals();
+    const envAmbig = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listenerAmbig = captureKeepUrlPathListener(envAmbig);
+    await loadHistoryFresh();
+    envAmbig.history.pushState(null, '', '/b');
+    envAmbig.history.pushState(null, '', '/b');
+    envAmbig.history.go(-1);
+    listenerAmbig.getCallback()!({ enabled: true });
+    expect(envAmbig.browserStack).toEqual(['/b', '/b', '/b']);
   });
 
   const installHostHistoryWrappers = (env: MockBrowserEnv) => {

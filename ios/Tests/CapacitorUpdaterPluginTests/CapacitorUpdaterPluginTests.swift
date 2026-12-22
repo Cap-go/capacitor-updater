@@ -4853,26 +4853,10 @@ class CapacitorUpdaterTests: XCTestCase {
         ))
     }
 
-    private final class CapturingNavigationDelegate: NSObject, WKNavigationDelegate {
-        var capturedAction: WKNavigationAction?
-        var onCapture: (() -> Void)?
-
-        func webView(
-            _ webView: WKWebView,
-            decidePolicyFor navigationAction: WKNavigationAction,
-            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-        ) {
-            if capturedAction == nil {
-                capturedAction = navigationAction
-                onCapture?()
-            }
-            decisionHandler(.cancel)
-        }
-    }
-
     private final class RecordingDelegationHandler: WebViewDelegationHandler {
         var didCommitCount = 0
         var decidePolicyCount = 0
+        var onTerminate: (() -> Void)?
 
         func webView(_: WKWebView, didCommit _: WKNavigation!) {
             didCommitCount += 1
@@ -4886,52 +4870,102 @@ class CapacitorUpdaterTests: XCTestCase {
             decidePolicyCount += 1
             decisionHandler(.cancel)
         }
+
+        override func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onTerminate?()
+        }
     }
 
-    func testNavigationCommitProxyCancelsWithoutDelegateAndForwardsDidCommitAndTermination() throws {
+    func testNavigationCommitProxyCancelsWithoutDelegateAndForwardsDidCommitAndTermination() {
         let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
-        let captureDelegate = CapturingNavigationDelegate()
-        let captureExpectation = expectation(description: "Capture WKNavigationAction")
-        captureDelegate.onCapture = {
-            captureExpectation.fulfill()
-        }
-        let webView = WKWebView(frame: .zero)
-        webView.navigationDelegate = captureDelegate
-        let navigation = webView.loadHTMLString("<html></html>", baseURL: nil)
-        wait(for: [captureExpectation], timeout: 5.0)
-        let capturedAction = try XCTUnwrap(captureDelegate.capturedAction)
+        var nilTargetCommitCount = 0
+        let nilTargetProxy = CapgoNavigationCommitProxy(
+            target: nil,
+            onDidCommit: { _ in nilTargetCommitCount += 1 },
+            onDidFail: ignoreNavigation
+        )
 
-        let nilTargetProxy = CapgoNavigationCommitProxy(target: nil, onDidCommit: ignoreNavigation, onDidFail: ignoreNavigation)
         var nilTargetPolicy: WKNavigationActionPolicy?
-        nilTargetProxy.webView(webView, decidePolicyFor: capturedAction) { policy in
-            nilTargetPolicy = policy
-        }
+        var nilTargetForwarded = false
+        nilTargetProxy.resolveNavigationPolicy(
+            hasRequestURL: true,
+            forward: { _, handler in
+                nilTargetForwarded = true
+                handler(.allow)
+            },
+            decisionHandler: { policy in
+                nilTargetPolicy = policy
+            }
+        )
+        XCTAssertFalse(nilTargetForwarded)
         XCTAssertEqual(nilTargetPolicy, .cancel)
+
+        var nilTargetDidForwardCommit = false
+        nilTargetProxy.handleDidCommit(nil) { _ in
+            nilTargetDidForwardCommit = true
+        }
+        XCTAssertFalse(nilTargetDidForwardCommit)
+        XCTAssertEqual(nilTargetCommitCount, 1)
 
         let handler = RecordingDelegationHandler()
         defer { handler.cleanUp() }
+        var events: [String] = []
+        handler.onTerminate = { events.append("targetTerminate") }
         var proxyCommitCount = 0
-        var proxyTerminateCount = 0
         let proxy = CapgoNavigationCommitProxy(
             target: handler,
             onDidCommit: { _ in proxyCommitCount += 1 },
             onDidFail: ignoreNavigation,
-            onDidTerminate: { proxyTerminateCount += 1 }
+            onDidTerminate: { events.append("proxyTerminate") }
         )
 
+        var missingURLPolicy: WKNavigationActionPolicy?
+        var missingURLForwarded = false
+        proxy.resolveNavigationPolicy(
+            hasRequestURL: false,
+            forward: { _, handler in
+                missingURLForwarded = true
+                handler(.allow)
+            },
+            decisionHandler: { policy in
+                missingURLPolicy = policy
+            }
+        )
+        XCTAssertFalse(missingURLForwarded)
+        XCTAssertEqual(missingURLPolicy, .cancel)
+
         var forwardedPolicy: WKNavigationActionPolicy?
-        proxy.webView(webView, decidePolicyFor: capturedAction) { policy in
-            forwardedPolicy = policy
-        }
+        var forwardedTarget: WebViewDelegationHandler?
+        proxy.resolveNavigationPolicy(
+            hasRequestURL: true,
+            forward: { target, decisionHandler in
+                forwardedTarget = target
+                handler.decidePolicyCount += 1
+                decisionHandler(.cancel)
+            },
+            decisionHandler: { policy in
+                forwardedPolicy = policy
+            }
+        )
+        XCTAssertTrue(forwardedTarget === handler)
         XCTAssertEqual(handler.decidePolicyCount, 1)
         XCTAssertEqual(forwardedPolicy, .cancel)
 
-        proxy.webView(webView, didCommit: navigation)
+        var targetDidCommit = false
+        proxy.handleDidCommit(nil) { delegate in
+            XCTAssertTrue(delegate === handler)
+            targetDidCommit = true
+            handler.didCommitCount += 1
+        }
+        XCTAssertTrue(targetDidCommit)
         XCTAssertEqual(handler.didCommitCount, 1)
         XCTAssertEqual(proxyCommitCount, 1)
 
-        proxy.webViewWebContentProcessDidTerminate(webView)
-        XCTAssertEqual(proxyTerminateCount, 1)
+        proxy.handleDidTerminate { target in
+            XCTAssertTrue(target === handler)
+            (target as? RecordingDelegationHandler)?.onTerminate?()
+        }
+        XCTAssertEqual(events, ["proxyTerminate", "targetTerminate"])
     }
 
     func testInstallNavigationCommitProxyUsesKvoForCustomDelegationHandlerSubclass() {
@@ -4943,19 +4977,10 @@ class CapacitorUpdaterTests: XCTestCase {
             customHandler.cleanUp()
         }
 
-        let exactWebView = WKWebView(frame: .zero)
-        exactWebView.navigationDelegate = exactHandler
-        let exactMode = plugin.installNavigationCommitProxyIfNeeded(webView: exactWebView)
-        XCTAssertEqual(exactMode, .delegate)
-        let installedProxy = exactWebView.navigationDelegate as? CapgoNavigationCommitProxy
-        XCTAssertNotNil(installedProxy)
-        XCTAssertTrue(installedProxy?.target === exactHandler)
-
-        let customWebView = WKWebView(frame: .zero)
-        customWebView.navigationDelegate = customHandler
-        let customMode = plugin.installNavigationCommitProxyIfNeeded(webView: customWebView)
-        XCTAssertEqual(customMode, .kvo)
-        XCTAssertTrue(customWebView.navigationDelegate === customHandler)
+        XCTAssertTrue(CapacitorUpdaterPlugin.canWrapNavigationDelegate(exactHandler))
+        XCTAssertFalse(CapacitorUpdaterPlugin.canWrapNavigationDelegate(customHandler))
+        XCTAssertFalse(CapacitorUpdaterPlugin.canWrapNavigationDelegate(nil))
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: nil), .none)
     }
 
     func testNotifyAppReadyReplaysKeepUrlPathWindowEventForLegacyBundles() throws {
@@ -5001,21 +5026,21 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testReadyGuardAcceptsReplacementCommitAfterContentProcessTermination() {
         let plugin = TestableCapacitorUpdaterPlugin()
-        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
-        let guardDelegate = CapgoNavigationCommitProxy(target: nil, onDidCommit: ignoreNavigation, onDidFail: ignoreNavigation)
-        let webView = WKWebView(frame: .zero)
-        webView.navigationDelegate = guardDelegate
+        let initialNav = NSObject()
+        let unrelatedNav = NSObject()
+        let replacementNav = NSObject()
 
         plugin.armReadyGuardForTesting(navigationTracked: true)
-        let initialNav = webView.loadHTMLString("<html><body>initial</body></html>", baseURL: nil)
-        plugin.recordPendingReloadNavigationForTesting(initialNav)
+        plugin.recordPendingReloadNavigationTokenForTesting(initialNav)
 
         XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+        plugin.handleNavigationCommittedToken(unrelatedNav)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+
         plugin.handleWebContentProcessDidTerminate()
         XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
 
-        let replacementNav = webView.loadHTMLString("<html><body>recovered</body></html>", baseURL: nil)
-        plugin.handleNavigationCommitted(replacementNav)
+        plugin.handleNavigationCommittedToken(replacementNav)
         XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
         XCTAssertTrue(plugin.acceptsReadyCallForTesting())
         XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
