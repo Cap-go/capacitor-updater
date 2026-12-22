@@ -230,6 +230,115 @@ async function loadHistoryFresh(): Promise<void> {
   await import(`../src/history.ts?case=${importCounter}`);
 }
 
+function installIosUpdater(env: MockBrowserEnv, pluginMethods?: Record<string, unknown>): void {
+  env.window.Capacitor = {
+    isNativePlatform: () => true,
+    getPlatform: () => 'ios',
+    ...(pluginMethods ? { Plugins: { CapacitorUpdater: pluginMethods } } : {}),
+  };
+}
+
+function captureKeepUrlPathListener(env: MockBrowserEnv): {
+  getCallback: () => ((payload: { enabled?: boolean }) => void) | null;
+} {
+  let flagCallback: ((payload: { enabled?: boolean }) => void) | null = null;
+  (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+  installIosUpdater(env, {
+    addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
+      if (eventName === '__capgoKeepUrlPathAfterReload') {
+        flagCallback = cb;
+      }
+      return Promise.resolve({ remove: async () => undefined });
+    },
+  });
+  return { getCallback: () => flagCallback };
+}
+
+async function withQueuedTimeouts(run: (retryCallbacks: (() => void)[]) => Promise<void>): Promise<void> {
+  const origSetTimeout = globalThis.setTimeout;
+  const retryCallbacks: (() => void)[] = [];
+  globalThis.setTimeout = ((fn: () => void) => {
+    retryCallbacks.push(fn);
+    return 0 as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  try {
+    await run(retryCallbacks);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+}
+
+async function withWebViewStatsHarness(
+  options: {
+    initialPath: string;
+    readyState?: string;
+    immediateTimeout?: boolean;
+    performance?: Record<string, unknown>;
+    withPlugin?: boolean;
+  },
+  run: (ctx: {
+    env: MockBrowserEnv;
+    reported: Record<string, string>[];
+    docListeners: Map<string, Set<Listener>>;
+    queuedTimeouts: (() => void)[];
+  }) => Promise<void>,
+): Promise<void> {
+  const reported: Record<string, string>[] = [];
+  const docListeners = new Map<string, Set<Listener>>();
+  const queuedTimeouts: (() => void)[] = [];
+  const intervalTimers: ReturnType<typeof setInterval>[] = [];
+  const env = installMockBrowser({ initialPath: options.initialPath, readyState: options.readyState });
+  const origPerf = (globalThis as Record<string, unknown>).performance;
+  const origSetInterval = globalThis.setInterval;
+  const origSetTimeout = globalThis.setTimeout;
+
+  globalThis.setInterval = ((fn: () => void, ms?: number) => {
+    const id = origSetInterval(fn, ms);
+    intervalTimers.push(id);
+    return id;
+  }) as typeof setInterval;
+  globalThis.setTimeout = ((fn: () => void) => {
+    if (options.immediateTimeout) {
+      fn();
+    } else {
+      queuedTimeouts.push(fn);
+    }
+    return 0 as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  if (options.performance) {
+    (globalThis as Record<string, unknown>).performance = options.performance;
+  }
+  (env.document as unknown as Record<string, unknown>).addEventListener = (type: string, fn: Listener) => {
+    let set = docListeners.get(type);
+    if (!set) {
+      set = new Set();
+      docListeners.set(type, set);
+    }
+    set.add(fn);
+  };
+  installIosUpdater(
+    env,
+    options.withPlugin === false
+      ? undefined
+      : {
+          reportWebViewError: (payload: Record<string, string>) => {
+            reported.push(payload);
+          },
+        },
+  );
+
+  try {
+    await run({ env, reported, docListeners, queuedTimeouts });
+  } finally {
+    for (const id of intervalTimers) {
+      clearInterval(id);
+    }
+    globalThis.setInterval = origSetInterval;
+    globalThis.setTimeout = origSetTimeout;
+    (globalThis as Record<string, unknown>).performance = origPerf;
+  }
+}
+
 afterEach(() => {
   restoreGlobals();
 });
@@ -481,33 +590,19 @@ describe('src/history.ts', () => {
   });
 
   it('activates history tracking on fresh iOS install via native addListener handshake', async () => {
-    let listenerCb: ((payload: { enabled?: boolean }) => void) | null = null;
     const env = installMockBrowser({
       initialPath: '/fresh',
       readyState: 'complete',
       keepFlag: false,
       stored: null,
     });
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
-            if (eventName === '__capgoKeepUrlPathAfterReload') {
-              listenerCb = cb;
-            }
-            return Promise.resolve({ remove: async () => undefined });
-          },
-        },
-      },
-    };
+    const { getCallback } = captureKeepUrlPathListener(env);
 
     await loadHistoryFresh();
-    expect(listenerCb).not.toBeNull();
+    expect(getCallback()).not.toBeNull();
     expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBeNull();
 
-    listenerCb!({ enabled: true });
+    getCallback()!({ enabled: true });
     expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
     env.history.pushState(null, '', '/next');
     expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').stack).toEqual([
@@ -531,336 +626,182 @@ describe('src/webview-stats.ts', () => {
   });
 
   it('reports unclean restarts, load signals, and runtime errors on native iOS', async () => {
-    const reported: Record<string, string>[] = [];
-    const docListeners = new Map<string, Set<Listener>>();
-    const env = installMockBrowser({ initialPath: '/home', readyState: 'complete' });
-    const origSetInterval = globalThis.setInterval;
-    const origSetTimeout = globalThis.setTimeout;
-    const intervalTimers: ReturnType<typeof setInterval>[] = [];
-    globalThis.setInterval = ((fn: () => void, ms?: number) => {
-      const id = origSetInterval(fn, ms);
-      intervalTimers.push(id);
-      return id;
-    }) as typeof setInterval;
-    globalThis.setTimeout = ((fn: () => void) => {
-      fn();
-      return 0 as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
+    await withWebViewStatsHarness(
+      { initialPath: '/home', readyState: 'complete', immediateTimeout: true },
+      async ({ env, reported, docListeners }) => {
+        env.localStorage.setItem(
+          'CapacitorUpdater.webViewSession',
+          JSON.stringify({ id: 'prev', active: true, href: 'https://app.local/old', started_at: '1', updated_at: '2' }),
+        );
+        const mod = await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        // Calling twice must be idempotent.
+        mod.installWebViewStatsReporter();
+        expect(env.window.__capgoWebViewErrorReporterInstalled).toBe(true);
 
-    try {
-      (env.document as unknown as Record<string, unknown>).addEventListener = (type: string, fn: Listener) => {
-        let set = docListeners.get(type);
-        if (!set) {
-          set = new Set();
-          docListeners.set(type, set);
+        env.dispatchWindowEvent({
+          type: 'error',
+          target: { src: 'https://app.local/missing.js', tagName: 'SCRIPT' },
+        } as unknown as MockEvent);
+        env.dispatchWindowEvent({
+          type: 'error',
+          target: env.window,
+          message: 'boom',
+          filename: 'app.js',
+          lineno: 10,
+          colno: 4,
+        } as unknown as MockEvent);
+        env.dispatchWindowEvent({
+          type: 'unhandledrejection',
+          reason: new Error('rejected'),
+        } as unknown as MockEvent);
+        for (const fn of docListeners.get('securitypolicyviolation') ?? []) {
+          fn({ violatedDirective: 'script-src', blockedURI: 'https://evil.test' });
         }
-        set.add(fn);
-      };
-      env.localStorage.setItem(
-        'CapacitorUpdater.webViewSession',
-        JSON.stringify({ id: 'prev', active: true, href: 'https://app.local/old', started_at: '1', updated_at: '2' }),
-      );
-      env.window.Capacitor = {
-        isNativePlatform: () => true,
-        getPlatform: () => 'ios',
-        Plugins: {
-          CapacitorUpdater: {
-            reportWebViewError: (payload: Record<string, string>) => {
-              reported.push(payload);
-            },
-          },
-        },
-      };
 
-      const mod = await import(`../src/webview-stats.ts?test=${++importCounter}`);
-      // Calling twice must be idempotent.
-      mod.installWebViewStatsReporter();
-      expect(env.window.__capgoWebViewErrorReporterInstalled).toBe(true);
-
-      env.dispatchWindowEvent({
-        type: 'error',
-        target: { src: 'https://app.local/missing.js', tagName: 'SCRIPT' },
-      } as unknown as MockEvent);
-      env.dispatchWindowEvent({
-        type: 'error',
-        target: env.window,
-        message: 'boom',
-        filename: 'app.js',
-        lineno: 10,
-        colno: 4,
-      } as unknown as MockEvent);
-      env.dispatchWindowEvent({
-        type: 'unhandledrejection',
-        reason: new Error('rejected'),
-      } as unknown as MockEvent);
-      for (const fn of docListeners.get('securitypolicyviolation') ?? []) {
-        fn({ violatedDirective: 'script-src', blockedURI: 'https://evil.test' });
-      }
-
-      const types = reported.map((p) => p.type);
-      expect(types).toEqual([
-        'webview_unclean_restart',
-        'webview_dom_content_loaded',
-        'webview_page_loaded',
-        'resource_error',
-        'javascript_error',
-        'unhandled_rejection',
-        'security_policy_violation',
-      ]);
-    } finally {
-      for (const id of intervalTimers) {
-        clearInterval(id);
-      }
-      globalThis.setInterval = origSetInterval;
-      globalThis.setTimeout = origSetTimeout;
-    }
+        expect(reported.map((p) => p.type)).toEqual([
+          'webview_unclean_restart',
+          'webview_dom_content_loaded',
+          'webview_page_loaded',
+          'resource_error',
+          'javascript_error',
+          'unhandled_rejection',
+          'security_policy_violation',
+        ]);
+      },
+    );
   });
 
   it('waits for DOMContentLoaded when interactive, uses navigation timing when complete, and limits rejection payloads', async () => {
-    const reported: Record<string, string>[] = [];
-    const docListeners = new Map<string, Set<Listener>>();
-    const env = installMockBrowser({ initialPath: '/timing', readyState: 'interactive' });
-    const origPerf = (globalThis as Record<string, unknown>).performance;
-    const origSetInterval = globalThis.setInterval;
-    const origSetTimeout = globalThis.setTimeout;
-    const intervalTimers: ReturnType<typeof setInterval>[] = [];
-    const queuedTimeouts: (() => void)[] = [];
-
-    globalThis.setInterval = ((fn: () => void, ms?: number) => {
-      const id = origSetInterval(fn, ms);
-      intervalTimers.push(id);
-      return id;
-    }) as typeof setInterval;
-    globalThis.setTimeout = ((fn: () => void) => {
-      queuedTimeouts.push(fn);
-      return 0 as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
-    (globalThis as Record<string, unknown>).performance = {
-      timeOrigin: 1_700_000_000_000,
-      now: () => 5000,
-      getEntriesByType: (type: string) =>
-        type === 'navigation'
-          ? [{ domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, loadEventStart: 0, loadEventEnd: 0 }]
-          : [],
-    };
-
-    try {
-      (env.document as unknown as Record<string, unknown>).addEventListener = (type: string, fn: Listener) => {
-        let set = docListeners.get(type);
-        if (!set) {
-          set = new Set();
-          docListeners.set(type, set);
-        }
-        set.add(fn);
-      };
-      env.window.Capacitor = {
-        isNativePlatform: () => true,
-        getPlatform: () => 'ios',
-        Plugins: {
-          CapacitorUpdater: {
-            reportWebViewError: (payload: Record<string, string>) => {
-              reported.push(payload);
-            },
-          },
+    await withWebViewStatsHarness(
+      {
+        initialPath: '/timing',
+        readyState: 'interactive',
+        performance: {
+          timeOrigin: 1_700_000_000_000,
+          now: () => 5000,
+          getEntriesByType: (type: string) =>
+            type === 'navigation'
+              ? [{ domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, loadEventStart: 0, loadEventEnd: 0 }]
+              : [],
         },
-      };
+      },
+      async ({ env, reported, docListeners, queuedTimeouts }) => {
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        expect(reported.map((p) => p.type)).toEqual([]);
 
-      await import(`../src/webview-stats.ts?test=${++importCounter}`);
-      expect(reported.map((p) => p.type)).toEqual([]);
+        (globalThis as Record<string, unknown>).performance = {
+          timeOrigin: 1_700_000_000_000,
+          now: () => 5000,
+          getEntriesByType: (type: string) =>
+            type === 'navigation'
+              ? [
+                  {
+                    domContentLoadedEventStart: 320,
+                    domContentLoadedEventEnd: 350,
+                    loadEventStart: 800,
+                    loadEventEnd: 850,
+                  },
+                ]
+              : [],
+        };
+        for (const fn of docListeners.get('DOMContentLoaded') ?? []) {
+          fn({});
+        }
+        expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toMatchObject({
+          duration_ms: '350',
+          page_started_at: '1700000000000',
+        });
 
-      (globalThis as Record<string, unknown>).performance = {
-        timeOrigin: 1_700_000_000_000,
-        now: () => 5000,
-        getEntriesByType: (type: string) =>
-          type === 'navigation'
-            ? [
-                {
-                  domContentLoadedEventStart: 320,
-                  domContentLoadedEventEnd: 350,
-                  loadEventStart: 800,
-                  loadEventEnd: 850,
-                },
-              ]
-            : [],
-      };
-      for (const fn of docListeners.get('DOMContentLoaded') ?? []) {
-        fn({});
-      }
-      expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toMatchObject({
-        duration_ms: '350',
-        page_started_at: '1700000000000',
-      });
+        const secretPayload = { token: 'secret-value', nested: { big: 'x'.repeat(5000) } };
+        env.dispatchWindowEvent({
+          type: 'unhandledrejection',
+          reason: secretPayload,
+        } as unknown as MockEvent);
+        expect(reported.find((p) => p.type === 'unhandled_rejection')?.message).toBe('[object Object]');
 
-      const secretPayload = { token: 'secret-value', nested: { big: 'x'.repeat(5000) } };
-      env.dispatchWindowEvent({
-        type: 'unhandledrejection',
-        reason: secretPayload,
-      } as unknown as MockEvent);
-      expect(reported.find((p) => p.type === 'unhandled_rejection')?.message).toBe('[object Object]');
+        const cases: unknown[] = [
+          new URL('https://example.com/a'),
+          new Date('2026-01-01T00:00:00.000Z'),
+          ['a', 'b'],
+          { toString: () => 'custom failure' },
+        ];
+        for (const reason of cases) {
+          env.dispatchWindowEvent({ type: 'unhandledrejection', reason } as unknown as MockEvent);
+        }
+        const rejectionMessages = reported.filter((p) => p.type === 'unhandled_rejection').map((p) => p.message);
+        expect(rejectionMessages).toContain('https://example.com/a');
+        expect(rejectionMessages).toContain('2026-01-01T00:00:00.000Z');
+        expect(rejectionMessages).toContain('a,b');
+        expect(rejectionMessages).toContain('custom failure');
 
-      env.dispatchWindowEvent({
-        type: 'unhandledrejection',
-        reason: new URL('https://example.com/a'),
-      } as unknown as MockEvent);
-      env.dispatchWindowEvent({
-        type: 'unhandledrejection',
-        reason: new Date('2026-01-01T00:00:00.000Z'),
-      } as unknown as MockEvent);
-      env.dispatchWindowEvent({
-        type: 'unhandledrejection',
-        reason: ['a', 'b'],
-      } as unknown as MockEvent);
-      env.dispatchWindowEvent({
-        type: 'unhandledrejection',
-        reason: { toString: () => 'custom failure' },
-      } as unknown as MockEvent);
-      const rejectionMessages = reported.filter((p) => p.type === 'unhandled_rejection').map((p) => p.message);
-      expect(rejectionMessages).toContain('https://example.com/a');
-      expect(rejectionMessages).toContain('2026-01-01T00:00:00.000Z');
-      expect(rejectionMessages).toContain('a,b');
-      expect(rejectionMessages).toContain('custom failure');
-
-      const oversizedError = Object.assign(new Error('e'.repeat(3000)), { stack: 's'.repeat(5000) });
-      env.dispatchWindowEvent({
-        type: 'unhandledrejection',
-        reason: oversizedError,
-      } as unknown as MockEvent);
-      const bigEntry = reported.filter((p) => p.type === 'unhandled_rejection').at(-1)!;
-      expect(bigEntry.message).toHaveLength(2051);
-      expect(bigEntry.message.endsWith('...')).toBe(true);
-      expect(bigEntry.stack).toHaveLength(4099);
-      expect(bigEntry.stack.endsWith('...')).toBe(true);
-      expect(queuedTimeouts.length).toBeGreaterThan(0);
-    } finally {
-      for (const id of intervalTimers) {
-        clearInterval(id);
-      }
-      globalThis.setInterval = origSetInterval;
-      globalThis.setTimeout = origSetTimeout;
-      (globalThis as Record<string, unknown>).performance = origPerf;
-    }
+        const oversizedError = Object.assign(new Error('e'.repeat(3000)), { stack: 's'.repeat(5000) });
+        env.dispatchWindowEvent({
+          type: 'unhandledrejection',
+          reason: oversizedError,
+        } as unknown as MockEvent);
+        const bigEntry = reported.filter((p) => p.type === 'unhandled_rejection').at(-1)!;
+        expect(bigEntry.message).toHaveLength(2051);
+        expect(bigEntry.message.endsWith('...')).toBe(true);
+        expect(bigEntry.stack).toHaveLength(4099);
+        expect(bigEntry.stack.endsWith('...')).toBe(true);
+        expect(queuedTimeouts.length).toBeGreaterThan(0);
+      },
+    );
   });
 
   it('uses recorded navigation completion timestamps when loaded after complete', async () => {
-    const reported: Record<string, string>[] = [];
-    const env = installMockBrowser({ initialPath: '/late', readyState: 'complete' });
-    const origPerf = (globalThis as Record<string, unknown>).performance;
-    const origSetInterval = globalThis.setInterval;
-    const origSetTimeout = globalThis.setTimeout;
-    const intervalTimers: ReturnType<typeof setInterval>[] = [];
-
-    globalThis.setInterval = ((fn: () => void, ms?: number) => {
-      const id = origSetInterval(fn, ms);
-      intervalTimers.push(id);
-      return id;
-    }) as typeof setInterval;
-    globalThis.setTimeout = ((fn: () => void) => {
-      fn();
-      return 0 as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
-    (globalThis as Record<string, unknown>).performance = {
-      timeOrigin: 1_700_000_000_000,
-      now: () => 9999,
-      getEntriesByType: (type: string) =>
-        type === 'navigation'
-          ? [
-              {
-                domContentLoadedEventStart: 400,
-                domContentLoadedEventEnd: 425,
-                loadEventStart: 1200,
-                loadEventEnd: 1275,
-              },
-            ]
-          : [],
-    };
-
-    try {
-      (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-      env.window.Capacitor = {
-        isNativePlatform: () => true,
-        getPlatform: () => 'ios',
-        Plugins: {
-          CapacitorUpdater: {
-            reportWebViewError: (payload: Record<string, string>) => {
-              reported.push(payload);
-            },
-          },
+    await withWebViewStatsHarness(
+      {
+        initialPath: '/late',
+        readyState: 'complete',
+        immediateTimeout: true,
+        performance: {
+          timeOrigin: 1_700_000_000_000,
+          now: () => 9999,
+          getEntriesByType: (type: string) =>
+            type === 'navigation'
+              ? [
+                  {
+                    domContentLoadedEventStart: 400,
+                    domContentLoadedEventEnd: 425,
+                    loadEventStart: 1200,
+                    loadEventEnd: 1275,
+                  },
+                ]
+              : [],
         },
-      };
-      await import(`../src/webview-stats.ts?test=${++importCounter}`);
-      expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toMatchObject({
-        duration_ms: '425',
-        page_started_at: '1700000000000',
-      });
-      expect(reported.find((p) => p.type === 'webview_page_loaded')).toMatchObject({
-        duration_ms: '1275',
-        page_started_at: '1700000000000',
-      });
-    } finally {
-      for (const id of intervalTimers) {
-        clearInterval(id);
-      }
-      globalThis.setInterval = origSetInterval;
-      globalThis.setTimeout = origSetTimeout;
-      (globalThis as Record<string, unknown>).performance = origPerf;
-    }
+      },
+      async ({ reported }) => {
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toMatchObject({
+          duration_ms: '425',
+          page_started_at: '1700000000000',
+        });
+        expect(reported.find((p) => p.type === 'webview_page_loaded')).toMatchObject({
+          duration_ms: '1275',
+          page_started_at: '1700000000000',
+        });
+      },
+    );
   });
 
   it('emits webview_dom_content_loaded on load fallback when navigation timing is unavailable', async () => {
-    const reported: Record<string, string>[] = [];
-    const env = installMockBrowser({ initialPath: '/no-nav-timing', readyState: 'interactive' });
-    const origPerf = (globalThis as Record<string, unknown>).performance;
-    const origSetInterval = globalThis.setInterval;
-    const origSetTimeout = globalThis.setTimeout;
-    const intervalTimers: ReturnType<typeof setInterval>[] = [];
-    const docListeners = new Map<string, Listener[]>();
-
-    globalThis.setInterval = ((fn: () => void, ms?: number) => {
-      const id = origSetInterval(fn, ms);
-      intervalTimers.push(id);
-      return id;
-    }) as typeof setInterval;
-    globalThis.setTimeout = ((fn: () => void) => {
-      fn();
-      return 0 as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
-    (globalThis as Record<string, unknown>).performance = {
-      timeOrigin: 1_700_000_000_000,
-      now: () => 500,
-      getEntriesByType: () => [],
-    };
-    (env.document as unknown as Record<string, unknown>).addEventListener = (type: string, fn: Listener) => {
-      const list = docListeners.get(type) ?? [];
-      list.push(fn);
-      docListeners.set(type, list);
-    };
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          reportWebViewError: (payload: Record<string, string>) => {
-            reported.push(payload);
-          },
-        },
+    await withWebViewStatsHarness(
+      {
+        initialPath: '/no-nav-timing',
+        readyState: 'interactive',
+        immediateTimeout: true,
+        performance: { timeOrigin: 1_700_000_000_000, now: () => 500, getEntriesByType: () => [] },
       },
-    };
-
-    try {
-      await import(`../src/webview-stats.ts?test=${++importCounter}`);
-      expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toBeUndefined();
-      // Simulate load firing after DOMContentLoaded was already missed without Navigation Timing.
-      env.dispatchWindowEvent(new MockEvent('load'));
-      expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toBeDefined();
-      expect(reported.find((p) => p.type === 'webview_page_loaded')).toBeDefined();
-    } finally {
-      for (const id of intervalTimers) {
-        clearInterval(id);
-      }
-      globalThis.setInterval = origSetInterval;
-      globalThis.setTimeout = origSetTimeout;
-      (globalThis as Record<string, unknown>).performance = origPerf;
-    }
+      async ({ env, reported }) => {
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toBeUndefined();
+        // Simulate load firing after DOMContentLoaded was already missed without Navigation Timing.
+        env.dispatchWindowEvent(new MockEvent('load'));
+        expect(reported.find((p) => p.type === 'webview_dom_content_loaded')).toBeDefined();
+        expect(reported.find((p) => p.type === 'webview_page_loaded')).toBeDefined();
+      },
+    );
   });
 });
 
@@ -869,17 +810,11 @@ describe('src/webview-stats-bootstrap.ts', () => {
     const reported: Record<string, string>[] = [];
     const env = installMockBrowser({ initialPath: '/boot', readyState: 'loading' });
     (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          reportWebViewError: (payload: Record<string, string>) => {
-            reported.push(payload);
-          },
-        },
+    installIosUpdater(env, {
+      reportWebViewError: (payload: Record<string, string>) => {
+        reported.push(payload);
       },
-    };
+    });
     await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
     env.dispatchWindowEvent({
       type: 'error',
@@ -894,63 +829,33 @@ describe('src/webview-stats-bootstrap.ts', () => {
   });
 
   it('hands off queued startup errors to installWebViewStatsReporter without duplicate reporting', async () => {
-    const reported: Record<string, string>[] = [];
-    const env = installMockBrowser({ initialPath: '/handoff', readyState: 'loading' });
-    const origSetInterval = globalThis.setInterval;
-    const origSetTimeout = globalThis.setTimeout;
-    const intervalTimers: ReturnType<typeof setInterval>[] = [];
-    const queuedTimeouts: (() => void)[] = [];
-    globalThis.setInterval = ((fn: () => void, ms?: number) => {
-      const id = origSetInterval(fn, ms);
-      intervalTimers.push(id);
-      return id;
-    }) as typeof setInterval;
-    globalThis.setTimeout = ((fn: () => void) => {
-      queuedTimeouts.push(fn);
-      return 0 as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
-    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-    };
+    await withWebViewStatsHarness(
+      { initialPath: '/handoff', readyState: 'loading', withPlugin: false },
+      async ({ env, reported }) => {
+        await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+        env.dispatchWindowEvent({
+          type: 'error',
+          target: { src: 'https://app.local/early.js', tagName: 'SCRIPT' },
+        } as unknown as MockEvent);
+        expect(env.window.__capgoWebViewStartupQueue as unknown[]).toHaveLength(1);
 
-    try {
-      await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
-      env.dispatchWindowEvent({
-        type: 'error',
-        target: { src: 'https://app.local/early.js', tagName: 'SCRIPT' },
-      } as unknown as MockEvent);
-      expect(env.window.__capgoWebViewStartupQueue as unknown[]).toHaveLength(1);
-
-      // Now main bundle becomes available with reportWebViewError and installs full reporter.
-      env.window.Capacitor = {
-        isNativePlatform: () => true,
-        getPlatform: () => 'ios',
-        Plugins: {
-          CapacitorUpdater: {
-            reportWebViewError: (payload: Record<string, string>) => {
-              reported.push(payload);
-            },
+        // Now main bundle becomes available with reportWebViewError and installs full reporter.
+        installIosUpdater(env, {
+          reportWebViewError: (payload: Record<string, string>) => {
+            reported.push(payload);
           },
-        },
-      };
-      await import(`../src/webview-stats.ts?test=${++importCounter}`);
-      expect(reported.filter((p) => p.type === 'resource_error')).toHaveLength(1);
+        });
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        expect(reported.filter((p) => p.type === 'resource_error')).toHaveLength(1);
 
-      // Subsequent error must only be reported once (bootstrap must defer once full reporter is installed).
-      env.dispatchWindowEvent({
-        type: 'error',
-        target: { src: 'https://app.local/later.js', tagName: 'SCRIPT' },
-      } as unknown as MockEvent);
-      expect(reported.filter((p) => p.source === 'https://app.local/later.js')).toHaveLength(1);
-    } finally {
-      for (const id of intervalTimers) {
-        clearInterval(id);
-      }
-      globalThis.setInterval = origSetInterval;
-      globalThis.setTimeout = origSetTimeout;
-    }
+        // Subsequent error must only be reported once (bootstrap must defer once full reporter is installed).
+        env.dispatchWindowEvent({
+          type: 'error',
+          target: { src: 'https://app.local/later.js', tagName: 'SCRIPT' },
+        } as unknown as MockEvent);
+        expect(reported.filter((p) => p.source === 'https://app.local/later.js')).toHaveLength(1);
+      },
+    );
   });
 });
 
@@ -977,20 +882,14 @@ describe('src/js-logger.ts', () => {
   it('forwards allowlisted log levels from window events and native __capgoJSLog listener on iOS', async () => {
     let listenerCb: ((payload: { level?: unknown; message?: unknown }) => void) | null = null;
     const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          addListener: (eventName: string, cb: (payload: { level?: unknown; message?: unknown }) => void) => {
-            if (eventName === '__capgoJSLog') {
-              listenerCb = cb;
-            }
-            return Promise.resolve({ remove: async () => undefined });
-          },
-        },
+    installIosUpdater(env, {
+      addListener: (eventName: string, cb: (payload: { level?: unknown; message?: unknown }) => void) => {
+        if (eventName === '__capgoJSLog') {
+          listenerCb = cb;
+        }
+        return Promise.resolve({ remove: async () => undefined });
       },
-    };
+    });
     const calls: string[] = [];
     const origError = console.error;
     const origWarn = console.warn;
@@ -1029,49 +928,36 @@ describe('src/js-logger.ts', () => {
   it('retries __capgoJSLog subscription after a rejected addListener promise', async () => {
     const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
     (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-    const origSetTimeout = globalThis.setTimeout;
     const origInfo = console.info;
-    const retryCallbacks: (() => void)[] = [];
     const calls: string[] = [];
     let attempts = 0;
     let activeCallback: ((payload: { level?: unknown; message?: unknown }) => void) | null = null;
-
-    globalThis.setTimeout = ((fn: () => void) => {
-      retryCallbacks.push(fn);
-      return 0 as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
     console.info = (m: unknown) => calls.push(String(m));
-
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          addListener: (_eventName: string, cb: (payload: { level?: unknown; message?: unknown }) => void) => {
-            attempts += 1;
-            if (attempts === 1) {
-              return Promise.reject(new Error('bridge not ready'));
-            }
-            activeCallback = cb;
-            return Promise.resolve({ remove: async () => undefined });
-          },
-        },
+    installIosUpdater(env, {
+      addListener: (_eventName: string, cb: (payload: { level?: unknown; message?: unknown }) => void) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return Promise.reject(new Error('bridge not ready'));
+        }
+        activeCallback = cb;
+        return Promise.resolve({ remove: async () => undefined });
       },
-    };
+    });
 
     try {
-      await import(`../src/js-logger.ts?test=${++importCounter}`);
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(env.window.__capgoJSLoggerNativeSubscribed).toBe(false);
-      expect(retryCallbacks).toHaveLength(1);
-      retryCallbacks.shift()!();
-      expect(attempts).toBe(2);
-      expect(env.window.__capgoJSLoggerNativeSubscribed).toBe(true);
-      activeCallback!({ level: 'info', message: 'after-retry' });
-      expect(calls).toEqual(['after-retry']);
+      await withQueuedTimeouts(async (retryCallbacks) => {
+        await import(`../src/js-logger.ts?test=${++importCounter}`);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(env.window.__capgoJSLoggerNativeSubscribed).toBe(false);
+        expect(retryCallbacks).toHaveLength(1);
+        retryCallbacks.shift()!();
+        expect(attempts).toBe(2);
+        expect(env.window.__capgoJSLoggerNativeSubscribed).toBe(true);
+        activeCallback!({ level: 'info', message: 'after-retry' });
+        expect(calls).toEqual(['after-retry']);
+      });
     } finally {
-      globalThis.setTimeout = origSetTimeout;
       console.info = origInfo;
     }
   });
@@ -1079,34 +965,20 @@ describe('src/js-logger.ts', () => {
   it('retries __capgoKeepUrlPathAfterReload subscription after a rejected addListener promise', async () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
     (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-    const origSetTimeout = globalThis.setTimeout;
-    const retryCallbacks: (() => void)[] = [];
     let attempts = 0;
     let activeCallback: ((payload: { enabled?: boolean }) => void) | null = null;
-
-    globalThis.setTimeout = ((fn: () => void) => {
-      retryCallbacks.push(fn);
-      return 0 as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
-
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          addListener: (_eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
-            attempts += 1;
-            if (attempts === 1) {
-              return Promise.reject(new Error('bridge not ready'));
-            }
-            activeCallback = cb;
-            return Promise.resolve({ remove: async () => undefined });
-          },
-        },
+    installIosUpdater(env, {
+      addListener: (_eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return Promise.reject(new Error('bridge not ready'));
+        }
+        activeCallback = cb;
+        return Promise.resolve({ remove: async () => undefined });
       },
-    };
+    });
 
-    try {
+    await withQueuedTimeouts(async (retryCallbacks) => {
       await loadHistoryFresh();
       await Promise.resolve();
       await Promise.resolve();
@@ -1117,9 +989,7 @@ describe('src/js-logger.ts', () => {
       expect(env.window.__capgoKeepUrlPathNativeSubscribed).toBe(true);
       activeCallback!({ enabled: true });
       expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
-    } finally {
-      globalThis.setTimeout = origSetTimeout;
-    }
+    });
   });
 });
 
@@ -1209,30 +1079,15 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
 
   it('buffers startup navigation before native keepUrlPathAfterReload flag arrives on iOS', async () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
-    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-    let flagCallback: ((payload: { enabled?: boolean }) => void) | null = null;
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
-            if (eventName === '__capgoKeepUrlPathAfterReload') {
-              flagCallback = cb;
-            }
-            return Promise.resolve({ remove: async () => undefined });
-          },
-        },
-      },
-    };
+    const { getCallback } = captureKeepUrlPathListener(env);
 
     await loadHistoryFresh();
-    expect(flagCallback).not.toBeNull();
+    expect(getCallback()).not.toBeNull();
     env.history.pushState({}, '', '/next');
     // Not written to sessionStorage until native confirms keepUrlPathAfterReload is enabled.
     expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
 
-    flagCallback!({ enabled: true });
+    getCallback()!({ enabled: true });
     expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
       stack: ['/fresh', '/next'],
       index: 1,
@@ -1244,26 +1099,11 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
     const origPush = env.history.pushState;
     const origReplace = env.history.replaceState;
-    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-    let flagCallback: ((payload: { enabled?: boolean }) => void) | null = null;
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
-            if (eventName === '__capgoKeepUrlPathAfterReload') {
-              flagCallback = cb;
-            }
-            return Promise.resolve({ remove: async () => undefined });
-          },
-        },
-      },
-    };
+    const { getCallback } = captureKeepUrlPathListener(env);
 
     await loadHistoryFresh();
     env.history.pushState({}, '', '/next');
-    flagCallback!({ enabled: false });
+    getCallback()!({ enabled: false });
     expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
     expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBeNull();
     expect(env.history.pushState).toBe(origPush);
@@ -1289,27 +1129,12 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
 
   it('keeps retained bound History methods and host wrappers working after enabled=false cleanup and avoids double-recording on re-enable', async () => {
     const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
-    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-    let flagCallback: ((payload: { enabled?: boolean }) => void) | null = null;
-    env.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-      Plugins: {
-        CapacitorUpdater: {
-          addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
-            if (eventName === '__capgoKeepUrlPathAfterReload') {
-              flagCallback = cb;
-            }
-            return Promise.resolve({ remove: async () => undefined });
-          },
-        },
-      },
-    };
+    const { getCallback } = captureKeepUrlPathListener(env);
 
     await loadHistoryFresh();
     const { hostCalls, hostPush, hostReplace } = installHostHistoryWrappers(env);
 
-    flagCallback!({ enabled: false });
+    getCallback()!({ enabled: false });
     expect(env.history.pushState).toBe(hostPush);
     expect(env.history.replaceState).toBe(hostReplace);
 
@@ -1321,7 +1146,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
 
     // Re-enabling after cleanup must not let the stale retained wrapper double-record URLs.
-    flagCallback!({ enabled: true });
+    getCallback()!({ enabled: true });
     env.history.pushState({}, '', '/reenabled-route');
     expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
       stack: ['/after-replace', '/reenabled-route'],
@@ -1332,18 +1157,9 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
   it('keeps retained bound History methods and host wrappers working after retry exhaustion', async () => {
     const env2 = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
     (env2.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
-    const origSetTimeout = globalThis.setTimeout;
-    const retryCallbacks: (() => void)[] = [];
-    globalThis.setTimeout = ((fn: () => void) => {
-      retryCallbacks.push(fn);
-      return 0 as unknown as ReturnType<typeof setTimeout>;
-    }) as typeof setTimeout;
-    env2.window.Capacitor = {
-      isNativePlatform: () => true,
-      getPlatform: () => 'ios',
-    };
+    installIosUpdater(env2);
 
-    try {
+    await withQueuedTimeouts(async (retryCallbacks) => {
       await loadHistoryFresh();
       const { hostCalls, hostPush, hostReplace } = installHostHistoryWrappers(env2);
 
@@ -1359,9 +1175,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       expect(env2.originalPushCalls).toContain('/exhausted-push');
       expect(env2.originalReplaceCalls).toContain('/exhausted-replace');
       expect(env2.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
-    } finally {
-      globalThis.setTimeout = origSetTimeout;
-    }
+    });
   });
 
   it('stamps ready metadata on iOS, preserves inherited object properties, and maps UNIMPLEMENTED errors for stripped methods', async () => {
