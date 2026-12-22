@@ -138,7 +138,7 @@ final class LoggerSecurityTests: XCTestCase {
             logger.level = index.isMultiple(of: 2) ? .silent : .error
             logger.labels = ["info": "I\(index)"]
             _ = logger.labels
-            logger.setJSLogHandler(index.isMultiple(of: 3) ? nil : { _, _ in })
+            logger.setJSLogHandler(index.isMultiple(of: 3) ? nil : { _, _ in /* no-op handler for concurrency stress test */ })
             logger.time("t-\(index % 4)")
             logger.timeLog("t-\(index % 4)")
             logger.timeEnd("t-\(index % 4)")

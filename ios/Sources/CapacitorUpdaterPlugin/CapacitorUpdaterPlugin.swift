@@ -3706,18 +3706,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
+    struct ReadyCallContext {
+        var pageToken: String?
+        var stalePage: Bool = false
+        var pageOriginMs: Double?
+        var reloadStartedAtWallMs: Double = 0
+        var reloadStartedAtMonoMs: Double = 0
+        var nowWallMs: Double = Date().timeIntervalSince1970 * 1000
+        var nowMonoMs: Double = ProcessInfo.processInfo.systemUptime * 1000
+        var stalePageTokens: Set<String> = []
+    }
+
     static func shouldAcceptReadyCall(
         guardArmed: Bool,
         expectedGeneration: Int,
         reportedGeneration: Int?,
-        pageToken: String? = nil,
-        stalePage: Bool = false,
-        pageOriginMs: Double? = nil,
-        reloadStartedAtWallMs: Double = 0,
-        reloadStartedAtMonoMs: Double = 0,
-        nowWallMs: Double = Date().timeIntervalSince1970 * 1000,
-        nowMonoMs: Double = ProcessInfo.processInfo.systemUptime * 1000,
-        stalePageTokens: Set<String> = []
+        context: ReadyCallContext = ReadyCallContext()
     ) -> Bool {
         if !guardArmed {
             return true
@@ -3725,20 +3729,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if let reportedGeneration {
             return reportedGeneration == expectedGeneration
         }
-        if stalePage {
+        if context.stalePage {
             return false
         }
-        if let pageToken, !pageToken.isEmpty, stalePageTokens.contains(pageToken) {
+        if let pageToken = context.pageToken, !pageToken.isEmpty, context.stalePageTokens.contains(pageToken) {
             return false
         }
-        if let pageOriginMs {
-            let elapsedWall = nowWallMs - reloadStartedAtWallMs
-            let elapsedMono = nowMonoMs - reloadStartedAtMonoMs
-            if abs(elapsedWall - elapsedMono) <= 1000, pageOriginMs < reloadStartedAtWallMs - 10 {
+        if let pageOriginMs = context.pageOriginMs {
+            let elapsedWall = context.nowWallMs - context.reloadStartedAtWallMs
+            let elapsedMono = context.nowMonoMs - context.reloadStartedAtMonoMs
+            if abs(elapsedWall - elapsedMono) <= 1000, pageOriginMs < context.reloadStartedAtWallMs - 10 {
                 return false
             }
         }
-        if let pageToken, !pageToken.isEmpty {
+        if let pageToken = context.pageToken, !pageToken.isEmpty {
             return true
         }
         return false
@@ -3799,10 +3803,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let wallMs = self.reloadStartedAtWallMs
         let monoMs = self.reloadStartedAtMonoMs
         let staleTokens = self.stalePageTokens
-        let accepted = CapacitorUpdaterPlugin.shouldAcceptReadyCall(
-            guardArmed: armed,
-            expectedGeneration: expected,
-            reportedGeneration: reported,
+        let context = ReadyCallContext(
             pageToken: pageToken,
             stalePage: stalePage,
             pageOriginMs: pageOriginMs,
@@ -3811,6 +3812,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             nowWallMs: nowWallMs,
             nowMonoMs: nowMonoMs,
             stalePageTokens: staleTokens
+        )
+        let accepted = CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: armed,
+            expectedGeneration: expected,
+            reportedGeneration: reported,
+            context: context
         )
         if accepted, let pageToken, !pageToken.isEmpty {
             self.lastAcceptedPageToken = pageToken

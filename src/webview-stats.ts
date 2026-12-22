@@ -39,6 +39,23 @@ function isNativeIos(win: CapWindow): boolean {
   return cap?.isNativePlatform?.() === true && cap?.getPlatform?.() === 'ios';
 }
 
+let fallbackSessionCounter = 0;
+
+function generateSessionId(): string {
+  if (typeof globalThis !== 'undefined') {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID();
+    }
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  }
+  fallbackSessionCounter += 1;
+  return `${Date.now()}-${fallbackSessionCounter}`;
+}
+
 function asString(value: unknown): string {
   try {
     if (value === undefined) {
@@ -50,13 +67,19 @@ function asString(value: unknown): string {
     if (typeof value === 'string') {
       return value;
     }
-    if (typeof value === 'object' && value !== null && 'message' in value) {
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+      return String(value);
+    }
+    if (typeof value === 'symbol') {
+      return value.toString();
+    }
+    if (typeof value === 'object' && 'message' in value) {
       const msg = (value as { message?: unknown }).message;
       if (typeof msg === 'string') {
         return msg;
       }
     }
-    return String(value);
+    return JSON.stringify(value) ?? '';
   } catch {
     return '';
   }
@@ -66,7 +89,7 @@ function asStack(value: unknown): string {
   try {
     if (typeof value === 'object' && value !== null && 'stack' in value) {
       const stack = (value as { stack?: unknown }).stack;
-      return stack ? String(stack) : '';
+      return typeof stack === 'string' ? stack : '';
     }
     return '';
   } catch {
@@ -93,7 +116,7 @@ export function installWebViewStatsReporter(): void {
   let retries = 0;
   const queue: ReporterPayload[] = [];
   const seen: Record<string, boolean> = {};
-  const sessionId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const sessionId = generateSessionId();
 
   const getUpdater = () => win.Capacitor?.Plugins?.CapacitorUpdater ?? null;
 
@@ -194,7 +217,7 @@ export function installWebViewStatsReporter(): void {
 
   win.__capgoWebViewSessionStartedAt = String(Date.now());
   const previous = readSession();
-  if (previous && previous.active) {
+  if (previous?.active) {
     send({
       type: 'webview_unclean_restart',
       message: 'WebView restarted without a clean page unload',

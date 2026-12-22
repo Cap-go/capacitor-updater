@@ -4703,58 +4703,73 @@ class CapacitorUpdaterTests: XCTestCase {
             guardArmed: true,
             expectedGeneration: 2,
             reportedGeneration: nil,
-            pageToken: "fresh-token",
-            stalePage: true
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                stalePage: true
+            )
         ))
         XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
             guardArmed: true,
             expectedGeneration: 2,
             reportedGeneration: nil,
-            pageToken: "old-token",
-            stalePageTokens: ["old-token"]
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-token",
+                stalePageTokens: ["old-token"]
+            )
         ))
         XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
             guardArmed: true,
             expectedGeneration: 2,
             reportedGeneration: nil,
-            pageToken: "old-origin-token",
-            pageOriginMs: 1_900,
-            reloadStartedAtWallMs: 2_000,
-            reloadStartedAtMonoMs: 500,
-            nowWallMs: 2_250,
-            nowMonoMs: 750
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-origin-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750
+            )
         ))
         XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
             guardArmed: true,
             expectedGeneration: 2,
             reportedGeneration: nil,
-            pageToken: "clock-jump-token",
-            pageOriginMs: 1_900,
-            reloadStartedAtWallMs: 2_000,
-            reloadStartedAtMonoMs: 500,
-            nowWallMs: 5_000,
-            nowMonoMs: 750
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "clock-jump-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 5_000,
+                nowMonoMs: 750
+            )
         ))
         XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
             guardArmed: true,
             expectedGeneration: 2,
             reportedGeneration: nil,
-            pageToken: "fresh-origin-token",
-            pageOriginMs: 2_010,
-            reloadStartedAtWallMs: 2_000,
-            reloadStartedAtMonoMs: 500,
-            nowWallMs: 2_250,
-            nowMonoMs: 750
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-origin-token",
+                pageOriginMs: 2_010,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750
+            )
         ))
         XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
             guardArmed: true,
             expectedGeneration: 2,
             reportedGeneration: nil,
-            pageToken: "fresh-token"
+            context: CapacitorUpdaterPlugin.ReadyCallContext(pageToken: "fresh-token")
         ))
     }
 
     func testToDictBuildersWithoutMirror() {
+        let scheme = "https"
+        let host = "example.com"
+        let indexUrl = "\(scheme)://\(host)/index.html"
+        let bundleUrl = "\(scheme)://\(host)/bundle.zip"
+
         let setChannel = SetChannel()
         setChannel.status = "ok"
         setChannel.error = "none"
@@ -4785,16 +4800,16 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual((listChannelsDict["channels"] as? [[String: String]])?.first?["name"], "prod")
         XCTAssertEqual(listChannelsDict["error"] as? String, "err")
 
-        let partialEntry = ManifestEntry(file_name: "index.html", file_hash: nil, download_url: "https://example.com/index.html")
+        let partialEntry = ManifestEntry(file_name: "index.html", file_hash: nil, download_url: indexUrl)
         XCTAssertEqual(partialEntry.toDict() as? [String: String], [
             "file_name": "index.html",
-            "download_url": "https://example.com/index.html"
+            "download_url": indexUrl
         ])
 
         let appVersion = AppVersion()
         appVersion.version = "1.2.3"
         appVersion.checksum = "abc"
-        appVersion.url = "https://example.com/bundle.zip"
+        appVersion.url = bundleUrl
         appVersion.statusCode = 200
         appVersion.sessionKey = "key"
         appVersion.major = true
@@ -4803,7 +4818,7 @@ class CapacitorUpdaterTests: XCTestCase {
         let versionDict = appVersion.toDict()
         XCTAssertEqual(versionDict["version"] as? String, "1.2.3")
         XCTAssertEqual(versionDict["checksum"] as? String, "abc")
-        XCTAssertEqual(versionDict["url"] as? String, "https://example.com/bundle.zip")
+        XCTAssertEqual(versionDict["url"] as? String, bundleUrl)
         XCTAssertEqual(versionDict["statusCode"] as? Int, 200)
         XCTAssertEqual(versionDict["sessionKey"] as? String, "key")
         XCTAssertEqual(versionDict["major"] as? Bool, true)

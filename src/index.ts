@@ -24,10 +24,24 @@ type PluginWithInternalReady = CapacitorUpdaterPlugin & {
   notifyAppReady(options?: ReadyCallOptions): Promise<AppReadyResult>;
 };
 
-const pageToken =
-  typeof globalThis !== 'undefined' && typeof globalThis.crypto?.randomUUID === 'function'
-    ? globalThis.crypto.randomUUID()
-    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+let fallbackTokenCounter = 0;
+
+function generatePageToken(): string {
+  if (typeof globalThis !== 'undefined') {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID();
+    }
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+      const bytes = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  }
+  fallbackTokenCounter += 1;
+  return `${Date.now()}-${fallbackTokenCounter}`;
+}
+
+const pageToken = generatePageToken();
 const pageOriginMs =
   typeof performance !== 'undefined' && typeof performance.timeOrigin === 'number'
     ? performance.timeOrigin

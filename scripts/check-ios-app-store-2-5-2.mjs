@@ -54,94 +54,96 @@ const FORBIDDEN_RULES = [
 const CALL_ASYNC_JS = /\b__callAsyncJavaScript\s*\(/g;
 const OBJC_BRIDGE_FILE = 'WKWebView+CapgoObjcBridge.swift';
 
+function readLineComment(source, start) {
+  let i = start;
+  let text = '';
+  while (i < source.length && source[i] !== '\n') {
+    text += ' ';
+    i += 1;
+  }
+  return { text, nextIndex: i };
+}
+
+function readBlockComment(source, start) {
+  let i = start + 2;
+  let depth = 1;
+  let text = '  ';
+  while (i < source.length && depth > 0) {
+    const pair = source.slice(i, i + 2);
+    if (pair === '/*') {
+      depth += 1;
+      text += '  ';
+      i += 2;
+    } else if (pair === '*/') {
+      depth -= 1;
+      text += '  ';
+      i += 2;
+    } else {
+      text += source[i] === '\n' ? '\n' : ' ';
+      i += 1;
+    }
+  }
+  return { text, nextIndex: i };
+}
+
+function readMultilineString(source, start) {
+  let i = start + 3;
+  let text = '"""';
+  while (i < source.length) {
+    if (source[i] === '\\' && i + 1 < source.length) {
+      text += source.slice(i, i + 2);
+      i += 2;
+    } else if (source.slice(i, i + 3) === '"""') {
+      text += '"""';
+      return { text, nextIndex: i + 3 };
+    } else {
+      text += source[i];
+      i += 1;
+    }
+  }
+  return { text, nextIndex: i };
+}
+
+function readQuotedString(source, start) {
+  let i = start + 1;
+  let text = '"';
+  while (i < source.length) {
+    if (source[i] === '\\' && i + 1 < source.length) {
+      text += source.slice(i, i + 2);
+      i += 2;
+    } else {
+      text += source[i];
+      i += 1;
+      if (source[i - 1] === '"') {
+        return { text, nextIndex: i };
+      }
+    }
+  }
+  return { text, nextIndex: i };
+}
+
 function stripSwiftComments(source) {
   let result = '';
   let i = 0;
-  let blockDepth = 0;
-  let inString = false;
-  let inMultilineString = false;
 
   while (i < source.length) {
-    const ch = source[i];
-    const next = source[i + 1];
-
-    if (blockDepth > 0) {
-      if (ch === '/' && next === '*') {
-        blockDepth += 1;
-        result += '  ';
-        i += 2;
-      } else if (ch === '*' && next === '/') {
-        blockDepth -= 1;
-        result += '  ';
-        i += 2;
-      } else {
-        result += ch === '\n' ? '\n' : ' ';
-        i += 1;
-      }
-      continue;
-    }
-
-    if (inMultilineString) {
-      if (ch === '\\' && next !== undefined) {
-        result += ch + next;
-        i += 2;
-      } else if (source.slice(i, i + 3) === '"""') {
-        inMultilineString = false;
-        result += '"""';
-        i += 3;
-      } else {
-        result += ch;
-        i += 1;
-      }
-      continue;
-    }
-
-    if (inString) {
-      if (ch === '\\' && next !== undefined) {
-        result += ch + next;
-        i += 2;
-      } else if (ch === '"') {
-        inString = false;
-        result += ch;
-        i += 1;
-      } else {
-        result += ch;
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === '/' && next === '/') {
-      while (i < source.length && source[i] !== '\n') {
-        result += ' ';
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === '/' && next === '*') {
-      blockDepth = 1;
-      result += '  ';
-      i += 2;
-      continue;
-    }
-
-    if (source.slice(i, i + 3) === '"""') {
-      inMultilineString = true;
-      result += '"""';
-      i += 3;
-      continue;
-    }
-
-    if (ch === '"') {
-      inString = true;
-      result += ch;
+    const pair = source.slice(i, i + 2);
+    let token;
+    if (pair === '//') {
+      token = readLineComment(source, i);
+    } else if (pair === '/*') {
+      token = readBlockComment(source, i);
+    } else if (source.slice(i, i + 3) === '"""') {
+      token = readMultilineString(source, i);
+    } else if (source[i] === '"') {
+      token = readQuotedString(source, i);
+    } else {
+      result += source[i];
       i += 1;
       continue;
     }
-
-    result += ch;
-    i += 1;
+    result += token.text;
+    i = token.nextIndex;
   }
 
   return result;
