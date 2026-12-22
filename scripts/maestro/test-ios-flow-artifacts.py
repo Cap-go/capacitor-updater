@@ -164,6 +164,38 @@ run_flow live fake-flow
         self.assertEqual(result.stdout.strip(), '9 bash fake-device /private-bin /prepared')
         self.assertEqual(list(self.results.rglob('attempt-*')), [])
 
+    def test_driver_reuse_and_reset_preserve_each_flow_budget(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            + runner_function('reset_ios_maestro_driver')
+            + r"""
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+MAESTRO_DRIVER_STARTUP_TIMEOUT=9000
+unset SECONDS
+SECONDS=0
+terminate_maestro_xcodebuild() { :; }
+run_driver_with_timeout() {
+  echo starting
+  SECONDS=$((SECONDS + 3))
+}
+run_with_timeout() {
+  if [[ "$2" == bash ]]; then run_driver_with_timeout; return; fi
+  echo "budget $1 $3"
+  [[ "$attempt" == 2 ]]
+}
+run_flow live fake-flow
+run_flow live fake-flow
+echo "original $MAESTRO_TIMEOUT_SECONDS ${#IOS_MAESTRO_ENV[@]}"
+"""
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('starting\n'), 3)
+        self.assertEqual(result.stdout.count('budget 10 USE_XCODE_TEST_RUNNER=1'), 1)
+        self.assertEqual(result.stdout.count('budget 7 USE_XCODE_TEST_RUNNER=1'), 3)
+        self.assertIn('original 10 1', result.stdout)
+
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(
             FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')

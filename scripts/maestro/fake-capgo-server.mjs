@@ -243,7 +243,9 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
       if (event?.action) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
-        if (action === 'app_launch_ready') debugState.lastReadyVersion = event.version_name;
+        if (action === 'app_launch_ready' && event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version) {
+          debugState.lastReadyVersion = event.version_name;
+        }
         debugState.statsActions.push(action);
       }
     }

@@ -108,6 +108,9 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 200));
   await reportLaunch('edge-deferred-v1');
   assert.equal((await appliedState).debug.lastReadyVersion, 'edge-deferred-v1');
+  await reportLaunch('1.0');
+  const lateBuiltin = await (await request('/api/control/state?scenario=edge-deferred')).json();
+  assert.equal(lateBuiltin.debug.lastReadyVersion, 'edge-deferred-v1', 'A delayed builtin event must not erase readiness');
   const manifestUpdate = await (
     await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
   ).json();

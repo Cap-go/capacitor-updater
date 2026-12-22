@@ -4708,8 +4708,10 @@ public class CapacitorUpdaterUnitTest {
             when(readyA.getData()).thenReturn(new JSObject());
             plugin.notifyAppReady(readyA);
 
-            // Retire A's readiness ownership before selecting C without arming another wait.
-            invokePrivateVoidMethod(plugin, "clearPendingNotifyAppReadyWait");
+            // A background reload without a WebView must retire its own wait and leave no stale owner.
+            setPrivateField(plugin, "appInBackground", true);
+            assertFalse(plugin._reload());
+            assertEquals(-1, getPrivateField(plugin, "pendingNotifyAppReadyPhase"));
             when(updater.getBundleInfo("bundleC003")).thenReturn(bundleC);
             doReturn(bundleC).when(updater).getCurrentBundle();
             invokeSendReadyToJs(plugin, null, "Direct update superseded before replacement armed ready");
