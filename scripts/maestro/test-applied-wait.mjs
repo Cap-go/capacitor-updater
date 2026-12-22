@@ -13,7 +13,7 @@ assert.equal(globalThis.output.beforeAppliedLaunchMs, 100);
 elapsed = 0;
 globalThis.http = {
   get(url) {
-    assert.equal(url, 'http://localhost/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1&readyAfterMs=100');
+    assert.equal(url, 'http://localhost/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1&readyAfterMs=100&deadlineMs=' + (elapsed + 5000));
     elapsed += 5000;
     const poll = elapsed / 5000;
     const readyLaunchMs = poll >= readyOn ? 101 : 99;
