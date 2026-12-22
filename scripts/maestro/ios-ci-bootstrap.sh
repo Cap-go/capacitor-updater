@@ -92,13 +92,26 @@ stage_done() {
   echo "[bootstrap] $CURRENT_STAGE: done in $((SECONDS - STAGE_STARTED_AT))s"
 }
 
+finish_bootstrap() {
+  local status=$?
+  if (( status != 0 )); then
+    echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+  fi
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" ]]; then
+    rm -rf "$IOS_MAESTRO_BIN_DIR"
+  fi
+}
+
 run_bootstrap() {
   local simulator_id=""
   CURRENT_STAGE="setup"
 
   # A background writer must not race the runner's step-file processing.
   unset GITHUB_PATH GITHUB_ENV
-  trap 'echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"' ERR
+  # Bash 3.2 can exit without invoking ERR on a failed subshell function.
+  # Publish failures once from the bootstrap process, including that case.
+  IOS_MAESTRO_BIN_DIR=""
+  trap finish_bootstrap EXIT
 
   # Selecting (or creating) the simulator takes 40-90s on slow runners; doing it here lets the
   # foreground Maestro cache restore start right after checkout.
@@ -145,7 +158,6 @@ run_bootstrap() {
   stage_started "maestro driver"
   # shellcheck source=scripts/maestro/ios-maestro-env.sh
   source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
-  trap 'rm -rf "$IOS_MAESTRO_BIN_DIR"' EXIT
   MAESTRO_CLI_NO_ANALYTICS=1 run_with_timeout "$DRIVER_TIMEOUT_SECONDS" \
     "${IOS_MAESTRO_ENV[@]}" "$MAESTRO_BIN_DIR/maestro" test \
     --config "$ROOT_DIR/.maestro/config.yaml" \
@@ -156,7 +168,7 @@ run_bootstrap() {
     --flatten-debug-output \
     "$PREWARM_FLOW"
   rm -rf "$IOS_MAESTRO_BIN_DIR"
-  trap - EXIT
+  IOS_MAESTRO_BIN_DIR=""
   stage_done
   # Where the driver start spent its time (device discovery, XCTest runner start, first command).
   grep -hE 'Selected device|Install XCUITest runner|Running flow' "$STATE_DIR/prewarm-debug/maestro.log" 2>/dev/null |

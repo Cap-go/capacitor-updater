@@ -360,6 +360,9 @@ run_edge_case_once edge-direct-network-drop
         booted_id = simulator if boot_state == 'selected' else '11111111-2222-3333-4444-555555555555'
         tools = self.root / '.maestro' / 'bin'
         tools.mkdir(parents=True)
+        # Exercise macOS system Bash even when Homebrew Bash is first on PATH.
+        if boot_state == 'other':
+            (tools / 'bash').symlink_to('/bin/bash')
         xcrun = tools / 'xcrun'
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
