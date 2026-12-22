@@ -53,7 +53,7 @@ interface MockBrowserEnv {
   goCalls: number[];
   popstateEvents: unknown[];
   dispatchWindowEvent: (event: MockEvent) => void;
-  flushPendingGoPopstates: () => void;
+  flushPendingGoPopstates: () => Promise<void>;
   setLocationPath: (path: string) => void;
 }
 
@@ -91,7 +91,7 @@ function installMockBrowser(options: {
   const originalPushCalls: string[] = [];
   const goCalls: number[] = [];
   const popstateEvents: unknown[] = [];
-  const pendingGoPopstates: (() => void)[] = [];
+  const pendingGoPopstates: (() => Promise<void>)[] = [];
 
   const location = {
     href: new URL(options.initialPath, origin).toString(),
@@ -112,6 +112,21 @@ function installMockBrowser(options: {
     }
   };
 
+  const dispatchBrowserEvent = async (event: MockEvent): Promise<void> => {
+    if (event.type === 'popstate') {
+      popstateEvents.push(event);
+    }
+    const set = listeners.get(event.type);
+    if (!set) return;
+    for (const fn of [...set]) {
+      if (!set.has(fn)) {
+        continue;
+      }
+      fn(event);
+      await Promise.resolve();
+    }
+  };
+
   const documentObj = {
     readyState: options.readyState ?? 'complete',
     title: 'Test App',
@@ -121,6 +136,9 @@ function installMockBrowser(options: {
   const historyObj = {
     state: null as unknown,
     replaceState(state: unknown, _title: string, url?: string | URL | null) {
+      if (typeof state === 'function') {
+        throw new Error('DataCloneError');
+      }
       replaceCount += 1;
       const next = url ? String(url) : browserStack[browserIndex];
       originalReplaceCalls.push(next);
@@ -133,6 +151,9 @@ function installMockBrowser(options: {
       setLocationPath(next);
     },
     pushState(state: unknown, _title: string, url?: string | URL | null) {
+      if (typeof state === 'function') {
+        throw new Error('DataCloneError');
+      }
       const next = url ? String(url) : browserStack[browserIndex];
       originalPushCalls.push(next);
       browserStack.splice(browserIndex + 1, browserStack.length - (browserIndex + 1), next);
@@ -143,24 +164,32 @@ function installMockBrowser(options: {
     },
     go(delta = 0) {
       goCalls.push(delta);
-      const nextIndex = browserIndex + delta;
-      const runTraversal = () => {
-        if (nextIndex >= 0 && nextIndex < browserStack.length) {
-          browserIndex = nextIndex;
-          const rawState = browserStates[browserIndex];
-          const clonedState =
-            rawState && typeof rawState === 'object' ? JSON.parse(JSON.stringify(rawState)) : rawState;
-          historyObj.state = clonedState;
-          setLocationPath(browserStack[browserIndex]);
-          const ev = new MockEvent('popstate') as MockEvent & { state?: unknown };
-          ev.state = clonedState;
-          dispatchWindowEvent(ev);
+      const resolveTraversalEvent = (): (MockEvent & { state?: unknown }) | null => {
+        const nextIndex = browserIndex + delta;
+        if (nextIndex < 0 || nextIndex >= browserStack.length) {
+          return null;
         }
+        browserIndex = nextIndex;
+        const rawState = browserStates[browserIndex];
+        const clonedState = rawState && typeof rawState === 'object' ? JSON.parse(JSON.stringify(rawState)) : rawState;
+        historyObj.state = clonedState;
+        setLocationPath(browserStack[browserIndex]);
+        const ev = new MockEvent('popstate') as MockEvent & { state?: unknown };
+        ev.state = clonedState;
+        return ev;
       };
       if (options.asyncGo) {
-        pendingGoPopstates.push(runTraversal);
+        pendingGoPopstates.push(async () => {
+          const ev = resolveTraversalEvent();
+          if (ev) {
+            await dispatchBrowserEvent(ev);
+          }
+        });
       } else {
-        runTraversal();
+        const ev = resolveTraversalEvent();
+        if (ev) {
+          dispatchWindowEvent(ev);
+        }
       }
     },
   };
@@ -215,10 +244,10 @@ function installMockBrowser(options: {
     goCalls,
     popstateEvents,
     dispatchWindowEvent,
-    flushPendingGoPopstates() {
+    async flushPendingGoPopstates() {
       while (pendingGoPopstates.length > 0) {
         const fn = pendingGoPopstates.shift();
-        fn?.();
+        await fn?.();
       }
     },
     setLocationPath,
@@ -442,7 +471,7 @@ describe('src/history.ts', () => {
     expect(env.browserStack).toEqual(['/a', '/b', '/a']);
 
     // Flush the single async popstate caused by history.go(-2).
-    env.flushPendingGoPopstates();
+    await env.flushPendingGoPopstates();
 
     const afterGoPopstate = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
     expect(afterGoPopstate).toEqual({ stack: ['/a', '/b', '/a'], index: 0 });
@@ -1307,11 +1336,11 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     env2.history.pushState({}, '', '/c');
     env2.history.pushState({}, '', '/d');
     env2.history.go(-1);
-    env2.flushPendingGoPopstates();
+    await env2.flushPendingGoPopstates();
     listener2.getCallback()!({ enabled: true });
     // Flush rewind traversal to /b, then restore traversal to /c.
-    env2.flushPendingGoPopstates();
-    env2.flushPendingGoPopstates();
+    await env2.flushPendingGoPopstates();
+    await env2.flushPendingGoPopstates();
     expect(env2.browserStack).toEqual(['/a', '/b', '/c', '/d']);
     expect(env2.browserIndex).toBe(2);
     expect(env2.browserStack[env2.browserIndex]).toBe('/c');
@@ -1485,7 +1514,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     env.history.pushState({ step: 'c' }, '', '/c');
     listener.getCallback()!({ enabled: true });
     env.history.replaceState({ from: 'auth' }, '', '/login');
-    env.flushPendingGoPopstates();
+    await env.flushPendingGoPopstates();
     expect(env.browserStack).toEqual(['/a', '/b', '/login']);
     expect(env.history.state).toEqual({ from: 'auth' });
     expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').stack).toEqual([
@@ -1535,7 +1564,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
         new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
       );
       expect(envLate.browserStack).toEqual(['/b', '/c']);
-      envLate.flushPendingGoPopstates();
+      await envLate.flushPendingGoPopstates();
       expect(envLate.browserStack).toEqual(['/a', '/b', '/c']);
       expect(envLate.history.state).toEqual({ step: 'c' });
     });
@@ -1615,7 +1644,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       envTrim.history.pushState({}, '', `/p${i}`);
     }
     listenerTrim.getCallback()!({ enabled: true });
-    envTrim.flushPendingGoPopstates();
+    await envTrim.flushPendingGoPopstates();
     expect(envTrim.browserStack).toHaveLength(100);
     expect(envTrim.browserStack.at(-1)).toBe('/p204');
   });
@@ -1735,7 +1764,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     await loadHistoryFresh();
     env.history.pushState({ step: 'c' }, '', '/c');
     listener.getCallback()!({ enabled: true });
-    env.flushPendingGoPopstates();
+    await env.flushPendingGoPopstates();
     expect(redirected).toBe(true);
     expect(env.browserStack).toEqual(['/a', '/b', '/login']);
     expect(env.browserIndex).toBe(2);
@@ -1768,12 +1797,121 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       envLate.history.pushState({ step: 'c' }, '', '/c');
       listenerLate.getCallback()!({ enabled: true });
       timers.shift()!();
-      envLate.flushPendingGoPopstates();
+      await envLate.flushPendingGoPopstates();
       expect(lateRedirected).toBe(true);
       expect(envLate.browserStack).toEqual(['/a', '/b', '/login']);
       expect(envLate.browserIndex).toBe(2);
       expect(envLate.history.state).toEqual({ redirected: true });
     });
+  });
+
+  it('keeps popstate reconciliation marker alive across browser callback microtask checkpoints', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listener = captureKeepUrlPathListener(env);
+    let replaceRuns = 0;
+    (
+      env.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', () => {
+      if (replaceRuns === 0 && String((env.window.location as { href: string }).href).endsWith('/c')) {
+        replaceRuns += 1;
+        env.history.replaceState({ v: 2 }, '', '/c');
+      }
+    });
+    await loadHistoryFresh();
+    env.history.pushState({ v: 1 }, '', '/c');
+    env.history.pushState({ v: 9 }, '', '/d');
+    env.history.go(-1);
+    await env.flushPendingGoPopstates();
+    listener.getCallback()!({ enabled: true });
+    await env.flushPendingGoPopstates();
+    await env.flushPendingGoPopstates();
+    expect(replaceRuns).toBe(1);
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(env.browserIndex).toBe(2);
+    expect(env.history.state).toEqual({ v: 2 });
+  });
+
+  it('defers rewind cancellation until native pushState succeeds', async () => {
+    const envRejected = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    let rejectedThrew = false;
+    (
+      envRejected.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', () => {
+      if (!rejectedThrew && String((envRejected.window.location as { href: string }).href).endsWith('/b')) {
+        try {
+          envRejected.history.pushState(() => undefined, '', '/d');
+        } catch {
+          rejectedThrew = true;
+        }
+      }
+    });
+    const listenerRejected = captureKeepUrlPathListener(envRejected);
+    await loadHistoryFresh();
+    envRejected.history.pushState({ step: 'c' }, '', '/c');
+    listenerRejected.getCallback()!({ enabled: true });
+    await envRejected.flushPendingGoPopstates();
+    expect(rejectedThrew).toBe(true);
+    expect(envRejected.browserStack).toEqual(['/a', '/b', '/c']);
+    expect(envRejected.browserIndex).toBe(2);
+    expect(envRejected.history.state).toEqual({ step: 'c' });
+
+    restoreGlobals();
+    const envAccepted = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    let pushed = false;
+    (
+      envAccepted.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', () => {
+      if (!pushed && String((envAccepted.window.location as { href: string }).href).endsWith('/b')) {
+        pushed = true;
+        envAccepted.history.pushState({ ok: true }, '', '/d');
+      }
+    });
+    const listenerAccepted = captureKeepUrlPathListener(envAccepted);
+    await loadHistoryFresh();
+    envAccepted.history.pushState({ step: 'c' }, '', '/c');
+    listenerAccepted.getCallback()!({ enabled: true });
+    await envAccepted.flushPendingGoPopstates();
+    expect(pushed).toBe(true);
+    expect(envAccepted.browserStack).toEqual(['/b', '/d']);
+    expect(envAccepted.browserIndex).toBe(1);
+    expect(envAccepted.history.state).toEqual({ ok: true });
+    expect(JSON.parse(envAccepted.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/c', '/d'],
+      index: 3,
+    });
+  });
+
+  it('resolves queued async go() delta against current browserIndex at flush time', async () => {
+    const env = installMockBrowser({
+      initialPath: '/a',
+      readyState: 'complete',
+      asyncGo: true,
+    });
+    env.history.pushState({ step: 'b' }, '', '/b');
+    env.history.go(-1);
+    env.history.pushState({ step: 'c' }, '', '/c');
+    await env.flushPendingGoPopstates();
+    expect(env.browserStack).toEqual(['/a', '/b', '/c']);
+    expect(env.browserIndex).toBe(1);
+    expect(env.history.state).toEqual({ step: 'b' });
   });
 
   it('uses event.state rather than replaced history.state to disambiguate duplicate URL traversal identity', async () => {
