@@ -4,6 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#if CAPGO_UPDATER_ENCRYPTION
 import Foundation
 import Security
 import os.log
@@ -108,3 +109,4 @@ public struct RSAPublicKey {
         return Data(base64Encoded: encoded)
     }
 }
+#endif

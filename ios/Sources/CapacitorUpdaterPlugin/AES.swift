@@ -1,3 +1,4 @@
+#if CAPGO_UPDATER_ENCRYPTION
 import Foundation
 import CommonCrypto
 import CryptoKit
@@ -258,3 +259,4 @@ public struct AES128Key {
         }
     }
 }
+#endif

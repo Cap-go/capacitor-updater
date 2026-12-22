@@ -1125,9 +1125,13 @@ import UIKit
         }
 
         // Non-empty: must be a valid RSA key or crash
+        #if CAPGO_UPDATER_ENCRYPTION
         guard RSAPublicKey.load(rsaPublicKey: publicKey) != nil else {
             fatalError("Invalid public key in capacitor.config.json: failed to parse RSA key. Remove the key or provide a valid PEM-formatted RSA public key.")
         }
+        #else
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync; encrypted updates will fail closed")
+        #endif
 
         self.publicKey = publicKey
         self.cachedKeyId = CryptoCipher.calcKeyId(publicKey: publicKey)
@@ -2570,7 +2574,9 @@ import UIKit
 
         var tasks: [ManifestDownloadTask] = []
         var seenTargets = Set<String>()
+        #if CAPGO_UPDATER_ENCRYPTION
         let cachedRsaKey: RSAPublicKey? = self.publicKey.isEmpty ? nil : RSAPublicKey.load(rsaPublicKey: self.publicKey)
+        #endif
 
         for entry in manifest {
             autoreleasepool {
@@ -2616,11 +2622,18 @@ import UIKit
                         return
                     }
                     do {
+                        #if CAPGO_UPDATER_ENCRYPTION
                         let signed = try CryptoCipher.decryptBundleChecksum(
                             checksum: fileHash,
                             publicKey: self.publicKey,
                             cachedKey: cachedRsaKey
                         )
+                        #else
+                        let signed = try CryptoCipher.decryptBundleChecksum(
+                            checksum: fileHash,
+                            publicKey: self.publicKey
+                        )
+                        #endif
                         fileHash = signed.plain
                         ciphertextHash = signed.ciphertext
                     } catch {
