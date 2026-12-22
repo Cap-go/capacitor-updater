@@ -91,15 +91,23 @@ try {
   ).json();
   assert.deepEqual(recoveryUpdate, update, 'Recovery must offer the same release and original checksum');
   assert.deepEqual(Buffer.from(await (await request('/bundles/edge-deferred-v1.zip')).arrayBuffer()), bytes);
-  // A clean ZIP and the previous builtin check must not release the relaunch wait.
+  // Checking for updates and acknowledging the builtin page are both too early.
+  const reportLaunch = (version) =>
+    request('/api/stats?scenario=edge-deferred', {
+      method: 'POST',
+      body: JSON.stringify([{ action: 'app_launch_ready', version_name: version }]),
+    });
+  await reportLaunch('1.0');
+  await request('/api/updates/edge-deferred', { method: 'POST', body: JSON.stringify({ version_name: 'edge-deferred-v1' }) });
   const appliedPath = '/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1';
   const appliedState = request(appliedPath).then((r) => r.json());
   const appliedSignal = AbortSignal.timeout(2000);
   while (!logs.includes(appliedPath)) {
     await once(server.stdout, 'data', { signal: appliedSignal });
   }
-  await request('/api/updates/edge-deferred', { method: 'POST', body: JSON.stringify({ version_name: 'edge-deferred-v1' }) });
-  assert.equal((await appliedState).debug.lastUpdateRequest.payload.version_name, 'edge-deferred-v1');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await reportLaunch('edge-deferred-v1');
+  assert.equal((await appliedState).debug.lastReadyVersion, 'edge-deferred-v1');
   const manifestUpdate = await (
     await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
   ).json();

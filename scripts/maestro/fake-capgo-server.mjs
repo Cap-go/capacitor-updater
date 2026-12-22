@@ -79,6 +79,7 @@ function createScenarioDebugState() {
     lastChannelRequest: null,
     lastStatsRequest: null,
     lastUpdateRequest: null,
+    lastReadyVersion: null,
     requestCounts: {
       channel: 0,
       manifestFile: 0,
@@ -242,6 +243,7 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
       if (event?.action) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
+        if (action === 'app_launch_ready') debugState.lastReadyVersion = event.version_name;
         debugState.statsActions.push(action);
       }
     }
@@ -347,7 +349,7 @@ async function handleControlState(requestUrl) {
     const version = getActiveReleaseForScenario(scenario).version;
     for (let poll = 0; poll < 50; poll += 1) {
       const ready = waitForApplied
-        ? debugState.lastUpdateRequest?.payload.version_name === version
+        ? debugState.lastReadyVersion === version
         : debugState.bundleDownloads.served > 0;
       if (ready) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
