@@ -116,10 +116,29 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.artifacts.mkdir()
 
     def test_boot_only_leaves_xctest_startup_to_the_flow(self):
+        self.check_bootstrap('normal')
+
+    def test_live_boot_excludes_jobs_before_waiting(self):
+        self.check_bootstrap('cold')
+
+    def test_live_boot_accepts_selected_device_already_booted(self):
+        self.check_bootstrap('selected')
+
+    def test_live_boot_rejects_another_booted_device(self):
+        self.check_bootstrap('other')
+
+    def check_bootstrap(self, mode):
+        booted = SIMULATOR_ID if mode == 'selected' else '11111111-2222-3333-4444-555555555555'
         tools = self.root / '.maestro' / 'bin'
         tools.mkdir(parents=True)
+        (tools / 'bash').symlink_to('/bin/bash')
         for name, body in {
-            'xcrun': f"""if [ "$*" = "simctl list devices available" ]; then
+            'xcrun': f"""echo "$*" >> "$HOME/calls"
+if [ "$2" = boot ] && [ "{mode}" != cold ]; then exit 19; fi
+if [ "$*" = "simctl list devices booted -j" ]; then
+  echo '{{"devices":{{"iOS":[{{"udid":"{booted}"}}]}}}}'
+fi
+if [ "$*" = "simctl list devices available" ]; then
   echo "-- iOS 18.5 --"
   echo "    iPhone SE (3rd generation) ({SIMULATOR_ID}) (Shutdown)"
   echo "-- iOS 26.2 --"
@@ -132,12 +151,27 @@ fi""",
             tool.chmod(0o755)
         env = {'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': str(self.root),
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root / 'state'),
-               'CAPGO_MAESTRO_IOS_KEEP_DAEMONS': '1', 'CAPGO_MAESTRO_IOS_PREWARM_DRIVER': '0'}
+               'CAPGO_MAESTRO_IOS_KEEP_DAEMONS': '1' if mode == 'normal' else '0', 'CAPGO_MAESTRO_IOS_PREWARM_DRIVER': '0'}
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
+            if command == 'wait' and mode == 'other':
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((self.root / 'state' / 'status').read_text().strip(), 'failed:simulator boot')
+                self.assertNotIn('simctl bootstatus', (self.root / 'calls').read_text())
+                return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = (self.root / 'calls').read_text()
+        self.assertNotIn('bootout', calls)
+        boots = [line for line in calls.splitlines() if line.startswith('simctl boot')]
+        if mode == 'normal':
+            self.assertEqual(boots, [f'simctl bootstatus {SIMULATOR_ID} -b'])
+        else:
+            boot, ready = boots
+            self.assertTrue(boot.startswith(f'simctl boot {SIMULATOR_ID} '))
+            self.assertIn('--disabledJob=com.apple.healthd', boot.split())
+            self.assertEqual(ready, f'simctl bootstatus {SIMULATOR_ID}')
         self.assertIn('deferring Maestro startup', result.stdout)
         self.assertEqual((self.root / 'state' / 'simulator-id').read_text().strip(), SIMULATOR_ID)
         self.assertFalse((self.root / 'driver').exists())
