@@ -151,6 +151,8 @@ if (isBrowser) {
     let ignoreNextRestorePopstate = false;
     let originalPushState: typeof history.pushState | null = null;
     let originalReplaceState: typeof history.replaceState | null = null;
+    let patchedPushState: typeof history.pushState | null = null;
+    let patchedReplaceState: typeof history.replaceState | null = null;
 
     const applyNavigationToStack = (stored: StoredHistory, normalized: string, replace: boolean): StoredHistory => {
       let { stack, index } = stored;
@@ -343,36 +345,53 @@ if (isBrowser) {
     };
 
     const patchHistory = () => {
-      if (originalPushState && originalReplaceState) {
+      if (patchedPushState && patchedReplaceState) {
         return;
       }
-      originalPushState = history.pushState;
-      originalReplaceState = history.replaceState;
+      const nativePushState = history.pushState;
+      const nativeReplaceState = history.replaceState;
+      originalPushState = nativePushState;
+      originalReplaceState = nativeReplaceState;
 
-      history.pushState = function pushStatePatched(state: any, title: string, url?: string | URL | null) {
-        const result = originalPushState?.call(history, state, title, url as any);
+      const pushWrapper: typeof history.pushState = function pushStatePatched(
+        state: any,
+        title: string,
+        url?: string | URL | null,
+      ) {
+        const result = nativePushState.call(history, state, title, url as any);
         record(url, false);
         return result;
       };
 
-      history.replaceState = function replaceStatePatched(state: any, title: string, url?: string | URL | null) {
-        const result = originalReplaceState?.call(history, state, title, url as any);
+      const replaceWrapper: typeof history.replaceState = function replaceStatePatched(
+        state: any,
+        title: string,
+        url?: string | URL | null,
+      ) {
+        const result = nativeReplaceState.call(history, state, title, url as any);
         record(url, true);
         return result;
       };
+
+      patchedPushState = pushWrapper;
+      patchedReplaceState = replaceWrapper;
+      history.pushState = pushWrapper;
+      history.replaceState = replaceWrapper;
 
       window.addEventListener('popstate', popstateHandler);
     };
 
     const unpatchHistory = () => {
-      if (originalPushState) {
+      if (originalPushState && history.pushState === patchedPushState) {
         history.pushState = originalPushState;
-        originalPushState = null;
       }
-      if (originalReplaceState) {
+      if (originalReplaceState && history.replaceState === patchedReplaceState) {
         history.replaceState = originalReplaceState;
-        originalReplaceState = null;
       }
+      originalPushState = null;
+      originalReplaceState = null;
+      patchedPushState = null;
+      patchedReplaceState = null;
       window.removeEventListener('popstate', popstateHandler);
     };
 

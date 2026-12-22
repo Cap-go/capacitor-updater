@@ -539,7 +539,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let readyGuardLock = NSLock()
     private var readyGuardArmed = false
     private var readyGeneration = 0
+    private enum NavigationTrackingMode {
+        case none
+        case delegate
+        case kvo
+    }
+
     private var readyNavigationTracked = false
+    private var readyNavigationKvoTracked = false
     private var readyNavigationCommitted = false
     private var acceptNextCommitAfterTermination = false
     private var kvoSawReloadStart = false
@@ -2502,9 +2509,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.logger.error("Cannot get capBridge")
             return false
         }
-        let navigationTracked = self.installNavigationCommitProxyIfNeeded(webView: vc.webView)
+        let trackingMode = self.installNavigationCommitProxyIfNeeded(webView: vc.webView)
         self.logger.setJSLogListenerReady(false)
-        self.armReadyGuard(navigationTracked: navigationTracked)
+        self.armReadyGuard(trackingMode: trackingMode)
         let pendingNavigation: WKNavigation?
         if self.keepUrlPathAfterReload {
             if let currentURL = vc.webView?.url {
@@ -3901,9 +3908,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if let pageToken = context.pageToken, !pageToken.isEmpty {
             return true
         }
-        // Backward-compatibility: once the replacement WKNavigation commits, allow earlier-v9 OTA bundles
-        // that call notifyAppReady() without pageToken/loadGeneration to confirm readiness.
-        return context.navigationTracked && context.navigationCommitted
+        // Backward-compatibility: once the replacement navigation commits (via delegate or KVO fallback),
+        // allow earlier-v9 OTA bundles calling notifyAppReady() without pageToken/loadGeneration to confirm readiness.
+        return context.navigationCommitted
     }
 
     private func invalidateKvoNavigationObservers() {
@@ -3914,13 +3921,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         kvoObservedWebView = nil
     }
 
-    private func installNavigationCommitProxyIfNeeded(webView: WKWebView?) -> Bool {
+    private func installNavigationCommitProxyIfNeeded(webView: WKWebView?) -> NavigationTrackingMode {
         guard let webView else {
-            return false
+            return .none
         }
         if let proxy = navigationCommitProxy, webView.navigationDelegate === proxy {
             invalidateKvoNavigationObservers()
-            return true
+            return .delegate
         }
         if let delegationHandler = webView.navigationDelegate as? WebViewDelegationHandler {
             invalidateKvoNavigationObservers()
@@ -3938,7 +3945,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             )
             self.navigationCommitProxy = proxy
             webView.navigationDelegate = proxy
-            return true
+            return .delegate
         }
         if kvoObservedWebView !== webView || kvoIsLoadingObservation == nil || kvoEstimatedProgressObservation == nil {
             invalidateKvoNavigationObservers()
@@ -3957,7 +3964,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             kvoObservedWebView = webView
         }
-        return true
+        return .kvo
     }
 
     func handleWebContentProcessDidTerminate() {
@@ -3989,7 +3996,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func handleKvoIsLoadingChange(oldValue: Bool?, newValue: Bool?, estimatedProgress: Double) {
         readyGuardLock.lock()
         defer { readyGuardLock.unlock() }
-        guard readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted else {
+        guard readyGuardArmed && readyNavigationKvoTracked && !readyNavigationCommitted else {
             return
         }
         if newValue == true {
@@ -4002,7 +4009,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func handleKvoEstimatedProgressChange(oldValue: Double?, newValue: Double?) {
         readyGuardLock.lock()
         defer { readyGuardLock.unlock() }
-        guard readyGuardArmed && readyNavigationTracked && !readyNavigationCommitted,
+        guard readyGuardArmed && readyNavigationKvoTracked && !readyNavigationCommitted,
               let newValue else {
             return
         }
@@ -4030,12 +4037,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         readyGuardLock.unlock()
     }
 
-    private func armReadyGuard(navigationTracked: Bool) {
+    private func armReadyGuard(trackingMode: NavigationTrackingMode) {
         readyGuardLock.lock()
         let generation = self.readyGeneration + 1
         self.readyGeneration = generation
         self.readyGuardArmed = true
-        self.readyNavigationTracked = navigationTracked
+        self.readyNavigationTracked = (trackingMode == .delegate)
+        self.readyNavigationKvoTracked = (trackingMode == .kvo)
         self.readyNavigationCommitted = false
         self.acceptNextCommitAfterTermination = false
         self.kvoSawReloadStart = false
@@ -5250,8 +5258,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         pendingNotifyAppReady = true
     }
 
-    func armReadyGuardForTesting(navigationTracked: Bool) {
-        armReadyGuard(navigationTracked: navigationTracked)
+    func armReadyGuardForTesting(navigationTracked: Bool, kvoTracked: Bool = false) {
+        if navigationTracked {
+            armReadyGuard(trackingMode: .delegate)
+        } else if kvoTracked {
+            armReadyGuard(trackingMode: .kvo)
+        } else {
+            armReadyGuard(trackingMode: .none)
+        }
     }
 
     func recordPendingReloadNavigationForTesting(_ navigation: WKNavigation?) {

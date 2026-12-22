@@ -1270,6 +1270,99 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(env.history.replaceState).toBe(origReplace);
   });
 
+  it('keeps retained bound History methods and host wrappers working after enabled=false cleanup', async () => {
+    const env = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
+    (env.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    let flagCallback: ((payload: { enabled?: boolean }) => void) | null = null;
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        CapacitorUpdater: {
+          addListener: (eventName: string, cb: (payload: { enabled?: boolean }) => void) => {
+            if (eventName === '__capgoKeepUrlPathAfterReload') {
+              flagCallback = cb;
+            }
+            return Promise.resolve({ remove: async () => undefined });
+          },
+        },
+      },
+    };
+
+    await loadHistoryFresh();
+    const retainedPush = env.history.pushState.bind(env.history);
+    const retainedReplace = env.history.replaceState.bind(env.history);
+    const hostCalls: string[] = [];
+    const hostPush = function hostPushWrapper(state: unknown, title: string, url?: string | URL | null) {
+      hostCalls.push(`push:${String(url)}`);
+      return retainedPush(state, title, url);
+    };
+    const hostReplace = function hostReplaceWrapper(state: unknown, title: string, url?: string | URL | null) {
+      hostCalls.push(`replace:${String(url)}`);
+      return retainedReplace(state, title, url);
+    };
+    env.history.pushState = hostPush;
+    env.history.replaceState = hostReplace;
+
+    flagCallback!({ enabled: false });
+    expect(env.history.pushState).toBe(hostPush);
+    expect(env.history.replaceState).toBe(hostReplace);
+
+    env.history.pushState({}, '', '/after-push');
+    env.history.replaceState({}, '', '/after-replace');
+    expect(hostCalls).toEqual(['push:/after-push', 'replace:/after-replace']);
+    expect(env.originalPushCalls).toContain('/after-push');
+    expect(env.originalReplaceCalls).toContain('/after-replace');
+    expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+  });
+
+  it('keeps retained bound History methods and host wrappers working after retry exhaustion', async () => {
+    const env2 = installMockBrowser({ initialPath: '/fresh', readyState: 'complete' });
+    (env2.document as unknown as Record<string, unknown>).addEventListener = () => undefined;
+    const origSetTimeout = globalThis.setTimeout;
+    const retryCallbacks: (() => void)[] = [];
+    globalThis.setTimeout = ((fn: () => void) => {
+      retryCallbacks.push(fn);
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    env2.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+
+    try {
+      await loadHistoryFresh();
+      const retainedPush = env2.history.pushState.bind(env2.history);
+      const retainedReplace = env2.history.replaceState.bind(env2.history);
+      const hostCalls: string[] = [];
+      const hostPush = function hostPushWrapper(state: unknown, title: string, url?: string | URL | null) {
+        hostCalls.push(`push:${String(url)}`);
+        return retainedPush(state, title, url);
+      };
+      const hostReplace = function hostReplaceWrapper(state: unknown, title: string, url?: string | URL | null) {
+        hostCalls.push(`replace:${String(url)}`);
+        return retainedReplace(state, title, url);
+      };
+      env2.history.pushState = hostPush;
+      env2.history.replaceState = hostReplace;
+
+      while (retryCallbacks.length > 0) {
+        retryCallbacks.shift()!();
+      }
+      expect(env2.history.pushState).toBe(hostPush);
+      expect(env2.history.replaceState).toBe(hostReplace);
+
+      env2.history.pushState({}, '', '/exhausted-push');
+      env2.history.replaceState({}, '', '/exhausted-replace');
+      expect(hostCalls).toEqual(['push:/exhausted-push', 'replace:/exhausted-replace']);
+      expect(env2.originalPushCalls).toContain('/exhausted-push');
+      expect(env2.originalReplaceCalls).toContain('/exhausted-replace');
+      expect(env2.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+    }
+  });
+
   it('stamps ready metadata on iOS, preserves inherited object properties, and maps UNIMPLEMENTED errors for stripped methods', async () => {
     const { wrapCapacitorUpdaterPlugin } = await import(`../src/index.ts?test=${++importCounter}`);
     let capturedReadyArg: unknown;

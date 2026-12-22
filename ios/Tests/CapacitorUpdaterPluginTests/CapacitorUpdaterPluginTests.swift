@@ -4960,9 +4960,14 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testReadyGuardKvoFallbackTracksCommitForCustomDelegates() {
         let plugin = TestableCapacitorUpdaterPlugin()
-        plugin.armReadyGuardForTesting(navigationTracked: true)
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
 
-        // Provisional progress (<= 0.1) must not commit the replacement navigation.
+        // Under approximate KVO fallback, fresh-token calls must not wait for WebKit KVO ordering,
+        // while stale-page calls remain rejected and legacy untagged calls wait for observed commit.
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token", stalePage: true))
+
+        // Provisional progress (<= 0.1) must not commit the replacement navigation for legacy untagged calls.
         plugin.handleKvoEstimatedProgressChange(oldValue: 0.0, newValue: 0.1)
         XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
         XCTAssertFalse(plugin.acceptsReadyCallForTesting())
@@ -4974,13 +4979,13 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
         XCTAssertFalse(plugin.acceptsReadyCallForTesting())
 
-        // Advancing progress past 0.1 after reload start commits the load.
+        // Advancing progress past 0.1 after reload start commits the load for legacy untagged calls.
         plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.5)
         XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
         XCTAssertTrue(plugin.acceptsReadyCallForTesting())
 
         // Fast completion transitioning isLoading true -> false at 1.0 also commits.
-        plugin.armReadyGuardForTesting(navigationTracked: true)
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
         plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
         plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 1.0)
         XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
