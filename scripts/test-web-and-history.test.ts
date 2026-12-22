@@ -1914,6 +1914,106 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(env.history.state).toEqual({ step: 'b' });
   });
 
+  it('reconciles intervening pushState calls made while an async pre-restore rewind is pending', async () => {
+    // Codex P2 scenario: saved ['/a', '/b'], startup push /c, native auth, intervening push /d before queued go(-1).
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({ step: 'c' }, '', '/c');
+    listener.getCallback()!({ enabled: true });
+    env.history.pushState({ step: 'd' }, '', '/d');
+    await env.flushPendingGoPopstates();
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(env.browserIndex).toBe(3);
+    expect(env.history.state).toEqual({ step: 'd' });
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/c', '/d'],
+      index: 3,
+    });
+    env.history.go(-1);
+    await env.flushPendingGoPopstates();
+    expect(env.browserStack[env.browserIndex]).toBe('/c');
+    expect(env.history.state).toEqual({ step: 'c' });
+    env.history.go(-1);
+    await env.flushPendingGoPopstates();
+    expect(env.browserStack[env.browserIndex]).toBe('/b');
+    env.history.go(-1);
+    await env.flushPendingGoPopstates();
+    expect(env.browserStack[env.browserIndex]).toBe('/a');
+
+    // Multiple intervening pushes with a duplicate startup URL carrying distinct state.
+    restoreGlobals();
+    const envDup = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listenerDup = captureKeepUrlPathListener(envDup);
+    await loadHistoryFresh();
+    envDup.history.pushState({ step: 'b2' }, '', '/b');
+    listenerDup.getCallback()!({ enabled: true });
+    envDup.history.pushState({ step: 'd' }, '', '/d');
+    envDup.history.pushState({ step: 'e' }, '', '/e');
+    await envDup.flushPendingGoPopstates();
+    expect(envDup.browserStack).toEqual(['/a', '/b', '/b', '/d', '/e']);
+    expect(envDup.browserIndex).toBe(4);
+    expect(envDup.history.state).toEqual({ step: 'e' });
+
+    // Delayed (lateRewindActive) completion preserves pending push count and ignores stale timeouts.
+    restoreGlobals();
+    await withQueuedTimeouts(async (timers) => {
+      const envLate = installMockBrowser({
+        initialPath: '/b',
+        readyState: 'complete',
+        keepFlag: true,
+        stored: { stack: ['/a', '/b'], index: 1 },
+        asyncGo: true,
+      });
+      const listenerLate = captureKeepUrlPathListener(envLate);
+      await loadHistoryFresh();
+      envLate.history.pushState({ step: 'c' }, '', '/c');
+      listenerLate.getCallback()!({ enabled: true });
+      envLate.history.pushState({ step: 'd' }, '', '/d');
+      expect(timers).toHaveLength(2);
+      // Stale timeout from before compensating push must not trigger lateRewindActive prematurely.
+      timers.shift()!();
+      // Latest timeout transitions to lateRewindActive with pendingPushes preserved.
+      timers.shift()!();
+      await envLate.flushPendingGoPopstates();
+      expect(envLate.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+      expect(envLate.browserIndex).toBe(3);
+      expect(envLate.history.state).toEqual({ step: 'd' });
+    });
+
+    // Throwing intervening pushState must not queue a compensating go(-1) and must still restore ['/a', '/b', '/c'].
+    restoreGlobals();
+    const envThrow = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listenerThrow = captureKeepUrlPathListener(envThrow);
+    await loadHistoryFresh();
+    envThrow.history.pushState({ step: 'c' }, '', '/c');
+    listenerThrow.getCallback()!({ enabled: true });
+    expect(() => envThrow.history.pushState(() => undefined, '', '/d')).toThrow('DataCloneError');
+    expect(envThrow.goCalls).toEqual([-1]);
+    await envThrow.flushPendingGoPopstates();
+    expect(envThrow.browserStack).toEqual(['/a', '/b', '/c']);
+    expect(envThrow.browserIndex).toBe(2);
+    expect(envThrow.history.state).toEqual({ step: 'c' });
+  });
+
   it('uses event.state rather than replaced history.state to disambiguate duplicate URL traversal identity', async () => {
     const env = installMockBrowser({
       initialPath: '/b',
