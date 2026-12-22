@@ -138,6 +138,8 @@ jobs:
       - name: Setup Java and Gradle dependency cache
         id: android_gradle
         uses: ./.github/actions/setup-android-gradle
+      - name: Check Java 21
+        uses: Cap-go/.github/actions/check-java-21@main
       - name: Build plugin bundle
         run: bun run build
       - name: Build and test Android plugin
