@@ -115,13 +115,26 @@ class IOSFlowArtifactTests(unittest.TestCase):
         for name, body in {
             'nc': 'exit "$FREE"',
             'curl': 'echo "$*" >> "$HOME/calls"',
-            'xcrun': '''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
+            'xcrun': r'''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
 case "$2" in
   install) test -f "$4/Info.plist" ;;
   get_app_container)
     if [ ! -f "$HOME/registered" ]; then touch "$HOME/registered"; exit 2; fi
     echo "$HOME/prepared/maestro-driver-iosUITests-Runner.app" ;;
-  launch) test -f "$HOME/registered" || exit 8; exit "$LAUNCH" ;;
+  launch)
+    test -f "$HOME/registered" || exit 8
+    case "$LAUNCH" in
+      delayed|wrong)
+        if [ ! -f "$HOME/denied" ]; then
+          touch "$HOME/denied"
+          bundle="$4"
+          if [ "$LAUNCH" = wrong ]; then bundle=other; fi
+          echo "The request was denied by service delegate (SBMainWorkspace) for reason: NotFound (\"Application \"$bundle\" is unknown to FrontBoard\")." >&2
+          exit 1
+        fi ;;
+      *) if [ "$LAUNCH" != 0 ]; then exit "$LAUNCH"; fi ;;
+    esac
+    echo "$4: 123" >> "$HOME/started" ;;
   *) exit 9 ;;
 esac''',
         }.items():
@@ -138,11 +151,12 @@ esac''',
         self.assertFalse(calls.exists())
         # Launch must use the already extracted app.
         (lib / 'maestro-ios-driver.jar').unlink()
-        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0)]:
+        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0)]:
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
-            (self.root / 'registered').unlink(missing_ok=True)
+            for marker in ('registered', 'denied', 'started'):
+                (self.root / marker).unlink(missing_ok=True)
             result = subprocess.run(['bash', str(script), 'selected', str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
                                          'FREE': free, 'LAUNCH': launch},
@@ -156,7 +170,10 @@ esac''',
             lookup = 'simctl get_app_container selected dev.mobile.maestro-driver-iosUITests.xctrunner app'
             self.assertEqual(log.count(lookup), 2)
             self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
-            self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'), 1)
+            self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'),
+                             2 if launch == 'delayed' else 1)
+            started = self.root / 'started'
+            self.assertEqual(len(started.read_text().splitlines()) if started.exists() else 0, int(expected == 0))
             self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
 
     def run_shell(self, script, ending='pass'):
