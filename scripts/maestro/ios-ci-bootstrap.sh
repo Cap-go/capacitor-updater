@@ -29,27 +29,8 @@ BOOT_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS:-240}"
 INSTALL_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS:-300}"
 DRIVER_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DRIVER_SECONDS:-300}"
 
-run_with_timeout() {
-  local timeout_seconds="$1"
-  shift
-
-  python3 - "$timeout_seconds" "$@" <<'PY'
-import os
-import signal
-import subprocess
-import sys
-
-timeout = int(sys.argv[1])
-process = subprocess.Popen(sys.argv[2:], start_new_session=True)
-try:
-    sys.exit(process.wait(timeout=timeout))
-except subprocess.TimeoutExpired:
-    os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
-    print(f"Timed out after {timeout}s: {' '.join(sys.argv[2:])}", file=sys.stderr)
-    sys.exit(124)
-PY
-}
+# shellcheck source=scripts/maestro/ios-driver-timeout.sh
+source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 
 stage_started() {
   CURRENT_STAGE="$1"

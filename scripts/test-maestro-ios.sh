@@ -98,6 +98,8 @@ cleanup() {
 
 trap cleanup EXIT
 
+# shellcheck source=scripts/maestro/ios-driver-timeout.sh
+source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 # shellcheck source=scripts/maestro/ios-maestro-env.sh
 source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
 

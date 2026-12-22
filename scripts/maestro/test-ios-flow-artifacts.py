@@ -71,10 +71,15 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.artifacts.mkdir()
 
     def run_smoke_helper(self, command):
-        smoke = ENV_SCRIPT
-        start = smoke.index('run_with_timeout() {')
-        helper = smoke[start:smoke.index('\n}', start) + 2]
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
         return self.run_shell(helper + '\nrun_with_timeout ' + command)
+
+    def test_child_signal_exit_status(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
+            with self.subTest(signal=sig):
+                result = self.run_smoke_helper(f"""5 bash -c 'kill -{sig.name[3:]} "$$"'""")
+                self.assertEqual(result.returncode, 128 + sig, result.stderr)
+        self.assertEqual(self.run_smoke_helper("5 bash -c 'exit 7'").returncode, 7)
 
     def test_smoke_interrupt_stops_nested_launch(self):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
