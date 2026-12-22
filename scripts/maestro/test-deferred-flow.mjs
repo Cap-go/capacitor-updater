@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { runInNewContext } from 'node:vm';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const flowDir = new URL('../../.maestro/ios/', import.meta.url);
 const [, deferred] = Bun.YAML.parse(await readFile(new URL('live-update-deferred.yaml', flowDir), 'utf8'));
@@ -68,26 +69,9 @@ assert.deepEqual(recovery[relaunch + 1]?.runScript, {
 });
 assert.equal(recovery[relaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${APPLIED_PATTERN}');
 assert.equal(recovery[relaunch + 2]?.runFlow?.env?.CAPGO_MAESTRO_SUMMARY_WAIT_MS, '${output.remainingSummaryMs}');
-const waitScript = await readFile(new URL('edge-case-wait-applied.js', flowDir), 'utf8');
-for (const [budget, readyOn, expectedWait] of [[120000, 2, 10000], [120000, Infinity, 30000], [8000, Infinity, 0]]) {
-  let elapsed = 0;
-  const output = {};
-  runInNewContext(waitScript, {
-    HOST_SERVER_URL: 'http://localhost',
-    SCENARIO_ID: 'edge-deferred',
-    SUMMARY_BUDGET: String(budget),
-    Date: { now: () => elapsed },
-    output,
-    http: {
-      get(url) {
-        assert.equal(url, 'http://localhost/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1');
-        elapsed += 5000;
-        const lastReadyVersion = elapsed / 5000 >= readyOn ? 'v1' : 'builtin';
-        return { ok: true, body: JSON.stringify({ activeRelease: 'v1', debug: { lastReadyVersion } }) };
-      },
-    },
-  });
-  assert.equal(elapsed, expectedWait);
-  assert.equal(output.remainingSummaryMs, budget - expectedWait);
+// Each case gets fresh Maestro globals and its own module cache.
+const fixture = fileURLToPath(new URL('test-applied-wait.mjs', import.meta.url));
+for (const args of [['120000', '2', '10000'], ['120000', 'Infinity', '30000'], ['8000', 'Infinity', '0']]) {
+  execFileSync('node', [fixture, ...args], { timeout: 5000 });
 }
 console.log('Deferred flow checks passed, including original, queued and active recovery states.');
