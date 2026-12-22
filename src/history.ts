@@ -221,6 +221,7 @@ if (isBrowser) {
     let lateRewindTargetNavIndex: number | null = null;
     let lateRewindTargetStateFingerprint: string | null = null;
     let lateRewindPendingPushes = 0;
+    let lateRewindDeferredPushes = 0;
     let isRestoring = false;
     let hasRestored = false;
     let restoreScheduled = false;
@@ -287,6 +288,7 @@ if (isBrowser) {
       lateRewindTargetNavIndex = null;
       lateRewindTargetStateFingerprint = null;
       lateRewindPendingPushes = 0;
+      lateRewindDeferredPushes = 0;
     };
 
     const clearPendingReconciledMarker = () => {
@@ -591,12 +593,6 @@ if (isBrowser) {
         updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
         return;
       }
-      if (lateRewindActive && pendingRewindMatchToken === 0) {
-        clearLateRewind();
-        clearStartupMetadata();
-        hasRestored = true;
-        restoredEntryCount = 0;
-      }
       restoredEntryCount = 0;
       if (!hasRestored) {
         const result = applyNavigationWithMeta(readStored(), normalized, replace, acceptedState);
@@ -725,6 +721,7 @@ if (isBrowser) {
           lateRewindTargetNavIndex = targetNavIndex;
           lateRewindTargetStateFingerprint = targetStateFingerprint;
           lateRewindPendingPushes = pendingPushes;
+          lateRewindDeferredPushes = 0;
         }, REWIND_TIMEOUT_MS);
       };
       const onRewindPopstate = (event?: Event) => {
@@ -959,8 +956,10 @@ if (isBrowser) {
         return false;
       }
       if (isRewinding || lateRewindActive) {
-        const rewindPendingPushes = isRewinding ? activeRewindPendingPushes : lateRewindPendingPushes;
-        if (rewindPendingPushes > 0) {
+        const rewindStepsRemaining = isRewinding
+          ? activeRewindPendingPushes
+          : lateRewindPendingPushes + lateRewindDeferredPushes;
+        if (rewindStepsRemaining > 0) {
           return false;
         }
         const rewindTargetUrl = isRewinding ? activeRewindTargetUrl : lateRewindTargetUrl;
@@ -1058,6 +1057,21 @@ if (isBrowser) {
           lateRewindPendingPushes -= 1;
           return;
         }
+        if (lateRewindDeferredPushes > 0) {
+          const navIdx = lateRewindTargetNavIndex !== null ? getNavigationEntryIndex(win) : null;
+          if (navIdx !== null && navIdx === lateRewindTargetNavIndex) {
+            clearLateRewind();
+            restoreHistory();
+            return;
+          }
+          const remainingOffset = lateRewindDeferredPushes;
+          const targetUrl = lateRewindTargetUrl;
+          const targetNavIndex = lateRewindTargetNavIndex;
+          const targetStateFingerprint = lateRewindTargetStateFingerprint;
+          clearLateRewind();
+          startRewindBeforeRestore(remainingOffset, targetUrl, targetNavIndex, targetStateFingerprint);
+          return;
+        }
         const matchedBeforeMutation = pendingRewindMatchToken !== 0;
         clearPendingRewindMatchMarker();
         const hasEventState = event !== undefined && 'state' in event;
@@ -1131,8 +1145,12 @@ if (isBrowser) {
             restoredEntryCount = 0;
           }
           record(url, false);
-          if (!shouldCancelRewind && isRewinding) {
-            compensateRewindPush?.();
+          if (!shouldCancelRewind) {
+            if (isRewinding) {
+              compensateRewindPush?.();
+            } else if (lateRewindActive) {
+              lateRewindDeferredPushes += 1;
+            }
           }
         }
         return result;
