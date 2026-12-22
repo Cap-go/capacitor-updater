@@ -67,10 +67,18 @@ boot_simulator() {
     flags+=("--disabledJob=$label")
   done
   echo "[bootstrap] excluding ${#flags[@]} simulator jobs at boot"
-  # Supervise both commands together. Never start a second, unconfigured boot.
+  # bootstatus waits for readiness by default. Its -b option could start a
+  # second boot without our exclusions if the simulator shut down meanwhile.
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" bash -c '
-    xcrun simctl boot "$@" && exec xcrun simctl bootstatus "$1"
-  ' boot "$simulator_id" "${flags[@]}" >/dev/null
+    booted_check=$1
+    shift
+    xcrun simctl boot "$@" || {
+      status=$?
+      bash "$booted_check" "$1" || exit "$status"
+      echo "[bootstrap] selected simulator already booted, keeping its current services" >&2
+    }
+    exec xcrun simctl bootstatus "$1"
+  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$simulator_id" "${flags[@]}" >/dev/null
 }
 
 stage_started() {

@@ -343,19 +343,30 @@ run_edge_case_once edge-direct-network-drop
     def test_live_boot_excludes_jobs_before_waiting(self):
         self.run_bootstrap(prewarm=False, trim=True)
 
+    def test_live_boot_waits_for_already_booted_device(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='selected')
+
+    def test_live_boot_rejects_failure_with_only_another_device_booted(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='other')
+
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
     def test_bootstrap_prewarms_only_the_selected_simulator(self):
         self.run_bootstrap(prewarm=True)
 
-    def run_bootstrap(self, prewarm, trim=False):
+    def run_bootstrap(self, prewarm, trim=False, boot_state='cold'):
         simulator = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        booted_id = simulator if boot_state == 'selected' else '11111111-2222-3333-4444-555555555555'
         tools = self.root / '.maestro' / 'bin'
         tools.mkdir(parents=True)
         xcrun = tools / 'xcrun'
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
+if [ "$2" = boot ] && [ "$BOOT_STATE" != cold ]; then exit 19; fi
+if [ "$*" = "simctl list devices booted -j" ]; then
+  echo '{{"devices":{{"iOS":[{{"udid":"{booted_id}"}}]}}}}'
+fi
 if [ "$*" = "simctl list devices available" ]; then
   echo "-- iOS 18.5 --"
   echo "    iPhone SE (3rd generation) ({simulator}) (Shutdown)"
@@ -386,6 +397,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
         env = {'PATH': f'{tools}:{self.root}/sdk/emulator:{os.environ["PATH"]}',
                'HOME': str(self.root), 'TMPDIR': str(self.root), 'ANDROID_HOME': str(self.root / 'sdk'),
+               'BOOT_STATE': boot_state,
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root),
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS': '5'}
         if trim:
@@ -395,6 +407,13 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
+            if command == 'wait' and boot_state == 'other':
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
+                calls = (self.root / 'calls').read_text()
+                self.assertIn('simctl list devices booted -j', calls)
+                self.assertNotIn('simctl bootstatus', calls)
+                return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((state / 'sentinel').read_text(), 'keep')
         self.assertEqual((state / 'status').read_text().strip(), 'ok')
