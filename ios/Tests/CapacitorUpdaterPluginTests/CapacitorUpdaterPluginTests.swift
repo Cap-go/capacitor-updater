@@ -1049,18 +1049,6 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(metadata["href"]?.contains(hrefQuery) ?? true)
     }
 
-    func testWebViewStatsReporterScriptCapturesRuntimeAndRestartSignals() {
-        let script = WebViewStatsReporter.script
-
-        XCTAssertTrue(script.contains("unhandledrejection"))
-        XCTAssertTrue(script.contains("resource_error"))
-        XCTAssertTrue(script.contains("securitypolicyviolation"))
-        XCTAssertTrue(script.contains("webview_unclean_restart"))
-        XCTAssertTrue(script.contains("webview_dom_content_loaded"))
-        XCTAssertTrue(script.contains("webview_page_loaded"))
-        XCTAssertTrue(script.contains("reportWebViewError"))
-    }
-
     private func makeDelayConditionsJSON() throws -> String {
         let conditions = [
             ["kind": "kill", "value": ""],
@@ -4710,10 +4698,121 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: nil))
         XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: 1))
         XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: 2))
-        let script = CapacitorUpdaterPlugin.readyGenerationScript(2)
-        XCTAssertTrue(script.contains("window.__CAPGO_READY_GEN=2"))
-        XCTAssertTrue(script.contains("cap.nativePromise"))
-        XCTAssertFalse(script.contains("plugin.notifyAppReady="))
+
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            pageToken: "fresh-token",
+            stalePage: true
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            pageToken: "old-token",
+            stalePageTokens: ["old-token"]
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            pageToken: "old-origin-token",
+            pageOriginMs: 1_900,
+            reloadStartedAtWallMs: 2_000,
+            reloadStartedAtMonoMs: 500,
+            nowWallMs: 2_250,
+            nowMonoMs: 750
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            pageToken: "clock-jump-token",
+            pageOriginMs: 1_900,
+            reloadStartedAtWallMs: 2_000,
+            reloadStartedAtMonoMs: 500,
+            nowWallMs: 5_000,
+            nowMonoMs: 750
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            pageToken: "fresh-origin-token",
+            pageOriginMs: 2_010,
+            reloadStartedAtWallMs: 2_000,
+            reloadStartedAtMonoMs: 500,
+            nowWallMs: 2_250,
+            nowMonoMs: 750
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            pageToken: "fresh-token"
+        ))
+    }
+
+    func testToDictBuildersWithoutMirror() {
+        let setChannel = SetChannel()
+        setChannel.status = "ok"
+        setChannel.error = "none"
+        setChannel.message = "saved"
+        XCTAssertEqual(setChannel.toDict() as? [String: String], [
+            "status": "ok",
+            "error": "none",
+            "message": "saved"
+        ])
+
+        let getChannel = GetChannel()
+        getChannel.channel = "beta"
+        getChannel.status = "ok"
+        getChannel.error = ""
+        getChannel.message = "active"
+        getChannel.allowSet = false
+        let getChannelDict = getChannel.toDict()
+        XCTAssertEqual(getChannelDict["channel"] as? String, "beta")
+        XCTAssertEqual(getChannelDict["status"] as? String, "ok")
+        XCTAssertEqual(getChannelDict["error"] as? String, "")
+        XCTAssertEqual(getChannelDict["message"] as? String, "active")
+        XCTAssertEqual(getChannelDict["allowSet"] as? Bool, false)
+
+        let listChannels = ListChannels()
+        listChannels.channels = [["name": "prod"]]
+        listChannels.error = "err"
+        let listChannelsDict = listChannels.toDict()
+        XCTAssertEqual((listChannelsDict["channels"] as? [[String: String]])?.first?["name"], "prod")
+        XCTAssertEqual(listChannelsDict["error"] as? String, "err")
+
+        let partialEntry = ManifestEntry(file_name: "index.html", file_hash: nil, download_url: "https://example.com/index.html")
+        XCTAssertEqual(partialEntry.toDict() as? [String: String], [
+            "file_name": "index.html",
+            "download_url": "https://example.com/index.html"
+        ])
+
+        let appVersion = AppVersion()
+        appVersion.version = "1.2.3"
+        appVersion.checksum = "abc"
+        appVersion.url = "https://example.com/bundle.zip"
+        appVersion.statusCode = 200
+        appVersion.sessionKey = "key"
+        appVersion.major = true
+        appVersion.manifest = [partialEntry]
+        appVersion.comment = "release"
+        let versionDict = appVersion.toDict()
+        XCTAssertEqual(versionDict["version"] as? String, "1.2.3")
+        XCTAssertEqual(versionDict["checksum"] as? String, "abc")
+        XCTAssertEqual(versionDict["url"] as? String, "https://example.com/bundle.zip")
+        XCTAssertEqual(versionDict["statusCode"] as? Int, 200)
+        XCTAssertEqual(versionDict["sessionKey"] as? String, "key")
+        XCTAssertEqual(versionDict["major"] as? Bool, true)
+        XCTAssertEqual(versionDict["comment"] as? String, "release")
+        XCTAssertNil(versionDict["message"])
+        XCTAssertNil(versionDict["breaking"])
+        let manifestArray = versionDict["manifest"] as? [[String: Any]]
+        XCTAssertEqual(manifestArray?.count, 1)
+        XCTAssertEqual(manifestArray?.first?["file_name"] as? String, "index.html")
     }
 
     func testRunGetLatestWorkUsesUserInitiatedQoS() {

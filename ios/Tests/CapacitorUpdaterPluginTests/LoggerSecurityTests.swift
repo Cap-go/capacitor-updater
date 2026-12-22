@@ -1,15 +1,5 @@
 import XCTest
-import WebKit
 @testable import CapacitorUpdaterPlugin
-
-private final class RecordingWebView: WKWebView {
-    private(set) var lastScript: String?
-
-    override func evaluateJavaScript(_ javaScriptString: String, completionHandler: ((Any?, Error?) -> Void)? = nil) {
-        lastScript = javaScriptString
-        completionHandler?(nil, nil)
-    }
-}
 
 final class LoggerSecurityTests: XCTestCase {
     private let injectionPayloads = [
@@ -24,76 +14,66 @@ final class LoggerSecurityTests: XCTestCase {
         "HTTP/1.1 500\r\n\r\n<script>alert(1)</script>"
     ]
 
-    func testToJSStringLiteralEscapesQuotesNewlinesBackslashesAndLineSeparators() throws {
-        let logger = Logger(withTag: "LoggerSecurityTests")
-
+    func testEncodeJSLogEventJSONEscapesQuotesNewlinesBackslashesAndLineSeparators() throws {
         for payload in injectionPayloads {
-            try assertRoundTripJSStringLiteral(logger: logger, value: payload)
+            try assertRoundTripJSONEvent(level: "error", message: payload)
         }
     }
 
-    func testBuildWebViewConsoleScriptUsesAllowlistedConsoleMethodsOnly() {
+    func testBuildWebViewLogEntryUsesAllowlistedConsoleMethodsOnly() {
         let logger = Logger(withTag: "CapgoUpdater")
 
-        XCTAssertEqual(
-            "console.error(\(logger.toJSStringLiteral("🟢 CapgoUpdater : test")))",
-            logger.buildWebViewConsoleScript(level: .error, label: "🟢", tag: "CapgoUpdater", message: "test")
-        )
-        XCTAssertEqual(
-            "console.warn(\(logger.toJSStringLiteral("🟠 CapgoUpdater : test")))",
-            logger.buildWebViewConsoleScript(level: .warn, label: "🟠", tag: "CapgoUpdater", message: "test")
-        )
-        XCTAssertEqual(
-            "console.info(\(logger.toJSStringLiteral("🟢 CapgoUpdater : test")))",
-            logger.buildWebViewConsoleScript(level: .info, label: "🟢", tag: "CapgoUpdater", message: "test")
-        )
-        XCTAssertEqual(
-            "console.debug(\(logger.toJSStringLiteral("🔎 CapgoUpdater : test")))",
-            logger.buildWebViewConsoleScript(level: .debug, label: "🔎", tag: "CapgoUpdater", message: "test")
-        )
-        XCTAssertNil(logger.buildWebViewConsoleScript(level: .silent, label: "", tag: "CapgoUpdater", message: "test"))
+        let errorEntry = logger.buildWebViewLogEntry(level: .error, label: "🟢", tag: "CapgoUpdater", message: "test")
+        XCTAssertEqual("error", errorEntry?.level)
+        XCTAssertEqual("🟢 CapgoUpdater : test", errorEntry?.message)
+
+        let warnEntry = logger.buildWebViewLogEntry(level: .warn, label: "🟠", tag: "CapgoUpdater", message: "test")
+        XCTAssertEqual("warn", warnEntry?.level)
+        XCTAssertEqual("🟠 CapgoUpdater : test", warnEntry?.message)
+
+        let infoEntry = logger.buildWebViewLogEntry(level: .info, label: "🟢", tag: "CapgoUpdater", message: "test")
+        XCTAssertEqual("info", infoEntry?.level)
+        XCTAssertEqual("🟢 CapgoUpdater : test", infoEntry?.message)
+
+        let debugEntry = logger.buildWebViewLogEntry(level: .debug, label: "🔎", tag: "CapgoUpdater", message: "test")
+        XCTAssertEqual("debug", debugEntry?.level)
+        XCTAssertEqual("🔎 CapgoUpdater : test", debugEntry?.message)
+
+        XCTAssertNil(logger.buildWebViewLogEntry(level: .silent, label: "", tag: "CapgoUpdater", message: "test"))
     }
 
-    func testBuildWebViewConsoleScriptEscapesTagAndMessagePayloads() throws {
+    func testBuildWebViewLogEntryAndJSONEncodingPreserveArbitraryPayloads() throws {
         let logger = Logger(withTag: "LoggerSecurityTests")
 
         for payload in injectionPayloads {
-            let script = logger.buildWebViewConsoleScript(
-                level: .error,
-                label: "🔴",
-                tag: "tag\");alert(1)//",
-                message: payload
+            let entry = try XCTUnwrap(
+                logger.buildWebViewLogEntry(
+                    level: .error,
+                    label: "🔴",
+                    tag: "tag\");alert(1)//",
+                    message: payload
+                )
             )
-            XCTAssertNotNil(script)
-            try assertSafeConsoleScript(
-                script!,
-                consoleMethod: "error",
-                expectedPayload: "🔴 tag\");alert(1)// : \(payload)",
-                logger: logger
-            )
+            XCTAssertEqual("error", entry.level)
+            XCTAssertEqual("🔴 tag\");alert(1)// : \(payload)", entry.message)
+            try assertRoundTripJSONEvent(level: entry.level, message: entry.message)
         }
     }
 
-    func testLogAtLevelForwardsEscapedScriptToEvaluateJavaScript() throws {
+    func testLogAtLevelForwardsEntryToJSLogHandler() throws {
         let logger = Logger(withTag: "CapgoUpdater")
-        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        logger.setWebView(webView: webView)
+        var captured: (level: String, message: String)?
+        logger.setJSLogHandler { level, message in
+            captured = (level, message)
+        }
 
         let maliciousMessage = "hello\");alert(1)//"
         logger.log(atLevel: .error, message: maliciousMessage)
 
-        let expectation = expectation(description: "evaluateJavaScript dispatched")
-        DispatchQueue.main.async {
-            expectation.fulfill()
-        }
-        wait(for: [expectation], timeout: 1.0)
-
-        try assertSafeConsoleScript(
-            XCTUnwrap(webView.lastScript),
-            consoleMethod: "error",
-            expectedPayload: "🔴 CapgoUpdater : \(maliciousMessage)",
-            logger: logger
-        )
+        let entry = try XCTUnwrap(captured)
+        XCTAssertEqual("error", entry.level)
+        XCTAssertEqual("🔴 CapgoUpdater : \(maliciousMessage)", entry.message)
+        try assertRoundTripJSONEvent(level: entry.level, message: entry.message)
     }
 
     func testCapWebViewLogPayloadTruncatesOversizedMessages() {
@@ -121,48 +101,35 @@ final class LoggerSecurityTests: XCTestCase {
         XCTAssertEqual(prefix + "é...", capped)
     }
 
-    func testWebViewReferenceIsWeakAndDoesNotRetainWebView() {
+    func testSetJSLogHandlerCanBeCleared() {
         let logger = Logger(withTag: "LoggerSecurityTests")
-        weak var weakWebView: RecordingWebView?
-        autoreleasepool {
-            let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-            weakWebView = webView
-            logger.setWebView(webView: webView)
-            XCTAssertNotNil(logger.webView)
+        var callCount = 0
+        logger.setJSLogHandler { _, _ in
+            callCount += 1
         }
-        // WKWebView defers final teardown across main RunLoop turns.
-        let deadline = Date().addingTimeInterval(2.0)
-        while weakWebView != nil && Date() < deadline {
-            autoreleasepool {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
-            }
-        }
-        XCTAssertNil(weakWebView, "Logger must hold webView weakly")
-        XCTAssertNil(logger.webView)
+        logger.log(atLevel: .error, message: "first")
+        XCTAssertEqual(1, callCount)
+
+        logger.setJSLogHandler(nil)
+        logger.log(atLevel: .error, message: "second")
+        XCTAssertEqual(1, callCount)
     }
 
-    func testLogAtLevelRespectsCanLogBeforeEvaluatingWebViewScript() {
+    func testLogAtLevelRespectsCanLogBeforeCallingJSLogHandler() {
         let logger = Logger(withTag: "CapgoUpdater", options: Logger.Options(level: .error))
-        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        logger.setWebView(webView: webView)
+        var captured: [(level: String, message: String)] = []
+        logger.setJSLogHandler { level, message in
+            captured.append((level, message))
+        }
 
         logger.log(atLevel: .info, message: "should-be-filtered")
         logger.log(atLevel: .debug, message: "also-filtered")
-
-        let flushFiltered = expectation(description: "filtered main queue drained")
-        DispatchQueue.main.async {
-            flushFiltered.fulfill()
-        }
-        wait(for: [flushFiltered], timeout: 1.0)
-        XCTAssertNil(webView.lastScript, "Filtered log levels must not evaluate JavaScript in webView")
+        XCTAssertTrue(captured.isEmpty, "Filtered log levels must not forward to JS log handler")
 
         logger.log(atLevel: .error, message: "allowed-error")
-        let flushAllowed = expectation(description: "allowed main queue drained")
-        DispatchQueue.main.async {
-            flushAllowed.fulfill()
-        }
-        wait(for: [flushAllowed], timeout: 1.0)
-        XCTAssertNotNil(webView.lastScript)
+        XCTAssertEqual(1, captured.count)
+        XCTAssertEqual("error", captured[0].level)
+        XCTAssertEqual("🔴 CapgoUpdater : allowed-error", captured[0].message)
     }
 
     func testLoggerMutableStateIsThreadSafeUnderConcurrentAccess() {
@@ -171,6 +138,7 @@ final class LoggerSecurityTests: XCTestCase {
             logger.level = index.isMultiple(of: 2) ? .silent : .error
             logger.labels = ["info": "I\(index)"]
             _ = logger.labels
+            logger.setJSLogHandler(index.isMultiple(of: 3) ? nil : { _, _ in })
             logger.time("t-\(index % 4)")
             logger.timeLog("t-\(index % 4)")
             logger.timeEnd("t-\(index % 4)")
@@ -178,29 +146,11 @@ final class LoggerSecurityTests: XCTestCase {
         }
     }
 
-    private func assertSafeConsoleScript(
-        _ script: String,
-        consoleMethod: String,
-        expectedPayload: String,
-        logger: Logger
-    ) throws {
-        let expectedScript = "console.\(consoleMethod)(\(logger.toJSStringLiteral(expectedPayload)))"
-        XCTAssertEqual(expectedScript, script)
-
-        let prefix = "console.\(consoleMethod)("
-        let quotedArg = String(script.dropFirst(prefix.count).dropLast())
-        let data = Data(("[" + quotedArg + "]").utf8)
-        let decodedPayloads = try JSONDecoder().decode([String].self, from: data)
-        XCTAssertEqual(expectedPayload, decodedPayloads[0])
-    }
-
-    private func assertRoundTripJSStringLiteral(logger: Logger, value: String) throws {
-        let quoted = logger.toJSStringLiteral(value)
-        XCTAssertTrue(quoted.hasPrefix("\""))
-        XCTAssertTrue(quoted.hasSuffix("\""))
-
-        let data = Data(("[" + quoted + "]").utf8)
-        let decodedPayloads = try JSONDecoder().decode([String].self, from: data)
-        XCTAssertEqual(value, decodedPayloads[0])
+    private func assertRoundTripJSONEvent(level: String, message: String) throws {
+        let json = try XCTUnwrap(Logger.encodeJSLogEventJSON(level: level, message: message))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let detail = try XCTUnwrap(object["detail"] as? [String: String])
+        XCTAssertEqual(level, detail["level"])
+        XCTAssertEqual(message, detail["message"])
     }
 }

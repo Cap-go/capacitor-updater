@@ -25,11 +25,15 @@ let package = Package(
             ],
             path: "ios/Sources/CapacitorUpdaterPlugin",
             // capgo-updater-features:begin
-            // capgo-updater-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false
+            // capgo-updater-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=false, encryption=false
             exclude: [
                 "Info.plist",
+                "AES.swift",
+                "CapgoRawRsa.swift",
+                "RSA.swift",
                 "PreviewSession.swift",
                 "ShakeMenu.swift",
+                "WKWebView+CapgoObjcBridge.swift",
             ],
             resources: [
                 .copy("PrivacyInfo.xcprivacy"),
@@ -44,7 +48,7 @@ let package = Package(
             ],
             path: "ios/Tests/CapacitorUpdaterPluginTests",
             // capgo-updater-test-features:begin
-            // capgo-updater-test-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false
+            // capgo-updater-test-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=false, encryption=false
             swiftSettings: []
             // capgo-updater-test-features:end
         )

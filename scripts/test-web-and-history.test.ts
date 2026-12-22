@@ -454,6 +454,253 @@ describe('src/history.ts', () => {
     expect(env.browserStack[env.browserIndex]).toBe('/three');
     expect(env.popstateEvents.length).toBe(1);
   });
+
+  it('syncs localStorage flag on CapacitorUpdaterKeepUrlPathAfterReload events', async () => {
+    const env = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: false,
+      stored: null,
+    });
+
+    await loadHistoryFresh();
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBeNull();
+
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
+    );
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
+
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: false } }),
+    );
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBeNull();
+
+    env.dispatchWindowEvent(new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload'));
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
+  });
+});
+
+describe('src/webview-stats.ts', () => {
+  it('is a no-op outside native iOS', async () => {
+    const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: { CapacitorUpdater: { reportWebViewError: () => undefined } },
+    };
+    const mod = await import(`../src/webview-stats.ts?test=${++importCounter}`);
+    mod.installWebViewStatsReporter();
+    expect(env.window.__capgoWebViewErrorReporterInstalled).toBeUndefined();
+  });
+
+  it('reports unclean restarts, load signals, and runtime errors on native iOS', async () => {
+    const reported: Record<string, string>[] = [];
+    const docListeners = new Map<string, Set<Listener>>();
+    const env = installMockBrowser({ initialPath: '/home', readyState: 'complete' });
+    const origSetInterval = globalThis.setInterval;
+    const origSetTimeout = globalThis.setTimeout;
+    const intervalTimers: ReturnType<typeof setInterval>[] = [];
+    globalThis.setInterval = ((fn: () => void, ms?: number) => {
+      const id = origSetInterval(fn, ms);
+      intervalTimers.push(id);
+      return id;
+    }) as typeof setInterval;
+    globalThis.setTimeout = ((fn: () => void) => {
+      fn();
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+
+    try {
+      (env.document as unknown as Record<string, unknown>).addEventListener = (type: string, fn: Listener) => {
+        let set = docListeners.get(type);
+        if (!set) {
+          set = new Set();
+          docListeners.set(type, set);
+        }
+        set.add(fn);
+      };
+      env.localStorage.setItem(
+        'CapacitorUpdater.webViewSession',
+        JSON.stringify({ id: 'prev', active: true, href: 'https://app.local/old', started_at: '1', updated_at: '2' }),
+      );
+      env.window.Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          CapacitorUpdater: {
+            reportWebViewError: (payload: Record<string, string>) => {
+              reported.push(payload);
+            },
+          },
+        },
+      };
+
+      const mod = await import(`../src/webview-stats.ts?test=${++importCounter}`);
+      // Calling twice must be idempotent.
+      mod.installWebViewStatsReporter();
+      expect(env.window.__capgoWebViewErrorReporterInstalled).toBe(true);
+
+      env.dispatchWindowEvent({
+        type: 'error',
+        target: { src: 'https://app.local/missing.js', tagName: 'SCRIPT' },
+      } as unknown as MockEvent);
+      env.dispatchWindowEvent({
+        type: 'error',
+        target: env.window,
+        message: 'boom',
+        filename: 'app.js',
+        lineno: 10,
+        colno: 4,
+      } as unknown as MockEvent);
+      env.dispatchWindowEvent({
+        type: 'unhandledrejection',
+        reason: new Error('rejected'),
+      } as unknown as MockEvent);
+      for (const fn of docListeners.get('securitypolicyviolation') ?? []) {
+        fn({ violatedDirective: 'script-src', blockedURI: 'https://evil.test' });
+      }
+
+      const types = reported.map((p) => p.type);
+      expect(types).toContain('webview_unclean_restart');
+      expect(types).toContain('webview_dom_content_loaded');
+      expect(types).toContain('webview_page_loaded');
+      expect(types).toContain('resource_error');
+      expect(types).toContain('javascript_error');
+      expect(types).toContain('unhandled_rejection');
+      expect(types).toContain('security_policy_violation');
+    } finally {
+      for (const id of intervalTimers) {
+        clearInterval(id);
+      }
+      globalThis.setInterval = origSetInterval;
+      globalThis.setTimeout = origSetTimeout;
+    }
+  });
+});
+
+describe('src/js-logger.ts', () => {
+  it('is a no-op outside native iOS', async () => {
+    const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    env.window.Capacitor = {
+      isNativePlatform: () => false,
+      getPlatform: () => 'web',
+    };
+    await import(`../src/js-logger.ts?test=${++importCounter}`);
+    expect(env.window.__capgoJSLoggerInstalled).toBeUndefined();
+  });
+
+  it('forwards allowlisted log levels only on native iOS', async () => {
+    const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    env.window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+    const calls: string[] = [];
+    const origError = console.error;
+    const origWarn = console.warn;
+    const origInfo = console.info;
+    const origDebug = console.debug;
+    console.error = (m: unknown) => calls.push(`error:${String(m)}`);
+    console.warn = (m: unknown) => calls.push(`warn:${String(m)}`);
+    console.info = (m: unknown) => calls.push(`info:${String(m)}`);
+    console.debug = (m: unknown) => calls.push(`debug:${String(m)}`);
+    try {
+      await import(`../src/js-logger.ts?test=${++importCounter}`);
+      for (const level of ['error', 'warn', 'info', 'debug', 'toString', 'constructor', 'silent']) {
+        env.dispatchWindowEvent(
+          new MockCustomEvent('CapacitorUpdaterLog', { detail: { level, message: `msg-${level}` } }),
+        );
+      }
+      env.dispatchWindowEvent(new MockCustomEvent('CapacitorUpdaterLog', { detail: { level: 'error', message: 123 } }));
+      env.dispatchWindowEvent(new MockCustomEvent('CapacitorUpdaterLog'));
+      expect(calls).toEqual(['error:msg-error', 'warn:msg-warn', 'info:msg-info', 'debug:msg-debug']);
+    } finally {
+      console.error = origError;
+      console.warn = origWarn;
+      console.info = origInfo;
+      console.debug = origDebug;
+    }
+  });
+});
+
+describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
+  it('stamps ready metadata on iOS and maps UNIMPLEMENTED errors for stripped methods', async () => {
+    const { wrapCapacitorUpdaterPlugin } = await import(`../src/index.ts?test=${++importCounter}`);
+    let capturedReadyArg: unknown;
+    const unimplemented = Object.assign(new Error('"CapacitorUpdater.x()" is not implemented on ios'), {
+      code: 'UNIMPLEMENTED',
+    });
+    const fakePlugin = {
+      notifyAppReady: async (arg?: unknown) => {
+        capturedReadyArg = arg;
+        return { bundle: { id: 'builtin' } };
+      },
+      setUpdateUrl: async () => {
+        throw unimplemented;
+      },
+      setStatsUrl: async () => {
+        throw unimplemented;
+      },
+      setChannelUrl: async () => {
+        throw unimplemented;
+      },
+      setAppId: async () => {
+        throw unimplemented;
+      },
+      isShakeMenuEnabled: async () => {
+        throw unimplemented;
+      },
+      isShakeChannelSelectorEnabled: async () => {
+        throw unimplemented;
+      },
+      resetPreview: async () => {
+        throw unimplemented;
+      },
+    } as never;
+
+    const iosWrapped = wrapCapacitorUpdaterPlugin(fakePlugin, {
+      getPlatform: () => 'ios',
+      getReadyMetadata: () => ({ pageToken: 'tok-1', pageOriginMs: 1234, stalePage: false }),
+    });
+    await iosWrapped.notifyAppReady();
+    expect(capturedReadyArg).toEqual({ pageToken: 'tok-1', pageOriginMs: 1234, stalePage: false });
+
+    await expect(iosWrapped.setUpdateUrl({ url: 'https://example.com' })).rejects.toThrow(
+      'setUpdateUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it',
+    );
+    await expect(iosWrapped.setStatsUrl({ url: 'https://example.com' })).rejects.toThrow(
+      'setStatsUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it',
+    );
+    await expect(iosWrapped.setChannelUrl({ url: 'https://example.com' })).rejects.toThrow(
+      'setChannelUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it',
+    );
+    await expect(iosWrapped.setAppId({ appId: 'com.example.app' })).rejects.toThrow(
+      'setAppId called without allowModifyAppId set allowModifyAppId in your config to true to allow it',
+    );
+    await expect(iosWrapped.isShakeMenuEnabled()).resolves.toEqual({ enabled: false, gesture: 'shake' });
+    await expect(iosWrapped.isShakeChannelSelectorEnabled()).resolves.toEqual({ enabled: false });
+    await expect(iosWrapped.resetPreview()).resolves.toBeUndefined();
+
+    // Non-UNIMPLEMENTED errors must pass through unchanged.
+    const otherError = new Error('network down');
+    const wrappedOther = wrapCapacitorUpdaterPlugin(
+      {
+        setUpdateUrl: async () => {
+          throw otherError;
+        },
+      } as never,
+      { getPlatform: () => 'ios' },
+    );
+    await expect(wrappedOther.setUpdateUrl({ url: 'https://example.com' })).rejects.toBe(otherError);
+
+    // Non-iOS platforms pass through untouched.
+    capturedReadyArg = 'sentinel';
+    const androidWrapped = wrapCapacitorUpdaterPlugin(fakePlugin, { getPlatform: () => 'android' });
+    await androidWrapped.notifyAppReady();
+    expect(capturedReadyArg).toBeUndefined();
+    await expect(androidWrapped.isShakeMenuEnabled()).rejects.toBe(unimplemented);
+  });
 });
 
 describe('src/web.ts', () => {

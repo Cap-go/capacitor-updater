@@ -92,9 +92,19 @@ public struct CryptoCipher {
     /// plain digest when no public key is configured. Throws for anything that is not an even-length hex string of
     /// 256 bytes signed with the matching private key, and for the 32-byte payload of older CLIs.
     public static func decryptBundleChecksum(checksum: String, publicKey: String) throws -> BundleChecksum {
-        try decryptBundleChecksum(checksum: checksum, publicKey: publicKey, cachedKey: nil)
+        #if CAPGO_UPDATER_ENCRYPTION
+        return try decryptBundleChecksum(checksum: checksum, publicKey: publicKey, cachedKey: nil)
+        #else
+        if publicKey.isEmpty {
+            logger?.info("No encryption set (public key) ignored")
+            return BundleChecksum(plain: checksum, ciphertext: nil)
+        }
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
+        throw CustomError.cannotDecode
+        #endif
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     static func decryptBundleChecksum(checksum: String, publicKey: String, cachedKey: RSAPublicKey?) throws -> BundleChecksum {
         if publicKey.isEmpty {
             logger?.info("No encryption set (public key) ignored")
@@ -149,6 +159,7 @@ public struct CryptoCipher {
             throw CustomError.cannotDecode
         }
     }
+    #endif
 
     /// Returns the SHA-256 of the plaintext from the signed bundle checksum, or `checksum` unchanged when no public
     /// key is configured. See `decryptBundleChecksum(checksum:publicKey:)`.
@@ -273,7 +284,13 @@ public struct CryptoCipher {
         guard !publicKey.isEmpty else {
             return
         }
+        #if CAPGO_UPDATER_ENCRYPTION
         _ = try prepareDecryptionKey(publicKey: publicKey, sessionKey: sessionKey)
+        #else
+        _ = sessionKey
+        logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
+        throw CustomError.cannotDecode
+        #endif
     }
 
     /// Decrypts `filePath` in place. `expectedCiphertextSha256` is `BundleChecksum.ciphertext`: the file is hashed
@@ -293,14 +310,17 @@ public struct CryptoCipher {
     final class DecryptionSession {
         private let publicKey: String
         private let sessionKey: String
+        #if CAPGO_UPDATER_ENCRYPTION
         private let lock = NSLock()
         private var prepared: Result<AES128Key, Error>?
+        #endif
 
         init(publicKey: String, sessionKey: String) {
             self.publicKey = publicKey
             self.sessionKey = sessionKey
         }
 
+        #if CAPGO_UPDATER_ENCRYPTION
         private func key() throws -> AES128Key {
             lock.lock()
             defer { lock.unlock() }
@@ -309,6 +329,7 @@ public struct CryptoCipher {
             prepared = result
             return try result.get()
         }
+        #endif
 
         var isEncrypted: Bool {
             !publicKey.isEmpty
@@ -319,12 +340,21 @@ public struct CryptoCipher {
                 CryptoCipher.logger?.info("Encryption not set, no public key, ignored")
                 return
             }
+            #if CAPGO_UPDATER_ENCRYPTION
             // Authenticate the encrypted bytes first: tampered ciphertext never reaches the cipher.
             try CryptoCipher.verifyCiphertextChecksum(filePath: filePath, expectedCiphertextSha256: expectedCiphertextSha256)
             try CryptoCipher.decryptPreparedFile(filePath: filePath, aesPrivateKey: key(), checksum: checksum)
+            #else
+            _ = filePath
+            _ = expectedCiphertextSha256
+            _ = checksum
+            CryptoCipher.logger?.error("Encryption requires publicKey to be set in capacitor.config before running cap sync")
+            throw CustomError.cannotDecode
+            #endif
         }
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     private static func prepareDecryptionKey(publicKey: String, sessionKey: String) throws -> AES128Key {
         guard isValidSessionKey(sessionKey) else { throw CustomError.cannotDecode }
 
@@ -389,6 +419,7 @@ public struct CryptoCipher {
             throw CustomError.cannotDecode
         }
     }
+    #endif
 
     /// Get first 20 characters of the public key for identification
     /// Returns 20-character string or empty string if key is invalid/empty

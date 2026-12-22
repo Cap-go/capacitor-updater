@@ -333,13 +333,22 @@ if (isBrowser) {
     window.addEventListener('CapacitorUpdaterKeepUrlPathAfterReload', (event) => {
       const evt = event as CustomEvent<{ enabled?: boolean }>;
       const enabled = evt?.detail?.enabled;
-      if (typeof enabled === 'boolean') {
-        win.__capgoKeepUrlPathAfterReload = enabled;
-        setFeatureActive(enabled);
-      } else {
-        win.__capgoKeepUrlPathAfterReload = true;
-        setFeatureActive(true);
+      const nextEnabled = typeof enabled === 'boolean' ? enabled : true;
+      try {
+        if (nextEnabled) {
+          window.localStorage.setItem(KEEP_FLAG_KEY, '1');
+        } else {
+          window.localStorage.removeItem(KEEP_FLAG_KEY);
+        }
+      } catch {
+        // ignore storage errors
       }
+      if (nextEnabled) {
+        win.__capgoKeepUrlPathAfterReload = true;
+      } else {
+        delete win.__capgoKeepUrlPathAfterReload;
+      }
+      setFeatureActive(nextEnabled);
     });
 
     setFeatureActive(isFeatureConfigured());

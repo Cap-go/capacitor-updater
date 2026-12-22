@@ -7,7 +7,6 @@
 import Foundation
 import Capacitor
 import UIKit
-import WebKit
 
 /**
  * Please read the Capacitor iOS Plugin Development Guide
@@ -33,9 +32,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     public let pluginMethods: [CAPPluginMethod] = {
         var methods: [CAPPluginMethod] = [
             CAPPluginMethod(name: "download", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "setUpdateUrl", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "setStatsUrl", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "setChannelUrl", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "set", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "list", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "delete", returnType: CAPPluginReturnPromise),
@@ -64,11 +60,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             CAPPluginMethod(name: "isAutoUpdateAvailable", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "getNextBundle", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "getFailedUpdate", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "isShakeMenuEnabled", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "isShakeChannelSelectorEnabled", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "resetPreview", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "getAppId", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "setAppId", returnType: CAPPluginReturnPromise),
             // App Store update methods
             CAPPluginMethod(name: "getAppUpdateInfo", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "openAppStore", returnType: CAPPluginReturnPromise),
@@ -76,11 +68,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             CAPPluginMethod(name: "startFlexibleUpdate", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "completeFlexibleUpdate", returnType: CAPPluginReturnPromise)
         ]
+        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
+        methods.append(contentsOf: [
+            CAPPluginMethod(name: "setUpdateUrl", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setStatsUrl", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setChannelUrl", returnType: CAPPluginReturnPromise)
+        ])
+        #endif
+        #if CAPGO_UPDATER_ALLOW_MODIFY_APP_ID
+        methods.append(CAPPluginMethod(name: "setAppId", returnType: CAPPluginReturnPromise))
+        #endif
         #if CAPGO_UPDATER_PREVIEW
         methods.append(contentsOf: [
             CAPPluginMethod(name: "startPreviewSession", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "listPreviews", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "setPreview", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "resetPreview", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "deletePreview", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "checkPreviewUpdate", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "updatePreview", returnType: CAPPluginReturnPromise)
@@ -89,7 +92,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         #if CAPGO_UPDATER_SHAKE_MENU
         methods.append(contentsOf: [
             CAPPluginMethod(name: "setShakeMenu", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise)
+            CAPPluginMethod(name: "isShakeMenuEnabled", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "isShakeChannelSelectorEnabled", returnType: CAPPluginReturnPromise)
         ])
         #endif
         return methods
@@ -150,7 +155,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     #if CAPGO_UPDATER_PREVIEW
     static let previewLoaderTimeoutMs = 60000
     #endif
-    private let keepUrlPathFlagKey = "__capgo_keep_url_path_after_reload"
     private let customIdDefaultsKey = "CapacitorUpdater.customId"
     #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     private let updateUrlDefaultsKey = "CapacitorUpdater.updateUrl"
@@ -376,7 +380,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     #if CAPGO_UPDATER_PREVIEW
     var allowPreview = false
     #endif
-    private var keepUrlPathFlagLastValue: Bool?
     private var appHealthTracker: AppHealthTracker?
     private var webViewStatsReporter: WebViewStatsReporter?
     #if CAPGO_UPDATER_SHAKE_MENU
@@ -438,6 +441,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let readyGuardLock = NSLock()
     private var readyGuardArmed = false
     private var readyGeneration = 0
+    private var reloadStartedAtWallMs: Double = 0
+    private var reloadStartedAtMonoMs: Double = 0
+    private var lastAcceptedPageToken: String?
+    private var stalePageTokens = Set<String>()
     private let semaphoreWaitTestingLock = NSLock()
     private var didEnterSemaphoreWaitForTesting = false
 
@@ -448,16 +455,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// unless the app opts out) and starts the updater.
     override public func load() {
         let disableJSLogging = getConfig().getBoolean("disableJSLogging", false)
-        // Set webView for logging to JavaScript console
-        if let webView = self.bridge?.webView, !disableJSLogging {
-            logger.setWebView(webView: webView)
-            logger.info("WebView set successfully for logging")
+        // Forward native logs to JavaScript console via Capacitor window event instead of evaluateJavaScript.
+        if !disableJSLogging {
+            logger.setJSLogHandler { [weak self] level, message in
+                guard let json = Logger.encodeJSLogEventJSON(level: level, message: message) else {
+                    return
+                }
+                DispatchQueue.main.async {
+                    self?.bridge?.triggerWindowJSEvent(eventName: "CapacitorUpdaterLog", data: json)
+                }
+            }
         } else {
-            logger.error("Failed to get webView for logging")
+            logger.setJSLogHandler(nil)
         }
-        let webViewStatsReporter = WebViewStatsReporter(implementation: implementation)
-        self.webViewStatsReporter = webViewStatsReporter
-        webViewStatsReporter.install(on: self.bridge?.webView)
+        self.webViewStatsReporter = WebViewStatsReporter(implementation: implementation)
         #if targetEnvironment(simulator)
         logger.info("::::: SIMULATOR :::::")
         logger.info("Application directory: \(NSHomeDirectory())")
@@ -795,22 +806,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func syncKeepUrlPathFlag(enabled: Bool) {
-        let script: String
-        if enabled {
-            script = "(function(){ try { localStorage.setItem('\(keepUrlPathFlagKey)', '1'); } catch (err) {} window.__capgoKeepUrlPathAfterReload = true; var evt; try { evt = new CustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }); } catch (e) { evt = document.createEvent('CustomEvent'); evt.initCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', false, false, { enabled: true }); } window.dispatchEvent(evt); })();"
-        } else {
-            script = "(function(){ try { localStorage.removeItem('\(keepUrlPathFlagKey)'); } catch (err) {} delete window.__capgoKeepUrlPathAfterReload; var evt; try { evt = new CustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: false } }); } catch (e) { evt = document.createEvent('CustomEvent'); evt.initCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', false, false, { enabled: false }); } window.dispatchEvent(evt); })();"
-        }
+        let data = enabled ? "{\"detail\":{\"enabled\":true}}" : "{\"detail\":{\"enabled\":false}}"
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, let webView = self.bridge?.webView else {
-                return
-            }
-            if self.keepUrlPathFlagLastValue != enabled {
-                let userScript = WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
-                webView.configuration.userContentController.addUserScript(userScript)
-                self.keepUrlPathFlagLastValue = enabled
-            }
-            webView.evaluateJavaScript(script, completionHandler: nil)
+            self?.bridge?.triggerWindowJSEvent(eventName: "CapacitorUpdaterKeepUrlPathAfterReload", data: data)
         }
     }
 
@@ -1717,8 +1715,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #endif
 
+    #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     @objc func setUpdateUrl(_ call: CAPPluginCall) {
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
         if !getConfig().getBoolean("allowModifyUrl", false) {
             logger.error("setUpdateUrl called without allowModifyUrl")
             call.reject("setUpdateUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it")
@@ -1738,18 +1736,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.updateUrl = url
         self.checkForUpdateAfterDelay()
         call.resolve()
-        #else
-        logger.error("setUpdateUrl called without allowModifyUrl")
-        call.reject("setUpdateUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it")
-        #endif
     }
+    #endif
 
     func getUpdateUrl() -> String {
         return updateUrl
     }
 
+    #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     @objc func setStatsUrl(_ call: CAPPluginCall) {
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
         if !getConfig().getBoolean("allowModifyUrl", false) {
             logger.error("setStatsUrl called without allowModifyUrl")
             call.reject("setStatsUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it")
@@ -1768,14 +1763,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.implementation.statsUrl = url
         call.resolve()
-        #else
-        logger.error("setStatsUrl called without allowModifyUrl")
-        call.reject("setStatsUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it")
-        #endif
     }
 
     @objc func setChannelUrl(_ call: CAPPluginCall) {
-        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
         if !getConfig().getBoolean("allowModifyUrl", false) {
             logger.error("setChannelUrl called without allowModifyUrl")
             call.reject("setChannelUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it")
@@ -1794,11 +1784,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.implementation.channelUrl = url
         call.resolve()
-        #else
-        logger.error("setChannelUrl called without allowModifyUrl")
-        call.reject("setChannelUrl called without allowModifyUrl set allowModifyUrl in your config to true to allow it")
-        #endif
     }
+    #endif
 
     @objc func getBuiltinVersion(_ call: CAPPluginCall) {
         call.resolve(["version": implementation.versionBuild])
@@ -2348,12 +2335,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         loadRequest(URLRequest(url: serverURL))
     }
 
-    private func reloadServerBasePathAtomically(path: String, capBridge: CAPBridgeProtocol, webView: WKWebView?) {
+    private func reloadServerBasePathAtomically(path: String, capBridge: CAPBridgeProtocol) {
         Self.reloadServerBasePathAtomically(
             path: path,
             serverURL: capBridge.config.serverURL,
             setServerBasePath: { capBridge.setServerBasePath($0) },
-            loadRequest: { _ = webView?.load($0) }
+            loadRequest: { _ = capBridge.webView?.load($0) }
         )
     }
 
@@ -2370,7 +2357,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.logger.error("Cannot get capBridge")
             return false
         }
-        self.armReadyGuard(webView: vc.webView)
+        self.armReadyGuard(capBridge: capBridge)
         if self.keepUrlPathAfterReload {
             if let currentURL = vc.webView?.url {
                 capBridge.setServerBasePath(dest.path)
@@ -2382,14 +2369,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     _ = vc.webView?.load(URLRequest(url: finalUrl))
                 } else {
                     self.logger.error("Unable to build final URL when keeping path after reload; falling back to base path")
-                    self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge, webView: vc.webView)
+                    self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
                 }
             } else {
                 self.logger.error("vc.webView?.url is null? Falling back to base path reload.")
-                self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge, webView: vc.webView)
+                self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
             }
         } else {
-            self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge, webView: vc.webView)
+            self.reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
         }
         return true
     }
@@ -3719,40 +3706,62 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
-    static func shouldAcceptReadyCall(guardArmed: Bool, expectedGeneration: Int, reportedGeneration: Int?) -> Bool {
+    static func shouldAcceptReadyCall(
+        guardArmed: Bool,
+        expectedGeneration: Int,
+        reportedGeneration: Int?,
+        pageToken: String? = nil,
+        stalePage: Bool = false,
+        pageOriginMs: Double? = nil,
+        reloadStartedAtWallMs: Double = 0,
+        reloadStartedAtMonoMs: Double = 0,
+        nowWallMs: Double = Date().timeIntervalSince1970 * 1000,
+        nowMonoMs: Double = ProcessInfo.processInfo.systemUptime * 1000,
+        stalePageTokens: Set<String> = []
+    ) -> Bool {
         if !guardArmed {
             return true
         }
-        guard let reportedGeneration else {
+        if let reportedGeneration {
+            return reportedGeneration == expectedGeneration
+        }
+        if stalePage {
             return false
         }
-        return reportedGeneration == expectedGeneration
+        if let pageToken, !pageToken.isEmpty, stalePageTokens.contains(pageToken) {
+            return false
+        }
+        if let pageOriginMs {
+            let elapsedWall = nowWallMs - reloadStartedAtWallMs
+            let elapsedMono = nowMonoMs - reloadStartedAtMonoMs
+            if abs(elapsedWall - elapsedMono) <= 1000, pageOriginMs < reloadStartedAtWallMs - 10 {
+                return false
+            }
+        }
+        if let pageToken, !pageToken.isEmpty {
+            return true
+        }
+        return false
     }
 
-    static func readyGenerationScript(_ generation: Int) -> String {
-        // Wrap Capacitor.nativePromise, not the plugin proxy. registerPlugin's get trap
-        // ignores assignments to notifyAppReady. Each document keeps its own generation.
-        return "(function(){window.__CAPGO_READY_GEN=\(generation);if(window.__capgoReadyBridge)return;function arm(){var cap=window.Capacitor;if(!cap||typeof cap.nativePromise!=='function'||cap.__capgoNativePromise)return false;var orig=cap.nativePromise.bind(cap);cap.nativePromise=function(pluginName,methodName,options){if(pluginName==='CapacitorUpdater'&&methodName==='notifyAppReady'){var next={};if(options&&typeof options==='object'){for(var k in options){if(Object.prototype.hasOwnProperty.call(options,k))next[k]=options[k];}}next.loadGeneration=window.__CAPGO_READY_GEN;options=next;}return orig(pluginName,methodName,options);};cap.__capgoNativePromise=true;window.__capgoReadyBridge=true;return true;}if(!arm()){var n=0;var t=setInterval(function(){if(arm()||++n>100)clearInterval(t);},20);}})();"
-    }
-
-    private func armReadyGuard(webView: WKWebView?) {
+    private func armReadyGuard(capBridge: CAPBridgeProtocol) {
         readyGuardLock.lock()
         let generation = self.readyGeneration + 1
-        guard let webView else {
-            self.readyGuardArmed = false
-            readyGuardLock.unlock()
-            logger.warn("Cannot stamp notifyAppReady generation without a webview")
-            return
-        }
         self.readyGeneration = generation
         self.readyGuardArmed = true
+        self.reloadStartedAtWallMs = Date().timeIntervalSince1970 * 1000
+        self.reloadStartedAtMonoMs = ProcessInfo.processInfo.systemUptime * 1000
+        if let previousToken = self.lastAcceptedPageToken, !previousToken.isEmpty {
+            if self.stalePageTokens.count >= 64 {
+                self.stalePageTokens.removeAll(keepingCapacity: true)
+            }
+            self.stalePageTokens.insert(previousToken)
+        }
         readyGuardLock.unlock()
-        let userScript = WKUserScript(
-            source: CapacitorUpdaterPlugin.readyGenerationScript(generation),
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
+        capBridge.triggerWindowJSEvent(
+            eventName: "CapacitorUpdaterReloading",
+            data: "{\"detail\":{\"generation\":\(generation)}}"
         )
-        webView.configuration.userContentController.addUserScript(userScript)
     }
 
     private func reportedReadyGeneration(_ call: CAPPluginCall) -> Int? {
@@ -3766,17 +3775,48 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return nil
     }
 
+    private func reportedPageOriginMs(_ call: CAPPluginCall) -> Double? {
+        if let value = call.getDouble("pageOriginMs") {
+            return value
+        }
+        if let number = call.getValue("pageOriginMs") as? NSNumber {
+            return number.doubleValue
+        }
+        return nil
+    }
+
     private func acceptsReadyCall(_ call: CAPPluginCall) -> Bool {
+        let reported = self.reportedReadyGeneration(call)
+        let pageToken = call.getString("pageToken")
+        let stalePage = call.getBool("stalePage") ?? false
+        let pageOriginMs = self.reportedPageOriginMs(call)
+        let nowWallMs = Date().timeIntervalSince1970 * 1000
+        let nowMonoMs = ProcessInfo.processInfo.systemUptime * 1000
+
         readyGuardLock.lock()
         let armed = self.readyGuardArmed
         let expected = self.readyGeneration
-        readyGuardLock.unlock()
-        let reported = armed ? self.reportedReadyGeneration(call) : nil
-        return CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+        let wallMs = self.reloadStartedAtWallMs
+        let monoMs = self.reloadStartedAtMonoMs
+        let staleTokens = self.stalePageTokens
+        let accepted = CapacitorUpdaterPlugin.shouldAcceptReadyCall(
             guardArmed: armed,
             expectedGeneration: expected,
-            reportedGeneration: reported
+            reportedGeneration: reported,
+            pageToken: pageToken,
+            stalePage: stalePage,
+            pageOriginMs: pageOriginMs,
+            reloadStartedAtWallMs: wallMs,
+            reloadStartedAtMonoMs: monoMs,
+            nowWallMs: nowWallMs,
+            nowMonoMs: nowMonoMs,
+            stalePageTokens: staleTokens
         )
+        if accepted, let pageToken, !pageToken.isEmpty {
+            self.lastAcceptedPageToken = pageToken
+        }
+        readyGuardLock.unlock()
+        return accepted
     }
 
     @objc func notifyAppReady(_ call: CAPPluginCall) {
@@ -4183,6 +4223,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
     private func splashscreenOptionsJSON(methodName: String) -> String {
         let options = self.splashscreenOptions(methodName: methodName)
         guard !options.isEmpty,
@@ -4210,6 +4251,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return await cap.nativePromise('\(self.splashscreenPluginName)', '\(action.methodName)', \(optionsJSON));
         """
     }
+    #endif
 
     private func invokeSplashscreenAction(
         _ action: SplashscreenAction,
@@ -4220,6 +4262,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
         guard let bridge = self.bridge else {
             self.stopSplashscreenAction(
                 action,
@@ -4287,6 +4330,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         } else {
             DispatchQueue.main.async(execute: runInvocation)
         }
+        #else
+        _ = retriesRemaining
+        self.stopSplashscreenAction(
+            action,
+            message: "autoSplashscreen requires autoSplashscreen: true in capacitor.config before running cap sync"
+        )
+        #endif
     }
 
     private func stopSplashscreenAction(_ action: SplashscreenAction, message: String) {
@@ -5821,13 +5871,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                            preferred.getChecksum() == offeredZipChecksum {
                             nextImpl = preferred
                         } else if let matchingZip = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
-                            .first(where: { candidate in
-                                !candidate.isErrorStatus()
-                                    && !Self.shouldRetryDownloadForExistingBundle(candidate)
-                                    && !candidate.getChecksum().isEmpty
-                                    && candidate.getChecksum() == offeredZipChecksum
-                                    && self.implementation.isBundleOnDisk(id: candidate.getId())
-                            }) {
+                                    .first(where: { candidate in
+                                        !candidate.isErrorStatus()
+                                            && !Self.shouldRetryDownloadForExistingBundle(candidate)
+                                            && !candidate.getChecksum().isEmpty
+                                            && candidate.getChecksum() == offeredZipChecksum
+                                            && self.implementation.isBundleOnDisk(id: candidate.getId())
+                                    }) {
                             nextImpl = matchingZip
                         } else {
                             hasMismatchedZipChecksum = true
@@ -6752,26 +6802,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             "enabled": self.shakeChannelSelectorEnabled
         ])
     }
-    #else
-    @objc func isShakeMenuEnabled(_ call: CAPPluginCall) {
-        call.resolve([
-            "enabled": false,
-            "gesture": "shake"
-        ])
-    }
-
-    @objc func isShakeChannelSelectorEnabled(_ call: CAPPluginCall) {
-        call.resolve([
-            "enabled": false
-        ])
-    }
     #endif
 
     #if !CAPGO_UPDATER_PREVIEW
-    @objc func resetPreview(_ call: CAPPluginCall) {
-        call.resolve()
-    }
-
     /// Restores the saved live bundle and channel state if an installed app upgrades
     /// from a preview-enabled build to a stripped build while a preview session was active.
     private func cleanupLegacySessionIfNeeded() {
@@ -6879,8 +6912,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     @discardableResult
     private func restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: Bool = false) -> Bool {
         guard let snapshotFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot"),
-            let stateFile = self.defaultChannelStateFile() else {
+                .appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot"),
+              let stateFile = self.defaultChannelStateFile() else {
             return false
         }
 
@@ -6916,8 +6949,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         ])
     }
 
+    #if CAPGO_UPDATER_ALLOW_MODIFY_APP_ID
     @objc func setAppId(_ call: CAPPluginCall) {
-        #if CAPGO_UPDATER_ALLOW_MODIFY_APP_ID
         if !getConfig().getBoolean("allowModifyAppId", false) {
             logger.error("setAppId called without allowModifyAppId")
             call.reject("setAppId called without allowModifyAppId set allowModifyAppId in your config to true to allow it")
@@ -6936,11 +6969,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         implementation.appId = appId
         call.resolve()
-        #else
-        logger.error("setAppId called without allowModifyAppId")
-        call.reject("setAppId called without allowModifyAppId set allowModifyAppId in your config to true to allow it")
-        #endif
     }
+    #endif
 
     // MARK: - App Store Update Methods
 

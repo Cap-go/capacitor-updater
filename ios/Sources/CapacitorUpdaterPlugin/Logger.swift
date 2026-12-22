@@ -1,7 +1,6 @@
 import Capacitor
 import Foundation
 import os.log
-import WebKit
 
 public class Logger {
     static let maxWebViewLogPayloadChars = 4096
@@ -163,22 +162,12 @@ public class Logger {
             stateLock.unlock()
         }
     }
-    private weak var storedWebView: WKWebView?
-    public var webView: WKWebView? {
-        get {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return storedWebView
-        }
-        set {
-            stateLock.lock()
-            storedWebView = newValue
-            stateLock.unlock()
-        }
-    }
+    private var storedJSLogHandler: ((_ level: String, _ message: String) -> Void)?
 
-    public func setWebView(webView: WKWebView) {
-        self.webView = webView
+    public func setJSLogHandler(_ handler: ((_ level: String, _ message: String) -> Void)?) {
+        stateLock.lock()
+        storedJSLogHandler = handler
+        stateLock.unlock()
     }
 
     public init(
@@ -252,7 +241,7 @@ public class Logger {
         let label = _labels[level]
         let currentTag = _tag
         let currentUseSyslog = storedUseSyslog
-        let currentWebView = storedWebView
+        let currentJSLogHandler = storedJSLogHandler
         stateLock.unlock()
 
         guard allowed, let label else {
@@ -260,10 +249,9 @@ public class Logger {
         }
 
         print(atLevel: level, label: label, tag: currentTag, message: message, useSyslog: currentUseSyslog)
-        if let webView = currentWebView, let script = buildWebViewConsoleScript(level: level, label: label, tag: currentTag, message: message) {
-            DispatchQueue.main.async {
-                webView.evaluateJavaScript(script, completionHandler: nil)
-            }
+        if let handler = currentJSLogHandler,
+           let entry = buildWebViewLogEntry(level: level, label: label, tag: currentTag, message: message) {
+            handler(entry.level, entry.message)
         }
     }
 
@@ -397,32 +385,30 @@ extension Logger {
         return String(decoding: payloadBytes[0..<end], as: UTF8.self) + suffix
     }
 
-    func buildWebViewConsoleScript(level: LogLevel, label: String, tag: String, message: String) -> String? {
+    func buildWebViewLogEntry(level: LogLevel, label: String, tag: String, message: String) -> (level: String, message: String)? {
         guard let consoleMethod = consoleMethodName(for: level) else {
             return nil
         }
 
         let payload = capWebViewLogPayload("\(label) \(tag) : \(message)")
-        return "console.\(consoleMethod)(\(toJSStringLiteral(payload)))"
+        return (level: consoleMethod, message: payload)
     }
 
-    func toJSStringLiteral(_ value: String) -> String {
-        // Prefer JSON encoding to produce a valid JS string literal
-        if let data = try? JSONEncoder().encode(value),
-           let encoded = String(data: data, encoding: .utf8) {
-            return encoded
+    static func encodeJSLogEventJSON(level: String, message: String) -> String? {
+        let object: [String: Any] = [
+            "detail": [
+                "level": level,
+                "message": message
+            ]
+        ]
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
         }
-
-        // Fallback manual escaping (unlikely to be used)
-        var escaped = value
-        escaped = escaped.replacingOccurrences(of: "\\", with: "\\\\")
-        escaped = escaped.replacingOccurrences(of: "\"", with: "\\\"")
-        escaped = escaped.replacingOccurrences(of: "'", with: "\\'")
-        escaped = escaped.replacingOccurrences(of: "\n", with: "\\n")
-        escaped = escaped.replacingOccurrences(of: "\r", with: "\\r")
-        escaped = escaped.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-        escaped = escaped.replacingOccurrences(of: "\u{2029}", with: "\\u2029")
-        return "\"\(escaped)\""
+        return json
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }
 
     fileprivate func formatTimeInterval(_ interval: TimeInterval) -> String {

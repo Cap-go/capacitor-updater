@@ -147,6 +147,10 @@ declare module '@capacitor/cli' {
        * also need Capgo to be unable to find your app (and so its public key), use a Capgo app id that is not your
        * store bundle id (`appId` in this plugin config) so the app is not identifiable from the dashboard.
        *
+       * On iOS, native decryption code (`AES.swift`, `RSA.swift`, `CapgoRawRsa.swift`) is excluded from compilation
+       * by default and compiled in only when a non-empty `publicKey` is set in `capacitor.config` before running
+       * `cap sync`. If a non-empty key is supplied at runtime without compiling encryption in, decryption fails closed.
+       *
        * Only available for Android and iOS.
        *
        * @default undefined
@@ -172,6 +176,9 @@ declare module '@capacitor/cli' {
        * apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) so users do not see the app reload.
        * `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`.
        * This removes the need to manually listen for appReady events and call SplashScreen.hide().
+       *
+       * On iOS, native splashscreen WebView bridge code is excluded from compilation by default and compiled in only
+       * when this option is set to `true` in `capacitor.config` before running `cap sync`.
        *
        * Only available for Android and iOS.
        *
