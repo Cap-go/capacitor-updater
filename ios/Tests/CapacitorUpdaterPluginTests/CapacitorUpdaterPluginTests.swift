@@ -36,6 +36,11 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
     private(set) var notifiedEventRetainValues: [String: Bool] = [:]
     /// Raw bridge calls, before decoding the `updaterEvent` envelope.
     private(set) var notifiedEvents: [(name: String, data: [String: Any]?, retain: Bool)] = []
+    private(set) var emittedWindowEvents: [(name: String, data: String)] = []
+
+    override func emitWindowJSEvent(eventName: String, data: String) {
+        emittedWindowEvents.append((name: eventName, data: data))
+    }
 
     /// Records the decoded updaterEvent type and payload; `notifiedEvents` keeps the raw bridge call.
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
@@ -4951,6 +4956,44 @@ class CapacitorUpdaterTests: XCTestCase {
         let customMode = plugin.installNavigationCommitProxyIfNeeded(webView: customWebView)
         XCTAssertEqual(customMode, .kvo)
         XCTAssertTrue(customWebView.navigationDelegate === customHandler)
+    }
+
+    func testNotifyAppReadyReplaysKeepUrlPathWindowEventForLegacyBundles() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.setKeepUrlPathAfterReloadForTesting(true)
+
+        let callEnabled = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-keep-enabled",
+            options: [:],
+            success: { _, _ in /* verified via emittedWindowEvents */ },
+            error: { _ in XCTFail("notifyAppReady should resolve") }
+        ))
+        plugin.notifyAppReady(callEnabled)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 1)
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.name, "CapacitorUpdaterKeepUrlPathAfterReload")
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.data, "{\"detail\":{\"enabled\":true}}")
+
+        plugin.setKeepUrlPathAfterReloadForTesting(false)
+        let callDisabled = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-keep-disabled",
+            options: [:],
+            success: { _, _ in /* verified via emittedWindowEvents */ },
+            error: { _ in XCTFail("notifyAppReady should resolve") }
+        ))
+        plugin.notifyAppReady(callDisabled)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 2)
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.name, "CapacitorUpdaterKeepUrlPathAfterReload")
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.data, "{\"detail\":{\"enabled\":false}}")
+
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        let staleCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-stale",
+            options: [:],
+            success: { _, _ in /* ignored stale call still resolves */ },
+            error: { _ in XCTFail("stale notifyAppReady should resolve without error") }
+        ))
+        plugin.notifyAppReady(staleCall)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 2)
     }
 
     func testReadyGuardAcceptsReplacementCommitAfterContentProcessTermination() {

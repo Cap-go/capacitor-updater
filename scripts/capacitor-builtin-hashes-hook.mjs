@@ -17,21 +17,40 @@ import {
 const BOOTSTRAP_PUBLIC_FILE_NAME = 'capgo-webview-stats-bootstrap.js';
 const BOOTSTRAP_SCRIPT_TAG = `<script src="/${BOOTSTRAP_PUBLIC_FILE_NAME}"></script>`;
 
+function stripBootstrapScriptTag(html) {
+  return html
+    .replaceAll(`\r\n    ${BOOTSTRAP_SCRIPT_TAG}`, '')
+    .replaceAll(`\n    ${BOOTSTRAP_SCRIPT_TAG}`, '')
+    .replaceAll(BOOTSTRAP_SCRIPT_TAG, '');
+}
+
 function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
   const destPath = path.join(nativePublicDir, BOOTSTRAP_PUBLIC_FILE_NAME);
+  const indexPath = path.join(nativePublicDir, 'index.html');
   const statsUrl = extConfig?.plugins?.CapacitorUpdater?.statsUrl;
   if (statsUrl === '') {
     fs.rmSync(destPath, { force: true });
+    if (fs.existsSync(indexPath)) {
+      const html = fs.readFileSync(indexPath, 'utf8');
+      const cleaned = stripBootstrapScriptTag(html);
+      if (cleaned !== html) {
+        fs.writeFileSync(indexPath, cleaned, 'utf8');
+      }
+    }
     return;
   }
 
-  const defaultSrc = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'webview-stats-bootstrap.js');
+  const defaultSrc = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'dist',
+    'webview-stats-bootstrap.js',
+  );
   const bootstrapSrc = process.env.CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH || defaultSrc;
   if (!fs.existsSync(bootstrapSrc)) {
     return;
   }
 
-  const indexPath = path.join(nativePublicDir, 'index.html');
   if (!fs.existsSync(indexPath)) {
     return;
   }

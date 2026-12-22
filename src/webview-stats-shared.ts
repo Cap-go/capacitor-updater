@@ -40,14 +40,14 @@ export function isNativeIos(win: CapStatsWindow): boolean {
 }
 
 export function getReportDedupeKey(payload: ReporterPayload): string {
-  return [
+  return JSON.stringify([
     payload.type ?? '',
     payload.message ?? '',
     payload.source ?? '',
     payload.line ?? '',
     payload.column ?? '',
     payload.tag_name ?? '',
-  ].join('|');
+  ]);
 }
 
 export function getReportsSentCount(win: CapStatsWindow): number {

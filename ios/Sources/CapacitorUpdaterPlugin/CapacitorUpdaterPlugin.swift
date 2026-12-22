@@ -954,11 +954,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    func emitWindowJSEvent(eventName: String, data: String) {
+        self.bridge?.triggerWindowJSEvent(eventName: eventName, data: data)
+    }
+
+    func replayKeepUrlPathWindowEvent(enabled: Bool) {
+        let data = enabled ? "{\"detail\":{\"enabled\":true}}" : "{\"detail\":{\"enabled\":false}}"
+        if Thread.isMainThread {
+            self.emitWindowJSEvent(eventName: "CapacitorUpdaterKeepUrlPathAfterReload", data: data)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.emitWindowJSEvent(eventName: "CapacitorUpdaterKeepUrlPathAfterReload", data: data)
+            }
+        }
+    }
+
     private func syncKeepUrlPathFlag(enabled: Bool) {
         let data = enabled ? "{\"detail\":{\"enabled\":true}}" : "{\"detail\":{\"enabled\":false}}"
         DispatchQueue.main.async { [weak self] in
             self?.notifyInternalListenersOnMain(Self.keepUrlPathInternalEvent, data: ["enabled": enabled])
-            self?.bridge?.triggerWindowJSEvent(eventName: "CapacitorUpdaterKeepUrlPathAfterReload", data: data)
+            self?.emitWindowJSEvent(eventName: "CapacitorUpdaterKeepUrlPathAfterReload", data: data)
         }
     }
 
@@ -4134,6 +4149,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.implementation.setSuccess(bundle: bundle, autoDeletePrevious: self.autoDeletePrevious)
         self.nextBundleLock.unlock()
         self.reportAppLaunchReady(bundle)
+        self.replayKeepUrlPathWindowEvent(enabled: self.keepUrlPathAfterReload)
         logger.info("Current bundle loaded successfully. [notifyAppReady was called] \(bundle.toString())")
         #if CAPGO_UPDATER_PREVIEW
         self.clearIncomingPreviewTransition()
@@ -5328,6 +5344,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func shouldUseDirectUpdateForTesting(consumeAtInstall: Bool = true) -> Bool {
         self.shouldUseDirectUpdate(consumeAtInstall: consumeAtInstall)
+    }
+
+    func setKeepUrlPathAfterReloadForTesting(_ enabled: Bool) {
+        self.keepUrlPathAfterReload = enabled
     }
 
     func setAutoDeleteFailedForTesting(_ enabled: Bool) {

@@ -899,6 +899,32 @@ describe('src/webview-stats-bootstrap.ts', () => {
       },
     );
   });
+
+  it('does not collide distinct error tuples containing pipe characters', async () => {
+    await withWebViewStatsHarness(
+      { initialPath: '/dedupe-pipe', readyState: 'complete', immediateTimeout: true },
+      async ({ env, reported }) => {
+        await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+        env.dispatchWindowEvent({
+          type: 'error',
+          target: env.window,
+          message: 'a|b',
+          filename: 'c',
+          lineno: 1,
+          colno: 2,
+        } as unknown as MockEvent);
+        env.dispatchWindowEvent({
+          type: 'error',
+          target: env.window,
+          message: 'a',
+          filename: 'b|c',
+          lineno: 1,
+          colno: 2,
+        } as unknown as MockEvent);
+        expect(reported.filter((p) => p.type === 'javascript_error')).toHaveLength(2);
+      },
+    );
+  });
 });
 
 describe('src/js-logger.ts', () => {
@@ -1185,6 +1211,42 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     listener2.getCallback()!({ enabled: true });
     expect(env2.browserStack).toEqual(['/a', '/b']);
     expect(env2.popstateEvents).toHaveLength(1);
+  });
+
+  it('merges buffered startup replaceState and pushState into saved iOS history when native authorizes', async () => {
+    const env = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.replaceState({}, '', '/login');
+    listener.getCallback()!({ enabled: true });
+    expect(env.browserStack).toEqual(['/a', '/login']);
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/login'],
+      index: 1,
+    });
+
+    restoreGlobals();
+    const env2 = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener2 = captureKeepUrlPathListener(env2);
+    await loadHistoryFresh();
+    env2.history.pushState({}, '', '/step');
+    listener2.getCallback()!({ enabled: true });
+    expect(env2.browserStack).toEqual(['/start', '/a', '/b', '/step']);
+    expect(env2.browserStack[env2.browserIndex]).toBe('/step');
+    expect(JSON.parse(env2.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/step'],
+      index: 2,
+    });
   });
 
   const installHostHistoryWrappers = (env: MockBrowserEnv) => {

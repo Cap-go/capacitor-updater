@@ -79,6 +79,7 @@ if (isBrowser) {
     };
 
     type StoredHistory = { stack: string[]; index: number };
+    type PendingNavOp = { url: string; mode: 'push' | 'replace' | 'popstate' };
 
     const readStored = (): StoredHistory => {
       try {
@@ -142,8 +143,8 @@ if (isBrowser) {
 
     let featureActive = false;
     let pendingNativeFlag = false;
-    let pendingNavStack: string[] = [];
-    let pendingNavIndex = -1;
+    let pendingInitialUrl: string | null = null;
+    let pendingNavOps: PendingNavOp[] = [];
     let isRestoring = false;
     let hasRestored = false;
     let restoreScheduled = false;
@@ -173,6 +174,44 @@ if (isBrowser) {
       return trimStack(stack, index);
     };
 
+    const applyPopstateToStack = (stored: StoredHistory, normalized: string): StoredHistory => {
+      const stack = [...stored.stack];
+      const idx = stack.lastIndexOf(normalized);
+      let nextIndex: number;
+      if (idx >= 0) {
+        nextIndex = idx;
+      } else {
+        stack.push(normalized);
+        nextIndex = stack.length - 1;
+      }
+      return trimStack(stack, nextIndex);
+    };
+
+    const replayPendingNavOps = (base: StoredHistory, ops: PendingNavOp[]): StoredHistory => {
+      let initialIndex = -1;
+      if (base.stack.length > 0) {
+        initialIndex = base.index >= 0 && base.index < base.stack.length ? base.index : base.stack.length - 1;
+      }
+      let current: StoredHistory = {
+        stack: [...base.stack],
+        index: initialIndex,
+      };
+      for (const op of ops) {
+        current =
+          op.mode === 'popstate'
+            ? applyPopstateToStack(current, op.url)
+            : applyNavigationToStack(current, op.url, op.mode === 'replace');
+      }
+      return current;
+    };
+
+    const bufferPendingNavOp = (url: string, mode: PendingNavOp['mode']) => {
+      pendingNavOps.push({ url, mode });
+      if (pendingNavOps.length > MAX_STACK_ENTRIES * 2) {
+        pendingNavOps = pendingNavOps.slice(-MAX_STACK_ENTRIES);
+      }
+    };
+
     const ensureCurrentTracked = () => {
       if (!featureActive) {
         return;
@@ -198,9 +237,7 @@ if (isBrowser) {
         return;
       }
       if (!featureActive && pendingNativeFlag) {
-        const updated = applyNavigationToStack({ stack: pendingNavStack, index: pendingNavIndex }, normalized, replace);
-        pendingNavStack = updated.stack;
-        pendingNavIndex = updated.index;
+        bufferPendingNavOp(normalized, replace ? 'replace' : 'push');
         return;
       }
       restoredEntryCount = 0;
@@ -320,29 +357,12 @@ if (isBrowser) {
         return;
       }
       if (!featureActive && pendingNativeFlag) {
-        const idx = pendingNavStack.lastIndexOf(normalized);
-        if (idx >= 0) {
-          pendingNavIndex = idx;
-        } else {
-          pendingNavStack.push(normalized);
-          pendingNavIndex = pendingNavStack.length - 1;
-        }
-        const trimmed = trimStack(pendingNavStack, pendingNavIndex);
-        pendingNavStack = trimmed.stack;
-        pendingNavIndex = trimmed.index;
+        bufferPendingNavOp(normalized, 'popstate');
         return;
       }
       restoredEntryCount = 0;
-      const stored = readStored();
-      const idx = stored.stack.lastIndexOf(normalized);
-      if (idx >= 0) {
-        stored.index = idx;
-      } else {
-        stored.stack.push(normalized);
-        stored.index = stored.stack.length - 1;
-      }
-      const trimmed = trimStack(stored.stack, stored.index);
-      writeStored(trimmed.stack, trimmed.index);
+      const updated = applyPopstateToStack(readStored(), normalized);
+      writeStored(updated.stack, updated.index);
     };
 
     const patchHistory = () => {
@@ -425,8 +445,8 @@ if (isBrowser) {
 
     const discardPendingCapture = () => {
       pendingNativeFlag = false;
-      pendingNavStack = [];
-      pendingNavIndex = -1;
+      pendingInitialUrl = null;
+      pendingNavOps = [];
       if (!featureActive) {
         unpatchHistory();
       }
@@ -434,7 +454,11 @@ if (isBrowser) {
 
     const applyKeepUrlPathFlag = (nextEnabled: boolean) => {
       const wasPending = pendingNativeFlag;
+      const bufferedInitial = pendingInitialUrl;
+      const bufferedOps = pendingNavOps;
       pendingNativeFlag = false;
+      pendingInitialUrl = null;
+      pendingNavOps = [];
       try {
         if (nextEnabled) {
           window.localStorage.setItem(KEEP_FLAG_KEY, '1');
@@ -445,18 +469,26 @@ if (isBrowser) {
         // ignore storage errors
       }
       if (nextEnabled) {
-        if (wasPending && pendingNavStack.length > 0 && readStored().stack.length === 0) {
-          writeStored(pendingNavStack, pendingNavIndex);
-          hasRestored = true;
+        if (wasPending) {
+          const stored = readStored();
+          if (stored.stack.length === 0) {
+            const seed: StoredHistory = bufferedInitial
+              ? { stack: [bufferedInitial], index: 0 }
+              : { stack: [], index: -1 };
+            const merged = replayPendingNavOps(seed, bufferedOps);
+            if (merged.stack.length > 0) {
+              writeStored(merged.stack, merged.index);
+              hasRestored = true;
+            }
+          } else if (bufferedOps.length > 0) {
+            const merged = replayPendingNavOps(stored, bufferedOps);
+            writeStored(merged.stack, merged.index);
+          }
         }
-        pendingNavStack = [];
-        pendingNavIndex = -1;
         win.__capgoKeepUrlPathAfterReload = true;
         setFeatureActive(true);
         return;
       }
-      pendingNavStack = [];
-      pendingNavIndex = -1;
       delete win.__capgoKeepUrlPathAfterReload;
       setFeatureActive(false);
       if (wasPending) {
@@ -576,11 +608,8 @@ if (isBrowser) {
     const deferForNativeAuth = isNativeIosWindow(win) && !hasLiveWindowFlag;
     if (deferForNativeAuth) {
       pendingNativeFlag = true;
-      const initial = normalize();
-      if (initial) {
-        pendingNavStack = [initial];
-        pendingNavIndex = 0;
-      }
+      pendingInitialUrl = normalize();
+      pendingNavOps = [];
       patchHistory();
     } else {
       setFeatureActive(configured);

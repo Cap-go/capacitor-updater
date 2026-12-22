@@ -89,7 +89,10 @@ try {
   writeBuiltinHashesManifest(outputFile, files);
   assert(fs.existsSync(outputFile), 'manifest file must be written');
   const parsed = JSON.parse(fs.readFileSync(outputFile, 'utf8'));
-  assert(parsed.files['index.html'].sha256 === files['index.html'].sha256, 'written manifest must match collected hashes');
+  assert(
+    parsed.files['index.html'].sha256 === files['index.html'].sha256,
+    'written manifest must match collected hashes',
+  );
   assert(parsed.files['index.html'].size === files['index.html'].size, 'written manifest size must match');
 
   fs.writeFileSync(path.join(webDir, BUILTIN_HASHES_FILE_NAME), '{"files":{}}\n', 'utf8');
@@ -196,7 +199,8 @@ try {
     '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
     'utf8',
   );
-  const sampleHtml = '<!doctype html><html><head><title>App</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n';
+  const sampleHtml =
+    '<!doctype html><html><head><title>App</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n';
   const bootIosIndex = path.join(bootIosPublic, 'index.html');
   fs.writeFileSync(bootIosIndex, sampleHtml, 'utf8');
 
@@ -212,7 +216,10 @@ try {
   const updatedHtml = fs.readFileSync(bootIosIndex, 'utf8');
   const scriptIdx = updatedHtml.indexOf('<script src="/capgo-webview-stats-bootstrap.js"></script>');
   const entryIdx = updatedHtml.indexOf('<script type="module" src="/src/main.js"></script>');
-  assert(scriptIdx > updatedHtml.indexOf('<head>') && scriptIdx < entryIdx, 'bootstrap tag must be in <head> before entry script');
+  assert(
+    scriptIdx > updatedHtml.indexOf('<head>') && scriptIdx < entryIdx,
+    'bootstrap tag must be in <head> before entry script',
+  );
   const bootIosManifest = path.join(bootIosPublic, BUILTIN_HASHES_FILE_NAME);
   assertManifestKeysUnderNode(bootIosManifest, {
     'index.html': { sha256: sha256File(bootIosIndex), size: fs.statSync(bootIosIndex).size },
@@ -228,7 +235,32 @@ try {
   });
   assert(bootIosRun2.status === 0, 'second ios bootstrap hook run must exit 0');
   const updatedHtml2 = fs.readFileSync(bootIosIndex, 'utf8');
-  assert(updatedHtml2.split('capgo-webview-stats-bootstrap.js').length === 2, 'bootstrap tag must be inserted only once');
+  assert(
+    updatedHtml2.split('capgo-webview-stats-bootstrap.js').length === 2,
+    'bootstrap tag must be inserted only once',
+  );
+
+  // Transitioning from enabled to disabled on the same public directory removes both the asset and the script tag.
+  const bootIosDisableRun = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootIosRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' }, plugins: { CapacitorUpdater: { statsUrl: '' } } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootIosDisableRun.status === 0, 'disabling ios bootstrap on existing public dir must exit 0');
+  assert(!fs.existsSync(bootIosFile), 'disabling stats must delete capgo-webview-stats-bootstrap.js');
+  assert(
+    fs.readFileSync(bootIosIndex, 'utf8') === sampleHtml,
+    'disabling stats must remove the hook-inserted bootstrap script tag from index.html',
+  );
+  const disabledManifest = JSON.parse(fs.readFileSync(bootIosManifest, 'utf8'));
+  assert(
+    !Object.hasOwn(disabledManifest.files, 'capgo-webview-stats-bootstrap.js'),
+    'manifest must omit capgo-webview-stats-bootstrap.js after disabling stats',
+  );
+  assertManifestKeysUnderNode(bootIosManifest, {
+    'index.html': { sha256: sha256File(bootIosIndex), size: fs.statSync(bootIosIndex).size },
+  });
 
   // Disabled when statsUrl === ""
   const bootDisabledRoot = path.join(tmp, 'boot-ios-disabled-root');
@@ -254,7 +286,10 @@ try {
     !fs.existsSync(path.join(bootDisabledPublic, 'capgo-webview-stats-bootstrap.js')),
     'bootstrap must not be copied when statsUrl is empty',
   );
-  assert(fs.readFileSync(bootDisabledIndex, 'utf8') === sampleHtml, 'index.html must not change when statsUrl is empty');
+  assert(
+    fs.readFileSync(bootDisabledIndex, 'utf8') === sampleHtml,
+    'index.html must not change when statsUrl is empty',
+  );
 
   // Android untouched
   const bootAndroidRoot = path.join(tmp, 'boot-android-root');
