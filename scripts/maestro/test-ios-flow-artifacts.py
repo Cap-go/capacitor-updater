@@ -340,30 +340,8 @@ run_edge_case_once edge-direct-network-drop
         events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
         self.assertEqual(events, ['recovery', 'reset', 'recovery'])
 
-    def test_live_trim_is_opt_in_and_targets_only_the_selected_simulator(self):
-        bootstrap = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
-        helper = bootstrap[bootstrap.index('TRIMMED_SIMULATOR_DAEMONS=('):bootstrap.index('stage_started() {')]
-        result = self.run_shell(helper + r"""
-STATE_DIR="$RESULTS_DIR"
-run_with_timeout() {
-  echo "$*" >> "$STATE_DIR/calls"
-  [[ "$*" != */com.apple.healthd || "$*" == *user/foreground/* ]]
-}
-unset CAPGO_MAESTRO_IOS_KEEP_DAEMONS
-start_daemon_trim untouched
-wait
-test ! -f "$STATE_DIR/calls"
-CAPGO_MAESTRO_IOS_KEEP_DAEMONS=0 start_daemon_trim selected
-wait "$!"
-""")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        calls = (self.results / 'calls').read_text().splitlines()
-        prefix = '15 xcrun simctl spawn selected launchctl bootout '
-        self.assertIn(prefix + 'system/com.apple.healthd', calls)
-        self.assertIn(prefix + 'user/foreground/com.apple.healthd', calls)
-        self.assertTrue(all(call.startswith(prefix) for call in calls))
-        for service in ('installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
-            self.assertNotIn(service, str(calls))
+    def test_live_boot_excludes_jobs_before_waiting(self):
+        self.run_bootstrap(prewarm=False, trim=True)
 
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
@@ -371,7 +349,7 @@ wait "$!"
     def test_bootstrap_prewarms_only_the_selected_simulator(self):
         self.run_bootstrap(prewarm=True)
 
-    def run_bootstrap(self, prewarm):
+    def run_bootstrap(self, prewarm, trim=False):
         simulator = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
         tools = self.root / '.maestro' / 'bin'
         tools.mkdir(parents=True)
@@ -410,6 +388,8 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                'HOME': str(self.root), 'TMPDIR': str(self.root), 'ANDROID_HOME': str(self.root / 'sdk'),
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root),
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS': '5'}
+        if trim:
+            env['CAPGO_MAESTRO_IOS_KEEP_DAEMONS'] = '0'
         if not prewarm:
             env['CAPGO_MAESTRO_IOS_PREWARM_DRIVER'] = '0'
         for command in ('start', 'maestro-ready', 'wait'):
@@ -426,8 +406,19 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertIn('deferring Maestro startup', result.stdout)
         calls = (self.root / 'calls').read_text()
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
-        self.assertEqual(calls.count(f'simctl bootstatus {simulator} -b'), 1)
-        self.assertNotIn('simctl boot ', calls)
+        if trim:
+            boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]
+            self.assertTrue(boot.startswith(f'simctl boot {simulator} '))
+            flags = boot.split()[3:]
+            self.assertIn('--disabledJob=com.apple.healthd', flags)
+            self.assertIn('--disabledJob=com.apple.mediaanalysisd', flags)
+            self.assertTrue(all(flag.startswith('--disabledJob=com.apple.') for flag in flags))
+            for service in ('installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
+                self.assertNotIn(service, boot)
+            self.assertEqual(ready, f'simctl bootstatus {simulator}')
+        else:
+            self.assertEqual(calls.count(f'simctl bootstatus {simulator} -b'), 1)
+            self.assertNotIn('simctl boot ', calls)
         self.assertNotIn('list devicetypes', calls)
         self.assertNotIn('devicectl', calls)
         self.assertNotIn('bootout', calls)
