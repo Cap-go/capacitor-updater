@@ -340,6 +340,31 @@ run_edge_case_once edge-direct-network-drop
         events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
         self.assertEqual(events, ['recovery', 'reset', 'recovery'])
 
+    def test_live_trim_is_opt_in_and_targets_only_the_selected_simulator(self):
+        bootstrap = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
+        helper = bootstrap[bootstrap.index('TRIMMED_SIMULATOR_DAEMONS=('):bootstrap.index('stage_started() {')]
+        result = self.run_shell(helper + r"""
+STATE_DIR="$RESULTS_DIR"
+run_with_timeout() {
+  echo "$*" >> "$STATE_DIR/calls"
+  [[ "$*" != */com.apple.healthd || "$*" == *user/foreground/* ]]
+}
+unset CAPGO_MAESTRO_IOS_KEEP_DAEMONS
+start_daemon_trim untouched
+wait
+test ! -f "$STATE_DIR/calls"
+CAPGO_MAESTRO_IOS_KEEP_DAEMONS=0 start_daemon_trim selected
+wait "$!"
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.results / 'calls').read_text().splitlines()
+        prefix = '15 xcrun simctl spawn selected launchctl bootout '
+        self.assertIn(prefix + 'system/com.apple.healthd', calls)
+        self.assertIn(prefix + 'user/foreground/com.apple.healthd', calls)
+        self.assertTrue(all(call.startswith(prefix) for call in calls))
+        for service in ('installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
+            self.assertNotIn(service, str(calls))
+
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
