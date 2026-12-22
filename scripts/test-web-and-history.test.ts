@@ -1318,6 +1318,139 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(stored.stack.slice(-2)).toEqual(['/p203', '/final']);
   });
 
+  it('tracks physical rewind distance through DOMContentLoaded including post-authorization pushes and Back', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'loading',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    listener.getCallback()!({ enabled: true });
+    env.history.pushState({}, '', '/d');
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/c', '/d'],
+      index: 3,
+    });
+
+    restoreGlobals();
+    const env2 = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'loading',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener2 = captureKeepUrlPathListener(env2);
+    await loadHistoryFresh();
+    env2.history.pushState({}, '', '/c');
+    listener2.getCallback()!({ enabled: true });
+    env2.history.pushState({}, '', '/d');
+    env2.history.go(-1);
+    env2.document.readyState = 'interactive';
+    env2.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env2.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(env2.browserIndex).toBe(2);
+    expect(JSON.parse(env2.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/c', '/d'],
+      index: 2,
+    });
+  });
+
+  it('aborts ambiguous repeated-URL replay without Navigation API and rewinds exactly when Navigation API is present', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    env.history.pushState({}, '', '/b');
+    env.history.go(-1);
+    env.history.go(1);
+    listener.getCallback()!({ enabled: true });
+    expect(env.browserStack).toEqual(['/b', '/c', '/b']);
+    env.history.pushState({}, '', '/next');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').stack.at(-1)).toBe('/next');
+
+    restoreGlobals();
+    const envNav = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    envNav.window.navigation = {
+      get currentEntry() {
+        return { index: envNav.browserIndex };
+      },
+    };
+    const listenerNav = captureKeepUrlPathListener(envNav);
+    await loadHistoryFresh();
+    envNav.history.pushState({}, '', '/c');
+    envNav.history.pushState({}, '', '/b');
+    envNav.history.go(-1);
+    envNav.history.go(1);
+    listenerNav.getCallback()!({ enabled: true });
+    expect(envNav.browserStack).toEqual(['/a', '/b', '/c', '/b']);
+    expect(envNav.browserIndex).toBe(3);
+  });
+
+  it('aborts replay and resumes tracking when rewind history.go throws or silently no-ops', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    env.history.go = () => {
+      throw new Error('blocked rewind');
+    };
+    listener.getCallback()!({ enabled: true });
+    expect(env.browserStack).toEqual(['/b', '/c']);
+    env.history.pushState({}, '', '/d');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').stack).toEqual([
+      '/a',
+      '/b',
+      '/c',
+      '/d',
+    ]);
+
+    restoreGlobals();
+    await withQueuedTimeouts(async (timers) => {
+      const env2 = installMockBrowser({
+        initialPath: '/b',
+        readyState: 'complete',
+        keepFlag: true,
+        stored: { stack: ['/a', '/b'], index: 1 },
+      });
+      const listener2 = captureKeepUrlPathListener(env2);
+      await loadHistoryFresh();
+      env2.history.pushState({}, '', '/c');
+      env2.history.go = () => undefined;
+      listener2.getCallback()!({ enabled: true });
+      expect(timers).toHaveLength(1);
+      timers.shift()!();
+      expect(env2.browserStack).toEqual(['/b', '/c']);
+      env2.history.pushState({}, '', '/d');
+      expect(JSON.parse(env2.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').stack).toEqual([
+        '/a',
+        '/b',
+        '/c',
+        '/d',
+      ]);
+    });
+  });
+
   const installHostHistoryWrappers = (env: MockBrowserEnv) => {
     const retainedPush = env.history.pushState.bind(env.history);
     const retainedReplace = env.history.replaceState.bind(env.history);
