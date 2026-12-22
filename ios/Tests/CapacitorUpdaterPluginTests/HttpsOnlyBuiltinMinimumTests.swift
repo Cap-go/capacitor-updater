@@ -210,8 +210,13 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         updater.builtinMinimum = true
         updater.versionBuild = "1.10.0"
         XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.\u{FF11}\u{FF10}.0"))
-        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.10.0"))
-        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+
+        let equal = makeUpdater()
+        equal.builtinMinimum = true
+        equal.versionBuild = "1.10.0"
+        XCTAssertNoThrow(try equal.requireVersionNotBelowBuiltin("1.10.0"))
+        XCTAssertTrue(equal.sentStatsActions.isEmpty)
     }
 
     func testBuiltinMinimumComparesComponentsBeyondIntRange() {

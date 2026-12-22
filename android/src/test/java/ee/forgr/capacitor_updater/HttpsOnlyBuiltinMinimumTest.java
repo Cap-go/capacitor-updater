@@ -255,8 +255,13 @@ public class HttpsOnlyBuiltinMinimumTest {
         updater.builtinMinimum = true;
         updater.versionBuild = "1.10.0";
         assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.\uFF11\uFF10.0"));
-        updater.requireVersionNotBelowBuiltin("1.10.0");
-        assertTrue(updater.stats.isEmpty());
+        assertEquals(List.of("version_below_native:1.\uFF11\uFF10.0"), updater.stats);
+
+        StatsCapturingUpdater equal = new StatsCapturingUpdater();
+        equal.builtinMinimum = true;
+        equal.versionBuild = "1.10.0";
+        equal.requireVersionNotBelowBuiltin("1.10.0");
+        assertTrue(equal.stats.isEmpty());
     }
 
     /** Same numeric-core reading as iOS: the prerelease never supplies a patch, extra components are ignored. */
