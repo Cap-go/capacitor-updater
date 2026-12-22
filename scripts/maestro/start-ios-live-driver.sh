@@ -27,6 +27,21 @@ fi
 
 xcrun simctl install "$device" "$prepared/$runner.app"
 echo "Installed Maestro XCTest runner after ${SECONDS}s"
+# On a busy first boot, install can finish before the bundle ID resolves.
+# Poll registration only. The supervisor bounds install, lookup and launch together.
+while true; do
+  if app="$(xcrun simctl get_app_container "$device" "$bundle" app 2>"$work/registration.log")" &&
+    [[ -f "$app/Info.plist" ]]; then
+    break
+  fi
+  if (( SECONDS >= 90 )); then
+    echo "Maestro XCTest runner did not register on $device" >&2
+    cat "$work/registration.log" >&2
+    exit 124
+  fi
+  sleep 0.5
+done
+echo "Resolved Maestro XCTest runner by bundle ID after ${SECONDS}s"
 touch "$work/driver-started"
 SIMCTL_CHILD_PORT="$port" xcrun simctl launch "$device" "$bundle"
 echo "Launched Maestro XCTest runner after ${SECONDS}s"
