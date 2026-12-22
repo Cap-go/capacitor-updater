@@ -18,7 +18,7 @@ globalThis.http = {
   },
 };
 globalThis.maestro = { copiedText: process.env.MAESTRO_COPIED_TEXT ?? '' };
-globalThis.output = {};
+globalThis.output = JSON.parse(process.env.MAESTRO_INITIAL_OUTPUT ?? '{}');
 process.on('exit', (code) => {
   if (code === 0 && process.env.MAESTRO_OUTPUT_FILE) {
     writeFileSync(process.env.MAESTRO_OUTPUT_FILE, JSON.stringify(globalThis.output));

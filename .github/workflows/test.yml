@@ -1011,7 +1011,8 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
+          # First-boot Health and indexing services can starve the XCTest launch.
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
@@ -1020,6 +1021,11 @@ jobs:
           maestro-version: ${{ env.MAESTRO_VERSION }}
       - name: Confirm Maestro installation
         run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Extract live update driver during simulator boot
+        run: |
+          driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
+          bash scripts/maestro/start-ios-live-driver.sh --extract "$driver_dir"
+          echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
       - name: Download iOS app and web assets
         uses: actions/download-artifact@v8
         with:
@@ -1046,6 +1052,15 @@ jobs:
           CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
           MAESTRO_DRIVER_STARTUP_TIMEOUT=90000 \
           ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
+      - name: Preserve simulator startup diagnostics
+        if: failure() || cancelled()
+        run: |
+          results="maestro-results-ios-live-update/${{ matrix.scenario }}"
+          log="$RUNNER_TEMP/capgo-maestro-ios-bootstrap/bootstrap.log"
+          if [[ -f "$log" ]]; then
+            mkdir -p "$results"
+            cp "$log" "$results/bootstrap.log"
+          fi
       - name: Upload live update Maestro artifacts
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7

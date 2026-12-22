@@ -198,6 +198,13 @@ function exercise(
     const responses = {
       [stateUrl]: { status: 200, body: JSON.stringify({ debug: { releaseOffers, unansweredUpdateChecks } }) },
     };
+    if (value.file === 'cold-launch-check.js') {
+      const after = scriptEnv.PHASE === 'after';
+      assert.equal(processAlive, after);
+      if (after) waitBudgetMs += 7000;
+      const url = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}${after ? '&afterLaunchMs=1' : ''}`;
+      responses[url] = { status: 200, body: JSON.stringify({ serverTimeMs: after ? 2 : 1 }) };
+    }
     const outputDir = mkdtempSync(join(tmpdir(), 'maestro-script-output-'));
     const outputFile = join(outputDir, 'output.json');
     const result = spawnSync(
@@ -211,6 +218,7 @@ function exercise(
           FAKE_HTTP_RESPONSES: JSON.stringify(responses),
           MAESTRO_COPIED_TEXT: copiedText,
           MAESTRO_OUTPUT_FILE: outputFile,
+          MAESTRO_INITIAL_OUTPUT: JSON.stringify(output),
         },
         timeout: 5000,
       },
