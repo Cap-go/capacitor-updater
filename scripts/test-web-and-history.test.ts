@@ -1646,8 +1646,43 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(capturedEventState).toEqual({ v: 1 });
     listener.getCallback()!({ enabled: true });
     expect(replaceRuns).toBe(1);
-    expect(env.browserStack[env.browserIndex]).toBe('/c');
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(env.browserIndex).toBe(2);
     expect(env.history.state).toEqual({ v: 2 });
+    env.history.go(1);
+    expect(env.browserStack[env.browserIndex]).toBe('/d');
+    expect(env.history.state).toEqual({ v: 9 });
+
+    restoreGlobals();
+    const envDup = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    let dupReplaceRuns = 0;
+    (
+      envDup.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', () => {
+      if (dupReplaceRuns === 0 && String((envDup.window.location as { href: string }).href).endsWith('/b')) {
+        dupReplaceRuns += 1;
+        envDup.history.replaceState({ id: 0 }, '', '/b');
+      }
+    });
+    const listenerDup = captureKeepUrlPathListener(envDup);
+    await loadHistoryFresh();
+    envDup.history.replaceState({ id: 0 }, '', '/b');
+    envDup.history.pushState({ id: 1 }, '', '/b');
+    envDup.history.pushState({ id: 2 }, '', '/d');
+    envDup.history.go(-1);
+    listenerDup.getCallback()!({ enabled: true });
+    expect(dupReplaceRuns).toBe(1);
+    expect(envDup.browserStack).toEqual(['/a', '/b', '/b', '/d']);
+    expect(envDup.browserIndex).toBe(2);
+    expect(envDup.history.state).toEqual({ id: 0 });
+    envDup.history.go(1);
+    expect(envDup.browserStack[envDup.browserIndex]).toBe('/d');
+    expect(envDup.history.state).toEqual({ id: 2 });
   });
 
   it('uses event.state rather than replaced history.state to disambiguate duplicate URL traversal identity', async () => {
