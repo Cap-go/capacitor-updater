@@ -80,6 +80,7 @@ function createScenarioDebugState() {
     lastStatsRequest: null,
     lastUpdateRequest: null,
     lastReadyVersion: null,
+    latestLaunchMs: 0,
     requestCounts: {
       channel: 0,
       manifestFile: 0,
@@ -283,7 +284,13 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
       if (event?.action) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
-        if (action === 'app_launch_ready') debugState.lastReadyVersion = event.version_name;
+        if (action === 'app_launch_ready' && event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version) {
+          debugState.lastReadyVersion = event.version_name;
+        }
+        if (action === 'app_launch_start' || action === 'app_launch_ready') {
+          const started = Number(event.metadata?.launch_started_at);
+          if (Number.isSafeInteger(started)) debugState.latestLaunchMs = Math.max(debugState.latestLaunchMs, started);
+        }
         debugState.statsActions.push(action);
       }
     }
@@ -397,10 +404,10 @@ async function handleControlState(requestUrl) {
   }
 
   // Let a cold launch reach the updater before XCTest queries the new process.
-  const after = requestUrl.searchParams.get('afterUpdate');
+  const after = requestUrl.searchParams.get('afterLaunchMs');
   if (after !== null) {
     const deadline = Date.now() + 7000;
-    while ((scenarioDebugState.get(scenario.id)?.requestCounts.update ?? 0) <= Number(after) && Date.now() < deadline) {
+    while ((scenarioDebugState.get(scenario.id)?.latestLaunchMs ?? 0) <= Number(after) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
@@ -427,6 +434,7 @@ async function handleControlState(requestUrl) {
   }
 
   return jsonResponse({
+    serverTimeMs: Date.now(),
     ...getScenarioStatePayload(scenario),
     debug: debugState,
   });

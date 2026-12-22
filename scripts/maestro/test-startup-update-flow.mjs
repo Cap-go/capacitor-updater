@@ -202,8 +202,8 @@ function exercise(
       const after = scriptEnv.PHASE === 'after';
       assert.equal(processAlive, after);
       if (after) waitBudgetMs += 7000;
-      const url = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}${after ? '&afterUpdate=1' : ''}`;
-      responses[url] = { status: 200, body: JSON.stringify({ debug: { requestCounts: { update: after ? 2 : 1 } } }) };
+      const url = `${env.HOST_SERVER_URL}/api/control/state?scenario=${scenario}${after ? '&afterLaunchMs=1' : ''}`;
+      responses[url] = { status: 200, body: JSON.stringify({ serverTimeMs: after ? 2 : 1 }) };
     }
     const outputDir = mkdtempSync(join(tmpdir(), 'maestro-script-output-'));
     const outputFile = join(outputDir, 'output.json');

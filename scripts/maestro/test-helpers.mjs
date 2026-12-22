@@ -92,6 +92,9 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 200));
   await reportLaunch('edge-deferred-v1');
   assert.equal((await appliedState).debug.lastReadyVersion, 'edge-deferred-v1');
+  await reportLaunch('1.0');
+  const lateBuiltin = await (await request('/api/control/state?scenario=edge-deferred')).json();
+  assert.equal(lateBuiltin.debug.lastReadyVersion, 'edge-deferred-v1', 'A delayed builtin event must not erase readiness');
   const manifestUpdate = await (
     await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
   ).json();
@@ -222,14 +225,18 @@ try {
   const unsettled = await debugState('manual-manifest', '&settleReleaseOffersMs=400');
   assert.deepEqual([unsettled.releaseOffers, unsettled.unansweredUpdateChecks], [2, 1]);
   assert.ok(Date.now() - unsettledStarted >= 350, 'The settle wait holds the read while an offer is unexplained');
-  const previous = (await debugState('manual-manifest')).requestCounts.update;
-  const [relaunch] = await Promise.all([
-    debugState('manual-manifest', `&afterUpdate=${previous}`),
-    new Promise((resolve) => setTimeout(resolve, 200)).then(() =>
-      request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) }),
-    ),
-  ]);
-  assert.equal(relaunch.requestCounts.update, previous + 1, 'Cold launch waits for a new check from this scenario');
+  const baseline = (await (await request('/api/control/state?scenario=manual-manifest')).json()).serverTimeMs;
+  const launch = (started) =>
+    request('/api/stats?scenario=manual-manifest', {
+      method: 'POST',
+      body: JSON.stringify([{ action: 'app_launch_start', metadata: { launch_started_at: String(started) } }]),
+    });
+  const relaunch = debugState('manual-manifest', `&afterLaunchMs=${baseline}`);
+  await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
+  await launch(baseline - 1);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await launch(baseline + 1);
+  assert.equal((await relaunch).latestLaunchMs, baseline + 1, 'Only the new process releases the cold-launch wait');
   const conditions = new Map([
     ['downloads.aborted >= 1', { bundleDownloads: { aborted: 1 } }],
     ['downloads.ranged >= 1', { bundleDownloads: { ranged: 1 } }],

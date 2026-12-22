@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
 IOS_DRIVER_USED_BY_FLOW=0
+IOS_LIVE_DRIVER_READY=0
 # shellcheck source=scripts/maestro/start-fake-server.sh
 source "$ROOT_DIR/scripts/maestro/start-fake-server.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
@@ -657,6 +658,7 @@ reinstall_example_app() {
 }
 
 reset_ios_maestro_driver() {
+  IOS_LIVE_DRIVER_READY=0
   IOS_DRIVER_USED_BY_FLOW=0
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests
@@ -768,16 +770,22 @@ run_flow() {
 
   mkdir -p "$flow_results_root"
   await_ios_bootstrap_driver || return 1
+  local -a flow_env=("${IOS_MAESTRO_ENV[@]}")
+  local flow_timeout
   if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
-    local driver_start=$SECONDS
-    run_driver_with_timeout "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" bash \
-      "$ROOT_DIR/scripts/maestro/start-ios-live-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
-      "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
-    MAESTRO_TIMEOUT_SECONDS=$((MAESTRO_TIMEOUT_SECONDS - (SECONDS - driver_start)))
-    (( MAESTRO_TIMEOUT_SECONDS > 0 )) || return 124
-    IOS_MAESTRO_ENV+=("USE_XCODE_TEST_RUNNER=1")
+    flow_env+=("USE_XCODE_TEST_RUNNER=1")
   fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
+    flow_timeout=$MAESTRO_TIMEOUT_SECONDS
+    if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
+      local driver_start=$SECONDS
+      run_driver_with_timeout "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" bash \
+        "$ROOT_DIR/scripts/maestro/start-ios-live-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
+        "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
+      IOS_LIVE_DRIVER_READY=1
+      flow_timeout=$((flow_timeout - (SECONDS - driver_start)))
+      (( flow_timeout > 0 )) || return 124
+    fi
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
     output_file="$flow_results_dir/console.log"
@@ -800,8 +808,8 @@ run_flow() {
     MAESTRO_JOB_LAUNCHING=1
     (
       if ((${#maestro_args[@]} > 0)); then
-        run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-          "${IOS_MAESTRO_ENV[@]}" maestro test \
+        run_with_timeout "$flow_timeout" \
+          "${flow_env[@]}" maestro test \
             --config "$MAESTRO_WORKSPACE_CONFIG" \
             -p ios \
             --device "$SIMULATOR_ID" \
@@ -814,8 +822,8 @@ run_flow() {
             --flatten-debug-output \
             --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
       else
-        run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-          "${IOS_MAESTRO_ENV[@]}" maestro test \
+        run_with_timeout "$flow_timeout" \
+          "${flow_env[@]}" maestro test \
             --config "$MAESTRO_WORKSPACE_CONFIG" \
             -p ios \
             --device "$SIMULATOR_ID" \
@@ -853,13 +861,13 @@ run_flow() {
     fi
 
     if [[ $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
-      echo "Maestro flow passed but CLI teardown exceeded ${MAESTRO_TIMEOUT_SECONDS}s; resetting iOS driver." >&2
+      echo "Maestro flow passed but CLI teardown exceeded ${flow_timeout}s; resetting iOS driver." >&2
       reset_ios_maestro_driver
       return 0
     fi
 
     if [[ $status -eq 124 ]]; then
-      echo "Maestro flow timed out after ${MAESTRO_TIMEOUT_SECONDS} seconds: ${flow_path}" >&2
+      echo "Maestro flow timed out after ${flow_timeout} seconds: ${flow_path}" >&2
     fi
 
     if [[ $attempt -lt $MAESTRO_TEST_RETRIES ]] && {
