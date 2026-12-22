@@ -1,10 +1,48 @@
 #!/usr/bin/env bash
 # Supervise the simulator command and its descendants as a single process group.
-run_driver_with_timeout() {
+# Ordinary calls run in a subshell. During startup the parent needs the
+# supervisor PID itself so it can forward a signal before EXIT cleanup.
+run_driver_with_timeout() (
+  exec_ios_supervisor "$@"
+)
+
+run_ios_driver_startup() {
+  local flow_seconds="$1" startup_seconds=$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))
+  shift
+  if (( flow_seconds < startup_seconds )); then startup_seconds=$flow_seconds; fi
+  (( startup_seconds > 0 )) || return 124
+
+  # These scripts have only an EXIT handler outside the Maestro attempt.
+  # Record signals even in the window before $! can be captured.
+  local cancelled=0 status=0 supervisor=""
+  trap 'cancel_ios_startup 130' INT
+  trap 'cancel_ios_startup 143' TERM
+  trap 'cancel_ios_startup 129' HUP
+  exec_ios_supervisor "$startup_seconds" "$@" &
+  supervisor=$!
+  if (( cancelled )); then cancel_ios_startup "$cancelled"; fi
+  wait "$supervisor" || status=$?
+  trap - INT TERM HUP
+  return "$status"
+}
+
+# Uses the startup function's local state. Reap the supervisor before EXIT
+# removes the driver marker or tries to terminate the simulator runner.
+cancel_ios_startup() {
+  cancelled=$1
+  [[ -n "$supervisor" ]] || return 0
+  trap '' INT TERM HUP
+  # Background jobs may inherit SIGINT ignored. Forward cancellation via TERM.
+  kill -TERM "$supervisor" 2>/dev/null || true
+  wait "$supervisor" 2>/dev/null || true
+  exit "$cancelled"
+}
+
+exec_ios_supervisor() {
   local timeout_seconds="$1"
   shift
 
-  python3 - "$timeout_seconds" "$@" <<'PY'
+  exec python3 - "$timeout_seconds" "$@" <<'PY'
 import os
 import signal
 import subprocess
@@ -51,5 +89,4 @@ if status is None:
     sys.exit(124)
 sys.exit(128 - status if status < 0 else status)
 PY
-  return $?
 }

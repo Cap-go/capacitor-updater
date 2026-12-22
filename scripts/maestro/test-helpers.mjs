@@ -85,6 +85,8 @@ try {
   await request('/api/updates/edge-deferred', { method: 'POST', body: JSON.stringify({ version_name: 'edge-deferred-v1' }) });
   await reportLaunch('edge-deferred-v1', 100);
   const appliedPath = '/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1&readyAfterMs=200';
+  const expired = await request('/api/control/state?scenario=edge-deferred&deadlineMs=1&waitForAppliedBundle=1&readyAfterMs=200');
+  assert.equal((await expired.json()).debug.readyLaunchMs, 100, 'An expired poll returns immediately with stale state');
   const appliedState = request(appliedPath).then((r) => r.json());
   const appliedSignal = AbortSignal.timeout(2000);
   while (!logs.includes(appliedPath)) {

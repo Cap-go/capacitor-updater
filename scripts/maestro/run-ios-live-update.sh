@@ -735,7 +735,7 @@ run_flow() {
     flow_timeout=$MAESTRO_TIMEOUT_SECONDS
     if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
       local driver_start=$SECONDS
-      run_driver_with_timeout "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" bash \
+      run_ios_driver_startup "$flow_timeout" bash \
         "$ROOT_DIR/scripts/maestro/start-ios-live-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
         "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
       IOS_LIVE_DRIVER_READY=1

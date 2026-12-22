@@ -255,6 +255,30 @@ if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
             capture_output=True, text=True, timeout=10,
         )
 
+    def test_driver_startup_uses_shorter_deadline(self):
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        result = self.run_shell(helper + r'''
+exec_ios_supervisor() { echo "$1"; }
+MAESTRO_DRIVER_STARTUP_TIMEOUT=90000
+run_ios_driver_startup 10 bash
+run_ios_driver_startup 420 bash
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['10', '90'])
+
+    def test_parent_only_cancellation_stops_startup_before_cleanup(self):
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                result = self.run_shell(helper + r'''
+MAESTRO_DRIVER_STARTUP_TIMEOUT=5000
+trap 'echo cleanup' EXIT
+run_ios_driver_startup 5 bash -c 'echo installing; kill -"$1" "$2"; sleep 1; echo late-launch' _ SIGNAL "$$"
+echo unexpected
+'''.replace('SIGNAL', sig.name[3:]))
+                self.assertEqual(result.returncode, 128 + sig, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ['installing', 'cleanup'])
+
     def test_live_driver_exhausting_flow_budget_cannot_start_a_second_attempt(self):
         result = self.run_shell(
             FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
@@ -263,7 +287,7 @@ ROOT_DIR=/fixture
 CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
 IOS_MAESTRO_BIN_DIR=/private-bin
 MAESTRO_DRIVER_STARTUP_TIMEOUT=9000
-run_driver_with_timeout() {
+run_ios_driver_startup() {
   echo "$1 $2 $4 $5 $6"
   SECONDS=$((SECONDS + MAESTRO_TIMEOUT_SECONDS))
 }
@@ -271,7 +295,7 @@ run_flow live fake-flow
 """
         )
         self.assertEqual(result.returncode, 124, result.stderr)
-        self.assertEqual(result.stdout.strip(), '9 bash fake-device /private-bin /prepared')
+        self.assertEqual(result.stdout.strip(), '10 bash fake-device /private-bin /prepared')
         self.assertEqual(list(self.results.rglob('attempt-*')), [])
 
     def test_driver_reuse_and_reset_preserve_each_flow_budget(self):
@@ -290,12 +314,11 @@ MAESTRO_DRIVER_STARTUP_TIMEOUT=9000
 unset SECONDS
 SECONDS=0
 terminate_maestro_xcodebuild() { :; }
-run_driver_with_timeout() {
+run_ios_driver_startup() {
   echo starting
   SECONDS=$((SECONDS + 3))
 }
 run_with_timeout() {
-  if [[ "$2" == bash ]]; then run_driver_with_timeout; return; fi
   echo "budget $1 $3"
   [[ "$attempt" == 2 ]]
 }

@@ -434,9 +434,10 @@ async function handleControlState(requestUrl) {
   if (requestUrl.searchParams.get('waitForAppliedBundle') === '1') {
     const version = getActiveReleaseForScenario(scenario).version;
     const readyAfterMs = Number(requestUrl.searchParams.get('readyAfterMs'));
-    for (let poll = 0; poll < 50; poll += 1) {
+    const deadline = Math.min(Date.now() + 5000, Number(requestUrl.searchParams.get('deadlineMs') ?? Infinity));
+    while (Date.now() < deadline) {
       if (debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs) break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
     }
   }
 
