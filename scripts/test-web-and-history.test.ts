@@ -1714,6 +1714,68 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     });
   });
 
+  it('recognizes active and delayed rewind completion when an earlier popstate listener redirects via replaceState', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    let redirected = false;
+    (
+      env.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', () => {
+      if (!redirected && String((env.window.location as { href: string }).href).endsWith('/b')) {
+        redirected = true;
+        env.history.replaceState({ redirected: true }, '', '/login');
+      }
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({ step: 'c' }, '', '/c');
+    listener.getCallback()!({ enabled: true });
+    env.flushPendingGoPopstates();
+    expect(redirected).toBe(true);
+    expect(env.browserStack).toEqual(['/a', '/b', '/login']);
+    expect(env.browserIndex).toBe(2);
+    expect(env.history.state).toEqual({ redirected: true });
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/login'],
+      index: 2,
+    });
+
+    restoreGlobals();
+    await withQueuedTimeouts(async (timers) => {
+      const envLate = installMockBrowser({
+        initialPath: '/b',
+        readyState: 'complete',
+        keepFlag: true,
+        stored: { stack: ['/a', '/b'], index: 1 },
+        asyncGo: true,
+      });
+      let lateRedirected = false;
+      (
+        envLate.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+      ).addEventListener('popstate', () => {
+        if (!lateRedirected && String((envLate.window.location as { href: string }).href).endsWith('/b')) {
+          lateRedirected = true;
+          envLate.history.replaceState({ redirected: true }, '', '/login');
+        }
+      });
+      const listenerLate = captureKeepUrlPathListener(envLate);
+      await loadHistoryFresh();
+      envLate.history.pushState({ step: 'c' }, '', '/c');
+      listenerLate.getCallback()!({ enabled: true });
+      timers.shift()!();
+      envLate.flushPendingGoPopstates();
+      expect(lateRedirected).toBe(true);
+      expect(envLate.browserStack).toEqual(['/a', '/b', '/login']);
+      expect(envLate.browserIndex).toBe(2);
+      expect(envLate.history.state).toEqual({ redirected: true });
+    });
+  });
+
   it('uses event.state rather than replaced history.state to disambiguate duplicate URL traversal identity', async () => {
     const env = installMockBrowser({
       initialPath: '/b',
