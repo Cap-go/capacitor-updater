@@ -116,7 +116,14 @@ class IOSFlowArtifactTests(unittest.TestCase):
             'nc': 'exit "$FREE"',
             'curl': 'echo "$*" >> "$HOME/calls"',
             'xcrun': '''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
-if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
+case "$2" in
+  install) test -f "$4/Info.plist" ;;
+  get_app_container)
+    if [ ! -f "$HOME/registered" ]; then touch "$HOME/registered"; exit 2; fi
+    echo "$HOME/prepared/maestro-driver-iosUITests-Runner.app" ;;
+  launch) test -f "$HOME/registered" || exit 8; exit "$LAUNCH" ;;
+  *) exit 9 ;;
+esac''',
         }.items():
             tool = self.root / name
             tool.write_text('#!/bin/sh\n' + body + '\n')
@@ -135,6 +142,7 @@ if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
+            (self.root / 'registered').unlink(missing_ok=True)
             result = subprocess.run(['bash', str(script), 'selected', str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
                                          'FREE': free, 'LAUNCH': launch},
@@ -145,6 +153,9 @@ if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
                 self.assertEqual(log, '')
                 continue
             self.assertIn(f'simctl install selected {prepared}/{runner}.app', log)
+            lookup = 'simctl get_app_container selected dev.mobile.maestro-driver-iosUITests.xctrunner app'
+            self.assertEqual(log.count(lookup), 2)
+            self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
             self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'), 1)
             self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
 
