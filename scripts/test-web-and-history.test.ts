@@ -1529,12 +1529,68 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       envLate.setLocationPath('/other');
       envLate.dispatchWindowEvent(new MockEvent('popstate'));
       expect(envLate.browserStack).toEqual(['/b', '/c']);
-      // Fire 250ms timeout before the delayed rewind completes, then flush late rewind.
+      // Fire 250ms timeout before the delayed rewind completes; duplicate enabled events must not re-enter early.
       timers.shift()!();
+      envLate.dispatchWindowEvent(
+        new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
+      );
+      expect(envLate.browserStack).toEqual(['/b', '/c']);
       envLate.flushPendingGoPopstates();
       expect(envLate.browserStack).toEqual(['/a', '/b', '/c']);
       expect(envLate.history.state).toEqual({ step: 'c' });
     });
+  });
+
+  it('snapshots mutable startup state, applies state to non-tail popstate restore, and keeps rewind origin across trimming', async () => {
+    const envMut = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listenerMut = captureKeepUrlPathListener(envMut);
+    await loadHistoryFresh();
+    const mutableState = { from: 'initial' };
+    envMut.history.pushState(mutableState, '', '/c');
+    mutableState.from = 'mutated';
+    listenerMut.getCallback()!({ enabled: true });
+    expect(envMut.browserStack).toEqual(['/a', '/b', '/c']);
+    expect(envMut.history.state).toEqual({ from: 'initial' });
+
+    restoreGlobals();
+    const envNonTail = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listenerNonTail = captureKeepUrlPathListener(envNonTail);
+    await loadHistoryFresh();
+    envNonTail.history.pushState({ step: 'c' }, '', '/c');
+    envNonTail.history.pushState({ step: 'd' }, '', '/d');
+    envNonTail.history.go(-1);
+    listenerNonTail.getCallback()!({ enabled: true });
+    expect(envNonTail.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(envNonTail.browserIndex).toBe(2);
+    expect(envNonTail.history.state).toEqual({ step: 'c' });
+
+    restoreGlobals();
+    const envTrim = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listenerTrim = captureKeepUrlPathListener(envTrim);
+    await loadHistoryFresh();
+    for (let i = 0; i < 205; i += 1) {
+      envTrim.history.pushState({}, '', `/p${i}`);
+    }
+    listenerTrim.getCallback()!({ enabled: true });
+    envTrim.flushPendingGoPopstates();
+    expect(envTrim.browserStack).toHaveLength(100);
+    expect(envTrim.browserStack.at(-1)).toBe('/p204');
   });
 
   const installHostHistoryWrappers = (env: MockBrowserEnv) => {

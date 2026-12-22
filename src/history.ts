@@ -84,6 +84,17 @@ function fingerprintHistoryState(state: unknown): string | null {
   }
 }
 
+function cloneHistoryState(state: unknown): unknown {
+  if (state === null || typeof state !== 'object') {
+    return state;
+  }
+  try {
+    return typeof structuredClone === 'function' ? structuredClone(state) : JSON.parse(JSON.stringify(state));
+  } catch {
+    return state;
+  }
+}
+
 if (isBrowser) {
   const win = window as CapHistoryWindow;
 
@@ -175,6 +186,7 @@ if (isBrowser) {
     let pendingHistory: StoredHistory = { stack: [], index: -1 };
     let trackPhysicalUntilRestore = false;
     let physicalNavStartIndex: number | null = null;
+    let physicalOriginUrl: string | null = null;
     let physicalStack: string[] = [];
     let physicalStateFingerprints: (string | null)[] = [];
     let physicalIndex = 0;
@@ -253,6 +265,7 @@ if (isBrowser) {
     const clearPhysicalTracking = () => {
       trackPhysicalUntilRestore = false;
       physicalNavStartIndex = null;
+      physicalOriginUrl = null;
       physicalStack = [];
       physicalStateFingerprints = [];
       physicalIndex = 0;
@@ -315,6 +328,9 @@ if (isBrowser) {
       }
       if (mode === 'replace') {
         const fingerprint = fingerprintHistoryState(state);
+        if (physicalBaseOffset === 0 && physicalIndex === 0) {
+          physicalOriginUrl = url;
+        }
         if (physicalStack.length === 0) {
           physicalStack = [url];
           physicalStateFingerprints = [fingerprint];
@@ -372,7 +388,7 @@ if (isBrowser) {
       }
     };
 
-    const record = (url: string | URL | null | undefined, replace: boolean, state: unknown) => {
+    const record = (url: string | URL | null | undefined, replace: boolean) => {
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
       }
@@ -380,12 +396,13 @@ if (isBrowser) {
       if (!normalized) {
         return;
       }
+      const acceptedState = cloneHistoryState(history.state);
       if (!featureActive && pendingNativeFlag) {
         pendingTouched = true;
-        activeStartupState = state;
+        activeStartupState = acceptedState;
         hasActiveStartupState = true;
         pendingHistory = applyNavigationToStack(pendingHistory, normalized, replace);
-        updatePhysical(normalized, replace ? 'replace' : 'push', state);
+        updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState);
         return;
       }
       if (lateRewindActive) {
@@ -394,14 +411,14 @@ if (isBrowser) {
         hasRestored = true;
         restoredEntryCount = 0;
       } else if (!hasRestored || isRewinding) {
-        activeStartupState = state;
+        activeStartupState = acceptedState;
         hasActiveStartupState = true;
       }
       restoredEntryCount = 0;
       const updated = applyNavigationToStack(readStored(), normalized, replace);
       writeStored(updated.stack, updated.index);
       if (trackPhysicalUntilRestore && !hasRestored) {
-        updatePhysical(normalized, replace ? 'replace' : 'push', state);
+        updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState);
       }
     };
 
@@ -425,19 +442,22 @@ if (isBrowser) {
       normalizedCurrent: string | null,
       replaceState: typeof history.replaceState,
       pushState: typeof history.pushState,
+      targetIndex: number,
+      targetState: unknown,
     ) => {
+      const originState = history.state;
       const canResume =
         restoredEntryCount > 0 &&
         restoredEntryCount <= stack.length &&
         normalizedCurrent === stack[restoredEntryCount - 1];
       let startIndex = canResume ? restoredEntryCount : 0;
       if (startIndex === 0) {
-        replaceState.call(history, history.state, document.title, stack[0]);
+        replaceState.call(history, targetIndex === 0 ? targetState : originState, document.title, stack[0]);
         restoredEntryCount = 1;
         startIndex = 1;
       }
       for (let i = startIndex; i < stack.length; i += 1) {
-        pushState.call(history, history.state, document.title, stack[i]);
+        pushState.call(history, i === targetIndex ? targetState : originState, document.title, stack[i]);
         restoredEntryCount = i + 1;
       }
     };
@@ -452,7 +472,7 @@ if (isBrowser) {
         return { ambiguous: false, offset: 0, targetUrl: null, targetNavIndex: null };
       }
       const navIdx = getNavigationEntryIndex(win);
-      const targetUrl = physicalStack[0] || null;
+      const targetUrl = physicalOriginUrl;
       const targetNavIndex = physicalNavStartIndex;
       let ambiguous: boolean;
       let offset: number;
@@ -523,7 +543,7 @@ if (isBrowser) {
     };
 
     const restoreHistory = () => {
-      if (!featureActive || isRestoring || isRewinding || hasRestored) {
+      if (!featureActive || isRestoring || isRewinding || lateRewindActive || hasRestored) {
         return;
       }
       const stored = readStored();
@@ -543,6 +563,10 @@ if (isBrowser) {
         return;
       }
       if (rewind.offset > 0) {
+        if (!hasActiveStartupState) {
+          activeStartupState = cloneHistoryState(history.state);
+          hasActiveStartupState = true;
+        }
         startRewindBeforeRestore(rewind.offset, rewind.targetUrl, rewind.targetNavIndex);
         return;
       }
@@ -571,7 +595,7 @@ if (isBrowser) {
       const targetState = hasActiveStartupState ? activeStartupState : history.state;
       isRestoring = true;
       try {
-        rebuildHistoryEntries(stored.stack, normalizedCurrent, replaceState, pushState);
+        rebuildHistoryEntries(stored.stack, normalizedCurrent, replaceState, pushState, targetIndex, targetState);
         const offset = targetIndex - (stored.stack.length - 1);
         if (offset === 0) {
           replaceState.call(history, targetState, document.title, stored.stack[targetIndex]);
@@ -591,7 +615,7 @@ if (isBrowser) {
     };
 
     const scheduleRestore = () => {
-      if (!featureActive || hasRestored || restoreScheduled || isRewinding) {
+      if (!featureActive || hasRestored || restoreScheduled || isRewinding || lateRewindActive) {
         return;
       }
       restoreScheduled = true;
@@ -625,17 +649,22 @@ if (isBrowser) {
         return;
       }
       const popState = (event as PopStateEvent | undefined)?.state ?? history.state;
+      const acceptedPopState = cloneHistoryState(popState);
       if (!featureActive && pendingNativeFlag) {
         pendingTouched = true;
+        activeStartupState = acceptedPopState;
+        hasActiveStartupState = true;
         pendingHistory = applyPopstateToStack(pendingHistory, normalized);
-        updatePhysical(normalized, 'popstate', popState);
+        updatePhysical(normalized, 'popstate', acceptedPopState);
         return;
       }
       restoredEntryCount = 0;
       const updated = applyPopstateToStack(readStored(), normalized);
       writeStored(updated.stack, updated.index);
       if (trackPhysicalUntilRestore && !hasRestored) {
-        updatePhysical(normalized, 'popstate', popState);
+        activeStartupState = acceptedPopState;
+        hasActiveStartupState = true;
+        updatePhysical(normalized, 'popstate', acceptedPopState);
       }
     };
 
@@ -656,7 +685,7 @@ if (isBrowser) {
       ) {
         const result = nativePushState.call(history, state, title, url as any);
         if (generation === patchGeneration) {
-          record(url, false, state);
+          record(url, false);
         }
         return result;
       };
@@ -668,7 +697,7 @@ if (isBrowser) {
       ) {
         const result = nativeReplaceState.call(history, state, title, url as any);
         if (generation === patchGeneration) {
-          record(url, true, state);
+          record(url, true);
         }
         return result;
       };
@@ -895,6 +924,7 @@ if (isBrowser) {
       if (existing.stack.length > 0) {
         trackPhysicalUntilRestore = true;
         physicalNavStartIndex = getNavigationEntryIndex(win);
+        physicalOriginUrl = initial || null;
         physicalStack = [initial ?? ''];
         physicalStateFingerprints = [fingerprintHistoryState(history.state)];
         physicalIndex = 0;
