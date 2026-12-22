@@ -10,6 +10,8 @@ import {
   MAX_FLUSH_RETRIES,
   MAX_REPORTS,
   type ReporterPayload,
+  getReportDedupeKey,
+  getReportsSentCount,
   installErrorCaptureListeners,
   isNativeIos,
 } from './webview-stats-shared';
@@ -31,7 +33,14 @@ export function installWebViewStartupBootstrap(): void {
 
   const queue: ReporterPayload[] = Array.isArray(win.__capgoWebViewStartupQueue) ? win.__capgoWebViewStartupQueue : [];
   win.__capgoWebViewStartupQueue = queue;
-  let capturedCount = queue.length;
+  const sentSeen: Record<string, boolean> = win.__capgoWebViewSeenKeys ?? {};
+  win.__capgoWebViewSeenKeys = sentSeen;
+  const queuedSeen: Record<string, boolean> = {};
+  for (const item of queue) {
+    if (item && typeof item === 'object') {
+      queuedSeen[getReportDedupeKey(item)] = true;
+    }
+  }
   let retries = 0;
 
   const flushIfStandalone = (): boolean => {
@@ -47,6 +56,17 @@ export function installWebViewStartupBootstrap(): void {
       if (!payload) {
         continue;
       }
+      const key = getReportDedupeKey(payload);
+      if (sentSeen[key]) {
+        continue;
+      }
+      const sentCount = getReportsSentCount(win);
+      if (sentCount >= MAX_REPORTS) {
+        queue.length = 0;
+        break;
+      }
+      sentSeen[key] = true;
+      win.__capgoWebViewReportsSent = sentCount + 1;
       try {
         const result = plugin.reportWebViewError(payload);
         if (result && typeof result.catch === 'function') {
@@ -68,10 +88,17 @@ export function installWebViewStartupBootstrap(): void {
   };
 
   const record = (payload: ReporterPayload): void => {
-    if (win.__capgoWebViewErrorReporterInstalled || capturedCount >= MAX_REPORTS) {
+    if (win.__capgoWebViewErrorReporterInstalled) {
       return;
     }
-    capturedCount += 1;
+    const key = getReportDedupeKey(payload);
+    if (sentSeen[key] || queuedSeen[key]) {
+      return;
+    }
+    if (getReportsSentCount(win) + queue.length >= MAX_REPORTS) {
+      return;
+    }
+    queuedSeen[key] = true;
     payload.href = payload.href || win.location?.href || '';
     payload.user_agent = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
     queue.push(payload);

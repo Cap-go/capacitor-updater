@@ -566,8 +566,15 @@ if (isBrowser) {
       applyKeepUrlPathFlag(typeof enabled === 'boolean' ? enabled : true);
     });
 
+    let hasLiveWindowFlag: boolean;
+    try {
+      hasLiveWindowFlag = win.__capgoKeepUrlPathAfterReload === true;
+    } catch {
+      hasLiveWindowFlag = false;
+    }
     const configured = isFeatureConfigured();
-    if (!configured && isNativeIosWindow(win)) {
+    const deferForNativeAuth = isNativeIosWindow(win) && !hasLiveWindowFlag;
+    if (deferForNativeAuth) {
       pendingNativeFlag = true;
       const initial = normalize();
       if (initial) {
@@ -575,8 +582,9 @@ if (isBrowser) {
         pendingNavIndex = 0;
       }
       patchHistory();
+    } else {
+      setFeatureActive(configured);
     }
-    setFeatureActive(configured);
     subscribeNativeKeepUrlPathSync();
   }
 }

@@ -539,7 +539,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let readyGuardLock = NSLock()
     private var readyGuardArmed = false
     private var readyGeneration = 0
-    private enum NavigationTrackingMode {
+    enum NavigationTrackingMode {
         case none
         case delegate
         case kvo
@@ -3921,7 +3921,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         kvoObservedWebView = nil
     }
 
-    private func installNavigationCommitProxyIfNeeded(webView: WKWebView?) -> NavigationTrackingMode {
+    func installNavigationCommitProxyIfNeeded(webView: WKWebView?) -> NavigationTrackingMode {
         guard let webView else {
             return .none
         }
@@ -3929,7 +3929,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             invalidateKvoNavigationObservers()
             return .delegate
         }
-        if let delegationHandler = webView.navigationDelegate as? WebViewDelegationHandler {
+        if let delegationHandler = webView.navigationDelegate as? WebViewDelegationHandler,
+           type(of: delegationHandler) == WebViewDelegationHandler.self {
             invalidateKvoNavigationObservers()
             let proxy = CapgoNavigationCommitProxy(
                 target: delegationHandler,

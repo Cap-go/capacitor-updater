@@ -4848,27 +4848,63 @@ class CapacitorUpdaterTests: XCTestCase {
         ))
     }
 
-    func testNavigationCommitProxyCancelsWithoutDelegateAndForwardsDidCommitAndTermination() {
-        final class RecordingDelegationHandler: WebViewDelegationHandler {
-            var didCommitCount = 0
+    private final class CapturingNavigationDelegate: NSObject, WKNavigationDelegate {
+        var capturedAction: WKNavigationAction?
+        var onCapture: (() -> Void)?
 
-            func webView(_: WKWebView, didCommit _: WKNavigation!) {
-                didCommitCount += 1
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if capturedAction == nil {
+                capturedAction = navigationAction
+                onCapture?()
             }
+            decisionHandler(.cancel)
+        }
+    }
+
+    private final class RecordingDelegationHandler: WebViewDelegationHandler {
+        var didCommitCount = 0
+        var decidePolicyCount = 0
+
+        func webView(_: WKWebView, didCommit _: WKNavigation!) {
+            didCommitCount += 1
         }
 
-        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
-        let nilTargetProxy = CapgoNavigationCommitProxy(target: nil, onDidCommit: ignoreNavigation, onDidFail: ignoreNavigation)
-        let webView = WKWebView(frame: .zero)
-        webView.navigationDelegate = nilTargetProxy
+        override func webView(
+            _: WKWebView,
+            decidePolicyFor _: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            decidePolicyCount += 1
+            decisionHandler(.cancel)
+        }
+    }
 
+    func testNavigationCommitProxyCancelsWithoutDelegateAndForwardsDidCommitAndTermination() throws {
+        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
+        let captureDelegate = CapturingNavigationDelegate()
+        let captureExpectation = expectation(description: "Capture WKNavigationAction")
+        captureDelegate.onCapture = {
+            captureExpectation.fulfill()
+        }
+        let webView = WKWebView(frame: .zero)
+        webView.navigationDelegate = captureDelegate
+        let navigation = webView.loadHTMLString("<html></html>", baseURL: nil)
+        wait(for: [captureExpectation], timeout: 5.0)
+        let capturedAction = try XCTUnwrap(captureDelegate.capturedAction)
+
+        let nilTargetProxy = CapgoNavigationCommitProxy(target: nil, onDidCommit: ignoreNavigation, onDidFail: ignoreNavigation)
         var nilTargetPolicy: WKNavigationActionPolicy?
-        nilTargetProxy.webView(webView, decidePolicyFor: WKNavigationAction()) { policy in
+        nilTargetProxy.webView(webView, decidePolicyFor: capturedAction) { policy in
             nilTargetPolicy = policy
         }
         XCTAssertEqual(nilTargetPolicy, .cancel)
 
         let handler = RecordingDelegationHandler()
+        defer { handler.cleanUp() }
         var proxyCommitCount = 0
         var proxyTerminateCount = 0
         let proxy = CapgoNavigationCommitProxy(
@@ -4878,19 +4914,43 @@ class CapacitorUpdaterTests: XCTestCase {
             onDidTerminate: { proxyTerminateCount += 1 }
         )
 
-        var nilUrlPolicy: WKNavigationActionPolicy?
-        proxy.webView(webView, decidePolicyFor: WKNavigationAction()) { policy in
-            nilUrlPolicy = policy
+        var forwardedPolicy: WKNavigationActionPolicy?
+        proxy.webView(webView, decidePolicyFor: capturedAction) { policy in
+            forwardedPolicy = policy
         }
-        XCTAssertEqual(nilUrlPolicy, .cancel)
+        XCTAssertEqual(handler.decidePolicyCount, 1)
+        XCTAssertEqual(forwardedPolicy, .cancel)
 
-        let navigation = webView.loadHTMLString("<html></html>", baseURL: nil)
         proxy.webView(webView, didCommit: navigation)
         XCTAssertEqual(handler.didCommitCount, 1)
         XCTAssertEqual(proxyCommitCount, 1)
 
         proxy.webViewWebContentProcessDidTerminate(webView)
         XCTAssertEqual(proxyTerminateCount, 1)
+    }
+
+    func testInstallNavigationCommitProxyUsesKvoForCustomDelegationHandlerSubclass() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let exactHandler = WebViewDelegationHandler()
+        let customHandler = RecordingDelegationHandler()
+        defer {
+            exactHandler.cleanUp()
+            customHandler.cleanUp()
+        }
+
+        let exactWebView = WKWebView(frame: .zero)
+        exactWebView.navigationDelegate = exactHandler
+        let exactMode = plugin.installNavigationCommitProxyIfNeeded(webView: exactWebView)
+        XCTAssertEqual(exactMode, .delegate)
+        let installedProxy = exactWebView.navigationDelegate as? CapgoNavigationCommitProxy
+        XCTAssertNotNil(installedProxy)
+        XCTAssertTrue(installedProxy?.target === exactHandler)
+
+        let customWebView = WKWebView(frame: .zero)
+        customWebView.navigationDelegate = customHandler
+        let customMode = plugin.installNavigationCommitProxyIfNeeded(webView: customWebView)
+        XCTAssertEqual(customMode, .kvo)
+        XCTAssertTrue(customWebView.navigationDelegate === customHandler)
     }
 
     func testReadyGuardAcceptsReplacementCommitAfterContentProcessTermination() {

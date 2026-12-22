@@ -857,6 +857,48 @@ describe('src/webview-stats-bootstrap.ts', () => {
       },
     );
   });
+
+  it('deduplicates repeated startup errors before consuming the shared 20-report budget across bootstrap and main reporter', async () => {
+    await withWebViewStatsHarness(
+      { initialPath: '/budget', readyState: 'complete', immediateTimeout: true },
+      async ({ env, reported }) => {
+        await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+        for (let i = 0; i < 25; i += 1) {
+          env.dispatchWindowEvent({
+            type: 'error',
+            target: { src: 'https://app.local/repeated.js', tagName: 'SCRIPT' },
+          } as unknown as MockEvent);
+        }
+        expect(reported).toHaveLength(1);
+
+        // Emit 17 more distinct startup errors (18 total sent by bootstrap).
+        for (let i = 0; i < 17; i += 1) {
+          env.dispatchWindowEvent({
+            type: 'error',
+            target: { src: `https://app.local/boot-${i}.js`, tagName: 'SCRIPT' },
+          } as unknown as MockEvent);
+        }
+        expect(reported).toHaveLength(18);
+
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        // Duplicate of an error already sent by bootstrap must be skipped.
+        env.dispatchWindowEvent({
+          type: 'error',
+          target: { src: 'https://app.local/repeated.js', tagName: 'SCRIPT' },
+        } as unknown as MockEvent);
+        // Main reporter may fill only the remaining 2 slots up to the shared cap of 20.
+        for (let i = 0; i < 5; i += 1) {
+          env.dispatchWindowEvent({
+            type: 'error',
+            target: { src: `https://app.local/main-${i}.js`, tagName: 'SCRIPT' },
+          } as unknown as MockEvent);
+        }
+        expect(reported).toHaveLength(20);
+        expect(env.window.__capgoWebViewReportsSent).toBe(20);
+        expect(reported.filter((p) => p.source === 'https://app.local/repeated.js')).toHaveLength(1);
+      },
+    );
+  });
 });
 
 describe('src/js-logger.ts', () => {
@@ -1108,6 +1150,41 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBeNull();
     expect(env.history.pushState).toBe(origPush);
     expect(env.history.replaceState).toBe(origReplace);
+  });
+
+  it('defers restoring cached iOS history until native authorizes keepUrlPathAfterReload', async () => {
+    const env = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const { getCallback } = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    expect(env.browserStack).toEqual(['/start']);
+    expect(env.popstateEvents).toHaveLength(0);
+
+    getCallback()!({ enabled: false });
+    expect(env.browserStack).toEqual(['/start']);
+    expect(env.popstateEvents).toHaveLength(0);
+    expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBeNull();
+    expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+
+    restoreGlobals();
+    const env2 = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener2 = captureKeepUrlPathListener(env2);
+    await loadHistoryFresh();
+    expect(env2.browserStack).toEqual(['/start']);
+    expect(env2.popstateEvents).toHaveLength(0);
+
+    listener2.getCallback()!({ enabled: true });
+    expect(env2.browserStack).toEqual(['/a', '/b']);
+    expect(env2.popstateEvents).toHaveLength(1);
   });
 
   const installHostHistoryWrappers = (env: MockBrowserEnv) => {

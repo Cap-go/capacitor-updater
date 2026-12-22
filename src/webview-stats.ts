@@ -11,6 +11,8 @@ import {
   MAX_REPORTS,
   type ReporterPayload,
   asString,
+  getReportDedupeKey,
+  getReportsSentCount,
   installErrorCaptureListeners,
   isNativeIos,
 } from './webview-stats-shared';
@@ -203,10 +205,11 @@ export function installWebViewStatsReporter(): void {
   }
   win.__capgoWebViewErrorReporterInstalled = true;
 
-  let sentReports = 0;
+  win.__capgoWebViewReportsSent = getReportsSentCount(win);
   let retries = 0;
   const queue: ReporterPayload[] = [];
-  const seen: Record<string, boolean> = {};
+  const seen: Record<string, boolean> = win.__capgoWebViewSeenKeys ?? {};
+  win.__capgoWebViewSeenKeys = seen;
   const sessionId = generateSessionId();
 
   const getUpdater = () => win.Capacitor?.Plugins?.CapacitorUpdater ?? null;
@@ -245,25 +248,19 @@ export function installWebViewStatsReporter(): void {
 
   const send = (payload: ReporterPayload): void => {
     try {
-      if (sentReports >= MAX_REPORTS) {
+      const sentCount = getReportsSentCount(win);
+      if (sentCount >= MAX_REPORTS) {
         return;
       }
       payload.href = payload.href || win.location?.href || '';
       payload.user_agent = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
       payload.session_id = sessionId;
-      const key = [
-        payload.type ?? '',
-        payload.message ?? '',
-        payload.source ?? '',
-        payload.line ?? '',
-        payload.column ?? '',
-        payload.tag_name ?? '',
-      ].join('|');
+      const key = getReportDedupeKey(payload);
       if (seen[key]) {
         return;
       }
       seen[key] = true;
-      sentReports += 1;
+      win.__capgoWebViewReportsSent = sentCount + 1;
       queue.push(payload);
       scheduleFlush();
     } catch {

@@ -8,6 +8,8 @@ export type ReporterPayload = Record<string, string>;
 
 export type CapStatsWindow = Window & {
   __capgoWebViewErrorReporterInstalled?: boolean;
+  __capgoWebViewReportsSent?: number;
+  __capgoWebViewSeenKeys?: Record<string, boolean>;
   __capgoWebViewSessionStartedAt?: string;
   __capgoWebViewStartupCaptureInstalled?: boolean;
   __capgoWebViewStartupQueue?: ReporterPayload[];
@@ -35,6 +37,22 @@ export function truncateText(text: string, maxChars: number): string {
 export function isNativeIos(win: CapStatsWindow): boolean {
   const cap = win.Capacitor;
   return cap?.isNativePlatform?.() === true && cap?.getPlatform?.() === 'ios';
+}
+
+export function getReportDedupeKey(payload: ReporterPayload): string {
+  return [
+    payload.type ?? '',
+    payload.message ?? '',
+    payload.source ?? '',
+    payload.line ?? '',
+    payload.column ?? '',
+    payload.tag_name ?? '',
+  ].join('|');
+}
+
+export function getReportsSentCount(win: CapStatsWindow): number {
+  const count = win.__capgoWebViewReportsSent;
+  return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? count : 0;
 }
 
 function formatObjectValue(value: object): string {
