@@ -36,16 +36,19 @@ while not cancelled:
     except subprocess.TimeoutExpired:
         continue
 
-if cancelled or process.returncode is None:
+# Preserve the original outcome before cleanup can change the child's status.
+status = process.returncode
+if cancelled or status is None or status < 0:
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     process.wait()
-    if not cancelled:
-        print(f"Timed out after {sys.argv[1]}s: {sys.argv[2]}", file=sys.stderr)
-    sys.exit(128 + cancelled if cancelled else 124)
-status = process.returncode
+if cancelled:
+    sys.exit(128 + cancelled)
+if status is None:
+    print(f"Timed out after {sys.argv[1]}s: {sys.argv[2]}", file=sys.stderr)
+    sys.exit(124)
 sys.exit(128 - status if status < 0 else status)
 PY
   return $?

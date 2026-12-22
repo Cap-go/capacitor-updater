@@ -173,6 +173,12 @@ run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDIN
         helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
         return self.run_shell(helper + '\nrun_driver_with_timeout ' + command)
 
+    def test_signalled_child_cannot_leave_a_nested_launch(self):
+        result = self.run_driver_helper("""5 bash -c '(sleep 1; echo late-launch) & echo starting; kill -KILL "$$"'""")
+        self.assertEqual(result.returncode, 128 + signal.SIGKILL, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'starting')
+        self.assertNotIn('Timed out', result.stderr)
+
     def test_child_signal_exit_status(self):
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
             with self.subTest(signal=sig):
