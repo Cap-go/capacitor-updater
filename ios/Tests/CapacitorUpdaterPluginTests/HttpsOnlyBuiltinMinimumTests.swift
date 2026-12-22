@@ -204,6 +204,16 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(updater.sentStatsActions.isEmpty)
     }
 
+    /// Later version components use ASCII digits only, matching Android parseCoreVersionComponents.
+    func testBuiltinMinimumFloorIgnoresNonAsciiDigitsInLaterComponents() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "1.10.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.\u{FF11}\u{FF10}.0"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.10.0"))
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+    }
+
     func testBuiltinMinimumComparesComponentsBeyondIntRange() {
         let updater = makeUpdater()
         updater.versionBuild = "2.0.0"

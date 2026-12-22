@@ -84,7 +84,7 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
     /// Compares only `MAJOR.MINOR.PATCH` of two version strings, with numeric components of any length
     /// (no `Int` limit). Prerelease and build parts are ignored, missing minor/patch count as `0`, and extra
     /// components (a `2.0.0.4` native version) are ignored, like Android's floor parser.
-    /// Returns nil when either string does not start with a digit.
+    /// Returns nil when either string does not start with an ASCII digit after whitespace is removed.
     static func compareNumericCore(_ lhs: String, _ rhs: String) -> ComparisonResult? {
         guard let left = numericCore(lhs), let right = numericCore(rhs) else {
             return nil
@@ -100,12 +100,30 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
 
     /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
     /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
-    /// read the leading digits of the first three dot-separated tokens. This is deliberately looser than the public
-    /// version grammar, so native overrides such as `2.0.0.4` still get a floor instead of skipping it.
+    /// read the leading ASCII digits of the first three dot-separated tokens. Non-ASCII decimal digits in later
+    /// components are not counted, matching Android `parseCoreVersionComponents`. This is deliberately looser than
+    /// the public version grammar, so native overrides such as `2.0.0.4` still get a floor instead of skipping it.
+    private static func isFloorAsciiDigitScalar(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.value >= 48 && scalar.value <= 57
+    }
+
+    private static func floorTokenLeadingAsciiDigits(_ token: Substring) -> String {
+        var digits = ""
+        for scalar in token.unicodeScalars {
+            if isFloorAsciiDigitScalar(scalar) {
+                digits.unicodeScalars.append(scalar)
+            } else {
+                break
+            }
+        }
+        let trimmed = digits.drop { $0 == "0" }
+        return trimmed.isEmpty ? "0" : String(trimmed)
+    }
+
     private static func numericCore(_ string: String) -> [String]? {
         let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
         let compact = withoutBuild.filter { !$0.isWhitespace }
-        guard let first = compact.first, first.isASCII, first.isNumber else {
+        guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
             return nil
         }
         let core = compact.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
@@ -114,8 +132,7 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
             guard index < tokens.count else {
                 return "0"
             }
-            let digits = tokens[index].prefix { $0.isASCII && $0.isNumber }.drop { $0 == "0" }
-            return digits.isEmpty ? "0" : String(digits)
+            return floorTokenLeadingAsciiDigits(tokens[index])
         }
     }
 

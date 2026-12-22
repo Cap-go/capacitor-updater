@@ -29,6 +29,7 @@ import com.getcapacitor.PluginConfig;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -237,6 +238,25 @@ public class HttpsOnlyBuiltinMinimumTest {
         updater.versionBuild = "2.0.0";
         IOException error = assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0"));
         assertEquals("Bundle version 1.9223372036854775808.0 is below native version 2.0.0 (builtinMinimum)", error.getMessage());
+    }
+
+    /** Later version components use ASCII digits only, matching iOS compareNumericCore. */
+    @Test
+    public void builtinMinimumFloorIgnoresNonAsciiDigitsInLaterComponents() throws Exception {
+        assertNull(CapgoUpdater.parseCoreVersionComponents("\uFF11.0.0"));
+        BigInteger[] fullwidthMinor = CapgoUpdater.parseCoreVersionComponents("1.\uFF12.0");
+        assertEquals(BigInteger.ONE, fullwidthMinor[0]);
+        assertEquals(BigInteger.ZERO, fullwidthMinor[1]);
+        assertEquals(BigInteger.ZERO, fullwidthMinor[2]);
+        assertTrue(CapgoUpdater.compareCoreVersionStrings("1.\uFF12.0", "1.2.0") < 0);
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("1.2\uFF10.0", "1.2.0"));
+
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "1.10.0";
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.\uFF11\uFF10.0"));
+        updater.requireVersionNotBelowBuiltin("1.10.0");
+        assertTrue(updater.stats.isEmpty());
     }
 
     /** Same numeric-core reading as iOS: the prerelease never supplies a patch, extra components are ignored. */

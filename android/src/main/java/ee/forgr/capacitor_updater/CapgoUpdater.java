@@ -1803,7 +1803,11 @@ public class CapgoUpdater {
         return 0;
     }
 
-    /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
+    /**
+     * Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric.
+     * The first character after whitespace removal must be an ASCII digit. Each dot-separated component uses only its
+     * leading run of ASCII {@code 0-9} digits (Unicode decimal digits elsewhere in the component are ignored).
+     */
     private static boolean isAsciiDigit(final char c) {
         return c >= '0' && c <= '9';
     }

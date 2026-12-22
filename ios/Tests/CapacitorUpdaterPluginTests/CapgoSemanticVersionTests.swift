@@ -61,4 +61,21 @@ final class CapgoSemanticVersionTests: XCTestCase {
     func testDefaultVersionDescription() {
         XCTAssertEqual(CapgoSemanticVersion(major: 0, minor: 0, patch: 0).description, "0.0.0")
     }
+
+    /// builtinMinimum floor: later components use ASCII digits only, matching Android parseCoreVersionComponents.
+    func testCompareNumericCoreIgnoresNonAsciiDigitsInLaterComponents() {
+        XCTAssertNil(CapgoSemanticVersion.compareNumericCore("\u{FF11}.0.0", "1.0.0"))
+        XCTAssertEqual(
+            CapgoSemanticVersion.compareNumericCore("1.\u{FF12}.0", "1.2.0"),
+            .orderedAscending
+        )
+        XCTAssertEqual(
+            CapgoSemanticVersion.compareNumericCore("1.2\u{FF10}.0", "1.2.0"),
+            .orderedSame
+        )
+        XCTAssertEqual(
+            CapgoSemanticVersion.compareNumericCore("1.\u{FF11}\u{FF10}.0", "1.10.0"),
+            .orderedAscending
+        )
+    }
 }
