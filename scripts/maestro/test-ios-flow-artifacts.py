@@ -71,7 +71,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.artifacts.mkdir()
 
     def run_smoke_helper(self, command):
-        smoke = (pathlib.Path(__file__).parent.parent / 'test-maestro-ios.sh').read_text()
+        smoke = ENV_SCRIPT
         start = smoke.index('run_with_timeout() {')
         helper = smoke[start:smoke.index('\n}', start) + 2]
         return self.run_shell(helper + '\nrun_with_timeout ' + command)
@@ -144,6 +144,25 @@ if [ "$2" = install ]; then test -f "$4/Info.plist"; else exit "$LAUNCH"; fi''',
                  'ARTIFACT_DIR': str(self.artifacts), 'TEST_END': ending},
             capture_output=True, text=True, timeout=10,
         )
+
+    def test_live_driver_exhausting_flow_budget_cannot_start_a_second_attempt(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            + r"""
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+MAESTRO_DRIVER_STARTUP_TIMEOUT=9000
+run_with_timeout() {
+  echo "$1 $2 $4 $5 $6"
+  SECONDS=$((SECONDS + MAESTRO_TIMEOUT_SECONDS))
+}
+run_flow live fake-flow
+"""
+        )
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(result.stdout.strip(), '9 bash fake-device /private-bin /prepared')
+        self.assertEqual(list(self.results.rglob('attempt-*')), [])
 
     def run_flow(self, ending='pass', count=1):
         return self.run_shell(

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hosted smoke jobs only. Mirror Maestro 2.4.0's prebuilt simulator runner path
+# Hosted smoke and live update jobs. Mirror Maestro 2.4.0's prebuilt simulator runner path
 # without spawning xcodebuild test-without-building on a first-boot simulator.
 set -euo pipefail
 

@@ -124,6 +124,9 @@ maestro_runtime_js() {
 
 IOS_MAESTRO_BIN_DIR=""
 cleanup() {
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" && -f "$IOS_MAESTRO_BIN_DIR/driver-started" ]]; then
+    run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
+  fi
   if [[ -n "$IOS_MAESTRO_BIN_DIR" ]]; then
     rm -rf "$IOS_MAESTRO_BIN_DIR"
   fi
@@ -144,27 +147,6 @@ trap cleanup EXIT
 
 # shellcheck source=scripts/maestro/ios-maestro-env.sh
 source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
-
-run_with_timeout() {
-  local timeout_seconds="$1"
-  shift
-
-  python3 - "$timeout_seconds" "$@" <<'PY'
-import subprocess
-import sys
-
-timeout_seconds = int(sys.argv[1])
-command = sys.argv[2:]
-
-try:
-    completed = subprocess.run(command, timeout=timeout_seconds)
-except subprocess.TimeoutExpired:
-    sys.exit(124)
-
-sys.exit(completed.returncode)
-PY
-  return $?
-}
 
 run_cleanup_command() {
   local timeout_seconds="$1"
@@ -491,6 +473,15 @@ run_flow() {
 
   mkdir -p "$flow_results_root"
   await_ios_bootstrap_driver || return 1
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
+    local driver_start=$SECONDS
+    run_with_timeout "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" bash \
+      "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
+      "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
+    MAESTRO_TIMEOUT_SECONDS=$((MAESTRO_TIMEOUT_SECONDS - (SECONDS - driver_start)))
+    (( MAESTRO_TIMEOUT_SECONDS > 0 )) || return 124
+    IOS_MAESTRO_ENV+=("USE_XCODE_TEST_RUNNER=1")
+  fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"

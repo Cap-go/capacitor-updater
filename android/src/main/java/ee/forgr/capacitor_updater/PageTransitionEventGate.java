@@ -247,6 +247,34 @@ final class PageTransitionEventGate<T> {
         return admitDispatch(id, (event) -> {}) == Admission.HELD;
     }
 
+    /**
+     * Right before the plugin barrier posts navigation for reload {@code id}, extend its PENDING
+     * deadline by at least one hold timeout from now, up to {@link #PENDING_MAX_TIMEOUTS} timeouts in
+     * all. Returns false when the cap has passed so the dispatch must not load.
+     */
+    boolean refreshPendingDeadlineBeforeBarrierDispatch(final long id, final Consumer<T> deliver) {
+        synchronized (lock) {
+            final Load load = loads.get(id);
+            if (load == null) {
+                return false;
+            }
+            if (load.state != State.PENDING) {
+                return load.state != State.DONE;
+            }
+            final long now = clock.getAsLong();
+            final long remainingCap = load.pendingCapNanos - now;
+            if (remainingCap <= 0) {
+                load.state = State.DONE;
+                settleLocked(deliver);
+                return false;
+            }
+            final long remaining = Math.min(Math.max(load.deadlineNanos - now, load.timeoutNanos), remainingCap);
+            load.deadlineNanos = now + remaining;
+            lock.notifyAll();
+            return true;
+        }
+    }
+
     /** Called right after reload {@code id} started its navigation (loadUrl returned). */
     void navigationStarted(final long id) {
         synchronized (lock) {
