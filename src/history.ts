@@ -79,7 +79,6 @@ if (isBrowser) {
     };
 
     type StoredHistory = { stack: string[]; index: number };
-    type PendingNavOp = { url: string; mode: 'push' | 'replace' | 'popstate' };
 
     const readStored = (): StoredHistory => {
       try {
@@ -141,10 +140,18 @@ if (isBrowser) {
       }
     };
 
+    const MAX_PENDING_PHYSICAL = MAX_STACK_ENTRIES * 2;
     let featureActive = false;
     let pendingNativeFlag = false;
-    let pendingInitialUrl: string | null = null;
-    let pendingNavOps: PendingNavOp[] = [];
+    let pendingHadSavedHistory = false;
+    let pendingTouched = false;
+    let pendingHistory: StoredHistory = { stack: [], index: -1 };
+    let pendingPhysicalStack: string[] = [];
+    let pendingPhysicalIndex = 0;
+    let pendingPhysicalBaseOffset = 0;
+    let pendingRewindOffset = 0;
+    let isRewinding = false;
+    let cancelPendingRewind: (() => void) | null = null;
     let isRestoring = false;
     let hasRestored = false;
     let restoreScheduled = false;
@@ -187,29 +194,81 @@ if (isBrowser) {
       return trimStack(stack, nextIndex);
     };
 
-    const replayPendingNavOps = (base: StoredHistory, ops: PendingNavOp[]): StoredHistory => {
-      let initialIndex = -1;
-      if (base.stack.length > 0) {
-        initialIndex = base.index >= 0 && base.index < base.stack.length ? base.index : base.stack.length - 1;
+    const clampHistoryIndex = (stored: StoredHistory): StoredHistory => {
+      if (stored.stack.length === 0) {
+        return { stack: [], index: -1 };
       }
-      let current: StoredHistory = {
-        stack: [...base.stack],
-        index: initialIndex,
-      };
-      for (const op of ops) {
-        current =
-          op.mode === 'popstate'
-            ? applyPopstateToStack(current, op.url)
-            : applyNavigationToStack(current, op.url, op.mode === 'replace');
-      }
-      return current;
+      const index = stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
+      return { stack: [...stored.stack], index };
     };
 
-    const bufferPendingNavOp = (url: string, mode: PendingNavOp['mode']) => {
-      pendingNavOps.push({ url, mode });
-      if (pendingNavOps.length > MAX_STACK_ENTRIES * 2) {
-        pendingNavOps = pendingNavOps.slice(-MAX_STACK_ENTRIES);
+    const resetPendingState = () => {
+      pendingNativeFlag = false;
+      pendingHadSavedHistory = false;
+      pendingTouched = false;
+      pendingHistory = { stack: [], index: -1 };
+      pendingPhysicalStack = [];
+      pendingPhysicalIndex = 0;
+      pendingPhysicalBaseOffset = 0;
+    };
+
+    const trimPendingPhysical = () => {
+      if (pendingPhysicalStack.length <= MAX_PENDING_PHYSICAL) {
+        return;
       }
+      const excess = pendingPhysicalStack.length - MAX_STACK_ENTRIES;
+      pendingPhysicalStack = pendingPhysicalStack.slice(excess);
+      pendingPhysicalBaseOffset += excess;
+      pendingPhysicalIndex = Math.max(0, pendingPhysicalIndex - excess);
+    };
+
+    const updatePendingPhysical = (url: string, mode: 'push' | 'replace' | 'popstate') => {
+      if (mode === 'push') {
+        pendingPhysicalStack = pendingPhysicalStack.slice(0, pendingPhysicalIndex + 1);
+        pendingPhysicalStack.push(url);
+        pendingPhysicalIndex = pendingPhysicalStack.length - 1;
+        trimPendingPhysical();
+        return;
+      }
+      if (mode === 'replace') {
+        if (pendingPhysicalStack.length === 0) {
+          pendingPhysicalStack = [url];
+          pendingPhysicalIndex = 0;
+        } else {
+          pendingPhysicalStack[pendingPhysicalIndex] = url;
+        }
+        return;
+      }
+      if (pendingPhysicalIndex > 0 && pendingPhysicalStack[pendingPhysicalIndex - 1] === url) {
+        pendingPhysicalIndex -= 1;
+        return;
+      }
+      if (
+        pendingPhysicalIndex + 1 < pendingPhysicalStack.length &&
+        pendingPhysicalStack[pendingPhysicalIndex + 1] === url
+      ) {
+        pendingPhysicalIndex += 1;
+        return;
+      }
+      for (let i = pendingPhysicalIndex - 1; i >= 0; i -= 1) {
+        if (pendingPhysicalStack[i] === url) {
+          pendingPhysicalIndex = i;
+          return;
+        }
+      }
+      for (let i = pendingPhysicalIndex + 1; i < pendingPhysicalStack.length; i += 1) {
+        if (pendingPhysicalStack[i] === url) {
+          pendingPhysicalIndex = i;
+          return;
+        }
+      }
+    };
+
+    const clearPendingRewind = () => {
+      cancelPendingRewind?.();
+      cancelPendingRewind = null;
+      isRewinding = false;
+      pendingRewindOffset = 0;
     };
 
     const ensureCurrentTracked = () => {
@@ -229,7 +288,7 @@ if (isBrowser) {
     };
 
     const record = (url: string | URL | null | undefined, replace: boolean) => {
-      if (isRestoring || (!featureActive && !pendingNativeFlag)) {
+      if (isRestoring || isRewinding || (!featureActive && !pendingNativeFlag)) {
         return;
       }
       const normalized = normalize(url);
@@ -237,7 +296,9 @@ if (isBrowser) {
         return;
       }
       if (!featureActive && pendingNativeFlag) {
-        bufferPendingNavOp(normalized, replace ? 'replace' : 'push');
+        pendingTouched = true;
+        pendingHistory = applyNavigationToStack(pendingHistory, normalized, replace);
+        updatePendingPhysical(normalized, replace ? 'replace' : 'push');
         return;
       }
       restoredEntryCount = 0;
@@ -283,8 +344,40 @@ if (isBrowser) {
     };
 
     const restoreHistory = () => {
-      if (!featureActive || isRestoring || hasRestored) {
+      if (!featureActive || isRestoring || isRewinding || hasRestored) {
         return;
+      }
+      if (pendingRewindOffset > 0) {
+        const rewindDelta = -pendingRewindOffset;
+        pendingRewindOffset = 0;
+        let completed = false;
+        const onRewindPopstate = () => {
+          if (completed) {
+            return;
+          }
+          completed = true;
+          isRewinding = false;
+          cancelPendingRewind = null;
+          window.removeEventListener('popstate', onRewindPopstate);
+          restoreHistory();
+        };
+        cancelPendingRewind = () => {
+          completed = true;
+          window.removeEventListener('popstate', onRewindPopstate);
+        };
+        isRewinding = true;
+        window.addEventListener('popstate', onRewindPopstate);
+        try {
+          history.go(rewindDelta);
+        } catch {
+          isRewinding = false;
+          cancelPendingRewind = null;
+          window.removeEventListener('popstate', onRewindPopstate);
+          completed = true;
+        }
+        if (!completed || hasRestored) {
+          return;
+        }
       }
       const stored = readStored();
       if (stored.stack.length === 0) {
@@ -334,7 +427,7 @@ if (isBrowser) {
     };
 
     const scheduleRestore = () => {
-      if (!featureActive || hasRestored || restoreScheduled) {
+      if (!featureActive || hasRestored || restoreScheduled || isRewinding) {
         return;
       }
       restoreScheduled = true;
@@ -345,7 +438,7 @@ if (isBrowser) {
     };
 
     const popstateHandler = () => {
-      if (isRestoring || (!featureActive && !pendingNativeFlag)) {
+      if (isRestoring || isRewinding || (!featureActive && !pendingNativeFlag)) {
         return;
       }
       if (ignoreNextRestorePopstate) {
@@ -357,7 +450,9 @@ if (isBrowser) {
         return;
       }
       if (!featureActive && pendingNativeFlag) {
-        bufferPendingNavOp(normalized, 'popstate');
+        pendingTouched = true;
+        pendingHistory = applyPopstateToStack(pendingHistory, normalized);
+        updatePendingPhysical(normalized, 'popstate');
         return;
       }
       restoredEntryCount = 0;
@@ -435,6 +530,7 @@ if (isBrowser) {
         ensureCurrentTracked();
         scheduleRestore();
       } else {
+        clearPendingRewind();
         hasRestored = false;
         restoredEntryCount = 0;
         ignoreNextRestorePopstate = false;
@@ -444,9 +540,8 @@ if (isBrowser) {
     };
 
     const discardPendingCapture = () => {
-      pendingNativeFlag = false;
-      pendingInitialUrl = null;
-      pendingNavOps = [];
+      resetPendingState();
+      clearPendingRewind();
       if (!featureActive) {
         unpatchHistory();
       }
@@ -454,11 +549,11 @@ if (isBrowser) {
 
     const applyKeepUrlPathFlag = (nextEnabled: boolean) => {
       const wasPending = pendingNativeFlag;
-      const bufferedInitial = pendingInitialUrl;
-      const bufferedOps = pendingNavOps;
-      pendingNativeFlag = false;
-      pendingInitialUrl = null;
-      pendingNavOps = [];
+      const hadSaved = pendingHadSavedHistory;
+      const touched = pendingTouched;
+      const bufferedHistory = pendingHistory;
+      const rewindOffset = pendingPhysicalBaseOffset + pendingPhysicalIndex;
+      resetPendingState();
       try {
         if (nextEnabled) {
           window.localStorage.setItem(KEEP_FLAG_KEY, '1');
@@ -470,19 +565,18 @@ if (isBrowser) {
       }
       if (nextEnabled) {
         if (wasPending) {
-          const stored = readStored();
-          if (stored.stack.length === 0) {
-            const seed: StoredHistory = bufferedInitial
-              ? { stack: [bufferedInitial], index: 0 }
-              : { stack: [], index: -1 };
-            const merged = replayPendingNavOps(seed, bufferedOps);
-            if (merged.stack.length > 0) {
-              writeStored(merged.stack, merged.index);
+          if (!hadSaved) {
+            if (bufferedHistory.stack.length > 0) {
+              writeStored(bufferedHistory.stack, bufferedHistory.index);
               hasRestored = true;
             }
-          } else if (bufferedOps.length > 0) {
-            const merged = replayPendingNavOps(stored, bufferedOps);
-            writeStored(merged.stack, merged.index);
+          } else {
+            if (touched && bufferedHistory.stack.length > 0) {
+              writeStored(bufferedHistory.stack, bufferedHistory.index);
+            }
+            if (rewindOffset > 0) {
+              pendingRewindOffset = rewindOffset;
+            }
           }
         }
         win.__capgoKeepUrlPathAfterReload = true;
@@ -490,6 +584,7 @@ if (isBrowser) {
         return;
       }
       delete win.__capgoKeepUrlPathAfterReload;
+      clearPendingRewind();
       setFeatureActive(false);
       if (wasPending) {
         unpatchHistory();
@@ -608,8 +703,19 @@ if (isBrowser) {
     const deferForNativeAuth = isNativeIosWindow(win) && !hasLiveWindowFlag;
     if (deferForNativeAuth) {
       pendingNativeFlag = true;
-      pendingInitialUrl = normalize();
-      pendingNavOps = [];
+      const existing = readStored();
+      const initial = normalize();
+      if (existing.stack.length > 0) {
+        pendingHadSavedHistory = true;
+        pendingHistory = clampHistoryIndex(existing);
+      } else {
+        pendingHadSavedHistory = false;
+        pendingHistory = initial ? { stack: [initial], index: 0 } : { stack: [], index: -1 };
+      }
+      pendingTouched = false;
+      pendingPhysicalStack = [initial ?? ''];
+      pendingPhysicalIndex = 0;
+      pendingPhysicalBaseOffset = 0;
       patchHistory();
     } else {
       setFeatureActive(configured);

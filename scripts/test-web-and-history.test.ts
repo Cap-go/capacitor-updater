@@ -1241,12 +1241,81 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     await loadHistoryFresh();
     env2.history.pushState({}, '', '/step');
     listener2.getCallback()!({ enabled: true });
-    expect(env2.browserStack).toEqual(['/start', '/a', '/b', '/step']);
-    expect(env2.browserStack[env2.browserIndex]).toBe('/step');
+    expect(env2.browserStack).toEqual(['/a', '/b', '/step']);
+    expect(env2.browserIndex).toBe(2);
     expect(JSON.parse(env2.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
       stack: ['/a', '/b', '/step'],
       index: 2,
     });
+  });
+
+  it('rewinds multiple pre-authorization pushes and Back traversals without duplicate browser entries', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.pushState({}, '', '/c');
+    env.history.pushState({}, '', '/d');
+    listener.getCallback()!({ enabled: true });
+    expect(env.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/c', '/d'],
+      index: 3,
+    });
+    const visitedBack: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      env.history.go(-1);
+      visitedBack.push(env.browserStack[env.browserIndex]);
+    }
+    expect(visitedBack).toEqual(['/c', '/b', '/a', '/a']);
+
+    restoreGlobals();
+    const env2 = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+      asyncGo: true,
+    });
+    const listener2 = captureKeepUrlPathListener(env2);
+    await loadHistoryFresh();
+    env2.history.pushState({}, '', '/c');
+    env2.history.pushState({}, '', '/d');
+    env2.history.go(-1);
+    env2.flushPendingGoPopstates();
+    listener2.getCallback()!({ enabled: true });
+    // Flush rewind traversal to /b, then restore traversal to /c.
+    env2.flushPendingGoPopstates();
+    env2.flushPendingGoPopstates();
+    expect(env2.browserStack).toEqual(['/a', '/b', '/c', '/d']);
+    expect(env2.browserIndex).toBe(2);
+    expect(env2.browserStack[env2.browserIndex]).toBe('/c');
+    expect(JSON.parse(env2.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/b', '/c', '/d'],
+      index: 2,
+    });
+  });
+
+  it('compacts more than 200 startup operations into a bounded 100-entry stack without losing tail context', async () => {
+    const env = installMockBrowser({ initialPath: '/init', readyState: 'complete' });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    for (let i = 0; i < 205; i += 1) {
+      env.history.pushState({}, '', `/p${i}`);
+    }
+    env.history.replaceState({}, '', '/final');
+    listener.getCallback()!({ enabled: true });
+    const stored = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}') as {
+      stack: string[];
+      index: number;
+    };
+    expect(stored.stack).toHaveLength(100);
+    expect(stored.index).toBe(99);
+    expect(stored.stack.slice(-2)).toEqual(['/p203', '/final']);
   });
 
   const installHostHistoryWrappers = (env: MockBrowserEnv) => {
