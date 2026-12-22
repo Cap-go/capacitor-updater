@@ -80,6 +80,7 @@ function createScenarioDebugState() {
     lastStatsRequest: null,
     lastUpdateRequest: null,
     lastReadyVersion: null,
+    readyLaunchMs: 0,
     requestCounts: {
       channel: 0,
       manifestFile: 0,
@@ -244,7 +245,11 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
         if (action === 'app_launch_ready' && event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version) {
-          debugState.lastReadyVersion = event.version_name;
+          const launchMs = Number(event.metadata?.launch_started_at);
+          if (Number.isSafeInteger(launchMs) && launchMs > debugState.readyLaunchMs) {
+            debugState.lastReadyVersion = event.version_name;
+            debugState.readyLaunchMs = launchMs;
+          }
         }
         debugState.statsActions.push(action);
       }
@@ -346,12 +351,13 @@ async function handleControlState(requestUrl) {
   // An early hierarchy read can look like a crash to XCTest on either launch.
   // Bound the readiness hint and always leave the actual assertion to Maestro.
   const waitForDownload = requestUrl.searchParams.get('waitForCleanBundle') === '1';
+  const readyAfterMs = Number(requestUrl.searchParams.get('readyAfterMs'));
   const waitForApplied = requestUrl.searchParams.get('waitForAppliedBundle') === '1';
   if (waitForDownload || waitForApplied) {
     const version = getActiveReleaseForScenario(scenario).version;
     for (let poll = 0; poll < 50; poll += 1) {
       const ready = waitForApplied
-        ? debugState.lastReadyVersion === version
+        ? debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs
         : debugState.bundleDownloads.served > 0;
       if (ready) break;
       await new Promise((resolve) => setTimeout(resolve, 100));

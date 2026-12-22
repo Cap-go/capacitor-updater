@@ -40,10 +40,11 @@ appId: app.capgo.updater
       - extendedWaitUntil:
           visible: '${APPLIED_PATTERN}'
           timeout: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
+# The previous process may already have acknowledged this same release.
+- runScript: edge-case-mark-launch.js
 - launchApp:
     arguments:
       isE2E: true
-# Let the relaunched app check in before XCTest reads its hierarchy.
 # Let the new WebView acknowledge the installed release before polling its hierarchy.
 - runScript:
     file: edge-case-wait-applied.js

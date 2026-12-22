@@ -56,8 +56,8 @@ const coldLaunch = recovery.findIndex((step) => step.runFlow?.file === '../helpe
 const relaunch = recovery.findIndex((step) => step.launchApp?.arguments?.isE2E);
 assert.ok(coldLaunch >= 0 && relaunch > coldLaunch, 'The conditional launch must precede activation');
 assert.equal(recovery[coldLaunch].runFlow.when.true, '${EDGE_CASE_ID != "edge-kill-download"}');
-assert.equal(recovery[relaunch - 2]?.pressKey, 'Home');
-const resume = recovery[relaunch - 1]?.runFlow;
+assert.equal(recovery[relaunch - 3]?.pressKey, 'Home');
+const resume = recovery[relaunch - 2]?.runFlow;
 assert.equal(resume?.when?.true, '${EDGE_CASE_ID == "edge-kill-download"}');
 assert.deepEqual(
   resume.commands,
@@ -78,6 +78,7 @@ assert.deepEqual(recovery[coldLaunch + 1]?.runScript, {
   env: { RECOVERY_WAIT: 'waitForCleanBundle', HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
 });
 assert.equal(recovery[coldLaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${DOWNLOADED_PATTERN}');
+assert.equal(recovery[relaunch - 1]?.runScript, 'edge-case-mark-launch.js');
 assert.deepEqual(recovery[relaunch + 1]?.runScript, {
   file: 'edge-case-wait-applied.js',
   env: {
