@@ -9,6 +9,40 @@ import Capacitor
 import UIKit
 import WebKit
 
+protocol CapgoNavigationObservableWebView: AnyObject {
+    var navigationDelegate: WKNavigationDelegate? { get set }
+    func observeNavigationLoading(
+        _ handler: @escaping (_ oldValue: Bool?, _ newValue: Bool?, _ estimatedProgress: Double) -> Void
+    ) -> () -> Void
+    func observeNavigationProgress(
+        _ handler: @escaping (_ oldValue: Double?, _ newValue: Double?) -> Void
+    ) -> () -> Void
+}
+
+extension WKWebView: CapgoNavigationObservableWebView {
+    func observeNavigationLoading(
+        _ handler: @escaping (_ oldValue: Bool?, _ newValue: Bool?, _ estimatedProgress: Double) -> Void
+    ) -> () -> Void {
+        let observation = observe(\.isLoading, options: [.old, .new]) { observedWebView, change in
+            handler(change.oldValue, change.newValue, observedWebView.estimatedProgress)
+        }
+        return {
+            observation.invalidate()
+        }
+    }
+
+    func observeNavigationProgress(
+        _ handler: @escaping (_ oldValue: Double?, _ newValue: Double?) -> Void
+    ) -> () -> Void {
+        let observation = observe(\.estimatedProgress, options: [.old, .new]) { _, change in
+            handler(change.oldValue, change.newValue)
+        }
+        return {
+            observation.invalidate()
+        }
+    }
+}
+
 final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
     weak var target: WebViewDelegationHandler?
     var onDidCommit: ((WKNavigation?) -> Void)?
@@ -31,36 +65,10 @@ final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
         target?.webView(webView, didStartProvisionalNavigation: navigation)
     }
 
-    func resolveNavigationPolicy(
-        hasRequestURL: Bool,
-        forward: (WebViewDelegationHandler, @escaping (WKNavigationActionPolicy) -> Void) -> Void,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
-    ) {
-        guard let target, hasRequestURL else {
-            decisionHandler(.cancel)
-            return
-        }
-        forward(target, decisionHandler)
-    }
-
-    func handleDidCommit(_ navigation: WKNavigation?, forwardToTarget: (WKNavigationDelegate) -> Void) {
-        if let delegate: WKNavigationDelegate = target {
-            forwardToTarget(delegate)
-        }
-        onDidCommit?(navigation)
-    }
-
-    func handleDidTerminate(forwardToTarget: (WebViewDelegationHandler) -> Void) {
-        onDidTerminate?()
-        if let target {
-            forwardToTarget(target)
-        }
-    }
-
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        handleDidCommit(navigation) { delegate in
-            delegate.webView?(webView, didCommit: navigation)
-        }
+        let delegate: WKNavigationDelegate? = target
+        delegate?.webView?(webView, didCommit: navigation)
+        onDidCommit?(navigation)
     }
 
     func webView(
@@ -68,13 +76,11 @@ final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        resolveNavigationPolicy(
-            hasRequestURL: navigationAction.request.url != nil,
-            forward: { target, handler in
-                target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: handler)
-            },
-            decisionHandler: decisionHandler
-        )
+        guard let target, navigationAction.request.url != nil else {
+            decisionHandler(.cancel)
+            return
+        }
+        target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -92,9 +98,8 @@ final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        handleDidTerminate { target in
-            target.webViewWebContentProcessDidTerminate(webView)
-        }
+        onDidTerminate?()
+        target?.webViewWebContentProcessDidTerminate(webView)
     }
 
     func webView(
@@ -231,10 +236,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         #endif
         backgroundWork?.cancel()
         backgroundWork = nil
-        kvoIsLoadingObservation?.invalidate()
-        kvoIsLoadingObservation = nil
-        kvoEstimatedProgressObservation?.invalidate()
-        kvoEstimatedProgressObservation = nil
+        kvoIsLoadingInvalidator?()
+        kvoIsLoadingInvalidator = nil
+        kvoEstimatedProgressInvalidator?()
+        kvoEstimatedProgressInvalidator = nil
         kvoObservedWebView = nil
         if let proxy = navigationCommitProxy {
             let target = proxy.target
@@ -579,9 +584,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var readyNavigationCommitted = false
     private var acceptNextCommitAfterTermination = false
     private var kvoSawReloadStart = false
-    private var kvoIsLoadingObservation: NSKeyValueObservation?
-    private var kvoEstimatedProgressObservation: NSKeyValueObservation?
-    private weak var kvoObservedWebView: WKWebView?
+    private var kvoIsLoadingInvalidator: (() -> Void)?
+    private var kvoEstimatedProgressInvalidator: (() -> Void)?
+    private weak var kvoObservedWebView: AnyObject?
     private weak var pendingReloadNavigation: AnyObject?
     private var navigationCommitProxy: CapgoNavigationCommitProxy?
     private var reloadStartedAtWallMs: Double = 0
@@ -3958,10 +3963,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func invalidateKvoNavigationObservers() {
-        kvoIsLoadingObservation?.invalidate()
-        kvoIsLoadingObservation = nil
-        kvoEstimatedProgressObservation?.invalidate()
-        kvoEstimatedProgressObservation = nil
+        kvoIsLoadingInvalidator?()
+        kvoIsLoadingInvalidator = nil
+        kvoEstimatedProgressInvalidator?()
+        kvoEstimatedProgressInvalidator = nil
         kvoObservedWebView = nil
     }
 
@@ -3972,7 +3977,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return type(of: delegationHandler) == WebViewDelegationHandler.self
     }
 
-    func installNavigationCommitProxyIfNeeded(webView: WKWebView?) -> NavigationTrackingMode {
+    func installNavigationCommitProxyIfNeeded(webView: CapgoNavigationObservableWebView?) -> NavigationTrackingMode {
         guard let webView else {
             return .none
         }
@@ -3999,19 +4004,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             webView.navigationDelegate = proxy
             return .delegate
         }
-        if kvoObservedWebView !== webView || kvoIsLoadingObservation == nil || kvoEstimatedProgressObservation == nil {
+        if kvoObservedWebView !== webView || kvoIsLoadingInvalidator == nil || kvoEstimatedProgressInvalidator == nil {
             invalidateKvoNavigationObservers()
-            kvoIsLoadingObservation = webView.observe(\.isLoading, options: [.old, .new]) { [weak self] observedWebView, change in
+            kvoIsLoadingInvalidator = webView.observeNavigationLoading { [weak self] oldValue, newValue, estimatedProgress in
                 self?.handleKvoIsLoadingChange(
-                    oldValue: change.oldValue,
-                    newValue: change.newValue,
-                    estimatedProgress: observedWebView.estimatedProgress
+                    oldValue: oldValue,
+                    newValue: newValue,
+                    estimatedProgress: estimatedProgress
                 )
             }
-            kvoEstimatedProgressObservation = webView.observe(\.estimatedProgress, options: [.old, .new]) { [weak self] _, change in
+            kvoEstimatedProgressInvalidator = webView.observeNavigationProgress { [weak self] oldValue, newValue in
                 self?.handleKvoEstimatedProgressChange(
-                    oldValue: change.oldValue,
-                    newValue: change.newValue
+                    oldValue: oldValue,
+                    newValue: newValue
                 )
             }
             kvoObservedWebView = webView

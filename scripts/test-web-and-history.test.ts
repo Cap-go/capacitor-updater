@@ -1629,11 +1629,13 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     });
     const listener = captureKeepUrlPathListener(env);
     let capturedEventState: unknown = undefined;
+    let replaceRuns = 0;
     (
       env.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
     ).addEventListener('popstate', (ev) => {
       capturedEventState = (ev as MockEvent & { state?: unknown }).state;
-      if (String((env.window.location as { href: string }).href).endsWith('/c')) {
+      if (replaceRuns === 0 && String((env.window.location as { href: string }).href).endsWith('/c')) {
+        replaceRuns += 1;
         env.history.replaceState({ v: 2 }, '', '/c');
       }
     });
@@ -1643,8 +1645,71 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     env.history.go(-1);
     expect(capturedEventState).toEqual({ v: 1 });
     listener.getCallback()!({ enabled: true });
+    expect(replaceRuns).toBe(1);
     expect(env.browserStack[env.browserIndex]).toBe('/c');
     expect(env.history.state).toEqual({ v: 2 });
+  });
+
+  it('uses event.state rather than replaced history.state to disambiguate duplicate URL traversal identity', async () => {
+    const env = installMockBrowser({
+      initialPath: '/b',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/b'], index: 1 },
+    });
+    const nativeReplace = env.history.replaceState.bind(env.history);
+    let replaced = false;
+    (
+      env.window as { addEventListener: (type: string, fn: Listener, opts?: { once?: boolean }) => void }
+    ).addEventListener('popstate', () => {
+      if (!replaced && String((env.window.location as { href: string }).href).endsWith('/b')) {
+        replaced = true;
+        nativeReplace({ id: 0 }, '', '/b');
+      }
+    });
+    const listener = captureKeepUrlPathListener(env);
+    await loadHistoryFresh();
+    env.history.replaceState({ id: 0 }, '', '/b');
+    env.history.pushState({ id: 1 }, '', '/b');
+    env.history.pushState({ id: 2 }, '', '/d');
+    env.history.go(-1);
+    listener.getCallback()!({ enabled: true });
+    expect(env.browserStack).toEqual(['/a', '/b', '/b', '/d']);
+    expect(env.browserIndex).toBe(2);
+    expect(env.history.state).toEqual({ id: 0 });
+    env.history.go(-1);
+    expect(env.browserStack[env.browserIndex]).toBe('/b');
+    expect(env.browserIndex).toBe(1);
+    expect(env.history.state).toEqual({ id: 0 });
+    env.history.go(-1);
+    expect(env.browserStack[env.browserIndex]).toBe('/a');
+    expect(env.browserIndex).toBe(0);
+  });
+
+  it('trims parallel startup metadata when popstate appends a brand-new URL at the 100-entry limit', async () => {
+    const savedStack = Array.from({ length: 100 }, (_, i) => `/u${i}`);
+    const env = installMockBrowser({
+      initialPath: '/u99',
+      readyState: 'loading',
+      keepFlag: true,
+      stored: { stack: savedStack, index: 99 },
+    });
+    env.window.__capgoKeepUrlPathAfterReload = true;
+    await loadHistoryFresh();
+    env.history.replaceState({ s: 99 }, '', '/u99');
+    env.history.state = { s: 100 };
+    env.setLocationPath('/u100');
+    const popEv = new MockEvent('popstate') as MockEvent & { state?: unknown };
+    popEv.state = { s: 100 };
+    env.dispatchWindowEvent(popEv);
+    env.document.readyState = 'interactive';
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.browserStack).toHaveLength(100);
+    expect(env.browserStack.slice(-3)).toEqual(['/u98', '/u99', '/u100']);
+    expect(env.history.state).toEqual({ s: 100 });
+    env.history.go(-1);
+    expect(env.browserStack[env.browserIndex]).toBe('/u99');
+    expect(env.history.state).toEqual({ s: 99 });
   });
 
   it('preserves repeated-URL entry identity when traversing back to the original entry and aborts when ambiguous', async () => {

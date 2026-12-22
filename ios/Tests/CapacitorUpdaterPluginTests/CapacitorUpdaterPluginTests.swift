@@ -4876,99 +4876,74 @@ class CapacitorUpdaterTests: XCTestCase {
         }
     }
 
-    func testNavigationCommitProxyCancelsWithoutDelegateAndForwardsDidCommitAndTermination() {
-        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
-        var nilTargetCommitCount = 0
-        let nilTargetProxy = CapgoNavigationCommitProxy(
-            target: nil,
-            onDidCommit: { _ in nilTargetCommitCount += 1 },
-            onDidFail: ignoreNavigation
-        )
+    private final class FakeObservableWebView: CapgoNavigationObservableWebView {
+        var navigationDelegate: WKNavigationDelegate?
+        var loadingObserversInstalled = 0
+        var progressObserversInstalled = 0
+        var loadingObserversInvalidated = 0
+        var progressObserversInvalidated = 0
+        private var loadingHandler: ((Bool?, Bool?, Double) -> Void)?
+        private var progressHandler: ((Double?, Double?) -> Void)?
 
-        var nilTargetPolicy: WKNavigationActionPolicy?
-        var nilTargetForwarded = false
-        nilTargetProxy.resolveNavigationPolicy(
-            hasRequestURL: true,
-            forward: { _, handler in
-                nilTargetForwarded = true
-                handler(.allow)
-            },
-            decisionHandler: { policy in
-                nilTargetPolicy = policy
+        func observeNavigationLoading(
+            _ handler: @escaping (_ oldValue: Bool?, _ newValue: Bool?, _ estimatedProgress: Double) -> Void
+        ) -> () -> Void {
+            loadingObserversInstalled += 1
+            loadingHandler = handler
+            return { [weak self] in
+                self?.loadingObserversInvalidated += 1
+                self?.loadingHandler = nil
             }
-        )
-        XCTAssertFalse(nilTargetForwarded)
-        XCTAssertEqual(nilTargetPolicy, .cancel)
-
-        var nilTargetDidForwardCommit = false
-        nilTargetProxy.handleDidCommit(nil) { _ in
-            nilTargetDidForwardCommit = true
         }
-        XCTAssertFalse(nilTargetDidForwardCommit)
-        XCTAssertEqual(nilTargetCommitCount, 1)
 
-        let handler = RecordingDelegationHandler()
-        defer { handler.cleanUp() }
-        var events: [String] = []
-        handler.onTerminate = { events.append("targetTerminate") }
-        var proxyCommitCount = 0
-        let proxy = CapgoNavigationCommitProxy(
-            target: handler,
-            onDidCommit: { _ in proxyCommitCount += 1 },
-            onDidFail: ignoreNavigation,
-            onDidTerminate: { events.append("proxyTerminate") }
-        )
-
-        var missingURLPolicy: WKNavigationActionPolicy?
-        var missingURLForwarded = false
-        proxy.resolveNavigationPolicy(
-            hasRequestURL: false,
-            forward: { _, handler in
-                missingURLForwarded = true
-                handler(.allow)
-            },
-            decisionHandler: { policy in
-                missingURLPolicy = policy
+        func observeNavigationProgress(
+            _ handler: @escaping (_ oldValue: Double?, _ newValue: Double?) -> Void
+        ) -> () -> Void {
+            progressObserversInstalled += 1
+            progressHandler = handler
+            return { [weak self] in
+                self?.progressObserversInvalidated += 1
+                self?.progressHandler = nil
             }
-        )
-        XCTAssertFalse(missingURLForwarded)
-        XCTAssertEqual(missingURLPolicy, .cancel)
-
-        var forwardedPolicy: WKNavigationActionPolicy?
-        var forwardedTarget: WebViewDelegationHandler?
-        proxy.resolveNavigationPolicy(
-            hasRequestURL: true,
-            forward: { target, decisionHandler in
-                forwardedTarget = target
-                handler.decidePolicyCount += 1
-                decisionHandler(.cancel)
-            },
-            decisionHandler: { policy in
-                forwardedPolicy = policy
-            }
-        )
-        XCTAssertTrue(forwardedTarget === handler)
-        XCTAssertEqual(handler.decidePolicyCount, 1)
-        XCTAssertEqual(forwardedPolicy, .cancel)
-
-        var targetDidCommit = false
-        proxy.handleDidCommit(nil) { delegate in
-            XCTAssertTrue(delegate === handler)
-            targetDidCommit = true
-            handler.didCommitCount += 1
         }
-        XCTAssertTrue(targetDidCommit)
-        XCTAssertEqual(handler.didCommitCount, 1)
-        XCTAssertEqual(proxyCommitCount, 1)
 
-        proxy.handleDidTerminate { target in
-            XCTAssertTrue(target === handler)
-            (target as? RecordingDelegationHandler)?.onTerminate?()
+        func fireLoading(old: Bool?, new: Bool?, estimatedProgress: Double) {
+            loadingHandler?(old, new, estimatedProgress)
         }
-        XCTAssertEqual(events, ["proxyTerminate", "targetTerminate"])
+
+        func fireProgress(old: Double?, new: Double?) {
+            progressHandler?(old, new)
+        }
     }
 
-    func testInstallNavigationCommitProxyUsesKvoForCustomDelegationHandlerSubclass() {
+    func testNavigationCommitProxyWeakTargetAndDelegateConformance() {
+        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
+        var proxy: CapgoNavigationCommitProxy?
+        do {
+            let scopedHandler = WebViewDelegationHandler()
+            proxy = CapgoNavigationCommitProxy(
+                target: scopedHandler,
+                onDidCommit: ignoreNavigation,
+                onDidFail: ignoreNavigation
+            )
+            XCTAssertTrue(proxy?.target === scopedHandler)
+            scopedHandler.cleanUp()
+        }
+        XCTAssertNil(proxy?.target)
+
+        let selectors: [Selector] = [
+            #selector(CapgoNavigationCommitProxy.webView(_:didCommit:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:decidePolicyFor:decisionHandler:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:didFail:withError:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:didFailProvisionalNavigation:withError:)),
+            #selector(CapgoNavigationCommitProxy.webViewWebContentProcessDidTerminate(_:))
+        ]
+        for selector in selectors {
+            XCTAssertTrue(proxy?.responds(to: selector) == true, "Missing delegate selector: \(selector)")
+        }
+    }
+
+    func testInstallNavigationCommitProxyUsesKvoForCustomDelegationHandlerSubclass() throws {
         let plugin = TestableCapacitorUpdaterPlugin()
         let exactHandler = WebViewDelegationHandler()
         let customHandler = RecordingDelegationHandler()
@@ -4977,10 +4952,42 @@ class CapacitorUpdaterTests: XCTestCase {
             customHandler.cleanUp()
         }
 
-        XCTAssertTrue(CapacitorUpdaterPlugin.canWrapNavigationDelegate(exactHandler))
-        XCTAssertFalse(CapacitorUpdaterPlugin.canWrapNavigationDelegate(customHandler))
-        XCTAssertFalse(CapacitorUpdaterPlugin.canWrapNavigationDelegate(nil))
         XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: nil), .none)
+
+        let exactWebView = FakeObservableWebView()
+        exactWebView.navigationDelegate = exactHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: exactWebView), .delegate)
+        let installedProxy = try XCTUnwrap(exactWebView.navigationDelegate as? CapgoNavigationCommitProxy)
+        XCTAssertTrue(installedProxy.target === exactHandler)
+        XCTAssertEqual(exactWebView.loadingObserversInstalled, 0)
+        XCTAssertEqual(exactWebView.progressObserversInstalled, 0)
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: exactWebView), .delegate)
+        XCTAssertTrue(exactWebView.navigationDelegate === installedProxy)
+
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        installedProxy.onDidTerminate?()
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        installedProxy.onDidCommit?(nil)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+
+        let customWebView = FakeObservableWebView()
+        customWebView.navigationDelegate = customHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: customWebView), .kvo)
+        XCTAssertTrue(customWebView.navigationDelegate === customHandler)
+        XCTAssertEqual(customWebView.loadingObserversInstalled, 1)
+        XCTAssertEqual(customWebView.progressObserversInstalled, 1)
+
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+        customWebView.fireProgress(old: 0.5, new: 0.1)
+        customWebView.fireProgress(old: 0.1, new: 0.4)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+
+        customWebView.navigationDelegate = exactHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: customWebView), .delegate)
+        XCTAssertEqual(customWebView.loadingObserversInvalidated, 1)
+        XCTAssertEqual(customWebView.progressObserversInvalidated, 1)
     }
 
     func testNotifyAppReadyReplaysKeepUrlPathWindowEventForLegacyBundles() throws {

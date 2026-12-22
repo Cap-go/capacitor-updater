@@ -359,6 +359,38 @@ if (isBrowser) {
       return { history: { stack, index }, entryId };
     };
 
+    const applyPopstateWithMeta = (
+      stored: StoredHistory,
+      normalized: string,
+      acceptedState: unknown,
+    ): StoredHistory => {
+      syncStartupMetadataLength(stored.stack.length);
+      let stack = [...stored.stack];
+      let ids = [...logicalEntryIds];
+      let states = [...startupStates];
+      const idx = stack.lastIndexOf(normalized);
+      let nextIndex: number;
+      if (idx >= 0) {
+        nextIndex = idx;
+        states[nextIndex] = { hasState: true, state: acceptedState };
+      } else {
+        stack.push(normalized);
+        ids.push(allocateEntryId());
+        states.push({ hasState: true, state: acceptedState });
+        nextIndex = stack.length - 1;
+      }
+      if (stack.length > MAX_STACK_ENTRIES) {
+        const start = stack.length - MAX_STACK_ENTRIES;
+        stack = stack.slice(start);
+        ids = ids.slice(start);
+        states = states.slice(start);
+        nextIndex = Math.max(0, nextIndex - start);
+      }
+      logicalEntryIds = ids;
+      startupStates = states;
+      return { stack, index: nextIndex };
+    };
+
     const clearPhysicalTracking = () => {
       trackPhysicalUntilRestore = false;
       physicalNavStartIndex = null;
@@ -383,7 +415,12 @@ if (isBrowser) {
       physicalIndex = Math.max(0, physicalIndex - excess);
     };
 
-    const resolvePopstatePhysicalIndex = (url: string, currentState: unknown, eventState: unknown): number | null => {
+    const resolvePopstatePhysicalIndex = (
+      url: string,
+      hasEventState: boolean,
+      eventState: unknown,
+      currentState: unknown,
+    ): number | null => {
       if (physicalBaseOffset > 0) {
         return null;
       }
@@ -397,20 +434,12 @@ if (isBrowser) {
         return matches[0];
       }
       if (matches.length > 1) {
-        const currentFingerprint = fingerprintHistoryState(currentState);
-        if (currentFingerprint !== null) {
-          const stateMatches = matches.filter((i) => physicalStateFingerprints[i] === currentFingerprint);
+        const identityState = hasEventState ? eventState : currentState;
+        const identityFingerprint = fingerprintHistoryState(identityState);
+        if (identityFingerprint !== null) {
+          const stateMatches = matches.filter((i) => physicalStateFingerprints[i] === identityFingerprint);
           if (stateMatches.length === 1) {
             return stateMatches[0];
-          }
-        }
-        if (eventState !== undefined) {
-          const eventFingerprint = fingerprintHistoryState(eventState);
-          if (eventFingerprint !== null) {
-            const eventMatches = matches.filter((i) => physicalStateFingerprints[i] === eventFingerprint);
-            if (eventMatches.length === 1) {
-              return eventMatches[0];
-            }
           }
         }
       }
@@ -747,9 +776,10 @@ if (isBrowser) {
         return;
       }
       const acceptedPopState = cloneHistoryState(history.state);
-      const eventState = (event as PopStateEvent | undefined)?.state;
+      const hasEventState = event !== undefined && 'state' in event;
+      const eventState = hasEventState ? (event as PopStateEvent).state : undefined;
       const isPendingStartup = !featureActive && pendingNativeFlag;
-      const shouldTrackStartupPopstate = isPendingStartup || (trackPhysicalUntilRestore && !hasRestored);
+      const shouldTrackStartupPopstate = isPendingStartup || !hasRestored;
       if (shouldTrackStartupPopstate) {
         if (isPendingStartup) {
           pendingTouched = true;
@@ -772,7 +802,7 @@ if (isBrowser) {
               const candidate = navIdx - physicalNavStartIndex - physicalBaseOffset;
               resolvedPhysical = candidate >= 0 && candidate < physicalStack.length ? candidate : null;
             } else {
-              resolvedPhysical = resolvePopstatePhysicalIndex(normalized, history.state, eventState);
+              resolvedPhysical = resolvePopstatePhysicalIndex(normalized, hasEventState, eventState, history.state);
             }
             if (resolvedPhysical !== null) {
               physicalIndex = resolvedPhysical;
@@ -793,8 +823,7 @@ if (isBrowser) {
             physicalOffsetAmbiguous = true;
           }
         }
-        const updated = applyPopstateToStack(targetHistory, normalized);
-        syncStartupMetadataLength(updated.stack.length);
+        const updated = applyPopstateWithMeta(targetHistory, normalized, acceptedPopState);
         saveHistory(updated);
         return;
       }
