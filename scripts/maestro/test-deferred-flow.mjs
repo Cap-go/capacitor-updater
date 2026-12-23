@@ -113,4 +113,16 @@ for (const args of [
 ]) {
   execFileSync(process.execPath, [fixture, ...args], { timeout: 5000 });
 }
-console.log('Deferred flow checks passed, including original, queued and active recovery states.');
+
+const [, direct] = Bun.YAML.parse(await readFile(new URL('edge-case-recover-direct.yaml', flowDir), 'utf8'));
+const launch = direct.findIndex((step) => step.runFlow === '../helpers/cold-launch-app.yaml');
+assert.equal(direct[launch - 1]?.runScript, 'edge-case-mark-launch.js');
+const readiness = direct[launch + 1]?.runScript;
+assert.equal(readiness?.file, 'edge-case-wait-launch.js');
+assert.equal(readiness.env.WAIT_STAGE, 'applied');
+assert.equal(readiness.env.SUMMARY_BUDGET, '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 180000}');
+assert.deepEqual(direct[launch + 2]?.extendedWaitUntil, {
+  visible: '${APPLIED_PATTERN}|${DOWNLOADED_PATTERN}',
+  timeout: '${output.remainingSummaryMs}',
+});
+console.log('Deferred and direct recovery flow checks passed.');
