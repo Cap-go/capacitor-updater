@@ -72,6 +72,20 @@ function createBundleDownloadState() {
   };
 }
 
+function recordLaunchReady(debugState, scenarioId, event) {
+  const launchMs = Number(event.metadata?.launch_started_at);
+  if (!Number.isSafeInteger(launchMs) || launchMs <= 0) return;
+  debugState.latestReadyLaunchMs = Math.max(debugState.latestReadyLaunchMs, launchMs);
+  // A delayed builtin event must never replace the applied release's acknowledgement.
+  if (
+    event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version &&
+    launchMs > debugState.readyLaunchMs
+  ) {
+    debugState.lastReadyVersion = event.version_name;
+    debugState.readyLaunchMs = launchMs;
+  }
+}
+
 function createScenarioDebugState() {
   return {
     bundleDownloads: createBundleDownloadState(),
@@ -79,6 +93,9 @@ function createScenarioDebugState() {
     lastChannelRequest: null,
     lastStatsRequest: null,
     lastUpdateRequest: null,
+    lastReadyVersion: null,
+    readyLaunchMs: 0,
+    latestReadyLaunchMs: 0,
     requestCounts: {
       channel: 0,
       manifestFile: 0,
@@ -242,6 +259,7 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
       if (event?.action) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
+        if (action === 'app_launch_ready') recordLaunchReady(debugState, scenarioId, event);
         debugState.statsActions.push(action);
       }
     }
@@ -342,15 +360,21 @@ async function handleControlState(requestUrl) {
   // An early hierarchy read can look like a crash to XCTest on either launch.
   // Bound the readiness hint and always leave the actual assertion to Maestro.
   const waitForDownload = requestUrl.searchParams.get('waitForCleanBundle') === '1';
+  const readyAfterMs = Number(requestUrl.searchParams.get('readyAfterMs'));
   const waitForApplied = requestUrl.searchParams.get('waitForAppliedBundle') === '1';
-  if (waitForDownload || waitForApplied) {
+  const waitForLaunch = requestUrl.searchParams.get('waitForLaunch') === '1';
+  if (waitForDownload || waitForApplied || waitForLaunch) {
     const version = getActiveReleaseForScenario(scenario).version;
-    for (let poll = 0; poll < 50; poll += 1) {
-      const ready = waitForApplied
-        ? debugState.lastUpdateRequest?.payload.version_name === version
-        : debugState.bundleDownloads.served > 0;
+    const deadline = Math.min(Date.now() + 5000, Number(requestUrl.searchParams.get('deadlineMs') ?? Infinity));
+    while (Date.now() < deadline) {
+      let ready = debugState.latestReadyLaunchMs > readyAfterMs;
+      if (waitForApplied) {
+        ready = debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs;
+      } else if (waitForDownload) {
+        ready = debugState.bundleDownloads.served > 0 && (!readyAfterMs || ready);
+      }
       if (ready) break;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
     }
   }
 

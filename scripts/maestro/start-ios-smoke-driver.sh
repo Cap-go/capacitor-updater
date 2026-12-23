@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hosted smoke jobs only. Mirror Maestro 2.4.0's prebuilt simulator runner path
+# Hosted smoke and live update jobs. Mirror Maestro 2.4.0's prebuilt simulator runner path
 # without spawning xcodebuild test-without-building on a first-boot simulator.
 set -euo pipefail
 
@@ -27,8 +27,43 @@ fi
 
 xcrun simctl install "$device" "$prepared/$runner.app"
 echo "Installed Maestro XCTest runner after ${SECONDS}s"
+# On a busy first boot, install can finish before the bundle ID resolves.
+# Poll registration only. The supervisor bounds install, lookup and launch together.
+while true; do
+  if app="$(xcrun simctl get_app_container "$device" "$bundle" app 2>"$work/registration.log")" &&
+    [[ -f "$app/Info.plist" ]]; then
+    break
+  fi
+  if (( SECONDS >= 90 )); then
+    echo "Maestro XCTest runner did not register on $device" >&2
+    cat "$work/registration.log" >&2
+    exit 124
+  fi
+  sleep 0.5
+done
+echo "Resolved Maestro XCTest runner by bundle ID after ${SECONDS}s"
 touch "$work/driver-started"
-SIMCTL_CHILD_PORT="$port" xcrun simctl launch "$device" "$bundle"
+# LaunchServices can resolve the container before FrontBoard knows the app.
+# Only an explicit pre-launch rejection means no runner was started. Never
+# repeat an accepted request, an ambiguous failure, or a Maestro flow.
+denial="SBMainWorkspace) for reason: NotFound (\"Application \"$bundle\" is unknown to FrontBoard\")"
+while true; do
+  if SIMCTL_CHILD_PORT="$port" xcrun simctl launch "$device" "$bundle" 2>"$work/launch.log"; then
+    cat "$work/launch.log" >&2
+    break
+  else
+    status=$?
+  fi
+  cat "$work/launch.log" >&2
+  if (( status != 1 )) || ! grep -Fq "$denial" "$work/launch.log"; then
+    exit "$status"
+  fi
+  if (( SECONDS >= 90 )); then
+    echo "FrontBoard did not register the Maestro XCTest runner on $device" >&2
+    exit 124
+  fi
+  sleep 0.5
+done
 echo "Launched Maestro XCTest runner after ${SECONDS}s"
 # Only poll readiness. Never restart the runner or the test on failure.
 until curl --noproxy '*' --silent --fail --max-time 1 "http://127.0.0.1:$port/status" >/dev/null; do
