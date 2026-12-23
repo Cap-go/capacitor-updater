@@ -87,7 +87,11 @@ boot_simulator() {
       echo "[bootstrap] checking preference service after ${SECONDS}s"
       xcrun simctl spawn "$1" defaults domains >/dev/null
       echo "[bootstrap] checking UI appearance after ${SECONDS}s"
-      xcrun simctl ui "$1" appearance
+      appearance=$(xcrun simctl ui "$1" appearance)
+      case "$appearance" in
+        light|dark) echo "$appearance" ;;
+        *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
+      esac
       echo "[bootstrap] simulator UI responded after ${SECONDS}s"
     fi
   ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"

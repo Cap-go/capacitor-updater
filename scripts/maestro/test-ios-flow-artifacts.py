@@ -130,6 +130,9 @@ class IOSFlowArtifactTests(unittest.TestCase):
     def test_live_boot_blocks_unresponsive_ui(self):
         self.check_bootstrap('ui-failure')
 
+    def test_live_boot_rejects_unknown_appearance(self):
+        self.check_bootstrap('ui-unknown')
+
     def test_live_boot_blocks_unresponsive_preferences(self):
         self.check_bootstrap('preferences-failure')
 
@@ -143,6 +146,9 @@ class IOSFlowArtifactTests(unittest.TestCase):
 case "{mode}:$2" in
   selected:boot|other:boot) exit 19 ;;
   ui-failure:ui|preferences-failure:spawn) exit 17 ;;
+  ui-unknown:ui) echo unknown ;;
+  selected:ui) echo dark ;;
+  *:ui) echo light ;;
 esac
 if [ "$*" = "simctl list devices booted -j" ]; then
   echo '{{"devices":{{"iOS":[{{"udid":"{booted}"}}]}}}}'
@@ -167,7 +173,7 @@ fi""",
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and mode in ('other', 'ui-failure', 'preferences-failure'):
+            if command == 'wait' and mode in ('other', 'ui-failure', 'ui-unknown', 'preferences-failure'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((self.root / 'state' / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text()
@@ -193,7 +199,13 @@ fi""",
             self.assertLess(calls.index(probe), calls.index(f'simctl ui {SIMULATOR_ID} appearance'))
             boot, ready = boots
             self.assertTrue(boot.startswith(f'simctl boot {SIMULATOR_ID} '))
-            self.assertIn('--disabledJob=com.apple.healthd', boot.split())
+            expected_jobs = (
+                'healthd', 'healthappd', 'healthrecordsd', 'fitnessintelligenced', 'fitnesscoachingd',
+                'finhealthd', 'apsd', 'icloudmailagent', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
+                'spotlightknowledged', 'spotlightknowledged.updater', 'knowledgeconstructiond',
+                'siriknowledged', 'triald', 'parsecd',
+            )
+            self.assertCountEqual(boot.split()[3:], [f'--disabledJob=com.apple.{job}' for job in expected_jobs])
             self.assertEqual(ready, f'simctl bootstatus {SIMULATOR_ID}')
         self.assertIn('deferring Maestro startup', result.stdout)
         self.assertEqual((self.root / 'state' / 'simulator-id').read_text().strip(), SIMULATOR_ID)
