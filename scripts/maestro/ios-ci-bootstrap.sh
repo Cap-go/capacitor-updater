@@ -35,11 +35,9 @@ DRIVER_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DRIVER_SECONDS:-300}"
 # shellcheck source=scripts/maestro/ios-driver-timeout.sh
 source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 
-# First-boot iOS simulator daemons that the Maestro flows never use. On the 3-core macOS runners
-# healthd, fitnessintelligenced, apsd, icloudmailagent and the photo/media/Siri/Spotlight indexers
-# kept the load above 300 for minutes after `simctl boot` and starved the boot, the driver and the
-# flows. Booting them out of launchd_sim once the simulator has booted also stops launchd
-# relaunching them. diagnosticd, nsurlsessiond, installd and the WebKit services are left alone.
+# On disposable live-update and edge runners, prevent unrelated first-boot indexing and
+# health services from competing with XCTest. Post-boot launchctl calls were
+# themselves starved. These exclusions apply only to this simulator boot.
 TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.healthd
   com.apple.healthappd
@@ -59,59 +57,44 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.triald
   com.apple.parsecd
 )
-DAEMON_BOOTOUT_TIMEOUT_SECONDS=15
 
-bootout_simulator_daemon() {
-  local simulator_id="$1"
-  local label="$2"
-  local error_log="$3"
-  local domain=""
-
-  # Newer runtimes run these daemons in the user/foreground domain and only warn for system/.
-  for domain in system user/foreground; do
-    if run_driver_with_timeout "$DAEMON_BOOTOUT_TIMEOUT_SECONDS" \
-      xcrun simctl spawn "$simulator_id" launchctl bootout "$domain/$label" >/dev/null 2>>"$error_log"; then
-      return 0
-    fi
-  done
-  return 1
-}
-
-trim_simulator_daemons() {
-  local simulator_id="$1"
-  local label=""
-  local booted_out=0
-  local started_at=$SECONDS
-  local error_log=""
-
-  error_log="$(mktemp "$STATE_DIR/daemon-bootout.XXXXXX")"
-  # One spawn at a time: parallel spawns queued behind each other on the loaded runner and added load.
-  for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
-    : >"$error_log"
-    if bootout_simulator_daemon "$simulator_id" "$label" "$error_log"; then
-      booted_out=$((booted_out + 1))
-    else
-      echo "[bootstrap] kept $label: $(grep -v 'rdar://' "$error_log" | tail -n 1 | cut -c1-160)"
-    fi
-  done
-  rm -f "$error_log"
-  echo "[bootstrap] booted out $booted_out/${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator daemons in $((SECONDS - started_at))s"
-}
-
-start_daemon_trim() {
-  local simulator_id="$1"
-
-  if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-0}" == "1" ]]; then
-    echo "[bootstrap] simulator daemons kept (CAPGO_MAESTRO_IOS_KEEP_DAEMONS=1)"
-    return 0
+boot_simulator() {
+  local simulator_id="$1" label
+  # Keep boot and both readiness probes under one supervisor. A completed
+  # bootstatus and a registered app alone do not prove UI services respond.
+  set -- "$simulator_id"
+  if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" == 0 ]]; then
+    for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
+      set -- "$@" "--disabledJob=$label"
+    done
+    echo "[bootstrap] excluding ${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator jobs at boot"
   fi
-  # Started once bootstatus returns: right after `simctl boot` launchd_sim does not take spawns yet,
-  # and the calls only queued up. It runs in the background so the boot stage never waits on it, and
-  # drops the inherited ERR trap so a daemon that cannot be booted out never fails the bootstrap.
-  (
-    trap - ERR
-    trim_simulator_daemons "$simulator_id"
-  ) &
+  run_driver_with_timeout "$BOOT_TIMEOUT_SECONDS" bash -ec '
+    booted_check=$1
+    shift
+    if (( $# == 1 )); then
+      xcrun simctl bootstatus "$1" -b >/dev/null
+    else
+      xcrun simctl boot "$@" || {
+        status=$?
+        bash "$booted_check" "$1" --allow-booting || exit "$status"
+        echo "[bootstrap] selected simulator booting or booted, keeping its current services" >&2
+      }
+      # Do not restart a stopped device without the exclusions.
+      xcrun simctl bootstatus "$1" >/dev/null
+    fi
+    if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
+      echo "[bootstrap] checking preference service after ${SECONDS}s"
+      xcrun simctl spawn "$1" defaults domains >/dev/null
+      echo "[bootstrap] checking UI appearance after ${SECONDS}s"
+      appearance=$(xcrun simctl ui "$1" appearance)
+      case "$appearance" in
+        light|dark) echo "$appearance" ;;
+        *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
+      esac
+      echo "[bootstrap] simulator UI responded after ${SECONDS}s"
+    fi
+  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
 }
 
 stage_started() {
@@ -131,13 +114,14 @@ run_bootstrap() {
 
   # A background writer must not race the runner's step-file processing.
   unset GITHUB_PATH GITHUB_ENV
-  trap 'echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"' ERR
+  # System Bash can skip ERR when a subshell function fails.
+  trap 'if (( $? != 0 )); then echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"; fi' EXIT
 
   # Every maestro run lists physical iOS devices through devicectl (CoreDevice) before it picks the
   # simulator, and CI spent 45-54s in that phase. Start CoreDevice now, while the simulator is picked
   # and boots, and log how long that first call takes.
   (
-    trap - ERR
+    trap - EXIT
     set +e
     started_at="$SECONDS"
     run_driver_with_timeout 120 xcrun devicectl list devices >/dev/null 2>&1
@@ -154,9 +138,7 @@ run_bootstrap() {
   stage_done
 
   stage_started "simulator boot"
-  # bootstatus -b also starts a stopped device under the same deadline.
-  run_driver_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
-  start_daemon_trim "$simulator_id"
+  boot_simulator "$simulator_id"
   # Diagnostic: what keeps the runner busy right after the boot (load averages of 300-500 were logged).
   echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg)"
   ps -Ao pcpu=,comm= | sort -rn | head -8 | sed 's/^/[bootstrap] top: /' || true
