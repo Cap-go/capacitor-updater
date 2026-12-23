@@ -539,7 +539,7 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
-       * Since 8.55.0, `cap sync` compiles native gesture code (iOS and Android) only when this option,
+       * Since 8.54.12, `cap sync` compiles native gesture code (iOS and Android) only when this option,
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} or
        * {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true`, or when
        * {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is `false`. Production builds therefore ship no
@@ -554,7 +554,7 @@ declare module '@capacitor/cli' {
       /**
        * Controls whether `cap sync` excludes native gesture code from iOS and Android.
        *
-       * Since 8.55.0 gesture code is excluded unless shakeMenu, allowShakeChannelSelector or allowPreview is
+       * Since 8.54.12 gesture code is excluded unless shakeMenu, allowShakeChannelSelector or allowPreview is
        * enabled. Set this to `false` to keep it compiled for the runtime setters
        * ({@link CapacitorUpdaterPlugin.setShakeMenu}, {@link CapacitorUpdaterPlugin.setShakeChannelSelector})
        * without enabling a gesture at launch. Capacitor 5 keeps gesture code compiled because its CLI skips
@@ -1800,7 +1800,7 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
-   * Since 8.55.0 native gesture code is compiled only when `shakeMenu`, `allowShakeChannelSelector` or
+   * Since 8.54.12 native gesture code is compiled only when `shakeMenu`, `allowShakeChannelSelector` or
    * `allowPreview` is `true` (or `stripShakeMenu` is `false`) in `capacitor.config` at `cap sync`.
    * Otherwise `enabled: true` rejects with a message asking for that config change, and `enabled: false` is a no-op.
    *
@@ -1838,7 +1838,7 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
-   * Since 8.55.0 this needs native gesture code compiled in at `cap sync`: set `allowShakeChannelSelector: true`
+   * Since 8.54.12 this needs native gesture code compiled in at `cap sync`: set `allowShakeChannelSelector: true`
    * (or `stripShakeMenu: false`) in `capacitor.config`. Otherwise `enabled: true` rejects with that instruction.
    *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.

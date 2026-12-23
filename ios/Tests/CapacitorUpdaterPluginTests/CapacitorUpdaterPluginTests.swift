@@ -4688,7 +4688,15 @@ class CapacitorUpdaterTests: XCTestCase {
 
     // Stand-in for Capacitor's WebViewDelegationHandler: the plugin matches it by class name,
     // so the tests do not depend on that class being public (it is internal on Capacitor 5).
-    private final class FakeCapacitorDelegationHandler: NSObject, WKNavigationDelegate {}
+    private final class FakeCapacitorDelegationHandler: NSObject, WKNavigationDelegate {
+        func webView(
+            _: WKWebView,
+            decidePolicyFor _: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            decisionHandler(.cancel)
+        }
+    }
 
     private final class RecordingDelegationHandler: NSObject, WKNavigationDelegate {
         var didCommitCount = 0
