@@ -310,6 +310,18 @@ sleep() { :; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.results / 'fake-capgo-server-ios.log').read_text(), 'server event\n')
 
+    def test_edge_launch_waits_for_bootstrap_and_propagates_timeout(self):
+        for boot, expected in [(1, 1), (0, 124)]:
+            result = self.run_shell(
+                FLOW_FIXTURE + runner_function('launch_example_app') + r'''
+await_ios_bootstrap_driver() { return "$TEST_END"; }
+xcrun() { echo unbounded >&2; }
+run_with_timeout() { echo "$*" >&2; return 124; }
+launch_example_app
+''', ending=str(boot))
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(result.stderr.strip(), '' if boot else '90 xcrun simctl launch fake-device fake-app')
+
     def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):
         result = self.run_shell(
             FLOW_FIXTURE + runner_function('reset_ios_maestro_driver')

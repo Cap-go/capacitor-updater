@@ -721,7 +721,11 @@ launch_example_app() {
   # starting, the app's update check and stats reached the fake server about a minute late, the
   # plugin reported timeout_error, and edge-kill-download never saw the bundle download start.
   await_ios_bootstrap_driver || return 1
-  xcrun simctl launch "$SIMULATOR_ID" "$APP_ID" >/dev/null
+  # A blocked launch can otherwise consume the entire recovery window.
+  local started_at=$SECONDS
+  echo "Launching $APP_ID on $SIMULATOR_ID"
+  run_with_timeout 90 xcrun simctl launch "$SIMULATOR_ID" "$APP_ID" >/dev/null || return $?
+  echo "Launched $APP_ID in $((SECONDS - started_at))s"
 }
 
 # Simulator apps are host processes under the device's data directory.
