@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import process from 'node:process';
 
 const flowDir = new URL('../../.maestro/ios/', import.meta.url);
 const [, deferred] = Bun.YAML.parse(await readFile(new URL('live-update-deferred.yaml', flowDir), 'utf8'));
@@ -53,8 +56,8 @@ const coldLaunch = recovery.findIndex((step) => step.runFlow?.file === '../helpe
 const relaunch = recovery.findIndex((step) => step.launchApp?.arguments?.isE2E);
 assert.ok(coldLaunch >= 0 && relaunch > coldLaunch, 'The conditional launch must precede activation');
 assert.equal(recovery[coldLaunch].runFlow.when.true, '${EDGE_CASE_ID != "edge-kill-download"}');
-assert.equal(recovery[relaunch - 2]?.pressKey, 'Home');
-const resume = recovery[relaunch - 1]?.runFlow;
+assert.equal(recovery[relaunch - 3]?.pressKey, 'Home');
+const resume = recovery[relaunch - 2]?.runFlow;
 assert.equal(resume?.when?.true, '${EDGE_CASE_ID == "edge-kill-download"}');
 assert.deepEqual(
   resume.commands,
@@ -70,14 +73,79 @@ assert.match(runner, /edge-case-recover-deferred\.yaml[^|]+"EDGE_CASE_ID=\$edge_
 const killRecovery = runner.split('if [[ "$edge_case_id" == "edge-kill-download" ]]; then')[1]?.split('  else')[0];
 assert.ok(killRecovery, 'The runner must handle kill-download before Maestro starts');
 assert.match(killRecovery, /downloads\.aborted >= 1.*bundle none.*launch_example_app/s);
+assert.equal(recovery[coldLaunch - 1]?.runScript, 'edge-case-mark-launch.js');
+assert.equal(recovery[coldLaunch + 2]?.runFlow?.env?.CAPGO_MAESTRO_SUMMARY_WAIT_MS, '${output.remainingSummaryMs}');
 assert.deepEqual(recovery[coldLaunch + 1]?.runScript, {
-  file: 'edge-case-wait-recovery.js',
-  env: { RECOVERY_WAIT: 'waitForCleanBundle', HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
+  file: 'edge-case-wait-launch.js',
+  env: {
+    WAIT_STAGE: '${EDGE_CASE_ID == "edge-kill-download" ? "resumed" : "queued"}',
+    SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}',
+    HOST_SERVER_URL: '${HOST_SERVER_URL}',
+    SCENARIO_ID: '${SCENARIO_ID}',
+  },
 });
 assert.equal(recovery[coldLaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${DOWNLOADED_PATTERN}');
+assert.equal(recovery[relaunch - 1]?.runScript, 'edge-case-mark-launch.js');
 assert.deepEqual(recovery[relaunch + 1]?.runScript, {
-  file: 'edge-case-wait-recovery.js',
-  env: { RECOVERY_WAIT: 'waitForAppliedBundle', HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
+  file: 'edge-case-wait-launch.js',
+  env: {
+    WAIT_STAGE: 'applied',
+    HOST_SERVER_URL: '${HOST_SERVER_URL}',
+    SCENARIO_ID: '${SCENARIO_ID}',
+    SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}',
+  },
 });
 assert.equal(recovery[relaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${APPLIED_PATTERN}');
-console.log('Deferred flow checks passed, including original, queued and active recovery states.');
+assert.equal(recovery[relaunch + 2]?.runFlow?.env?.CAPGO_MAESTRO_SUMMARY_WAIT_MS, '${output.remainingSummaryMs}');
+// Each case gets fresh Maestro globals and its own module cache.
+const fixture = fileURLToPath(new URL('test-applied-wait.mjs', import.meta.url));
+// Budget, first fresh launch poll, first matching version poll, expected elapsed time.
+for (const args of [
+  ['180000', '2', 'Infinity', '10000', 'smoke'],
+  ['180000', 'Infinity', '1', '30000', 'smoke'],
+  ['120000', '2', '1', '10000'],
+  ['120000', '1', '2', '10000'],
+  ['120000', 'Infinity', '1', '30000'],
+  ['8000', 'Infinity', '1', '0'],
+  ['120000', '2', '1', '10000', 'queued'],
+  ['120000', '1', '2', '10000', 'queued'],
+  ['120000', 'Infinity', '1', '30000', 'queued'],
+  ['120000', 'Infinity', '1', '5000', 'resumed'],
+  ['120000', 'Infinity', 'Infinity', '5000', 'resumed'],
+]) {
+  execFileSync(process.execPath, [fixture, ...args], { timeout: 5000 });
+}
+
+for (const file of [
+  'assert-live-update-summary.yaml',
+  '../example-app-api-smoke-sequence-manual-zip-ios.yaml',
+  '../example-app-api-smoke-no-persist-ios.yaml',
+  '../example-app-api-smoke-sequence-config-guards-ios.yaml',
+]) {
+  const [, steps] = Bun.YAML.parse(await readFile(new URL(file, flowDir), 'utf8'));
+  const index = steps.findIndex((step) => step === 'launchApp' || step.launchApp);
+  const smoke = file.startsWith('../');
+  const prefix = smoke ? 'ios/' : '';
+  assert.equal(steps[index - 1].runScript, prefix + 'edge-case-mark-launch.js');
+  const hint = steps[index + 1].runScript;
+  assert.equal(hint.file, prefix + 'edge-case-wait-launch.js');
+  assert.equal(hint.env.WAIT_STAGE, smoke ? 'smoke' : 'applied');
+  assert.equal(hint.env.SUMMARY_BUDGET, smoke ? '180000' : '120000');
+  assert.deepEqual(steps[index + 2].extendedWaitUntil, {
+    visible: smoke ? '@capgo/capacitor-updater' : '${SUMMARY_PATTERN}',
+    timeout: '${output.remainingSummaryMs}',
+  });
+}
+
+const [, direct] = Bun.YAML.parse(await readFile(new URL('edge-case-recover-direct.yaml', flowDir), 'utf8'));
+const launch = direct.findIndex((step) => step.runFlow === '../helpers/cold-launch-app.yaml');
+assert.equal(direct[launch - 1]?.runScript, 'edge-case-mark-launch.js');
+const readiness = direct[launch + 1]?.runScript;
+assert.equal(readiness?.file, 'edge-case-wait-launch.js');
+assert.equal(readiness.env.WAIT_STAGE, 'applied');
+assert.equal(readiness.env.SUMMARY_BUDGET, '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 180000}');
+assert.deepEqual(direct[launch + 2]?.extendedWaitUntil, {
+  visible: '${APPLIED_PATTERN}|${DOWNLOADED_PATTERN}',
+  timeout: '${output.remainingSummaryMs}',
+});
+console.log('Deferred and direct recovery flow checks passed.');

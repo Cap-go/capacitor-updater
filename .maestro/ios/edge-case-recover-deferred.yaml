@@ -11,23 +11,26 @@ appId: app.capgo.updater
     env:
       HOST_SERVER_URL: '${HOST_SERVER_URL}'
       SCENARIO_ID: '${SCENARIO_ID}'
+- runScript: edge-case-mark-launch.js
 # For kill-download the runner already relaunched on a clean connection after
 # confirming the disconnect. Keep that process alive to verify its queued bundle.
 - runFlow:
     when:
       true: '${EDGE_CASE_ID != "edge-kill-download"}'
     file: ../helpers/cold-launch-app.yaml
-# Give the cold launch a chance to reach the server before XCTest queries the app.
+# A served ZIP alone does not mean the recovery WebView is ready for XCTest.
 - runScript:
-    file: edge-case-wait-recovery.js
+    file: edge-case-wait-launch.js
     env:
-      RECOVERY_WAIT: waitForCleanBundle
+      WAIT_STAGE: '${EDGE_CASE_ID == "edge-kill-download" ? "resumed" : "queued"}'
+      SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
       HOST_SERVER_URL: '${HOST_SERVER_URL}'
       SCENARIO_ID: '${SCENARIO_ID}'
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:
       SUMMARY_PATTERN: '${DOWNLOADED_PATTERN}'
+      CAPGO_MAESTRO_SUMMARY_WAIT_MS: '${output.remainingSummaryMs}'
 # Home starts activation. After a killed transfer, let the recovered process
 # acknowledge the update before the cold launch checks persistence.
 - pressKey: Home
@@ -40,17 +43,21 @@ appId: app.capgo.updater
       - extendedWaitUntil:
           visible: '${APPLIED_PATTERN}'
           timeout: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
+# The previous process may already have acknowledged this same release.
+- runScript: edge-case-mark-launch.js
 - launchApp:
     arguments:
       isE2E: true
-# Let the relaunched app check in before XCTest reads its hierarchy.
+# Let the new WebView acknowledge the installed release before polling its hierarchy.
 - runScript:
-    file: edge-case-wait-recovery.js
+    file: edge-case-wait-launch.js
     env:
-      RECOVERY_WAIT: waitForAppliedBundle
+      WAIT_STAGE: applied
       HOST_SERVER_URL: '${HOST_SERVER_URL}'
       SCENARIO_ID: '${SCENARIO_ID}'
+      SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:
       SUMMARY_PATTERN: '${APPLIED_PATTERN}'
+      CAPGO_MAESTRO_SUMMARY_WAIT_MS: '${output.remainingSummaryMs}'

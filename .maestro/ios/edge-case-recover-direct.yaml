@@ -12,13 +12,20 @@ appId: app.capgo.updater
       HOST_SERVER_URL: '${HOST_SERVER_URL}'
       SCENARIO_ID: '${SCENARIO_ID}'
 # Recovery can install immediately or queue the release if the launch splash deadline expires.
+- runScript: edge-case-mark-launch.js
 - runFlow: ../helpers/cold-launch-app.yaml
-# Wait for the launch transition before XCTest queries the app hierarchy.
-- waitForAnimationToEnd:
-    timeout: 5000
+# Avoid hierarchy snapshots during direct activation. Queued updates still
+# reach the UI assertion after the bounded host wait.
+- runScript:
+    file: edge-case-wait-launch.js
+    env:
+      WAIT_STAGE: applied
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
+      SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 180000}'
 - extendedWaitUntil:
     visible: '${APPLIED_PATTERN}|${DOWNLOADED_PATTERN}'
-    timeout: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 180000}'
+    timeout: '${output.remainingSummaryMs}'
 - runFlow:
     when:
       visible: '${DOWNLOADED_PATTERN}'
