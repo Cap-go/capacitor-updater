@@ -405,23 +405,26 @@ regex_escape_for_maestro() { echo pattern; }
 CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
 IOS_MAESTRO_BIN_DIR=/private-bin
 IOS_LIVE_DRIVER_READY=0
+terminate_maestro_xcodebuild() { echo reset; }
 unset SECONDS
 SECONDS=0
 run_ios_driver_startup() {
   echo "driver $1"
   if [[ "$TEST_END" == fail ]]; then return 7; fi
-  if [[ "$TEST_END" == expire ]]; then SECONDS=10; else SECONDS=3; fi
+  if [[ "$TEST_END" == expire ]]; then SECONDS=10; else SECONDS=$((SECONDS + 3)); fi
 }
 run_with_timeout() { echo "recovery $1"; }
 run_edge_case_once edge-direct-network-drop || exit $?
+run_edge_case_once edge-direct-network-drop || exit $?
 echo "original $MAESTRO_TIMEOUT_SECONDS"
 ''')
-        for ending, status, expected in [('pass', 0, ['driver 10', 'launch', 'recovery 7', 'original 10']),
+        for ending, status, expected in [('pass', 0, ['driver 10', 'launch', 'recovery 7',
+                                                     'reset', 'driver 10', 'launch', 'recovery 7', 'original 10']),
                                          ('fail', 7, ['driver 10']), ('expire', 124, ['driver 10'])]:
             result = self.run_shell(script, ending=ending)
             self.assertEqual(result.returncode, status, result.stderr)
             events = [line for line in result.stdout.splitlines()
-                      if line.startswith(('driver ', 'launch', 'recovery ', 'original '))]
+                      if line.startswith(('reset', 'driver ', 'launch', 'recovery ', 'original '))]
             self.assertEqual(events, expected)
 
     def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):

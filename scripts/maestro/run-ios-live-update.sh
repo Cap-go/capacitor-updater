@@ -806,11 +806,16 @@ run_edge_case_once() {
   control_server reset "$app_scenario" || return 1
   apply_edge_case_fault "$edge_case_id" "$app_scenario" || return 1
   reinstall_example_app || return 1
+  # Replace a used session before the first launch. Resetting after the
+  # kill-download relaunch can crash the app during recovery.
+  if [[ "$IOS_DRIVER_USED_BY_FLOW" == 1 ]]; then
+    reset_ios_maestro_driver || return 1
+  fi
   # Registration and UI queries can succeed while the first foreground launch
   # still stalls. Start the actual recovery XCTest session first and charge
   # its startup to this edge flow only.
   local recovery_timeout="$MAESTRO_TIMEOUT_SECONDS"
-  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_DRIVER_USED_BY_FLOW" == 0 && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
     await_ios_bootstrap_driver || return 1
     local driver_start=$SECONDS
     start_live_driver "$recovery_timeout" || return $?
@@ -863,12 +868,6 @@ run_edge_case_once() {
     "Notify app ready: ok ($first_release)" \
     "$ASSERT_SOURCE_DOWNLOADED" \
     "Current bundle version: $first_release")"
-
-  # Keep the prewarmed driver for its first flow. Resetting after kill-download's relaunch
-  # can crash the app mid-recovery, even if a previous flow used the driver.
-  if [[ "$edge_case_id" != "edge-kill-download" && "$IOS_DRIVER_USED_BY_FLOW" == "1" ]]; then
-    reset_ios_maestro_driver
-  fi
 
   local downloaded_pattern=""
   downloaded_pattern="$(edge_summary_pattern \
