@@ -3,7 +3,7 @@
 # Ordinary calls run in a subshell. During startup the parent needs the
 # supervisor PID itself so it can forward a signal before EXIT cleanup.
 run_with_timeout() (
-  exec_ios_supervisor "$@"
+  exec_ios_supervisor "$1" command "${@:2}"
 )
 
 run_ios_driver_startup() {
@@ -18,7 +18,7 @@ run_ios_driver_startup() {
   trap 'cancel_ios_startup 130' INT
   trap 'cancel_ios_startup 143' TERM
   trap 'cancel_ios_startup 129' HUP
-  exec_ios_supervisor "$startup_seconds" "$@" &
+  exec_ios_supervisor "$startup_seconds" startup "$@" &
   supervisor=$!
   if (( cancelled )); then cancel_ios_startup "$cancelled"; fi
   wait "$supervisor" || status=$?
@@ -62,7 +62,8 @@ for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(sig, cancel)
 
 # A stalled simulator launch must not outlive its helper and race EXIT cleanup.
-process = subprocess.Popen(sys.argv[2:], start_new_session=True)
+startup = sys.argv[2] == "startup"
+process = subprocess.Popen(sys.argv[3:], start_new_session=True)
 deadline = time.monotonic() + int(sys.argv[1])
 while not cancelled:
     remaining = deadline - time.monotonic()
@@ -76,7 +77,9 @@ while not cancelled:
 
 # Preserve the original outcome before cleanup can change the child's status.
 status = process.returncode
-if cancelled or status is None or status < 0:
+# XCTest runs in the simulator. No host-side launch helper should survive
+# startup, even when the status endpoint answered ahead of the launch client.
+if startup or cancelled or status is None or status < 0:
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -85,7 +88,7 @@ if cancelled or status is None or status < 0:
 if cancelled:
     sys.exit(128 + cancelled)
 if status is None:
-    print(f"Timed out after {sys.argv[1]}s: {sys.argv[2]}", file=sys.stderr)
+    print(f"Timed out after {sys.argv[1]}s: {sys.argv[3]}", file=sys.stderr)
     sys.exit(124)
 sys.exit(128 - status if status < 0 else status)
 PY

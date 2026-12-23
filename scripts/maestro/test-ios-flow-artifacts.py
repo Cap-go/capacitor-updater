@@ -128,6 +128,7 @@ case "$2" in
         until grep -Fq 'http://127.0.0.1:7001/status' "$HOME/calls"; do sleep 0.05; done
         exit 7 ;;
       blocked)
+        (sleep 2; echo leaked-launch-child) &
         echo "$$" > "$HOME/client-pid"
         echo "$4: 123" >> "$HOME/started"
         exec sleep 30 ;;
@@ -165,7 +166,9 @@ esac''',
             calls.write_text('')
             for marker in ('registered', 'denied', 'started'):
                 (self.root / marker).unlink(missing_ok=True)
-            result = subprocess.run(['bash', str(script), 'selected', str(work), str(prepared)],
+            supervisor = script.with_name('ios-driver-timeout.sh')
+            command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=5000; run_ios_driver_startup 5 bash "$2" selected "$3" "$4"'
+            result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
                                          'FREE': free, 'LAUNCH': launch},
                                     capture_output=True, text=True, timeout=5)
@@ -182,6 +185,7 @@ esac''',
                              2 if launch == 'delayed' else 1)
             if launch == 'blocked':
                 self.assertIn('Maestro responded before simctl launch returned', result.stdout)
+                self.assertNotIn('leaked-launch-child', result.stdout)
                 self.assertGreaterEqual(log.count('http://127.0.0.1:7001/status'), 2)
                 client_pid = int((self.root / 'client-pid').read_text())
                 with self.assertRaises(ProcessLookupError):
