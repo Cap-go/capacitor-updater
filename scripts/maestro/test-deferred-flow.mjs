@@ -101,6 +101,8 @@ assert.equal(recovery[relaunch + 2]?.runFlow?.env?.CAPGO_MAESTRO_SUMMARY_WAIT_MS
 const fixture = fileURLToPath(new URL('test-applied-wait.mjs', import.meta.url));
 // Budget, first fresh launch poll, first matching version poll, expected elapsed time.
 for (const args of [
+  ['180000', '2', 'Infinity', '10000', 'smoke'],
+  ['180000', 'Infinity', '1', '30000', 'smoke'],
   ['120000', '2', '1', '10000'],
   ['120000', '1', '2', '10000'],
   ['120000', 'Infinity', '1', '30000'],
@@ -112,6 +114,27 @@ for (const args of [
   ['120000', 'Infinity', 'Infinity', '5000', 'resumed'],
 ]) {
   execFileSync(process.execPath, [fixture, ...args], { timeout: 5000 });
+}
+
+for (const file of [
+  'assert-live-update-summary.yaml',
+  '../example-app-api-smoke-sequence-manual-zip-ios.yaml',
+  '../example-app-api-smoke-no-persist-ios.yaml',
+  '../example-app-api-smoke-sequence-config-guards-ios.yaml',
+]) {
+  const [, steps] = Bun.YAML.parse(await readFile(new URL(file, flowDir), 'utf8'));
+  const index = steps.findIndex((step) => step === 'launchApp' || step.launchApp);
+  const smoke = file.startsWith('../');
+  const prefix = smoke ? 'ios/' : '';
+  assert.equal(steps[index - 1].runScript, prefix + 'edge-case-mark-launch.js');
+  const hint = steps[index + 1].runScript;
+  assert.equal(hint.file, prefix + 'edge-case-wait-launch.js');
+  assert.equal(hint.env.WAIT_STAGE, smoke ? 'smoke' : 'applied');
+  assert.equal(hint.env.SUMMARY_BUDGET, smoke ? '180000' : '120000');
+  assert.deepEqual(steps[index + 2].extendedWaitUntil, {
+    visible: smoke ? '@capgo/capacitor-updater' : '${SUMMARY_PATTERN}',
+    timeout: '${output.remainingSummaryMs}',
+  });
 }
 
 const [, direct] = Bun.YAML.parse(await readFile(new URL('edge-case-recover-direct.yaml', flowDir), 'utf8'));

@@ -362,13 +362,17 @@ async function handleControlState(requestUrl) {
   const waitForDownload = requestUrl.searchParams.get('waitForCleanBundle') === '1';
   const readyAfterMs = Number(requestUrl.searchParams.get('readyAfterMs'));
   const waitForApplied = requestUrl.searchParams.get('waitForAppliedBundle') === '1';
-  if (waitForDownload || waitForApplied) {
+  const waitForLaunch = requestUrl.searchParams.get('waitForLaunch') === '1';
+  if (waitForDownload || waitForApplied || waitForLaunch) {
     const version = getActiveReleaseForScenario(scenario).version;
     const deadline = Math.min(Date.now() + 5000, Number(requestUrl.searchParams.get('deadlineMs') ?? Infinity));
     while (Date.now() < deadline) {
-      const ready = waitForApplied
-        ? debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs
-        : debugState.bundleDownloads.served > 0 && (!readyAfterMs || debugState.latestReadyLaunchMs > readyAfterMs);
+      let ready = debugState.latestReadyLaunchMs > readyAfterMs;
+      if (waitForApplied) {
+        ready = debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs;
+      } else if (waitForDownload) {
+        ready = debugState.bundleDownloads.served > 0 && (!readyAfterMs || ready);
+      }
       if (ready) break;
       await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
     }

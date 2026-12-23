@@ -1,12 +1,20 @@
 appId: app.capgo.updater
 ---
 - stopApp
+- runScript: ios/edge-case-mark-launch.js
 - launchApp:
     arguments:
       isE2E: true
+- runScript:
+    file: ios/edge-case-wait-launch.js
+    env:
+      WAIT_STAGE: smoke
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
+      SUMMARY_BUDGET: '180000'
 - extendedWaitUntil:
     visible: '@capgo/capacitor-updater'
-    timeout: 180000
+    timeout: '${output.remainingSummaryMs}'
 - assertVisible: '@capgo/capacitor-updater'
 - extendedWaitUntil:
     visible: '.*Harness: ready.*'

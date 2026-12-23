@@ -1,8 +1,16 @@
 appId: app.capgo.updater
 ---
+- runScript: edge-case-mark-launch.js
 - launchApp
 # The pinned summary must contain every expected field in the same ready state.
+- runScript:
+    file: edge-case-wait-launch.js
+    env:
+      WAIT_STAGE: applied
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
+      SUMMARY_BUDGET: '120000'
 - extendedWaitUntil:
     visible: '${SUMMARY_PATTERN}'
-    timeout: 120000
+    timeout: '${output.remainingSummaryMs}'
 - assertVisible: '@capgo/capacitor-updater'

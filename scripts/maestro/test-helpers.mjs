@@ -143,6 +143,14 @@ try {
     'edge-deferred-v1',
     'A delayed builtin event must not erase readiness',
   );
+  const smokePath = '/api/control/state?scenario=edge-deferred&waitForLaunch=1&readyAfterMs=300';
+  const smokeState = request(smokePath).then((r) => r.json());
+  const smokeSignal = AbortSignal.timeout(2000);
+  while (!logs.includes(smokePath)) {
+    await once(server.stdout, 'data', { signal: smokeSignal });
+  }
+  await reportLaunch('1.0', 400);
+  assert.equal((await smokeState).debug.latestReadyLaunchMs, 400, 'A fresh builtin launch releases smoke');
   const manifestUpdate = await (
     await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
   ).json();

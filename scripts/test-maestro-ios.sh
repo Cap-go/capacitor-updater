@@ -417,6 +417,7 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
     -p ios \
     --device "$SIMULATOR_ID" \
     --no-reinstall-driver \
+    -e "HOST_SERVER_URL=$HOST_SERVER_URL" -e "SCENARIO_ID=$SCENARIO_ID" \
     "$FLOW_PATH" \
     --format junit \
     --output "$RESULTS_DIR/junit.xml" \

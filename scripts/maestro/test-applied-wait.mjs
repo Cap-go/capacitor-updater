@@ -3,7 +3,8 @@ import process from 'node:process';
 
 const [budget, readyOn, versionOn, expectedWait] = process.argv.slice(2).map(Number);
 globalThis.WAIT_STAGE = process.argv[6] ?? 'applied';
-const query = globalThis.WAIT_STAGE === 'applied' ? 'waitForAppliedBundle' : 'waitForCleanBundle';
+let query = globalThis.WAIT_STAGE === 'applied' ? 'waitForAppliedBundle' : 'waitForCleanBundle';
+if (globalThis.WAIT_STAGE === 'smoke') query = 'waitForLaunch';
 const after = globalThis.WAIT_STAGE === 'resumed' ? 0 : 100;
 let elapsed = 100;
 globalThis.HOST_SERVER_URL = 'http://localhost';

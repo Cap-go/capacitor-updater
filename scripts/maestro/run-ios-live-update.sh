@@ -607,6 +607,8 @@ run_core_assert() {
   run_flow \
     "$label" \
     "$ROOT_DIR/.maestro/ios/assert-live-update-summary.yaml" \
+    "HOST_SERVER_URL=$HOST_SERVER_URL" \
+    "SCENARIO_ID=$scenario_id" \
     "SUMMARY_PATTERN=$summary_pattern"
 }
 
