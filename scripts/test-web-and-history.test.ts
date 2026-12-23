@@ -377,8 +377,26 @@ async function withWebViewStatsHarness(
   }
 }
 
+// Module instances from earlier tests keep native-subscribe retry timers running (up to 2 s). If one
+// fires while a later test has swapped in a queued setTimeout, its follow-up retry lands in that test's
+// queue and the test runs the wrong callback. Cancel every real timer when its test ends.
+const realSetTimeout = globalThis.setTimeout;
+const liveTimers = new Set<ReturnType<typeof setTimeout>>();
+globalThis.setTimeout = ((handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+  const id = realSetTimeout(() => {
+    liveTimers.delete(id);
+    handler(...args);
+  }, ms);
+  liveTimers.add(id);
+  return id;
+}) as typeof setTimeout;
+
 afterEach(() => {
   restoreGlobals();
+  for (const id of liveTimers) {
+    clearTimeout(id);
+  }
+  liveTimers.clear();
 });
 
 describe('src/history.ts', () => {
