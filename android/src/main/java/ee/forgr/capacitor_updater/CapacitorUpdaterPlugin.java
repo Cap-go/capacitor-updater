@@ -5338,7 +5338,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private BundleInfo resolvePreviewFallbackBundle(final String reason) {
         final BundleInfo fallback = this.implementation.getPreviewFallbackBundle();
-        if (fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback)) {
+        if (
+            fallback != null &&
+            !fallback.isErrorStatus() &&
+            this.implementation.canSet(fallback) &&
+            (fallback.isBuiltin() || this.implementation.meetsBuiltinMinimum(fallback))
+        ) {
             return fallback;
         }
 
@@ -8030,6 +8035,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             final BundleInfo current = this.implementation.getCurrentBundle();
             final BundleInfo next = this.implementation.getNextBundle();
+            if (this.implementation.discardNextBelowMinimum(next)) {
+                return null;
+            }
             if (next == null || next.isErrorStatus() || next.getId().equals(current.getId()) || next.getId().equals(excludedBundleId)) {
                 return null;
             }

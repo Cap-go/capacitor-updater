@@ -8,30 +8,10 @@ import Foundation
 import CryptoKit
 
 public struct CryptoCipher {
-    private static var logger: Logger?
-    private static let fallbackLogger = Logger(
-        withTag: "CryptoCipher",
-        options: Logger.Options(level: .silent)
-    )
+    private static var logger: Logger!
 
     public static func setLogger(_ logger: Logger) {
         self.logger = logger
-    }
-
-    private static func resolvedLogger() -> Logger {
-        logger ?? fallbackLogger
-    }
-
-    private static func logInfo(_ message: String) {
-        logger?.info(message)
-    }
-
-    private static func logError(_ message: String) {
-        logger?.error(message)
-    }
-
-    private static func logDebug(_ message: String) {
-        logger?.debug(message)
     }
 
     private static func hexStringToData(_ hex: String) -> Data? {
@@ -53,7 +33,7 @@ public struct CryptoCipher {
 
     public static func decryptChecksum(checksum: String, publicKey: String) throws -> String {
         if publicKey.isEmpty {
-            logInfo("No encryption set (public key) ignored")
+            logger.info("No encryption set (public key) ignored")
             return checksum
         }
         do {
@@ -64,8 +44,8 @@ public struct CryptoCipher {
             if isHexString(checksum) {
                 // Hex encoded (new format from CLI for plugin versions >= 5.30.0, 6.30.0, 7.30.0)
                 guard let hexData = hexStringToData(checksum) else {
-                    logError("Cannot decode checksum as hex")
-                    logDebug("Checksum value: \(checksum)")
+                    logger.error("Cannot decode checksum as hex")
+                    logger.debug("Checksum value: \(checksum)")
                     throw CustomError.cannotDecode
                 }
                 checksumBytes = hexData
@@ -74,18 +54,18 @@ public struct CryptoCipher {
                 // TODO: remove backwards compatibility
                 // Base64 encoded (old format for backwards compatibility)
                 guard let base64Data = Data(base64Encoded: checksum) else {
-                    logError("Cannot decode checksum as base64")
-                    logDebug("Checksum value: \(checksum)")
+                    logger.error("Cannot decode checksum as base64")
+                    logger.debug("Checksum value: \(checksum)")
                     throw CustomError.cannotDecode
                 }
                 checksumBytes = base64Data
                 detectedFormat = "base64"
             }
             // swiftlint:disable:next line_length
-            logDebug("Received checksum format: \(detectedFormat) (length: \(checksum.count) chars, \(checksumBytes.count) bytes)")
+            logger.debug("Received checksum format: \(detectedFormat) (length: \(checksum.count) chars, \(checksumBytes.count) bytes)")
 
             if checksumBytes.isEmpty {
-                logError("Decoded checksum is empty")
+                logger.error("Decoded checksum is empty")
                 throw CustomError.cannotDecode
             }
 
@@ -93,17 +73,17 @@ public struct CryptoCipher {
             // If the checksum is not 256 bytes, the bundle was not encrypted properly
             if checksumBytes.count != 256 {
                 // swiftlint:disable:next line_length
-                logError("Checksum is not RSA encrypted (size: \(checksumBytes.count) bytes, expected 256 for RSA-2048). Bundle must be uploaded with encryption when public key is configured.")
+                logger.error("Checksum is not RSA encrypted (size: \(checksumBytes.count) bytes, expected 256 for RSA-2048). Bundle must be uploaded with encryption when public key is configured.")
                 throw CustomError.cannotDecode
             }
 
             guard let rsaPublicKey = RSAPublicKey.load(rsaPublicKey: publicKey) else {
-                logError("The public key is not a valid RSA Public key")
+                logger.error("The public key is not a valid RSA Public key")
                 throw CustomError.cannotDecode
             }
 
             guard let decryptedChecksum = rsaPublicKey.decrypt(data: checksumBytes) else {
-                logError("decryptChecksum fail")
+                logger.error("decryptChecksum fail")
                 throw NSError(domain: "Failed to decrypt session key data", code: 2, userInfo: nil)
             }
 
@@ -116,18 +96,18 @@ public struct CryptoCipher {
                 detectedAlgorithm = "SHA-256"
             } else if decryptedChecksum.count == 4 {
                 detectedAlgorithm = "CRC32 (deprecated)"
-                logError("CRC32 checksum detected - deprecated algorithm")
+                logger.error("CRC32 checksum detected - deprecated algorithm")
             } else {
                 detectedAlgorithm = "unknown (\(decryptedChecksum.count) bytes)"
-                logError("Unknown checksum algorithm detected")
-                logDebug("Byte count: \(decryptedChecksum.count), Expected: 32 (SHA-256)")
+                logger.error("Unknown checksum algorithm detected")
+                logger.debug("Byte count: \(decryptedChecksum.count), Expected: 32 (SHA-256)")
             }
             // swiftlint:disable:next line_length
-            logDebug("Decrypted checksum: \(detectedAlgorithm) hex format (length: \(result.count) chars, \(decryptedChecksum.count) bytes)")
+            logger.debug("Decrypted checksum: \(detectedAlgorithm) hex format (length: \(result.count) chars, \(decryptedChecksum.count) bytes)")
             return result
         } catch {
-            logError("Checksum decryption failed")
-            logDebug("Error: \(error.localizedDescription)")
+            logger.error("Checksum decryption failed")
+            logger.debug("Error: \(error.localizedDescription)")
             throw CustomError.cannotDecode
         }
     }
@@ -152,12 +132,12 @@ public struct CryptoCipher {
     /// Log checksum info and warn if deprecated algorithm detected.
     public static func logChecksumInfo(label: String, hexChecksum: String) {
         let algorithm = detectChecksumAlgorithm(hexChecksum)
-        logDebug("\(label): \(algorithm) hex format (length: \(hexChecksum.count) chars)")
+        logger.debug("\(label): \(algorithm) hex format (length: \(hexChecksum.count) chars)")
         if algorithm.contains("CRC32") {
-            logError("CRC32 checksum detected - deprecated algorithm")
+            logger.error("CRC32 checksum detected - deprecated algorithm")
         } else if algorithm.contains("unknown") {
-            logError("Unknown checksum algorithm detected")
-            logDebug("Char count: \(hexChecksum.count), Expected: 64 (SHA-256)")
+            logger.error("Unknown checksum algorithm detected")
+            logger.debug("Char count: \(hexChecksum.count), Expected: 64 (SHA-256)")
         }
     }
 
@@ -181,8 +161,8 @@ public struct CryptoCipher {
         do {
             return try calcChecksumOrThrow(filePath: filePath)
         } catch {
-            logError("Cannot calculate checksum")
-            logDebug("Path: \(filePath.path), Error: \(error)")
+            logger.error("Cannot calculate checksum")
+            logger.debug("Path: \(filePath.path), Error: \(error)")
             return ""
         }
     }
@@ -244,7 +224,7 @@ public struct CryptoCipher {
 
     public static func decryptFile(filePath: URL, publicKey: String, sessionKey: String, version: String) throws {
         if publicKey.isEmpty || !isValidSessionKey(sessionKey) {
-            logInfo("Encryption not set, no public key or session, ignored")
+            logger.info("Encryption not set, no public key or session, ignored")
             return
         }
         try DecryptionSession(publicKey: publicKey, sessionKey: sessionKey).decryptFile(filePath: filePath)
@@ -277,7 +257,7 @@ public struct CryptoCipher {
 
         func decryptFile(filePath: URL) throws {
             guard isEncrypted else {
-                CryptoCipher.logInfo("Encryption not set, no public key or session, ignored")
+                CryptoCipher.logger.info("Encryption not set, no public key or session, ignored")
                 return
             }
             try CryptoCipher.decryptPreparedFile(filePath: filePath, aesPrivateKey: key())
@@ -288,13 +268,13 @@ public struct CryptoCipher {
         guard isValidSessionKey(sessionKey) else { throw CustomError.cannotDecode }
         // The bundle is encrypted from here on: an unusable key must fail, never leave it encrypted.
         if !publicKey.hasPrefix("-----BEGIN RSA PUBLIC KEY-----") {
-            logError("The public key is not a valid RSA Public key")
+            logger.error("The public key is not a valid RSA Public key")
             throw CustomError.cannotDecode
         }
 
         do {
             guard let rsaPublicKey = RSAPublicKey.load(rsaPublicKey: publicKey) else {
-                logError("The public key is not a valid RSA Public key")
+                logger.error("The public key is not a valid RSA Public key")
                 throw CustomError.cannotDecode
             }
 
@@ -303,37 +283,37 @@ public struct CryptoCipher {
             let encryptedKeyBase64 = sessionKeyComponents[1]
 
             guard let ivData = Data(base64Encoded: ivBase64) else {
-                logError("Cannot decode sessionKey IV")
-                logDebug("IV value: \(ivBase64)")
+                logger.error("Cannot decode sessionKey IV")
+                logger.debug("IV value: \(ivBase64)")
                 throw CustomError.cannotDecode
             }
 
             if ivData.count != 16 {
-                logError("IV data has invalid length")
-                logDebug("Length: \(ivData.count), Expected: 16")
+                logger.error("IV data has invalid length")
+                logger.debug("Length: \(ivData.count), Expected: 16")
                 throw CustomError.cannotDecode
             }
 
             guard let sessionKeyDataEncrypted = Data(base64Encoded: encryptedKeyBase64) else {
-                logError("Cannot decode sessionKey data")
-                logDebug("Key value: \(encryptedKeyBase64)")
+                logger.error("Cannot decode sessionKey data")
+                logger.debug("Key value: \(encryptedKeyBase64)")
                 throw NSError(domain: "Invalid session key data", code: 1, userInfo: nil)
             }
 
             guard let sessionKeyDataDecrypted = rsaPublicKey.decrypt(data: sessionKeyDataEncrypted) else {
-                logError("Failed to decrypt session key data")
+                logger.error("Failed to decrypt session key data")
                 throw NSError(domain: "Failed to decrypt session key data", code: 2, userInfo: nil)
             }
 
             if sessionKeyDataDecrypted.count != 16 {
-                logError("Decrypted session key has invalid length")
-                logDebug("Length: \(sessionKeyDataDecrypted.count), Expected: 16")
+                logger.error("Decrypted session key has invalid length")
+                logger.debug("Length: \(sessionKeyDataDecrypted.count), Expected: 16")
                 throw NSError(domain: "Invalid decrypted session key", code: 5, userInfo: nil)
             }
 
-            return AES128Key(iv: ivData, aes128Key: sessionKeyDataDecrypted, logger: resolvedLogger())
+            return AES128Key(iv: ivData, aes128Key: sessionKeyDataDecrypted, logger: logger)
         } catch {
-            logError("File decryption failed")
+            logger.error("File decryption failed")
             throw CustomError.cannotDecode
         }
     }
@@ -342,18 +322,18 @@ public struct CryptoCipher {
         do {
             let encryptedSize = (try FileManager.default.attributesOfItem(atPath: filePath.path)[.size] as? NSNumber)?.uint64Value ?? 0
             if encryptedSize == 0 {
-                logError("Encrypted file data is empty")
+                logger.error("Encrypted file data is empty")
                 throw NSError(domain: "Empty encrypted data", code: 6, userInfo: nil)
             }
 
             try aesPrivateKey.decrypt(from: filePath, to: filePath)
             let decryptedSize = (try FileManager.default.attributesOfItem(atPath: filePath.path)[.size] as? NSNumber)?.uint64Value ?? 0
             if decryptedSize == 0 {
-                logError("Decrypted data is empty")
+                logger.error("Decrypted data is empty")
                 throw NSError(domain: "Empty decrypted data", code: 7, userInfo: nil)
             }
         } catch {
-            logError("File decryption failed")
+            logger.error("File decryption failed")
             throw CustomError.cannotDecode
         }
     }

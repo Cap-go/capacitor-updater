@@ -205,6 +205,90 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void previewFallbackRefusesOld() throws Exception {
+        for (String exit : List.of("leavePreviewSessionFromShakeMenu", "leavePreviewSessionWithoutReload")) {
+            StatsCapturingUpdater updater = activationUpdater();
+            updater.builtinMinimum = true;
+            updater.versionBuild = "1.0.0";
+            BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+            BundleInfo preview = retainedBundle(updater, "preview001", "2.1.0");
+            assertTrue(updater.setPreviewFallbackBundle(old.getId()));
+            assertTrue(updater.stagePendingReload(preview));
+            updater.previewSession = true;
+            CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+                @Override
+                public com.getcapacitor.PluginConfig getConfig() {
+                    return mock(com.getcapacitor.PluginConfig.class);
+                }
+
+                @Override
+                protected boolean reloadWithoutWaitingForAppReady() {
+                    return true;
+                }
+            };
+            plugin.setBridge(mock(com.getcapacitor.Bridge.class));
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.implementation = updater;
+            plugin.previewSessionEnabled = true;
+            for (String name : List.of("prefs", "editor")) {
+                var field = CapacitorUpdaterPlugin.class.getDeclaredField(name);
+                field.setAccessible(true);
+                field.set(plugin, name.equals("prefs") ? updater.prefs : updater.editor);
+            }
+            updater.versionBuild = "2.0.0";
+            var method = CapacitorUpdaterPlugin.class.getDeclaredMethod(exit);
+            method.setAccessible(true);
+            assertEquals(exit, true, method.invoke(plugin));
+            assertTrue(exit, updater.isUsingBuiltin());
+            assertFalse(plugin.hasActivePreviewSession());
+            assertNull(updater.stagePreviewFallbackReloadPath(old));
+        }
+    }
+
+    @Test
+    public void startupPreservesValidNext() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "1.0.0";
+        assertTrue(updater.stagePendingReload(retainedBundle(updater, "retained01", "1.9.9")));
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "2.1.0").getId()));
+        updater.versionBuild = "2.0.0";
+        updater.autoReset("8", false);
+        assertTrue(updater.isUsingBuiltin());
+        assertEquals("queued0001", updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void startupRejectsOldCurrentAndQueue() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "1.0.0";
+        assertTrue(updater.stagePendingReload(retainedBundle(updater, "retained01", "1.9.9")));
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "1.9.8").getId()));
+        updater.versionBuild = "2.0.0";
+        updater.autoReset("8", false);
+        assertTrue(updater.isUsingBuiltin());
+        assertNull(updater.getNextBundle());
+    }
+
+    @Test
+    public void staleQueueRemoved() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "1.0.0";
+        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.setNextBundle(old.getId()));
+        updater.versionBuild = "2.0.0";
+        updater.autoReset("8", false);
+        assertNull(updater.getNextBundle());
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "2.1.0").getId()));
+        assertTrue(updater.discardNextBelowMinimum(old));
+        assertEquals("queued0001", updater.getNextBundle().getId());
+        assertFalse(updater.setNextBundle(old.getId()));
+        assertEquals("queued0001", updater.getNextBundle().getId());
+    }
+
+    @Test
     public void storedBundleBelowNativeRejectedBySet() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");

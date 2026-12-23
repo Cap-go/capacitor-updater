@@ -144,7 +144,6 @@ export const scenarios = {
       CAPGO_ALLOW_MODIFY_APP_ID: 'false',
       CAPGO_ALLOW_MODIFY_URL: 'false',
       CAPGO_ALLOW_SET_DEFAULT_CHANNEL: 'false',
-      CAPGO_PERSIST_MODIFY_URL: 'false',
     },
     releases: [{ version: 'manual-zip-config-guards-v1', label: 'manual-zip-config-guards-v1' }],
   },

@@ -8,17 +8,6 @@ private func channelSelfTestURL() throws -> URL {
     try XCTUnwrap(URL(string: channelSelfTestURLString))
 }
 
-private func waitUntilCondition(timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(timeout)
-    while Date() < deadline {
-        if condition() {
-            return true
-        }
-        Thread.sleep(forTimeInterval: 0.02)
-    }
-    return false
-}
-
 private func persistDefaultChannelTestUpdater(defaultChannel: String) -> ChannelRequestCapgoUpdater {
     let updater = ChannelRequestCapgoUpdater()
     updater.setLogger(Logger(withTag: "TestLogger"))

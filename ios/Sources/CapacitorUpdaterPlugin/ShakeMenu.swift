@@ -318,7 +318,7 @@ extension UIWindow {
         let updater = plugin.implementation
 
         func resetBuiltin() {
-            updater.reset()
+            plugin.trackActiveBundleChange { updater.reset() }
             bridge.setServerBasePath("")
             DispatchQueue.main.async {
                 if let viewController = (self.rootViewController as? CAPBridgeViewController) {
@@ -345,8 +345,8 @@ extension UIWindow {
             }
             if !next.isBuiltin() {
                 plugin.logger.info("Resetting to: \(next.toString())")
-                _ = updater.set(bundle: next)
-                guard let destHot = try? updater.getBundleDirectory(id: next.getId()) else {
+                guard plugin.trackActiveBundleChange({ updater.set(bundle: next) }),
+                      let destHot = try? updater.getBundleDirectory(id: next.getId()) else {
                     resetBuiltin()
                     return
                 }
@@ -778,7 +778,7 @@ extension UIWindow {
                             }
 
                             // Set as next bundle
-                            _ = updater.setNextBundle(next: bundle.getId())
+                            _ = plugin.queueSelectedBundle(id: bundle.getId())
 
                             DispatchQueue.main.async {
                                 progressAlert.dismiss(animated: true) {
@@ -787,7 +787,7 @@ extension UIWindow {
                                         plugin: plugin,
                                         bridge: bridge,
                                         onReload: {
-                                            _ = updater.set(bundle: bundle)
+                                            _ = plugin.trackActiveBundleChange { updater.set(bundle: bundle) }
                                             _ = plugin._reload()
                                         }
                                     )

@@ -70,10 +70,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     }
 
     override func restoreResetState(_ state: ResetState) {
-        if let savedCurrentForReset {
-            currentBundleValue = savedCurrentForReset
+        if let previous = storedBundles[state.currentBundlePath] ?? savedCurrentForReset {
+            currentBundleValue = previous
         }
-        nextBundleValue = savedNextForReset
+        nextBundleValue = state.nextBundleId.flatMap { storedBundles[$0] ?? savedNextForReset }
     }
 
     override func restoreCurrentBundle(_ bundle: BundleInfo) {
@@ -81,6 +81,24 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     }
 
     #if CAPGO_UPDATER_PREVIEW
+    override func prepareResetStateForTransition() {
+        currentBundleValue = getBundleInfo(id: BundleInfo.ID_BUILTIN)
+        nextBundleValue = nil
+    }
+
+    override func stagePreviewFallbackReload(bundle: BundleInfo) -> Bool {
+        currentBundleValue = bundle
+        return true
+    }
+
+    override func startRawDataTask(
+        _ request: URLRequest, completion: @escaping (Data?, URLResponse?, Error?) -> Void
+    ) -> URLSessionDataTask {
+        let payload = #"{"version":"3.0.0","url":"https://example.com/refresh.zip","checksum":"abc"}"#
+        completion(Data(payload.utf8), nil, nil)
+        return URLSession.shared.dataTask(with: request)
+    }
+
     var previewFallbackId: String?
     private(set) var finalizeBundleActivationCalls = 0
 
@@ -794,6 +812,101 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.previewSessionEnabled = false
     }
 
+    private func preparePreviewRace() -> String {
+        plugin = ResetReloadLifecyclePlugin()
+        plugin.implementation = updater
+        updater.storedBundles[BundleInfo.ID_BUILTIN] = BundleInfo(
+            id: BundleInfo.ID_BUILTIN, version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: ""
+        )
+        updater.previewFallbackId = BundleInfo.ID_BUILTIN
+        return prepareSavedPreview()
+    }
+
+    func testResetSupersedesSavedPreview() {
+        let id = preparePreviewRace()
+        plugin.duringReload = { [weak self] in
+            guard let self else { return }
+            plugin.duringReload = nil
+            XCTAssertTrue(plugin._reset(toLastSuccessful: false, usePendingBundle: false))
+        }
+        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: id))
+        XCTAssertTrue(updater.currentBundleValue.isBuiltin())
+        XCTAssertEqual(updater.finalizeBundleActivationCalls, 0)
+    }
+
+    func testRefreshSupersedesSavedPreview() {
+        let id = preparePreviewRace()
+        let newer = BundleInfo(id: "refresh", version: "3.0.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
+        updater.storedBundles[newer.getId()] = newer
+        updater.downloadedBundleValue = newer
+        plugin.duringReload = { [weak self] in
+            guard let self else { return }
+            plugin.duringReload = nil
+            UserDefaults.standard.set("https://example.com/preview", forKey: plugin.previewPayloadUrlDefaultsKey)
+            XCTAssertTrue(plugin.reloadPreviewSessionFromShakeMenu())
+        }
+        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: id))
+        XCTAssertEqual(updater.currentBundleValue.getId(), newer.getId())
+        XCTAssertEqual(updater.finalizeBundleActivationCalls, 0)
+    }
+
+    private func assertPreviewExitSuperseded(incoming: Bool, reload: Bool) {
+        let id = preparePreviewRace()
+        plugin.duringReload = { [weak self] in
+            guard let self else { return }
+            plugin.duringReload = nil
+            XCTAssertTrue(updater.currentBundleValue.isBuiltin())
+            XCTAssertTrue(plugin.setPreviewFromShakeMenu(id: id))
+            plugin.reloadResult = reload
+        }
+        XCTAssertFalse(incoming ? plugin.leavePreviewSessionForIncomingPreviewLink() : plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertEqual(updater.currentBundleValue.getId(), id)
+        XCTAssertTrue(plugin.previewSessionEnabled)
+        XCTAssertEqual(updater.previewFallbackId, BundleInfo.ID_BUILTIN)
+        XCTAssertEqual(updater.statCount("reset"), 0)
+    }
+
+    private func assertPreviewExitKeepsQueue(reload: Bool) throws {
+        _ = preparePreviewRace()
+        let previous = updater.currentBundleValue
+        updater.storedBundles[previous.getId()] = previous
+        let newer = pendingBundle()
+        updater.downloadedBundleValue = newer
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "next-during-exit", methodName: "next", options: ["id": newer.getId()],
+            success: { _, _ in }, error: { _ in XCTFail("next failed") }
+        ))
+        plugin.reloadResult = reload
+        plugin.duringReload = { [weak plugin] in plugin?.next(call) }
+        XCTAssertEqual(plugin.leavePreviewSessionFromShakeMenu(), reload)
+        XCTAssertEqual(updater.currentBundleValue.getId(), reload ? BundleInfo.ID_BUILTIN : previous.getId())
+        XCTAssertEqual(updater.nextBundleValue?.getId(), newer.getId())
+    }
+
+    func testFailedPreviewExitKeepsNewQueue() throws {
+        try assertPreviewExitKeepsQueue(reload: false)
+    }
+
+    func testSuccessfulPreviewExitKeepsNewQueue() throws {
+        try assertPreviewExitKeepsQueue(reload: true)
+    }
+
+    func testFailedPreviewExitKeepsNewSelection() {
+        assertPreviewExitSuperseded(incoming: false, reload: false)
+    }
+
+    func testSuccessfulPreviewExitKeepsNewSelection() {
+        assertPreviewExitSuperseded(incoming: false, reload: true)
+    }
+
+    func testFailedIncomingLinkKeepsNewSelection() {
+        assertPreviewExitSuperseded(incoming: true, reload: false)
+    }
+
+    func testSuccessfulIncomingLinkKeepsNewSelection() {
+        assertPreviewExitSuperseded(incoming: true, reload: true)
+    }
+
     func testSupersededSavedPreviewDoesNotFinalizeFromMenu() {
         let id = prepareSavedPreview()
         plugin.duringReload = { [weak plugin] in plugin?.bumpActiveBundleGenerationForTesting() }
@@ -980,6 +1093,8 @@ final class UpdateLifecycleTests: XCTestCase {
     }
 
     func testPreviewSessionPropertyAvailableWhenPreviewDisabled() {
+        plugin.previewSessionEnabled = true
+        XCTAssertFalse(plugin.previewSessionEnabled)
         let updater = CapgoUpdater()
         XCTAssertFalse(updater.previewSession)
         updater.previewSession = true
@@ -1441,6 +1556,51 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertTrue(plugin._reset(toLastSuccessful: false, usePendingBundle: true))
         XCTAssertEqual(updater.currentBundleValue.getId(), pendingBundle().getId())
         XCTAssertEqual(updater.nextBundleValue?.getId(), "newer")
+    }
+
+    private func replaceBeforeQueueCommit(noOffer: Bool) {
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        let handoff = pendingBundle()
+        updater.downloadedBundleValue = handoff
+        updater.latestResponse = latest(version: handoff.getVersionName())
+        plugin.beforeBackgroundQueueCommitForTesting = { [weak self] in
+            guard let self else { return }
+            plugin.beforeBackgroundQueueCommitForTesting = nil
+            XCTAssertEqual(updater.downloadCalls, 1)
+            XCTAssertNil(updater.nextBundleValue)
+            plugin.simulateTimedOutDownloadInProgressForTesting()
+            if noOffer {
+                updater.latestResponse = latest(version: updater.currentBundleValue.getVersionName())
+            }
+            plugin.backgroundDownload()
+            XCTAssertEqual(updater.getLatestCalls, 2)
+            XCTAssertEqual(plugin.events.filter { $0 == "updateAvailable" }.count, noOffer ? 0 : 1)
+        }
+        plugin.backgroundDownload()
+        XCTAssertNil(plugin.beforeBackgroundQueueCommitForTesting)
+        XCTAssertEqual(updater.nextBundleValue?.getId(), noOffer ? nil : handoff.getId())
+    }
+
+    func testHandoffSupersededBeforeEventDelivery() {
+        let bundle = pendingBundle()
+        updater.downloadedBundleValue = bundle
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        plugin.backgroundCheckNotifyAdmissionCheckpointForTesting = { [weak plugin] _, _ in
+            plugin?.supersedeInFlightBackgroundCheckGenerationForTesting()
+        }
+        XCTAssertTrue(plugin.attemptQueueVerifiedHandoffBundleForTesting(bundle, admittedBackgroundCheckGeneration: 0))
+        XCTAssertEqual(plugin.captureBackgroundCheckGenerationForTesting(), 1)
+        XCTAssertFalse(plugin.events.contains("updateAvailable"))
+    }
+
+    func testReplacementQueuesSameDownloadBeforeCommit() {
+        replaceBeforeQueueCommit(noOffer: false)
+        XCTAssertEqual(plugin.events.filter { $0 == "updateAvailable" }.count, 1)
+    }
+
+    func testNoOfferDiscardsDownloadBeforeCommit() {
+        replaceBeforeQueueCommit(noOffer: true)
+        XCTAssertFalse(plugin.events.contains("updateAvailable"))
     }
 
     func testSupersededDownloadNotifiesOnceAfterReplacementFails() {

@@ -3686,7 +3686,7 @@ public class CapgoUpdater {
         return bundle != null && !bundle.isErrorStatus() && (bundle.isBuiltin() || this.bundleExists(bundle.getId()));
     }
 
-    private boolean meetsBuiltinMinimum(final BundleInfo bundle) {
+    boolean meetsBuiltinMinimum(final BundleInfo bundle) {
         try {
             this.requireVersionNotBelowBuiltin(bundle.getVersionName());
             return true;
@@ -3779,7 +3779,7 @@ public class CapgoUpdater {
             if (bundle.isBuiltin()) {
                 staged = new File("public");
             } else {
-                if (!this.bundleExists(bundle.getId())) {
+                if (!this.meetsBuiltinMinimum(bundle) || !this.bundleExists(bundle.getId())) {
                     return null;
                 }
                 try {
@@ -3810,6 +3810,7 @@ public class CapgoUpdater {
     }
 
     public void autoReset(final String currentNativeBuildVersion, final boolean resetWhenNativeVersionChanged) {
+        this.discardNextBelowMinimum(this.getNextBundle());
         final BundleInfo currentBundle = this.getCurrentBundle();
         if (!currentBundle.isBuiltin() && !this.bundleExists(currentBundle.getId())) {
             logger.info("Folder at bundle path does not exist. Triggering reset.");
@@ -3823,7 +3824,9 @@ public class CapgoUpdater {
             return;
         }
         if (!currentBundle.isBuiltin() && !this.meetsBuiltinMinimum(currentBundle)) {
-            this.reset();
+            // A native floor rejection invalidates the active bundle independently of the queue.
+            this.prepareBuiltinTransition();
+            this.finalizeResetTransition(currentBundle.getVersionName(), false);
             return;
         }
         final String previousNativeBuildVersion = this.getStoredNativeBuildVersion();
@@ -5691,6 +5694,14 @@ public class CapgoUpdater {
         return this.getBundleInfo(id);
     }
 
+    boolean discardNextBelowMinimum(final BundleInfo next) {
+        if (next == null || next.isBuiltin() || this.meetsBuiltinMinimum(next)) {
+            return false;
+        }
+        this.clearNextBundleIfMatches(next.getId());
+        return true;
+    }
+
     public boolean clearNextBundleIfCurrent() {
         return this.clearNextBundleIfMatches(this.getCurrentBundle().getId());
     }
@@ -5763,7 +5774,7 @@ public class CapgoUpdater {
                 this.editor.remove(NEXT_VERSION);
             } else {
                 final BundleInfo newBundle = this.getBundleInfo(next);
-                if (!newBundle.isBuiltin() && !this.bundleExists(next)) {
+                if (!newBundle.isBuiltin() && (!this.bundleExists(next) || !this.meetsBuiltinMinimum(newBundle))) {
                     return false;
                 }
                 if (next.equals(this.getCurrentBundleId()) && BundleStatus.SUCCESS == newBundle.getStatus()) {

@@ -1019,7 +1019,7 @@ extension CapacitorUpdaterPlugin {
                 }
                 let wasActive = self.previewSessionEnabled && self.implementation.getCurrentBundleId() == id
                 if wasActive {
-                    guard self.implementation.set(id: next.getId()) else {
+                    guard self.trackActiveBundleChange({ self.implementation.set(id: next.getId()) }) else {
                         throw self.makePreviewError("Downloaded preview bundle cannot be applied")
                     }
                 }
@@ -1049,13 +1049,12 @@ extension CapacitorUpdaterPlugin {
 
     func leavePreviewSessionFromShakeMenu() -> Bool {
         self.showPreviewTransitionLoader(reason: "leave-preview-session")
-        let didReset = self.resetToPreviewFallbackBundle()
+        let didReset = self.resetToPreviewFallbackBundle(endSession: true)
         guard didReset else {
             self.hidePreviewTransitionLoader(reason: "leave-preview-session-failed")
             return false
         }
 
-        self.endPreviewSession(keepPreviewGuard: true)
         return true
     }
 
@@ -1094,39 +1093,9 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
-    private func leavePreviewSessionForIncomingPreviewLink() -> Bool {
+    func leavePreviewSessionForIncomingPreviewLink() -> Bool {
         self.showPreviewTransitionLoader(reason: "incoming-preview-deeplink")
-        defer {
-            self.implementation.flushPendingVersionBelowNativeStat()
-        }
-        guard let previewFallbackBundle = self.resolvePreviewFallbackBundle(
-            reason: "incoming preview deeplink",
-            deferVersionBelowNativeStat: true
-        ) else {
-            self.clearIncomingPreviewTransition()
-            self.hidePreviewTransitionLoader(reason: "incoming-preview-deeplink-failed")
-            return false
-        }
-
-        let previousState = self.implementation.captureResetState()
-        guard self.stagePreviewFallbackReloadUnderNextBundleLock(bundle: previewFallbackBundle) else {
-            logger.error("Could not stage preview fallback bundle")
-            self.clearIncomingPreviewTransition()
-            self.hidePreviewTransitionLoader(reason: "incoming-preview-deeplink-failed")
-            return false
-        }
-
-        let didReload = self.reloadWithoutWaitingForAppReady()
-        if didReload {
-            self.endPreviewSession(keepPreviewGuard: true)
-            self.scheduleIncomingPreviewTransitionFallbackClear()
-        } else {
-            self.implementation.restoreResetState(previousState)
-            self.restoreLiveBundleStateAfterFailedReload()
-            self.clearIncomingPreviewTransition()
-            self.hidePreviewTransitionLoader(reason: "incoming-preview-deeplink-reload-failed")
-        }
-        return didReload
+        return self.reloadPreviewFallback(incoming: true, endSession: true)
     }
 
     func reloadPreviewSessionFromShakeMenu() -> Bool {
@@ -1148,29 +1117,59 @@ extension CapacitorUpdaterPlugin {
         self.previewSessionEnabled
     }
 
-    func resetToPreviewFallbackBundle() -> Bool {
+    func resetToPreviewFallbackBundle(endSession: Bool = false) -> Bool {
         guard self.canPerformResetTransition() else { return false }
-        defer {
-            self.implementation.flushPendingVersionBelowNativeStat()
-        }
+        return self.reloadPreviewFallback(incoming: false, endSession: endSession)
+    }
+
+    private func reloadPreviewFallback(incoming: Bool, endSession: Bool) -> Bool {
+        defer { self.implementation.flushPendingVersionBelowNativeStat() }
+        self.nextBundleLock.lock()
         guard let fallback = self.resolvePreviewFallbackBundle(
-            reason: "leave preview",
+            reason: incoming ? "incoming preview deeplink" : "leave preview",
             deferVersionBelowNativeStat: true
         ) else {
+            self.nextBundleLock.unlock()
+            if incoming { self.clearIncomingPreviewTransition() }
             return false
         }
-
         let previousState = self.implementation.captureResetState()
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
-        logger.info("Resetting to preview fallback bundle: \(fallback.toString())")
-        if self.stagePreviewFallbackReloadUnderNextBundleLock(bundle: fallback) && self.reloadWithoutWaitingForAppReady() {
-            self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
-            self.notifyBundleSet(fallback)
-            return true
+        guard self.stagePreviewFallbackLocked(fallback) else {
+            self.nextBundleLock.unlock()
+            if incoming { self.clearIncomingPreviewTransition() }
+            return false
         }
-        self.implementation.restoreResetState(previousState)
-        self.restoreLiveBundleStateAfterFailedReload()
-        return false
+        let staged = self.captureBundleGenerationsForPreviewRollbackUnderNextBundleLock()
+        self.nextBundleLock.unlock()
+
+        let reloaded = self.reloadWithoutWaitingForAppReady()
+        self.nextBundleLock.lock()
+        guard self.activeBundleGeneration == staged.active else {
+            self.nextBundleLock.unlock()
+            return false
+        }
+        if !reloaded {
+            self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: staged.queued)
+            self.nextBundleLock.unlock()
+            self.restoreLiveBundleStateAfterFailedReload()
+            if incoming { self.clearIncomingPreviewTransition() }
+            return false
+        }
+        if !incoming {
+            self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
+        }
+        if endSession {
+            let current = self.captureBundleGenerationsForPreviewRollbackUnderNextBundleLock()
+            self.endPreviewSession(keepPreviewGuard: true, restoreQueue: current.queued == staged.queued)
+        }
+        self.nextBundleLock.unlock()
+        if incoming {
+            self.scheduleIncomingPreviewTransitionFallbackClear()
+        } else {
+            self.notifyBundleSet(fallback)
+        }
+        return true
     }
 
     private func resolvePreviewFallbackBundle(
@@ -1207,12 +1206,14 @@ extension CapacitorUpdaterPlugin {
         return nil
     }
 
-    private func endPreviewSession(keepPreviewGuard: Bool = false) {
+    private func endPreviewSession(keepPreviewGuard: Bool = false, restoreQueue: Bool = true) {
         let previousShakeMenuEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeMenuDefaultsKey) as? Bool
             ?? self.getBooleanConfig("shakeMenu", defaultValue: false)
         let previousShakeChannelSelectorEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeChannelSelectorDefaultsKey) as? Bool
             ?? self.getBooleanConfig("allowShakeChannelSelector", defaultValue: false)
-        self.restorePreviewPreviousNextBundle(deferVersionBelowNativeStat: true)
+        if restoreQueue {
+            self.restorePreviewPreviousNextBundle(deferVersionBelowNativeStat: true)
+        }
         defaultChannelStateLock.lock()
         self.restorePreviewPreviousAppId(defaults: .standard)
         if !self.restorePreviewPreviousDefaultChannel() {
@@ -1555,7 +1556,7 @@ extension CapacitorUpdaterPlugin {
                 manifestEntries: payload.manifest
             )
 
-            guard self.implementation.set(id: next.getId()) else {
+            guard self.trackActiveBundleChange({ self.implementation.set(id: next.getId()) }) else {
                 throw makePreviewError("Downloaded preview bundle cannot be applied")
             }
 

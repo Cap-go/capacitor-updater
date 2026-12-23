@@ -1529,7 +1529,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         // Reset startup state synchronously so initialLoad() boots from the builtin bundle.
         self.logger.info("Native build version changed from \(previous) to \(self.currentBuildVersion). Resetting startup bundle to builtin.")
-        self.implementation.reset(isInternal: true)
+        self.trackActiveBundleChange { self.implementation.reset(isInternal: true) }
         return true
     }
 
@@ -1538,7 +1538,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         resetWhenUpdate: Bool,
         nativeBuildVersionChanged: Bool
     ) -> Bool {
-        self.implementation.autoReset()
+        self.trackActiveBundleChange { self.implementation.autoReset() }
         let appHealthTracker = AppHealthTracker(implementation: self.implementation)
         self.appHealthTracker = appHealthTracker
         appHealthTracker.reportPreviousUncleanForegroundExit()
@@ -1587,7 +1587,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.endActivePreviewSessionForStartupFloorRejection()
                 }
                 #endif
-                self.implementation.resetRejectedStartupBundle()
+                self.trackActiveBundleChange { self.implementation.resetRejectedStartupBundle() }
                 didResetCurrentBundle = true
             }
         }
@@ -1658,7 +1658,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             if resetWhenUpdate && nativeVersionChanged {
                 if !didResetCurrentBundle {
                     self.logger.info("Native build version changed from \(previous) to \(self.currentBuildVersion). Resetting current bundle to builtin.")
-                    self.implementation.reset(isInternal: true)
+                    self.trackActiveBundleChange { self.implementation.reset(isInternal: true) }
                 }
                 let res = self.implementation.list()
                 for version in res {
@@ -2029,6 +2029,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         retainUntilConsumed: Bool = false,
         clearRetainedEvents: [String] = [],
         admittedBackgroundCheckGeneration: UInt64? = nil,
+        requireCurrentDecisionAtDelivery: Bool = false,
         applyBackgroundCheckGenerationGuard: Bool = true,
         applyBackgroundCheckGenerationGuardToRetainedClears: Bool? = nil,
         applyBackgroundCheckGenerationGuardToRetainedRetention: Bool? = nil
@@ -2058,6 +2059,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             checkpoint(eventName, admitted)
         }
         let notify = {
+            if requireCurrentDecisionAtDelivery, let admitted = admittedBackgroundCheckGeneration,
+               !self.backgroundCheckGenerationStillCurrent(admitted) {
+                return
+            }
             let holdDownloadLockForRetentionOwnership = guardRetainedRetention
                 && admittedBackgroundCheckGeneration != nil
                 && (retainNamedEvent || retainUpdaterEvent)
@@ -3089,10 +3094,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return .failed
     }
 
+    var beforeBackgroundQueueCommitForTesting: (() -> Void)?
+
     private func queueBundleForNextBackgroundInstall(
         _ next: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64? = nil
     ) -> QueueNextBundleResult {
+        self.beforeBackgroundQueueCommitForTesting?()
         var queueResult: QueueNextBundleResult = .failed
         let ownsCommit = self.performIfBackgroundCheckOwnsBundleCommit(
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
@@ -3306,15 +3314,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         )
     }
 
-    private func shouldDiscardVerifiedHandoffQueuedSelectionUnderLocks(_ handoff: BundleInfo) -> Bool {
-        if let queued = self.implementation.getNextBundle(),
-           !queued.isErrorStatus(),
-           queued.getId() != handoff.getId() {
-            return true
-        }
-        return false
-    }
-
     private func shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(
         _ handoff: BundleInfo,
         handoffCheckGeneration: UInt64?
@@ -3336,51 +3335,33 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return false
     }
 
-    private func shouldDiscardVerifiedHandoffForNewerCommittedSelection(
-        _ handoff: BundleInfo,
-        handoffCheckGeneration: UInt64? = nil
-    ) -> Bool {
-        if self.shouldDiscardVerifiedHandoffQueuedSelectionUnderLocks(handoff) {
-            return true
-        }
-        self.downloadLock.lock()
-        defer { self.downloadLock.unlock() }
-        return self.shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(handoff, handoffCheckGeneration: handoffCheckGeneration)
-    }
-
     private func queueVerifiedHandoffBundleAtomically(
         _ bundle: BundleInfo,
         handoffCheckGeneration: UInt64?,
         bypassBackgroundCheckGenerationGuard: Bool,
         ownerGeneration: UInt64? = nil,
         replayClearToken: inout UInt64?
-    ) -> QueueNextBundleResult {
+    ) -> HandoffResult {
         self.downloadLock.lock()
-        if self.shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(
-            bundle,
-            handoffCheckGeneration: handoffCheckGeneration
-        ) {
-            self.downloadLock.unlock()
-            return .failed
-        }
         self.nextBundleLock.lock()
         defer {
             self.nextBundleLock.unlock()
             self.downloadLock.unlock()
         }
-        if self.shouldDiscardVerifiedHandoffQueuedSelectionUnderLocks(bundle) {
-            return .failed
+        if self.shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(bundle, handoffCheckGeneration: handoffCheckGeneration) {
+            return .discarded
         }
-        if self.shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(
-            bundle,
-            handoffCheckGeneration: handoffCheckGeneration
-        ) {
-            return .failed
+        if let pending = self.pendingVerifiedBundleHandoffForGeneration,
+           pending <= self.backgroundCheckGeneration, let admitted = handoffCheckGeneration, pending > admitted {
+            return .discarded
+        }
+        if let queued = self.implementation.getNextBundle(), !queued.isErrorStatus() {
+            return queued.getId() == bundle.getId() ? .alreadyQueued : .discarded
         }
         if !bypassBackgroundCheckGenerationGuard,
            let admitted = handoffCheckGeneration,
            !self.backgroundCheckGenerationStillCurrentUnlocked(admitted) {
-            return .superseded
+            return .deferred
         }
         // A bypassed write must still lose to an admitted replacement check that has not decided yet: leave the
         // bundle in the pending slot so that check flushes it on failure or discards it on a no-offer result.
@@ -3393,7 +3374,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.pendingVerifiedBundleHandoff = bundle
                 self.pendingVerifiedBundleHandoffForGeneration = stashGeneration
             }
-            return .superseded
+            return .deferred
         }
         let queueResult = self.queueNextBundleUnderLocks(bundle)
         if queueResult == .queued {
@@ -3406,7 +3387,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 bundleId: bundle.getId()
             )
         }
-        return queueResult
+        return queueResult == .queued ? .queued : .unqueued
     }
 
     @discardableResult
@@ -3415,60 +3396,57 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         admittedBackgroundCheckGeneration: UInt64?,
         bypassBackgroundCheckGenerationGuard: Bool = false,
         ownerGeneration: UInt64? = nil
-    ) -> Bool {
+    ) -> HandoffResult {
         guard self.shouldAutoSetNextBundle() else {
-            return false
+            return .unqueued
         }
         if self.implementation.getCurrentBundle().getId() == bundle.getId() {
-            return false
-        }
-        if let queued = self.implementation.getNextBundle(),
-           queued.getId() == bundle.getId(),
-           !queued.isErrorStatus() {
-            return false
+            return .unqueued
         }
         do {
             try self.implementation.requireVersionNotBelowBuiltin(bundle.getVersionName())
         } catch {
-            return false
+            return .unqueued
         }
         var replayClearToken: UInt64?
-        switch self.queueVerifiedHandoffBundleAtomically(
+        let result = self.queueVerifiedHandoffBundleAtomically(
             bundle,
             handoffCheckGeneration: admittedBackgroundCheckGeneration,
             bypassBackgroundCheckGenerationGuard: bypassBackgroundCheckGenerationGuard,
             ownerGeneration: ownerGeneration,
             replayClearToken: &replayClearToken
-        ) {
-        case .queued:
-            if let replayClearToken {
-                self.clearRetainedNoNeedUpdateReplayOnMainIfReplayTokenCurrent(replayClearToken)
+        )
+        if result == .queued, let replayClearToken {
+            self.clearRetainedNoNeedUpdateReplayOnMainIfReplayTokenCurrent(replayClearToken)
+            if self.bundleAllowsLiveUpdateAvailableNotification(bundle) {
+                self.notifyListenersOnMain(
+                    "updateAvailable",
+                    data: ["bundle": bundle.toJSON()],
+                    clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
+                    admittedBackgroundCheckGeneration: replayClearToken,
+                    requireCurrentDecisionAtDelivery: true
+                )
             }
-            self.notifySupersededVerifiedUpdateAvailable(
-                bundle,
-                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                retainUntilConsumed: false
-            )
             _ = self.installNextIfInBackground()
-            return true
-        case .alreadyActive, .rejectedError, .superseded, .failed:
-            return false
         }
+        return result
     }
 
     private enum HandoffResult {
-        case queued, deferred, unqueued
+        case queued, deferred, alreadyQueued, discarded, unqueued
     }
 
+    @discardableResult
     private func recordSupersededVerifiedBundleHandoff(
         _ bundle: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64?
     ) -> HandoffResult {
         let handledGeneration = admittedBackgroundCheckGeneration ?? self.backgroundCheckGenerationForInstallMark()
-        if self.attemptQueueVerifiedHandoffBundle(
+        let result = self.attemptQueueVerifiedHandoffBundle(
             bundle,
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
-        ) {
+        )
+        if result == .queued {
             self.downloadLock.lock()
             if let pending = self.pendingVerifiedBundleHandoff,
                let pendingGeneration = self.pendingVerifiedBundleHandoffForGeneration,
@@ -3480,25 +3458,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.downloadLock.unlock()
             return .queued
         }
-        if self.shouldDiscardVerifiedHandoffForNewerCommittedSelection(
-            bundle,
-            handoffCheckGeneration: admittedBackgroundCheckGeneration
-        ) {
-            return .unqueued
-        }
+        guard result == .deferred else { return result }
         self.downloadLock.lock()
         if self.shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(
             bundle,
             handoffCheckGeneration: admittedBackgroundCheckGeneration
         ) {
             self.downloadLock.unlock()
-            return .unqueued
+            return .discarded
         }
         let candidateGeneration = admittedBackgroundCheckGeneration ?? self.backgroundCheckGeneration
         if let existingGeneration = self.pendingVerifiedBundleHandoffForGeneration,
            existingGeneration > candidateGeneration {
             self.downloadLock.unlock()
-            return .unqueued
+            return .discarded
         }
         self.pendingVerifiedBundleHandoff = bundle
         self.pendingVerifiedBundleHandoffForGeneration = candidateGeneration
@@ -3509,7 +3482,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 admittedBackgroundCheckGeneration: nil,
                 plannedDirectUpdate: false,
                 consumeForOwningFailedCheck: false
-            ) ? .queued : .unqueued
+            )
         }
         // The replacement check owns notification when it flushes this handoff.
         return .deferred
@@ -3521,9 +3494,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         admittedBackgroundCheckGeneration: UInt64?,
         plannedDirectUpdate: Bool,
         consumeForOwningFailedCheck: Bool
-    ) -> Bool {
+    ) -> HandoffResult {
         guard self.shouldAutoSetNextBundle(), !plannedDirectUpdate else {
-            return false
+            return .unqueued
         }
         var handoff: BundleInfo?
         var handoffCheckGeneration: UInt64?
@@ -3556,51 +3529,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.downloadLock.unlock()
         guard let bundle = handoff else {
-            return false
+            return .unqueued
         }
         return self.attemptQueueVerifiedHandoffBundle(
             bundle,
             admittedBackgroundCheckGeneration: handoffCheckGeneration ?? admittedBackgroundCheckGeneration,
             bypassBackgroundCheckGenerationGuard: true,
             ownerGeneration: consumeForOwningFailedCheck ? admittedBackgroundCheckGeneration : nil
-        )
-    }
-
-    private func recordAndNotifySupersededVerifiedBundleHandoff(
-        _ bundle: BundleInfo,
-        admittedBackgroundCheckGeneration: UInt64?,
-        retainUntilConsumed: Bool
-    ) {
-        let result = self.recordSupersededVerifiedBundleHandoff(
-            bundle,
-            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
-        )
-        if result == .unqueued {
-            self.notifySupersededVerifiedUpdateAvailable(
-                bundle,
-                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                retainUntilConsumed: retainUntilConsumed
-            )
-        }
-    }
-
-    private func notifySupersededVerifiedUpdateAvailable(
-        _ bundle: BundleInfo,
-        admittedBackgroundCheckGeneration: UInt64?,
-        retainUntilConsumed: Bool
-    ) {
-        guard self.bundleAllowsLiveUpdateAvailableNotification(bundle) else {
-            return
-        }
-        self.notifyListenersOnMain(
-            "updateAvailable",
-            data: ["bundle": bundle.toJSON()],
-            retainUntilConsumed: retainUntilConsumed,
-            clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
-            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-            applyBackgroundCheckGenerationGuard: false,
-            applyBackgroundCheckGenerationGuardToRetainedClears: true,
-            applyBackgroundCheckGenerationGuardToRetainedRetention: retainUntilConsumed
         )
     }
 
@@ -3709,6 +3644,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func stagePreviewFallbackReloadUnderNextBundleLock(bundle: BundleInfo) -> Bool {
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
+        return self.stagePreviewFallbackLocked(bundle)
+    }
+
+    func stagePreviewFallbackLocked(_ bundle: BundleInfo) -> Bool {
         guard self.implementation.stagePreviewFallbackReload(bundle: bundle) else {
             return false
         }
@@ -3859,18 +3798,32 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
         }
-        self.nextBundleLock.lock()
-        let didSetNext = self.implementation.setNextBundle(next: id)
-        if didSetNext {
-            self.queuedBundleGeneration &+= 1
-        }
-        self.nextBundleLock.unlock()
-        if !didSetNext {
+        if !self.queueSelectedBundle(id: id) {
             logger.error("Set next version failed. id \(id) does not exist.")
             call.reject("Set next version failed. id \(id) does not exist.")
         } else {
             call.resolve(self.implementation.getBundleInfo(id: id).toJSON())
         }
+    }
+
+    func queueSelectedBundle(id: String) -> Bool {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        guard self.implementation.setNextBundle(next: id) else { return false }
+        self.queuedBundleGeneration &+= 1
+        return true
+    }
+
+    /// Serialize activation and its ownership token. Never hold the lock across a web view reload.
+    func trackActiveBundleChange<Result>(_ change: () -> Result) -> Result {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        let previous = self.implementation.getCurrentBundle().getId()
+        let result = change()
+        if self.implementation.getCurrentBundle().getId() != previous {
+            self.activeBundleGeneration &+= 1
+        }
+        return result
     }
 
     @objc func set(_ call: CAPPluginCall) {
@@ -3879,14 +3832,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Set called without id")
             return
         }
-        self.nextBundleLock.lock()
-        let res = implementation.set(id: id)
-        if res {
-            self.activeBundleGeneration &+= 1
-            // The bundle is now active: it must not stay reported as the pending next bundle.
-            self.implementation.clearNextBundleIfCurrent()
+        let res = self.trackActiveBundleChange {
+            let didSet = self.implementation.set(id: id)
+            if didSet {
+                self.implementation.clearNextBundleIfCurrent()
+            }
+            return didSet
         }
-        self.nextBundleLock.unlock()
         logger.info("Set active bundle: \(id)")
         if !res {
             let bundle = self.implementation.getBundleInfo(id: id)
@@ -4375,44 +4327,48 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
 
-        let fallback: BundleInfo = self.implementation.getFallbackBundle()
+        return self.resetToLiveBundle(toLastSuccessful: toLastSuccessful, isInternal: isInternal)
+    }
+
+    private func resetToLiveBundle(toLastSuccessful: Bool, isInternal: Bool) -> Bool {
+        self.nextBundleLock.lock()
         let previousState = self.implementation.captureResetState()
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+        let fallback = self.implementation.getFallbackBundle()
+        var useFallback = toLastSuccessful && !fallback.isBuiltin()
+            && self.implementation.canSet(bundle: fallback) && self.fallbackMeetsVersionFloor(fallback)
+        while true {
+            self.implementation.prepareResetStateForTransition()
+            let applied = !useFallback || self.implementation.set(bundle: fallback)
+            self.activeBundleGeneration &+= 1
+            let staged = self.captureBundleGenerationsForPreviewRollbackUnderNextBundleLock()
+            self.nextBundleLock.unlock()
 
-        // If developer wants to reset to the last successful bundle, and that bundle is not
-        // the built-in bundle, set it as the bundle to use and reload.
-        if toLastSuccessful && !fallback.isBuiltin() {
-            // A last successful bundle below the native version floor cannot be activated: use builtin instead.
-            if self.implementation.canSet(bundle: fallback) && self.fallbackMeetsVersionFloor(fallback) {
-                self.implementation.prepareResetStateForTransition()
-                logger.info("Resetting to: \(fallback.toString())")
-                if self.implementation.set(bundle: fallback) && self._reload() {
-                    self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
-                    self.notifyBundleSet(fallback)
-                    return true
-                }
-                if !isInternal {
-                    self.implementation.restoreResetState(previousState)
-                    self.restoreLiveBundleStateAfterFailedReload()
-                    return false
-                }
-                logger.warn("Fallback reload failed during internal reset, resetting to builtin instead")
-            } else {
-                logger.warn("Fallback bundle is not installable, resetting to builtin instead")
+            let reloaded = applied && self._reload()
+            self.nextBundleLock.lock()
+            guard self.activeBundleGeneration == staged.active else {
+                self.nextBundleLock.unlock()
+                return false
             }
+            if reloaded {
+                self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
+                self.nextBundleLock.unlock()
+                if useFallback { self.notifyBundleSet(fallback) }
+                return true
+            }
+            if !isInternal {
+                self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: staged.queued)
+                self.nextBundleLock.unlock()
+                self.restoreLiveBundleStateAfterFailedReload()
+                return false
+            }
+            guard useFallback, self.queuedBundleGeneration == staged.queued else {
+                self.nextBundleLock.unlock()
+                return false
+            }
+            // Internal recovery falls back to builtin if the last successful bundle failed.
+            useFallback = false
         }
-
-        self.implementation.prepareResetStateForTransition()
-        logger.info("Resetting to builtin version")
-        if self._reload() {
-            self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
-            return true
-        }
-        if !isInternal {
-            self.implementation.restoreResetState(previousState)
-            self.restoreLiveBundleStateAfterFailedReload()
-        }
-        return false
     }
 
     func canPerformResetTransition() -> Bool {
@@ -4908,6 +4864,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         """
     }
 
+    // iOS < 14 fallback for v5/v6 LTS branches: evaluateJavaScript cannot await Promises,
+    // so this path is intentionally fire-and-forget once the Capacitor bridge is available
+    // (sync bridge-not-ready throws still trigger retry). Keeping cancelSplashscreenTimeout()
+    // on .hide avoids falsely setting autoSplashscreenTimedOut and disabling direct updates.
+    private func splashscreenLegacyBridgeScript(for action: SplashscreenAction) -> String {
+        let optionsJSON = self.splashscreenOptionsJSON(methodName: action.methodName)
+        return """
+        (function() {
+          var cap = window.Capacitor;
+          if (!cap || typeof cap.nativePromise !== 'function') {
+            throw new Error('Capacitor bridge not ready');
+          }
+          Promise.resolve(cap.nativePromise('\(self.splashscreenPluginName)', '\(action.methodName)', \(optionsJSON))).catch(function() {});
+          return true;
+        })();
+        """
+    }
+
     private func invokeSplashscreenAction(
         _ action: SplashscreenAction,
         retriesRemaining: Int,
@@ -4957,29 +4931,35 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        let script = self.splashscreenBridgeScript(for: action)
+        let handleCompletion: (Any?, Error?) -> Void = { [weak self] (_, error) in
+            guard let self = self, requestToken == self.splashscreenInvocationToken else {
+                return
+            }
+            if let error {
+                self.retrySplashscreenAction(
+                    action,
+                    retriesRemaining: retriesRemaining,
+                    requestToken: requestToken,
+                    message: "Failed to invoke SplashScreen \(action.methodName) via Capacitor bridge: \(error.localizedDescription)"
+                )
+                return
+            }
+            if action == .hide {
+                self.cancelSplashscreenTimeout()
+            }
+            self.logger.info("Called SplashScreen \(action.methodName) method")
+            self.logger.info(self.splashscreenCompletedMessage(methodName: action.methodName))
+        }
         let runInvocation = { [weak self] in
             guard let self = self, requestToken == self.splashscreenInvocationToken else {
                 return
             }
-            webView.capgo_callAsyncJavaScriptInPage(script, arguments: [:]) { [weak self] (_, error) in
-                guard let self = self, requestToken == self.splashscreenInvocationToken else {
-                    return
-                }
-                if let error {
-                    self.retrySplashscreenAction(
-                        action,
-                        retriesRemaining: retriesRemaining,
-                        requestToken: requestToken,
-                        message: "Failed to invoke SplashScreen \(action.methodName) via Capacitor bridge: \(error.localizedDescription)"
-                    )
-                    return
-                }
-                if action == .hide {
-                    self.cancelSplashscreenTimeout()
-                }
-                self.logger.info("Called SplashScreen \(action.methodName) method")
-                self.logger.info(self.splashscreenCompletedMessage(methodName: action.methodName))
+            if #available(iOS 14.0, *) {
+                let script = self.splashscreenBridgeScript(for: action)
+                webView.capgo_callAsyncJavaScriptInPage(script, arguments: [:], completionHandler: handleCompletion)
+            } else {
+                let legacyScript = self.splashscreenLegacyBridgeScript(for: action)
+                webView.evaluateJavaScript(legacyScript, completionHandler: handleCompletion)
             }
         }
 
@@ -5632,7 +5612,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
             bypassBackgroundCheckGenerationGuard: true,
             ownerGeneration: ownerGeneration
-        )
+        ) == .queued
     }
 
     @discardableResult
@@ -5644,7 +5624,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             bundle,
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
             bypassBackgroundCheckGenerationGuard: true
-        )
+        ) == .queued
     }
 
     func findReusableStoredBundleForTesting(
@@ -5694,10 +5674,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         _ bundle: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64?
     ) {
-        self.recordAndNotifySupersededVerifiedBundleHandoff(
+        self.recordSupersededVerifiedBundleHandoff(
             bundle,
-            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-            retainUntilConsumed: false
+            admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
         )
     }
 
@@ -5719,7 +5698,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
             plannedDirectUpdate: false,
             consumeForOwningFailedCheck: true
-        )
+        ) == .queued
     }
 
     func clearRetainedNoNeedUpdateReplayIfReplayTokenCurrentForTesting(_ replayToken: UInt64) {
@@ -6978,10 +6957,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         } else if directUpdateResult == .supersededBeforeStaging {
-                            self.recordAndNotifySupersededVerifiedBundleHandoff(
+                            self.recordSupersededVerifiedBundleHandoff(
                                 resolvedNext,
-                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                                retainUntilConsumed: false
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                             self.endBackGroundTaskWithNotif(
                                 msg: "Update downloaded, check superseded before direct update staging",
@@ -7070,10 +7048,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                             case .superseded:
-                                self.recordAndNotifySupersededVerifiedBundleHandoff(
+                                self.recordSupersededVerifiedBundleHandoff(
                                     resolvedNext,
-                                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                                    retainUntilConsumed: false
+                                    admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                                 self.endBackGroundTaskWithNotif(
                                     msg: "Direct update reload failed, update superseded before next bundle queue",
@@ -7141,10 +7118,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         case .superseded:
-                            self.recordAndNotifySupersededVerifiedBundleHandoff(
+                            self.recordSupersededVerifiedBundleHandoff(
                                 resolvedNext,
-                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
-                                retainUntilConsumed: false
+                                admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                             self.endBackGroundTaskWithNotif(
                                 msg: "Update downloaded, check superseded before next bundle queue",
@@ -7717,7 +7693,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func restoreLegacyFallbackBundle(fallbackId: String?, deferVersionBelowNativeStat: Bool = false) {
         let builtin = self.implementation.getBundleInfo(id: BundleInfo.ID_BUILTIN)
         guard let fallbackId, !fallbackId.isEmpty else {
-            self.implementation.restoreCurrentBundle(builtin)
+            self.trackActiveBundleChange { self.implementation.restoreCurrentBundle(builtin) }
             return
         }
         let fallback = self.implementation.getBundleInfo(id: fallbackId)
@@ -7725,9 +7701,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             && self.implementation.canSet(bundle: fallback)
             && self.fallbackMeetsVersionFloor(fallback, deferVersionBelowNativeStat: deferVersionBelowNativeStat)
         if canRestore, !fallback.isBuiltin(), self.implementation.isBundleOnDisk(id: fallback.getId()) {
-            self.implementation.restoreCurrentBundle(fallback)
+            self.trackActiveBundleChange { self.implementation.restoreCurrentBundle(fallback) }
         } else {
-            self.implementation.restoreCurrentBundle(builtin)
+            self.trackActiveBundleChange { self.implementation.restoreCurrentBundle(builtin) }
         }
     }
 

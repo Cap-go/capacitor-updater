@@ -39,6 +39,11 @@ function testReadFeatureFlags() {
   assert.deepEqual(readFeatureFlags('{}'), DEFAULT_FEATURE_FLAGS);
 
   assert.deepEqual(
+    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { shakeMenu: false, allowShakeChannelSelector: false } } })),
+    { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
+  );
+
+  assert.deepEqual(
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { shakeMenu: true } } })),
     { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
   );
@@ -285,6 +290,11 @@ function testConfigureDoesNotMutateHardlinkedSources() {
     assert.equal(fs.readFileSync(sourcePod, 'utf8'), beforePod);
     assert.equal(fs.readFileSync(sourceGradle, 'utf8'), beforeGradle);
     assert.notEqual(fs.readFileSync(workPkg, 'utf8'), beforePkg);
+    assert.notEqual(fs.readFileSync(workPod, 'utf8'), beforePod);
+    assert.notEqual(fs.readFileSync(workGradle, 'utf8'), beforeGradle);
+    for (const dir of [tmpDir, path.dirname(workGradle)]) {
+      assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith('.capgo-')), []);
+    }
   } finally {
     fs.rmSync(sourceDir, { recursive: true, force: true });
     fs.rmSync(tmpDir, { recursive: true, force: true });
