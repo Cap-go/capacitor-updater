@@ -183,8 +183,9 @@ esac''',
             if launch == 'blocked':
                 self.assertIn('Maestro responded before simctl launch returned', result.stdout)
                 self.assertGreaterEqual(log.count('http://127.0.0.1:7001/status'), 2)
+                client_pid = int((self.root / 'client-pid').read_text())
                 with self.assertRaises(ProcessLookupError):
-                    os.kill(int((self.root / 'client-pid').read_text()), 0)
+                    os.kill(client_pid, 0)
             started = self.root / 'started'
             self.assertEqual(len(started.read_text().splitlines()) if started.exists() else 0, int(expected == 0))
             if launch == 'unavailable':
