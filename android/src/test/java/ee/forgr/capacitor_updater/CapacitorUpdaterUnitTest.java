@@ -4858,8 +4858,8 @@ public class CapacitorUpdaterUnitTest {
             assertNotNull(payload);
             final JSObject bundleJson = payload.getJSObject("bundle");
             assertNotNull(bundleJson);
-            assertEquals(newerSelection.getId(), bundleJson.getString("id"));
-            assertNotEquals(acknowledged.getId(), bundleJson.getString("id"));
+            assertEquals(acknowledged.getId(), bundleJson.getString("id"));
+            assertNotEquals(newerSelection.getId(), bundleJson.getString("id"));
         }
     }
 
@@ -4884,6 +4884,10 @@ public class CapacitorUpdaterUnitTest {
             when(readyA.getData()).thenReturn(new JSObject());
             plugin.notifyAppReady(readyA);
 
+            // A background reload without a WebView must retire its own wait and leave no stale owner.
+            setPrivateField(plugin, "appInBackground", true);
+            assertFalse(plugin._reload());
+            assertEquals(-1, getPrivateField(plugin, "pendingNotifyAppReadyPhase"));
             when(updater.getBundleInfo("bundleC003")).thenReturn(bundleC);
             doReturn(bundleC).when(updater).getCurrentBundle();
             invokeSendReadyToJs(plugin, null, "Direct update superseded before replacement armed ready");
@@ -4897,7 +4901,7 @@ public class CapacitorUpdaterUnitTest {
         }
     }
 
-    // Fails if emitReady uses acknowledgedBundleSnapshot while waitPhase is a newer replacement phase.
+    // An earlier acknowledgement must not win while the completion waits for a newer replacement phase.
     @Test
     public void testSupersededSendReadyToJsWaitingOnReplacementPhaseReportsReplacementBundle() throws Exception {
         try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {

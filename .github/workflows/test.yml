@@ -255,7 +255,7 @@ jobs:
           bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
       - name: Verify iOS plugin with all optional features enabled
         run: |
-          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' node scripts/configure-dependencies.mjs
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}' node scripts/configure-dependencies.mjs
           bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
           node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd-variants" present
           CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs
@@ -314,7 +314,7 @@ jobs:
       - name: Enable optional native features for full iOS unit test suite
         run: |
           CAPACITOR_PLATFORM_NAME=ios \
-            CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' \
+            CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}' \
             node scripts/configure-dependencies.mjs
       - name: Build iOS tests once
         run: |
@@ -428,6 +428,8 @@ jobs:
     env:
       CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
       CAPGO_IOS_PARALLEL_TESTING: ${{ matrix.parallel_testing }}
+      # Let Xcode select the device in the same process that runs the shard.
+      CAPGO_IOS_TEST_DESTINATION: 'platform=iOS Simulator,name=iPhone 17 Pro,OS=latest'
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -1011,7 +1013,9 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
+          # First-boot Health and indexing services can starve the XCTest launch.
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
@@ -1020,6 +1024,11 @@ jobs:
           maestro-version: ${{ env.MAESTRO_VERSION }}
       - name: Confirm Maestro installation
         run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Extract live update driver during simulator boot
+        run: |
+          driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
+          bash scripts/maestro/start-ios-live-driver.sh --extract "$driver_dir"
+          echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
       - name: Download iOS app and web assets
         uses: actions/download-artifact@v8
         with:
@@ -1046,6 +1055,15 @@ jobs:
           CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
           MAESTRO_DRIVER_STARTUP_TIMEOUT=90000 \
           ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
+      - name: Preserve simulator startup diagnostics
+        if: failure() || cancelled()
+        run: |
+          results="maestro-results-ios-live-update/${{ matrix.scenario }}"
+          log="$RUNNER_TEMP/capgo-maestro-ios-bootstrap/bootstrap.log"
+          if [[ -f "$log" ]]; then
+            mkdir -p "$results"
+            cp "$log" "$results/bootstrap.log"
+          fi
       - name: Upload live update Maestro artifacts
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
@@ -1168,7 +1186,9 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
+          # Check UI services before starting the recovery driver.
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
@@ -1177,6 +1197,11 @@ jobs:
           maestro-version: ${{ env.MAESTRO_VERSION }}
       - name: Confirm Maestro installation
         run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Extract edge recovery driver during simulator boot
+        run: |
+          driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
+          bash scripts/maestro/start-ios-live-driver.sh --extract "$driver_dir"
+          echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
       - name: Download iOS apps and web assets
         uses: actions/download-artifact@v8
         with:

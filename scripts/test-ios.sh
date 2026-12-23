@@ -4,12 +4,18 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-SIMULATOR_ID=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')
-
-if [[ -z "${SIMULATOR_ID:-}" ]]; then
-  echo "No available iPhone simulator found. Please install one via Xcode." >&2
-  exit 1
+# Hosted shards pass a simulator destination directly. Skip the cold
+# simctl inventory on shards where pre-Xcode setup consumed 229s of 300s.
+destination="${CAPGO_IOS_TEST_DESTINATION:-}"
+if [[ -z "$destination" ]]; then
+  simulator_id=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')
+  if [[ -z "$simulator_id" ]]; then
+    echo "No available iPhone simulator found. Please install one via Xcode." >&2
+    exit 1
+  fi
+  destination="id=$simulator_id"
 fi
+echo "iOS test destination after ${SECONDS}s: $destination"
 
 # CAPGO_IOS_TEST_ACTION lets CI split the work: build-for-testing once, then
 # test-without-building per shard. Defaults to a plain "test" for local runs.
@@ -49,6 +55,26 @@ if [[ -n "${CAPGO_IOS_XCTESTRUN:-}" ]]; then
   BUILD_SELECTION=(-xctestrun "$XCTESTRUN_PATH")
 fi
 
+# Local crypto contract commands need CAPGO_UPDATER_ENCRYPTION compiled in while keeping the repo default stripped.
+ENCRYPTION_BACKUP_DIR=""
+restore_encryption_config() {
+  if [[ -n "$ENCRYPTION_BACKUP_DIR" && -d "$ENCRYPTION_BACKUP_DIR" ]]; then
+    cp "$ENCRYPTION_BACKUP_DIR/Package.swift" "$ROOT_DIR/Package.swift"
+    cp "$ENCRYPTION_BACKUP_DIR/CapgoCapacitorUpdater.podspec" "$ROOT_DIR/CapgoCapacitorUpdater.podspec"
+    cp "$ENCRYPTION_BACKUP_DIR/gradle.properties" "$ROOT_DIR/android/gradle.properties"
+    rm -rf "$ENCRYPTION_BACKUP_DIR"
+  fi
+}
+if [[ "${CAPGO_IOS_ENABLE_ENCRYPTION:-0}" == "1" && "$ACTION" != "test-without-building" && -z "${CAPGO_IOS_XCTESTRUN:-}" ]]; then
+  ENCRYPTION_BACKUP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/capgo-ios-enc.XXXXXX")"
+  trap restore_encryption_config EXIT
+  cp "$ROOT_DIR/Package.swift" "$ENCRYPTION_BACKUP_DIR/Package.swift"
+  cp "$ROOT_DIR/CapgoCapacitorUpdater.podspec" "$ENCRYPTION_BACKUP_DIR/CapgoCapacitorUpdater.podspec"
+  cp "$ROOT_DIR/android/gradle.properties" "$ENCRYPTION_BACKUP_DIR/gradle.properties"
+  CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"publicKey":"-----BEGIN PUBLIC KEY-----\nCONTRACT_TEST\n-----END PUBLIC KEY-----"}}}' \
+    node "$ROOT_DIR/scripts/configure-dependencies.mjs"
+fi
+
 EXTRA_ARGS=()
 # A stable DerivedData path lets CI cache the compiled test bundle between runs.
 if [[ -n "${CAPGO_IOS_DERIVED_DATA:-}" ]]; then
@@ -83,6 +109,6 @@ fi
 
 xcodebuild "$ACTION" \
   "${BUILD_SELECTION[@]}" \
-  -destination "id=${SIMULATOR_ID}" \
+  -destination "$destination" \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
   "$@"

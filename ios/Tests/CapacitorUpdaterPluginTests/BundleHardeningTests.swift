@@ -214,6 +214,7 @@ final class BundleHardeningTests: XCTestCase {
         XCTAssertThrowsError(try CapgoUpdater.assertPhysicallyInsideDirectory(inside.appendingPathComponent("up"), root: inside))
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     // MARK: - AES strictness
 
     private let key = Data((0..<16).map { UInt8($0 * 7 & 0xff) })
@@ -303,6 +304,7 @@ final class BundleHardeningTests: XCTestCase {
         )
         XCTAssertEqual(try Data(contentsOf: file), ciphertext)
     }
+    #endif
 }
 
 extension BundleHardeningTests {
@@ -369,6 +371,7 @@ extension BundleHardeningTests {
         XCTAssertEqual(updater.extractionCalls, 1)
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     func testAesFileDecryptionSupportsZeroBytePlaintext() throws {
         // Precomputed AES-128-CBC + PKCS#7 ciphertext of 0-byte plaintext for test `key` and `iv`.
         let encrypted: [UInt8] = [
@@ -386,6 +389,7 @@ extension BundleHardeningTests {
         let decrypted = try Data(contentsOf: file)
         XCTAssertTrue(decrypted.isEmpty, "0-byte encrypted file must decrypt cleanly to 0 bytes")
     }
+    #endif
 
     func testCryptoCipherWorksSafelyWhenLoggerIsNil() throws {
         CryptoCipher.setLoggerForTesting(nil)
@@ -400,6 +404,7 @@ extension BundleHardeningTests {
         XCTAssertEqual(CryptoCipher.calcChecksum(filePath: missing), "")
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     func testCryptoCipherSupportsX509SpkiPublicKey() throws {
         // Load RSA-2048 fixture PKCS#1 key and wrap it in an X.509 SPKI envelope.
         var current = URL(fileURLWithPath: #filePath)
@@ -468,6 +473,33 @@ extension BundleHardeningTests {
         let sessionKey = "\(Data(repeating: 0x01, count: 16).base64EncodedString()):\(sessionCipherBytes.base64EncodedString())"
         XCTAssertNoThrow(try CryptoCipher.validateDecryptionKey(publicKey: spkiPem, sessionKey: sessionKey))
     }
+    #else
+    func testEncryptionFailsClosedWhenCompiledOut() throws {
+        let nonEmptyKey = "-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"
+        let file = root.appendingPathComponent("compiled-out.bin")
+        try Data("ciphertext".utf8).write(to: file)
+
+        XCTAssertThrowsError(try CryptoCipher.validateDecryptionKey(publicKey: nonEmptyKey, sessionKey: "aXY=:c2Vzc2lvbg=="))
+        XCTAssertThrowsError(try CryptoCipher.decryptBundleChecksum(checksum: "abc", publicKey: nonEmptyKey))
+        XCTAssertThrowsError(
+            try CryptoCipher.decryptFile(
+                filePath: file,
+                publicKey: nonEmptyKey,
+                sessionKey: "aXY=:c2Vzc2lvbg==",
+                version: "1.0.0",
+                expectedCiphertextSha256: CryptoCipher.calcChecksum(filePath: file)
+            )
+        )
+    }
+
+    func testSetPublicKeyDoesNotCrashWithoutLoggerWhenEncryptionStripped() {
+        let nonEmptyKey = "-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"
+        let updater = CapgoUpdater()
+        updater.setPublicKey(nonEmptyKey)
+        XCTAssertEqual(updater.publicKey, nonEmptyKey)
+        XCTAssertThrowsError(try CryptoCipher.decryptChecksum(checksum: "abc", publicKey: updater.publicKey))
+    }
+    #endif
 
     // MARK: - Helper reliability: BundleInfo, DeviceIdHelper, DelayCondition/DelayUpdateUtils
 

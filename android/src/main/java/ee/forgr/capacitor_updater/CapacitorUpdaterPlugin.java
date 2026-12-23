@@ -172,7 +172,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // exposes it to code that runs without a plugin instance.
     private static final class VersionHolder {
 
-        private final String pluginVersion = "9.1.7";
+        private final String pluginVersion = "9.1.9";
     }
 
     static final String PLUGIN_VERSION = new VersionHolder().pluginVersion;
@@ -298,10 +298,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
         int pendingCompletions;
         int waitPhase;
         boolean pageReplaced;
-        int acknowledgedPhaseSnapshot = -1;
-        BundleInfo acknowledgedBundleSnapshot;
-        /** Newest armed phase that timed out without notifyAppReady, retained for superseded completions. */
-        int lastTimedOutReadyPhase = -1;
 
         BackgroundReadyState(final int waitPhase) {
             this.waitPhase = waitPhase;
@@ -1801,9 +1797,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
         logger.info("Cleaning up stale app ready wait for phase " + phase);
         semaphoreReady.arriveAndDeregister();
         this.retirePendingNotifyAppReadyPhase(phase);
-        if (this.backgroundReadyState.lastTimedOutReadyPhase < phase) {
-            this.backgroundReadyState.lastTimedOutReadyPhase = phase;
-        }
     }
 
     private void retirePendingNotifyAppReadyPhase(final int phase) {
@@ -1829,10 +1822,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.pendingNotifyAppReadyWait = true;
         if (carryCompletion) {
             // This check still owns a completion, even if a different check initiated the reload.
-            readyState.waitPhase = this.pendingNotifyAppReadyPhase;
             readyState.pageReplaced = true;
             this.backgroundReadyState = readyState;
         }
+        // A replacement may acknowledge before its superseded completion claims the wait.
+        // Keep the phase with the page so only its own acknowledgement can supply the bundle.
+        this.backgroundReadyState.waitPhase = this.pendingNotifyAppReadyPhase;
         return this.pendingNotifyAppReadyPhase;
     }
 
@@ -2062,21 +2057,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (shouldWait) {
                 readyState.pendingCompletions++;
             }
-            if ((readyState.pageReplaced || current == null) && this.acknowledgedReadyPhase >= 0 && this.acknowledgedReadyBundle != null) {
-                readyState.acknowledgedPhaseSnapshot = this.acknowledgedReadyPhase;
-                readyState.acknowledgedBundleSnapshot = this.acknowledgedReadyBundle;
-                if (
-                    !shouldWait &&
-                    readyState.waitPhase < 0 &&
-                    this.semaphoreReady.getPhase() == readyState.acknowledgedPhaseSnapshot &&
-                    this.semaphoreReady.getRegisteredParties() > 0
-                ) {
-                    readyState.waitPhase = readyState.acknowledgedPhaseSnapshot;
-                    pendingPhase[0] = readyState.waitPhase;
-                    shouldWait = true;
-                    readyState.pendingCompletions++;
-                }
-            }
         }
 
         final Runnable emitReady = () -> {
@@ -2089,30 +2069,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // that ended without that acknowledgement (timeout, retired phase) names the bundle
                 // selected when it ended.
                 final BundleInfo readyBundle;
-                if (
-                    current == null &&
-                    readyState.acknowledgedBundleSnapshot != null &&
-                    readyState.acknowledgedPhaseSnapshot >= 0 &&
-                    readyState.waitPhase == readyState.acknowledgedPhaseSnapshot &&
-                    (readyState.lastTimedOutReadyPhase < 0 || readyState.acknowledgedPhaseSnapshot >= readyState.lastTimedOutReadyPhase)
-                ) {
-                    readyBundle = readyState.acknowledgedBundleSnapshot;
-                } else if (readyState.pageReplaced || current == null) {
-                    if (
-                        readyState.acknowledgedBundleSnapshot != null &&
-                        readyState.acknowledgedPhaseSnapshot >= 0 &&
-                        readyState.waitPhase == readyState.acknowledgedPhaseSnapshot
-                    ) {
-                        readyBundle = readyState.acknowledgedBundleSnapshot;
-                    } else if (
+                if (readyState.pageReplaced || current == null) {
+                    readyBundle =
                         this.acknowledgedReadyBundle != null &&
                         readyState.waitPhase >= 0 &&
                         readyState.waitPhase == this.acknowledgedReadyPhase
-                    ) {
-                        readyBundle = this.acknowledgedReadyBundle;
-                    } else {
-                        readyBundle = this.implementation.getCurrentBundle();
-                    }
+                            ? this.acknowledgedReadyBundle
+                            : this.implementation.getCurrentBundle();
                 } else {
                     readyBundle = current;
                 }
