@@ -358,6 +358,12 @@ run_edge_case_once edge-direct-network-drop
     def test_live_boot_waits_for_already_booted_device(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='selected')
 
+    def test_live_boot_waits_for_selected_booting_device(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='booting')
+
+    def test_live_boot_rejects_selected_shutdown_device(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='shutdown')
+
     def test_live_boot_rejects_failure_with_only_another_device_booted(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='other')
 
@@ -375,7 +381,8 @@ run_edge_case_once edge-direct-network-drop
 
     def run_bootstrap(self, prewarm, trim=False, boot_state='cold'):
         simulator = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
-        booted_id = simulator if boot_state == 'selected' else '11111111-2222-3333-4444-555555555555'
+        booted_id = simulator if boot_state != 'other' else '11111111-2222-3333-4444-555555555555'
+        state_name = {'booting': 'Booting', 'shutdown': 'Shutdown'}.get(boot_state, 'Booted')
         tools = self.root / '.maestro' / 'bin'
         tools.mkdir(parents=True)
         # Exercise macOS system Bash even when Homebrew Bash is first on PATH.
@@ -391,8 +398,8 @@ case "$BOOT_STATE:$2" in
   *:ui) echo light ;;
 esac
 if [ "$2" = boot ] && [ "$BOOT_STATE" != cold ]; then exit 19; fi
-if [ "$*" = "simctl list devices booted -j" ]; then
-  echo '{{"devices":{{"iOS":[{{"udid":"{booted_id}"}}]}}}}'
+if [ "$*" = "simctl list devices -j" ]; then
+  echo '{{"devices":{{"iOS":[{{"udid":"{booted_id}","state":"{state_name}"}}]}}}}'
 fi
 if [ "$*" = "simctl list devices available" ]; then
   echo "-- iOS 18.5 --"
@@ -440,11 +447,11 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 self.assertFalse((self.root / 'diagnostic-stage').exists())
                 return
-            if command == 'wait' and boot_state == 'other':
+            if command == 'wait' and boot_state in ('other', 'shutdown'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text()
-                self.assertIn('simctl list devices booted -j', calls)
+                self.assertIn('simctl list devices -j', calls)
                 self.assertNotIn('simctl bootstatus', calls)
                 return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

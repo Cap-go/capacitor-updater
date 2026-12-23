@@ -74,8 +74,8 @@ boot_simulator() {
     else
       xcrun simctl boot "$@" || {
         status=$?
-        bash "$booted_check" "$1" || exit "$status"
-        echo "[bootstrap] selected simulator already booted, keeping its current services" >&2
+        bash "$booted_check" "$1" --allow-booting || exit "$status"
+        echo "[bootstrap] selected simulator booting or booted, keeping its current services" >&2
       }
       # Do not restart a stopped device without the exclusions.
       xcrun simctl bootstatus "$1" >/dev/null
