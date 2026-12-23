@@ -73,9 +73,23 @@ try {
   await reset();
   assert.equal((await latest()).checksum, 'rebuilt');
   await writeFile(path.join(bundles, 'legacy-true-v2.zip'), bytes);
-  await writeFile(path.join(bundles, 'legacy-true-v2.checksum'), 'second');
+  async function checkFailedControl(action, file, expectedChecksum) {
+    await mkdir(file);
+    const response = await fetch(base + '/api/control/' + action + '?scenario=legacy-true', {
+      method: 'POST',
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(response.status, 500);
+    await rm(file, { recursive: true });
+    assert.equal((await latest()).checksum, expectedChecksum, 'Failed ' + action + ' changed the active release');
+  }
+  const nextChecksum = path.join(bundles, 'legacy-true-v2.checksum');
+  await checkFailedControl('advance', nextChecksum, 'rebuilt');
+  await writeFile(nextChecksum, 'second');
   await request('/api/control/advance?scenario=legacy-true', { method: 'POST' });
   assert.equal((await latest()).checksum, 'second');
+  await rm(checksumFile);
+  await checkFailedControl('reset', checksumFile, 'second');
 
   // Start the recovery wait before the device requests the clean ZIP. A faulted
   // transfer cannot release it, and the wait must not block other server requests.
