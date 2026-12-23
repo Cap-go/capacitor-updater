@@ -168,7 +168,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // exposes it to code that runs without a plugin instance.
     private static final class VersionHolder {
 
-        private final String pluginVersion = "6.54.14";
+        private final String pluginVersion = "8.54.9";
     }
 
     static final String PLUGIN_VERSION = new VersionHolder().pluginVersion;
@@ -1579,10 +1579,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.pendingNotifyAppReadyWait = true;
         if (carryCompletion) {
             // This check still owns a completion, even if a different check initiated the reload.
-            readyState.waitPhase = this.pendingNotifyAppReadyPhase;
             readyState.pageReplaced = true;
             this.backgroundReadyState = readyState;
         }
+        // A replacement may acknowledge before its superseded completion claims the wait.
+        // Keep the phase with the page so only its own acknowledgement can supply the bundle.
+        this.backgroundReadyState.waitPhase = this.pendingNotifyAppReadyPhase;
         return this.pendingNotifyAppReadyPhase;
     }
 
@@ -4309,7 +4311,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.bridge.getLocalServer().hostFiles(path);
                 }
                 webView.loadUrl(targetUrl);
-                this.newestNavigatedReload.accumulateAndGet(reloadNumber, Math::max);
+                // Publish the page before any waiter can observe its navigation marker.
+                synchronized (this.readyGuardLock) {
+                    this.liveReadyPage = new ReadyPageState(path, generation, guardArmed);
+                    this.recordLoadingStampLocked(reloadNumber, generation, guardArmed);
+                    this.newestNavigatedReload.accumulateAndGet(reloadNumber, Math::max);
+                }
                 if (hold != PageTransitionEventGate.NO_HOLD) {
                     this.pageTransitionEvents.navigationStarted(hold);
                 }
@@ -4333,10 +4340,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.newestSettledReload = Math.max(this.newestSettledReload, reloadNumber);
                     this.dispatchOutcomeLock.notifyAll();
                 }
-            }
-            synchronized (this.readyGuardLock) {
-                this.liveReadyPage = new ReadyPageState(path, generation, guardArmed);
-                this.recordLoadingStampLocked(reloadNumber, generation, guardArmed);
             }
             if (!this.keepUrlPathAfterReload) {
                 webView.clearHistory();
@@ -4387,21 +4390,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final AtomicBoolean barrierReached = new AtomicBoolean(false);
         final LongConsumer dispatchFromHoldBarrier = (hold) -> {
             pageTransitionHold.compareAndSet(PageTransitionEventGate.NO_HOLD, hold);
+            if (!this.pageTransitionEvents.refreshPendingDeadlineBeforeBarrierDispatch(hold, this::deliverHeldPluginEvent)) {
+                logger.error("Page transition hold expired before the reload could dispatch from the plugin barrier");
+                rejectDispatch.run();
+                return;
+            }
             postDispatch.run();
-            // Set once the post was submitted: a stall before it lets the fallback post too, and the
-            // second posted runnable finds the dispatch already done.
             barrierReached.set(true);
         };
-        // A plugin thread busy past the dispatch budget must not fail the reload (set() persisted the
-        // bundle already): the dispatch is then posted directly, as without the barrier.
-        // Returns whether it posted the dispatch: only then does the dispatch get another budget.
+        // Only the barrier may post. A late barrier gets one more bounded wait.
         final BooleanSupplier postIfBarrierLate = dispatchFromBarrier
             ? () -> {
                   if (barrierReached.get()) {
                       return false;
                   }
-                  logger.warn("Plugin thread busy, dispatching the reload without waiting for its queued calls");
-                  postDispatch.run();
+                  logger.warn("Plugin thread busy, waiting for the barrier before dispatching the reload");
                   return true;
               }
             : null;
@@ -4505,7 +4508,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * Once that wait ends, the budget counts from the moment the earlier load ended, also when only
      * the main thread saw it ({@code dispatchDeferred}). Deadlines are compared as offsets from now.
      * When the budget runs out before the dispatch was ever posted, {@code postIfBarrierLate} (if
-     * any) posts it and the budget starts again once. A dispatch that was posted in time but has
+     * any) extends the wait once without posting. A dispatch that was posted in time but has
      * not run gets no extra budget.
      */
     private void awaitReloadDispatch(
@@ -5202,7 +5205,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // reload ends the transition loader: this exit leaves nothing.
                 logger.info("A preview was selected while leaving the preview session; keeping it");
                 didReload = true;
-                return true;
+                return false;
             }
             if (stage == PreviewExitStage.FAILED) {
                 logger.error("Could not stage preview fallback bundle");
@@ -5220,8 +5223,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             didReload = true;
             // Unless a newer request loaded another bundle or selected a preview: then leave its preview and
             // session state as they are.
-            this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () -> this.endPreviewSession(true));
-            return true;
+            return this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () -> this.endPreviewSession(true));
         } finally {
             this.clearIncomingPreviewTransition();
             if (!didReload) {
@@ -5313,21 +5315,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (stage == PreviewExitStage.SUPERSEDED) {
             // A preview selected after this exit began owns the bundle and the session: no reset to run.
             logger.info("A preview was selected while resetting to the preview fallback; keeping it");
-            return true;
+            return false;
         }
         if (stage == PreviewExitStage.STAGED) {
             final String stagedPath = stagedPathOut[0];
             if (this.reloadWithoutWaitingForAppReady()) {
                 // Unless a newer request loaded another bundle or selected a preview: then no reset to
                 // finalize and no session to end. The session ends under the same lock as the check.
-                this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () -> {
+                return this.finishPreviewExit(stagedPath, previewSelectionsAtStart, () -> {
                     this.implementation.finalizeResetTransition(previousBundleName, false);
                     this.notifyBundleSetAfterReload(fallback);
                     if (alsoOnFinish != null) {
                         alsoOnFinish.run();
                     }
                 });
-                return true;
             }
         }
         this.implementation.restoreResetState(previousState);
