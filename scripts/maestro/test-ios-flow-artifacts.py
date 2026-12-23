@@ -364,6 +364,9 @@ run_edge_case_once edge-direct-network-drop
     def test_boot_rejects_unresponsive_ui_before_driver_start(self):
         self.run_bootstrap(prewarm=False, boot_state='ui-failure')
 
+    def test_boot_rejects_unknown_appearance_before_driver_start(self):
+        self.run_bootstrap(prewarm=False, boot_state='ui-unknown')
+
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
@@ -381,7 +384,12 @@ run_edge_case_once edge-direct-network-drop
         xcrun = tools / 'xcrun'
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
-if [ "$2" = ui ] && [ "$BOOT_STATE" = ui-failure ]; then exit 17; fi
+case "$BOOT_STATE:$2" in
+  ui-failure:ui) exit 17 ;;
+  ui-unknown:ui) echo unknown ;;
+  selected:ui) echo dark ;;
+  *:ui) echo light ;;
+esac
 if [ "$2" = boot ] && [ "$BOOT_STATE" != cold ]; then exit 19; fi
 if [ "$*" = "simctl list devices booted -j" ]; then
   echo '{{"devices":{{"iOS":[{{"udid":"{booted_id}"}}]}}}}'
@@ -427,7 +435,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and boot_state == 'ui-failure':
+            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 self.assertFalse((self.root / 'diagnostic-stage').exists())
@@ -461,10 +469,13 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         if trim:
             boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]
             self.assertTrue(boot.startswith(f'simctl boot {simulator} '))
-            flags = boot.split()[3:]
-            self.assertIn('--disabledJob=com.apple.healthd', flags)
-            self.assertIn('--disabledJob=com.apple.mediaanalysisd', flags)
-            self.assertTrue(all(flag.startswith('--disabledJob=com.apple.') for flag in flags))
+            expected_jobs = (
+                'healthd', 'healthappd', 'healthrecordsd', 'fitnessintelligenced', 'fitnesscoachingd',
+                'finhealthd', 'apsd', 'icloudmailagent', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
+                'spotlightknowledged', 'spotlightknowledged.updater', 'knowledgeconstructiond',
+                'siriknowledged', 'triald', 'parsecd',
+            )
+            self.assertCountEqual(boot.split()[3:], [f'--disabledJob=com.apple.{job}' for job in expected_jobs])
             for service in ('installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
                 self.assertNotIn(service, boot)
             self.assertEqual(ready, f'simctl bootstatus {simulator}')
