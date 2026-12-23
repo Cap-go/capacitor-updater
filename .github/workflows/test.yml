@@ -968,9 +968,10 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    # Match the app builder and native test shards, including the stock simulator services.
+    runs-on: macOS-latest
     env:
+      CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
       CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
       CAPGO_MAESTRO_BOOT_VERIFY_SLEEP_SECONDS: '1'
@@ -992,7 +993,6 @@ jobs:
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
           CAPGO_MAESTRO_IOS_CHECK_UI: '1'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
@@ -1051,9 +1051,10 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    # Match the app builder and native test shards, including the stock simulator services.
+    runs-on: macOS-latest
     env:
+      CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
     strategy:
@@ -1073,8 +1074,6 @@ jobs:
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
           CAPGO_MAESTRO_IOS_CHECK_UI: '1'
-          # Exclude unused simulator services before live-update XCTest startup.
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
@@ -1213,9 +1212,10 @@ jobs:
     needs:
       - maestro_ios_edge_apps
     timeout-minutes: 10
-    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    # Match the app builder and native test shards, including the stock simulator services.
+    runs-on: macOS-latest
     env:
+      CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
     strategy:
@@ -1246,8 +1246,6 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          # Reduce first-boot contention with the recovery WebView and XCTest.
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
           # Check UI services before starting the recovery driver.
           CAPGO_MAESTRO_IOS_CHECK_UI: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start

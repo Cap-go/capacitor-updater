@@ -42,13 +42,59 @@ while true; do
   sleep 0.5
 done
 echo "Resolved Maestro XCTest runner by bundle ID after ${SECONDS}s"
+# A foreground launch can leave the host client waiting for a reply. Probe
+# the actual driver concurrently, inside the existing startup process group.
+launch_runner() {
+  python3 - "$device" "$bundle" "$port" <<'PYTHON'
+import os
+import signal
+import subprocess
+import sys
+
+device, bundle, port = sys.argv[1:]
+client = subprocess.Popen(
+    ["xcrun", "simctl", "launch", device, bundle],
+    env={**os.environ, "SIMCTL_CHILD_PORT": port},
+)
+probing = False
+try:
+    while True:
+        try:
+            client.wait(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            if not probing:
+                print("simctl launch pending, checking Maestro status", flush=True)
+                probing = True
+        probe = subprocess.run(
+            ["curl", "--noproxy", "*", "--silent", "--fail", "--max-time", "1",
+             f"http://127.0.0.1:{port}/status"],
+            stdout=subprocess.DEVNULL,
+        )
+        if probe.returncode == 0 and client.poll() is None:
+            print("Maestro responded before simctl launch returned", flush=True)
+            client.kill()
+            client.wait()
+            if client.returncode == -signal.SIGKILL:
+                sys.exit(0)
+            break
+finally:
+    if client.poll() is None:
+        client.kill()
+        client.wait()
+
+status = client.returncode
+sys.exit(128 - status if status < 0 else status)
+PYTHON
+}
+
 touch "$work/driver-started"
 # LaunchServices can resolve the container before FrontBoard knows the app.
 # Only an explicit pre-launch rejection means no runner was started. Never
 # repeat an accepted request, an ambiguous failure, or a Maestro flow.
 denial="SBMainWorkspace) for reason: NotFound (\"Application \"$bundle\" is unknown to FrontBoard\")"
 while true; do
-  if SIMCTL_CHILD_PORT="$port" xcrun simctl launch "$device" "$bundle" 2>"$work/launch.log"; then
+  if launch_runner 2>"$work/launch.log"; then
     cat "$work/launch.log" >&2
     break
   else

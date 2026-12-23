@@ -114,7 +114,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
             jar.writestr(f'driver-iPhoneSimulator/Debug-iphonesimulator/{runner}.zip', archive.getvalue())
         for name, body in {
             'nc': 'exit "$FREE"',
-            'curl': 'echo "$*" >> "$HOME/calls"',
+            'curl': 'echo "$*" >> "$HOME/calls"; test -f "$HOME/started"',
             'xcrun': r'''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
 case "$2" in
   install) test -f "$4/Info.plist" ;;
@@ -124,6 +124,14 @@ case "$2" in
   launch)
     test -f "$HOME/registered" || exit 8
     case "$LAUNCH" in
+      unavailable)
+        until grep -Fq 'http://127.0.0.1:7001/status' "$HOME/calls"; do sleep 0.05; done
+        exit 7 ;;
+      blocked)
+        (sleep 2; echo leaked-launch-child) &
+        echo "$$" > "$HOME/client-pid"
+        echo "$4: 123" >> "$HOME/started"
+        exec sleep 30 ;;
       delayed|wrong)
         if [ ! -f "$HOME/denied" ]; then
           touch "$HOME/denied"
@@ -151,13 +159,16 @@ esac''',
         self.assertFalse(calls.exists())
         # Launch must use the already extracted app.
         (lib / 'maestro-ios-driver.jar').unlink()
-        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0)]:
+        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
+                                       ('1', 'blocked', 0), ('1', 'unavailable', 7)]:
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
             for marker in ('registered', 'denied', 'started'):
                 (self.root / marker).unlink(missing_ok=True)
-            result = subprocess.run(['bash', str(script), 'selected', str(work), str(prepared)],
+            supervisor = script.with_name('ios-driver-timeout.sh')
+            command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=5000; run_ios_driver_startup 5 bash "$2" selected "$3" "$4"'
+            result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
                                          'FREE': free, 'LAUNCH': launch},
                                     capture_output=True, text=True, timeout=5)
@@ -172,9 +183,19 @@ esac''',
             self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
             self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'),
                              2 if launch == 'delayed' else 1)
+            if launch == 'blocked':
+                self.assertIn('Maestro responded before simctl launch returned', result.stdout)
+                self.assertNotIn('leaked-launch-child', result.stdout)
+                self.assertGreaterEqual(log.count('http://127.0.0.1:7001/status'), 2)
+                client_pid = int((self.root / 'client-pid').read_text())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(client_pid, 0)
             started = self.root / 'started'
             self.assertEqual(len(started.read_text().splitlines()) if started.exists() else 0, int(expected == 0))
-            self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
+            if launch == 'unavailable':
+                self.assertIn('simctl launch pending', result.stdout)
+            if expected == 0 or launch == 'unavailable':
+                self.assertIn('http://127.0.0.1:7001/status', log)
 
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
@@ -662,6 +683,37 @@ run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDIN
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('selection failed', result.stderr)
                 self.assertFalse(list(self.root.glob('capgo-*')))
+
+    def test_hosted_selection_matches_native_shards_without_changing_local_preference(self):
+        xcrun = self.root / 'xcrun'
+        first = '11111111-2222-3333-4444-555555555555'
+        small = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        xcrun.write_text(f"""#!/bin/sh
+[ "$*" = "simctl list devices available" ] || exit 17
+echo "-- iOS 26.2 --"
+echo "    iPad Pro (22222222-2222-3333-4444-555555555555) (Shutdown)"
+echo "    iPhone 17 Pro ({first}) (Shutdown)"
+echo "    iPhone 16e ({small}) (Shutdown)"
+""")
+        xcrun.chmod(0o755)
+        for hosted, expected in [('0', small), ('1', first)]:
+            result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                    env={'PATH': f'{self.root}:/usr/bin:/bin', 'CAPGO_MAESTRO_IOS_FIRST_IPHONE': hosted},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_hosted_selection_fails_without_preinstalled_iphone(self):
+        xcrun = self.root / 'xcrun'
+        xcrun.write_text('#!/bin/sh\necho "$*" >> "$HOME/calls"\n')
+        xcrun.chmod(0o755)
+        result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
+                                     'CAPGO_MAESTRO_IOS_FIRST_IPHONE': '1'},
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('No preinstalled iPhone', result.stderr)
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['simctl list devices available'])
 
     def test_creation_queries_device_types_only_once(self):
         xcrun = self.root / 'xcrun'
