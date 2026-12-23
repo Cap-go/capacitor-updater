@@ -1013,6 +1013,7 @@ jobs:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
           # First-boot Health and indexing services can starve the XCTest launch.
           CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro

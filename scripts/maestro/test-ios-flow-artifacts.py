@@ -127,6 +127,12 @@ class IOSFlowArtifactTests(unittest.TestCase):
     def test_live_boot_rejects_another_booted_device(self):
         self.check_bootstrap('other')
 
+    def test_live_boot_blocks_unresponsive_ui(self):
+        self.check_bootstrap('ui-failure')
+
+    def test_live_boot_blocks_unresponsive_preferences(self):
+        self.check_bootstrap('preferences-failure')
+
     def check_bootstrap(self, mode):
         booted = SIMULATOR_ID if mode == 'selected' else '11111111-2222-3333-4444-555555555555'
         tools = self.root / '.maestro' / 'bin'
@@ -134,7 +140,10 @@ class IOSFlowArtifactTests(unittest.TestCase):
         (tools / 'bash').symlink_to('/bin/bash')
         for name, body in {
             'xcrun': f"""echo "$*" >> "$HOME/calls"
-if [ "$2" = boot ] && [ "{mode}" != cold ]; then exit 19; fi
+case "{mode}:$2" in
+  selected:boot|other:boot) exit 19 ;;
+  ui-failure:ui|preferences-failure:spawn) exit 17 ;;
+esac
 if [ "$*" = "simctl list devices booted -j" ]; then
   echo '{{"devices":{{"iOS":[{{"udid":"{booted}"}}]}}}}'
 fi
@@ -152,22 +161,36 @@ fi""",
         env = {'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': str(self.root),
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root / 'state'),
                'CAPGO_MAESTRO_IOS_KEEP_DAEMONS': '1' if mode == 'normal' else '0', 'CAPGO_MAESTRO_IOS_PREWARM_DRIVER': '0'}
+        if mode != 'normal':
+            env['CAPGO_MAESTRO_IOS_CHECK_UI'] = '1'
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and mode == 'other':
+            if command == 'wait' and mode in ('other', 'ui-failure', 'preferences-failure'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((self.root / 'state' / 'status').read_text().strip(), 'failed:simulator boot')
-                self.assertNotIn('simctl bootstatus', (self.root / 'calls').read_text())
+                calls = (self.root / 'calls').read_text()
+                if mode == 'other':
+                    self.assertNotIn('simctl bootstatus', calls)
+                elif mode == 'preferences-failure':
+                    self.assertIn(f'simctl spawn {SIMULATOR_ID} defaults domains', calls)
+                    self.assertNotIn('simctl ui', calls)
+                else:
+                    self.assertIn(f'simctl ui {SIMULATOR_ID} appearance', calls)
+                self.assertFalse((self.root / 'driver').exists())
                 return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = (self.root / 'calls').read_text()
         self.assertNotIn('bootout', calls)
         boots = [line for line in calls.splitlines() if line.startswith('simctl boot')]
         if mode == 'normal':
+            self.assertNotIn('simctl ui', calls)
             self.assertEqual(boots, [f'simctl bootstatus {SIMULATOR_ID} -b'])
         else:
+            probe = f'simctl spawn {SIMULATOR_ID} defaults domains'
+            self.assertLess(calls.index('simctl bootstatus'), calls.index(probe))
+            self.assertLess(calls.index(probe), calls.index(f'simctl ui {SIMULATOR_ID} appearance'))
             boot, ready = boots
             self.assertTrue(boot.startswith(f'simctl boot {SIMULATOR_ID} '))
             self.assertIn('--disabledJob=com.apple.healthd', boot.split())
