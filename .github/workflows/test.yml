@@ -1184,7 +1184,9 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
+          # The fault setup launches the app before XCTest. Wait for responsive UI services.
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro

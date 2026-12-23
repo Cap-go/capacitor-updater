@@ -257,6 +257,18 @@ run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDIN
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(result.stdout, '')
 
+    def test_edge_launch_waits_for_bootstrap_and_propagates_timeout(self):
+        for boot, expected in [(1, 1), (0, 124)]:
+            result = self.run_shell(
+                FLOW_FIXTURE + runner_function('launch_example_app') + r'''
+await_ios_bootstrap_driver() { return "$TEST_END"; }
+xcrun() { echo unbounded >&2; }
+run_driver_with_timeout() { echo "$*" >&2; return 124; }
+launch_example_app
+''', ending=str(boot))
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertEqual(result.stderr.strip(), '' if boot else '90 xcrun simctl launch fake-device fake-app')
+
     def run_driver_helper(self, command):
         helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
         return self.run_shell(helper + '\nrun_driver_with_timeout ' + command)
