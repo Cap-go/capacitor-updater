@@ -465,7 +465,9 @@ jobs:
         if: matrix.shard == 'rest-b'
         run: tar -xzf "$RUNNER_TEMP/ios-native-test-products/ios-native-cli-fixtures.tar.gz" -C "$GITHUB_WORKSPACE"
       - name: Select iOS simulator destination
-        run: echo "CAPGO_IOS_TEST_DESTINATION=$(./scripts/ci/select-ios-test-destination.sh)" >> "$GITHUB_ENV"
+        run: |
+          destination="$(./scripts/ci/select-ios-test-destination.sh)"
+          echo "CAPGO_IOS_TEST_DESTINATION=$destination" >> "$GITHUB_ENV"
       - name: Run iOS native tests (${{ matrix.shard }})
         id: test_ios
         run: |

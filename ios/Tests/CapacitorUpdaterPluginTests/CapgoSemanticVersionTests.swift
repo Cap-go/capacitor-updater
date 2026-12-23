@@ -77,5 +77,9 @@ final class CapgoSemanticVersionTests: XCTestCase {
             CapgoSemanticVersion.compareNumericCore("1.\u{FF11}\u{FF10}.0", "1.10.0"),
             .orderedAscending
         )
+        XCTAssertEqual(
+            CapgoSemanticVersion.compareNumericCore("1.2\u{0301}-\u{0301}rc.7", "1.2.5"),
+            .orderedAscending
+        )
     }
 }

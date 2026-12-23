@@ -107,7 +107,7 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         scalar.value >= 48 && scalar.value <= 57
     }
 
-    private static func floorTokenLeadingAsciiDigits(_ token: Substring) -> String {
+    private static func floorTokenLeadingAsciiDigits(_ token: String) -> String {
         var digits = ""
         for scalar in token.unicodeScalars {
             if isFloorAsciiDigitScalar(scalar) {
@@ -120,14 +120,45 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         return trimmed.isEmpty ? "0" : String(trimmed)
     }
 
+    private static let asciiHyphenScalar: UInt32 = 0x2D
+    private static let asciiDotScalar: UInt32 = 0x2E
+    private static let asciiPlusScalar: UInt32 = 0x2B
+
+    private static func compactNonWhitespaceScalars(_ string: String) -> [Unicode.Scalar] {
+        string.unicodeScalars.filter { !Character($0).isWhitespace }
+    }
+
+    /// Cut at the first scalar with the given code point (Character boundaries may hide `-` / `.` from String splits).
+    private static func prefixUntilAsciiScalar(_ scalars: [Unicode.Scalar], code: UInt32) -> [Unicode.Scalar] {
+        guard let index = scalars.firstIndex(where: { $0.value == code }) else {
+            return scalars
+        }
+        return Array(scalars[..<index])
+    }
+
+    private static func dotSeparatedTokens(_ scalars: [Unicode.Scalar]) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for scalar in scalars {
+            if scalar.value == asciiDotScalar {
+                tokens.append(current)
+                current = ""
+            } else {
+                current.unicodeScalars.append(scalar)
+            }
+        }
+        tokens.append(current)
+        return tokens
+    }
+
     private static func numericCore(_ string: String) -> [String]? {
-        let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-        let compact = withoutBuild.filter { !$0.isWhitespace }
-        guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
+        let compactScalars = compactNonWhitespaceScalars(string)
+        guard let firstScalar = compactScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
             return nil
         }
-        let core = compact.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-        let tokens = core.split(separator: ".", omittingEmptySubsequences: false)
+        let withoutBuild = prefixUntilAsciiScalar(compactScalars, code: asciiPlusScalar)
+        let numericScalars = prefixUntilAsciiScalar(withoutBuild, code: asciiHyphenScalar)
+        let tokens = dotSeparatedTokens(numericScalars)
         return (0..<3).map { index in
             guard index < tokens.count else {
                 return "0"
