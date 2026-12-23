@@ -109,6 +109,7 @@ function createScenarioDebugState() {
   };
 }
 
+const preparedChecksums = new Map();
 const scenarioState = new Map(Object.keys(scenarios).map((scenarioId) => [scenarioId, 0]));
 const scenarioDebugState = new Map(
   Object.keys(scenarios).map((scenarioId) => [scenarioId, createScenarioDebugState()]),
@@ -315,7 +316,7 @@ function updateScenarioState(scenario, action) {
   return false;
 }
 
-function handleControl(requestUrl, action) {
+async function handleControl(requestUrl, action) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
@@ -326,6 +327,20 @@ function handleControl(requestUrl, action) {
     return jsonResponse({ error: 'unknown_action' }, { status: 400 });
   }
 
+  // ZIP fixtures are immutable between control commands. Resolve their small
+  // sidecars before launching the app, outside the native update request.
+  if (scenario.delivery === 'zip') {
+    const { version } = getActiveReleaseForScenario(scenario);
+    const pending = loadBundleChecksum(version);
+    preparedChecksums.set(version, pending);
+    let checksum;
+    try {
+      checksum = await pending;
+    } finally {
+      // Leave late-built fixtures readable and never evict a newer reset.
+      if (!checksum && preparedChecksums.get(version) === pending) preparedChecksums.delete(version);
+    }
+  }
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
@@ -492,7 +507,7 @@ async function handleUpdate(request, scenarioId) {
   }
 
   const zipPath = getBundleZipPath(activeRelease.version);
-  const checksum = await loadBundleChecksum(activeRelease.version);
+  const checksum = await (preparedChecksums.get(activeRelease.version) ?? loadBundleChecksum(activeRelease.version));
 
   if (!existsSync(zipPath)) {
     return jsonResponse(
@@ -1003,6 +1018,14 @@ function trackConnection(req) {
 
 const server = http.createServer(async (req, res) => {
   const connection = trackConnection(req);
+  if (req.url?.startsWith('/api/updates/')) {
+    const started = performance.now();
+    res.once('close', () => {
+      const elapsed = Math.round(performance.now() - started);
+      const outcome = res.writableFinished ? res.statusCode : 'disconnected';
+      console.log(`[fake-capgo] update response=${outcome} elapsed=${elapsed}ms`);
+    });
+  }
 
   try {
     const chunks = [];
