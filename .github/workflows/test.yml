@@ -428,6 +428,8 @@ jobs:
     env:
       CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
       CAPGO_IOS_PARALLEL_TESTING: ${{ matrix.parallel_testing }}
+      # Let Xcode select the device in the same process that runs the shard.
+      CAPGO_IOS_TEST_DESTINATION: 'platform=iOS Simulator,name=iPhone 17 Pro,OS=latest'
     steps:
       - name: Check out
         uses: actions/checkout@v7

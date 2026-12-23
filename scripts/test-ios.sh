@@ -4,12 +4,18 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-SIMULATOR_ID=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')
-
-if [[ -z "${SIMULATOR_ID:-}" ]]; then
-  echo "No available iPhone simulator found. Please install one via Xcode." >&2
-  exit 1
+# Hosted shards pass a simulator destination directly. Skip the cold
+# simctl inventory on shards where pre-Xcode setup consumed 229s of 300s.
+destination="${CAPGO_IOS_TEST_DESTINATION:-}"
+if [[ -z "$destination" ]]; then
+  simulator_id=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')
+  if [[ -z "$simulator_id" ]]; then
+    echo "No available iPhone simulator found. Please install one via Xcode." >&2
+    exit 1
+  fi
+  destination="id=$simulator_id"
 fi
+echo "iOS test destination after ${SECONDS}s: $destination"
 
 # CAPGO_IOS_TEST_ACTION lets CI split the work: build-for-testing once, then
 # test-without-building per shard. Defaults to a plain "test" for local runs.
@@ -103,6 +109,6 @@ fi
 
 xcodebuild "$ACTION" \
   "${BUILD_SELECTION[@]}" \
-  -destination "id=${SIMULATOR_ID}" \
+  -destination "$destination" \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
   "$@"
