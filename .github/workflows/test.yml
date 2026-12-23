@@ -1245,6 +1245,8 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          # Reduce first-boot contention with the recovery WebView and XCTest.
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
           # The first edge launch uses FrontBoard before Maestro runs.
           CAPGO_MAESTRO_IOS_CHECK_UI: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start

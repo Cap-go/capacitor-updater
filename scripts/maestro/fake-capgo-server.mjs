@@ -72,6 +72,20 @@ function createBundleDownloadState() {
   };
 }
 
+function recordLaunchReady(debugState, scenarioId, event) {
+  const launchMs = Number(event.metadata?.launch_started_at);
+  if (!Number.isSafeInteger(launchMs) || launchMs <= 0) return;
+  debugState.latestReadyLaunchMs = Math.max(debugState.latestReadyLaunchMs, launchMs);
+  // A delayed builtin event must never replace the applied release's acknowledgement.
+  if (
+    event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version &&
+    launchMs > debugState.readyLaunchMs
+  ) {
+    debugState.lastReadyVersion = event.version_name;
+    debugState.readyLaunchMs = launchMs;
+  }
+}
+
 function createScenarioDebugState() {
   return {
     bundleDownloads: createBundleDownloadState(),
@@ -81,6 +95,7 @@ function createScenarioDebugState() {
     lastUpdateRequest: null,
     lastReadyVersion: null,
     readyLaunchMs: 0,
+    latestReadyLaunchMs: 0,
     requestCounts: {
       channel: 0,
       manifestFile: 0,
@@ -244,13 +259,7 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
       if (event?.action) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
-        if (action === 'app_launch_ready' && event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version) {
-          const launchMs = Number(event.metadata?.launch_started_at);
-          if (Number.isSafeInteger(launchMs) && launchMs > debugState.readyLaunchMs) {
-            debugState.lastReadyVersion = event.version_name;
-            debugState.readyLaunchMs = launchMs;
-          }
-        }
+        if (action === 'app_launch_ready') recordLaunchReady(debugState, scenarioId, event);
         debugState.statsActions.push(action);
       }
     }
@@ -359,7 +368,7 @@ async function handleControlState(requestUrl) {
     while (Date.now() < deadline) {
       const ready = waitForApplied
         ? debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs
-        : debugState.bundleDownloads.served > 0;
+        : debugState.bundleDownloads.served > 0 && (!readyAfterMs || debugState.latestReadyLaunchMs > readyAfterMs);
       if (ready) break;
       await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
     }

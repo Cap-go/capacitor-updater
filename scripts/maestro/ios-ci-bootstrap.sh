@@ -32,7 +32,7 @@ DRIVER_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DRIVER_SECONDS:-300}"
 # shellcheck source=scripts/maestro/ios-driver-timeout.sh
 source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 
-# On disposable live-update runners, prevent unrelated first-boot indexing and
+# On disposable live-update and edge runners, prevent unrelated first-boot indexing and
 # health services from competing with XCTest. Post-boot launchctl calls were
 # themselves starved. These exclusions apply only to this simulator boot.
 TRIMMED_SIMULATOR_DAEMONS=(

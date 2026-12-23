@@ -73,15 +73,23 @@ assert.match(runner, /edge-case-recover-deferred\.yaml[^|]+"EDGE_CASE_ID=\$edge_
 const killRecovery = runner.split('if [[ "$edge_case_id" == "edge-kill-download" ]]; then')[1]?.split('  else')[0];
 assert.ok(killRecovery, 'The runner must handle kill-download before Maestro starts');
 assert.match(killRecovery, /downloads\.aborted >= 1.*bundle none.*launch_example_app/s);
+assert.equal(recovery[coldLaunch - 1]?.runScript, 'edge-case-mark-launch.js');
+assert.equal(recovery[coldLaunch + 2]?.runFlow?.env?.CAPGO_MAESTRO_SUMMARY_WAIT_MS, '${output.remainingSummaryMs}');
 assert.deepEqual(recovery[coldLaunch + 1]?.runScript, {
-  file: 'edge-case-wait-recovery.js',
-  env: { RECOVERY_WAIT: 'waitForCleanBundle', HOST_SERVER_URL: '${HOST_SERVER_URL}', SCENARIO_ID: '${SCENARIO_ID}' },
+  file: 'edge-case-wait-launch.js',
+  env: {
+    WAIT_STAGE: '${EDGE_CASE_ID == "edge-kill-download" ? "resumed" : "queued"}',
+    SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}',
+    HOST_SERVER_URL: '${HOST_SERVER_URL}',
+    SCENARIO_ID: '${SCENARIO_ID}',
+  },
 });
 assert.equal(recovery[coldLaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${DOWNLOADED_PATTERN}');
 assert.equal(recovery[relaunch - 1]?.runScript, 'edge-case-mark-launch.js');
 assert.deepEqual(recovery[relaunch + 1]?.runScript, {
-  file: 'edge-case-wait-applied.js',
+  file: 'edge-case-wait-launch.js',
   env: {
+    WAIT_STAGE: 'applied',
     HOST_SERVER_URL: '${HOST_SERVER_URL}',
     SCENARIO_ID: '${SCENARIO_ID}',
     SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}',
@@ -97,6 +105,11 @@ for (const args of [
   ['120000', '1', '2', '10000'],
   ['120000', 'Infinity', '1', '30000'],
   ['8000', 'Infinity', '1', '0'],
+  ['120000', '2', '1', '10000', 'queued'],
+  ['120000', '1', '2', '10000', 'queued'],
+  ['120000', 'Infinity', '1', '30000', 'queued'],
+  ['120000', 'Infinity', '1', '5000', 'resumed'],
+  ['120000', 'Infinity', 'Infinity', '5000', 'resumed'],
 ]) {
   execFileSync(process.execPath, [fixture, ...args], { timeout: 5000 });
 }

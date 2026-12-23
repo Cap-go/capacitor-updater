@@ -95,13 +95,32 @@ try {
   const reportLaunch = (version, started = 300) =>
     request('/api/stats?scenario=edge-deferred', {
       method: 'POST',
-      body: JSON.stringify([{ action: 'app_launch_ready', version_name: version, metadata: { launch_started_at: String(started) } }]),
+      body: JSON.stringify([
+        { action: 'app_launch_ready', version_name: version, metadata: { launch_started_at: String(started) } },
+      ]),
     });
-  await reportLaunch('1.0');
-  await request('/api/updates/edge-deferred', { method: 'POST', body: JSON.stringify({ version_name: 'edge-deferred-v1' }) });
+  await reportLaunch('1.0', 100);
+  const queuedPath = statePath + '&readyAfterMs=200';
+  const queuedState = request(queuedPath).then((r) => r.json());
+  const queuedSignal = AbortSignal.timeout(2000);
+  while (!logs.includes(queuedPath)) {
+    await once(server.stdout, 'data', { signal: queuedSignal });
+  }
+  await reportLaunch('1.0', 300);
+  assert.equal(
+    (await queuedState).debug.latestReadyLaunchMs,
+    300,
+    'A served ZIP and stale WebView must not release the recovery wait',
+  );
+  await request('/api/updates/edge-deferred', {
+    method: 'POST',
+    body: JSON.stringify({ version_name: 'edge-deferred-v1' }),
+  });
   await reportLaunch('edge-deferred-v1', 100);
   const appliedPath = '/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1&readyAfterMs=200';
-  const expired = await request('/api/control/state?scenario=edge-deferred&deadlineMs=1&waitForAppliedBundle=1&readyAfterMs=200');
+  const expired = await request(
+    '/api/control/state?scenario=edge-deferred&deadlineMs=1&waitForAppliedBundle=1&readyAfterMs=200',
+  );
   assert.equal((await expired.json()).debug.readyLaunchMs, 100, 'An expired poll returns immediately with stale state');
   const appliedState = request(appliedPath).then((r) => r.json());
   const appliedSignal = AbortSignal.timeout(2000);
@@ -110,12 +129,20 @@ try {
   }
   await new Promise((resolve) => setTimeout(resolve, 200));
   await reportLaunch('edge-deferred-v1');
-  assert.equal((await appliedState).debug.readyLaunchMs, 300, 'An earlier launch of the same version cannot release the wait');
+  assert.equal(
+    (await appliedState).debug.readyLaunchMs,
+    300,
+    'An earlier launch of the same version cannot release the wait',
+  );
   await reportLaunch('edge-deferred-v1', 100);
   await reportLaunch('1.0');
   const lateBuiltin = await (await request('/api/control/state?scenario=edge-deferred')).json();
   assert.equal(lateBuiltin.debug.readyLaunchMs, 300, 'A late event cannot move readiness backwards');
-  assert.equal(lateBuiltin.debug.lastReadyVersion, 'edge-deferred-v1', 'A delayed builtin event must not erase readiness');
+  assert.equal(
+    lateBuiltin.debug.lastReadyVersion,
+    'edge-deferred-v1',
+    'A delayed builtin event must not erase readiness',
+  );
   const manifestUpdate = await (
     await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
   ).json();
@@ -135,7 +162,11 @@ try {
   ]);
   const conditionScript = path.join(dir, 'server-condition.mjs');
   for (const [condition, debug] of conditions) {
-    assert.equal(spawnSync(process.execPath, [conditionScript, JSON.stringify({ debug }), condition]).status, 0, condition);
+    assert.equal(
+      spawnSync(process.execPath, [conditionScript, JSON.stringify({ debug }), condition]).status,
+      0,
+      condition,
+    );
     assert.equal(spawnSync(process.execPath, [conditionScript, '{}', condition]).status, 1, condition);
   }
   assert.equal(spawnSync(process.execPath, [conditionScript, '{}', 'process.exit(0)']).status, 2);
