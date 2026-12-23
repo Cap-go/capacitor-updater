@@ -204,6 +204,41 @@ public class HttpsOnlyBuiltinMinimumTest {
         return bundle;
     }
 
+    @Test
+    public void storedBundleBelowNativeRejectedBySet() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        updater.builtinMinimum = true;
+
+        assertFalse(updater.set(retained));
+        assertTrue(updater.isUsingBuiltin());
+        assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo(retained.getId()).getStatus());
+    }
+
+    @Test
+    public void storedBundleBelowNativeRejectedByPendingReload() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        updater.builtinMinimum = true;
+
+        assertFalse(updater.stagePendingReload(retained));
+        assertTrue(updater.isUsingBuiltin());
+    }
+
+    @Test
+    public void storedBundleBelowNativeResetsToBuiltinOnStartup() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.stagePendingReload(retained));
+        updater.autoReset("8", false);
+        assertEquals(retained.getId(), updater.getCurrentBundle().getId());
+
+        updater.builtinMinimum = true;
+        updater.autoReset("8", false);
+        assertTrue(updater.isUsingBuiltin());
+        assertTrue(updater.stats.contains("version_below_native:1.9.9"));
+    }
+
     /**
      * A preview exit compares a newer load against the path its staging stored, captured with the
      * staging: the returned path is the stored one, and a failed staging returns null and stores nothing.

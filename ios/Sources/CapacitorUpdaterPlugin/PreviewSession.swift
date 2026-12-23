@@ -448,7 +448,8 @@ extension CapacitorUpdaterPlugin {
         let previewSessionWasActive: Bool
         let resetState: CapgoUpdater.ResetState
         let stagedQueueGeneration: UInt64
-        let stagedActiveGeneration: UInt64
+        let previousActiveGeneration: UInt64
+        var stagedActiveGeneration: UInt64
         let previewTargetBundleId: String?
         let previewTargetBundlePreviousStatus: String?
         var appId: String
@@ -505,6 +506,7 @@ extension CapacitorUpdaterPlugin {
             previewSessionWasActive: previewWasActive,
             resetState: self.implementation.captureResetState(),
             stagedQueueGeneration: generations.queued,
+            previousActiveGeneration: generations.active,
             stagedActiveGeneration: generations.active,
             previewTargetBundleId: previewTargetBundleId,
             previewTargetBundlePreviousStatus: previewTargetBundlePreviousStatus,
@@ -529,7 +531,7 @@ extension CapacitorUpdaterPlugin {
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
         let targetStatus = self.implementation.getBundleInfo(id: id).getStatus()
-        let rollback = self.capturePreviewSelectionRollbackStateUnderNextBundleLock(
+        var rollback = self.capturePreviewSelectionRollbackStateUnderNextBundleLock(
             previewTargetBundleId: id,
             previewTargetBundlePreviousStatus: targetStatus
         )
@@ -537,6 +539,8 @@ extension CapacitorUpdaterPlugin {
         guard self.implementation.stageBundleActivation(id: id) else {
             return nil
         }
+        self.activeBundleGeneration &+= 1
+        rollback.stagedActiveGeneration = self.activeBundleGeneration
         return (rollback, previousBundleName)
     }
 
@@ -554,6 +558,7 @@ extension CapacitorUpdaterPlugin {
             previewSessionWasActive: previewSessionWasActive,
             resetState: resetState,
             stagedQueueGeneration: 0,
+            previousActiveGeneration: 0,
             stagedActiveGeneration: 0,
             previewTargetBundleId: nil,
             previewTargetBundlePreviousStatus: nil,
@@ -600,6 +605,9 @@ extension CapacitorUpdaterPlugin {
             stagedQueueGeneration: rollback.stagedQueueGeneration,
             stagedActiveGeneration: rollback.stagedActiveGeneration
         )
+        if self.activeBundleGeneration == rollback.stagedActiveGeneration {
+            self.activeBundleGeneration = rollback.previousActiveGeneration
+        }
         self.restorePreviewMetadataDefaults(
             appId: rollback.previewAppId,
             payloadUrl: rollback.previewPayloadUrl,
@@ -773,6 +781,22 @@ extension CapacitorUpdaterPlugin {
         call.resolve(result)
     }
 
+    private func finalizePreviewIfCurrent(
+        _ bundle: BundleInfo, _ previousBundleName: String, _ rollback: PreviewSelectionRollbackState
+    ) -> Bool {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        guard self.activeBundleGeneration == rollback.stagedActiveGeneration else {
+            self.finishPreviewChannelTransition()
+            return false
+        }
+        self.implementation.finalizeBundleActivation(bundle: bundle, previousBundleName: previousBundleName)
+        _ = self.recordPreviewBundle(bundle)
+        self.finishPreviewChannelTransition()
+        self.notifyBundleSet(bundle)
+        return true
+    }
+
     @objc func setPreview(_ call: CAPPluginCall) {
         guard self.allowPreview else {
             call.reject("setPreview not allowed. Set allowPreview to true in your config to enable it.")
@@ -831,10 +855,10 @@ extension CapacitorUpdaterPlugin {
                 call.reject("Reload failed after setting preview \(id)")
                 return
             }
-            self.implementation.finalizeBundleActivation(bundle: bundle, previousBundleName: previousBundleName)
-            _ = self.recordPreviewBundle(bundle)
-            self.finishPreviewChannelTransition()
-            self.notifyBundleSet(bundle)
+            guard self.finalizePreviewIfCurrent(bundle, previousBundleName, rollback) else {
+                call.reject("Preview selection was superseded")
+                return
+            }
             self.showPreviewSessionNoticeIfNeeded()
             call.resolve()
         }
@@ -885,10 +909,9 @@ extension CapacitorUpdaterPlugin {
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")
             return false
         }
-        self.implementation.finalizeBundleActivation(bundle: bundle, previousBundleName: previousBundleName)
-        _ = self.recordPreviewBundle(bundle)
-        self.finishPreviewChannelTransition()
-        self.notifyBundleSet(bundle)
+        guard self.finalizePreviewIfCurrent(bundle, previousBundleName, rollback) else {
+            return false
+        }
         self.showPreviewSessionNoticeIfNeeded()
         return true
     }

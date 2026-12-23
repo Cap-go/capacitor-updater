@@ -289,7 +289,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     let nextBundleLock = NSLock()
     /// Bumped under `nextBundleLock` whenever the active bundle actually changes (set() or a staged direct update),
     /// so a direct update that releases the lock to reload can tell whether another activation happened meanwhile.
-    private var activeBundleGeneration: UInt64 = 0
+    var activeBundleGeneration: UInt64 = 0
     /// Bumped under `nextBundleLock` whenever the queued next bundle is actually changed by next() or the queue path.
     private var queuedBundleGeneration: UInt64 = 0
     private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
@@ -3026,7 +3026,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     return
                 }
                 self.notifyBundleSet(next)
-                _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                if self.queuedBundleGeneration == stagedQueueGeneration {
+                    _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                }
                 self.nextBundleLock.unlock()
                 if next.isBuiltin() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: false)
@@ -3454,11 +3456,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    @discardableResult
+    private enum HandoffResult {
+        case queued, deferred, unqueued
+    }
+
     private func recordSupersededVerifiedBundleHandoff(
         _ bundle: BundleInfo,
         admittedBackgroundCheckGeneration: UInt64?
-    ) -> Bool {
+    ) -> HandoffResult {
         let handledGeneration = admittedBackgroundCheckGeneration ?? self.backgroundCheckGenerationForInstallMark()
         if self.attemptQueueVerifiedHandoffBundle(
             bundle,
@@ -3473,13 +3478,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.pendingVerifiedBundleHandoffForGeneration = nil
             }
             self.downloadLock.unlock()
-            return true
+            return .queued
         }
         if self.shouldDiscardVerifiedHandoffForNewerCommittedSelection(
             bundle,
             handoffCheckGeneration: admittedBackgroundCheckGeneration
         ) {
-            return false
+            return .unqueued
         }
         self.downloadLock.lock()
         if self.shouldDiscardVerifiedHandoffCommittedSelectionUnlocked(
@@ -3487,13 +3492,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             handoffCheckGeneration: admittedBackgroundCheckGeneration
         ) {
             self.downloadLock.unlock()
-            return false
+            return .unqueued
         }
         let candidateGeneration = admittedBackgroundCheckGeneration ?? self.backgroundCheckGeneration
         if let existingGeneration = self.pendingVerifiedBundleHandoffForGeneration,
            existingGeneration > candidateGeneration {
             self.downloadLock.unlock()
-            return false
+            return .unqueued
         }
         self.pendingVerifiedBundleHandoff = bundle
         self.pendingVerifiedBundleHandoffForGeneration = candidateGeneration
@@ -3504,9 +3509,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 admittedBackgroundCheckGeneration: nil,
                 plannedDirectUpdate: false,
                 consumeForOwningFailedCheck: false
-            )
+            ) ? .queued : .unqueued
         }
-        return false
+        // The replacement check owns notification when it flushes this handoff.
+        return .deferred
     }
 
     /// Queues a verified bundle left behind when a superseded check could not write next, or when a replacement check failed before it had an offer.
@@ -3565,11 +3571,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         admittedBackgroundCheckGeneration: UInt64?,
         retainUntilConsumed: Bool
     ) {
-        let alreadyNotified = self.recordSupersededVerifiedBundleHandoff(
+        let result = self.recordSupersededVerifiedBundleHandoff(
             bundle,
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
         )
-        if !alreadyNotified {
+        if result == .unqueued {
             self.notifySupersededVerifiedUpdateAvailable(
                 bundle,
                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
@@ -4335,7 +4341,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     return true
                 }
                 self.notifyBundleSet(pending)
-                _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                if self.queuedBundleGeneration == stagedQueueGeneration {
+                    _ = self.implementation.setNextBundle(next: Optional<String>.none)
+                }
                 self.nextBundleLock.unlock()
                 if pending.isBuiltin() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
@@ -5679,7 +5687,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.recordSupersededVerifiedBundleHandoff(
             bundle,
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
-        )
+        ) == .queued
     }
 
     func recordAndNotifySupersededVerifiedBundleHandoffForTesting(

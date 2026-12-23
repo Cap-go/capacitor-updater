@@ -3686,6 +3686,15 @@ public class CapgoUpdater {
         return bundle != null && !bundle.isErrorStatus() && (bundle.isBuiltin() || this.bundleExists(bundle.getId()));
     }
 
+    private boolean meetsBuiltinMinimum(final BundleInfo bundle) {
+        try {
+            this.requireVersionNotBelowBuiltin(bundle.getVersionName());
+            return true;
+        } catch (IOException belowMinimum) {
+            return false;
+        }
+    }
+
     public Boolean set(final BundleInfo bundle) {
         return this.set(bundle.getId());
     }
@@ -3708,6 +3717,9 @@ public class CapgoUpdater {
             if (newBundle.isBuiltin()) {
                 this.reset();
                 return true;
+            }
+            if (!this.meetsBuiltinMinimum(newBundle)) {
+                return false;
             }
             final File bundle;
             try {
@@ -3739,6 +3751,7 @@ public class CapgoUpdater {
                 return false;
             }
             try {
+                this.requireVersionNotBelowBuiltin(bundle.getVersionName());
                 this.setCurrentBundle(this.getBundleDirectory(bundle.getId()));
                 return true;
             } catch (IOException e) {
@@ -3806,6 +3819,10 @@ public class CapgoUpdater {
         String bundlePath = this.prefs.getString(this.CAP_SERVER_PATH, null);
         if (shouldResetForForeignBundle(bundlePath, currentBundle.isBuiltin(), this.hasStoredBundleInfo(currentBundle.getId()))) {
             logger.info("Current bundle id is not one of the bundle ids stored by this plugin. Triggering reset.");
+            this.reset();
+            return;
+        }
+        if (!currentBundle.isBuiltin() && !this.meetsBuiltinMinimum(currentBundle)) {
             this.reset();
             return;
         }
