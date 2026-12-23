@@ -316,11 +316,52 @@ sleep() { :; }
                 FLOW_FIXTURE + runner_function('launch_example_app') + r'''
 await_ios_bootstrap_driver() { return "$TEST_END"; }
 xcrun() { echo unbounded >&2; }
-run_with_timeout() { echo "$*" >&2; return 124; }
+run_with_timeout() { echo "$1 $2 ${@: -2}" >&2; return 124; }
 launch_example_app
 ''', ending=str(boot))
             self.assertEqual(result.returncode, expected, result.stderr)
-            self.assertEqual(result.stderr.strip(), '' if boot else '90 xcrun simctl launch fake-device fake-app')
+            self.assertEqual(result.stderr.strip(), '' if boot else '90 bash fake-device fake-app')
+
+    def test_edge_install_failure_stops_before_launch(self):
+        result = self.run_shell(FLOW_FIXTURE + runner_function('reinstall_example_app') + r'''
+APP_PATH="$RESULTS_DIR"
+ASSUME_CLEAN_INSTALL=1
+xcrun() { return 19; }
+reinstall_example_app || exit $?
+echo unexpected
+''')
+        self.assertEqual(result.returncode, 19, result.stdout)
+        self.assertNotIn('Installed iOS app', result.stdout)
+
+    def test_edge_launch_requires_registration_and_never_relaunches(self):
+        tool = self.root / 'xcrun'
+        tool.write_text('''#!/bin/sh
+echo "$*" >> "$RESULTS_DIR/calls"
+case "$2" in
+  get_app_container)
+    if [ ! -f "$RESULTS_DIR/lookup" ]; then touch "$RESULTS_DIR/lookup"; exit 1; fi
+    echo "$RESULTS_DIR" ;;
+  launch) exit "$TEST_END" ;;
+  *) exit 20 ;;
+esac
+''')
+        tool.chmod(0o755)
+        (self.results / 'Info.plist').touch()
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        for status in (0, 7):
+            (self.results / 'calls').write_text('')
+            (self.results / 'lookup').unlink(missing_ok=True)
+            result = self.run_shell(FLOW_FIXTURE + helper + runner_function('launch_example_app') + r'''
+export PATH="$(dirname "$RESULTS_DIR"):$PATH"
+await_ios_bootstrap_driver() { :; }
+launch_example_app || exit $?
+''', ending=str(status))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual((self.results / 'calls').read_text().splitlines(), [
+                'simctl get_app_container fake-device fake-app app',
+                'simctl get_app_container fake-device fake-app app',
+                'simctl launch fake-device fake-app',
+            ])
 
     def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):
         result = self.run_shell(

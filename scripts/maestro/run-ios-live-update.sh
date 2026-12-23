@@ -363,7 +363,7 @@ reinstall_example_app() {
     run_cleanup_command 20 xcrun simctl uninstall "$SIMULATOR_ID" "$APP_ID"
   fi
 
-  xcrun simctl install "$SIMULATOR_ID" "$APP_PATH"
+  xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
   echo "Installed iOS app in $((SECONDS - started))s."
   ASSUME_CLEAN_INSTALL=0
 }
@@ -723,8 +723,17 @@ launch_example_app() {
   await_ios_bootstrap_driver || return 1
   # A blocked launch can otherwise consume the entire recovery window.
   local started_at=$SECONDS
-  echo "Launching $APP_ID on $SIMULATOR_ID"
-  run_with_timeout 90 xcrun simctl launch "$SIMULATOR_ID" "$APP_ID" >/dev/null || return $?
+  # Install can return before the device resolves the bundle ID. Poll only
+  # registration, then launch once under the same deadline, even on failure.
+  echo "Waiting for $APP_ID registration on $SIMULATOR_ID"
+  run_with_timeout 90 bash -ec '
+    until app=$(xcrun simctl get_app_container "$1" "$2" app 2>/dev/null) &&
+      [[ -n "$app" && -f "$app/Info.plist" ]]; do
+      sleep 0.5
+    done
+    echo "Registered $2 after ${SECONDS}s, launching on $1"
+    exec xcrun simctl launch "$1" "$2"
+  ' edge-launch "$SIMULATOR_ID" "$APP_ID" || return $?
   echo "Launched $APP_ID in $((SECONDS - started_at))s"
 }
 
