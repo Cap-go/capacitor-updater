@@ -45,12 +45,16 @@ find_first_iphone() {
   local line=""
   local name=""
   local simulator_id=""
+  local runtime=""
 
   while IFS= read -r line; do
-    if [[ "$line" =~ $device_line_regex ]]; then
+    if [[ "$line" =~ ^--[[:space:]](.*)[[:space:]]--$ ]]; then
+      runtime="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ $device_line_regex ]]; then
       name="${BASH_REMATCH[1]}"
       simulator_id="${BASH_REMATCH[2]}"
       if [[ "$name" == iPhone* ]]; then
+        echo "Reusing existing simulator $name ($runtime)" >&2
         printf '%s\n' "$simulator_id"
         return 0
       fi
@@ -76,7 +80,7 @@ device_type_identifier_for_name() {
     line="${line#"${line%%[![:space:]]*}"}"
     identifier="${line##* (}"
     identifier="${identifier%)}"
-    name="${line% ($identifier)}"
+    name="${line% ("$identifier")}"
     if [[ "$name" == "$device_name" && "$identifier" == com.apple.CoreSimulator.SimDeviceType.* ]]; then
       printf '%s\n' "$identifier"
       return 0
@@ -120,6 +124,18 @@ create_lightweight_device() {
   rm -f "$create_error_log"
   return 1
 }
+
+# Hosted shards use the first available iPhone, like scripts/test-ios.sh.
+# Never create a different device between bootstrap and the smoke flow.
+if [[ "${CAPGO_MAESTRO_IOS_FIRST_IPHONE:-0}" == 1 ]]; then
+  simulator_id="$(find_first_iphone)"
+  if [[ -z "$simulator_id" ]]; then
+    echo "No preinstalled iPhone simulator available for hosted Maestro." >&2
+    exit 1
+  fi
+  printf '%s\n' "$simulator_id"
+  exit 0
+fi
 
 for preferred_name in "${preferred_names[@]}"; do
   simulator_id="$(find_existing_device "$preferred_name")"
