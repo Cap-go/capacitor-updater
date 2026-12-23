@@ -157,8 +157,8 @@ case "{mode}:$2" in
   selected:boot|other:boot|booting:boot|shutdown:boot) exit 19 ;;
   ui-failure:ui|preferences-failure:spawn) exit 17 ;;
   # Each stage fits in two seconds, but together they exceed the budget.
-  shared-deadline:bootstatus|shared-deadline:spawn) sleep 0.5 ;;
-  shared-deadline:ui) sleep 1.4; touch "$HOME/ui-complete"; echo light ;;
+  shared-deadline:bootstatus|shared-deadline:spawn) sleep 0.2 ;;
+  shared-deadline:ui) sleep 1.8; touch "$HOME/ui-complete"; echo light ;;
   ui-unknown:ui) echo unknown ;;
   selected:ui) echo dark ;;
   *:ui) echo light ;;
