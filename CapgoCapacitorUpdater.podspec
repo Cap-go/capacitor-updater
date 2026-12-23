@@ -15,12 +15,13 @@ Pod::Spec.new do |s|
   s.dependency 'Capacitor', '~> 8.0'
   s.swift_version = '5.1'
   # `cap sync` rewrites this block via scripts/configure-dependencies.mjs.
-  # By default, optional internal/dev-only features are excluded from compilation.
+  # Optional features are compiled only when enabled in capacitor.config. The checked-in block is used when
+  # the hook never runs and keeps gestures, autoSplashscreen and decryption compiled for existing apps.
   # capgo-updater-features:begin
-  # capgo-updater-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false
+  # capgo-updater-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=true, encryption=true
   s.exclude_files = [
     'ios/Sources/CapacitorUpdaterPlugin/PreviewSession.swift',
   ]
-  s.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited) CAPGO_UPDATER_SHAKE_MENU' }
+  s.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited) CAPGO_UPDATER_SHAKE_MENU CAPGO_UPDATER_AUTO_SPLASHSCREEN CAPGO_UPDATER_ENCRYPTION' }
   # capgo-updater-features:end
 end

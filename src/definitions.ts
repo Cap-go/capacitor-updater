@@ -131,6 +131,12 @@ declare module '@capacitor/cli' {
        * `metadata.error` and optional `metadata.status_code`, not as `download_fail`.
        * Self-hosted Capgo backends must allow the `update_check_error` stats action.
        *
+       * On iOS, `cap copy` / `cap sync` automatically copies `capgo-webview-stats-bootstrap.js`
+       * into the native `public` folder and injects it into `<head>` (when `statsUrl` is not `""`)
+       * so entry-script resource failures are captured without native `WKUserScript` injection.
+       * Standalone or OTA web builds can also load `dist/webview-stats-bootstrap.js` before their
+       * entry script.
+       *
        * @default https://plugin.capgo.app/stats
        * @example https://example.com/api/stats
        */
@@ -145,6 +151,12 @@ declare module '@capacitor/cli' {
        * ships inside the app, and anyone holding the app can recover the session key and read the bundle. If you
        * also need Capgo to be unable to find your app (and so its public key), use a Capgo app id that is not your
        * store bundle id (`appId` in this plugin config) so the app is not identifiable from the dashboard.
+       *
+       * On iOS, `cap sync` compiles native decryption code (`AES.swift`, `RSA.swift`, `CapgoRawRsa.swift`) only when a
+       * non-empty `publicKey` is set in `capacitor.config`. Builds where the sync hook never ran (Capacitor 5, or no
+       * `cap sync`) keep it compiled. If a non-empty key reaches a build without it (for example `cap copy` after adding
+       * the key, or a key injected through a custom `instanceDescriptor`), every encrypted update is rejected: run
+       * `cap sync` and rebuild.
        *
        * Only available for Android and iOS.
        *
@@ -189,6 +201,11 @@ declare module '@capacitor/cli' {
        * Required when using instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`), including the deprecated `directUpdate` values `"atInstall"`, `"onLaunch"`, `"always"`, and `true`.
        * `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`.
        * This removes the need to manually listen for appReady events and call SplashScreen.hide().
+       *
+       * On iOS, `cap sync` compiles the native splashscreen WebView bridge only when this option is `true` in
+       * `capacitor.config`. Builds where the sync hook never ran (Capacitor 5, or no `cap sync`) keep it compiled.
+       * If it is enabled at runtime in a build without it, the plugin logs an error and cannot hide the splashscreen:
+       * run `cap sync` and rebuild.
        *
        * Only available for Android and iOS.
        *
@@ -522,7 +539,12 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
-       * Native gesture support is included by default so runtime setters work even when disabled at launch.
+       * Since 8.55.0, `cap sync` compiles native gesture code (iOS and Android) only when this option,
+       * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} or
+       * {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true`, or when
+       * {@link PluginsConfig.CapacitorUpdater.stripShakeMenu} is `false`. Production builds therefore ship no
+       * dormant gesture handler (App Store Guideline 2.5.19). Capacitor 5 keeps gesture code compiled because its
+       * CLI skips plugin sync hooks.
        *
        * @default false
        * @since  7.5.0
@@ -530,10 +552,15 @@ declare module '@capacitor/cli' {
       shakeMenu?: boolean;
 
       /**
-       * Exclude native gesture code from iOS and Android during `cap sync` when the app never uses
-       * the runtime menu setters. Enabling shakeMenu, allowShakeChannelSelector or allowPreview overrides this flag.
-       * Capacitor 5 keeps gesture support compiled because its CLI skips plugin sync hooks.
-       * @default false
+       * Controls whether `cap sync` excludes native gesture code from iOS and Android.
+       *
+       * Since 8.55.0 gesture code is excluded unless shakeMenu, allowShakeChannelSelector or allowPreview is
+       * enabled. Set this to `false` to keep it compiled for the runtime setters
+       * ({@link CapacitorUpdaterPlugin.setShakeMenu}, {@link CapacitorUpdaterPlugin.setShakeChannelSelector})
+       * without enabling a gesture at launch. Capacitor 5 keeps gesture code compiled because its CLI skips
+       * plugin sync hooks.
+       *
+       * @default true
        */
       stripShakeMenu?: boolean;
 
@@ -555,7 +582,8 @@ declare module '@capacitor/cli' {
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
        *
-       * Native gesture support is included by default so runtime setters work even when disabled at launch.
+       * Setting this to `true` also makes `cap sync` compile native gesture code
+       * (see {@link PluginsConfig.CapacitorUpdater.shakeMenu}).
        *
        * Only available for Android and iOS.
        *
@@ -1772,9 +1800,13 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * Since 8.55.0 native gesture code is compiled only when `shakeMenu`, `allowShakeChannelSelector` or
+   * `allowPreview` is `true` (or `stripShakeMenu` is `false`) in `capacitor.config` at `cap sync`.
+   * Otherwise `enabled: true` rejects with a message asking for that config change, and `enabled: false` is a no-op.
+   *
    * @param options {@link SetShakeMenuOptions} with `enabled: true` to enable or `enabled: false` to disable.
    * @returns {Promise<void>} Resolves when the setting is applied.
-   * @throws {Error} If the operation fails.
+   * @throws {Error} If the operation fails, or if gesture code was not compiled into this build.
    * @since 7.5.0
    */
   setShakeMenu(options: SetShakeMenuOptions): Promise<void>;
@@ -1806,9 +1838,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * Since 8.55.0 this needs native gesture code compiled in at `cap sync`: set `allowShakeChannelSelector: true`
+   * (or `stripShakeMenu: false`) in `capacitor.config`. Otherwise `enabled: true` rejects with that instruction.
+   *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.
    * @returns {Promise<void>} Resolves when the setting is applied.
-   * @throws {Error} If the operation fails.
+   * @throws {Error} If the operation fails, or if gesture code was not compiled into this build.
    * @since 8.43.0
    */
   setShakeChannelSelector(options: SetShakeChannelSelectorOptions): Promise<void>;

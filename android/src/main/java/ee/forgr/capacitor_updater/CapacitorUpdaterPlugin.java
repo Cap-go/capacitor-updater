@@ -168,7 +168,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // exposes it to code that runs without a plugin instance.
     private static final class VersionHolder {
 
-        private final String pluginVersion = "8.54.11";
+        private final String pluginVersion = "8.55.0";
     }
 
     static final String PLUGIN_VERSION = new VersionHolder().pluginVersion;
@@ -8479,7 +8479,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (Boolean.TRUE.equals(enabled) && !ShakeMenuFactory.isSupported()) {
             logger.error("setShakeMenu called while shake menu native code is excluded");
             call.reject(
-                "Shake menu native code is excluded. Set shakeMenu or allowShakeChannelSelector to true in capacitor.config and run cap sync."
+                "Shake menu native code is excluded from this build. Set shakeMenu: true (or stripShakeMenu: false) in capacitor.config and run cap sync."
             );
             return;
         }
@@ -8515,7 +8515,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (Boolean.TRUE.equals(enabled) && !ShakeMenuFactory.isSupported()) {
             logger.error("setShakeChannelSelector called while shake menu native code is excluded");
             call.reject(
-                "Shake channel selector native code is excluded. Set allowShakeChannelSelector to true in capacitor.config and run cap sync."
+                "Shake channel selector native code is excluded from this build. Set allowShakeChannelSelector: true (or stripShakeMenu: false) in capacitor.config and run cap sync."
             );
             return;
         }

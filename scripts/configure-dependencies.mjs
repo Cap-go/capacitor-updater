@@ -5,11 +5,19 @@
  * Reads `plugins.CapacitorUpdater` from `CAPACITOR_CONFIG` and excludes optional
  * internal/dev-only native features from compilation unless explicitly enabled
  * in `capacitor.config`:
- * - Gesture support stays available for runtime setters unless stripShakeMenu explicitly opts out.
+ * - `shakeMenu`, `allowShakeChannelSelector`, `allowPreview` or `stripShakeMenu: false`
  *   -> iOS `ShakeMenu.swift` + `CAPGO_UPDATER_SHAKE_MENU`, Android `ShakeMenu`/`ShakeDetector`/`ThreeFingerPinchDetector`
  * - `allowPreview` -> iOS `PreviewSession.swift` + `CAPGO_UPDATER_PREVIEW`
  * - `allowModifyUrl` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_URL`
  * - `allowModifyAppId` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_APP_ID`
+ * - `autoSplashscreen` -> iOS `WKWebView+CapgoObjcBridge.swift` + `CAPGO_UPDATER_AUTO_SPLASHSCREEN`
+ * - `publicKey` (non-empty) -> iOS `AES.swift`, `RSA.swift`, `CapgoRawRsa.swift` + `CAPGO_UPDATER_ENCRYPTION`
+ *
+ * The checked-in Package.swift / podspec / gradle.properties match DEFAULT_FEATURE_FLAGS: the state used when
+ * this hook never runs (Capacitor 5 CLI, or a build without `cap sync`). It keeps every feature an existing app
+ * may rely on (gestures, encryption, autoSplashscreen) so skipping the hook never removes one.
+ * On Capacitor 5 the CLI never runs plugin hooks; the LTS release cascade runs this script instead, so for a
+ * plugin major <= 5 gestures, encryption and autoSplashscreen always stay compiled.
  *
  * Capacitor runs this hook with cwd set to the plugin root.
  */
@@ -35,6 +43,7 @@ const BOOLEAN_KEYS = [
   'allowPreview',
   'allowModifyUrl',
   'allowModifyAppId',
+  'autoSplashscreen',
 ];
 
 export const DEFAULT_FEATURE_FLAGS = Object.freeze({
@@ -42,9 +51,14 @@ export const DEFAULT_FEATURE_FLAGS = Object.freeze({
   preview: false,
   allowModifyUrl: false,
   allowModifyAppId: false,
+  autoSplashscreen: true,
+  encryption: true,
 });
 
-export function readFeatureFlags(configJson) {
+// Capacitor 5's CLI never runs plugin hooks, so those apps cannot opt in at sync time.
+const LAST_MAJOR_WITHOUT_PLUGIN_HOOKS = 5;
+
+export function readFeatureFlags(configJson, pluginMajor = Number.POSITIVE_INFINITY) {
   if (!configJson) {
     return { ...DEFAULT_FEATURE_FLAGS };
   }
@@ -65,20 +79,31 @@ export function readFeatureFlags(configJson) {
     }
   }
 
+  if (pluginConfig.publicKey !== undefined && typeof pluginConfig.publicKey !== 'string') {
+    throw new Error('CapacitorUpdater.publicKey must be a string.');
+  }
+
   const preview = pluginConfig.allowPreview === true;
+  const noPluginHooks = pluginMajor <= LAST_MAJOR_WITHOUT_PLUGIN_HOOKS;
   const shakeMenu =
-    pluginConfig.stripShakeMenu !== true ||
+    noPluginHooks ||
+    pluginConfig.stripShakeMenu === false ||
     pluginConfig.shakeMenu === true ||
     pluginConfig.allowShakeChannelSelector === true ||
     preview;
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
+  const autoSplashscreen = noPluginHooks || pluginConfig.autoSplashscreen === true;
+  // Native treats any non-empty string as a key, so compile decryption in for whitespace-only keys too.
+  const encryption = noPluginHooks || (typeof pluginConfig.publicKey === 'string' && pluginConfig.publicKey.length > 0);
 
   return {
     shakeMenu,
     preview,
     allowModifyUrl,
     allowModifyAppId,
+    autoSplashscreen,
+    encryption,
   };
 }
 
@@ -96,22 +121,34 @@ function activeSwiftDefines(flags) {
   if (flags.allowModifyAppId) {
     defines.push('CAPGO_UPDATER_ALLOW_MODIFY_APP_ID');
   }
+  if (flags.autoSplashscreen) {
+    defines.push('CAPGO_UPDATER_AUTO_SPLASHSCREEN');
+  }
+  if (flags.encryption) {
+    defines.push('CAPGO_UPDATER_ENCRYPTION');
+  }
   return defines;
 }
 
 function excludedIosFiles(flags) {
   const files = [];
+  if (!flags.encryption) {
+    files.push('AES.swift', 'CapgoRawRsa.swift', 'RSA.swift');
+  }
   if (!flags.preview) {
     files.push('PreviewSession.swift');
   }
   if (!flags.shakeMenu) {
     files.push('ShakeMenu.swift');
   }
+  if (!flags.autoSplashscreen) {
+    files.push('WKWebView+CapgoObjcBridge.swift');
+  }
   return files;
 }
 
 function summaryComment(flags) {
-  return `shakeMenu=${flags.shakeMenu}, preview=${flags.preview}, allowModifyUrl=${flags.allowModifyUrl}, allowModifyAppId=${flags.allowModifyAppId}`;
+  return `shakeMenu=${flags.shakeMenu}, preview=${flags.preview}, allowModifyUrl=${flags.allowModifyUrl}, allowModifyAppId=${flags.allowModifyAppId}, autoSplashscreen=${flags.autoSplashscreen}, encryption=${flags.encryption}`;
 }
 
 export function renderPackageSwift(content, flags) {
@@ -284,10 +321,16 @@ export function configureDependencies(root, flags, platform = '') {
   return wrote;
 }
 
+export function readPluginMajor(root) {
+  const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
+  const major = Number.parseInt(String(version).split('.')[0], 10);
+  return Number.isFinite(major) ? major : Number.POSITIVE_INFINITY;
+}
+
 function main() {
   const platform = (process.env.CAPACITOR_PLATFORM_NAME || '').trim();
-  const flags = readFeatureFlags(process.env.CAPACITOR_CONFIG);
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const flags = readFeatureFlags(process.env.CAPACITOR_CONFIG, readPluginMajor(root));
   const wrote = configureDependencies(root, flags, platform);
   const scope = platform || 'all';
   const changeNote = wrote.length > 0 ? `updated ${wrote.join(', ')}` : 'no changes';
