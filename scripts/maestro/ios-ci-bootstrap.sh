@@ -81,6 +81,15 @@ boot_simulator() {
       # Exercise the preference service with the setting this flow needs.
       # Listing all domains can stall while first-boot services populate them.
       xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
+      # A quick UI query does not exercise guest process startup. Measure
+      # that separately with a read-only command under the same boot deadline.
+      while true; do
+        probe_start=$SECONDS
+        xcrun simctl spawn "$1" defaults read com.apple.Accessibility ReduceMotionEnabled >/dev/null
+        latency=$((SECONDS - probe_start))
+        echo "[bootstrap] simulator process responded after ${SECONDS}s (read took ${latency}s)"
+        if (( latency < 3 )); then break; fi
+      done
       echo "[bootstrap] checking UI appearance after ${SECONDS}s"
       # A valid appearance can still take tens of seconds during first boot.
       # Require a responsive sample before launching XCTest. Each slow sample
