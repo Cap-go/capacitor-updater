@@ -82,12 +82,20 @@ boot_simulator() {
       # Listing all domains can stall while first-boot services populate them.
       xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
       echo "[bootstrap] checking UI appearance after ${SECONDS}s"
-      appearance=$(xcrun simctl ui "$1" appearance)
-      case "$appearance" in
-        light|dark) echo "$appearance" ;;
-        *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
-      esac
-      echo "[bootstrap] simulator UI responded after ${SECONDS}s"
+      # A valid appearance can still take tens of seconds during first boot.
+      # Require a responsive sample before launching XCTest. Each slow sample
+      # is itself the polling interval and consumes the same boot deadline.
+      while true; do
+        probe_start=$SECONDS
+        appearance=$(xcrun simctl ui "$1" appearance)
+        latency=$((SECONDS - probe_start))
+        case "$appearance" in
+          light|dark) ;;
+          *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
+        esac
+        echo "[bootstrap] simulator UI responded after ${SECONDS}s ($appearance, query took ${latency}s)"
+        if (( latency < 3 )); then break; fi
+      done
     fi
   ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
 }

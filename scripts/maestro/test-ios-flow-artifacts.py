@@ -496,6 +496,9 @@ run_edge_case_once edge-direct-network-drop
     def test_boot_rejects_unresponsive_ui_before_driver_start(self):
         self.run_bootstrap(prewarm=False, boot_state='ui-failure')
 
+    def test_slow_valid_ui_response_requires_a_responsive_sample(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-ui')
+
     def test_boot_rejects_unknown_appearance_before_driver_start(self):
         self.run_bootstrap(prewarm=False, boot_state='ui-unknown')
 
@@ -527,6 +530,12 @@ case "$BOOT_STATE:$2" in
   ui-failure:ui|preferences-failure:spawn) exit 17 ;;
   shared-deadline:bootstatus) sleep 0.7 ;;
   shared-deadline:ui) sleep 1.5; touch "$HOME/ui-complete"; echo light ;;
+  slow-ui:ui)
+    if [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 3.1
+    fi
+    echo light ;;
   ui-unknown:ui) echo unknown ;;
   selected:ui) echo dark ;;
   *:ui) echo light ;;
@@ -614,7 +623,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         if prewarm:
             self.assertNotIn(probe, calls)
         else:
-            self.assertEqual(calls.count(probe), 1)
+            self.assertEqual(calls.count(probe), 2 if boot_state == 'slow-ui' else 1)
             preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
             self.assertNotIn('defaults domains', calls)
             self.assertEqual(calls.count(preferences), 1)
