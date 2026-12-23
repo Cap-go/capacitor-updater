@@ -475,6 +475,12 @@ run_edge_case_once edge-direct-network-drop
     def test_boot_rejects_unknown_appearance_before_driver_start(self):
         self.run_bootstrap(prewarm=False, boot_state='ui-unknown')
 
+    def test_fresh_boot_stops_on_foreground_launch_failure(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='launch-failure')
+
+    def test_fresh_boot_stops_on_foreground_cleanup_failure(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='terminate-failure')
+
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
@@ -494,12 +500,12 @@ run_edge_case_once edge-direct-network-drop
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
 case "$BOOT_STATE:$2" in
-  ui-failure:ui) exit 17 ;;
+  ui-failure:ui|launch-failure:launch|terminate-failure:terminate) exit 17 ;;
   ui-unknown:ui) echo unknown ;;
   selected:ui) echo dark ;;
   *:ui) echo light ;;
 esac
-if [ "$2" = boot ] && [ "$BOOT_STATE" != cold ]; then exit 19; fi
+case "$BOOT_STATE:$2" in selected:boot|booting:boot|other:boot|shutdown:boot) exit 19 ;; esac
 if [ "$*" = "simctl list devices -j" ]; then
   echo '{{"devices":{{"iOS":[{{"udid":"{booted_id}","state":"{state_name}"}}]}}}}'
 fi
@@ -541,12 +547,17 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         if not prewarm:
             env['CAPGO_MAESTRO_IOS_CHECK_UI'] = '1'
             env['CAPGO_MAESTRO_IOS_PREWARM_DRIVER'] = '0'
+        launch = f'simctl launch {simulator} com.apple.Preferences'
+        terminate = f'simctl terminate {simulator} com.apple.Preferences'
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown'):
+            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'launch-failure', 'terminate-failure'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
+                calls = (self.root / 'calls').read_text().splitlines()
+                self.assertEqual(calls.count(launch), int(boot_state in ('launch-failure', 'terminate-failure')))
+                self.assertEqual(calls.count(terminate), int(boot_state == 'terminate-failure'))
                 self.assertFalse((self.root / 'diagnostic-stage').exists())
                 return
             if command == 'wait' and boot_state in ('other', 'shutdown'):
@@ -567,6 +578,14 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertIn('deferring Maestro startup', result.stdout)
         calls = (self.root / 'calls').read_text()
         probe = f'simctl ui {simulator} appearance'
+        if trim and boot_state == 'cold' and not prewarm:
+            self.assertEqual(calls.splitlines().count(launch), 1)
+            self.assertEqual(calls.splitlines().count(terminate), 1)
+            self.assertLess(calls.index(probe), calls.index(launch))
+            self.assertLess(calls.index(launch), calls.index(terminate))
+        else:
+            self.assertNotIn(launch, calls)
+            self.assertNotIn(terminate, calls)
         if prewarm:
             self.assertNotIn(probe, calls)
         else:
