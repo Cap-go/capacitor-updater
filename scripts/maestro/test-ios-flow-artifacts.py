@@ -124,6 +124,12 @@ class IOSFlowArtifactTests(unittest.TestCase):
     def test_live_boot_accepts_selected_device_already_booted(self):
         self.check_bootstrap('selected')
 
+    def test_live_boot_waits_for_selected_booting_device(self):
+        self.check_bootstrap('booting')
+
+    def test_live_boot_rejects_selected_shutdown_device(self):
+        self.check_bootstrap('shutdown')
+
     def test_live_boot_rejects_another_booted_device(self):
         self.check_bootstrap('other')
 
@@ -137,21 +143,22 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.check_bootstrap('preferences-failure')
 
     def check_bootstrap(self, mode):
-        booted = SIMULATOR_ID if mode == 'selected' else '11111111-2222-3333-4444-555555555555'
+        booted = SIMULATOR_ID if mode != 'other' else '11111111-2222-3333-4444-555555555555'
+        state_name = {'booting': 'Booting', 'shutdown': 'Shutdown'}.get(mode, 'Booted')
         tools = self.root / '.maestro' / 'bin'
         tools.mkdir(parents=True)
         (tools / 'bash').symlink_to('/bin/bash')
         for name, body in {
             'xcrun': f"""echo "$*" >> "$HOME/calls"
 case "{mode}:$2" in
-  selected:boot|other:boot) exit 19 ;;
+  selected:boot|other:boot|booting:boot|shutdown:boot) exit 19 ;;
   ui-failure:ui|preferences-failure:spawn) exit 17 ;;
   ui-unknown:ui) echo unknown ;;
   selected:ui) echo dark ;;
   *:ui) echo light ;;
 esac
-if [ "$*" = "simctl list devices booted -j" ]; then
-  echo '{{"devices":{{"iOS":[{{"udid":"{booted}"}}]}}}}'
+if [ "$*" = "simctl list devices -j" ]; then
+  echo '{{"devices":{{"iOS":[{{"udid":"{booted}","state":"{state_name}"}}]}}}}'
 fi
 if [ "$*" = "simctl list devices available" ]; then
   echo "-- iOS 18.5 --"
@@ -173,11 +180,11 @@ fi""",
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and mode in ('other', 'ui-failure', 'ui-unknown', 'preferences-failure'):
+            if command == 'wait' and mode in ('other', 'shutdown', 'ui-failure', 'ui-unknown', 'preferences-failure'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((self.root / 'state' / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text()
-                if mode == 'other':
+                if mode in ('other', 'shutdown'):
                     self.assertNotIn('simctl bootstatus', calls)
                 elif mode == 'preferences-failure':
                     self.assertIn(f'simctl spawn {SIMULATOR_ID} defaults domains', calls)
