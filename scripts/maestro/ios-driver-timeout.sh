@@ -3,7 +3,9 @@
 # Ordinary calls run in a subshell. During startup the parent needs the
 # supervisor PID itself so it can forward a signal before EXIT cleanup.
 run_with_timeout() (
-  exec_ios_supervisor "$1" command "${@:2}"
+  local timeout_seconds="$1"
+  shift
+  exec_ios_supervisor "$timeout_seconds" command "$@"
 )
 
 run_ios_driver_startup() {
