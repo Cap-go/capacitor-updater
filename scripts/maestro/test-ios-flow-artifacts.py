@@ -684,6 +684,37 @@ run_selected_scenarios() {{ echo "$SIMULATOR_ID:$CAPGO_MAESTRO_IOS_DRIVER_PENDIN
                 self.assertIn('selection failed', result.stderr)
                 self.assertFalse(list(self.root.glob('capgo-*')))
 
+    def test_hosted_selection_matches_native_shards_without_changing_local_preference(self):
+        xcrun = self.root / 'xcrun'
+        first = '11111111-2222-3333-4444-555555555555'
+        small = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        xcrun.write_text(f"""#!/bin/sh
+[ "$*" = "simctl list devices available" ] || exit 17
+echo "-- iOS 26.2 --"
+echo "    iPad Pro (22222222-2222-3333-4444-555555555555) (Shutdown)"
+echo "    iPhone 17 Pro ({first}) (Shutdown)"
+echo "    iPhone 16e ({small}) (Shutdown)"
+""")
+        xcrun.chmod(0o755)
+        for hosted, expected in [('0', small), ('1', first)]:
+            result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                    env={'PATH': f'{self.root}:/usr/bin:/bin', 'CAPGO_MAESTRO_IOS_FIRST_IPHONE': hosted},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_hosted_selection_fails_without_preinstalled_iphone(self):
+        xcrun = self.root / 'xcrun'
+        xcrun.write_text('#!/bin/sh\necho "$*" >> "$HOME/calls"\n')
+        xcrun.chmod(0o755)
+        result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
+                                     'CAPGO_MAESTRO_IOS_FIRST_IPHONE': '1'},
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('No preinstalled iPhone', result.stderr)
+        self.assertEqual((self.root / 'calls').read_text().splitlines(), ['simctl list devices available'])
+
     def test_creation_queries_device_types_only_once(self):
         xcrun = self.root / 'xcrun'
         xcrun.write_text("""#!/bin/sh
