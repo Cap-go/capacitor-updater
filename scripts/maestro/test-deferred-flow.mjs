@@ -148,4 +148,29 @@ assert.deepEqual(direct[launch + 2]?.extendedWaitUntil, {
   visible: '${APPLIED_PATTERN}|${DOWNLOADED_PATTERN}',
   timeout: '${output.remainingSummaryMs}',
 });
-console.log('Deferred and direct recovery flow checks passed.');
+
+const [, onLaunch] = Bun.YAML.parse(await readFile(new URL('live-update-on-launch.yaml', flowDir), 'utf8'));
+const queued = onLaunch.find((step) => step.runFlow?.when?.visible === '${QUEUED_PATTERN}')?.runFlow;
+assert.equal(queued?.commands[0]?.pressKey, 'Home');
+for (const [steps, visible] of [
+  [onLaunch, '${APPLIED_PATTERN}|${QUEUED_PATTERN}'],
+  [queued.commands, '${APPLIED_PATTERN}'],
+]) {
+  const index = steps.indexOf('launchApp');
+  assert.equal(steps[index - 1]?.runScript, 'edge-case-mark-launch.js');
+  assert.deepEqual(steps[index + 1]?.runScript, {
+    file: 'edge-case-wait-launch.js',
+    env: {
+      WAIT_STAGE: 'applied',
+      HOST_SERVER_URL: '${HOST_SERVER_URL}',
+      SCENARIO_ID: 'on-launch',
+      SUMMARY_BUDGET: '120000',
+    },
+  });
+  assert.deepEqual(steps[index + 2]?.extendedWaitUntil, { visible, timeout: '${output.remainingSummaryMs}' });
+}
+assert.deepEqual(onLaunch.slice(-2), [
+  { assertVisible: '${APPLIED_PATTERN}' },
+  { assertVisible: '@capgo/capacitor-updater' },
+]);
+console.log('Deferred, direct and on-launch flow checks passed.');

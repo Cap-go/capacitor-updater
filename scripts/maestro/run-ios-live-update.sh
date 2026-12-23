@@ -645,6 +645,7 @@ run_on_launch_assert() {
     'on-launch-first-release' \
     "$ROOT_DIR/.maestro/ios/live-update-on-launch.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
+    "HOST_SERVER_URL=$HOST_SERVER_URL" \
     "QUEUED_PATTERN=$queued_pattern"
 }
 
