@@ -59,6 +59,8 @@ boot_simulator() {
   local simulator_id="$1" label
   # Keep boot and both readiness probes under one supervisor. A completed
   # bootstatus and a registered app alone do not prove UI services respond.
+  # Leave the first foreground launch to XCTest. Opening Settings here
+  # can stall a healthy boot before the real driver even starts.
   set -- "$simulator_id"
   if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" == 0 ]]; then
     for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
@@ -67,19 +69,16 @@ boot_simulator() {
     echo "[bootstrap] excluding ${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator jobs at boot"
   fi
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" bash -ec '
-    fresh_boot=0
     booted_check=$1
     shift
     if (( $# == 1 )); then
       xcrun simctl bootstatus "$1" -b >/dev/null
     else
-      if xcrun simctl boot "$@"; then
-        fresh_boot=1
-      else
+      xcrun simctl boot "$@" || {
         status=$?
         bash "$booted_check" "$1" --allow-booting || exit "$status"
         echo "[bootstrap] selected simulator booting or booted, keeping its current services" >&2
-      fi
+      }
       # Do not restart a stopped device without the exclusions.
       xcrun simctl bootstatus "$1" >/dev/null
     fi
@@ -93,14 +92,6 @@ boot_simulator() {
         *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
       esac
       echo "[bootstrap] simulator UI responded after ${SECONDS}s"
-      # Appearance can succeed while the first FrontBoard launch still blocks.
-      # Exercise it once on a freshly booted CI device under the same deadline.
-      if (( fresh_boot )); then
-        echo "[bootstrap] checking foreground launch after ${SECONDS}s"
-        xcrun simctl launch "$1" com.apple.Preferences
-        xcrun simctl terminate "$1" com.apple.Preferences
-        echo "[bootstrap] foreground launch completed after ${SECONDS}s"
-      fi
     fi
   ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
 }
