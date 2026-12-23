@@ -624,12 +624,12 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertTrue(boot.startswith(f'simctl boot {simulator} '))
             expected_jobs = (
                 'healthd', 'healthappd', 'healthrecordsd', 'fitnessintelligenced', 'fitnesscoachingd',
-                'finhealthd', 'apsd', 'icloudmailagent', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
+                'finhealthd', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
                 'spotlightknowledged', 'spotlightknowledged.updater', 'knowledgeconstructiond',
-                'siriknowledged', 'triald', 'parsecd',
+                'siriknowledged',
             )
             self.assertCountEqual(boot.split()[3:], [f'--disabledJob=com.apple.{job}' for job in expected_jobs])
-            for service in ('installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
+            for service in ('apsd', 'installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
                 self.assertNotIn(service, boot)
             self.assertEqual(ready, f'simctl bootstatus {simulator}')
         else:

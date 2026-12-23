@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Boots the iOS simulator and starts the Maestro XCTest driver in the background, so CI overlaps
-# that work with the Maestro cache restore and the artifact download. The flows then reuse the
-# running driver (`--no-reinstall-driver`) instead of paying a cold driver start inside the
-# 10 minute job cap.
+# Hosted jobs stage Maestro and the app before boot. Run boot in the background
+# so the foreground can prepare the test server, then start XCTest in the flow.
 #
 #   ios-ci-bootstrap.sh start            Start the background bootstrap (it also picks the simulator).
 #                                        Set CAPGO_MAESTRO_IOS_PREWARM_DRIVER=0 for boot only.
@@ -42,8 +40,6 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.fitnessintelligenced
   com.apple.fitnesscoachingd
   com.apple.finhealthd
-  com.apple.apsd
-  com.apple.icloudmailagent
   com.apple.photoanalysisd
   com.apple.mediaanalysisd
   com.apple.suggestd
@@ -51,8 +47,6 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.spotlightknowledged.updater
   com.apple.knowledgeconstructiond
   com.apple.siriknowledged
-  com.apple.triald
-  com.apple.parsecd
 )
 
 boot_simulator() {
@@ -128,8 +122,6 @@ run_bootstrap() {
   IOS_MAESTRO_BIN_DIR=""
   trap finish_bootstrap EXIT
 
-  # Selecting (or creating) the simulator takes 40-90s on slow runners; doing it here lets the
-  # foreground Maestro cache restore start right after checkout.
   stage_started "simulator select"
   simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
   echo "$simulator_id" > "$SIMULATOR_ID_FILE.tmp"
@@ -141,7 +133,7 @@ run_bootstrap() {
   boot_simulator "$simulator_id"
   stage_done
 
-  # The foreground setup-maestro step restores Maestro from the cache while the simulator boots.
+  # The foreground signals the prepared installation after start resets the state directory.
   stage_started "maestro install"
   # Publish readiness before collecting diagnostics. A process listing on a saturated
   # runner can block the app install even after bootstatus succeeds.
