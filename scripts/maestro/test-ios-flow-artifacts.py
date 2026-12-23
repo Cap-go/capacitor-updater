@@ -451,7 +451,7 @@ echo unexpected
 
     def test_live_driver_exhausting_flow_budget_cannot_start_a_second_attempt(self):
         result = self.run_shell(
-            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
             + r"""
 ROOT_DIR=/fixture
 CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
@@ -468,13 +468,60 @@ run_flow live fake-flow
         self.assertEqual(result.stdout.strip(), '10 bash fake-device /private-bin /prepared')
         self.assertEqual(list(self.results.rglob('attempt-*')), [])
 
+    def test_hosted_edge_starts_driver_once_before_app_and_charges_recovery(self):
+        script = (
+            FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text()
+            + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
+            + runner_function('keep_xctest_runner_logs') + JOB_STATE
+            + runner_function('wait_until_stopped') + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal')
+            + runner_function('track_maestro_job') + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
+            + runner_function('reset_ios_maestro_driver')
+            + runner_function('run_edge_case_once') + r'''
+ROOT_DIR=/fake
+HOST_SERVER_URL=http://localhost
+ASSERT_SOURCE_BUILTIN=builtin
+ASSERT_SOURCE_DOWNLOADED=downloaded
+CAPGO_MAESTRO_SUMMARY_WAIT_MS=100
+IOS_DRIVER_USED_BY_FLOW=0
+edge_case_app_scenario() { echo edge-direct; }
+load_scenario_config() { printf 'builtin\t1\t2\n'; }
+control_server() { :; }
+apply_edge_case_fault() { :; }
+launch_example_app() { echo launch; }
+wait_for_edge_case_fault_hit() { :; }
+assert_edge_case_failure_contained() { :; }
+assert_edge_case_recovered() { :; }
+edge_summary_pattern() { echo summary; }
+regex_escape_for_maestro() { echo pattern; }
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+IOS_LIVE_DRIVER_READY=0
+unset SECONDS
+SECONDS=0
+run_ios_driver_startup() {
+  echo "driver $1"
+  if [[ "$TEST_END" == fail ]]; then return 7; fi
+  if [[ "$TEST_END" == expire ]]; then SECONDS=10; else SECONDS=3; fi
+}
+run_with_timeout() { echo "recovery $1"; }
+run_edge_case_once edge-direct-network-drop || exit $?
+echo "original $MAESTRO_TIMEOUT_SECONDS"
+''')
+        for ending, status, expected in [('pass', 0, ['driver 10', 'launch', 'recovery 7', 'original 10']),
+                                         ('fail', 7, ['driver 10']), ('expire', 124, ['driver 10'])]:
+            result = self.run_shell(script, ending=ending)
+            self.assertEqual(result.returncode, status, result.stderr)
+            events = [line for line in result.stdout.splitlines()
+                      if line.startswith(('driver ', 'launch', 'recovery ', 'original '))]
+            self.assertEqual(events, expected)
+
     def test_driver_reuse_and_reset_preserve_each_flow_budget(self):
         result = self.run_shell(
             FLOW_FIXTURE + pathlib.Path(__file__).with_name('maestro-cli-pass.sh').read_text()
             + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
             + runner_function('keep_xctest_runner_logs') + JOB_STATE
             + runner_function('wait_until_stopped') + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal')
-            + runner_function('track_maestro_job') + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            + runner_function('track_maestro_job') + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
             + runner_function('reset_ios_maestro_driver')
             + r"""
 ROOT_DIR=/fixture
@@ -509,7 +556,7 @@ echo "original $MAESTRO_TIMEOUT_SECONDS ${#IOS_MAESTRO_ENV[@]}"
             + runner_function('report_maestro_startup') + runner_function('report_xctest_runner_startup')
             + runner_function('keep_xctest_runner_logs') + JOB_STATE
             + runner_function('wait_until_stopped') + runner_function('kill_process_tree') + runner_function('stop_flow_on_signal')
-            + runner_function('track_maestro_job') + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow')
+            + runner_function('track_maestro_job') + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
             + '\nrun_flow legacy-true-first-release fake-flow\n' * count,
             ending,
         )

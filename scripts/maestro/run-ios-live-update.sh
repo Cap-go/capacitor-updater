@@ -706,6 +706,14 @@ await_ios_bootstrap_driver() {
   fi
 }
 
+start_live_driver() {
+  local flow_seconds="$1"
+  run_ios_driver_startup "$flow_seconds" bash \
+    "$ROOT_DIR/scripts/maestro/start-ios-live-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
+    "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
+  IOS_LIVE_DRIVER_READY=1
+}
+
 run_flow() {
   local label="$1"
   local flow_path="$2"
@@ -735,10 +743,7 @@ run_flow() {
     flow_timeout=$MAESTRO_TIMEOUT_SECONDS
     if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
       local driver_start=$SECONDS
-      run_ios_driver_startup "$flow_timeout" bash \
-        "$ROOT_DIR/scripts/maestro/start-ios-live-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
-        "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
-      IOS_LIVE_DRIVER_READY=1
+      start_live_driver "$flow_timeout" || return $?
       flow_timeout=$((flow_timeout - (SECONDS - driver_start)))
       (( flow_timeout > 0 )) || return 124
     fi
@@ -1100,6 +1105,17 @@ run_edge_case_once() {
   control_server reset "$app_scenario" || return 1
   apply_edge_case_fault "$edge_case_id" "$app_scenario" || return 1
   reinstall_example_app || return 1
+  # Registration and UI queries can succeed while the first foreground launch
+  # still stalls. Start the actual recovery XCTest session first and charge
+  # its startup to this edge flow only.
+  local recovery_timeout="$MAESTRO_TIMEOUT_SECONDS"
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_DRIVER_USED_BY_FLOW" == 0 && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
+    await_ios_bootstrap_driver || return 1
+    local driver_start=$SECONDS
+    start_live_driver "$recovery_timeout" || return $?
+    recovery_timeout=$((recovery_timeout - (SECONDS - driver_start)))
+    (( recovery_timeout > 0 )) || return 124
+  fi
   launch_example_app || return 1
 
   wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
@@ -1162,7 +1178,7 @@ run_edge_case_once() {
     "Next bundle version: $first_release")"
 
   if [[ "$app_scenario" == "edge-direct" ]]; then
-    run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-direct.yaml" \
+    MAESTRO_TIMEOUT_SECONDS="$recovery_timeout" run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-direct.yaml" \
       "CAPGO_MAESTRO_SUMMARY_WAIT_MS=$CAPGO_MAESTRO_SUMMARY_WAIT_MS" \
       "HOST_SERVER_URL=$HOST_SERVER_URL" \
       "SCENARIO_ID=$app_scenario" \
@@ -1170,7 +1186,7 @@ run_edge_case_once() {
       "DOWNLOADED_PATTERN=$downloaded_pattern" \
       "APPLIED_PATTERN=$applied_pattern" || return 1
   else
-    run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-deferred.yaml" \
+    MAESTRO_TIMEOUT_SECONDS="$recovery_timeout" run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-deferred.yaml" \
       "CAPGO_MAESTRO_SUMMARY_WAIT_MS=$CAPGO_MAESTRO_SUMMARY_WAIT_MS" \
       "HOST_SERVER_URL=$HOST_SERVER_URL" \
       "EDGE_CASE_ID=$edge_case_id" \

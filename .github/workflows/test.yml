@@ -1186,7 +1186,7 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          # The fault setup launches the app before XCTest. Wait for responsive UI services.
+          # Check UI services before starting the recovery driver.
           CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
           CAPGO_MAESTRO_IOS_CHECK_UI: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
@@ -1197,6 +1197,11 @@ jobs:
           maestro-version: ${{ env.MAESTRO_VERSION }}
       - name: Confirm Maestro installation
         run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Extract edge recovery driver during simulator boot
+        run: |
+          driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
+          bash scripts/maestro/start-ios-live-driver.sh --extract "$driver_dir"
+          echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
       - name: Download iOS apps and web assets
         uses: actions/download-artifact@v8
         with:
