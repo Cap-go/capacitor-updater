@@ -583,7 +583,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text().splitlines()
                 if boot_state == 'preferences-failure':
-                    self.assertIn(f'simctl spawn {simulator} defaults domains', calls)
+                    self.assertIn(f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true', calls)
                     self.assertNotIn(f'simctl ui {simulator} appearance', calls)
                 if boot_state == 'shared-deadline':
                     self.assertIn(f'simctl ui {simulator} appearance', calls)
@@ -615,7 +615,9 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertNotIn(probe, calls)
         else:
             self.assertEqual(calls.count(probe), 1)
-            preferences = f'simctl spawn {simulator} defaults domains'
+            preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
+            self.assertNotIn('defaults domains', calls)
+            self.assertEqual(calls.count(preferences), 1)
             self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
             self.assertLess(calls.index(preferences), calls.index(probe))
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')

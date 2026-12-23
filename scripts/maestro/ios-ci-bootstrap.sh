@@ -78,7 +78,9 @@ boot_simulator() {
     fi
     if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
       echo "[bootstrap] checking preference service after ${SECONDS}s"
-      xcrun simctl spawn "$1" defaults domains >/dev/null
+      # Exercise the preference service with the setting this flow needs.
+      # Listing all domains can stall while first-boot services populate them.
+      xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
       echo "[bootstrap] checking UI appearance after ${SECONDS}s"
       appearance=$(xcrun simctl ui "$1" appearance)
       case "$appearance" in
@@ -138,10 +140,10 @@ run_bootstrap() {
   # Publish readiness before collecting diagnostics. A process listing on a saturated
   # runner can block the app install even after bootstatus succeeds.
   echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg 2>/dev/null || echo unavailable)"
-  # Reduce Motion is set here, off the boot stage that wait-boot blocks on: right after bootstatus the
-  # simulator's first-boot services saturate the runner and `simctl spawn defaults write` timed out anyway.
-  # The foreground install overlaps it, and it is still done before the driver and any flow start.
-  "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
+  # Without the preference probe, keep the optional animation setup.
+  if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" != 1 ]]; then
+    "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
+  fi
   local waited=0
   until [[ -f "$MAESTRO_READY_FILE" ]]; do
     if ((waited >= INSTALL_TIMEOUT_SECONDS)); then
