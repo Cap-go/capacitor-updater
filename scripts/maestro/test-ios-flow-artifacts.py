@@ -349,6 +349,9 @@ run_edge_case_once edge-direct-network-drop
     def test_live_boot_rejects_failure_with_only_another_device_booted(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='other')
 
+    def test_boot_rejects_unresponsive_ui_before_driver_start(self):
+        self.run_bootstrap(prewarm=False, boot_state='ui-failure')
+
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
@@ -366,6 +369,7 @@ run_edge_case_once edge-direct-network-drop
         xcrun = tools / 'xcrun'
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
+if [ "$2" = ui ] && [ "$BOOT_STATE" = ui-failure ]; then exit 17; fi
 if [ "$2" = boot ] && [ "$BOOT_STATE" != cold ]; then exit 19; fi
 if [ "$*" = "simctl list devices booted -j" ]; then
   echo '{{"devices":{{"iOS":[{{"udid":"{booted_id}"}}]}}}}'
@@ -406,10 +410,16 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         if trim:
             env['CAPGO_MAESTRO_IOS_KEEP_DAEMONS'] = '0'
         if not prewarm:
+            env['CAPGO_MAESTRO_IOS_CHECK_UI'] = '1'
             env['CAPGO_MAESTRO_IOS_PREWARM_DRIVER'] = '0'
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
+            if command == 'wait' and boot_state == 'ui-failure':
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
+                self.assertFalse((self.root / 'diagnostic-stage').exists())
+                return
             if command == 'wait' and boot_state == 'other':
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
@@ -427,6 +437,14 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertFalse((self.root / 'driver').exists())
             self.assertIn('deferring Maestro startup', result.stdout)
         calls = (self.root / 'calls').read_text()
+        probe = f'simctl ui {simulator} appearance'
+        if prewarm:
+            self.assertNotIn(probe, calls)
+        else:
+            self.assertEqual(calls.count(probe), 1)
+            preferences = f'simctl spawn {simulator} defaults domains'
+            self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
+            self.assertLess(calls.index(preferences), calls.index(probe))
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
         if trim:
             boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]

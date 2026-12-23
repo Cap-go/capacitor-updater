@@ -57,28 +57,37 @@ TRIMMED_SIMULATOR_DAEMONS=(
 
 boot_simulator() {
   local simulator_id="$1" label
-  local -a flags=()
-  if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" != 0 ]]; then
-    run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
-    return
+  # Keep boot and both readiness probes under one supervisor. A completed
+  # bootstatus and a registered app alone do not prove UI services respond.
+  set -- "$simulator_id"
+  if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" == 0 ]]; then
+    for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
+      set -- "$@" "--disabledJob=$label"
+    done
+    echo "[bootstrap] excluding ${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator jobs at boot"
   fi
-
-  for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
-    flags+=("--disabledJob=$label")
-  done
-  echo "[bootstrap] excluding ${#flags[@]} simulator jobs at boot"
-  # bootstatus waits for readiness by default. Its -b option could start a
-  # second boot without our exclusions if the simulator shut down meanwhile.
-  run_with_timeout "$BOOT_TIMEOUT_SECONDS" bash -c '
+  run_with_timeout "$BOOT_TIMEOUT_SECONDS" bash -ec '
     booted_check=$1
     shift
-    xcrun simctl boot "$@" || {
-      status=$?
-      bash "$booted_check" "$1" || exit "$status"
-      echo "[bootstrap] selected simulator already booted, keeping its current services" >&2
-    }
-    exec xcrun simctl bootstatus "$1"
-  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$simulator_id" "${flags[@]}" >/dev/null
+    if (( $# == 1 )); then
+      xcrun simctl bootstatus "$1" -b >/dev/null
+    else
+      xcrun simctl boot "$@" || {
+        status=$?
+        bash "$booted_check" "$1" || exit "$status"
+        echo "[bootstrap] selected simulator already booted, keeping its current services" >&2
+      }
+      # Do not restart a stopped device without the exclusions.
+      xcrun simctl bootstatus "$1" >/dev/null
+    fi
+    if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
+      echo "[bootstrap] checking preference service after ${SECONDS}s"
+      xcrun simctl spawn "$1" defaults domains >/dev/null
+      echo "[bootstrap] checking UI appearance after ${SECONDS}s"
+      xcrun simctl ui "$1" appearance
+      echo "[bootstrap] simulator UI responded after ${SECONDS}s"
+    fi
+  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
 }
 
 stage_started() {

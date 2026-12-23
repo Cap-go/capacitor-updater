@@ -984,6 +984,7 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
@@ -1063,6 +1064,7 @@ jobs:
       - name: Boot iOS simulator in background
         env:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
           # Exclude unused simulator services before live-update XCTest startup.
           CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
