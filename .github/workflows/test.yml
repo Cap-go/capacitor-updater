@@ -132,7 +132,8 @@ jobs:
       - name: Verify Android plugin compiles with shakeMenu stripped
         run: |
           export CAPACITOR_PLATFORM_NAME=android
-          trap "CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs" EXIT
+          # No CAPACITOR_CONFIG restores the checked-in defaults.
+          trap "env -u CAPACITOR_CONFIG node scripts/configure-dependencies.mjs" EXIT
           CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"stripShakeMenu":true}}}' node scripts/configure-dependencies.mjs
           (cd android && ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true)
           test -n "$(find android/build/intermediates/javac/debug -name ShakeMenuFactory.class -print -quit)"
@@ -247,10 +248,10 @@ jobs:
           bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
       - name: Verify iOS plugin with all optional features enabled
         run: |
-          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' node scripts/configure-dependencies.mjs
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}' node scripts/configure-dependencies.mjs
           bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
           node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd-variants" present
-          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs
+          CAPACITOR_PLATFORM_NAME=ios node scripts/configure-dependencies.mjs
 
   verify_packed_ios:
     permissions:
@@ -335,7 +336,7 @@ jobs:
       - name: Enable optional native features for full iOS unit test suite
         run: |
           CAPACITOR_PLATFORM_NAME=ios \
-            CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' \
+            CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}' \
             node scripts/configure-dependencies.mjs
       - name: Build iOS tests once
         run: CAPGO_IOS_TEST_ACTION=build-for-testing ./scripts/test-ios.sh

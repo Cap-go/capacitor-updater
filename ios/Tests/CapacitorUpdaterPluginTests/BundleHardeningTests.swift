@@ -202,6 +202,7 @@ final class BundleHardeningTests: XCTestCase {
         XCTAssertThrowsError(try CapgoUpdater.assertPhysicallyInsideDirectory(inside.appendingPathComponent("up"), root: inside))
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     // MARK: - AES strictness
 
     private let key = Data((0..<16).map { UInt8($0 * 7 & 0xff) })
@@ -283,4 +284,30 @@ final class BundleHardeningTests: XCTestCase {
         )
         XCTAssertEqual(try Data(contentsOf: file), ciphertext)
     }
+    #else
+    // Without CAPGO_UPDATER_ENCRYPTION a configured publicKey must reject every encrypted update, never install it.
+    func testEncryptionFailsClosedWhenCompiledOut() throws {
+        let nonEmptyKey = "-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"
+        let sessionKey = "aXY=:c2Vzc2lvbg=="
+        let file = root.appendingPathComponent("compiled-out.bin")
+        try Data("ciphertext".utf8).write(to: file)
+
+        XCTAssertThrowsError(try CryptoCipher.validateDecryptionKey(publicKey: nonEmptyKey, sessionKey: sessionKey))
+        XCTAssertThrowsError(try CryptoCipher.decryptChecksum(checksum: "abc", publicKey: nonEmptyKey))
+        XCTAssertThrowsError(
+            try CryptoCipher.decryptFile(filePath: file, publicKey: nonEmptyKey, sessionKey: sessionKey, version: "1.0.0")
+        )
+        XCTAssertEqual(try Data(contentsOf: file), Data("ciphertext".utf8))
+        XCTAssertEqual(try CryptoCipher.decryptChecksum(checksum: "abc", publicKey: ""), "abc")
+    }
+
+    func testSetPublicKeyKeepsKeyWhenEncryptionStripped() {
+        let nonEmptyKey = "-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "hardening-tests", options: Logger.Options(level: .silent)))
+        updater.setPublicKey(nonEmptyKey)
+        XCTAssertEqual(updater.publicKey, nonEmptyKey)
+        XCTAssertThrowsError(try CryptoCipher.decryptChecksum(checksum: "abc", publicKey: updater.publicKey))
+    }
+    #endif
 }

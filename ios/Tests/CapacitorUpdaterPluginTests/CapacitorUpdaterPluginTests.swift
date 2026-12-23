@@ -1,4 +1,5 @@
 import XCTest
+import WebKit
 @testable import CapacitorUpdaterPlugin
 import Capacitor
 
@@ -20,6 +21,11 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
     private(set) var notifiedEventPayloads: [String: [String: Any]] = [:]
     private(set) var notifiedEventRetainValues: [String: Bool] = [:]
     private(set) var notifiedEvents: [(name: String, data: [String: Any]?, retain: Bool)] = []
+    private(set) var emittedWindowEvents: [(name: String, data: String)] = []
+
+    override func emitWindowJSEvent(eventName: String, data: String) {
+        emittedWindowEvents.append((name: eventName, data: data))
+    }
 
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
         notifiedEventNames.append(eventName)
@@ -960,18 +966,6 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(metadata["previous_href"], "app.js")
         XCTAssertFalse(metadata["source"]?.contains(sourceQuery) ?? true)
         XCTAssertFalse(metadata["href"]?.contains(hrefQuery) ?? true)
-    }
-
-    func testWebViewStatsReporterScriptCapturesRuntimeAndRestartSignals() {
-        let script = WebViewStatsReporter.script
-
-        XCTAssertTrue(script.contains("unhandledrejection"))
-        XCTAssertTrue(script.contains("resource_error"))
-        XCTAssertTrue(script.contains("securitypolicyviolation"))
-        XCTAssertTrue(script.contains("webview_unclean_restart"))
-        XCTAssertTrue(script.contains("webview_dom_content_loaded"))
-        XCTAssertTrue(script.contains("webview_page_loaded"))
-        XCTAssertTrue(script.contains("reportWebViewError"))
     }
 
     private func makeDelayConditionsJSON() throws -> String {
@@ -4543,10 +4537,509 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: nil))
         XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: 1))
         XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: 2))
-        let script = CapacitorUpdaterPlugin.readyGenerationScript(2)
-        XCTAssertTrue(script.contains("window.__CAPGO_READY_GEN=2"))
-        XCTAssertTrue(script.contains("cap.nativePromise"))
-        XCTAssertFalse(script.contains("plugin.notifyAppReady="))
+
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                stalePage: true
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-token",
+                stalePageTokens: ["old-token"]
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-origin-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "clock-jump-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 5_000,
+                nowMonoMs: 750
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-origin-token",
+                pageOriginMs: 2_010,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(pageToken: "fresh-token")
+        ))
+        // When navigation commit tracking is active, outgoing-page calls before didCommit are rejected
+        // even with a fresh token, wall-clock discontinuity, or missing metadata.
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "clock-jump-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 5_000,
+                nowMonoMs: 750,
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        // Once the replacement WKNavigation commits, legacy earlier-v9 OTA bundles sending no metadata
+        // are accepted, while stale tokens and stale origin timestamps remain rejected.
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-token",
+                stalePageTokens: ["old-token"],
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-origin-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750,
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+    }
+
+    // Stand-in for Capacitor's WebViewDelegationHandler: the plugin matches it by class name,
+    // so the tests do not depend on that class being public (it is internal on Capacitor 5).
+    private final class FakeCapacitorDelegationHandler: NSObject, WKNavigationDelegate {
+        func webView(
+            _: WKWebView,
+            decidePolicyFor _: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            decisionHandler(.cancel)
+        }
+    }
+
+    private final class RecordingDelegationHandler: NSObject, WKNavigationDelegate {
+        var didCommitCount = 0
+        var decidePolicyCount = 0
+        var onTerminate: (() -> Void)?
+
+        func webView(_: WKWebView, didCommit _: WKNavigation!) {
+            didCommitCount += 1
+        }
+
+        func webView(
+            _: WKWebView,
+            decidePolicyFor _: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            decidePolicyCount += 1
+            decisionHandler(.cancel)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onTerminate?()
+        }
+    }
+
+    private final class FakeObservableWebView: CapgoNavigationObservableWebView {
+        var navigationDelegate: WKNavigationDelegate?
+        var loadingObserversInstalled = 0
+        var progressObserversInstalled = 0
+        var loadingObserversInvalidated = 0
+        var progressObserversInvalidated = 0
+        private var loadingHandler: ((Bool?, Bool?, Double) -> Void)?
+        private var progressHandler: ((Double?, Double?) -> Void)?
+
+        func observeNavigationLoading(
+            _ handler: @escaping (_ oldValue: Bool?, _ newValue: Bool?, _ estimatedProgress: Double) -> Void
+        ) -> () -> Void {
+            loadingObserversInstalled += 1
+            loadingHandler = handler
+            return { [weak self] in
+                self?.loadingObserversInvalidated += 1
+                self?.loadingHandler = nil
+            }
+        }
+
+        func observeNavigationProgress(
+            _ handler: @escaping (_ oldValue: Double?, _ newValue: Double?) -> Void
+        ) -> () -> Void {
+            progressObserversInstalled += 1
+            progressHandler = handler
+            return { [weak self] in
+                self?.progressObserversInvalidated += 1
+                self?.progressHandler = nil
+            }
+        }
+
+        func fireLoading(old: Bool?, new: Bool?, estimatedProgress: Double) {
+            loadingHandler?(old, new, estimatedProgress)
+        }
+
+        func fireProgress(old: Double?, new: Double?) {
+            progressHandler?(old, new)
+        }
+    }
+
+    func testNavigationCommitProxyWeakTargetAndDelegateConformance() {
+        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
+        var proxy: CapgoNavigationCommitProxy?
+        do {
+            let scopedHandler = FakeCapacitorDelegationHandler()
+            proxy = CapgoNavigationCommitProxy(
+                target: scopedHandler,
+                onDidCommit: ignoreNavigation,
+                onDidFail: ignoreNavigation
+            )
+            XCTAssertTrue(proxy?.target === scopedHandler)
+        }
+        XCTAssertNil(proxy?.target)
+
+        let selectors: [Selector] = [
+            #selector(CapgoNavigationCommitProxy.webView(_:didCommit:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:decidePolicyFor:decisionHandler:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:didFail:withError:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:didFailProvisionalNavigation:withError:)),
+            #selector(CapgoNavigationCommitProxy.webViewWebContentProcessDidTerminate(_:))
+        ]
+        for selector in selectors {
+            XCTAssertTrue(proxy?.responds(to: selector) == true, "Missing delegate selector: \(selector)")
+        }
+    }
+
+    func testInstallNavigationCommitProxyUsesKvoForCustomDelegationHandlerSubclass() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        // The real Capacitor class must resolve under the name the plugin matches.
+        let capacitorHandlerClass = try XCTUnwrap(NSClassFromString(plugin.wrappableNavigationDelegateClassName))
+        XCTAssertEqual(NSStringFromClass(capacitorHandlerClass), plugin.wrappableNavigationDelegateClassName)
+        XCTAssertTrue(capacitorHandlerClass.conforms(to: WKNavigationDelegate.self))
+        plugin.wrappableNavigationDelegateClassName = NSStringFromClass(FakeCapacitorDelegationHandler.self)
+        let exactHandler = FakeCapacitorDelegationHandler()
+        let customHandler = RecordingDelegationHandler()
+
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: nil), .none)
+
+        let exactWebView = FakeObservableWebView()
+        exactWebView.navigationDelegate = exactHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: exactWebView), .delegate)
+        let installedProxy = try XCTUnwrap(exactWebView.navigationDelegate as? CapgoNavigationCommitProxy)
+        XCTAssertTrue(installedProxy.target === exactHandler)
+        XCTAssertEqual(exactWebView.loadingObserversInstalled, 0)
+        XCTAssertEqual(exactWebView.progressObserversInstalled, 0)
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: exactWebView), .delegate)
+        XCTAssertTrue(exactWebView.navigationDelegate === installedProxy)
+
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        installedProxy.onDidTerminate?()
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        installedProxy.onDidCommit?(nil)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+
+        let customWebView = FakeObservableWebView()
+        customWebView.navigationDelegate = customHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: customWebView), .kvo)
+        XCTAssertTrue(customWebView.navigationDelegate === customHandler)
+        XCTAssertEqual(customWebView.loadingObserversInstalled, 1)
+        XCTAssertEqual(customWebView.progressObserversInstalled, 1)
+
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+        customWebView.fireProgress(old: 0.5, new: 0.1)
+        customWebView.fireProgress(old: 0.1, new: 0.4)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+
+        customWebView.navigationDelegate = exactHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: customWebView), .delegate)
+        XCTAssertEqual(customWebView.loadingObserversInvalidated, 1)
+        XCTAssertEqual(customWebView.progressObserversInvalidated, 1)
+    }
+
+    func testNotifyAppReadyReplaysKeepUrlPathWindowEventForLegacyBundles() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let implementation = HealthStatsCapgoUpdater()
+        implementation.setLogger(Logger(withTag: "tests", options: Logger.Options(level: .silent)))
+        plugin.implementation = implementation
+        plugin.setKeepUrlPathAfterReloadForTesting(true)
+
+        let callEnabled = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-keep-enabled",
+            options: [:],
+            success: { _, _ in /* verified via emittedWindowEvents */ },
+            error: { _ in XCTFail("notifyAppReady should resolve") }
+        ))
+        plugin.notifyAppReady(callEnabled)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 1)
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.name, "CapacitorUpdaterKeepUrlPathAfterReload")
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.data, "{\"detail\":{\"enabled\":true}}")
+
+        plugin.setKeepUrlPathAfterReloadForTesting(false)
+        let callDisabled = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-keep-disabled",
+            options: [:],
+            success: { _, _ in /* verified via emittedWindowEvents */ },
+            error: { _ in XCTFail("notifyAppReady should resolve") }
+        ))
+        plugin.notifyAppReady(callDisabled)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 2)
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.name, "CapacitorUpdaterKeepUrlPathAfterReload")
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.data, "{\"detail\":{\"enabled\":false}}")
+
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        let staleCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-stale",
+            options: [:],
+            success: { _, _ in /* ignored stale call still resolves */ },
+            error: { _ in XCTFail("stale notifyAppReady should resolve without error") }
+        ))
+        plugin.notifyAppReady(staleCall)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 2)
+    }
+
+    func testReadyGuardAcceptsReplacementCommitAfterContentProcessTermination() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let initialNav = NSObject()
+        let unrelatedNav = NSObject()
+        let replacementNav = NSObject()
+
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        plugin.recordPendingReloadNavigationTokenForTesting(initialNav)
+
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+        plugin.handleNavigationCommittedToken(unrelatedNav)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+
+        plugin.handleWebContentProcessDidTerminate()
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+
+        plugin.handleNavigationCommittedToken(replacementNav)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
+    }
+
+    func testStrippedBuildDisabledFeatureCompatibilityStubs() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let methodNames = Set(plugin.pluginMethods.map(\.name))
+        XCTAssertTrue(methodNames.contains("isShakeMenuEnabled"))
+        XCTAssertTrue(methodNames.contains("isShakeChannelSelectorEnabled"))
+        XCTAssertTrue(methodNames.contains("resetPreview"))
+
+        #if !CAPGO_UPDATER_SHAKE_MENU
+        var shakeMenuResult: [String: Any]?
+        let shakeMenuCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-menu-stub",
+            options: [:],
+            success: { result, _ in shakeMenuResult = result?.data },
+            error: { _ in XCTFail("isShakeMenuEnabled stub should resolve") }
+        ))
+        plugin.isShakeMenuEnabled(shakeMenuCall)
+        XCTAssertEqual(shakeMenuResult?["enabled"] as? Bool, false)
+        XCTAssertEqual(shakeMenuResult?["gesture"] as? String, "shake")
+
+        var selectorResult: [String: Any]?
+        let selectorCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-selector-stub",
+            options: [:],
+            success: { result, _ in selectorResult = result?.data },
+            error: { _ in XCTFail("isShakeChannelSelectorEnabled stub should resolve") }
+        ))
+        plugin.isShakeChannelSelectorEnabled(selectorCall)
+        XCTAssertEqual(selectorResult?["enabled"] as? Bool, false)
+        #endif
+
+        #if !CAPGO_UPDATER_PREVIEW
+        var resetResolved = false
+        let resetCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "reset-preview-stub",
+            options: [:],
+            success: { _, _ in resetResolved = true },
+            error: { _ in XCTFail("resetPreview stub should resolve") }
+        ))
+        plugin.resetPreview(resetCall)
+        XCTAssertTrue(resetResolved)
+        #endif
+    }
+
+    func testReadyGuardKvoFallbackTracksCommitForCustomDelegates() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
+
+        // Under approximate KVO fallback, fresh-token calls must not wait for WebKit KVO ordering,
+        // while stale-page calls remain rejected and legacy untagged calls wait for observed commit.
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token", stalePage: true))
+
+        // Provisional progress (<= 0.1) must not commit the replacement navigation for legacy untagged calls.
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.0, newValue: 0.1)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+
+        // Failed provisional load (0.1 -> 0.0, isLoading true -> false) must not commit.
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.0)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 0.0)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+
+        // Advancing progress past 0.1 after reload start commits the load for legacy untagged calls.
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.5)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+
+        // Fast completion transitioning isLoading true -> false at 1.0 also commits.
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 1.0)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+    }
+
+    func testToDictBuildersWithoutMirror() {
+        let scheme = "https"
+        let host = "example.com"
+        let indexUrl = "\(scheme)://\(host)/index.html"
+        let bundleUrl = "\(scheme)://\(host)/bundle.zip"
+
+        let setChannel = SetChannel()
+        setChannel.status = "ok"
+        setChannel.error = "none"
+        setChannel.message = "saved"
+        XCTAssertEqual(setChannel.toDict() as? [String: String], [
+            "status": "ok",
+            "error": "none",
+            "message": "saved"
+        ])
+
+        let getChannel = GetChannel()
+        getChannel.channel = "beta"
+        getChannel.status = "ok"
+        getChannel.error = ""
+        getChannel.message = "active"
+        getChannel.allowSet = false
+        let getChannelDict = getChannel.toDict()
+        XCTAssertEqual(getChannelDict["channel"] as? String, "beta")
+        XCTAssertEqual(getChannelDict["status"] as? String, "ok")
+        XCTAssertEqual(getChannelDict["error"] as? String, "")
+        XCTAssertEqual(getChannelDict["message"] as? String, "active")
+        XCTAssertEqual(getChannelDict["allowSet"] as? Bool, false)
+
+        let listChannels = ListChannels()
+        listChannels.channels = [["name": "prod"]]
+        listChannels.error = "err"
+        let listChannelsDict = listChannels.toDict()
+        XCTAssertEqual((listChannelsDict["channels"] as? [[String: String]])?.first?["name"], "prod")
+        XCTAssertEqual(listChannelsDict["error"] as? String, "err")
+
+        let partialEntry = ManifestEntry(file_name: "index.html", file_hash: nil, download_url: indexUrl)
+        let partialDict = partialEntry.toDict()
+        XCTAssertEqual(Set(partialDict.keys), Set(["file_name", "file_hash", "download_url"]))
+        XCTAssertEqual(partialDict["file_name"] as? String, "index.html")
+        XCTAssertEqual(partialDict["download_url"] as? String, indexUrl)
+        XCTAssertNil(partialDict["file_hash"] as? String)
+
+        let appVersion = AppVersion()
+        appVersion.version = "1.2.3"
+        appVersion.checksum = "abc"
+        appVersion.url = bundleUrl
+        appVersion.statusCode = 200
+        appVersion.sessionKey = "key"
+        appVersion.major = true
+        appVersion.manifest = [partialEntry]
+        appVersion.comment = "release"
+        let versionDict = appVersion.toDict()
+        XCTAssertEqual(versionDict["version"] as? String, "1.2.3")
+        XCTAssertEqual(versionDict["checksum"] as? String, "abc")
+        XCTAssertEqual(versionDict["url"] as? String, bundleUrl)
+        XCTAssertEqual(versionDict["statusCode"] as? Int, 200)
+        XCTAssertEqual(versionDict["sessionKey"] as? String, "key")
+        XCTAssertEqual(versionDict["major"] as? Bool, true)
+        XCTAssertEqual(versionDict["comment"] as? String, "release")
+        XCTAssertNil(versionDict["message"])
+        XCTAssertNil(versionDict["breaking"])
+        let manifestArray = versionDict["manifest"] as? [[String: Any]]
+        XCTAssertEqual(manifestArray?.count, 1)
+        XCTAssertEqual(manifestArray?.first?["file_name"] as? String, "index.html")
     }
 
     func testRunGetLatestWorkUsesUserInitiatedQoS() {
@@ -5256,6 +5749,9 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     func testCoalescedDownloadRequiresExactVersionMatchAndValidSessionKey() throws {
+        #if !CAPGO_UPDATER_ENCRYPTION
+        throw XCTSkip("Encryption is not compiled into this configuration")
+        #endif
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
 

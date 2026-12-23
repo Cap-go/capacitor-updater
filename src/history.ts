@@ -5,14 +5,106 @@
 const KEEP_FLAG_KEY = '__capgo_keep_url_path_after_reload';
 const HISTORY_STORAGE_KEY = '__capgo_history_stack__';
 const MAX_STACK_ENTRIES = 100;
+const REWIND_TIMEOUT_MS = 250;
+
+type ListenerHandle = {
+  remove?: () => unknown;
+};
+
+type KeepUrlPathState = {
+  epoch: number;
+  handle: ListenerHandle | null;
+  resubscribe: () => void;
+};
+
+type CapHistoryWindow = Window & {
+  __capgoHistoryPatched?: boolean;
+  __capgoKeepUrlPathAfterReload?: boolean;
+  __capgoKeepUrlPathNativeSubscribed?: boolean;
+  __capgoKeepUrlPathState?: KeepUrlPathState;
+  navigation?: {
+    currentEntry?: {
+      index?: unknown;
+    };
+  };
+  Capacitor?: {
+    isNativePlatform?: () => boolean;
+    getPlatform?: () => string;
+    Plugins?: {
+      CapacitorUpdater?: {
+        addListener?: (eventName: string, callback: (payload: { enabled?: boolean }) => void) => unknown;
+      };
+    };
+  };
+};
 
 const isBrowser = typeof window !== 'undefined' && typeof document !== 'undefined' && typeof history !== 'undefined';
 
+function removeListenerHandleQuietly(handle: ListenerHandle | null): void {
+  if (!handle || typeof handle.remove !== 'function') {
+    return;
+  }
+  try {
+    const res = handle.remove();
+    if (res && typeof (res as Promise<unknown>).catch === 'function') {
+      (res as Promise<unknown>).catch(() => undefined);
+    }
+  } catch {
+    // Ignore listener cleanup errors.
+  }
+}
+
+function isThenableHandle(value: unknown): value is Promise<ListenerHandle | undefined> {
+  return value !== null && typeof value === 'object' && typeof (value as Promise<unknown>).then === 'function';
+}
+
+function isNativeIosWindow(win: CapHistoryWindow): boolean {
+  const cap = win.Capacitor;
+  return cap?.isNativePlatform?.() === true && cap?.getPlatform?.() === 'ios';
+}
+
+function getNavigationEntryIndex(win: CapHistoryWindow): number | null {
+  try {
+    const idx = win.navigation?.currentEntry?.index;
+    return typeof idx === 'number' && Number.isFinite(idx) && idx >= 0 ? idx : null;
+  } catch {
+    return null;
+  }
+}
+
+function fingerprintHistoryState(state: unknown): string | null {
+  if (state === null || state === undefined) {
+    return null;
+  }
+  try {
+    const serialized = JSON.stringify(state);
+    return typeof serialized === 'string' ? serialized : null;
+  } catch {
+    return null;
+  }
+}
+
+function fingerprintRewindState(state: unknown): string | null {
+  if (state === null || state === undefined) {
+    return 'n';
+  }
+  const serialized = fingerprintHistoryState(state);
+  return serialized === null ? null : `j:${serialized}`;
+}
+
+function cloneHistoryState(state: unknown): unknown {
+  if (state === null || typeof state !== 'object') {
+    return state;
+  }
+  try {
+    return typeof structuredClone === 'function' ? structuredClone(state) : JSON.parse(JSON.stringify(state));
+  } catch {
+    return state;
+  }
+}
+
 if (isBrowser) {
-  const win = window as typeof window & {
-    __capgoHistoryPatched?: boolean;
-    __capgoKeepUrlPathAfterReload?: boolean;
-  };
+  const win = window as CapHistoryWindow;
 
   if (!win.__capgoHistoryPatched) {
     win.__capgoHistoryPatched = true;
@@ -33,6 +125,7 @@ if (isBrowser) {
     };
 
     type StoredHistory = { stack: string[]; index: number };
+    type StartupStateSnapshot = { hasState: boolean; state: unknown };
 
     const readStored = (): StoredHistory => {
       try {
@@ -94,9 +187,379 @@ if (isBrowser) {
       }
     };
 
+    const MAX_PENDING_PHYSICAL = MAX_STACK_ENTRIES * 2;
     let featureActive = false;
+    let pendingNativeFlag = false;
+    let pendingHadSavedHistory = false;
+    let pendingTouched = false;
+    let pendingHistory: StoredHistory = { stack: [], index: -1 };
+    let trackPhysicalUntilRestore = false;
+    let physicalNavStartIndex: number | null = null;
+    let physicalOriginUrl: string | null = null;
+    let physicalOriginStateFingerprint: string | null = null;
+    let physicalStack: string[] = [];
+    let physicalStateFingerprints: (string | null)[] = [];
+    let physicalEntryIds: number[] = [];
+    let physicalIndex = 0;
+    let physicalBaseOffset = 0;
+    let physicalOffsetAmbiguous = false;
+    let nextEntryId = 0;
+    let logicalEntryIds: number[] = [];
+    let startupStates: StartupStateSnapshot[] = [];
+    let isRewinding = false;
+    let cancelPendingRewind: (() => void) | null = null;
+    let compensateRewindPush: (() => void) | null = null;
+    let activeRewindTargetUrl: string | null = null;
+    let activeRewindTargetNavIndex: number | null = null;
+    let activeRewindTargetStateFingerprint: string | null = null;
+    let activeRewindPendingPushes = 0;
+    let rewindMatchToken = 0;
+    let pendingRewindMatchToken = 0;
+    let pendingRewindMatchTimer: ReturnType<typeof setTimeout> | null = null;
+    let lateRewindActive = false;
+    let lateRewindTargetUrl: string | null = null;
+    let lateRewindTargetNavIndex: number | null = null;
+    let lateRewindTargetStateFingerprint: string | null = null;
+    let lateRewindPendingPushes = 0;
+    let lateRewindDeferredPushes = 0;
     let isRestoring = false;
+    let hasRestored = false;
     let restoreScheduled = false;
+    let restoredEntryCount = 0;
+    let ignoreNextRestorePopstate = false;
+    let reconciledPopstateToken = 0;
+    let pendingReconciledToken = 0;
+    let pendingReconciledTimer: ReturnType<typeof setTimeout> | null = null;
+    let originalPushState: typeof history.pushState | null = null;
+    let originalReplaceState: typeof history.replaceState | null = null;
+    let patchedPushState: typeof history.pushState | null = null;
+    let patchedReplaceState: typeof history.replaceState | null = null;
+    let patchGeneration = 0;
+
+    const applyNavigationToStack = (stored: StoredHistory, normalized: string, replace: boolean): StoredHistory => {
+      let { stack, index } = stored;
+      if (stack.length === 0 || (!replace && index >= stack.length - 1)) {
+        stack.push(normalized);
+        index = stack.length - 1;
+      } else if (replace) {
+        if (index < 0 || index >= stack.length) {
+          index = stack.length - 1;
+        }
+        stack[index] = normalized;
+      } else {
+        stack = stack.slice(0, index + 1);
+        stack.push(normalized);
+        index = stack.length - 1;
+      }
+      return trimStack(stack, index);
+    };
+
+    const applyPopstateToStack = (stored: StoredHistory, normalized: string): StoredHistory => {
+      const stack = [...stored.stack];
+      const idx = stack.lastIndexOf(normalized);
+      let nextIndex: number;
+      if (idx >= 0) {
+        nextIndex = idx;
+      } else {
+        stack.push(normalized);
+        nextIndex = stack.length - 1;
+      }
+      return trimStack(stack, nextIndex);
+    };
+
+    const clampHistoryIndex = (stored: StoredHistory): StoredHistory => {
+      if (stored.stack.length === 0) {
+        return { stack: [], index: -1 };
+      }
+      const index = stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
+      return { stack: [...stored.stack], index };
+    };
+
+    const resetPendingState = () => {
+      pendingNativeFlag = false;
+      pendingHadSavedHistory = false;
+      pendingTouched = false;
+      pendingHistory = { stack: [], index: -1 };
+    };
+
+    const clearLateRewind = () => {
+      lateRewindActive = false;
+      lateRewindTargetUrl = null;
+      lateRewindTargetNavIndex = null;
+      lateRewindTargetStateFingerprint = null;
+      lateRewindPendingPushes = 0;
+      lateRewindDeferredPushes = 0;
+    };
+
+    const clearPendingReconciledMarker = () => {
+      pendingReconciledToken = 0;
+      if (pendingReconciledTimer !== null) {
+        clearTimeout(pendingReconciledTimer);
+        pendingReconciledTimer = null;
+      }
+    };
+
+    const clearPendingRewindMatchMarker = () => {
+      pendingRewindMatchToken = 0;
+      if (pendingRewindMatchTimer !== null) {
+        clearTimeout(pendingRewindMatchTimer);
+        pendingRewindMatchTimer = null;
+      }
+    };
+
+    const allocateEntryId = (): number => {
+      nextEntryId += 1;
+      return nextEntryId;
+    };
+
+    const clearStartupMetadata = () => {
+      logicalEntryIds = [];
+      startupStates = [];
+    };
+
+    const initStartupMetadata = (stackLength: number, currentIndex: number, initialState: unknown) => {
+      logicalEntryIds = [];
+      startupStates = [];
+      for (let i = 0; i < stackLength; i += 1) {
+        logicalEntryIds.push(allocateEntryId());
+        startupStates.push(
+          i === currentIndex
+            ? { hasState: true, state: cloneHistoryState(initialState) }
+            : { hasState: false, state: undefined },
+        );
+      }
+    };
+
+    const syncStartupMetadataLength = (stackLength: number) => {
+      if (logicalEntryIds.length === stackLength && startupStates.length === stackLength) {
+        return;
+      }
+      if (stackLength <= 0) {
+        clearStartupMetadata();
+        return;
+      }
+      if (logicalEntryIds.length > stackLength) {
+        logicalEntryIds = logicalEntryIds.slice(logicalEntryIds.length - stackLength);
+      } else {
+        while (logicalEntryIds.length < stackLength) {
+          logicalEntryIds.push(allocateEntryId());
+        }
+      }
+      if (startupStates.length > stackLength) {
+        startupStates = startupStates.slice(startupStates.length - stackLength);
+      } else {
+        while (startupStates.length < stackLength) {
+          startupStates.push({ hasState: false, state: undefined });
+        }
+      }
+    };
+
+    const applyNavigationWithMeta = (
+      stored: StoredHistory,
+      normalized: string,
+      replace: boolean,
+      acceptedState: unknown,
+    ): { history: StoredHistory; entryId: number } => {
+      syncStartupMetadataLength(stored.stack.length);
+      let stack = [...stored.stack];
+      let ids = [...logicalEntryIds];
+      let states = [...startupStates];
+      let { index } = stored;
+      let entryId: number;
+      if (stack.length === 0 || (!replace && index >= stack.length - 1)) {
+        entryId = allocateEntryId();
+        stack.push(normalized);
+        ids.push(entryId);
+        states.push({ hasState: true, state: acceptedState });
+        index = stack.length - 1;
+      } else if (replace) {
+        if (index < 0 || index >= stack.length) {
+          index = stack.length - 1;
+        }
+        stack[index] = normalized;
+        entryId = ids[index];
+        states[index] = { hasState: true, state: acceptedState };
+      } else {
+        entryId = allocateEntryId();
+        stack = stack.slice(0, index + 1);
+        ids = ids.slice(0, index + 1);
+        states = states.slice(0, index + 1);
+        stack.push(normalized);
+        ids.push(entryId);
+        states.push({ hasState: true, state: acceptedState });
+        index = stack.length - 1;
+      }
+      if (stack.length > MAX_STACK_ENTRIES) {
+        const start = stack.length - MAX_STACK_ENTRIES;
+        stack = stack.slice(start);
+        ids = ids.slice(start);
+        states = states.slice(start);
+        index = Math.max(0, index - start);
+      }
+      logicalEntryIds = ids;
+      startupStates = states;
+      return { history: { stack, index }, entryId };
+    };
+
+    const applyPopstateWithMeta = (
+      stored: StoredHistory,
+      normalized: string,
+      acceptedState: unknown,
+    ): StoredHistory => {
+      syncStartupMetadataLength(stored.stack.length);
+      let stack = [...stored.stack];
+      let ids = [...logicalEntryIds];
+      let states = [...startupStates];
+      const idx = stack.lastIndexOf(normalized);
+      let nextIndex: number;
+      if (idx >= 0) {
+        nextIndex = idx;
+        states[nextIndex] = { hasState: true, state: acceptedState };
+      } else {
+        stack.push(normalized);
+        ids.push(allocateEntryId());
+        states.push({ hasState: true, state: acceptedState });
+        nextIndex = stack.length - 1;
+      }
+      if (stack.length > MAX_STACK_ENTRIES) {
+        const start = stack.length - MAX_STACK_ENTRIES;
+        stack = stack.slice(start);
+        ids = ids.slice(start);
+        states = states.slice(start);
+        nextIndex = Math.max(0, nextIndex - start);
+      }
+      logicalEntryIds = ids;
+      startupStates = states;
+      return { stack, index: nextIndex };
+    };
+
+    const clearPhysicalTracking = () => {
+      trackPhysicalUntilRestore = false;
+      physicalNavStartIndex = null;
+      physicalOriginUrl = null;
+      physicalOriginStateFingerprint = null;
+      physicalStack = [];
+      physicalStateFingerprints = [];
+      physicalEntryIds = [];
+      physicalIndex = 0;
+      physicalBaseOffset = 0;
+      physicalOffsetAmbiguous = false;
+    };
+
+    const trimPhysicalTracking = () => {
+      if (physicalStack.length <= MAX_PENDING_PHYSICAL) {
+        return;
+      }
+      const excess = physicalStack.length - MAX_STACK_ENTRIES;
+      physicalStack = physicalStack.slice(excess);
+      physicalStateFingerprints = physicalStateFingerprints.slice(excess);
+      physicalEntryIds = physicalEntryIds.slice(excess);
+      physicalBaseOffset += excess;
+      physicalIndex = Math.max(0, physicalIndex - excess);
+    };
+
+    const resolvePopstatePhysicalIndex = (
+      url: string,
+      hasEventState: boolean,
+      eventState: unknown,
+      currentState: unknown,
+    ): number | null => {
+      if (physicalBaseOffset > 0) {
+        return null;
+      }
+      const matches: number[] = [];
+      for (let i = 0; i < physicalStack.length; i += 1) {
+        if (i !== physicalIndex && physicalStack[i] === url) {
+          matches.push(i);
+        }
+      }
+      if (matches.length === 1) {
+        return matches[0];
+      }
+      if (matches.length > 1) {
+        const identityState = hasEventState ? eventState : currentState;
+        const identityFingerprint = fingerprintHistoryState(identityState);
+        if (identityFingerprint !== null) {
+          const stateMatches = matches.filter((i) => physicalStateFingerprints[i] === identityFingerprint);
+          if (stateMatches.length === 1) {
+            return stateMatches[0];
+          }
+        }
+      }
+      return null;
+    };
+
+    const updatePhysical = (url: string, mode: 'push' | 'replace', state: unknown, entryId?: number) => {
+      if (!trackPhysicalUntilRestore) {
+        return;
+      }
+      const fingerprint = fingerprintHistoryState(state);
+      if (mode === 'push') {
+        physicalStack = physicalStack.slice(0, physicalIndex + 1);
+        physicalStateFingerprints = physicalStateFingerprints.slice(0, physicalIndex + 1);
+        physicalEntryIds = physicalEntryIds.slice(0, physicalIndex + 1);
+        physicalStack.push(url);
+        physicalStateFingerprints.push(fingerprint);
+        physicalEntryIds.push(entryId ?? 0);
+        physicalIndex = physicalStack.length - 1;
+        trimPhysicalTracking();
+        return;
+      }
+      if (physicalBaseOffset === 0 && physicalIndex === 0) {
+        physicalOriginUrl = url;
+        physicalOriginStateFingerprint = fingerprintRewindState(state);
+      }
+      if (physicalStack.length === 0) {
+        physicalStack = [url];
+        physicalStateFingerprints = [fingerprint];
+        physicalEntryIds = [entryId ?? 0];
+        physicalIndex = 0;
+      } else {
+        physicalStack[physicalIndex] = url;
+        physicalStateFingerprints[physicalIndex] = fingerprint;
+      }
+    };
+
+    const clearPendingRewind = () => {
+      cancelPendingRewind?.();
+      cancelPendingRewind = null;
+      compensateRewindPush = null;
+      isRewinding = false;
+      activeRewindTargetUrl = null;
+      activeRewindTargetNavIndex = null;
+      activeRewindTargetStateFingerprint = null;
+      activeRewindPendingPushes = 0;
+      clearPendingRewindMatchMarker();
+      clearLateRewind();
+    };
+
+    const matchesRewindDestination = (
+      targetUrl: string | null,
+      targetNavIndex: number | null,
+      targetStateFingerprint: string | null,
+      hasIdentityState: boolean,
+      identityState: unknown,
+    ): boolean => {
+      if (targetNavIndex !== null) {
+        const navIdx = getNavigationEntryIndex(win);
+        if (navIdx !== null) {
+          return navIdx === targetNavIndex;
+        }
+      }
+      if (targetUrl !== null) {
+        if (normalize() !== targetUrl) {
+          return false;
+        }
+        if (targetStateFingerprint !== null && hasIdentityState) {
+          const currentFingerprint = fingerprintRewindState(identityState);
+          if (currentFingerprint !== null && currentFingerprint !== targetStateFingerprint) {
+            return false;
+          }
+        }
+        return true;
+      }
+      return true;
+    };
 
     const ensureCurrentTracked = () => {
       if (!featureActive) {
@@ -111,90 +574,291 @@ if (isBrowser) {
         stored.stack.push(current);
         stored.index = 0;
         writeStored(stored.stack, stored.index);
-        return;
-      }
-      if (stored.index < 0 || stored.index >= stored.stack.length) {
-        stored.index = stored.stack.length - 1;
-      }
-      if (stored.stack[stored.index] !== current) {
-        stored.stack[stored.index] = current;
-        writeStored(stored.stack, stored.index);
       }
     };
 
     const record = (url: string | URL | null | undefined, replace: boolean) => {
-      if (!featureActive || isRestoring) {
+      if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
       }
       const normalized = normalize(url);
       if (!normalized) {
         return;
       }
-      let { stack, index } = readStored();
-      if (stack.length === 0) {
-        stack.push(normalized);
-        index = stack.length - 1;
-      } else if (replace) {
-        if (index < 0 || index >= stack.length) {
-          index = stack.length - 1;
+      const acceptedState = cloneHistoryState(history.state);
+      if (!featureActive && pendingNativeFlag) {
+        pendingTouched = true;
+        const result = applyNavigationWithMeta(pendingHistory, normalized, replace, acceptedState);
+        pendingHistory = result.history;
+        updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
+        return;
+      }
+      restoredEntryCount = 0;
+      if (!hasRestored) {
+        const result = applyNavigationWithMeta(readStored(), normalized, replace, acceptedState);
+        writeStored(result.history.stack, result.history.index);
+        if (trackPhysicalUntilRestore) {
+          updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
         }
-        stack[index] = normalized;
-      } else {
-        if (index >= stack.length - 1) {
-          stack.push(normalized);
-          index = stack.length - 1;
-        } else {
-          stack = stack.slice(0, index + 1);
-          stack.push(normalized);
-          index = stack.length - 1;
+        return;
+      }
+      const updated = applyNavigationToStack(readStored(), normalized, replace);
+      writeStored(updated.stack, updated.index);
+    };
+
+    const finalizeRestoreNavigation = (shouldDispatchPopstate: boolean, pendingOffset: number) => {
+      if (shouldDispatchPopstate) {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        return;
+      }
+      if (pendingOffset !== 0) {
+        ignoreNextRestorePopstate = true;
+        try {
+          history.go(pendingOffset);
+        } catch {
+          ignoreNextRestorePopstate = false;
         }
       }
-      ({ stack, index } = trimStack(stack, index));
-      writeStored(stack, index);
+    };
+
+    const rebuildHistoryEntries = (
+      stack: string[],
+      normalizedCurrent: string | null,
+      replaceState: typeof history.replaceState,
+      pushState: typeof history.pushState,
+      originState: unknown,
+    ) => {
+      const canResume =
+        restoredEntryCount > 0 &&
+        restoredEntryCount <= stack.length &&
+        normalizedCurrent === stack[restoredEntryCount - 1];
+      let startIndex = canResume ? restoredEntryCount : 0;
+      const entryStateAt = (idx: number): unknown =>
+        startupStates[idx]?.hasState ? startupStates[idx].state : originState;
+      if (startIndex === 0) {
+        replaceState.call(history, entryStateAt(0), document.title, stack[0]);
+        restoredEntryCount = 1;
+        startIndex = 1;
+      }
+      for (let i = startIndex; i < stack.length; i += 1) {
+        pushState.call(history, entryStateAt(i), document.title, stack[i]);
+        restoredEntryCount = i + 1;
+      }
+    };
+
+    const consumePreRestoreRewind = (): {
+      ambiguous: boolean;
+      offset: number;
+      targetUrl: string | null;
+      targetNavIndex: number | null;
+      targetStateFingerprint: string | null;
+    } => {
+      if (!trackPhysicalUntilRestore) {
+        return { ambiguous: false, offset: 0, targetUrl: null, targetNavIndex: null, targetStateFingerprint: null };
+      }
+      const navIdx = getNavigationEntryIndex(win);
+      const targetUrl = physicalOriginUrl;
+      const targetNavIndex = physicalNavStartIndex;
+      const targetStateFingerprint = physicalOriginStateFingerprint;
+      let ambiguous: boolean;
+      let offset: number;
+      if (physicalNavStartIndex !== null && navIdx !== null) {
+        ambiguous = physicalOffsetAmbiguous || navIdx < physicalNavStartIndex;
+        offset = ambiguous ? 0 : navIdx - physicalNavStartIndex;
+      } else {
+        ambiguous = physicalOffsetAmbiguous;
+        offset = physicalBaseOffset + physicalIndex;
+      }
+      clearPhysicalTracking();
+      return { ambiguous, offset, targetUrl, targetNavIndex, targetStateFingerprint };
+    };
+
+    const startRewindBeforeRestore = (
+      rewindOffset: number,
+      targetUrl: string | null,
+      targetNavIndex: number | null,
+      targetStateFingerprint: string | null,
+    ): void => {
+      let completed = false;
+      let rewindTimer: ReturnType<typeof setTimeout> | null = null;
+      let rewindTimerToken = 0;
+      const finishRewind = (): boolean => {
+        if (completed) {
+          return false;
+        }
+        completed = true;
+        if (rewindTimer !== null) {
+          clearTimeout(rewindTimer);
+          rewindTimer = null;
+        }
+        isRewinding = false;
+        activeRewindTargetUrl = null;
+        activeRewindTargetNavIndex = null;
+        activeRewindTargetStateFingerprint = null;
+        activeRewindPendingPushes = 0;
+        cancelPendingRewind = null;
+        compensateRewindPush = null;
+        window.removeEventListener('popstate', onRewindPopstate);
+        return true;
+      };
+      const scheduleRewindTimeout = () => {
+        if (rewindTimer !== null) {
+          clearTimeout(rewindTimer);
+          rewindTimer = null;
+        }
+        rewindTimerToken += 1;
+        const token = rewindTimerToken;
+        rewindTimer = setTimeout(() => {
+          if (rewindTimerToken !== token) {
+            return;
+          }
+          const pendingPushes = activeRewindPendingPushes;
+          if (!finishRewind()) {
+            return;
+          }
+          lateRewindActive = true;
+          lateRewindTargetUrl = targetUrl;
+          lateRewindTargetNavIndex = targetNavIndex;
+          lateRewindTargetStateFingerprint = targetStateFingerprint;
+          lateRewindPendingPushes = pendingPushes;
+          lateRewindDeferredPushes = 0;
+        }, REWIND_TIMEOUT_MS);
+      };
+      const onRewindPopstate = (event?: Event) => {
+        if (activeRewindPendingPushes > 0) {
+          activeRewindPendingPushes -= 1;
+          return;
+        }
+        const matchedBeforeMutation = pendingRewindMatchToken !== 0;
+        clearPendingRewindMatchMarker();
+        const hasEventState = event !== undefined && 'state' in event;
+        const eventState = hasEventState ? (event as PopStateEvent).state : undefined;
+        if (
+          !matchedBeforeMutation &&
+          !matchesRewindDestination(targetUrl, targetNavIndex, targetStateFingerprint, hasEventState, eventState)
+        ) {
+          return;
+        }
+        if (!finishRewind()) {
+          return;
+        }
+        restoreHistory();
+      };
+      cancelPendingRewind = () => {
+        finishRewind();
+      };
+      compensateRewindPush = () => {
+        if (completed) {
+          return;
+        }
+        activeRewindPendingPushes += 1;
+        scheduleRewindTimeout();
+        try {
+          history.go(-1);
+        } catch {
+          if (finishRewind()) {
+            clearLateRewind();
+            clearStartupMetadata();
+            hasRestored = true;
+            restoredEntryCount = 0;
+          }
+        }
+      };
+      isRewinding = true;
+      activeRewindTargetUrl = targetUrl;
+      activeRewindTargetNavIndex = targetNavIndex;
+      activeRewindTargetStateFingerprint = targetStateFingerprint;
+      activeRewindPendingPushes = 0;
+      window.addEventListener('popstate', onRewindPopstate);
+      scheduleRewindTimeout();
+      try {
+        history.go(-rewindOffset);
+      } catch {
+        if (finishRewind()) {
+          clearLateRewind();
+          clearStartupMetadata();
+          hasRestored = true;
+          restoredEntryCount = 0;
+        }
+      }
     };
 
     const restoreHistory = () => {
-      if (!featureActive || isRestoring) {
+      if (!featureActive || isRestoring || isRewinding || lateRewindActive || hasRestored) {
         return;
       }
       const stored = readStored();
       if (stored.stack.length === 0) {
+        clearPhysicalTracking();
+        clearStartupMetadata();
+        hasRestored = true;
+        restoredEntryCount = 0;
         ensureCurrentTracked();
+        return;
+      }
+      const rewind = consumePreRestoreRewind();
+      if (rewind.ambiguous) {
+        clearStartupMetadata();
+        hasRestored = true;
+        restoredEntryCount = 0;
         return;
       }
       const targetIndex =
         stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
+      if (rewind.offset > 0) {
+        syncStartupMetadataLength(stored.stack.length);
+        if (!startupStates[targetIndex]?.hasState) {
+          startupStates[targetIndex] = { hasState: true, state: cloneHistoryState(history.state) };
+        }
+        startRewindBeforeRestore(rewind.offset, rewind.targetUrl, rewind.targetNavIndex, rewind.targetStateFingerprint);
+        return;
+      }
+      if (stored.index !== targetIndex) {
+        writeStored(stored.stack, targetIndex);
+      }
       const normalizedCurrent = normalize();
       if (stored.stack.length === 1 && normalizedCurrent === stored.stack[0]) {
+        clearStartupMetadata();
+        hasRestored = true;
+        restoredEntryCount = 0;
         return;
       }
-      const firstEntry = stored.stack[0];
-      if (!firstEntry) {
+      if (!stored.stack[0]) {
+        clearStartupMetadata();
+        hasRestored = true;
+        restoredEntryCount = 0;
         return;
       }
+      syncStartupMetadataLength(stored.stack.length);
+      const replaceState = originalReplaceState ?? history.replaceState;
+      const pushState = originalPushState ?? history.pushState;
+      let pendingOffset = 0;
+      let shouldDispatchPopstate = false;
+      const originState = history.state;
+      const targetState = startupStates[targetIndex]?.hasState ? startupStates[targetIndex].state : originState;
       isRestoring = true;
       try {
-        history.replaceState(history.state, document.title, firstEntry);
-        for (let i = 1; i < stored.stack.length; i += 1) {
-          history.pushState(history.state, document.title, stored.stack[i]);
+        rebuildHistoryEntries(stored.stack, normalizedCurrent, replaceState, pushState, originState);
+        const offset = targetIndex - (stored.stack.length - 1);
+        if (offset === 0) {
+          replaceState.call(history, targetState, document.title, stored.stack[targetIndex]);
+          shouldDispatchPopstate = true;
+        } else {
+          pendingOffset = offset;
         }
+        clearStartupMetadata();
+        hasRestored = true;
+        restoredEntryCount = 0;
       } catch {
-        isRestoring = false;
         return;
+      } finally {
+        isRestoring = false;
       }
-      isRestoring = false;
-      const currentIndex = stored.stack.length - 1;
-      const offset = targetIndex - currentIndex;
-      if (offset !== 0) {
-        history.go(offset);
-      } else {
-        history.replaceState(history.state, document.title, stored.stack[targetIndex]);
-        window.dispatchEvent(new PopStateEvent('popstate'));
-      }
+      finalizeRestoreNavigation(shouldDispatchPopstate, pendingOffset);
     };
 
     const scheduleRestore = () => {
-      if (!featureActive || restoreScheduled) {
+      if (!featureActive || hasRestored || restoreScheduled || isRewinding || lateRewindActive) {
         return;
       }
       restoreScheduled = true;
@@ -204,67 +868,335 @@ if (isBrowser) {
       });
     };
 
-    let originalPushState: typeof history.pushState | null = null;
-    let originalReplaceState: typeof history.replaceState | null = null;
+    const markPopstateReconciled = () => {
+      clearPendingReconciledMarker();
+      reconciledPopstateToken += 1;
+      const token = reconciledPopstateToken;
+      pendingReconciledToken = token;
+      pendingReconciledTimer = setTimeout(() => {
+        if (pendingReconciledToken === token) {
+          pendingReconciledToken = 0;
+          pendingReconciledTimer = null;
+        }
+      }, 0);
+    };
 
-    const popstateHandler = () => {
-      if (!featureActive || isRestoring) {
+    const markRewindDestinationMatched = () => {
+      clearPendingRewindMatchMarker();
+      rewindMatchToken += 1;
+      const token = rewindMatchToken;
+      pendingRewindMatchToken = token;
+      pendingRewindMatchTimer = setTimeout(() => {
+        if (pendingRewindMatchToken === token) {
+          pendingRewindMatchToken = 0;
+          pendingRewindMatchTimer = null;
+        }
+      }, 0);
+    };
+
+    const reconcileStartupPopstate = (
+      normalized: string,
+      hasEventState: boolean,
+      eventState: unknown,
+      currentState: unknown,
+      isPendingStartup: boolean,
+    ): void => {
+      const acceptedPopState = cloneHistoryState(currentState);
+      if (isPendingStartup) {
+        pendingTouched = true;
+      } else {
+        restoredEntryCount = 0;
+      }
+      const targetHistory = isPendingStartup ? pendingHistory : readStored();
+      const saveHistory = (next: StoredHistory) => {
+        if (isPendingStartup) {
+          pendingHistory = next;
+        } else {
+          writeStored(next.stack, next.index);
+        }
+      };
+      if (trackPhysicalUntilRestore && !hasRestored) {
+        if (!physicalOffsetAmbiguous) {
+          const navIdx = physicalNavStartIndex !== null ? getNavigationEntryIndex(win) : null;
+          let resolvedPhysical: number | null;
+          if (navIdx !== null && physicalNavStartIndex !== null) {
+            const candidate = navIdx - physicalNavStartIndex - physicalBaseOffset;
+            resolvedPhysical = candidate >= 0 && candidate < physicalStack.length ? candidate : null;
+          } else {
+            resolvedPhysical = resolvePopstatePhysicalIndex(normalized, hasEventState, eventState, currentState);
+          }
+          if (resolvedPhysical !== null) {
+            physicalIndex = resolvedPhysical;
+            physicalStateFingerprints[physicalIndex] = fingerprintHistoryState(acceptedPopState);
+            if (physicalBaseOffset === 0 && physicalIndex === 0) {
+              physicalOriginStateFingerprint = fingerprintRewindState(acceptedPopState);
+            }
+            syncStartupMetadataLength(targetHistory.stack.length);
+            const resolvedEntryId = physicalEntryIds[physicalIndex];
+            const logicalIdx = resolvedEntryId !== undefined ? logicalEntryIds.indexOf(resolvedEntryId) : -1;
+            if (
+              logicalIdx >= 0 &&
+              logicalIdx < targetHistory.stack.length &&
+              targetHistory.stack[logicalIdx] === normalized
+            ) {
+              startupStates[logicalIdx] = { hasState: true, state: acceptedPopState };
+              saveHistory({ stack: targetHistory.stack, index: logicalIdx });
+              return;
+            }
+          }
+          physicalOffsetAmbiguous = true;
+        }
+      }
+      const updated = applyPopstateWithMeta(targetHistory, normalized, acceptedPopState);
+      saveHistory(updated);
+    };
+
+    const reconcileBeforeWrappedNavigation = (replace: boolean): boolean => {
+      if (isRestoring || (!featureActive && !pendingNativeFlag)) {
+        return false;
+      }
+      if (isRewinding || lateRewindActive) {
+        const rewindStepsRemaining = isRewinding
+          ? activeRewindPendingPushes
+          : lateRewindPendingPushes + lateRewindDeferredPushes;
+        if (rewindStepsRemaining > 0) {
+          return false;
+        }
+        const rewindTargetUrl = isRewinding ? activeRewindTargetUrl : lateRewindTargetUrl;
+        const rewindTargetNavIndex = isRewinding ? activeRewindTargetNavIndex : lateRewindTargetNavIndex;
+        const rewindTargetStateFingerprint = isRewinding
+          ? activeRewindTargetStateFingerprint
+          : lateRewindTargetStateFingerprint;
+        if (replace) {
+          if (
+            pendingRewindMatchToken === 0 &&
+            matchesRewindDestination(
+              rewindTargetUrl,
+              rewindTargetNavIndex,
+              rewindTargetStateFingerprint,
+              true,
+              history.state,
+            )
+          ) {
+            markRewindDestinationMatched();
+          }
+          return false;
+        }
+        // Defer cancellation until nativePushState.call succeeds so a throwing push leaves restoration active.
+        return (
+          pendingRewindMatchToken !== 0 ||
+          matchesRewindDestination(
+            rewindTargetUrl,
+            rewindTargetNavIndex,
+            rewindTargetStateFingerprint,
+            true,
+            history.state,
+          )
+        );
+      }
+      if (pendingReconciledToken !== 0) {
+        return false;
+      }
+      const preUrl = normalize();
+      if (!preUrl) {
+        return false;
+      }
+      if (hasRestored) {
+        const stored = readStored();
+        const currentTracked = stored.index >= 0 ? stored.stack[stored.index] : undefined;
+        if (currentTracked && preUrl !== currentTracked) {
+          restoredEntryCount = 0;
+          const updated = applyPopstateToStack(stored, preUrl);
+          writeStored(updated.stack, updated.index);
+          markPopstateReconciled();
+        }
+        return false;
+      }
+      const preState = history.state;
+      const isPendingStartup = !featureActive && pendingNativeFlag;
+      if (trackPhysicalUntilRestore) {
+        let traversed = false;
+        const navIdx = physicalNavStartIndex !== null ? getNavigationEntryIndex(win) : null;
+        if (navIdx !== null && physicalNavStartIndex !== null) {
+          traversed = navIdx !== physicalNavStartIndex + physicalBaseOffset + physicalIndex;
+        } else if (physicalStack.length > 0) {
+          const currentPhysicalUrl = physicalStack[physicalIndex];
+          if (preUrl !== currentPhysicalUrl) {
+            traversed = true;
+          } else {
+            const preFingerprint = fingerprintHistoryState(preState);
+            const hasOtherSameUrl = physicalStack.some((u, i) => i !== physicalIndex && u === preUrl);
+            traversed = hasOtherSameUrl && preFingerprint !== physicalStateFingerprints[physicalIndex];
+          }
+        }
+        if (traversed) {
+          reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);
+          markPopstateReconciled();
+        }
+        return false;
+      }
+      const targetHistory = isPendingStartup ? pendingHistory : readStored();
+      const currentTracked = targetHistory.index >= 0 ? targetHistory.stack[targetHistory.index] : undefined;
+      if (currentTracked && preUrl !== currentTracked) {
+        reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);
+        markPopstateReconciled();
+      }
+      return false;
+    };
+
+    const popstateHandler = (event?: Event) => {
+      if (isRestoring || isRewinding || (!featureActive && !pendingNativeFlag)) {
+        return;
+      }
+      if (ignoreNextRestorePopstate) {
+        ignoreNextRestorePopstate = false;
+        return;
+      }
+      if (lateRewindActive) {
+        if (lateRewindPendingPushes > 0) {
+          lateRewindPendingPushes -= 1;
+          return;
+        }
+        if (lateRewindDeferredPushes > 0) {
+          const navIdx = lateRewindTargetNavIndex !== null ? getNavigationEntryIndex(win) : null;
+          if (navIdx !== null && navIdx === lateRewindTargetNavIndex) {
+            clearLateRewind();
+            restoreHistory();
+            return;
+          }
+          const remainingOffset = lateRewindDeferredPushes;
+          const targetUrl = lateRewindTargetUrl;
+          const targetNavIndex = lateRewindTargetNavIndex;
+          const targetStateFingerprint = lateRewindTargetStateFingerprint;
+          clearLateRewind();
+          startRewindBeforeRestore(remainingOffset, targetUrl, targetNavIndex, targetStateFingerprint);
+          return;
+        }
+        const matchedBeforeMutation = pendingRewindMatchToken !== 0;
+        clearPendingRewindMatchMarker();
+        const hasEventState = event !== undefined && 'state' in event;
+        const eventState = hasEventState ? (event as PopStateEvent).state : undefined;
+        if (
+          matchedBeforeMutation ||
+          matchesRewindDestination(
+            lateRewindTargetUrl,
+            lateRewindTargetNavIndex,
+            lateRewindTargetStateFingerprint,
+            hasEventState,
+            eventState,
+          )
+        ) {
+          clearLateRewind();
+          restoreHistory();
+          return;
+        }
+        clearLateRewind();
+        clearStartupMetadata();
+        hasRestored = true;
+        restoredEntryCount = 0;
+      }
+      if (pendingReconciledToken !== 0) {
+        clearPendingReconciledMarker();
         return;
       }
       const normalized = normalize();
       if (!normalized) {
         return;
       }
-      const stored = readStored();
-      const idx = stored.stack.lastIndexOf(normalized);
-      if (idx >= 0) {
-        stored.index = idx;
-      } else {
-        stored.stack.push(normalized);
-        stored.index = stored.stack.length - 1;
+      const hasEventState = event !== undefined && 'state' in event;
+      const eventState = hasEventState ? (event as PopStateEvent).state : undefined;
+      const isPendingStartup = !featureActive && pendingNativeFlag;
+      const shouldTrackStartupPopstate = isPendingStartup || !hasRestored;
+      if (shouldTrackStartupPopstate) {
+        reconcileStartupPopstate(normalized, hasEventState, eventState, history.state, isPendingStartup);
+        return;
       }
-      const trimmed = trimStack(stored.stack, stored.index);
-      writeStored(trimmed.stack, trimmed.index);
+      restoredEntryCount = 0;
+      const updated = applyPopstateToStack(readStored(), normalized);
+      writeStored(updated.stack, updated.index);
     };
 
     const patchHistory = () => {
-      if (originalPushState && originalReplaceState) {
+      if (patchedPushState && patchedReplaceState) {
         return;
       }
-      originalPushState = history.pushState;
-      originalReplaceState = history.replaceState;
+      const nativePushState = history.pushState;
+      const nativeReplaceState = history.replaceState;
+      const generation = ++patchGeneration;
+      originalPushState = nativePushState;
+      originalReplaceState = nativeReplaceState;
 
-      history.pushState = function pushStatePatched(state: any, title: string, url?: string | URL | null) {
-        const result = originalPushState?.call(history, state, title, url as any);
-        record(url, false);
+      const pushWrapper: typeof history.pushState = function pushStatePatched(
+        state: any,
+        title: string,
+        url?: string | URL | null,
+      ) {
+        let shouldCancelRewind = false;
+        if (generation === patchGeneration) {
+          shouldCancelRewind = reconcileBeforeWrappedNavigation(false);
+        }
+        const result = nativePushState.call(history, state, title, url as any);
+        if (generation === patchGeneration) {
+          if (shouldCancelRewind) {
+            // A pushState at the rewind destination advances past physical index 0; abort replay to avoid duplicating entries.
+            clearPendingRewind();
+            clearStartupMetadata();
+            hasRestored = true;
+            restoredEntryCount = 0;
+          }
+          record(url, false);
+          if (!shouldCancelRewind) {
+            if (isRewinding) {
+              compensateRewindPush?.();
+            } else if (lateRewindActive) {
+              lateRewindDeferredPushes += 1;
+            }
+          }
+        }
         return result;
       };
 
-      history.replaceState = function replaceStatePatched(state: any, title: string, url?: string | URL | null) {
-        const result = originalReplaceState?.call(history, state, title, url as any);
-        record(url, true);
+      const replaceWrapper: typeof history.replaceState = function replaceStatePatched(
+        state: any,
+        title: string,
+        url?: string | URL | null,
+      ) {
+        if (generation === patchGeneration) {
+          reconcileBeforeWrappedNavigation(true);
+        }
+        const result = nativeReplaceState.call(history, state, title, url as any);
+        if (generation === patchGeneration) {
+          record(url, true);
+        }
         return result;
       };
+
+      patchedPushState = pushWrapper;
+      patchedReplaceState = replaceWrapper;
+      history.pushState = pushWrapper;
+      history.replaceState = replaceWrapper;
 
       window.addEventListener('popstate', popstateHandler);
     };
 
     const unpatchHistory = () => {
-      if (originalPushState) {
+      patchGeneration += 1;
+      if (originalPushState && history.pushState === patchedPushState) {
         history.pushState = originalPushState;
-        originalPushState = null;
       }
-      if (originalReplaceState) {
+      if (originalReplaceState && history.replaceState === patchedReplaceState) {
         history.replaceState = originalReplaceState;
-        originalReplaceState = null;
       }
+      originalPushState = null;
+      originalReplaceState = null;
+      patchedPushState = null;
+      patchedReplaceState = null;
       window.removeEventListener('popstate', popstateHandler);
     };
 
     const setFeatureActive = (enabled: boolean) => {
       if (featureActive === enabled) {
         if (featureActive) {
-          ensureCurrentTracked();
           scheduleRestore();
         }
         return;
@@ -275,25 +1207,225 @@ if (isBrowser) {
         ensureCurrentTracked();
         scheduleRestore();
       } else {
+        clearPhysicalTracking();
+        clearPendingRewind();
+        clearStartupMetadata();
+        clearPendingReconciledMarker();
+        clearPendingRewindMatchMarker();
+        hasRestored = false;
+        restoredEntryCount = 0;
+        ignoreNextRestorePopstate = false;
         unpatchHistory();
         clearStored();
       }
     };
 
+    const discardPendingCapture = () => {
+      resetPendingState();
+      clearPhysicalTracking();
+      clearPendingRewind();
+      clearStartupMetadata();
+      clearPendingReconciledMarker();
+      clearPendingRewindMatchMarker();
+      if (!featureActive) {
+        unpatchHistory();
+      }
+    };
+
+    const applyKeepUrlPathFlag = (nextEnabled: boolean) => {
+      const wasPending = pendingNativeFlag;
+      const hadSaved = pendingHadSavedHistory;
+      const touched = pendingTouched;
+      const bufferedHistory = pendingHistory;
+      resetPendingState();
+      try {
+        if (nextEnabled) {
+          window.localStorage.setItem(KEEP_FLAG_KEY, '1');
+        } else {
+          window.localStorage.removeItem(KEEP_FLAG_KEY);
+        }
+      } catch {
+        // ignore storage errors
+      }
+      if (nextEnabled) {
+        if (wasPending) {
+          if (!hadSaved) {
+            clearPhysicalTracking();
+            if (bufferedHistory.stack.length > 0) {
+              writeStored(bufferedHistory.stack, bufferedHistory.index);
+              hasRestored = true;
+            }
+          } else if (touched && bufferedHistory.stack.length > 0) {
+            writeStored(bufferedHistory.stack, bufferedHistory.index);
+          }
+        }
+        win.__capgoKeepUrlPathAfterReload = true;
+        setFeatureActive(true);
+        return;
+      }
+      delete win.__capgoKeepUrlPathAfterReload;
+      clearPhysicalTracking();
+      clearPendingRewind();
+      setFeatureActive(false);
+      if (wasPending) {
+        unpatchHistory();
+        clearStored();
+      }
+    };
+
+    const state: KeepUrlPathState = {
+      epoch: 0,
+      handle: null,
+      resubscribe: () => undefined,
+    };
+
+    const subscribeNativeKeepUrlPathSync = () => {
+      const MAX_RETRIES = 20;
+      const RETRY_MS = 100;
+      let retries = 0;
+
+      const queueRetry = () => {
+        if (retries >= MAX_RETRIES) {
+          discardPendingCapture();
+          return;
+        }
+        retries += 1;
+        setTimeout(scheduleRetry, RETRY_MS);
+      };
+
+      const trySubscribe = (): boolean => {
+        if (win.__capgoKeepUrlPathNativeSubscribed) {
+          return true;
+        }
+        if (!isNativeIosWindow(win)) {
+          return false;
+        }
+        const plugin = win.Capacitor?.Plugins?.CapacitorUpdater;
+        if (!plugin || typeof plugin.addListener !== 'function') {
+          return false;
+        }
+        const epoch = ++state.epoch;
+        win.__capgoKeepUrlPathNativeSubscribed = true;
+        try {
+          const result = plugin.addListener('__capgoKeepUrlPathAfterReload', (payload) => {
+            if (epoch !== state.epoch) {
+              return;
+            }
+            if (payload && typeof payload.enabled === 'boolean') {
+              applyKeepUrlPathFlag(payload.enabled);
+            }
+          });
+          if (isThenableHandle(result)) {
+            result.then(
+              (handle) => {
+                if (epoch !== state.epoch) {
+                  removeListenerHandleQuietly(handle ?? null);
+                  return;
+                }
+                state.handle = handle ?? null;
+              },
+              () => {
+                if (epoch !== state.epoch) {
+                  return;
+                }
+                win.__capgoKeepUrlPathNativeSubscribed = false;
+                queueRetry();
+              },
+            );
+          } else if (result && typeof result === 'object') {
+            state.handle = result as ListenerHandle;
+          }
+        } catch {
+          win.__capgoKeepUrlPathNativeSubscribed = false;
+          return false;
+        }
+        return true;
+      };
+
+      const scheduleRetry = () => {
+        if (trySubscribe()) {
+          return;
+        }
+        queueRetry();
+      };
+
+      if (!trySubscribe()) {
+        if (typeof document.addEventListener === 'function') {
+          document.addEventListener('deviceready', () => {
+            trySubscribe();
+          });
+        }
+        scheduleRetry();
+      }
+    };
+
+    state.resubscribe = () => {
+      state.epoch += 1;
+      removeListenerHandleQuietly(state.handle);
+      state.handle = null;
+      win.__capgoKeepUrlPathNativeSubscribed = false;
+      subscribeNativeKeepUrlPathSync();
+    };
+    win.__capgoKeepUrlPathState = state;
+
     window.addEventListener('CapacitorUpdaterKeepUrlPathAfterReload', (event) => {
       const evt = event as CustomEvent<{ enabled?: boolean }>;
       const enabled = evt?.detail?.enabled;
-      if (typeof enabled === 'boolean') {
-        win.__capgoKeepUrlPathAfterReload = enabled;
-        setFeatureActive(enabled);
-      } else {
-        win.__capgoKeepUrlPathAfterReload = true;
-        setFeatureActive(true);
-      }
+      applyKeepUrlPathFlag(typeof enabled === 'boolean' ? enabled : true);
     });
 
-    setFeatureActive(isFeatureConfigured());
+    let hasLiveWindowFlag: boolean;
+    try {
+      hasLiveWindowFlag = win.__capgoKeepUrlPathAfterReload === true;
+    } catch {
+      hasLiveWindowFlag = false;
+    }
+    const configured = isFeatureConfigured();
+    const deferForNativeAuth = isNativeIosWindow(win) && !hasLiveWindowFlag;
+    if (deferForNativeAuth) {
+      pendingNativeFlag = true;
+      const existing = readStored();
+      const initial = normalize();
+      if (existing.stack.length > 0) {
+        pendingHadSavedHistory = true;
+        pendingHistory = clampHistoryIndex(existing);
+      } else {
+        pendingHadSavedHistory = false;
+        pendingHistory = initial ? { stack: [initial], index: 0 } : { stack: [], index: -1 };
+      }
+      pendingTouched = false;
+      if (existing.stack.length > 0) {
+        initStartupMetadata(pendingHistory.stack.length, pendingHistory.index, history.state);
+        trackPhysicalUntilRestore = true;
+        physicalNavStartIndex = getNavigationEntryIndex(win);
+        physicalOriginUrl = initial || null;
+        physicalOriginStateFingerprint = fingerprintRewindState(history.state);
+        physicalStack = [initial ?? ''];
+        physicalStateFingerprints = [fingerprintHistoryState(history.state)];
+        physicalEntryIds = [logicalEntryIds[pendingHistory.index] ?? 0];
+        physicalIndex = 0;
+        physicalBaseOffset = 0;
+        physicalOffsetAmbiguous = false;
+      }
+      patchHistory();
+    } else {
+      setFeatureActive(configured);
+    }
+    subscribeNativeKeepUrlPathSync();
   }
 }
 
-export {};
+/**
+ * Re-subscribes the internal `__capgoKeepUrlPathAfterReload` listener after
+ * public `removeAllListeners()` clears plugin listeners on iOS.
+ */
+export function resubscribeKeepUrlPathSync(): void {
+  if (!isBrowser) {
+    return;
+  }
+  const win = window as CapHistoryWindow;
+  if (!isNativeIosWindow(win)) {
+    return;
+  }
+  win.__capgoKeepUrlPathState?.resubscribe();
+}

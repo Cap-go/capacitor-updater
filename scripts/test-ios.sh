@@ -74,7 +74,7 @@ if [[ "$ACTION" == "test" ]]; then
     exit 1
   fi
   trap restore_features EXIT
-  config='{"plugins":{"CapacitorUpdater":{"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}'
+  config='{"plugins":{"CapacitorUpdater":{"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}'
   if [[ "${CAPGO_IOS_STRIPPED:-0}" == "1" ]]; then
     config='{"plugins":{"CapacitorUpdater":{"stripShakeMenu":true}}}'
   fi

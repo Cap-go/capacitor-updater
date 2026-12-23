@@ -873,9 +873,14 @@ import UIKit
         }
 
         // Non-empty: must be a valid RSA key or crash
+        #if CAPGO_UPDATER_ENCRYPTION
         guard RSAPublicKey.load(rsaPublicKey: publicKey) != nil else {
             fatalError("Invalid public key in capacitor.config.json: failed to parse RSA key. Remove the key or provide a valid PEM-formatted RSA public key.")
         }
+        #else
+        // Keep the key so every encrypted update fails closed instead of being installed unverified.
+        logger.error("\(CryptoCipher.encryptionNotCompiledMessage) Encrypted updates will be rejected.")
+        #endif
 
         self.publicKey = publicKey
         self.cachedKeyId = CryptoCipher.calcKeyId(publicKey: publicKey)
