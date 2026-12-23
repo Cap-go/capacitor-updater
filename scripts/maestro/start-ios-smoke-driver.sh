@@ -10,7 +10,7 @@ bundle=dev.mobile.maestro-driver-iosUITests.xctrunner
 jar="$HOME/.maestro/lib/maestro-ios-driver.jar"
 port=7001
 
-# Unpack while the simulator boots, before first-boot services saturate the host.
+# Unpack before first-boot services saturate the host.
 if [[ "$device" == "--extract" ]]; then
   unzip -p "$jar" "driver-iPhoneSimulator/Debug-iphonesimulator/$runner.zip" > "$work/runner.zip"
   unzip -q "$work/runner.zip" -d "$work"

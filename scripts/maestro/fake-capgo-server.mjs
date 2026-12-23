@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -109,6 +109,7 @@ function createScenarioDebugState() {
   };
 }
 
+const preparedChecksums = new Map();
 const scenarioState = new Map(Object.keys(scenarios).map((scenarioId) => [scenarioId, 0]));
 const scenarioDebugState = new Map(
   Object.keys(scenarios).map((scenarioId) => [scenarioId, createScenarioDebugState()]),
@@ -296,25 +297,6 @@ function rememberManifestFileRequest(version, requestUrl, method) {
   debugState.manifestFiles = debugState.manifestFiles.slice(-24);
 }
 
-function updateScenarioState(scenario, action) {
-  const currentIndex = scenarioState.get(scenario.id) ?? 0;
-
-  if (action === 'reset') {
-    scenarioState.set(scenario.id, 0);
-    setScenarioFault(scenario.id, 'bundle', 'none');
-    setScenarioFault(scenario.id, 'update', 'none');
-    resetScenarioDebugState(scenario.id);
-    return true;
-  }
-
-  if (action === 'advance') {
-    scenarioState.set(scenario.id, Math.min(currentIndex + 1, scenario.releases.length - 1));
-    return true;
-  }
-
-  return false;
-}
-
 function handleControl(requestUrl, action) {
   const scenario = getScenarioFromRequest(requestUrl);
 
@@ -322,10 +304,27 @@ function handleControl(requestUrl, action) {
     return scenario;
   }
 
-  if (!updateScenarioState(scenario, action)) {
+  if (action !== 'reset' && action !== 'advance') {
     return jsonResponse({ error: 'unknown_action' }, { status: 400 });
   }
 
+  const currentIndex = scenarioState.get(scenario.id) ?? 0;
+  const nextIndex = action === 'reset' ? 0 : Math.min(currentIndex + 1, scenario.releases.length - 1);
+  // Read the small local sidecar before committing any changes. Keep this
+  // synchronous so concurrent controls cannot race on the release index.
+  if (scenario.delivery === 'zip') {
+    const { version } = scenario.releases[nextIndex];
+    const checksum = loadBundleChecksum(version);
+    if (checksum) preparedChecksums.set(version, checksum);
+    else preparedChecksums.delete(version);
+  }
+
+  scenarioState.set(scenario.id, nextIndex);
+  if (action === 'reset') {
+    setScenarioFault(scenario.id, 'bundle', 'none');
+    setScenarioFault(scenario.id, 'update', 'none');
+    resetScenarioDebugState(scenario.id);
+  }
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
@@ -402,14 +401,14 @@ function encodeFilePath(relativePath) {
     .join('/');
 }
 
-async function loadBundleChecksum(version) {
+function loadBundleChecksum(version) {
   const checksumPath = getBundleChecksumPath(version);
 
   if (!existsSync(checksumPath)) {
     return null;
   }
 
-  const checksum = (await readFile(checksumPath, 'utf8')).trim();
+  const checksum = readFileSync(checksumPath, 'utf8').trim();
   return checksum.length > 0 ? checksum : null;
 }
 
@@ -492,7 +491,7 @@ async function handleUpdate(request, scenarioId) {
   }
 
   const zipPath = getBundleZipPath(activeRelease.version);
-  const checksum = await loadBundleChecksum(activeRelease.version);
+  const checksum = preparedChecksums.get(activeRelease.version) ?? loadBundleChecksum(activeRelease.version);
 
   if (!existsSync(zipPath)) {
     return jsonResponse(
@@ -1003,6 +1002,14 @@ function trackConnection(req) {
 
 const server = http.createServer(async (req, res) => {
   const connection = trackConnection(req);
+  if (req.url?.startsWith('/api/updates/')) {
+    const started = performance.now();
+    res.once('close', () => {
+      const elapsed = Math.round(performance.now() - started);
+      const outcome = res.writableFinished ? res.statusCode : 'disconnected';
+      console.log(`[fake-capgo] update response=${outcome} elapsed=${elapsed}ms`);
+    });
+  }
 
   try {
     const chunks = [];
