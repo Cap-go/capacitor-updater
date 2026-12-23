@@ -269,6 +269,13 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
           dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
           dependency-cache-path: node_modules
+      # Reuse only downloaded Capacitor binaries. SwiftPM verifies their
+      # manifest checksums while resolving the freshly packed example.
+      - name: Cache packed iOS SwiftPM downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/artifacts/https___github_com_ionic_team_capacitor_swift_pm_releases_download_*
+          key: ${{ runner.os }}-${{ runner.arch }}-packed-ios-v1-${{ hashFiles('example-app/bun.lock', 'example-app/ios/App/CapApp-SPM/Package.swift', 'Package.swift') }}
       - name: Build plugin bundle
         run: bun run build
       - name: Verify packed package in example app (iOS)
