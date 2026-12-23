@@ -98,56 +98,10 @@ cleanup() {
 
 trap cleanup EXIT
 
+# shellcheck source=scripts/maestro/ios-driver-timeout.sh
+source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 # shellcheck source=scripts/maestro/ios-maestro-env.sh
 source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
-
-run_with_timeout() {
-  local timeout_seconds="$1"
-  shift
-
-  python3 - "$timeout_seconds" "$@" <<'PY'
-import os
-import signal
-import subprocess
-import sys
-import time
-
-# Record cancellation even during Popen, before the group ID is available.
-cancelled = 0
-
-
-def cancel(signum, _frame):
-    global cancelled
-    cancelled = signum
-
-
-for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-    signal.signal(sig, cancel)
-
-# A stalled simulator launch must not outlive its helper and race EXIT cleanup.
-process = subprocess.Popen(sys.argv[2:], start_new_session=True)
-deadline = time.monotonic() + int(sys.argv[1])
-while not cancelled:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        break
-    try:
-        process.wait(timeout=min(remaining, 0.1))
-        break
-    except subprocess.TimeoutExpired:
-        continue
-
-if cancelled or process.returncode is None:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    process.wait()
-    sys.exit(128 + cancelled if cancelled else 124)
-sys.exit(process.returncode)
-PY
-  return $?
-}
 
 run_cleanup_command() {
   local timeout_seconds="$1"
@@ -440,7 +394,7 @@ await_ios_bootstrap_driver
 if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == "1" ]]; then
   # Charge setup to the existing smoke budget. A failed launch must fail the job.
   driver_start="$SECONDS"
-  run_with_timeout "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" bash \
+  run_ios_driver_startup "$MAESTRO_TIMEOUT_SECONDS" bash \
     "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
     "${CAPGO_MAESTRO_SMOKE_DRIVER_DIR:?missing prebuilt smoke driver directory}"
   MAESTRO_TIMEOUT_SECONDS=$((MAESTRO_TIMEOUT_SECONDS - (SECONDS - driver_start)))
@@ -463,6 +417,7 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
     -p ios \
     --device "$SIMULATOR_ID" \
     --no-reinstall-driver \
+    -e "HOST_SERVER_URL=$HOST_SERVER_URL" -e "SCENARIO_ID=$SCENARIO_ID" \
     "$FLOW_PATH" \
     --format junit \
     --output "$RESULTS_DIR/junit.xml" \

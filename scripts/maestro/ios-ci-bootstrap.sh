@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Boots the iOS simulator and starts the Maestro XCTest driver in the background, so CI overlaps
-# that work with the Maestro cache restore and the artifact download. The flows then reuse the
-# running driver (`--no-reinstall-driver`) instead of paying a cold driver start inside the
-# 10 minute job cap.
+# Hosted jobs stage Maestro and the app before boot. Run boot in the background
+# so the foreground can prepare the test server, then start XCTest in the flow.
 #
 #   ios-ci-bootstrap.sh start            Start the background bootstrap (it also picks the simulator).
 #                                        Set CAPGO_MAESTRO_IOS_PREWARM_DRIVER=0 for boot only.
@@ -29,26 +27,86 @@ BOOT_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS:-240}"
 INSTALL_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS:-300}"
 DRIVER_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DRIVER_SECONDS:-300}"
 
-run_with_timeout() {
-  local timeout_seconds="$1"
-  shift
+# shellcheck source=scripts/maestro/ios-driver-timeout.sh
+source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 
-  python3 - "$timeout_seconds" "$@" <<'PY'
-import os
-import signal
-import subprocess
-import sys
+# On disposable Maestro runners, prevent unrelated first-boot indexing and
+# health services from competing with XCTest. Post-boot launchctl calls were
+# themselves starved. These exclusions apply only to this simulator boot.
+TRIMMED_SIMULATOR_DAEMONS=(
+  com.apple.healthd
+  com.apple.healthappd
+  com.apple.healthrecordsd
+  com.apple.fitnessintelligenced
+  com.apple.fitnesscoachingd
+  com.apple.finhealthd
+  com.apple.photoanalysisd
+  com.apple.mediaanalysisd
+  com.apple.suggestd
+  com.apple.spotlightknowledged
+  com.apple.spotlightknowledged.updater
+  com.apple.knowledgeconstructiond
+  com.apple.siriknowledged
+)
 
-timeout = int(sys.argv[1])
-process = subprocess.Popen(sys.argv[2:], start_new_session=True)
-try:
-    sys.exit(process.wait(timeout=timeout))
-except subprocess.TimeoutExpired:
-    os.killpg(process.pid, signal.SIGKILL)
-    process.wait()
-    print(f"Timed out after {timeout}s: {' '.join(sys.argv[2:])}", file=sys.stderr)
-    sys.exit(124)
-PY
+boot_simulator() {
+  local simulator_id="$1" label
+  # Keep boot and both readiness probes under one supervisor. A completed
+  # bootstatus and a registered app alone do not prove UI services respond.
+  # Leave the first foreground launch to XCTest. Opening Settings here
+  # can stall a healthy boot before the real driver even starts.
+  set -- "$simulator_id"
+  if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" == 0 ]]; then
+    for label in "${TRIMMED_SIMULATOR_DAEMONS[@]}"; do
+      set -- "$@" "--disabledJob=$label"
+    done
+    echo "[bootstrap] excluding ${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator jobs at boot"
+  fi
+  run_with_timeout "$BOOT_TIMEOUT_SECONDS" bash -ec '
+    booted_check=$1
+    shift
+    if (( $# == 1 )); then
+      xcrun simctl bootstatus "$1" -b >/dev/null
+    else
+      xcrun simctl boot "$@" || {
+        status=$?
+        bash "$booted_check" "$1" --allow-booting || exit "$status"
+        echo "[bootstrap] selected simulator booting or booted, keeping its current services" >&2
+      }
+      # Do not restart a stopped device without the exclusions.
+      xcrun simctl bootstatus "$1" >/dev/null
+    fi
+    if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
+      echo "[bootstrap] checking preference service after ${SECONDS}s"
+      # Exercise the preference service with the setting this flow needs.
+      # Listing all domains can stall while first-boot services populate them.
+      xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
+      # A quick UI query does not exercise guest process startup. Measure
+      # that separately with a read-only command under the same boot deadline.
+      while true; do
+        probe_start=$SECONDS
+        xcrun simctl spawn "$1" defaults read com.apple.Accessibility ReduceMotionEnabled >/dev/null
+        latency=$((SECONDS - probe_start))
+        echo "[bootstrap] simulator process responded after ${SECONDS}s (read took ${latency}s)"
+        if (( latency < 3 )); then break; fi
+      done
+      echo "[bootstrap] checking UI appearance after ${SECONDS}s"
+      # A valid appearance can still take tens of seconds during first boot.
+      # Require a responsive sample before launching XCTest. Each slow sample
+      # is itself the polling interval and consumes the same boot deadline.
+      while true; do
+        probe_start=$SECONDS
+        appearance=$(xcrun simctl ui "$1" appearance)
+        latency=$((SECONDS - probe_start))
+        case "$appearance" in
+          light|dark) ;;
+          *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
+        esac
+        echo "[bootstrap] simulator UI responded after ${SECONDS}s ($appearance, query took ${latency}s)"
+        if (( latency < 3 )); then break; fi
+      done
+    fi
+  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
 }
 
 stage_started() {
@@ -62,16 +120,27 @@ stage_done() {
   echo "[bootstrap] $CURRENT_STAGE: done in $((SECONDS - STAGE_STARTED_AT))s"
 }
 
+finish_bootstrap() {
+  local status=$?
+  if (( status != 0 )); then
+    echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+  fi
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" ]]; then
+    rm -rf "$IOS_MAESTRO_BIN_DIR"
+  fi
+}
+
 run_bootstrap() {
   local simulator_id=""
   CURRENT_STAGE="setup"
 
   # A background writer must not race the runner's step-file processing.
   unset GITHUB_PATH GITHUB_ENV
-  trap 'echo "failed:$CURRENT_STAGE" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"' ERR
+  # Bash 3.2 can exit without invoking ERR on a failed subshell function.
+  # Publish failures once from the bootstrap process, including that case.
+  IOS_MAESTRO_BIN_DIR=""
+  trap finish_bootstrap EXIT
 
-  # Selecting (or creating) the simulator takes 40-90s on slow runners; doing it here lets the
-  # foreground Maestro cache restore start right after checkout.
   stage_started "simulator select"
   simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
   echo "$simulator_id" > "$SIMULATOR_ID_FILE.tmp"
@@ -80,19 +149,18 @@ run_bootstrap() {
   stage_done
 
   stage_started "simulator boot"
-  # bootstatus -b starts a stopped device and waits for readiness under one deadline.
-  run_with_timeout "$BOOT_TIMEOUT_SECONDS" xcrun simctl bootstatus "$simulator_id" -b >/dev/null
+  boot_simulator "$simulator_id"
   stage_done
 
-  # The foreground setup-maestro step restores Maestro from the cache while the simulator boots.
+  # The foreground signals the prepared installation after start resets the state directory.
   stage_started "maestro install"
   # Publish readiness before collecting diagnostics. A process listing on a saturated
   # runner can block the app install even after bootstatus succeeds.
   echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg 2>/dev/null || echo unavailable)"
-  # Reduce Motion is set here, off the boot stage that wait-boot blocks on: right after bootstatus the
-  # simulator's first-boot services saturate the runner and `simctl spawn defaults write` timed out anyway.
-  # The foreground install overlaps it, and it is still done before the driver and any flow start.
-  "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
+  # Without the preference probe, keep the optional animation setup.
+  if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" != 1 ]]; then
+    "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
+  fi
   local waited=0
   until [[ -f "$MAESTRO_READY_FILE" ]]; do
     if ((waited >= INSTALL_TIMEOUT_SECONDS)); then
@@ -116,7 +184,6 @@ run_bootstrap() {
   stage_started "maestro driver"
   # shellcheck source=scripts/maestro/ios-maestro-env.sh
   source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
-  trap 'rm -rf "$IOS_MAESTRO_BIN_DIR"' EXIT
   MAESTRO_CLI_NO_ANALYTICS=1 run_with_timeout "$DRIVER_TIMEOUT_SECONDS" \
     "${IOS_MAESTRO_ENV[@]}" "$MAESTRO_BIN_DIR/maestro" test \
     --config "$ROOT_DIR/.maestro/config.yaml" \
@@ -127,7 +194,7 @@ run_bootstrap() {
     --flatten-debug-output \
     "$PREWARM_FLOW"
   rm -rf "$IOS_MAESTRO_BIN_DIR"
-  trap - EXIT
+  IOS_MAESTRO_BIN_DIR=""
   stage_done
   # Where the driver start spent its time (device discovery, XCTest runner start, first command).
   grep -hE 'Selected device|Install XCUITest runner|Running flow' "$STATE_DIR/prewarm-debug/maestro.log" 2>/dev/null |
