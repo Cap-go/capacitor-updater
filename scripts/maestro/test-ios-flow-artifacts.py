@@ -114,7 +114,7 @@ class IOSFlowArtifactTests(unittest.TestCase):
             jar.writestr(f'driver-iPhoneSimulator/Debug-iphonesimulator/{runner}.zip', archive.getvalue())
         for name, body in {
             'nc': 'exit "$FREE"',
-            'curl': 'echo "$*" >> "$HOME/calls"',
+            'curl': 'echo "$*" >> "$HOME/calls"; test -f "$HOME/started"',
             'xcrun': r'''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
 case "$2" in
   install) test -f "$4/Info.plist" ;;
@@ -124,6 +124,13 @@ case "$2" in
   launch)
     test -f "$HOME/registered" || exit 8
     case "$LAUNCH" in
+      unavailable)
+        until grep -Fq 'http://127.0.0.1:7001/status' "$HOME/calls"; do sleep 0.05; done
+        exit 7 ;;
+      blocked)
+        echo "$$" > "$HOME/client-pid"
+        echo "$4: 123" >> "$HOME/started"
+        exec sleep 30 ;;
       delayed|wrong)
         if [ ! -f "$HOME/denied" ]; then
           touch "$HOME/denied"
@@ -151,7 +158,8 @@ esac''',
         self.assertFalse(calls.exists())
         # Launch must use the already extracted app.
         (lib / 'maestro-ios-driver.jar').unlink()
-        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0)]:
+        for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
+                                       ('1', 'blocked', 0), ('1', 'unavailable', 7)]:
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
@@ -172,9 +180,17 @@ esac''',
             self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
             self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'),
                              2 if launch == 'delayed' else 1)
+            if launch == 'blocked':
+                self.assertIn('Maestro responded before simctl launch returned', result.stdout)
+                self.assertGreaterEqual(log.count('http://127.0.0.1:7001/status'), 2)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int((self.root / 'client-pid').read_text()), 0)
             started = self.root / 'started'
             self.assertEqual(len(started.read_text().splitlines()) if started.exists() else 0, int(expected == 0))
-            self.assertEqual('http://127.0.0.1:7001/status' in log, expected == 0)
+            if launch == 'unavailable':
+                self.assertIn('simctl launch pending', result.stdout)
+            if expected == 0 or launch == 'unavailable':
+                self.assertIn('http://127.0.0.1:7001/status', log)
 
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
