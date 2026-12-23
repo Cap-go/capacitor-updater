@@ -269,7 +269,7 @@ launch_example_app
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertEqual(result.stderr.strip(), '' if boot else '90 bash fake-device fake-app')
 
-    def test_edge_install_failure_stops_before_launch(self):
+    def test_edge_install_propagates_simctl_failure(self):
         result = self.run_shell(FLOW_FIXTURE + runner_function('reinstall_example_app') + r'''
 APP_PATH="$RESULTS_DIR"
 ASSUME_CLEAN_INSTALL=1
@@ -278,6 +278,24 @@ reinstall_example_app || exit $?
 echo unexpected
 ''')
         self.assertEqual(result.returncode, 19, result.stdout)
+        self.assertNotIn('Installed iOS app', result.stdout)
+
+    def test_edge_install_failure_stops_before_launch(self):
+        result = self.run_shell(
+            FLOW_FIXTURE + runner_function('reinstall_example_app') + runner_function('run_edge_case_once') + r'''
+APP_PATH="$RESULTS_DIR"
+ASSUME_CLEAN_INSTALL=1
+edge_case_app_scenario() { echo edge-deferred; }
+load_scenario_config() { printf 'builtin\t1\t2\n'; }
+control_server() { :; }
+apply_edge_case_fault() { :; }
+xcrun() { echo "$*" >> "$RESULTS_DIR/calls"; return 19; }
+launch_example_app() { echo launch >> "$RESULTS_DIR/calls"; return 1; }
+run_edge_case_once edge-network-drop || exit $?
+''')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((self.results / 'calls').read_text().splitlines(),
+                         [f'simctl install fake-device {self.results}'])
         self.assertNotIn('Installed iOS app', result.stdout)
 
     def test_edge_launch_requires_registration_and_never_relaunches(self):
