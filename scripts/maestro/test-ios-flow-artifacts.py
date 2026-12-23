@@ -142,6 +142,9 @@ class IOSFlowArtifactTests(unittest.TestCase):
     def test_live_boot_blocks_unresponsive_preferences(self):
         self.check_bootstrap('preferences-failure')
 
+    def test_boot_and_readiness_probes_share_one_deadline(self):
+        self.check_bootstrap('shared-deadline')
+
     def check_bootstrap(self, mode):
         booted = SIMULATOR_ID if mode != 'other' else '11111111-2222-3333-4444-555555555555'
         state_name = {'booting': 'Booting', 'shutdown': 'Shutdown'}.get(mode, 'Booted')
@@ -153,6 +156,9 @@ class IOSFlowArtifactTests(unittest.TestCase):
 case "{mode}:$2" in
   selected:boot|other:boot|booting:boot|shutdown:boot) exit 19 ;;
   ui-failure:ui|preferences-failure:spawn) exit 17 ;;
+  # Each stage fits in two seconds, but together they exceed the budget.
+  shared-deadline:bootstatus|shared-deadline:spawn) sleep 0.5 ;;
+  shared-deadline:ui) sleep 1.4; touch "$HOME/ui-complete"; echo light ;;
   ui-unknown:ui) echo unknown ;;
   selected:ui) echo dark ;;
   *:ui) echo light ;;
@@ -174,13 +180,16 @@ fi""",
         env = {'PATH': f'{tools}:{os.environ["PATH"]}', 'HOME': str(self.root),
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root / 'state'),
                'CAPGO_MAESTRO_IOS_KEEP_DAEMONS': '1' if mode == 'normal' else '0', 'CAPGO_MAESTRO_IOS_PREWARM_DRIVER': '0'}
+        if mode == 'shared-deadline':
+            env['CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS'] = '2'
         if mode != 'normal':
             env['CAPGO_MAESTRO_IOS_CHECK_UI'] = '1'
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and mode in ('other', 'shutdown', 'ui-failure', 'ui-unknown', 'preferences-failure'):
+            if command == 'wait' and mode in ('other', 'shutdown', 'ui-failure', 'ui-unknown',
+                                               'preferences-failure', 'shared-deadline'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((self.root / 'state' / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text()
@@ -191,6 +200,9 @@ fi""",
                     self.assertNotIn('simctl ui', calls)
                 else:
                     self.assertIn(f'simctl ui {SIMULATOR_ID} appearance', calls)
+                if mode == 'shared-deadline':
+                    self.assertIn('Timed out after 2s: bash', result.stdout)
+                    self.assertFalse((self.root / 'ui-complete').exists())
                 self.assertFalse((self.root / 'driver').exists())
                 return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
