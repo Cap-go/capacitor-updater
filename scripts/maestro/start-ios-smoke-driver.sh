@@ -32,8 +32,12 @@ echo "Installed Maestro XCTest runner after ${SECONDS}s"
 while true; do
   # A single blocked lookup can otherwise consume most of startup. The
   # alarm survives exec and keeps the client in the supervisor process group.
-  if app="$(perl -e 'alarm 3; exec "xcrun", "simctl", "get_app_container", @ARGV, "app" or die $!' \
-    "$device" "$bundle" 2>"$work/registration.log")" &&
+  # A descendant can hold a pipe open after the client exits. Unlink the
+  # prior file so its descendants cannot write into the next result.
+  rm -f "$work/registration.path"
+  if perl -e 'alarm 3; exec "xcrun", "simctl", "get_app_container", @ARGV, "app" or die $!' \
+    "$device" "$bundle" >"$work/registration.path" 2>"$work/registration.log" &&
+    app="$(<"$work/registration.path")" &&
     [[ -f "$app/Info.plist" ]]; then
     break
   fi

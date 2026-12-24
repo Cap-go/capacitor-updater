@@ -122,8 +122,17 @@ case "$2" in
   get_app_container)
     if [ ! -f "$HOME/registered" ]; then
       touch "$HOME/registered"
-      if [ "$LAUNCH" = slow-lookup ]; then sleep 3.5; touch "$HOME/late-lookup"; exit 2; fi
+      if [ "$LAUNCH" = slow-lookup ]; then
+        sleep 8 &
+        echo "$!" > "$HOME/lookup-child"
+        wait
+        touch "$HOME/late-lookup"
+        exit 2
+      fi
       exit 2
+    fi
+    if [ "$LAUNCH" = slow-lookup ]; then
+      kill -0 "$(cat "$HOME/lookup-child")" || exit 8
     fi
     echo "$HOME/prepared/maestro-driver-iosUITests-Runner.app" ;;
   launch)
