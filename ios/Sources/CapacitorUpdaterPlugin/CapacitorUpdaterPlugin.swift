@@ -110,8 +110,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let updaterEvent = "updaterEvent"
     // Deprecated alias emitted next to breakingAvailable; not forwarded to avoid duplicates.
     static let deprecatedMajorAvailableEvent = "majorAvailable"
-    // Config key removed in 9.0.0. Still read once at load to warn apps that kept it.
-    static let removedDirectUpdateConfigKey = "directUpdate"
     static let autoUpdateModeOff = "off"
     static let autoUpdateModeBackground = "atBackground"
     static let autoUpdateModeInstall = "atInstall"
@@ -3502,6 +3500,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         guard self.shouldAutoSetNextBundle(), !plannedDirectUpdate else {
             return .unqueued
         }
+        #if CAPGO_UPDATER_PREVIEW
+        guard !self.shouldBlockAutoUpdateForPreviewSession() else { return .deferred }
+        #endif
         var handoff: BundleInfo?
         var handoffCheckGeneration: UInt64?
         self.downloadLock.lock()
@@ -6037,12 +6038,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private func endBackgroundDownloadAfterLatestError(
-        backendError: String,
         res: AppVersion,
         current: BundleInfo,
+        notifyLiveCompletion: Bool,
         plannedDirectUpdate: Bool,
         admittedBackgroundCheckGeneration: UInt64
     ) {
+        let backendError = res.error ?? ""
         let (responseKind, message, latestVersionName) = self.notifyUpdateCheckResult(
             backendError: backendError,
             res: res,
@@ -6074,6 +6076,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             error: isFailure,
             plannedDirectUpdate: plannedDirectUpdate,
             sendStats: false,
+            notifyNoNeedUpdate: !isFailure || notifyLiveCompletion,
             preserveBlockedUpdateCheckResult: preserveBlockedUpdateCheckResult,
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
         )
@@ -6089,6 +6092,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         failureEvent: String = "downloadFailed",
         sendStats: Bool = true,
         notifyNoNeedUpdate: Bool = true,
+        retainNoNeedUpdate: Bool = true,
         directUpdateDelayed: Bool = false,
         preserveBlockedUpdateCheckResult: Bool = false,
         admittedBackgroundCheckGeneration: UInt64? = nil,
@@ -6112,7 +6116,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
             )
         }
-        if notifyNoNeedUpdate && !error {
+        // v8 completion events for errors and queued updates must never replace a retained offer.
+        let retainCompletion = !error && retainNoNeedUpdate
+        if notifyNoNeedUpdate {
             let ownsCompletionAtSchedule: Bool
             if let admitted = admittedBackgroundCheckGeneration {
                 ownsCompletionAtSchedule = self.backgroundCheckGenerationStillCurrent(admitted)
@@ -6120,14 +6126,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 ownsCompletionAtSchedule = true
             }
             if ownsCompletionAtSchedule {
-                // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
                 self.notifyListenersOnMain(
                     "noNeedUpdate",
                     data: ["bundle": current.toJSON()],
-                    retainUntilConsumed: true,
-                    clearRetainedEvents: self.clearRetainedEventsForAutomaticNoNeedUpdate(
+                    retainUntilConsumed: retainCompletion,
+                    clearRetainedEvents: retainCompletion ? self.clearRetainedEventsForAutomaticNoNeedUpdate(
                         preserveBlockedUpdateCheckResult: preserveBlockedUpdateCheckResult
-                    ),
+                    ) : [],
                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
                     applyBackgroundCheckGenerationGuard: false,
                     applyBackgroundCheckGenerationGuardToRetainedClears: true,
@@ -6137,7 +6142,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.sendReadyToJs(current: current, msg: msg)
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")
-        let discardOlderHandoffs = !error && (notifyNoNeedUpdate || directUpdateDelayed)
+        let discardOlderHandoffs = !error && ((notifyNoNeedUpdate && retainNoNeedUpdate) || directUpdateDelayed)
         self.clearDownloadInProgressState(
             forCheckGeneration: admittedBackgroundCheckGeneration,
             discardOlderPendingHandoffOnSuccessfulNoOffer: discardOlderHandoffs
@@ -6326,6 +6331,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadInProgress = true
         downloadStartTime = Date()
         downloadLock.unlock()
+        let notifyLiveCompletion = !supersededTimedOutCheck
         if supersededTimedOutCheck {
             clearAllRetainedNoNeedUpdateReplayOnMain()
         }
@@ -6370,9 +6376,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let backendKind = res.kind ?? ""
             if !backendError.isEmpty || !backendKind.isEmpty {
                 self.endBackgroundDownloadAfterLatestError(
-                    backendError: backendError,
                     res: res,
                     current: current,
+                    notifyLiveCompletion: notifyLiveCompletion,
                     plannedDirectUpdate: plannedDirectUpdate,
                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                 )
@@ -6470,7 +6476,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             current: self.implementation.getCurrentBundle(),
                             error: true,
                             plannedDirectUpdate: plannedDirectUpdate,
-                            notifyNoNeedUpdate: false,
+                            notifyNoNeedUpdate: notifyLiveCompletion,
                             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                         )
                     }
@@ -6508,7 +6514,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         current: self.implementation.getCurrentBundle(),
                         error: false,
                         plannedDirectUpdate: plannedDirectUpdate,
-                        notifyNoNeedUpdate: notifyBuiltinNoNeed,
+                        notifyNoNeedUpdate: notifyBuiltinNoNeed || (builtinQueueResult == .queuedWhileActiveIsOTA && notifyLiveCompletion),
+                        retainNoNeedUpdate: notifyBuiltinNoNeed,
                         admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                     )
                 } else {
@@ -6979,7 +6986,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 current: resolvedNext,
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate,
-                                notifyNoNeedUpdate: false,
+                                notifyNoNeedUpdate: notifyLiveCompletion,
+                                retainNoNeedUpdate: false,
                                 directUpdateDelayed: true,
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
                                 clearSupersededRetainedReplay: true
@@ -7070,7 +7078,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     current: self.implementation.getCurrentBundle(),
                                     error: false,
                                     plannedDirectUpdate: plannedDirectUpdate,
-                                    notifyNoNeedUpdate: false,
+                                    notifyNoNeedUpdate: notifyLiveCompletion,
+                                    retainNoNeedUpdate: false,
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
                             case .alreadyActive:
@@ -7140,7 +7149,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 current: self.implementation.getCurrentBundle(),
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate,
-                                notifyNoNeedUpdate: false,
+                                notifyNoNeedUpdate: notifyLiveCompletion,
+                                retainNoNeedUpdate: false,
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
                         case .alreadyActive:

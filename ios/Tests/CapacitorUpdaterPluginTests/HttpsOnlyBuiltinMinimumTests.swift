@@ -74,6 +74,21 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     // MARK: - builtinMinimum
 
+    func testStartupFloorRejectionPreservesDifferentFallback() {
+        let updater = StatsTrackingCapgoUpdater()
+        updater.setLogger(Logger(withTag: "StartupFloor", options: Logger.Options(level: .silent)))
+        let previous = updater.captureResetState()
+        defer { updater.restoreResetState(previous) }
+        updater.restoreResetState(CapgoUpdater.ResetState(
+            currentBundlePath: "/bundles/rejected", fallbackBundleId: "last-good", nextBundleId: nil
+        ))
+
+        updater.resetRejectedStartupBundle()
+
+        XCTAssertTrue(updater.isUsingBuiltin())
+        XCTAssertEqual(updater.captureResetState().fallbackBundleId, "last-good")
+    }
+
     func testBuiltinMinimumRejectsVersionBelowNative() throws {
         let updater = makeUpdater()
         updater.builtinMinimum = true

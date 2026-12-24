@@ -828,6 +828,24 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.previewSessionEnabled = false
     }
 
+    func testPreviewDefersVerifiedHandoffDuringCheckCleanup() {
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        let bundle = pendingBundle()
+        updater.storedBundles[bundle.getId()] = bundle
+        plugin.simulateDownloadInProgressForTesting()
+        plugin.seedPendingVerifiedBundleHandoffForTesting(bundle: bundle, generation: 0)
+        plugin.previewSessionEnabled = true
+
+        plugin.clearDownloadInProgressStateForTesting(forCheckGeneration: 0, discardOlderPendingHandoffOnSuccessfulNoOffer: false)
+        XCTAssertNil(updater.getNextBundle())
+        XCTAssertEqual(plugin.pendingVerifiedBundleHandoffGenerationForTesting(), 0)
+
+        plugin.previewSessionEnabled = false
+        plugin.flushPendingVerifiedBundleHandoffForTesting()
+        XCTAssertEqual(updater.getNextBundle()?.getId(), bundle.getId())
+        XCTAssertNil(plugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
     func testFailedPreviewRollbackKeepsManualNextOfSameBundlePending() throws {
         let id = prepareSavedPreview()
         let previous = updater.currentBundleValue
@@ -1570,7 +1588,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.setBundleCalls, ["bundle-2"])
         XCTAssertEqual(updater.currentBundleValue.getId(), "bundle-2")
         XCTAssertNil(updater.nextBundleValue)
-        XCTAssertNil(plugin.payloads["noNeedUpdate"])
+        XCTAssertEqual(plugin.payloads["noNeedUpdate"] as? [String: [String: String]], ["bundle": updater.getCurrentBundle().toJSON()])
         XCTAssertEqual(plugin.readyMessages.last, "update downloaded and installed in background")
     }
 
@@ -1585,7 +1603,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.setBundleCalls, ["bundle-2"])
         XCTAssertEqual(updater.currentBundleValue.getId(), "current-id")
         XCTAssertEqual(updater.nextBundleValue?.getId(), "bundle-2")
-        XCTAssertNil(plugin.payloads["noNeedUpdate"])
+        XCTAssertEqual(plugin.payloads["noNeedUpdate"] as? [String: [String: String]], ["bundle": updater.getCurrentBundle().toJSON()])
         XCTAssertEqual(plugin.readyMessages.last, "update downloaded, will install next background")
     }
 

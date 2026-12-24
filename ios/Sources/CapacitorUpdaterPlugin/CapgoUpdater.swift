@@ -3832,7 +3832,6 @@ import UIKit
     func resetRejectedStartupBundle() {
         self.clearNextBundleIfCurrent()
         self.setCurrentBundle(bundle: "")
-        self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
     }
 
     func prepareResetStateForTransition() {

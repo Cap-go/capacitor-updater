@@ -4585,7 +4585,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(failedImplementation.lastStatsVersionName, "1.0.0")
         XCTAssertEqual(failedImplementation.lastStatsMetadata?["error"], "response_error")
         XCTAssertEqual(failedImplementation.lastStatsMetadata?["status_code"], "500")
-        XCTAssertFalse(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
+        XCTAssertEqual(testPlugin.notifiedEventPayloads["noNeedUpdate"] as? [String: [String: String]], ["bundle": current.toJSON()])
     }
 
     func testRetainedUpdaterEventPayloadsMaterializesNSArray() {
@@ -4869,7 +4869,7 @@ class CapacitorUpdaterTests: XCTestCase {
             current: current,
             error: true
         )
-        XCTAssertFalse(testPlugin.notifiedEventNames.contains("noNeedUpdate"))
+        XCTAssertEqual(testPlugin.notifiedEventPayloads["noNeedUpdate"] as? [String: [String: String]], ["bundle": current.toJSON()])
     }
 
     func testEveryEventIsForwardedToUpdaterEvent() {
