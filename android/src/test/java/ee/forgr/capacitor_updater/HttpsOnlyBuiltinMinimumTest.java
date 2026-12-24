@@ -7,9 +7,12 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
+import com.getcapacitor.PluginCall;
 import java.io.File;
 import java.io.IOException;
 import java.math.BigInteger;
@@ -51,6 +54,11 @@ public class HttpsOnlyBuiltinMinimumTest {
     private static final class StatsCapturingUpdater extends CapgoUpdater {
 
         final List<String> stats = new ArrayList<>();
+
+        @Override
+        public void sendStats(final String action, final String versionName, final String oldVersionName) {
+            stats.add(action + ":" + versionName);
+        }
 
         StatsCapturingUpdater() {
             super(mock(Logger.class));
@@ -253,7 +261,12 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertTrue(updater.stagePendingReload(retainedBundle(updater, "retained01", "1.9.9")));
         assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "2.1.0").getId()));
         updater.versionBuild = "2.0.0";
-        updater.autoReset("8", false);
+        updater.appContext = RuntimeEnvironment.getApplication();
+        try (var downloads = mockStatic(DownloadWorkerManager.class)) {
+            updater.autoReset("8", false);
+            downloads.verify(() -> DownloadWorkerManager.cancelAllDownloads(any(Context.class)), never());
+        }
+        assertTrue(updater.stats.contains("reset:" + updater.getCurrentBundle().getVersionName()));
         assertTrue(updater.isUsingBuiltin());
         assertEquals("queued0001", updater.getNextBundle().getId());
     }
@@ -286,6 +299,58 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals("queued0001", updater.getNextBundle().getId());
         assertFalse(updater.setNextBundle(old.getId()));
         assertEquals("queued0001", updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void manualActivationDiscardsOnlyRejectedQueueEntry() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+        BundleInfo newer = retainedBundle(updater, "queued0001", "2.1.0");
+        assertTrue(updater.setNextBundle(old.getId()));
+        updater.builtinMinimum = true;
+        assertFalse(updater.set(old));
+        assertNull(updater.getNextBundle());
+        assertTrue(updater.setNextBundle(newer.getId()));
+        assertFalse(updater.set(old));
+        assertFalse(updater.stagePendingReload(old));
+        assertEquals(newer.getId(), updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void pendingResetRejectsBeforeClearingLiveState() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "current001", "2.2.0");
+        assertTrue(updater.stagePendingReload(live));
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "retained01", "1.9.9").getId()));
+        updater.builtinMinimum = true;
+        CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin();
+        plugin.setLoggerForTesting(mock(Logger.class));
+        plugin.implementation = updater;
+        var reset = CapacitorUpdaterPlugin.class.getDeclaredMethod("_reset", Boolean.class, Boolean.class);
+        reset.setAccessible(true);
+        assertEquals(false, reset.invoke(plugin, false, true));
+        assertNull(updater.getNextBundle());
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+    }
+
+    @Test
+    public void reloadDoesNotRestoreRejectedQueueEntry() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.setNextBundle(old.getId()));
+        updater.builtinMinimum = true;
+        CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            public Thread startNewThread(final Runnable function) {
+                function.run();
+                return Thread.currentThread();
+            }
+        };
+        plugin.setLoggerForTesting(mock(Logger.class));
+        plugin.implementation = updater;
+        plugin.reload(mock(PluginCall.class));
+        assertNull(updater.getNextBundle());
+        assertTrue(updater.isUsingBuiltin());
     }
 
     @Test

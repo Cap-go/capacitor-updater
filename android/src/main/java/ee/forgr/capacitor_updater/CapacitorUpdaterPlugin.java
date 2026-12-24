@@ -4692,7 +4692,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         call.resolve();
                         return;
                     }
+                    // Failed staging never changed the active path. Restoring would resurrect a rejected queue entry.
                     if (
+                        didApplyPendingBundle &&
                         !this.reloadSupersededByPageReplacement.get() &&
                         CapacitorUpdaterPlugin.shouldRestoreStateAfterPendingBundleReloadFailure(
                             CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get(),
@@ -6019,7 +6021,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("No pending bundle available to reset to");
                 return false;
             }
-            if (!this.implementation.canSet(pending)) {
+            if (this.implementation.discardNextBelowMinimum(pending) || !this.implementation.canSet(pending)) {
                 logger.error("Pending bundle is not installable");
                 return false;
             }

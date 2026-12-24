@@ -2029,7 +2029,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         retainUntilConsumed: Bool = false,
         clearRetainedEvents: [String] = [],
         admittedBackgroundCheckGeneration: UInt64? = nil,
-        requireCurrentDecisionAtDelivery: Bool = false,
         applyBackgroundCheckGenerationGuard: Bool = true,
         applyBackgroundCheckGenerationGuardToRetainedClears: Bool? = nil,
         applyBackgroundCheckGenerationGuardToRetainedRetention: Bool? = nil
@@ -2059,10 +2058,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             checkpoint(eventName, admitted)
         }
         let notify = {
-            if requireCurrentDecisionAtDelivery, let admitted = admittedBackgroundCheckGeneration,
-               !self.backgroundCheckGenerationStillCurrent(admitted) {
-                return
-            }
             let holdDownloadLockForRetentionOwnership = guardRetainedRetention
                 && admittedBackgroundCheckGeneration != nil
                 && (retainNamedEvent || retainUpdaterEvent)
@@ -3424,7 +3419,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     data: ["bundle": bundle.toJSON()],
                     clearRetainedEvents: ["noNeedUpdate", "updateCheckResult"],
                     admittedBackgroundCheckGeneration: replayClearToken,
-                    requireCurrentDecisionAtDelivery: true
+                    applyBackgroundCheckGenerationGuard: false,
+                    applyBackgroundCheckGenerationGuardToRetainedClears: true
                 )
             }
             _ = self.installNextIfInBackground()
@@ -3832,13 +3828,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Set called without id")
             return
         }
-        let res = self.trackActiveBundleChange {
-            let didSet = self.implementation.set(id: id)
-            if didSet {
-                self.implementation.clearNextBundleIfCurrent()
-            }
-            return didSet
+        self.nextBundleLock.lock()
+        let res = self.implementation.set(id: id)
+        if res {
+            // Even setting the current ID stages a fresh activation and reload.
+            self.activeBundleGeneration &+= 1
+            self.implementation.clearNextBundleIfCurrent()
         }
+        self.nextBundleLock.unlock()
         logger.info("Set active bundle: \(id)")
         if !res {
             let bundle = self.implementation.getBundleInfo(id: id)
@@ -4332,6 +4329,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func resetToLiveBundle(toLastSuccessful: Bool, isInternal: Bool) -> Bool {
         self.nextBundleLock.lock()
+        let previousActiveGeneration = self.activeBundleGeneration
         let previousState = self.implementation.captureResetState()
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
         let fallback = self.implementation.getFallbackBundle()
@@ -4358,6 +4356,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             if !isInternal {
                 self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: staged.queued)
+                self.activeBundleGeneration = previousActiveGeneration
                 self.nextBundleLock.unlock()
                 self.restoreLiveBundleStateAfterFailedReload()
                 return false

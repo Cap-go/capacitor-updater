@@ -3718,7 +3718,7 @@ public class CapgoUpdater {
                 this.reset();
                 return true;
             }
-            if (!this.meetsBuiltinMinimum(newBundle)) {
+            if (this.discardNextBelowMinimum(newBundle)) {
                 return false;
             }
             final File bundle;
@@ -3750,8 +3750,10 @@ public class CapgoUpdater {
             if (bundle == null || bundle.isBuiltin() || !this.bundleExists(bundle.getId())) {
                 return false;
             }
+            if (this.discardNextBelowMinimum(bundle)) {
+                return false;
+            }
             try {
-                this.requireVersionNotBelowBuiltin(bundle.getVersionName());
                 this.setCurrentBundle(this.getBundleDirectory(bundle.getId()));
                 return true;
             } catch (IOException e) {
@@ -3826,7 +3828,7 @@ public class CapgoUpdater {
         if (!currentBundle.isBuiltin() && !this.meetsBuiltinMinimum(currentBundle)) {
             // A native floor rejection invalidates the active bundle independently of the queue.
             this.prepareBuiltinTransition();
-            this.finalizeResetTransition(currentBundle.getVersionName(), false);
+            this.finalizeBuiltinUpdate(currentBundle.getVersionName());
             return;
         }
         final String previousNativeBuildVersion = this.getStoredNativeBuildVersion();

@@ -525,7 +525,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func captureRollbackAndStagePreviewActivation(
-        id: String
+        id: String, preview: [String: Any]?
     ) -> (rollback: PreviewSelectionRollbackState, previousBundleName: String)? {
         // Lock order: nextBundleLock -> defaultChannelStateLock.
         self.nextBundleLock.lock()
@@ -541,11 +541,15 @@ extension CapacitorUpdaterPlugin {
         }
         self.activeBundleGeneration &+= 1
         rollback.stagedActiveGeneration = self.activeBundleGeneration
+        // A reset must see both the staged bundle and its session, or neither.
+        if let preview {
+            self.stagePreviewSelectionIdentity(from: preview, rollback: &rollback)
+        }
         return (rollback, previousBundleName)
     }
 
     internal func captureRollbackTargetStatusAndStageForTesting(id: String) -> String? {
-        self.captureRollbackAndStagePreviewActivation(id: id)?.rollback.previewTargetBundlePreviousStatus
+        self.captureRollbackAndStagePreviewActivation(id: id, preview: nil)?.rollback.previewTargetBundlePreviousStatus
     }
 
     internal func revertFailedPreviewSelectionForTesting(
@@ -838,17 +842,16 @@ extension CapacitorUpdaterPlugin {
                 return
             }
 
-            guard let staged = self.captureRollbackAndStagePreviewActivation(id: id) else {
+            guard let staged = self.captureRollbackAndStagePreviewActivation(id: id, preview: preview) else {
                 self.cancelPreviewEntry()
                 self.hidePreviewTransitionLoader(reason: "set-preview-failed")
                 call.reject("Preview \(id) cannot be applied")
                 return
             }
-            var rollback = staged.rollback
+            let rollback = staged.rollback
             let previousBundleName = staged.previousBundleName
 
             let bundle = self.implementation.getBundleInfo(id: id)
-            self.stagePreviewSelectionIdentity(from: preview, rollback: &rollback)
             guard self.reloadWithoutWaitingForAppReady() else {
                 self.revertFailedPreviewSelection(rollback)
                 self.hidePreviewTransitionLoader(reason: "set-preview-reload-failed")
@@ -894,16 +897,15 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
-        guard let staged = self.captureRollbackAndStagePreviewActivation(id: id) else {
+        guard let staged = self.captureRollbackAndStagePreviewActivation(id: id, preview: preview) else {
             self.cancelPreviewEntry()
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-failed")
             return false
         }
-        var rollback = staged.rollback
+        let rollback = staged.rollback
         let previousBundleName = staged.previousBundleName
 
         let bundle = self.implementation.getBundleInfo(id: id)
-        self.stagePreviewSelectionIdentity(from: preview, rollback: &rollback)
         guard self.reloadWithoutWaitingForAppReady() else {
             self.revertFailedPreviewSelection(rollback)
             self.hidePreviewTransitionLoader(reason: "set-preview-menu-reload-failed")
@@ -1135,6 +1137,7 @@ extension CapacitorUpdaterPlugin {
         }
         let previousState = self.implementation.captureResetState()
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
+        let previousActiveGeneration = self.activeBundleGeneration
         guard self.stagePreviewFallbackLocked(fallback) else {
             self.nextBundleLock.unlock()
             if incoming { self.clearIncomingPreviewTransition() }
@@ -1151,6 +1154,7 @@ extension CapacitorUpdaterPlugin {
         }
         if !reloaded {
             self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: staged.queued)
+            self.activeBundleGeneration = previousActiveGeneration
             self.nextBundleLock.unlock()
             self.restoreLiveBundleStateAfterFailedReload()
             if incoming { self.clearIncomingPreviewTransition() }

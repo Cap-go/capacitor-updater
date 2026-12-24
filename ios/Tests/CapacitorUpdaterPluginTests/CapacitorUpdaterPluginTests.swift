@@ -288,6 +288,7 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
     override func setNextBundle(next: String?) -> Bool {
         setNextBundleCalls += 1
         lastSetNextBundleId = next
+        guard setNextBundleSucceeds else { return false }
         if next == nil {
             nextBundleValue = nil
         } else if next == BundleInfo.ID_BUILTIN {
@@ -299,7 +300,7 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
         } else if let next, let override = storedBundleInfoOverrides[next] {
             nextBundleValue = override
         }
-        return setNextBundleSucceeds
+        return true
     }
 
     @discardableResult
@@ -3611,6 +3612,7 @@ class CapacitorUpdaterTests: XCTestCase {
             version: "1.0.0",
             status: .SUCCESS
         )
+        updater.downloadedBundleValue = newerHandoffBundle
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("atBackground")
@@ -3648,6 +3650,7 @@ class CapacitorUpdaterTests: XCTestCase {
             )
         )
         XCTAssertEqual(updater.lastSetNextBundleId, newerHandoffBundle.getId())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), newerHandoffBundle.getId())
     }
 
     func testSuccessfulHandoffDoesNotClearNewerSuccessorPendingFallback() {
@@ -3681,6 +3684,7 @@ class CapacitorUpdaterTests: XCTestCase {
             version: "1.0.0",
             status: .SUCCESS
         )
+        updater.downloadedBundleValue = handoffBundle
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting("atBackground")
@@ -3699,6 +3703,7 @@ class CapacitorUpdaterTests: XCTestCase {
             testPlugin.flushPendingVerifiedBundleHandoffForOwningFailedCheckForTesting(admittedBackgroundCheckGeneration: 3)
         )
         XCTAssertEqual(updater.lastSetNextBundleId, handoffBundle.getId())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), handoffBundle.getId())
         XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
     }
 
@@ -3860,6 +3865,7 @@ class CapacitorUpdaterTests: XCTestCase {
             version: "1.0.0",
             status: .SUCCESS
         )
+        updater.downloadedBundleValue = handoffBundle
         let testPlugin = TestableCapacitorUpdaterPlugin()
         testPlugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
@@ -3869,6 +3875,7 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.seedPendingVerifiedBundleHandoffForTesting(bundle: handoffBundle, generation: 1)
         XCTAssertEqual(testPlugin.backgroundDownload(), .unavailable)
         XCTAssertEqual(updater.lastSetNextBundleId, handoffBundle.getId())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), handoffBundle.getId())
         XCTAssertNil(testPlugin.pendingVerifiedBundleHandoffGenerationForTesting())
     }
 
@@ -4184,6 +4191,7 @@ class CapacitorUpdaterTests: XCTestCase {
 
         testPlugin.backgroundDownload()
 
+        XCTAssertNil(implementation.getNextBundle())
         XCTAssertEqual(implementation.downloadCalls, 1)
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("downloadFailed"))
         XCTAssertTrue(implementation.sentStatsActions.contains("download_fail"))
