@@ -22,7 +22,11 @@ fi
 prepared="${3:?extracted runner directory required}"
 if [[ -n "${CAPGO_DRIVER_LOG_DIR:-}" ]]; then
   log="$(mktemp "$CAPGO_DRIVER_LOG_DIR/driver-startup.XXXXXX")"
-  exec > >(tee -a "$log") 2>&1
+  # Write directly so even a supervisor timeout leaves the diagnostics on
+  # disk. Replay synchronously before the process group is reaped. A child
+  # holding stdout open must not delay exit while a logger waits for EOF.
+  exec 3>&1 >>"$log" 2>&1
+  trap 'status=$?; cat "$log" >&3 || true; exit "$status"' EXIT
 fi
 if nc -z 127.0.0.1 "$port"; then
   echo "Refusing to attach to an existing listener on port $port" >&2

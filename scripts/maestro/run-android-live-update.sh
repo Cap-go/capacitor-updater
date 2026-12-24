@@ -1287,7 +1287,6 @@ control_server() {
   local action="$1"
   local scenario="$2"
   curl --silent --show-error --fail -X POST "$HOST_SERVER_URL/api/control/$action?scenario=$scenario" >/dev/null
-  return 0
 }
 
 assert_server_debug_state() {

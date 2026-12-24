@@ -207,8 +207,11 @@ esac''',
                                          'FREE': free, 'LAUNCH': launch, 'CAPGO_DRIVER_LOG_DIR': str(work)},
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, expected, result.stderr)
+            startup_log = next(work.glob('driver-startup.*')).read_text()
+            self.assertEqual(result.stdout, startup_log)
             log = calls.read_text()
             if free == '0':
+                self.assertIn('Refusing to attach', startup_log)
                 self.assertEqual(log, '')
                 continue
             self.assertIn(f'simctl install selected {prepared}/{runner}.app', log)
@@ -233,7 +236,7 @@ esac''',
             self.assertNotIn(f'http://127.0.0.1:{port}/status', log)
             if expected == 0:
                 self.assertEqual((root / 'probed').read_text(), '/status')
-                self.assertIn('ready on selected', next(work.glob('driver-startup.*')).read_text())
+                self.assertIn('ready on selected', startup_log)
 
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
