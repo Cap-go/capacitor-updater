@@ -53,6 +53,9 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.parsecd
   com.apple.tipsd
   com.apple.icloudmailagent
+  # These shards use Maestro and server logs, not guest unified log streaming.
+  # Leave the host diagnostic service and simulator logd alone.
+  com.apple.diagnosticd
 )
 
 boot_simulator() {
