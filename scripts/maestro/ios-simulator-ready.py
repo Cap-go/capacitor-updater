@@ -7,6 +7,7 @@ import time
 import uuid
 
 MAX_LATENCY = 3
+REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
 
 
@@ -27,9 +28,16 @@ def sample(*args):
     return result.stdout.strip() if elapsed < MAX_LATENCY else None
 
 
+def enable_reduce_motion(device):
+    try:
+        subprocess.run(["xcrun", "simctl", "spawn", device, "defaults", "write",
+                        *REDUCE_MOTION, "-bool", "true"], check=True, timeout=MAX_LATENCY)
+    except subprocess.TimeoutExpired:
+        sys.exit("[bootstrap] Reduce Motion write timed out")
+
+
 def wait_for_ui(device):
     required = 2 if os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0" else 1
-    preference = ["com.apple.Accessibility", "ReduceMotionEnabled"]
     configured = False
     responsive = 0
     while responsive < required:
@@ -42,13 +50,9 @@ def wait_for_ui(device):
             sys.exit(f"[bootstrap] invalid UI appearance: {appearance!r}")
         if not configured:
             # Write once, only after the UI responds. Never repeat a mutation.
-            try:
-                subprocess.run(["xcrun", "simctl", "spawn", device, "defaults", "write",
-                                *preference, "-bool", "true"], check=True, timeout=MAX_LATENCY)
-            except subprocess.TimeoutExpired:
-                sys.exit("[bootstrap] Reduce Motion write timed out")
+            enable_reduce_motion(device)
             configured = True
-        read = sample("spawn", device, "defaults", "read", *preference)
+        read = sample("spawn", device, "defaults", "read", *REDUCE_MOTION)
         # A hosted launch needs both services in sequence. Count the whole
         # round, including the first preference write, against one latency cap.
         elapsed = time.monotonic() - started
