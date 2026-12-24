@@ -46,6 +46,7 @@ try {
         const resume = once(process, 'message');
         process.send('reading');
         await resume;
+        process.send('resumed');
       }
       return bytes;
     };
@@ -117,6 +118,23 @@ try {
   await writeFile(nextChecksum, 'second');
   await checkFailedControl('advance', nextZip, 'rebuilt');
   await writeFile(nextZip, bytes);
+  // Keep the underlying read stalled even after the caller disconnects.
+  // Recovery must proceed before the old read finishes.
+  const controller = new AbortController();
+  const stalled = waitForEvent(server, 'message', AbortSignal.timeout(3000));
+  const disconnected = assert.rejects(
+    fetch(base + '/api/control/advance?scenario=legacy-true', { method: 'POST', signal: controller.signal }),
+    { name: 'AbortError' },
+  );
+  assert.equal((await stalled)[0], 'reading');
+  controller.abort();
+  await disconnected;
+  await request('/api/control/fault?scenario=legacy-true&target=bundle&mode=none', { method: 'POST' });
+  assert.equal((await latest()).checksum, 'rebuilt');
+  const resumed = waitForEvent(server, 'message', AbortSignal.timeout(3000));
+  server.send('resume');
+  assert.equal((await resumed)[0], 'resumed');
+  assert.equal((await latest()).checksum, 'rebuilt', 'Abandoned ZIP read changed the active release');
   const reading = waitForEvent(server, 'message', AbortSignal.timeout(3000));
   async function checkWhilePreparing() {
     const [message] = await reading;

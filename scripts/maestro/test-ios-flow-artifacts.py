@@ -204,7 +204,7 @@ esac''',
             command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=5000; run_ios_driver_startup 5 bash "$2" selected "$3" "$4"'
             result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
-                                         'FREE': free, 'LAUNCH': launch},
+                                         'FREE': free, 'LAUNCH': launch, 'CAPGO_DRIVER_LOG_DIR': str(work)},
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, expected, result.stderr)
             log = calls.read_text()
@@ -230,7 +230,10 @@ esac''',
             if launch == 'unavailable':
                 self.assertIn('simctl launch pending', result.stdout)
                 self.assertEqual((root / 'probed').read_text(), '/status')
-            self.assertEqual(log.count(f'http://127.0.0.1:{port}/status'), int(expected == 0))
+            self.assertNotIn(f'http://127.0.0.1:{port}/status', log)
+            if expected == 0:
+                self.assertEqual((root / 'probed').read_text(), '/status')
+                self.assertIn('ready on selected', next(work.glob('driver-startup.*')).read_text())
 
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
@@ -574,6 +577,10 @@ run_edge_case_once edge-direct-network-drop
     def test_live_boot_blocks_unresponsive_preferences(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='preferences-failure')
 
+    def test_stalled_preference_write_fails_once(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-write')
+        self.assertEqual((self.root / 'calls').read_text().count('defaults write'), 1)
+
     def test_boot_and_readiness_probes_share_one_deadline(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='shared-deadline')
 
@@ -633,6 +640,7 @@ case "$BOOT_STATE:$2" in
   shared-deadline:bootstatus) sleep 0.7 ;;
   shared-deadline:ui) sleep 1.5; touch "$HOME/ui-complete"; echo light ;;
   read-failure:spawn) if [ "$5" = read ]; then exit 17; fi ;;
+  slow-write:spawn) sleep 6 ;;
   slow-spawn:spawn)
     if [ "$5" = read ] && [ ! -f "$HOME/sampled" ]; then
       touch "$HOME/sampled"
@@ -738,7 +746,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 self.assertIn('within 1s', result.stdout)
                 self.assertNotIn('simctl boot', (self.root / 'calls').read_text())
                 return
-            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline'):
+            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline', 'slow-write'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text().splitlines()

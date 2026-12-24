@@ -42,8 +42,11 @@ def wait_for_ui(device):
             sys.exit(f"[bootstrap] invalid UI appearance: {appearance!r}")
         if not configured:
             # Write once, only after the UI responds. Never repeat a mutation.
-            subprocess.run(["xcrun", "simctl", "spawn", device, "defaults", "write",
-                            *preference, "-bool", "true"], check=True)
+            try:
+                subprocess.run(["xcrun", "simctl", "spawn", device, "defaults", "write",
+                                *preference, "-bool", "true"], check=True, timeout=MAX_LATENCY)
+            except subprocess.TimeoutExpired:
+                sys.exit("[bootstrap] Reduce Motion write timed out")
             configured = True
         read = sample("spawn", device, "defaults", "read", *preference)
         # A hosted launch needs both services in sequence. Count the whole

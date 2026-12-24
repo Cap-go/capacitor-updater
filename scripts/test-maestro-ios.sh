@@ -391,10 +391,12 @@ fi
 install_example_app
 await_ios_bootstrap_driver
 
+rm -rf "$RESULTS_DIR"
+mkdir -p "$RESULTS_DIR"
 if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == "1" ]]; then
   # Charge setup to the existing smoke budget. A failed launch must fail the job.
   driver_start="$SECONDS"
-  run_ios_driver_startup "$MAESTRO_TIMEOUT_SECONDS" bash \
+  CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" run_ios_driver_startup "$MAESTRO_TIMEOUT_SECONDS" bash \
     "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
     "${CAPGO_MAESTRO_SMOKE_DRIVER_DIR:?missing prebuilt smoke driver directory}"
   MAESTRO_TIMEOUT_SECONDS=$((MAESTRO_TIMEOUT_SECONDS - (SECONDS - driver_start)))
@@ -405,8 +407,10 @@ fi
 
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
-  rm -rf "$RESULTS_DIR"
-  mkdir -p "$RESULTS_DIR"
+  if (( attempt > 1 )); then
+    rm -rf "$RESULTS_DIR"
+    mkdir -p "$RESULTS_DIR"
+  fi
   output_file="$(mktemp)"
 
   echo "Running iOS Maestro smoke flow (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"

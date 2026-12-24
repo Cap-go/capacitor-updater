@@ -301,10 +301,14 @@ function rememberManifestFileRequest(version, requestUrl, method) {
 // unrelated scenarios to proceed during asynchronous archive preparation.
 const pendingControls = new Map();
 
-async function enqueueControl(id, apply) {
+async function enqueueControl(id, signal, apply) {
+  function run() {
+    signal.throwIfAborted();
+    return apply();
+  }
   const previous = pendingControls.get(id) ?? Promise.resolve();
   // Each caller receives its own error. A failed control must not poison the next one.
-  const current = previous.then(apply, apply);
+  const current = previous.then(run, run);
   pendingControls.set(id, current);
   try {
     return await current;
@@ -313,7 +317,7 @@ async function enqueueControl(id, apply) {
   }
 }
 
-function handleControl(requestUrl, action) {
+function handleControl(requestUrl, action, signal) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
@@ -324,10 +328,25 @@ function handleControl(requestUrl, action) {
     return jsonResponse({ error: 'unknown_action' }, { status: 400 });
   }
 
-  return enqueueControl(scenario.id, () => prepareRelease(scenario, action));
+  return enqueueControl(scenario.id, signal, () => prepareRelease(scenario, action, signal));
 }
 
-async function prepareRelease(scenario, action) {
+async function readArchive(zipPath, signal) {
+  // A filesystem operation can outlive cancellation. Race only the read,
+  // never the state mutation, so a late result cannot change the release.
+  let onAbort;
+  const cancelled = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([readFile(zipPath, { signal }), cancelled]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function prepareRelease(scenario, action, signal) {
   const currentIndex = scenarioState.get(scenario.id) ?? 0;
   const nextIndex = action === 'reset' ? 0 : Math.min(currentIndex + 1, scenario.releases.length - 1);
   // Snapshot both fixtures before changing state. Keep disk reads off the
@@ -337,7 +356,9 @@ async function prepareRelease(scenario, action) {
     const checksum = loadBundleChecksum(version);
     const zipPath = getBundleZipPath(version);
     if (checksum && existsSync(zipPath)) {
-      preparedBundles.set(version, { checksum, file: await readFile(zipPath) });
+      const file = await readArchive(zipPath, signal);
+      signal.throwIfAborted();
+      preparedBundles.set(version, { checksum, file });
     } else {
       preparedBundles.delete(version);
     }
@@ -352,7 +373,7 @@ async function prepareRelease(scenario, action) {
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
-function handleControlFault(requestUrl) {
+function handleControlFault(requestUrl, signal) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
@@ -366,7 +387,7 @@ function handleControlFault(requestUrl) {
     return jsonResponse({ error: 'unknown_fault', target, mode }, { status: 400 });
   }
 
-  return enqueueControl(scenario.id, () => {
+  return enqueueControl(scenario.id, signal, () => {
     setScenarioFault(scenario.id, target, mode);
     console.log(`[fake-capgo] scenario=${scenario.id} fault ${target}=${mode}`);
     return jsonResponse(getScenarioStatePayload(scenario));
@@ -917,27 +938,27 @@ async function handleExactRoute(request, requestUrl, method, pathname) {
     },
     'GET /api/control/reset': async () => {
       logRequest(requestUrl, method);
-      return handleControl(requestUrl, 'reset');
+      return handleControl(requestUrl, 'reset', request.signal);
     },
     'POST /api/control/reset': async () => {
       logRequest(requestUrl, method);
-      return handleControl(requestUrl, 'reset');
+      return handleControl(requestUrl, 'reset', request.signal);
     },
     'GET /api/control/advance': async () => {
       logRequest(requestUrl, method);
-      return handleControl(requestUrl, 'advance');
+      return handleControl(requestUrl, 'advance', request.signal);
     },
     'POST /api/control/advance': async () => {
       logRequest(requestUrl, method);
-      return handleControl(requestUrl, 'advance');
+      return handleControl(requestUrl, 'advance', request.signal);
     },
     'GET /api/control/fault': async () => {
       logRequest(requestUrl, method);
-      return handleControlFault(requestUrl);
+      return handleControlFault(requestUrl, request.signal);
     },
     'POST /api/control/fault': async () => {
       logRequest(requestUrl, method);
-      return handleControlFault(requestUrl);
+      return handleControlFault(requestUrl, request.signal);
     },
     'GET /api/control/state': async () => {
       logRequest(requestUrl, method);
@@ -1050,8 +1071,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     const hasBody = acceptsBody && chunks.length > 0;
-    const request = new Request(new URL(req.url ?? '/', 'http://127.0.0.1'), {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const control = new AbortController();
+    if (/^\/api\/control\/(reset|advance|fault)$/.test(url.pathname)) {
+      const timer = setTimeout(() => control.abort(), 5000);
+      res.once('finish', () => clearTimeout(timer));
+      res.once('close', () => {
+        clearTimeout(timer);
+        if (!res.writableFinished) control.abort();
+      });
+    }
+    const request = new Request(url, {
       method: req.method,
+      signal: control.signal,
       headers: toRequestHeaders(req.headers),
       body: hasBody ? Buffer.concat(chunks) : undefined,
     });

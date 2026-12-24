@@ -20,6 +20,10 @@ if [[ "$device" == "--extract" ]]; then
 fi
 
 prepared="${3:?extracted runner directory required}"
+if [[ -n "${CAPGO_DRIVER_LOG_DIR:-}" ]]; then
+  log="$(mktemp "$CAPGO_DRIVER_LOG_DIR/driver-startup.XXXXXX")"
+  exec > >(tee -a "$log") 2>&1
+fi
 if nc -z 127.0.0.1 "$port"; then
   echo "Refusing to attach to an existing listener on port $port" >&2
   exit 1
@@ -52,23 +56,27 @@ echo "Resolved Maestro XCTest runner by bundle ID after ${SECONDS}s"
 # A foreground launch can leave the host client waiting for a reply. Probe
 # the actual driver concurrently, inside the existing startup process group.
 launch_runner() {
-  python3 - "$device" "$bundle" "$port" <<'PYTHON'
+  python3 -u - "$device" "$bundle" "$port" "$SECONDS" <<'PYTHON'
 import http.client
 import os
 import signal
 import subprocess
 import sys
 
-device, bundle, port = sys.argv[1:]
+import time
+
+device, bundle, port, elapsed = sys.argv[1:]
+deadline = time.monotonic() + 90 - int(elapsed)
 
 
 def driver_responded():
     # Keep polling in this process while the host is busy launching XCTest.
-    # The shell still verifies the full response before attaching Maestro.
+    # Require a complete successful response before attaching Maestro.
     connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=1)
     try:
         connection.request("GET", "/status")
         with connection.getresponse() as response:
+            response.read()
             return 200 <= response.status < 300
     except (OSError, http.client.HTTPException):
         return False
@@ -103,7 +111,22 @@ finally:
         client.wait()
 
 status = client.returncode
-sys.exit(128 - status if status < 0 else status)
+if status:
+    sys.exit(128 - status if status < 0 else status)
+
+# Keep the same process after simctl exits. Avoid spawning curl and sleep
+# for each status sample on a saturated host.
+print("Maestro launch accepted, waiting for /status")
+samples = 0
+while time.monotonic() < deadline:
+    if driver_responded():
+        sys.exit(0)
+    samples += 1
+    if samples == 1 or samples % 20 == 0:
+        print(f"Waiting for XCTest readiness after {samples} status probes")
+    time.sleep(0.5)
+print("Maestro XCTest runner did not become ready", file=sys.stderr)
+sys.exit(124)
 PYTHON
 }
 
@@ -125,15 +148,6 @@ while true; do
   fi
   if (( SECONDS >= 90 )); then
     echo "FrontBoard did not register the Maestro XCTest runner on $device" >&2
-    exit 124
-  fi
-  sleep 0.5
-done
-echo "Launched Maestro XCTest runner after ${SECONDS}s"
-# Only poll readiness. Never restart the runner or the test on failure.
-until curl --noproxy '*' --silent --fail --max-time 1 "http://127.0.0.1:$port/status" >/dev/null; do
-  if (( SECONDS >= 90 )); then
-    echo "Maestro XCTest runner did not become ready on $device" >&2
     exit 124
   fi
   sleep 0.5

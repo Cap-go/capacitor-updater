@@ -459,7 +459,7 @@ await_ios_bootstrap_driver() {
 
 start_live_driver() {
   local flow_seconds="$1"
-  run_ios_driver_startup "$flow_seconds" bash \
+  CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" run_ios_driver_startup "$flow_seconds" bash \
     "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
     "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
   IOS_LIVE_DRIVER_READY=1
