@@ -309,7 +309,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Newest background check generation that queued or installed a distinct bundle selection.
     private var backgroundCheckLastCommittedInstallGeneration: UInt64?
     private var backgroundCheckLastCommittedInstallBundleId: String?
-    /// Newest background check generation that completed with a successful no-offer outcome.
+    /// Newest successful check that ruled out older handoffs with no offer or a delayed direct update.
     private var backgroundCheckLastSuccessfulNoOfferGeneration: UInt64?
     internal var directUpdateBeforeDownloadLockForTesting: (() -> Void)?
     internal var directUpdateBeforeStagingLockForTesting: (() -> Void)?
@@ -6095,6 +6095,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         failureEvent: String = "downloadFailed",
         sendStats: Bool = true,
         notifyNoNeedUpdate: Bool = true,
+        directUpdateDelayed: Bool = false,
         preserveBlockedUpdateCheckResult: Bool = false,
         admittedBackgroundCheckGeneration: UInt64? = nil,
         clearSupersededRetainedReplay: Bool = false
@@ -6142,10 +6143,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.sendReadyToJs(current: current, msg: msg)
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")
-        let successfulNoOfferCompletion = notifyNoNeedUpdate && !error
+        let discardOlderHandoffs = !error && (notifyNoNeedUpdate || directUpdateDelayed)
         self.clearDownloadInProgressState(
             forCheckGeneration: admittedBackgroundCheckGeneration,
-            discardOlderPendingHandoffOnSuccessfulNoOffer: successfulNoOfferCompletion
+            discardOlderPendingHandoffOnSuccessfulNoOffer: discardOlderHandoffs
         )
         self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
     }
@@ -6985,6 +6986,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate,
                                 notifyNoNeedUpdate: false,
+                                directUpdateDelayed: true,
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration,
                                 clearSupersededRetainedReplay: true
                             )

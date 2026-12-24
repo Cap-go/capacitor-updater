@@ -42,10 +42,10 @@ private class LifecycleCapgoUpdater: CapgoUpdater {
     var setBundleCalls: [String] = []
 
     override func setNextBundle(next: String?) -> Bool {
-        if next == nil {
+        if let next {
+            nextBundleValue = downloadedBundleValue?.getId() == next ? downloadedBundleValue : storedBundles[next] ?? nextBundleValue
+        } else {
             nextBundleValue = nil
-        } else if let downloadedBundleValue, downloadedBundleValue.getId() == next {
-            nextBundleValue = downloadedBundleValue
         }
         return true
     }
@@ -1668,6 +1668,39 @@ final class UpdateLifecycleTests: XCTestCase {
 
         XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(plugin.readyMessages, ["Update delayed until delay conditions met"])
+    }
+
+    func testDelayedDirectUpdateDiscardsSupersededVerifiedHandoff() {
+        plugin.configureDirectUpdateModeForTesting("always")
+        plugin.reloadResult = true
+        let older = pendingBundle()
+        updater.storedBundles[older.getId()] = older
+        updater.latestResponse = latest(version: "3.0.0")
+        updater.downloadedBundleValue = BundleInfo(id: "bundle-3", version: "3.0.0", status: .PENDING, downloaded: Date(), checksum: "abc")
+        UserDefaults.standard.set(#"[{"kind":"kill","value":""}]"#, forKey: delayPreferencesKey)
+
+        plugin.simulateTimedOutDownloadInProgressForTesting()
+        let superseded = plugin.captureBackgroundCheckGenerationForTesting()
+        plugin.onDownloadSlotAcquireAttemptForTesting = { [weak self] version in
+            guard let self else { return }
+            plugin.onDownloadSlotAcquireAttemptForTesting = nil
+            XCTAssertEqual(version, "3.0.0")
+            XCTAssertGreaterThan(plugin.captureBackgroundCheckGenerationForTesting(), superseded)
+            plugin.recordAndNotifySupersededVerifiedBundleHandoffForTesting(older, admittedBackgroundCheckGeneration: superseded)
+            XCTAssertEqual(plugin.pendingVerifiedBundleHandoffGenerationForTesting(), superseded)
+        }
+        plugin.backgroundDownload()
+
+        XCTAssertNil(plugin.onDownloadSlotAcquireAttemptForTesting)
+        XCTAssertEqual(plugin.readyMessages, ["Update delayed until delay conditions met"])
+        XCTAssertNil(plugin.pendingVerifiedBundleHandoffGenerationForTesting())
+        XCTAssertNil(updater.nextBundleValue?.getId())
+        XCTAssertFalse(plugin.events.contains("noNeedUpdate"))
+        XCTAssertFalse(plugin.recordSupersededVerifiedBundleHandoffForTesting(older, admittedBackgroundCheckGeneration: superseded))
+        UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
+        XCTAssertFalse(plugin.installNextForTesting())
+        XCTAssertTrue(updater.setBundleCalls.isEmpty)
+        XCTAssertEqual(updater.currentBundleValue.getId(), "current-id")
     }
 
     func testSuccessfulNoOfferCompletionDiscardsOlderPendingHandoff() {
