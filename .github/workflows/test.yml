@@ -988,7 +988,13 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Finish cache and artifact extraction before first-boot services compete for disk and CPU.
+      - name: Select simulator while preparing Maestro
+        env:
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
+        run: ./scripts/maestro/ios-ci-bootstrap.sh start
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -1010,14 +1016,8 @@ jobs:
           mkdir -p "maestro-ios-apps/$MAESTRO_APP_SCENARIO"
           tar -xzf "maestro-ios-apps/$MAESTRO_APP_SCENARIO.tar.gz" \
             -C "maestro-ios-apps/$MAESTRO_APP_SCENARIO"
-      - name: Boot simulator with Maestro prepared
-        env:
-          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
-        run: |
-          ./scripts/maestro/ios-ci-bootstrap.sh start
-          ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Allow simulator boot after asset extraction
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Wait for the iOS simulator to boot
         run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run Maestro smoke tests
@@ -1076,7 +1076,13 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Finish cache and artifact extraction before first-boot services compete for disk and CPU.
+      - name: Select simulator while preparing Maestro
+        env:
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
+        run: ./scripts/maestro/ios-ci-bootstrap.sh start
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -1098,14 +1104,8 @@ jobs:
           mkdir -p "maestro-ios-apps/$MAESTRO_APP_SCENARIO"
           tar -xzf "maestro-ios-apps/$MAESTRO_APP_SCENARIO.tar.gz" \
             -C "maestro-ios-apps/$MAESTRO_APP_SCENARIO"
-      - name: Boot simulator with Maestro prepared
-        env:
-          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
-        run: |
-          ./scripts/maestro/ios-ci-bootstrap.sh start
-          ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Allow simulator boot after asset extraction
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Run live update Maestro flows
         env:
           CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
@@ -1250,7 +1250,13 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Finish cache and artifact extraction before first-boot services compete for disk and CPU.
+      - name: Select simulator while preparing Maestro
+        env:
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
+        run: ./scripts/maestro/ios-ci-bootstrap.sh start
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -1278,14 +1284,8 @@ jobs:
           APP_SCENARIO: ${{ matrix.app }}
         run: |
           tar -xzf "maestro-ios-edge-apps/$APP_SCENARIO.tar.gz" -C .
-      - name: Boot simulator with Maestro prepared
-        env:
-          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
-          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
-          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
-        run: |
-          ./scripts/maestro/ios-ci-bootstrap.sh start
-          ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Allow simulator boot after asset extraction
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
       - name: Run edge case Maestro flows
         env:
           CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'

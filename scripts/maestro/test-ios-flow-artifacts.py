@@ -5,6 +5,7 @@ import pathlib
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 RUNNER = pathlib.Path(__file__).with_name('run-ios-live-update.sh').read_text()
@@ -490,6 +491,9 @@ run_edge_case_once edge-direct-network-drop
         events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
         self.assertEqual(events, ['recovery', 'reset', 'recovery'])
 
+    def test_hosted_selection_overlaps_setup_but_boot_requires_assets(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='stage-assets')
+
     def test_live_boot_excludes_jobs_before_waiting(self):
         self.run_bootstrap(prewarm=False, trim=True)
 
@@ -620,7 +624,18 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             env['CAPGO_MAESTRO_IOS_PREWARM_DRIVER'] = '0'
         if boot_state == 'shared-deadline':
             env['CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS'] = '2'
+        if boot_state == 'stage-assets':
+            env['CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS'] = '1'
         for command in ('start', 'maestro-ready', 'wait'):
+            if command == 'maestro-ready' and boot_state == 'stage-assets':
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    if (state / 'stage').exists() and (state / 'stage').read_text().strip() == 'asset preparation':
+                        break
+                    time.sleep(0.03)
+                self.assertEqual((state / 'simulator-id').read_text().strip(), simulator)
+                self.assertEqual((state / 'stage').read_text().strip(), 'asset preparation')
+                self.assertNotIn('simctl boot', (self.root / 'calls').read_text())
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
             if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline'):

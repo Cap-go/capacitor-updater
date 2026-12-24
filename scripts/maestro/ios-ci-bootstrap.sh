@@ -149,6 +149,18 @@ finish_bootstrap() {
   fi
 }
 
+wait_for_maestro_assets() {
+  local waited=0
+  until [[ -f "$MAESTRO_READY_FILE" ]]; do
+    if ((waited >= INSTALL_TIMEOUT_SECONDS)); then
+      echo "Maestro was not installed within ${INSTALL_TIMEOUT_SECONDS}s."
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 run_bootstrap() {
   local simulator_id=""
   CURRENT_STAGE="setup"
@@ -167,6 +179,14 @@ run_bootstrap() {
   echo "Selected iOS simulator: $simulator_id"
   stage_done
 
+  # Hosted jobs overlap CoreSimulator discovery with cache and app extraction.
+  # Only start first-boot services once the foreground has staged all assets.
+  if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" == 1 ]]; then
+    stage_started "asset preparation"
+    wait_for_maestro_assets
+    stage_done
+  fi
+
   stage_started "simulator boot"
   boot_simulator "$simulator_id"
   stage_done
@@ -180,15 +200,9 @@ run_bootstrap() {
   if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" != 1 ]]; then
     "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
   fi
-  local waited=0
-  until [[ -f "$MAESTRO_READY_FILE" ]]; do
-    if ((waited >= INSTALL_TIMEOUT_SECONDS)); then
-      echo "Maestro was not installed within ${INSTALL_TIMEOUT_SECONDS}s."
-      false
-    fi
-    sleep 1
-    waited=$((waited + 1))
-  done
+  if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" != 1 ]]; then
+    wait_for_maestro_assets
+  fi
   stage_done
 
   # Live-update and edge jobs each run a single flow. A separate driver prewarm can
