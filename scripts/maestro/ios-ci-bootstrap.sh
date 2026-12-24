@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Boots the iOS simulator and starts the Maestro XCTest driver in the background, so CI overlaps
-# that work with the Maestro cache restore and the artifact download. The flows then reuse the
-# running driver (`--no-reinstall-driver`) instead of paying a cold driver start inside the
-# 10 minute job cap.
+# Hosted jobs stage Maestro and the app before boot. Run boot in the background
+# so the foreground can prepare the test server, then start XCTest in the flow.
 #
 #   ios-ci-bootstrap.sh start            Start the background bootstrap (it also picks the simulator).
 #                                        Set CAPGO_MAESTRO_IOS_PREWARM_DRIVER=0 for boot only.
@@ -42,8 +40,6 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.fitnessintelligenced
   com.apple.fitnesscoachingd
   com.apple.finhealthd
-  com.apple.apsd
-  com.apple.icloudmailagent
   com.apple.photoanalysisd
   com.apple.mediaanalysisd
   com.apple.suggestd
@@ -51,8 +47,6 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.spotlightknowledged.updater
   com.apple.knowledgeconstructiond
   com.apple.siriknowledged
-  com.apple.triald
-  com.apple.parsecd
 )
 
 boot_simulator() {
@@ -84,14 +78,33 @@ boot_simulator() {
     fi
     if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
       echo "[bootstrap] checking preference service after ${SECONDS}s"
-      xcrun simctl spawn "$1" defaults domains >/dev/null
+      # Exercise the preference service with the setting this flow needs.
+      # Listing all domains can stall while first-boot services populate them.
+      xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
+      # A quick UI query does not exercise guest process startup. Measure
+      # that separately with a read-only command under the same boot deadline.
+      while true; do
+        probe_start=$SECONDS
+        xcrun simctl spawn "$1" defaults read com.apple.Accessibility ReduceMotionEnabled >/dev/null
+        latency=$((SECONDS - probe_start))
+        echo "[bootstrap] simulator process responded after ${SECONDS}s (read took ${latency}s)"
+        if (( latency < 3 )); then break; fi
+      done
       echo "[bootstrap] checking UI appearance after ${SECONDS}s"
-      appearance=$(xcrun simctl ui "$1" appearance)
-      case "$appearance" in
-        light|dark) echo "$appearance" ;;
-        *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
-      esac
-      echo "[bootstrap] simulator UI responded after ${SECONDS}s"
+      # A valid appearance can still take tens of seconds during first boot.
+      # Require a responsive sample before launching XCTest. Each slow sample
+      # is itself the polling interval and consumes the same boot deadline.
+      while true; do
+        probe_start=$SECONDS
+        appearance=$(xcrun simctl ui "$1" appearance)
+        latency=$((SECONDS - probe_start))
+        case "$appearance" in
+          light|dark) ;;
+          *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
+        esac
+        echo "[bootstrap] simulator UI responded after ${SECONDS}s ($appearance, query took ${latency}s)"
+        if (( latency < 3 )); then break; fi
+      done
     fi
   ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
 }
@@ -128,8 +141,6 @@ run_bootstrap() {
   IOS_MAESTRO_BIN_DIR=""
   trap finish_bootstrap EXIT
 
-  # Selecting (or creating) the simulator takes 40-90s on slow runners; doing it here lets the
-  # foreground Maestro cache restore start right after checkout.
   stage_started "simulator select"
   simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
   echo "$simulator_id" > "$SIMULATOR_ID_FILE.tmp"
@@ -141,15 +152,15 @@ run_bootstrap() {
   boot_simulator "$simulator_id"
   stage_done
 
-  # The foreground setup-maestro step restores Maestro from the cache while the simulator boots.
+  # The foreground signals the prepared installation after start resets the state directory.
   stage_started "maestro install"
   # Publish readiness before collecting diagnostics. A process listing on a saturated
   # runner can block the app install even after bootstatus succeeds.
   echo "[bootstrap] load after boot: $(sysctl -n vm.loadavg 2>/dev/null || echo unavailable)"
-  # Reduce Motion is set here, off the boot stage that wait-boot blocks on: right after bootstatus the
-  # simulator's first-boot services saturate the runner and `simctl spawn defaults write` timed out anyway.
-  # The foreground install overlaps it, and it is still done before the driver and any flow start.
-  "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
+  # Without the preference probe, keep the optional animation setup.
+  if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" != 1 ]]; then
+    "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
+  fi
   local waited=0
   until [[ -f "$MAESTRO_READY_FILE" ]]; do
     if ((waited >= INSTALL_TIMEOUT_SECONDS)); then
