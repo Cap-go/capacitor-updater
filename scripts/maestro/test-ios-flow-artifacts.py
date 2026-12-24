@@ -530,6 +530,9 @@ run_edge_case_once edge-direct-network-drop
     def test_boot_and_readiness_probes_share_one_deadline(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='shared-deadline')
 
+    def test_stalled_ui_probe_cannot_consume_the_boot_budget(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='stalled-ui')
+
     def test_hosted_boot_requires_consecutive_responsive_samples(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='second-slow')
 
@@ -564,6 +567,12 @@ case "$BOOT_STATE:$2" in
   second-slow:ui)
     if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 2 ]; then sleep 3.1; fi
     echo light ;;
+  stalled-ui:ui)
+    if [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      exec sleep 30
+    fi
+    echo dark ;;
   slow-ui:ui)
     if [ ! -f "$HOME/sampled" ]; then
       touch "$HOME/sampled"
@@ -624,6 +633,8 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             env['CAPGO_MAESTRO_IOS_PREWARM_DRIVER'] = '0'
         if boot_state == 'shared-deadline':
             env['CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS'] = '2'
+        if boot_state == 'stalled-ui':
+            env['CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS'] = '7'
         if boot_state == 'stage-assets':
             env['CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS'] = '1'
         for command in ('start', 'maestro-ready', 'wait'):
@@ -681,7 +692,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             expected = [probe, read] * samples
             if boot_state == 'slow-spawn':
                 expected = [probe, read] + expected
-            if boot_state == 'slow-ui':
+            if boot_state in ('slow-ui', 'stalled-ui'):
                 expected = [probe] + expected
             if boot_state == 'second-slow':
                 expected = [probe, read, probe] + [probe, read] * 2
@@ -693,7 +704,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
             self.assertLess(calls.index(probe), calls.index(preferences))
             self.assertLess(calls.index(preferences), calls.index(read))
-            if boot_state == 'slow-ui':
+            if boot_state in ('slow-ui', 'stalled-ui'):
                 self.assertEqual(calls[:calls.index(preferences)].count(probe), 2)
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
         if trim:

@@ -1,0 +1,50 @@
+"""Sample simulator readiness inside the bootstrap supervisor's boot deadline."""
+
+import os
+import subprocess
+import sys
+import time
+
+MAX_LATENCY = 3
+
+
+def sample(*args):
+    # A late response cannot count. Reap the stale client before sampling
+    # again, staying in the supervisor's process group for cancellation.
+    start = time.monotonic()
+    try:
+        result = subprocess.run(
+            ["xcrun", "simctl", *args], check=True, stdout=subprocess.PIPE,
+            text=True, timeout=MAX_LATENCY,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"[bootstrap] {args[0]} probe exceeded {MAX_LATENCY}s")
+        return None
+    elapsed = time.monotonic() - start
+    print(f"[bootstrap] {args[0]} probe took {elapsed:.2f}s")
+    return result.stdout.strip() if elapsed < MAX_LATENCY else None
+
+
+def wait_for_ui(device):
+    required = 2 if os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0" else 1
+    preference = ["com.apple.Accessibility", "ReduceMotionEnabled"]
+    configured = False
+    responsive = 0
+    while responsive < required:
+        appearance = sample("ui", device, "appearance")
+        if appearance is None:
+            responsive = 0
+            continue
+        if appearance not in ("light", "dark"):
+            sys.exit(f"[bootstrap] invalid UI appearance: {appearance!r}")
+        if not configured:
+            # Write once, only after the UI responds. Never repeat a mutation.
+            subprocess.run(["xcrun", "simctl", "spawn", device, "defaults", "write",
+                            *preference, "-bool", "true"], check=True)
+            configured = True
+        read = sample("spawn", device, "defaults", "read", *preference)
+        responsive = 0 if read is None else responsive + 1
+
+
+if __name__ == "__main__":
+    wait_for_ui(sys.argv[1])

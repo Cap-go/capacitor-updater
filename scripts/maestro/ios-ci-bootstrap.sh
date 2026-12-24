@@ -70,7 +70,8 @@ boot_simulator() {
   fi
   run_with_timeout "$BOOT_TIMEOUT_SECONDS" bash -ec '
     booted_check=$1
-    shift
+    readiness_check=$2
+    shift 2
     if (( $# == 1 )); then
       xcrun simctl bootstatus "$1" -b >/dev/null
     else
@@ -84,45 +85,9 @@ boot_simulator() {
     fi
     if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
       echo "[bootstrap] checking UI service after ${SECONDS}s"
-      preferences_set=0
-      # Host CPU can stay fully occupied even when the simulator responds.
-      # On hosted shards confirm both guest process and UI latency twice in
-      # succession under the same boot deadline. A slow probe resets the pair.
-      required=1
-      if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" == 0 ]]; then required=2; fi
-      responsive=0
-      while (( responsive < required )); do
-        probe_start=$SECONDS
-        appearance=$(xcrun simctl ui "$1" appearance)
-        latency=$((SECONDS - probe_start))
-        case "$appearance" in
-          light|dark) ;;
-          *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
-        esac
-        echo "[bootstrap] simulator UI responded after ${SECONDS}s ($appearance, query took ${latency}s)"
-        if (( latency >= 3 )); then
-          responsive=0
-          continue
-        fi
-        # Avoid starting a guest defaults process while the UI is still settling.
-        if (( preferences_set == 0 )); then
-          echo "[bootstrap] writing Reduce Motion after ${SECONDS}s"
-          xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
-          preferences_set=1
-        fi
-        echo "[bootstrap] reading Reduce Motion after ${SECONDS}s"
-        probe_start=$SECONDS
-        xcrun simctl spawn "$1" defaults read com.apple.Accessibility ReduceMotionEnabled >/dev/null
-        latency=$((SECONDS - probe_start))
-        echo "[bootstrap] simulator process responded after ${SECONDS}s (read took ${latency}s)"
-        if (( latency >= 3 )); then
-          responsive=0
-        else
-          responsive=$((responsive + 1))
-        fi
-      done
+      exec python3 -u "$readiness_check" "$1"
     fi
-  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
+  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$ROOT_DIR/scripts/maestro/ios-simulator-ready.py" "$@"
 }
 
 stage_started() {
