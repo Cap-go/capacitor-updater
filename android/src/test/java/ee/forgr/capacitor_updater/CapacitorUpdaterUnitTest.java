@@ -15217,6 +15217,12 @@ public class CapacitorUpdaterUnitTest {
                 assertEquals(expected, result.getValue().getBool("enabled"));
                 assertEquals("shake", result.getValue().getString("gesture"));
                 assertEquals(expected, plugin.shakeChannelSelectorEnabled);
+
+                final PluginCall selectorStatus = mock(PluginCall.class);
+                plugin.isShakeChannelSelectorEnabled(selectorStatus);
+                final ArgumentCaptor<JSObject> selectorResult = ArgumentCaptor.forClass(JSObject.class);
+                verify(selectorStatus).resolve(selectorResult.capture());
+                assertEquals(expected, selectorResult.getValue().getBool("enabled"));
             }
             verify(logger, times(ShakeMenuFactory.isSupported() ? 0 : 6)).warn(contains("keepShakeMenu"));
 

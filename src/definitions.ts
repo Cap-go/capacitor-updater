@@ -548,7 +548,8 @@ declare module '@capacitor/cli' {
        * Strip native shake and three-finger pinch gestures during `cap sync`. Set this to `false` to keep
        * the code, just like `keepShakeMenu: true`. If any of `shakeMenu`, `allowShakeChannelSelector`,
        * `allowPreview` or `keepShakeMenu` is `true`, the code stays in the build even when this option is `true`.
-       * The Capacitor 5 CLI skips plugin hooks, so it leaves this package's checked-in gesture code excluded.
+       * The Capacitor 5 CLI skips plugin sync hooks, so the `lts-v5` package ships with gesture support
+       * compiled in. These sync options have no effect on Capacitor 5.
        *
        * @default true
        */
@@ -1655,11 +1656,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
-   * If `cap sync` stripped the gesture code, this call warns and resolves without changing the setting.
+   * Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+   * warns and leaves the menu disabled. Use {@link isShakeMenuEnabled} to confirm the current state.
    * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
    *
    * @param options {@link SetShakeMenuOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied.
+   * @returns {Promise<void>} Resolves when the plugin has handled the request.
    * @throws {Error} If the operation fails.
    * @since 7.5.0
    */
@@ -1693,11 +1695,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
-   * If `cap sync` stripped the gesture code, this call warns and resolves without changing the setting.
+   * Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+   * warns and leaves the menu disabled. Use {@link isShakeChannelSelectorEnabled} to confirm the current state.
    * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
    *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied.
+   * @returns {Promise<void>} Resolves when the plugin has handled the request.
    * @throws {Error} If the operation fails.
    * @since 8.43.0
    */

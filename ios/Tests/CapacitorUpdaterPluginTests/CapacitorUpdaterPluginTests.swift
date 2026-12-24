@@ -5081,6 +5081,28 @@ class CapacitorUpdaterTests: XCTestCase {
         }
     }
 
+    #if !CAPGO_UPDATER_SHAKE_MENU
+    private func assertStrippedPinchGesture() throws {
+        final class PinchPlugin: TestableCapacitorUpdaterPlugin {
+            override func getStringConfig(_ key: String, defaultValue: String) -> String {
+                key == "shakeMenuGesture" ? "threeFingerPinch" : defaultValue
+            }
+        }
+
+        var status: [String: Any]?
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-menu-pinch",
+            methodName: "isShakeMenuEnabled",
+            options: [:],
+            success: { result, _ in status = result?.data },
+            error: { _ in XCTFail("Stripped pinch status should resolve") }
+        ))
+        PinchPlugin().isShakeMenuEnabled(call)
+        XCTAssertEqual(status?["enabled"] as? Bool, false)
+        XCTAssertEqual(status?["gesture"] as? String, "threeFingerPinch")
+    }
+    #endif
+
     func testStrippedBuildDisabledFeatureCompatibilityStubs() throws {
         let plugin = TestableCapacitorUpdaterPlugin()
         let methodNames = Set(plugin.pluginMethods.map(\.name))
@@ -5098,6 +5120,7 @@ class CapacitorUpdaterTests: XCTestCase {
         }
         plugin.logger.setJSLogListenerReady(true)
         try assertStrippedShakeSetters(plugin)
+        try assertStrippedPinchGesture()
 
         var shakeMenuResult: [String: Any]?
         let shakeMenuCall = try XCTUnwrap(CAPPluginCall(
