@@ -435,17 +435,29 @@ run_ios_driver_startup() {
   if [[ "$TEST_END" == expire ]]; then SECONDS=10; else SECONDS=$((SECONDS + 3)); fi
 }
 run_with_timeout() { echo "recovery $1"; }
+if [[ "$TEST_END" == kill* ]]; then
+  edge_case_app_scenario() { echo edge-deferred; }
+  wait_for_edge_case_fault_hit() { echo stalled; }
+  kill_example_app() { echo killed; }
+  wait_for_server_condition() { echo disconnect; [[ "$TEST_END" != kill-fail ]]; }
+  set_server_fault() { echo "fault $3"; }
+  run_edge_case_once edge-kill-download || exit $?
+  exit 0
+fi
 run_edge_case_once edge-direct-network-drop || exit $?
 run_edge_case_once edge-direct-network-drop || exit $?
 echo "original $MAESTRO_TIMEOUT_SECONDS"
 ''')
-        for ending, status, expected in [('pass', 0, ['driver 10', 'launch', 'recovery 7',
+        interrupted = ['launch', 'stalled', 'killed', 'disconnect']
+        for ending, status, expected in [('kill-fail', 1, interrupted),
+                                         ('kill', 0, interrupted + ['fault none', 'driver 10', 'launch', 'recovery 7']),
+                                         ('pass', 0, ['driver 10', 'launch', 'recovery 7',
                                                      'reset', 'driver 10', 'launch', 'recovery 7', 'original 10']),
                                          ('fail', 7, ['driver 10']), ('expire', 124, ['driver 10'])]:
             result = self.run_shell(script, ending=ending)
             self.assertEqual(result.returncode, status, result.stderr)
             events = [line for line in result.stdout.splitlines()
-                      if line.startswith(('reset', 'driver ', 'launch', 'recovery ', 'original '))]
+                      if line.startswith(('reset', 'driver ', 'launch', 'recovery ', 'original ', 'stalled', 'killed', 'disconnect', 'fault '))]
             self.assertEqual(events, expected)
 
     def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):

@@ -814,9 +814,18 @@ run_edge_case_once() {
   if [[ "$IOS_DRIVER_USED_BY_FLOW" == 1 ]]; then
     reset_ios_maestro_driver || return 1
   fi
-  # Registration and UI queries can succeed while the first foreground launch
-  # still stalls. Start the actual recovery XCTest session first and charge
-  # its startup to this edge flow only.
+  # Only the recovery launch needs XCTest. Keep the driver out of the
+  # interrupted transfer and kill immediately when the server sees it.
+  if [[ "$edge_case_id" == "edge-kill-download" ]]; then
+    launch_example_app || return 1
+    wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
+    assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
+    kill_example_app || return 1
+    wait_for_server_condition "$app_scenario" 'server saw the killed download disconnect' 'downloads.aborted >= 1' 60 || return 1
+    set_server_fault "$app_scenario" bundle none || return 1
+  fi
+
+  # Start the driver with the app stopped. Charge startup to recovery.
   local recovery_timeout="$MAESTRO_TIMEOUT_SECONDS"
   if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
     await_ios_bootstrap_driver || return 1
@@ -827,8 +836,10 @@ run_edge_case_once() {
   fi
   launch_example_app || return 1
 
-  wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
-  assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
+  if [[ "$edge_case_id" != "edge-kill-download" ]]; then
+    wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
+    assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
+  fi
 
   if [[ "$edge_case_id" == "edge-network-drop" ]]; then
     # Restore the bundle endpoint before the recovery flow so the deferred download can finish
@@ -852,13 +863,7 @@ run_edge_case_once() {
     "$ASSERT_SOURCE_BUILTIN" \
     "Current bundle version: $builtin_version")"
 
-  if [[ "$edge_case_id" == "edge-kill-download" ]]; then
-    # Kill the app while the bundle is still streaming, then bring the network back.
-    kill_example_app || return 1
-    wait_for_server_condition "$app_scenario" 'server saw the killed download disconnect' 'downloads.aborted >= 1' 60 || return 1
-    set_server_fault "$app_scenario" bundle none || return 1
-    launch_example_app || return 1
-  else
+  if [[ "$edge_case_id" != "edge-kill-download" ]]; then
     # The failed update must leave the builtin bundle running with nothing queued.
     builtin_pattern="${builtin_pattern}$(regex_escape_for_maestro 'Next bundle version: none').*"
   fi
