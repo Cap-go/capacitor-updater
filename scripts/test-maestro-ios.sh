@@ -388,7 +388,11 @@ fi
 
 "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$SIMULATOR_ID"
 
-install_example_app
+# On hosted smoke runs, give XCTest the first install and launch after boot.
+# Keep the app's installation and registration work out of driver startup.
+if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" != "1" ]]; then
+  install_example_app
+fi
 await_ios_bootstrap_driver
 
 rm -rf "$RESULTS_DIR"
@@ -403,6 +407,7 @@ if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == "1" ]]; then
   (( MAESTRO_TIMEOUT_SECONDS > 0 )) || exit 124
   # Attach only. Maestro must not start a second driver via xcodebuild.
   IOS_MAESTRO_ENV+=("USE_XCODE_TEST_RUNNER=1")
+  install_example_app
 fi
 
 attempt=1

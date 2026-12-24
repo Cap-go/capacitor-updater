@@ -487,12 +487,16 @@ run_flow() {
   await_ios_bootstrap_driver || return 1
   local -a flow_env=("${IOS_MAESTRO_ENV[@]}")
   local flow_timeout
+  local paired=0
+  if [[ "$label" == edge-kill-download-recovery && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" == 0 ]]; then
+    paired=1
+  fi
   if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
     flow_env+=("USE_XCODE_TEST_RUNNER=1")
   fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     flow_timeout=$MAESTRO_TIMEOUT_SECONDS
-    if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
+    if [[ "$paired" == 0 && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
       local driver_start=$SECONDS
       start_live_driver "$flow_timeout" || return $?
       flow_timeout=$((flow_timeout - (SECONDS - driver_start)))
@@ -506,33 +510,20 @@ run_flow() {
 
     IOS_DRIVER_USED_BY_FLOW=1
     set +e
+    local -a test_args=(--config "$MAESTRO_WORKSPACE_CONFIG" -p ios --device "$SIMULATOR_ID" --no-reinstall-driver)
     if ((${#maestro_args[@]} > 0)); then
-      run_with_timeout "$flow_timeout" \
-        "${flow_env[@]}" maestro test \
-          --config "$MAESTRO_WORKSPACE_CONFIG" \
-          -p ios \
-          --device "$SIMULATOR_ID" \
-          --no-reinstall-driver \
-          "${maestro_args[@]}" \
-          "$flow_path" \
-          --format junit \
-          --output "$flow_results_dir/junit.xml" \
-          --debug-output "$flow_results_dir/debug" \
-          --flatten-debug-output \
-          --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
+      test_args+=("${maestro_args[@]}")
+    fi
+    test_args+=("$flow_path" --format junit --output "$flow_results_dir/junit.xml"
+      --debug-output "$flow_results_dir/debug" --flatten-debug-output --test-output-dir "$flow_results_dir/artifacts")
+    if (( paired )); then
+      # Keep the original overall budget, including driver install and JVM startup.
+      CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" exec_ios_supervisor "$flow_timeout" recovery \
+        "${flow_env[@]}" python3 "$ROOT_DIR/scripts/maestro/ios-kill-recovery.py" "$SIMULATOR_ID" \
+        "$IOS_MAESTRO_BIN_DIR" "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" "$flow_results_dir" \
+        "${test_args[@]}" 2>&1 | tee "$output_file"
     else
-      run_with_timeout "$flow_timeout" \
-        "${flow_env[@]}" maestro test \
-          --config "$MAESTRO_WORKSPACE_CONFIG" \
-          -p ios \
-          --device "$SIMULATOR_ID" \
-          --no-reinstall-driver \
-          "$flow_path" \
-          --format junit \
-          --output "$flow_results_dir/junit.xml" \
-          --debug-output "$flow_results_dir/debug" \
-          --flatten-debug-output \
-          --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
+      run_with_timeout "$flow_timeout" "${flow_env[@]}" maestro test "${test_args[@]}" 2>&1 | tee "$output_file"
     fi
     status=${PIPESTATUS[0]}
     set -e
@@ -541,7 +532,8 @@ run_flow() {
       return 0
     fi
 
-    if [[ $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
+    # A paired timeout may belong to the launcher, even if the CLI printed a pass.
+    if [[ $paired == 0 && $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
       echo "Maestro flow passed but CLI teardown exceeded ${flow_timeout}s; resetting iOS driver." >&2
       reset_ios_maestro_driver
       return 0
@@ -826,7 +818,7 @@ run_edge_case_once() {
 
   # Start the driver with the app stopped. Charge startup to recovery.
   local recovery_timeout="$MAESTRO_TIMEOUT_SECONDS"
-  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
+  if [[ "$edge_case_id" != edge-kill-download && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
     await_ios_bootstrap_driver || return 1
     local driver_start=$SECONDS
     start_live_driver "$recovery_timeout" || return $?
