@@ -52,7 +52,7 @@
   "scripts": {
     "verify": "bun run verify:ios && bun run verify:android && bun run verify:web",
     "verify:ios": "xcodebuild -scheme CapgoCapacitorUpdater -destination generic/platform=iOS",
-    "verify:android": "cd android && ./gradlew clean build test && cd ..",
+    "verify:android": "bash scripts/verify-android.sh",
     "verify:web": "bun run build",
     "native:compile": "./scripts/native-platform.sh compile all",
     "native:compile:ios": "./scripts/native-platform.sh compile ios",
