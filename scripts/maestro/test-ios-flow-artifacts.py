@@ -240,6 +240,16 @@ esac''',
             capture_output=True, text=True, timeout=10,
         )
 
+    def test_summary_escapes_all_fields_in_one_interpreter(self):
+        result = self.run_shell(runner_function('edge_summary_pattern') + '''
+python3() { echo interpreter >&2; command python3 "$@"; }
+edge_summary_pattern 'Build label: a+b' 'Scenario: [edge]' 'Notify app ready: ok (1.2)'
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), ['interpreter'])
+        self.assertEqual(result.stdout.strip(),
+                         r'.*Harness: ready.*Build\ label:\ a\+b.*Scenario:\ \[edge\].*Notify\ app\ ready:\ ok\ \(1\.2\).*')
+
     def test_driver_startup_uses_shorter_deadline(self):
         helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
         result = self.run_shell(helper + r'''

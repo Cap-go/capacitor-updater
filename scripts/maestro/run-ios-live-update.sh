@@ -602,7 +602,7 @@ run_core_assert() {
     "$auto_update_available_line" \
     "$notify_ready_line" \
     "$current_source_line" \
-    "$current_version_line")"
+    "$current_version_line")" || return 1
 
   run_flow \
     "$label" \
@@ -628,7 +628,7 @@ run_on_launch_assert() {
     "Notify app ready: ok ($first_release)" \
     "$ASSERT_SOURCE_DOWNLOADED" \
     "Current bundle version: $first_release" \
-    'Next bundle version: none')"
+    'Next bundle version: none')" || return 1
   queued_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
     'Scenario: on-launch' \
@@ -639,7 +639,7 @@ run_on_launch_assert() {
     "$ASSERT_SOURCE_BUILTIN" \
     "Current bundle version: $builtin_version" \
     "Next bundle version: $first_release" \
-    "Last completed download: $first_release")"
+    "Last completed download: $first_release")" || return 1
 
   run_flow \
     'on-launch-first-release' \
@@ -777,14 +777,13 @@ kill_example_app() {
 
 # Builds a Maestro regex over the pinned E2E summary line; fragments must follow its field order.
 edge_summary_pattern() {
-  local pattern='.*Harness: ready'
-  local fragment
+  # Start one interpreter per summary, not one per field on a busy simulator host.
+  python3 - "$@" <<'PYTHON'
+import re
+import sys
 
-  for fragment in "$@"; do
-    pattern="${pattern}.*$(regex_escape_for_maestro "$fragment")"
-  done
-
-  printf '%s.*' "$pattern"
+print(".*Harness: ready.*" + "".join(re.escape(field) + ".*" for field in sys.argv[1:]))
+PYTHON
 }
 
 run_edge_case_once() {
@@ -861,7 +860,7 @@ run_edge_case_once() {
     "$direct_update_line" \
     "Notify app ready: ok ($builtin_version)" \
     "$ASSERT_SOURCE_BUILTIN" \
-    "Current bundle version: $builtin_version")"
+    "Current bundle version: $builtin_version")" || return 1
 
   if [[ "$edge_case_id" != "edge-kill-download" ]]; then
     # The failed update must leave the builtin bundle running with nothing queued.
@@ -875,14 +874,14 @@ run_edge_case_once() {
     "$direct_update_line" \
     "Notify app ready: ok ($first_release)" \
     "$ASSERT_SOURCE_DOWNLOADED" \
-    "Current bundle version: $first_release")"
+    "Current bundle version: $first_release")" || return 1
 
   local downloaded_pattern=""
   downloaded_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
     "Scenario: $app_scenario" \
     "$ASSERT_SOURCE_BUILTIN" \
-    "Next bundle version: $first_release")"
+    "Next bundle version: $first_release")" || return 1
 
   if [[ "$app_scenario" == "edge-direct" ]]; then
     MAESTRO_TIMEOUT_SECONDS="$recovery_timeout" run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-direct.yaml" \
