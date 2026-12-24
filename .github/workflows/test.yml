@@ -1231,6 +1231,8 @@ jobs:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
     strategy:
+      # Stagger the five cold simulator boots on the hosted Mac pool.
+      max-parallel: 2
       fail-fast: false
       matrix:
         include:

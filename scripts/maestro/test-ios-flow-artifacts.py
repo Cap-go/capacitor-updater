@@ -703,7 +703,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 'healthd', 'healthappd', 'healthrecordsd', 'fitnessintelligenced', 'fitnesscoachingd',
                 'finhealthd', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
                 'spotlightknowledged', 'spotlightknowledged.updater', 'knowledgeconstructiond',
-                'siriknowledged', 'searchd', 'corespotlightd', 'parsecd', 'tipsd', 'icloudmailagent', 'chronod',
+                'siriknowledged', 'searchd', 'corespotlightd', 'parsecd', 'tipsd', 'icloudmailagent',
             )
             self.assertCountEqual(boot.split()[3:], [f'--disabledJob=com.apple.{job}' for job in expected_jobs])
             for service in ('apsd', 'installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
