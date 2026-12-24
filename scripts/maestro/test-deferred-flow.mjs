@@ -62,11 +62,12 @@ assert.equal(resume?.when?.true, '${EDGE_CASE_ID == "edge-kill-download"}');
 assert.deepEqual(
   resume.commands,
   [
-    { launchApp: { stopApp: false } },
+    { launchApp: { stopApp: false, permissions: {} } },
     { extendedWaitUntil: { visible: '${APPLIED_PATTERN}', timeout: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}' } },
   ],
   'Kill recovery must acknowledge the downloaded release before the persistence check',
 );
+assert.deepEqual(recovery[relaunch].launchApp.permissions, {}, 'Leave simulator permissions unchanged on relaunch');
 assert.notEqual(recovery[relaunch].launchApp.stopApp, false, 'Persistence must still be checked after a cold launch');
 const runner = await readFile(new URL('run-ios-live-update.sh', import.meta.url), 'utf8');
 assert.match(runner, /edge-case-recover-deferred\.yaml[^|]+"EDGE_CASE_ID=\$edge_case_id"/);
@@ -76,7 +77,7 @@ assert.match(killRecovery, /downloads\.aborted >= 1.*bundle none/s);
 const restart = recovery[0].runFlow;
 assert.equal(restart.when.true, '${EDGE_CASE_ID == "edge-kill-download"}');
 assert.deepEqual(restart.commands[0], { runScript: 'edge-case-mark-launch.js' });
-assert.deepEqual(restart.commands[1], { launchApp: { stopApp: false } });
+assert.deepEqual(restart.commands[1], { launchApp: { stopApp: false, permissions: {} } });
 assert.equal(restart.commands[2].runScript.file, 'edge-case-wait-launch.js');
 assert.equal(restart.commands[2].runScript.env.WAIT_STAGE, 'queued');
 assert.equal(recovery[1].runFlow.env.SUMMARY_PATTERN, '${BUILTIN_PATTERN}');
