@@ -2,8 +2,8 @@
 import PackageDescription
 
 // `cap sync` rewrites the capgo-updater-features blocks below via
-// scripts/configure-dependencies.mjs. Runtime gesture setters remain available
-// unless stripShakeMenu is explicitly enabled. Preview and mutation code opt in.
+// scripts/configure-dependencies.mjs. Sync strips gestures by default. Set
+// keepShakeMenu to retain gesture support for runtime setters.
 let package = Package(
     name: "CapgoCapacitorUpdater",
     platforms: [.iOS("15.0")],

@@ -30,9 +30,9 @@ function makeTempFixture() {
 const stripped = { ...DEFAULT_FEATURE_FLAGS, shakeMenu: false };
 function testReadFeatureFlags() {
   const flags = (options) => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: options } }));
-  assert.equal(flags({ shakeMenu: false, allowShakeChannelSelector: false }).shakeMenu, true);
+  assert.equal(flags({ shakeMenu: false, allowShakeChannelSelector: false }).shakeMenu, false);
   assert.deepEqual(flags({ stripShakeMenu: true }), stripped);
-  for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview']) {
+  for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview', 'keepShakeMenu']) {
     assert.equal(flags({ stripShakeMenu: true, [key]: true }).shakeMenu, true);
   }
   assert.deepEqual(readFeatureFlags(undefined), DEFAULT_FEATURE_FLAGS);
@@ -61,9 +61,11 @@ function testReadFeatureFlags() {
         plugins: { CapacitorUpdater: { allowModifyUrl: true, allowModifyAppId: true } },
       }),
     ),
-    { shakeMenu: true, preview: false, allowModifyUrl: true, allowModifyAppId: true },
+    { shakeMenu: false, preview: false, allowModifyUrl: true, allowModifyAppId: true },
   );
 
+  assert.throws(() => flags({ keepShakeMenu: 'true' }), /CapacitorUpdater\.keepShakeMenu must be a boolean/);
+  assert.throws(() => flags({ stripShakeMenu: 0 }), /CapacitorUpdater\.stripShakeMenu must be a boolean/);
   assert.throws(() => readFeatureFlags('{not-json'), /CAPACITOR_CONFIG is not valid JSON/);
   assert.throws(
     () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { shakeMenu: 'true' } } })),
@@ -129,10 +131,45 @@ function testCheckedInDefaults() {
   assert.match(gradleProps, /capgoUpdater\.shakeMenu\.include=true/);
 }
 
+function testGestureConfig() {
+  const tmpDir = makeTempFixture();
+  const config = (options) => JSON.stringify({ plugins: { CapacitorUpdater: options } });
+  function check(input, keep) {
+    const flags = readFeatureFlags(input);
+    assert.equal(flags.shakeMenu, keep, input);
+    configureDependencies(tmpDir, flags);
+    const pkg = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
+    const podspec = fs.readFileSync(path.join(tmpDir, 'CapgoCapacitorUpdater.podspec'), 'utf8');
+    const gradle = fs.readFileSync(path.join(tmpDir, 'android', 'gradle.properties'), 'utf8');
+    assert.equal(pkg.includes('"ShakeMenu.swift"'), !keep, input);
+    assert.equal(pkg.split('.define("CAPGO_UPDATER_SHAKE_MENU")').length - 1, keep ? 2 : 0, input);
+    assert.equal(podspec.includes('ShakeMenu.swift'), !keep, input);
+    assert.equal(podspec.includes('CAPGO_UPDATER_SHAKE_MENU'), keep, input);
+    assert.equal(gradle.includes(`capgoUpdater.shakeMenu.include=${keep}`), true, input);
+  }
+  try {
+    for (const input of [undefined, '', '{}', '{"appId":"test"}', config({}), config({ stripShakeMenu: true })]) {
+      check(input, false);
+    }
+    for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview', 'keepShakeMenu']) {
+      check(config({ [key]: true }), true);
+      check(config({ [key]: false }), false);
+    }
+    check(config({ stripShakeMenu: false }), true);
+    check(config({ stripShakeMenu: true, keepShakeMenu: true }), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function testConfigureRoundTrip() {
   const tmpDir = makeTempFixture();
   try {
-    if (legacyCli) configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS);
+    assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), [
+      'Package.swift',
+      'CapgoCapacitorUpdater.podspec',
+      'android/gradle.properties',
+    ]);
     // Reapplying defaults should be a no-op.
     assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
 
@@ -204,6 +241,7 @@ function testConfigureRoundTrip() {
 
 testReadFeatureFlags();
 testCheckedInDefaults();
+testGestureConfig();
 testHardlinkIsolation();
 testConfigureRoundTrip();
 console.log('configure-dependencies tests OK.');

@@ -14939,6 +14939,44 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void shakeSettersRespectCompiledGestureSupport() throws Exception {
+        try (
+            MockedStatic<Looper> looper = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looper.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final DirectUpdateDispatchPlugin plugin = new DirectUpdateDispatchPlugin();
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            final boolean supported = ShakeMenuFactory.isSupported();
+            for (boolean enabled : new boolean[] { true, false }) {
+                final PluginCall setter = mock(PluginCall.class);
+                when(setter.getBoolean("enabled")).thenReturn(enabled);
+                plugin.setShakeMenu(setter);
+                plugin.setShakeChannelSelector(setter);
+                verify(setter, times(2)).resolve();
+                verify(setter, never()).reject(anyString());
+                assertEquals(supported && enabled, plugin.shakeChannelSelectorEnabled);
+
+                final PluginCall status = mock(PluginCall.class);
+                plugin.isShakeMenuEnabled(status);
+                final ArgumentCaptor<JSObject> result = ArgumentCaptor.forClass(JSObject.class);
+                verify(status).resolve(result.capture());
+                assertEquals(supported && enabled, result.getValue().getBoolean("enabled"));
+                assertEquals("shake", result.getValue().getString("gesture"));
+            }
+            verify(logger, times(supported ? 0 : 6)).warn(contains("keepShakeMenu"));
+
+            final PluginCall missing = mock(PluginCall.class);
+            when(missing.getBoolean("enabled")).thenReturn(null);
+            plugin.setShakeMenu(missing);
+            plugin.setShakeChannelSelector(missing);
+            verify(missing).reject("setShakeMenu called without enabled parameter");
+            verify(missing).reject("setShakeChannelSelector called without enabled parameter");
+        }
+    }
+
+    @Test
     public void normalizeShakeMenuGestureSupportsThreeFingerPinch() {
         assertEquals(CapacitorUpdaterPlugin.SHAKE_MENU_GESTURE_SHAKE, CapacitorUpdaterPlugin.normalizedShakeMenuGesture(null));
         assertEquals(CapacitorUpdaterPlugin.SHAKE_MENU_GESTURE_SHAKE, CapacitorUpdaterPlugin.normalizedShakeMenuGesture("shake"));

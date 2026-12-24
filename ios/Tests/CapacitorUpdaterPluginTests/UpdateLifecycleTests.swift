@@ -638,7 +638,41 @@ final class UpdateLifecycleTests: XCTestCase {
     #endif
 
     #if !CAPGO_UPDATER_SHAKE_MENU
-    func testStrippedGesturesKeepDisabledPublicInterface() {
+    func testStrippedGesturesKeepDisabledPublicInterface() throws {
+        for (name, setter) in [("setShakeMenu", plugin.setShakeMenu), ("setShakeChannelSelector", plugin.setShakeChannelSelector)] {
+            XCTAssertTrue(plugin.pluginMethods.contains { $0.name == name })
+            for enabled in [true, false] {
+                var resolved = false
+                setter(try XCTUnwrap(CAPPluginCall(
+                    callbackId: name, methodName: name, options: ["enabled": enabled],
+                    success: { _, _ in resolved = true },
+                    error: { _ in XCTFail("Unexpected rejection from \(name)") }
+                )))
+                XCTAssertTrue(resolved)
+                XCTAssertFalse(plugin.shakeMenuEnabled)
+                XCTAssertFalse(plugin.shakeChannelSelectorEnabled)
+            }
+            var rejection: String?
+            setter(try XCTUnwrap(CAPPluginCall(
+                callbackId: name, methodName: name, options: [:],
+                success: { _, _ in XCTFail("Expected missing enabled to reject") },
+                error: { rejection = $0?.message }
+            )))
+            XCTAssertEqual(rejection, "\(name) called without enabled parameter")
+        }
+        var enabled: Bool?
+        var gesture: String?
+        plugin.isShakeMenuEnabled(try XCTUnwrap(CAPPluginCall(
+            callbackId: "status", methodName: "isShakeMenuEnabled", options: [:],
+            success: { result, _ in
+                enabled = result?.data?["enabled"] as? Bool
+                gesture = result?.data?["gesture"] as? String
+            },
+            error: { _ in XCTFail("Unexpected status rejection") }
+        )))
+        XCTAssertEqual(enabled, false)
+        XCTAssertEqual(gesture, "shake")
+
         plugin.shakeMenuEnabled = true
         plugin.shakeChannelSelectorEnabled = true
         plugin.shakeMenuGesture = "threeFingerPinch"

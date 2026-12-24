@@ -54,10 +54,11 @@ CapacitorUpdater can be configured with these options:
 | **`keepUrlPathAfterReload`** | `boolean` | Configure the plugin to keep the URL path after a reload. WARNING: When a reload is triggered, 'window.history' will be cleared. | `false` | 6.8.0 |
 | **`disableJSLogging`** | `boolean` | Disable the JavaScript logging of the plugin. if true, the plugin will not log to the JavaScript console. only the native log will be done | `false` | 7.3.0 |
 | **`osLogging`** | `boolean` | Enable OS-level logging. When enabled, logs are written to the system log which can be inspected in production builds. - **iOS**: Uses os_log instead of Swift.print, logs accessible via Console.app or Instruments - **Android**: Logs to Logcat (android.util.Log) When set to false, system logging is disabled on both platforms (only JavaScript console logging will occur if enabled). This is useful for debugging production apps (App Store/TestFlight builds on iOS, or production APKs on Android). | `true` | 8.42.0 |
-| **`shakeMenu`** | `boolean` | Enable the native preview menu gesture while a preview session is active. Outside preview sessions this preview menu is ignored, unless {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled. Native gesture support is included by default so runtime setters work even when disabled at launch. | `false` | 7.5.0 |
-| **`stripShakeMenu`** | `boolean` | Exclude native gesture code from iOS and Android during `cap sync` when the app never uses the runtime menu setters. Enabling shakeMenu, allowShakeChannelSelector or allowPreview overrides this flag. Capacitor 5 keeps gesture support compiled because its CLI skips plugin sync hooks. | `false` |  |
+| **`shakeMenu`** | `boolean` | Enable the native preview menu gesture while a preview session is active. Outside preview sessions this preview menu is ignored, unless {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled. `cap sync` strips native gestures by default. Set this option to `true` to include them, or use `keepShakeMenu: true` to enable them only at runtime. | `false` | 7.5.0 |
+| **`stripShakeMenu`** | `boolean` | Strip native gesture code from iOS and Android during `cap sync` by default. Set to `false` to keep it. Enabling `shakeMenu`, `allowShakeChannelSelector`, `allowPreview` or `keepShakeMenu` keeps the code even when `stripShakeMenu` is `true`. Capacitor 5 CLI skips plugin sync hooks, so the checked-in settings keep gesture support. | `true` |  |
+| **`keepShakeMenu`** | `boolean` | Keep native gestures compiled without enabling a menu at launch. Set this to `true` before `cap sync` if you only use `setShakeMenu()` or `setShakeChannelSelector()` at runtime. | `false` |  |
 | **`shakeMenuGesture`** | `ShakeMenuGesture` | Choose which native gesture opens the preview/channel menu. This applies to both {@link PluginsConfig.CapacitorUpdater.shakeMenu} and {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}. Only available for Android and iOS. | `'shake'` | 8.48.0 |
-| **`allowShakeChannelSelector`** | `boolean` | Enable the native menu gesture to show a channel selector menu for switching between update channels. If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active, the shake menu includes both preview actions and channel switching. The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}. Native gesture support is included by default so runtime setters work even when disabled at launch. Only available for Android and iOS. | `false` | 8.43.0 |
+| **`allowShakeChannelSelector`** | `boolean` | Enable the native menu gesture to show a channel selector menu for switching between update channels. If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active, the shake menu includes both preview actions and channel switching. The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}. `cap sync` strips native gestures by default. Set this option to `true` to include them, or use `keepShakeMenu: true` to enable them only at runtime. Only available for Android and iOS. | `false` | 8.43.0 |
 | **`nativeUpdatePrompt`** | `boolean` | When enabled, show a native dialog prompting the user to install a newer native app from the App Store or Play Store. The prompt appears when a live update is blocked because the device native app is too old, including backend `disable_auto_update_*` responses, `store_update_required`, and `breakingAvailable` / `majorAvailable` flows. Only available for Android and iOS. No-op on web. | `false` | 8.53.0 |
 | **`nativeUpdatePromptTitle`** | `string` | Optional title for the native store update dialog shown when {@link PluginsConfig.CapacitorUpdater.nativeUpdatePrompt} is enabled. Only available for Android and iOS. | `"Update available"` | 8.53.0 |
 | **`nativeUpdatePromptMessage`** | `string` | Optional message body for the native store update dialog shown when {@link PluginsConfig.CapacitorUpdater.nativeUpdatePrompt} is enabled. Only available for Android and iOS. | `A short message explaining that a newer native app is available in the store.` | 8.53.0 |
@@ -2047,6 +2048,8 @@ shown outside preview sessions when {@link PluginsConfig.CapacitorUpdater.allowS
 This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
 
+If native gestures were stripped at sync, this logs a warning and resolves without changing state.
+
 **Parameters**
 
 | Name | Type | Description |
@@ -2055,7 +2058,7 @@ The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shake
 
 **Returns**
 
-`Promise<void>` — Resolves when the setting is applied.
+`Promise<void>` — Resolves when the setting is applied or native gestures are unavailable.
 
 **Since:** 7.5.0
 
@@ -2080,6 +2083,8 @@ Use this to:
 - Check if debug features are enabled
 - Show/hide debug settings UI
 - Verify configuration during testing
+
+If native gestures were stripped at sync, this logs a warning and returns `enabled: false`.
 
 **Returns**
 
@@ -2108,6 +2113,8 @@ both preview actions and channel switching.
 This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
 
+If native gestures were stripped at sync, this logs a warning and resolves without changing state.
+
 **Parameters**
 
 | Name | Type | Description |
@@ -2116,7 +2123,7 @@ The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shake
 
 **Returns**
 
-`Promise<void>` — Resolves when the setting is applied.
+`Promise<void>` — Resolves when the setting is applied or native gestures are unavailable.
 
 **Since:** 8.43.0
 
