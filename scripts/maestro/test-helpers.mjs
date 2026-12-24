@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,31 +29,33 @@ try {
     JSON.stringify({ files: [{ file_name: 'index.html', file_hash: 'test-hash' }] }),
   );
   await writeFile(path.join(manifest, 'manual-manifest-v1/index.html'), 'manifest fixture');
-  const listener = net.createServer();
-  listener.listen(0, '127.0.0.1');
-  await once(listener, 'listening');
-  const port = listener.address().port;
-  await new Promise((resolve) => listener.close(resolve));
-  const base = `http://127.0.0.1:${port}`;
   let logs = '';
-  // Explicitly use Node: running this fixture under Bun would conceal the original CI bug.
-  server = spawn(process.execPath, [path.join(scripts, 'fake-capgo-server.mjs')], {
-    env: { ...process.env, CAPGO_MAESTRO_PORT: String(port), CAPGO_MAESTRO_DEVICE_BASE_URL: base },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  server = fork(path.join(scripts, 'fake-capgo-server.mjs'), ['--ephemeral-loopback'], {
+    execArgv: [],
+    silent: true,
   });
+  const closed = once(server, 'close').then(([code, signal]) => {
+    return new Error(`Fake server exited (${signal ?? code}):\n${logs}`);
+  });
+  async function waitForEvent(stream, event, signal) {
+    const result = await Promise.race([once(stream, event, { signal }), closed]);
+    if (result instanceof Error) throw result;
+    return result;
+  }
   server.stdout.on('data', (chunk) => {
     logs += chunk;
   });
   server.stderr.on('data', (chunk) => {
     logs += chunk;
   });
+  const [port] = await waitForEvent(server, 'message', AbortSignal.timeout(5000));
+  assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
+  const base = `http://127.0.0.1:${port}`;
   async function request(route, options = {}) {
     const response = await fetch(base + route, { ...options, signal: AbortSignal.timeout(3000) });
     assert.equal(response.ok, true, `${route}: ${response.status}\n${logs}`);
     return response;
   }
-  // The server emits its first output only after listen() completes.
-  await once(server.stdout, 'data', { signal: AbortSignal.timeout(5000) });
   await request('/health');
   // A prepared release should not dispatch file reads on the app's launch request.
   const checksumFile = path.join(bundles, 'legacy-true-v1.checksum');
@@ -106,7 +107,7 @@ try {
   const recoveryState = request(statePath).then((r) => r.json());
   const signal = AbortSignal.timeout(2000);
   while (!logs.includes(statePath)) {
-    await once(server.stdout, 'data', { signal });
+    await waitForEvent(server.stdout, 'data', signal);
   }
   const ordinaryState = await (await request('/api/control/state?scenario=edge-deferred')).json();
   assert.equal(ordinaryState.debug.bundleDownloads.served, 0);
@@ -118,6 +119,7 @@ try {
     await request('/api/updates/edge-deferred', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
   ).json();
   assert.equal(update.checksum, 'test-checksum');
+  assert.equal(update.url, base + '/bundles/edge-deferred-v1.zip');
   assert.deepEqual(Buffer.from(await (await request('/bundles/edge-deferred-v1.zip')).arrayBuffer()), bytes);
   const ranged = await request('/bundles/edge-deferred-v1.zip', { headers: { range: 'bytes=100-' } });
   assert.equal(ranged.status, 206);
@@ -146,7 +148,7 @@ try {
   const queuedState = request(queuedPath).then((r) => r.json());
   const queuedSignal = AbortSignal.timeout(2000);
   while (!logs.includes(queuedPath)) {
-    await once(server.stdout, 'data', { signal: queuedSignal });
+    await waitForEvent(server.stdout, 'data', queuedSignal);
   }
   await reportLaunch('1.0', 300);
   assert.equal(
@@ -167,7 +169,7 @@ try {
   const appliedState = request(appliedPath).then((r) => r.json());
   const appliedSignal = AbortSignal.timeout(2000);
   while (!logs.includes(appliedPath)) {
-    await once(server.stdout, 'data', { signal: appliedSignal });
+    await waitForEvent(server.stdout, 'data', appliedSignal);
   }
   await new Promise((resolve) => setTimeout(resolve, 200));
   await reportLaunch('edge-deferred-v1');
@@ -189,7 +191,7 @@ try {
   const smokeState = request(smokePath).then((r) => r.json());
   const smokeSignal = AbortSignal.timeout(2000);
   while (!logs.includes(smokePath)) {
-    await once(server.stdout, 'data', { signal: smokeSignal });
+    await waitForEvent(server.stdout, 'data', smokeSignal);
   }
   await reportLaunch('1.0', 400);
   assert.equal((await smokeState).debug.latestReadyLaunchMs, 400, 'A fresh builtin launch releases smoke');
@@ -224,7 +226,7 @@ try {
     'Maestro helper regression checks passed (Node server, ZIP, Range, corruption recovery, manifest, condition allowlist).',
   );
 } finally {
-  if (server?.exitCode === null) {
+  if (server?.pid && server.exitCode === null && server.signalCode === null) {
     server.kill();
     await once(server, 'exit');
   }

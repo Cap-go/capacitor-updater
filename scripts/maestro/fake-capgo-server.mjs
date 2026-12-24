@@ -428,7 +428,7 @@ async function loadManifestEntries(version) {
 
   return files.map((entry) => ({
     ...entry,
-    download_url: `${defaultDeviceBaseUrl}/manifest/${version}/${encodeFilePath(entry.file_name)}`,
+    download_url: `${deviceBaseUrl}/manifest/${version}/${encodeFilePath(entry.file_name)}`,
   }));
 }
 
@@ -489,7 +489,7 @@ async function handleUpdate(request, scenarioId) {
 
     return jsonResponse({
       manifest: manifestEntries,
-      url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+      url: `${deviceBaseUrl}/bundles/${activeRelease.version}.zip`,
       version: activeRelease.version,
     });
   }
@@ -520,7 +520,7 @@ async function handleUpdate(request, scenarioId) {
 
   return jsonResponse({
     checksum,
-    url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+    url: `${deviceBaseUrl}/bundles/${activeRelease.version}.zip`,
     version: activeRelease.version,
   });
 }
@@ -1050,11 +1050,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-await new Promise((resolve) => server.listen(defaultPort, '0.0.0.0', resolve));
-
-const defaultPortSuffix = `:${defaultPort}`;
-const listeningUrl = defaultHostBaseUrl.endsWith(defaultPortSuffix)
-  ? `${defaultHostBaseUrl.slice(0, -defaultPortSuffix.length)}:${server.address().port}`
-  : defaultHostBaseUrl;
-
+// The Node regression fixture owns its socket from allocation through shutdown.
+const fixture = process.argv.includes('--ephemeral-loopback');
+await new Promise((resolve) => {
+  if (fixture) server.listen(0, '127.0.0.1', resolve);
+  else server.listen(defaultPort, '0.0.0.0', resolve);
+});
+const port = server.address().port;
+const deviceBaseUrl = fixture ? `http://127.0.0.1:${port}` : defaultDeviceBaseUrl;
+const listeningUrl = fixture ? deviceBaseUrl : defaultHostBaseUrl;
 console.log(`[fake-capgo] listening on ${listeningUrl}`);
+if (fixture) process.send?.(port);
