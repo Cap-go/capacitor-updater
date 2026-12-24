@@ -615,9 +615,11 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text().splitlines()
+                if boot_state in ('ui-failure', 'ui-unknown'):
+                    self.assertFalse(any('defaults write' in line for line in calls))
                 if boot_state == 'preferences-failure':
                     self.assertIn(f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true', calls)
-                    self.assertNotIn(f'simctl ui {simulator} appearance', calls)
+                    self.assertFalse(any('defaults read' in line for line in calls))
                 if boot_state == 'shared-deadline':
                     self.assertIn(f'simctl ui {simulator} appearance', calls)
                     self.assertIn('Timed out after 2s: bash', result.stdout)
@@ -649,18 +651,23 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         else:
             read = f'simctl spawn {simulator} defaults read com.apple.Accessibility ReduceMotionEnabled'
             samples = 2 if trim else 1
+            expected = [probe, read] * samples
+            if boot_state == 'slow-spawn':
+                expected = [probe, read] + expected
+            if boot_state == 'slow-ui':
+                expected = [probe] + expected
             if boot_state == 'second-slow':
-                samples = 4
-            elif boot_state == 'slow-ui':
-                samples += 1
-            expected = ([read] if boot_state == 'slow-spawn' else []) + [read, probe] * samples
+                expected = [probe, read, probe] + [probe, read] * 2
             self.assertEqual([line for line in calls.splitlines() if line in (read, probe)], expected)
             self.assertNotIn('iostat', calls)
             preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
             self.assertNotIn('defaults domains', calls)
             self.assertEqual(calls.count(preferences), 1)
             self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
-            self.assertLess(calls.index(preferences), calls.index(probe))
+            self.assertLess(calls.index(probe), calls.index(preferences))
+            self.assertLess(calls.index(preferences), calls.index(read))
+            if boot_state == 'slow-ui':
+                self.assertEqual(calls[:calls.index(preferences)].count(probe), 2)
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
         if trim:
             boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]

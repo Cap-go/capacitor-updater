@@ -77,10 +77,8 @@ boot_simulator() {
       xcrun simctl bootstatus "$1" >/dev/null
     fi
     if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
-      echo "[bootstrap] checking preference service after ${SECONDS}s"
-      # Exercise the preference service with the setting this flow needs.
-      # Listing all domains can stall while first-boot services populate them.
-      xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
+      echo "[bootstrap] checking UI service after ${SECONDS}s"
+      preferences_set=0
       # Host CPU can stay fully occupied even when the simulator responds.
       # On hosted shards confirm both guest process and UI latency twice in
       # succession under the same boot deadline. A slow probe resets the pair.
@@ -89,14 +87,6 @@ boot_simulator() {
       responsive=0
       while (( responsive < required )); do
         probe_start=$SECONDS
-        xcrun simctl spawn "$1" defaults read com.apple.Accessibility ReduceMotionEnabled >/dev/null
-        latency=$((SECONDS - probe_start))
-        echo "[bootstrap] simulator process responded after ${SECONDS}s (read took ${latency}s)"
-        if (( latency >= 3 )); then
-          responsive=0
-          continue
-        fi
-        probe_start=$SECONDS
         appearance=$(xcrun simctl ui "$1" appearance)
         latency=$((SECONDS - probe_start))
         case "$appearance" in
@@ -104,6 +94,21 @@ boot_simulator() {
           *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
         esac
         echo "[bootstrap] simulator UI responded after ${SECONDS}s ($appearance, query took ${latency}s)"
+        if (( latency >= 3 )); then
+          responsive=0
+          continue
+        fi
+        # Avoid starting a guest defaults process while the UI is still settling.
+        if (( preferences_set == 0 )); then
+          echo "[bootstrap] writing Reduce Motion after ${SECONDS}s"
+          xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
+          preferences_set=1
+        fi
+        echo "[bootstrap] reading Reduce Motion after ${SECONDS}s"
+        probe_start=$SECONDS
+        xcrun simctl spawn "$1" defaults read com.apple.Accessibility ReduceMotionEnabled >/dev/null
+        latency=$((SECONDS - probe_start))
+        echo "[bootstrap] simulator process responded after ${SECONDS}s (read took ${latency}s)"
         if (( latency >= 3 )); then
           responsive=0
         else
