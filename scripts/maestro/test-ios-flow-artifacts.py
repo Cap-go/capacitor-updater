@@ -530,6 +530,21 @@ run_edge_case_once edge-direct-network-drop
     def test_boot_and_readiness_probes_share_one_deadline(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='shared-deadline')
 
+    def test_readiness_rejects_invalid_device_before_running_xcrun(self):
+        tool = self.root / 'xcrun'
+        tool.write_text('#!/bin/sh\ntouch "$HOME/called"\nexit 17\n')
+        tool.chmod(0o755)
+        script = pathlib.Path(__file__).with_name('ios-simulator-ready.py')
+        valid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        for args in ([], ['--help'], ['-' * 36], [valid + '\n'], [valid, '--help'], [valid.replace('-', '')]):
+            with self.subTest(args=args):
+                result = subprocess.run(['python3', str(script), *args], capture_output=True, text=True,
+                                        env={**os.environ, 'HOME': str(self.root),
+                                             'PATH': f'{self.root}:{os.environ["PATH"]}'}, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((self.root / 'called').exists())
+                self.assertIn('expected one simulator UUID', result.stderr)
+
     def test_stalled_ui_probe_cannot_consume_the_boot_budget(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='stalled-ui')
 

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+import uuid
 
 MAX_LATENCY = 3
 
@@ -47,4 +48,15 @@ def wait_for_ui(device):
 
 
 if __name__ == "__main__":
-    wait_for_ui(sys.argv[1])
+    if len(sys.argv) != 2:
+        sys.exit("expected one simulator UUID")
+    try:
+        device_id = uuid.UUID(sys.argv[1])
+    except ValueError:
+        sys.exit("expected one simulator UUID")
+    # UUID accepts alternative spellings. Only admit the hyphenated simctl
+    # format and build both command paths from the parsed identifier.
+    device = str(device_id).upper()
+    if sys.argv[1].upper() != device:
+        sys.exit("expected one simulator UUID")
+    wait_for_ui(device)
