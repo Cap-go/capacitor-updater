@@ -968,8 +968,8 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Match the app builder and native test image.
-    runs-on: macOS-latest
+    # Prefer the preinstalled iOS 18 SE for Maestro. Native tests still cover latest.
+    runs-on: macos-15
     env:
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
@@ -1051,8 +1051,8 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Match the app builder and native test image.
-    runs-on: macOS-latest
+    # Prefer the preinstalled iOS 18 SE for Maestro. Native tests still cover latest.
+    runs-on: macos-15
     env:
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
@@ -1212,8 +1212,8 @@ jobs:
     needs:
       - maestro_ios_edge_apps
     timeout-minutes: 10
-    # Match the app builder and native test image.
-    runs-on: macOS-latest
+    # Prefer the preinstalled iOS 18 SE for Maestro. Native tests still cover latest.
+    runs-on: macos-15
     env:
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
