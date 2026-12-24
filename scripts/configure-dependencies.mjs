@@ -5,7 +5,7 @@
  * Reads `plugins.CapacitorUpdater` from `CAPACITOR_CONFIG` and excludes optional
  * internal/dev-only native features from compilation unless explicitly enabled
  * in `capacitor.config`:
- * - `shakeMenu` / `allowShakeChannelSelector` (also enabled when `allowPreview` is true)
+ * - `shakeMenu`, `allowShakeChannelSelector`, `allowPreview`, `keepShakeMenu`, or `stripShakeMenu: false`
  *   -> iOS `ShakeMenu.swift` + `CAPGO_UPDATER_SHAKE_MENU`, Android `ShakeMenu`/`ShakeDetector`/`ThreeFingerPinchDetector`
  * - `allowPreview` -> iOS `PreviewSession.swift` + `CAPGO_UPDATER_PREVIEW`
  * - `allowModifyUrl` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_URL`
@@ -33,6 +33,8 @@ const GRADLE_BLOCK_PATTERN =
 
 const BOOLEAN_KEYS = [
   'shakeMenu',
+  'keepShakeMenu',
+  'stripShakeMenu',
   'allowShakeChannelSelector',
   'allowPreview',
   'allowModifyUrl',
@@ -76,7 +78,11 @@ export function readFeatureFlags(configJson) {
 
   const preview = pluginConfig.allowPreview === true;
   const shakeMenu =
-    pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
+    pluginConfig.shakeMenu === true ||
+    pluginConfig.allowShakeChannelSelector === true ||
+    preview ||
+    pluginConfig.keepShakeMenu === true ||
+    pluginConfig.stripShakeMenu === false;
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
   const autoSplashscreen = pluginConfig.autoSplashscreen === true;

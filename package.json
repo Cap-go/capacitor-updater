@@ -52,7 +52,7 @@
   "scripts": {
     "verify": "bun run verify:ios && bun run verify:android && bun run verify:web",
     "verify:ios": "xcodebuild -scheme CapgoCapacitorUpdater -destination generic/platform=iOS",
-    "verify:android": "cd android && ./gradlew clean build test && cd ..",
+    "verify:android": "cd android && ./gradlew clean build test && ./gradlew :testDebugUnitTest -PcapgoUpdater.shakeMenu.include=true --tests ee.forgr.capacitor_updater.CapacitorUpdaterUnitTest.shakeSettersResolveAndReportOnlyCompiledGestures && cd ..",
     "verify:web": "bun run build",
     "native:compile": "./scripts/native-platform.sh compile all",
     "native:compile:ios": "./scripts/native-platform.sh compile ios",
@@ -80,7 +80,7 @@
     "clean": "rimraf ./dist",
     "watch": "tsc --watch",
     "prepublishOnly": "bun run build",
-    "check:wiring": "node scripts/check-capacitor-plugin-wiring.mjs && bun scripts/test-release-workflows.mjs && bun scripts/test-cli-crypto-output-guard.mjs && node scripts/test-builtin-hashes-hook.mjs && node scripts/test-configure-dependencies.mjs && node scripts/check-ios-app-store-2-5-2.mjs && node scripts/check-ios-app-store-2-5-2.mjs --self-test && node scripts/check-ios-test-shards.mjs && node scripts/maestro/test-helpers.mjs && node scripts/maestro/test-smoke-sequence.mjs && bun scripts/maestro/test-deferred-flow.mjs && bun scripts/maestro/test-startup-update-flow.mjs && node scripts/maestro/test-local-plugin-manifest.mjs && node scripts/maestro/test-runner-attempt-cleanup.mjs && bash scripts/maestro/test-android-app-liveness.sh && bash scripts/maestro/test-android-scroll-gesture.sh",
+    "check:wiring": "node scripts/check-capacitor-plugin-wiring.mjs && bun scripts/test-release-workflows.mjs && bun scripts/test-cli-crypto-output-guard.mjs && node scripts/test-builtin-hashes-hook.mjs && node scripts/test-configure-dependencies.mjs && node scripts/check-ios-app-store-2-5-2.mjs && node scripts/check-ios-app-store-2-5-2.mjs --self-test && node scripts/check-ios-test-shards.mjs && bash scripts/ci/test-ios-stripped-shake.sh && node scripts/maestro/test-helpers.mjs && node scripts/maestro/test-smoke-sequence.mjs && bun scripts/maestro/test-deferred-flow.mjs && bun scripts/maestro/test-startup-update-flow.mjs && node scripts/maestro/test-local-plugin-manifest.mjs && node scripts/maestro/test-runner-attempt-cleanup.mjs && bash scripts/maestro/test-android-app-liveness.sh && bash scripts/maestro/test-android-scroll-gesture.sh",
     "check:cap9-deprecated": "bun scripts/check-cap9-deprecated.mjs",
     "changelog:ai": "node scripts/generate-ai-changelog.mjs",
     "example:install": "cd example-app && bun install --frozen-lockfile",

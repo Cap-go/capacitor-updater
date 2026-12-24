@@ -5053,14 +5053,75 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
     }
 
+    private func assertStrippedShakeSetters(_ plugin: CapacitorUpdaterPlugin) throws {
+        for (name, setter) in [
+            ("setShakeMenu", plugin.setShakeMenu),
+            ("setShakeChannelSelector", plugin.setShakeChannelSelector)
+        ] {
+            for enabled in [true, false] {
+                var resolved = false
+                setter(try XCTUnwrap(CAPPluginCall(
+                    callbackId: "shake-setter",
+                    methodName: name,
+                    options: ["enabled": enabled],
+                    success: { _, _ in resolved = true },
+                    error: { _ in XCTFail("Stripped shake setter should resolve") }
+                )))
+                XCTAssertTrue(resolved)
+            }
+            var rejected = false
+            setter(try XCTUnwrap(CAPPluginCall(
+                callbackId: "missing-enabled",
+                methodName: name,
+                options: [:],
+                success: { _, _ in XCTFail("Missing enabled should reject") },
+                error: { _ in rejected = true }
+            )))
+            XCTAssertTrue(rejected)
+        }
+    }
+
+    #if !CAPGO_UPDATER_SHAKE_MENU
+    private func assertStrippedPinchGesture() throws {
+        final class PinchPlugin: TestableCapacitorUpdaterPlugin {
+            override func getStringConfig(_ key: String, defaultValue: String) -> String {
+                key == "shakeMenuGesture" ? "threeFingerPinch" : defaultValue
+            }
+        }
+
+        var status: [String: Any]?
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-menu-pinch",
+            methodName: "isShakeMenuEnabled",
+            options: [:],
+            success: { result, _ in status = result?.data },
+            error: { _ in XCTFail("Stripped pinch status should resolve") }
+        ))
+        PinchPlugin().isShakeMenuEnabled(call)
+        XCTAssertEqual(status?["enabled"] as? Bool, false)
+        XCTAssertEqual(status?["gesture"] as? String, "threeFingerPinch")
+    }
+    #endif
+
     func testStrippedBuildDisabledFeatureCompatibilityStubs() throws {
         let plugin = TestableCapacitorUpdaterPlugin()
         let methodNames = Set(plugin.pluginMethods.map(\.name))
+        XCTAssertTrue(methodNames.contains("setShakeMenu"))
+        XCTAssertTrue(methodNames.contains("setShakeChannelSelector"))
         XCTAssertTrue(methodNames.contains("isShakeMenuEnabled"))
         XCTAssertTrue(methodNames.contains("isShakeChannelSelectorEnabled"))
         XCTAssertTrue(methodNames.contains("resetPreview"))
 
         #if !CAPGO_UPDATER_SHAKE_MENU
+        var warnings: [String] = []
+        plugin.logger.level = .warn
+        plugin.logger.setJSLogHandler { level, message in
+            if level == "warn" { warnings.append(message) }
+        }
+        plugin.logger.setJSLogListenerReady(true)
+        try assertStrippedShakeSetters(plugin)
+        try assertStrippedPinchGesture()
+
         var shakeMenuResult: [String: Any]?
         let shakeMenuCall = try XCTUnwrap(CAPPluginCall(
             callbackId: "shake-menu-stub",
@@ -5071,6 +5132,8 @@ class CapacitorUpdaterTests: XCTestCase {
         plugin.isShakeMenuEnabled(shakeMenuCall)
         XCTAssertEqual(shakeMenuResult?["enabled"] as? Bool, false)
         XCTAssertEqual(shakeMenuResult?["gesture"] as? String, "shake")
+        XCTAssertEqual(warnings.count, 5)
+        XCTAssertTrue(warnings.allSatisfy { $0.contains("keepShakeMenu") && $0.contains("stripShakeMenu") })
 
         var selectorResult: [String: Any]?
         let selectorCall = try XCTUnwrap(CAPPluginCall(
