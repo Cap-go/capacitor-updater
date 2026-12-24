@@ -2346,6 +2346,32 @@ class CapacitorUpdaterTests: XCTestCase {
     }
     #endif
 
+    func testPendingResetDiscardsOnlyMatchingBelowNativeQueue() {
+        let plugin = ResetTestableCapacitorUpdaterPlugin()
+        let updater = ResetTrackingCapgoUpdater()
+        updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
+        plugin.implementation = updater
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        let low = BundleInfo(id: "old", version: "1.9.9", status: .PENDING, downloaded: Date(), checksum: "a")
+        updater.nextBundleValue = low
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: "nextVersion")
+        defer { defaults.set(saved, forKey: "nextVersion") }
+
+        defaults.set(low.getId(), forKey: "nextVersion")
+        XCTAssertFalse(plugin._reset(toLastSuccessful: false, usePendingBundle: true))
+        XCTAssertNil(defaults.string(forKey: "nextVersion"))
+
+        // A newer selection reached storage after the reset read the rejected bundle.
+        defaults.set("newer", forKey: "nextVersion")
+        XCTAssertFalse(plugin._reset(toLastSuccessful: false, usePendingBundle: true))
+        XCTAssertEqual(defaults.string(forKey: "nextVersion"), "newer")
+        XCTAssertEqual(updater.prepareResetStateForTransitionCalls, 0)
+        XCTAssertEqual(updater.stagePendingReloadCalls, 0)
+        XCTAssertEqual(updater.restoreResetStateCalls, 0)
+    }
+
     func testResetToPendingWithoutInstallablePendingBundleDoesNotResetState() {
         let resetPlugin = ResetTestableCapacitorUpdaterPlugin()
         let resetImplementation = ResetTrackingCapgoUpdater()
@@ -4103,7 +4129,11 @@ class CapacitorUpdaterTests: XCTestCase {
     func testStagePreviewFallbackReloadAdvancesActiveBundleGeneration() {
         let plugin = TestableCapacitorUpdaterPlugin()
         plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
-        let updater = FreshDownloadCapgoUpdater()
+        let updater = ResetTrackingCapgoUpdater()
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: updater.CAP_SERVER_PATH)
+        defer { defaults.set(saved, forKey: updater.CAP_SERVER_PATH) }
+        defaults.set("/existing/bundle", forKey: updater.CAP_SERVER_PATH)
         updater.setLogger(Logger(withTag: "TestLogger", options: Logger.Options(level: .silent)))
         plugin.implementation = updater
         let before = plugin.captureActiveBundleGenerationForPreviewRollback()
@@ -4111,6 +4141,7 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(plugin.stagePreviewFallbackReloadUnderNextBundleLock(bundle: builtin))
         let after = plugin.captureActiveBundleGenerationForPreviewRollback()
         XCTAssertEqual(after, before &+ 1)
+        XCTAssertEqual(defaults.string(forKey: updater.CAP_SERVER_PATH), "/existing/bundle")
     }
     #endif
 
@@ -4677,6 +4708,31 @@ class CapacitorUpdaterTests: XCTestCase {
         testPlugin.setPeriodCheckDelayForTesting(0)
         testPlugin.notifyListenersOnMainForTesting("noNeedUpdate", data: ["bundle": [:]], retainUntilConsumed: true)
         XCTAssertEqual(testPlugin.notifiedEventRetainValues["updaterEvent"], true)
+    }
+
+    func testManualNextClearsBothNoNeedUpdateReplaysOnlyOnSuccess() throws {
+        let plugin = CapacitorUpdaterPlugin()
+        let updater = FreshDownloadCapgoUpdater()
+        plugin.implementation = updater
+        plugin.retainedEventArguments = NSMutableDictionary()
+        plugin.setPeriodCheckDelayForTesting(0)
+        plugin.notifyListenersOnMainForTesting("appReady", data: ["status": "ok"], retainUntilConsumed: true)
+        plugin.notifyListenersOnMainForTesting("noNeedUpdate", data: ["bundle": [:]], retainUntilConsumed: true)
+        let bundle = makeOnlyDownloadBundle(id: "selected", version: "2.1.0")
+        updater.downloadedBundleValue = bundle
+        for succeeds in [false, true] {
+            updater.setNextBundleSucceeds = succeeds
+            var resolved: Bool?
+            let call = try XCTUnwrap(CAPPluginCall(
+                callbackId: "manual-next", methodName: "next", options: ["id": bundle.getId()],
+                success: { _, _ in resolved = true }, error: { _ in resolved = false }
+            ))
+            plugin.next(call)
+            XCTAssertEqual(resolved, succeeds)
+            XCTAssertEqual(updater.getNextBundle()?.getId(), succeeds ? bundle.getId() : nil)
+            XCTAssertEqual(plugin.retainedEventArguments?.object(forKey: "noNeedUpdate") == nil, succeeds)
+            XCTAssertEqual(plugin.retainedUpdaterEventPayloadTypesForTesting(), succeeds ? ["appReady"] : ["appReady", "noNeedUpdate"])
+        }
     }
 
     func testNextRejectsBelowNativeFloorWithoutChangingQueue() {

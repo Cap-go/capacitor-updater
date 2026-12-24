@@ -458,8 +458,7 @@ extension CapacitorUpdaterPlugin {
         let previewName: String?
         let previewSource: String?
         let shakeMenuEnabled: Bool
-        let shakeChannelSelectorEnabled: Bool
-        let shakeMenuGesture: String
+        let shakeMenuSettingGeneration: UInt64
         let activePreviewDefaultChannel: String?
         let previewSessionAlertPending: Bool
         var stagedAppIdentityGeneration: UInt64
@@ -516,8 +515,7 @@ extension CapacitorUpdaterPlugin {
             previewName: UserDefaults.standard.string(forKey: self.previewNameDefaultsKey),
             previewSource: UserDefaults.standard.string(forKey: self.previewSourceDefaultsKey),
             shakeMenuEnabled: self.shakeMenuEnabled,
-            shakeChannelSelectorEnabled: self.shakeChannelSelectorEnabled,
-            shakeMenuGesture: self.shakeMenuGesture,
+            shakeMenuSettingGeneration: self.shakeMenuSettingGeneration,
             activePreviewDefaultChannel: previewWasActive ? self.implementation.defaultChannel : nil,
             previewSessionAlertPending: self.previewSessionAlertPending,
             stagedAppIdentityGeneration: self.captureAppIdentityGenerationForPreviewRollback()
@@ -572,8 +570,7 @@ extension CapacitorUpdaterPlugin {
             previewName: nil,
             previewSource: nil,
             shakeMenuEnabled: false,
-            shakeChannelSelectorEnabled: false,
-            shakeMenuGesture: "shake",
+            shakeMenuSettingGeneration: self.shakeMenuSettingGeneration,
             activePreviewDefaultChannel: nil,
             previewSessionAlertPending: false,
             stagedAppIdentityGeneration: stagedAppIdentityGeneration
@@ -596,6 +593,14 @@ extension CapacitorUpdaterPlugin {
             self.restoreLiveBundleStateAfterFailedReload()
             return
         }
+        // An overlapping exit may still roll back to the staged preview. Its bundle
+        // and routing metadata must stay together until that transition completes.
+        guard self.activeBundleGeneration == rollback.stagedActiveGeneration else {
+            self.finishPreviewChannelTransition()
+            self.defaultChannelStateLock.unlock()
+            self.nextBundleLock.unlock()
+            return
+        }
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
             self.restoreBundleStatusIfActivationUnchangedUnderLock(
@@ -609,18 +614,17 @@ extension CapacitorUpdaterPlugin {
             stagedQueueGeneration: rollback.stagedQueueGeneration,
             stagedActiveGeneration: rollback.stagedActiveGeneration
         )
-        if self.activeBundleGeneration == rollback.stagedActiveGeneration {
-            self.activeBundleGeneration = rollback.previousActiveGeneration
-        }
+        self.activeBundleGeneration = rollback.previousActiveGeneration
         self.restorePreviewMetadataDefaults(
             appId: rollback.previewAppId,
             payloadUrl: rollback.previewPayloadUrl,
             name: rollback.previewName,
             source: rollback.previewSource
         )
-        self.shakeMenuEnabled = rollback.shakeMenuEnabled
-        self.shakeChannelSelectorEnabled = rollback.shakeChannelSelectorEnabled
-        self.shakeMenuGesture = rollback.shakeMenuGesture
+        // Selection only forces the menu on. It never writes the selector or gesture.
+        if self.shakeMenuSettingGeneration == rollback.shakeMenuSettingGeneration {
+            self.shakeMenuEnabled = rollback.shakeMenuEnabled
+        }
         if rollback.previewSessionWasActive {
             if let channel = rollback.activePreviewDefaultChannel, !channel.isEmpty {
                 self.applyRestoredDefaultChannelFromPreview(channel)

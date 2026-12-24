@@ -324,6 +324,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     internal var backgroundCheckNotifyAdmissionCheckpointForTesting: ((_ eventName: String, _ admitted: UInt64) -> Void)?
     #if CAPGO_UPDATER_PREVIEW
     private var preparingPreviewChannel = false
+    var shakeMenuSettingGeneration: UInt64 = 0
     private var previewSelectionInProgress = false
     private let previewSelectionLock = NSLock()
     #endif
@@ -3798,6 +3799,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("Set next version failed. id \(id) does not exist.")
             call.reject("Set next version failed. id \(id) does not exist.")
         } else {
+            self.clearAllRetainedNoNeedUpdateReplayOnMain()
             call.resolve(self.implementation.getBundleInfo(id: id).toJSON())
         }
     }
@@ -4257,6 +4259,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             guard let pending = self.implementation.getNextBundle(), !pending.isErrorStatus() else {
                 self.nextBundleLock.unlock()
                 logger.error("No pending bundle available to reset to")
+                return false
+            }
+            // Reject permanently ineligible bundles before taking a reversible reload snapshot.
+            guard self.fallbackMeetsVersionFloor(pending) else {
+                if self.implementation.clearNextBundleIfMatches(bundleId: pending.getId()) {
+                    self.queuedBundleGeneration &+= 1
+                }
+                self.nextBundleLock.unlock()
                 return false
             }
             guard self.implementation.canSet(bundle: pending) else {
@@ -7529,7 +7539,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        #if CAPGO_UPDATER_PREVIEW
+        self.nextBundleLock.lock()
+        self.shakeMenuSettingGeneration &+= 1
         self.shakeMenuEnabled = enabled
+        self.nextBundleLock.unlock()
+        #else
+        self.shakeMenuEnabled = enabled
+        #endif
         self.syncShakeMenuGestureRecognizer()
         logger.info("Shake menu \(enabled ? "enabled" : "disabled") with \(self.shakeMenuGesture) gesture")
         call.resolve()
