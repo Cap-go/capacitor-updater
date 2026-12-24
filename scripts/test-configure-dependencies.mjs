@@ -130,6 +130,44 @@ function testReadFeatureFlags() {
   );
 }
 
+function testShakeMenuSync() {
+  const config = (options) => JSON.stringify({ plugins: { CapacitorUpdater: options } });
+  for (const key of ['keepShakeMenu', 'stripShakeMenu']) {
+    assert.throws(() => readFeatureFlags(config({ [key]: 'false' })), {
+      message: `CapacitorUpdater.${key} must be a boolean.`,
+    });
+  }
+
+  const tmpDir = makeTempFixture();
+  try {
+    function check(json, keep) {
+      const flags = readFeatureFlags(json);
+      assert.equal(flags.shakeMenu, keep, json);
+      configureDependencies(tmpDir, flags);
+      const pkg = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
+      const podspec = fs.readFileSync(path.join(tmpDir, 'CapgoCapacitorUpdater.podspec'), 'utf8');
+      const gradle = fs.readFileSync(path.join(tmpDir, 'android', 'gradle.properties'), 'utf8');
+      assert.equal(pkg.includes('"ShakeMenu.swift"'), !keep, json);
+      assert.equal(pkg.match(/\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/g)?.length ?? 0, keep ? 2 : 0, json);
+      assert.equal(podspec.includes('/ShakeMenu.swift'), !keep, json);
+      assert.equal(podspec.includes('CAPGO_UPDATER_SHAKE_MENU'), keep, json);
+      assert.equal(gradle.match(/^capgoUpdater\.shakeMenu\.include=(.*)$/m)?.[1], String(keep), json);
+    }
+
+    for (const json of [undefined, '', '{}', '{"appId":"com.example.app"}', config({}), config({ keepShakeMenu: false })]) {
+      check(config({ stripShakeMenu: false }), true);
+      check(json, false);
+    }
+    check(config({ stripShakeMenu: true }), false);
+    for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview', 'keepShakeMenu']) {
+      check(config({ [key]: true }), true);
+      check(config({ [key]: true, stripShakeMenu: true }), true);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function testCheckedInDefaults() {
   const pkg = fs.readFileSync(path.join(repoRoot, 'Package.swift'), 'utf8');
   assert.match(pkg, /"Info\.plist"/);
@@ -264,6 +302,7 @@ function testConfigureRoundTrip() {
 }
 
 testReadFeatureFlags();
+testShakeMenuSync();
 testCheckedInDefaults();
 testConfigureRoundTrip();
 console.log('configure-dependencies tests OK.');

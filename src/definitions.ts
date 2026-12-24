@@ -527,14 +527,32 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
-       * Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only
-       * when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before
-       * running `cap sync`.
+       * By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true`
+       * to keep it, or use `keepShakeMenu: true` to enable it only at runtime.
        *
        * @default false
        * @since  7.5.0
        */
       shakeMenu?: boolean;
+
+      /**
+       * Keep the native gesture code on iOS and Android without enabling either menu at startup.
+       * Set this to `true` before running `cap sync` if you use `setShakeMenu` or `setShakeChannelSelector`
+       * to enable a menu at runtime. This takes precedence over `stripShakeMenu: true`.
+       *
+       * @default false
+       */
+      keepShakeMenu?: boolean;
+
+      /**
+       * Strip native shake and three-finger pinch gestures during `cap sync`. Set this to `false` to keep
+       * the code, just like `keepShakeMenu: true`. If any of `shakeMenu`, `allowShakeChannelSelector`,
+       * `allowPreview` or `keepShakeMenu` is `true`, the code stays in the build even when this option is `true`.
+       * The Capacitor 5 CLI skips plugin hooks, so it leaves this package's checked-in gesture code excluded.
+       *
+       * @default true
+       */
+      stripShakeMenu?: boolean;
 
       /**
        * Choose which native gesture opens the preview/channel menu.
@@ -554,9 +572,8 @@ declare module '@capacitor/cli' {
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
        *
-       * Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only
-       * when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before
-       * running `cap sync`.
+       * By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true`
+       * to keep it, or use `keepShakeMenu: true` to enable it only at runtime.
        *
        * Only available for Android and iOS.
        *
@@ -1638,6 +1655,9 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * If `cap sync` stripped the gesture code, this call warns and resolves without changing the setting.
+   * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
+   *
    * @param options {@link SetShakeMenuOptions} with `enabled: true` to enable or `enabled: false` to disable.
    * @returns {Promise<void>} Resolves when the setting is applied.
    * @throws {Error} If the operation fails.
@@ -1650,6 +1670,7 @@ export interface CapacitorUpdaterPlugin {
    *
    * Returns the current state of the shake menu feature that can be toggled via
    * {@link setShakeMenu} or configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
+   * If `cap sync` stripped the gesture code, this call warns and returns `enabled: false` with the gesture.
    *
    * Use this to:
    * - Check if debug features are enabled
@@ -1671,6 +1692,9 @@ export interface CapacitorUpdaterPlugin {
    *
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
+   *
+   * If `cap sync` stripped the gesture code, this call warns and resolves without changing the setting.
+   * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
    *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.
    * @returns {Promise<void>} Resolves when the setting is applied.

@@ -37,8 +37,10 @@ const OPTIONAL_FEATURE_SYMBOLS = [
   'handleShakeMenuPinch',
   'startPreviewSession',
   'handleOpenURLForPreviewSession',
-  'setShakeMenu',
-  'setShakeChannelSelector',
+  'shakeMenuEnabled',
+  'shakeChannelSelectorEnabled',
+  'syncShakeMenuGestureRecognizer',
+  'removeShakeMenuGestureRecognizer',
   'listPreviews',
   'checkPreviewUpdate',
   // Stripped optional ObjC plugin methods (colon-suffixed selectors avoid matching *ForTesting helpers).
@@ -159,6 +161,13 @@ function main() {
       `[check-ios-binary-features] FAIL: forbidden App Store 2.5.2 symbols present in iOS build: ${alwaysForbiddenFound.join(', ')}`,
     );
     process.exit(1);
+  }
+
+  // Both builds expose the bridge setters. Only kept builds contain mutable state and recognizers.
+  for (const selector of ['setShakeMenu:', 'setShakeChannelSelector:']) {
+    if (!matchesNeedle(combined, selector)) {
+      throw new Error(`Missing shake menu bridge selector: ${selector}`);
+    }
   }
 
   const found = OPTIONAL_FEATURE_SYMBOLS.filter((needle) => matchesNeedle(combined, needle));
