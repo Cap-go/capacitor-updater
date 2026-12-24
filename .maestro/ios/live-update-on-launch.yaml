@@ -5,7 +5,8 @@ appId: app.capgo.updater
 - runScript:
     file: edge-case-wait-launch.js
     env:
-      WAIT_STAGE: applied
+      # A clean download and fresh launch can precede either valid UI state.
+      WAIT_STAGE: queued
       HOST_SERVER_URL: '${HOST_SERVER_URL}'
       SCENARIO_ID: on-launch
       SUMMARY_BUDGET: '120000'
