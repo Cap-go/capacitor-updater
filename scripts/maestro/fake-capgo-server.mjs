@@ -109,7 +109,7 @@ function createScenarioDebugState() {
   };
 }
 
-const preparedChecksums = new Map();
+const preparedBundles = new Map();
 const scenarioState = new Map(Object.keys(scenarios).map((scenarioId) => [scenarioId, 0]));
 const scenarioDebugState = new Map(
   Object.keys(scenarios).map((scenarioId) => [scenarioId, createScenarioDebugState()]),
@@ -310,13 +310,17 @@ function handleControl(requestUrl, action) {
 
   const currentIndex = scenarioState.get(scenario.id) ?? 0;
   const nextIndex = action === 'reset' ? 0 : Math.min(currentIndex + 1, scenario.releases.length - 1);
-  // Read the small local sidecar before committing any changes. Keep this
-  // synchronous so concurrent controls cannot race on the release index.
+  // Snapshot both fixtures before changing state. Keep disk reads off the
+  // launch and download paths and serialize controls on the release index.
   if (scenario.delivery === 'zip') {
     const { version } = scenario.releases[nextIndex];
     const checksum = loadBundleChecksum(version);
-    if (checksum) preparedChecksums.set(version, checksum);
-    else preparedChecksums.delete(version);
+    const zipPath = getBundleZipPath(version);
+    if (checksum && existsSync(zipPath)) {
+      preparedBundles.set(version, { checksum, file: readFileSync(zipPath) });
+    } else {
+      preparedBundles.delete(version);
+    }
   }
 
   scenarioState.set(scenario.id, nextIndex);
@@ -491,9 +495,10 @@ async function handleUpdate(request, scenarioId) {
   }
 
   const zipPath = getBundleZipPath(activeRelease.version);
-  const checksum = preparedChecksums.get(activeRelease.version) ?? loadBundleChecksum(activeRelease.version);
+  const prepared = preparedBundles.get(activeRelease.version);
+  const checksum = prepared?.checksum ?? loadBundleChecksum(activeRelease.version);
 
-  if (!existsSync(zipPath)) {
+  if (!prepared && !existsSync(zipPath)) {
     return jsonResponse(
       {
         error: 'missing_bundle',
@@ -610,8 +615,7 @@ function parseRangeStart(rangeHeader, size) {
 
 // Honours open-ended Range requests so clients that resume a dropped download (Android's
 // WorkManager worker does) exercise their 206 append path against real partial content.
-async function serveBundle(request, version, zipPath, debugState) {
-  const file = await readFile(zipPath);
+function serveBundle(request, version, file, debugState) {
   const rangeStart = parseRangeStart(request.headers.get('range'), file.byteLength);
 
   if (rangeStart === null) {
@@ -643,7 +647,8 @@ async function handleBundle(request, method, version) {
 
   const zipPath = getBundleZipPath(version);
 
-  if (!existsSync(zipPath)) {
+  const prepared = preparedBundles.get(version);
+  if (!prepared && !existsSync(zipPath)) {
     return new Response('bundle not found', { status: 404, headers: baseHeaders });
   }
 
@@ -673,7 +678,7 @@ async function handleBundle(request, method, version) {
     if (debugState) {
       debugState.bundleDownloads.served += 1;
     }
-    return serveBundle(request, version, zipPath, debugState);
+    return serveBundle(request, version, prepared?.file ?? (await readFile(zipPath)), debugState);
   }
 
   debugState.bundleDownloads.faulted += 1;
@@ -683,7 +688,7 @@ async function handleBundle(request, method, version) {
     return new Response('injected bundle failure', { status: 500, headers: baseHeaders });
   }
 
-  const bytes = new Uint8Array(await readFile(zipPath));
+  const bytes = new Uint8Array(prepared?.file ?? (await readFile(zipPath)));
 
   if (bundleFault === 'corrupt') {
     // Same length as the real archive, so only the checksum gate can catch it.

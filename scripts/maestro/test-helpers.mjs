@@ -68,11 +68,16 @@ try {
   await writeFile(checksumFile, 'first');
   assert.equal((await latest()).checksum, 'first', 'A missing sidecar must not be cached');
   await reset();
+  const rebuilt = Buffer.from('rebuilt ZIP');
+  const download = async () => Buffer.from(await (await request('/bundles/legacy-true-v1.zip')).arrayBuffer());
+  await writeFile(path.join(bundles, 'legacy-true-v1.zip'), rebuilt);
   await writeFile(checksumFile, 'rebuilt');
+  assert.deepEqual(await download(), bytes, 'Prepared ZIP must stay paired with the original checksum');
   assert.equal((await latest()).checksum, 'first');
   await reset();
   assert.equal((await latest()).checksum, 'rebuilt');
-  await writeFile(path.join(bundles, 'legacy-true-v2.zip'), bytes);
+  assert.deepEqual(await download(), rebuilt);
+  const nextZip = path.join(bundles, 'legacy-true-v2.zip');
   async function checkFailedControl(action, file, expectedChecksum) {
     await mkdir(file);
     const response = await fetch(base + '/api/control/' + action + '?scenario=legacy-true', {
@@ -86,6 +91,8 @@ try {
   const nextChecksum = path.join(bundles, 'legacy-true-v2.checksum');
   await checkFailedControl('advance', nextChecksum, 'rebuilt');
   await writeFile(nextChecksum, 'second');
+  await checkFailedControl('advance', nextZip, 'rebuilt');
+  await writeFile(nextZip, bytes);
   await request('/api/control/advance?scenario=legacy-true', { method: 'POST' });
   assert.equal((await latest()).checksum, 'second');
   await rm(checksumFile);
