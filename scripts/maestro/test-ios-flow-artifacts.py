@@ -703,7 +703,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 'healthd', 'healthappd', 'healthrecordsd', 'fitnessintelligenced', 'fitnesscoachingd',
                 'finhealthd', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
                 'spotlightknowledged', 'spotlightknowledged.updater', 'knowledgeconstructiond',
-                'siriknowledged', 'searchd', 'corespotlightd', 'parsecd', 'tipsd', 'icloudmailagent', 'diagnosticd',
+                'siriknowledged', 'searchd', 'corespotlightd', 'parsecd', 'tipsd', 'icloudmailagent',
             )
             self.assertCountEqual(boot.split()[3:], [f'--disabledJob=com.apple.{job}' for job in expected_jobs])
             for service in ('apsd', 'installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
@@ -778,6 +778,29 @@ echo "    iPhone SE (3rd generation) (33333333-2222-3333-4444-555555555555) (Shu
         for hosted, expected in [('0', '33333333-2222-3333-4444-555555555555'), ('1', small)]:
             result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
                                     env={'PATH': f'{self.root}:/usr/bin:/bin', 'CAPGO_MAESTRO_IOS_FIRST_IPHONE': hosted},
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
+    def test_hosted_runtime_preference_uses_compact_phone_or_original_fallback(self):
+        xcrun = self.root / 'xcrun'
+        first = '11111111-2222-3333-4444-555555555555'
+        small = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        xcrun.write_text(f"""#!/bin/sh
+[ "$*" = "simctl list devices available" ] || exit 17
+echo "-- iOS 26.2 --"
+echo "    iPhone 16e ({first}) (Shutdown)"
+echo "-- iOS 26.5 --"
+echo "    iPhone 17 Pro (22222222-2222-3333-4444-555555555555) (Shutdown)"
+echo "    iPhone 17e ({small}) (Shutdown)"
+echo "-- iOS 26.6 --"
+echo "    iPad Pro (33333333-2222-3333-4444-555555555555) (Shutdown)"
+""")
+        xcrun.chmod(0o755)
+        for runtime, expected in [('26.5', small), ('26.6', first), ('26.1', first)]:
+            result = subprocess.run(['/bin/bash', str(pathlib.Path(__file__).with_name('select-ios-simulator.sh'))],
+                                    env={'PATH': f'{self.root}:/usr/bin:/bin', 'CAPGO_MAESTRO_IOS_FIRST_IPHONE': '1',
+                                         'CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME': runtime},
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), expected)

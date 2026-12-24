@@ -42,6 +42,7 @@ find_existing_device() {
 }
 
 find_first_iphone() {
+  local preferred_runtime="${1:-}"
   local line name runtime="" selected="" selected_name="" rank best=100
   while IFS= read -r line; do
     if [[ "$line" =~ ^--[[:space:]](.*)[[:space:]]--$ ]]; then
@@ -49,8 +50,9 @@ find_first_iphone() {
       runtime="${BASH_REMATCH[1]}"
     elif [[ "$line" =~ $device_line_regex ]]; then
       name="${BASH_REMATCH[1]}"
+      [[ -z "$preferred_runtime" || "$runtime" == "iOS $preferred_runtime" ]] || continue
       [[ "$name" == iPhone* ]] || continue
-      # Keep the first iPhone runtime, but reduce framebuffer work on
+      # Reduce framebuffer work on
       # hosted first boot when a smaller stock phone is already installed.
       case "$name" in
         "iPhone SE (3rd generation)"|"iPhone SE (2nd generation)") rank=1 ;;
@@ -135,10 +137,14 @@ create_lightweight_device() {
   return 1
 }
 
-# Hosted shards stay on the first available iPhone runtime.
+# Prefer the build SDK runtime when present. Search the same inventory for a fallback.
 # Never create a different device between bootstrap and the smoke flow.
 if [[ "${CAPGO_MAESTRO_IOS_FIRST_IPHONE:-0}" == 1 ]]; then
-  simulator_id="$(find_first_iphone)"
+  simulator_id="$(find_first_iphone "${CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME:-}")"
+  if [[ -z "$simulator_id" && -n "${CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME:-}" ]]; then
+    echo "Preferred iOS runtime has no iPhone, using the first available iPhone runtime." >&2
+    simulator_id="$(find_first_iphone)"
+  fi
   if [[ -z "$simulator_id" ]]; then
     echo "No preinstalled iPhone simulator available for hosted Maestro." >&2
     exit 1

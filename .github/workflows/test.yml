@@ -968,9 +968,10 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Prefer the preinstalled iOS 18 SE for Maestro. Native tests still cover latest.
-    runs-on: macos-15
+    # Match the app build image and prefer its Xcode 26.6 simulator SDK.
+    runs-on: macOS-latest
     env:
+      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '26.5'
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
       CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
@@ -1058,9 +1059,10 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Prefer the preinstalled iOS 18 SE for Maestro. Native tests still cover latest.
-    runs-on: macos-15
+    # Match the app build image and prefer its Xcode 26.6 simulator SDK.
+    runs-on: macOS-latest
     env:
+      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '26.5'
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
@@ -1220,9 +1222,10 @@ jobs:
     needs:
       - maestro_ios_edge_apps
     timeout-minutes: 10
-    # Prefer the preinstalled iOS 18 SE for Maestro. Native tests still cover latest.
-    runs-on: macos-15
+    # Match the app build image and prefer its Xcode 26.6 simulator SDK.
+    runs-on: macOS-latest
     env:
+      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '26.5'
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
