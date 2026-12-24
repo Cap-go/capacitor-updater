@@ -471,6 +471,7 @@ run_flow() {
   shift 2
   local flow_results_root="$RESULTS_DIR/$label"
   local flow_results_dir=""
+  local -a recovery_env=("$@")
   local -a maestro_args=()
   local attempt=1
   local env_arg=""
@@ -519,9 +520,8 @@ run_flow() {
     if (( paired )); then
       # Keep the original overall budget, including driver install and JVM startup.
       CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" exec_ios_supervisor "$flow_timeout" recovery \
-        "${flow_env[@]}" python3 "$ROOT_DIR/scripts/maestro/ios-kill-recovery.py" "$SIMULATOR_ID" \
-        "$IOS_MAESTRO_BIN_DIR" "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" "$flow_results_dir" \
-        "${test_args[@]}" 2>&1 | tee "$output_file"
+        "${flow_env[@]}" bash "$ROOT_DIR/scripts/maestro/ios-kill-recovery.sh" "$SIMULATOR_ID" \
+        "$IOS_MAESTRO_BIN_DIR" "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" "$flow_results_dir" "${recovery_env[@]}" 2>&1 | tee "$output_file"
     else
       run_with_timeout "$flow_timeout" "${flow_env[@]}" maestro test "${test_args[@]}" 2>&1 | tee "$output_file"
     fi

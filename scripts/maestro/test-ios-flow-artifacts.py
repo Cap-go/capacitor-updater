@@ -125,7 +125,7 @@ run_ios_driver_startup() { echo driver; }
 
     def test_paired_recovery_requires_both_processes(self):
         helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
-        script = pathlib.Path(__file__).with_name('ios-kill-recovery.py')
+        script = pathlib.Path(__file__).with_name('ios-kill-recovery.sh')
         (self.root / script.name).write_text(script.read_text())
         (self.root / 'start-ios-smoke-driver.sh').write_text("""
 if [[ "$TEST_END" == reject ]]; then exit 7; fi
@@ -145,16 +145,18 @@ if [ "$TEST_END" = client-fail ]; then exit 9; fi
 until [ -f "$RESULTS_DIR/ready" ]; do sleep 0.05; done
 """)
         client.chmod(0o755)
-        for ending, status in [('pass', 0), ('reject', 7), ('fail', 8), ('client-fail', 9), ('timeout', 1)]:
+        for ending, status in [('pass', 0), ('reject', 7), ('fail', 8), ('client-fail', 9), ('timeout', 124), ('invalid', 2)]:
             for marker in ('client', 'ready', 'launch-requested'):
                 (self.results / marker).unlink(missing_ok=True)
             result = self.run_shell(helper + """
 export PATH="$(dirname "$RESULTS_DIR"):$PATH"
 export MAESTRO_DRIVER_STARTUP_TIMEOUT=1000
-exec_ios_supervisor 3 recovery python3 "$(dirname "$RESULTS_DIR")/ios-kill-recovery.py" device work prepared "$RESULTS_DIR"
+pattern=BUILTIN_PATTERN=ready
+if [[ "$TEST_END" == invalid ]]; then pattern=--config; fi
+exec_ios_supervisor 3 recovery bash "$(dirname "$RESULTS_DIR")/ios-kill-recovery.sh" 11111111-2222-3333-4444-555555555555 /work /prepared "$RESULTS_DIR" CAPGO_MAESTRO_SUMMARY_WAIT_MS=100 HOST_SERVER_URL=http://localhost EDGE_CASE_ID=edge-kill-download SCENARIO_ID=edge-deferred "$pattern" DOWNLOADED_PATTERN=queued APPLIED_PATTERN=active
 """, ending=ending)
             self.assertEqual(result.returncode, status, result.stderr)
-            if ending == 'reject':
+            if ending in ('reject', 'invalid'):
                 self.assertFalse((self.results / 'client').exists())
             else:
                 self.assertEqual((self.results / 'client').read_text().splitlines(), ['started'])
@@ -540,7 +542,7 @@ run_ios_driver_startup() {
 }
 run_with_timeout() { echo "recovery $1"; }
 exec_ios_supervisor() {
-  [[ "$2" == recovery && "$*" == *"USE_XCODE_TEST_RUNNER=1 python3 /fake/scripts/maestro/ios-kill-recovery.py fake-device /private-bin /prepared"* ]] || return 9
+  [[ "$2" == recovery && "$*" == *"USE_XCODE_TEST_RUNNER=1 bash /fake/scripts/maestro/ios-kill-recovery.sh fake-device /private-bin /prepared"* ]] || return 9
   echo "paired $1"
 }
 if [[ "$TEST_END" == kill* ]]; then
