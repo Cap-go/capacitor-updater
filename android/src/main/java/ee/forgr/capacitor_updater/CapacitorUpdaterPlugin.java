@@ -168,7 +168,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // exposes it to code that runs without a plugin instance.
     private static final class VersionHolder {
 
-        private final String pluginVersion = "6.54.16";
+        private final String pluginVersion = "8.54.11";
     }
 
     static final String PLUGIN_VERSION = new VersionHolder().pluginVersion;
