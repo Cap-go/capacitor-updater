@@ -496,6 +496,15 @@ run_edge_case_once edge-direct-network-drop
     def test_boot_rejects_unresponsive_ui_before_driver_start(self):
         self.run_bootstrap(prewarm=False, boot_state='ui-failure')
 
+    def test_fast_ui_does_not_mask_slow_process_startup(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-spawn')
+
+    def test_failed_preference_read_stops_boot(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='read-failure')
+
+    def test_slow_valid_ui_response_requires_a_responsive_sample(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-ui')
+
     def test_boot_rejects_unknown_appearance_before_driver_start(self):
         self.run_bootstrap(prewarm=False, boot_state='ui-unknown')
 
@@ -527,6 +536,18 @@ case "$BOOT_STATE:$2" in
   ui-failure:ui|preferences-failure:spawn) exit 17 ;;
   shared-deadline:bootstatus) sleep 0.7 ;;
   shared-deadline:ui) sleep 1.5; touch "$HOME/ui-complete"; echo light ;;
+  read-failure:spawn) if [ "$5" = read ]; then exit 17; fi ;;
+  slow-spawn:spawn)
+    if [ "$5" = read ] && [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 3.1
+    fi ;;
+  slow-ui:ui)
+    if [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 3.1
+    fi
+    echo light ;;
   ui-unknown:ui) echo unknown ;;
   selected:ui) echo dark ;;
   *:ui) echo light ;;
@@ -578,12 +599,12 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'shared-deadline'):
+            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text().splitlines()
                 if boot_state == 'preferences-failure':
-                    self.assertIn(f'simctl spawn {simulator} defaults domains', calls)
+                    self.assertIn(f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true', calls)
                     self.assertNotIn(f'simctl ui {simulator} appearance', calls)
                 if boot_state == 'shared-deadline':
                     self.assertIn(f'simctl ui {simulator} appearance', calls)
@@ -614,8 +635,13 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         if prewarm:
             self.assertNotIn(probe, calls)
         else:
-            self.assertEqual(calls.count(probe), 1)
-            preferences = f'simctl spawn {simulator} defaults domains'
+            self.assertEqual(calls.count(probe), 2 if boot_state == 'slow-ui' else 1)
+            read = f'simctl spawn {simulator} defaults read com.apple.Accessibility ReduceMotionEnabled'
+            self.assertEqual(calls.count(read), 2 if boot_state == 'slow-spawn' else 1)
+            self.assertLess(calls.rindex(read), calls.index(probe))
+            preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
+            self.assertNotIn('defaults domains', calls)
+            self.assertEqual(calls.count(preferences), 1)
             self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
             self.assertLess(calls.index(preferences), calls.index(probe))
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
@@ -624,12 +650,12 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertTrue(boot.startswith(f'simctl boot {simulator} '))
             expected_jobs = (
                 'healthd', 'healthappd', 'healthrecordsd', 'fitnessintelligenced', 'fitnesscoachingd',
-                'finhealthd', 'apsd', 'icloudmailagent', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
+                'finhealthd', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
                 'spotlightknowledged', 'spotlightknowledged.updater', 'knowledgeconstructiond',
-                'siriknowledged', 'triald', 'parsecd',
+                'siriknowledged',
             )
             self.assertCountEqual(boot.split()[3:], [f'--disabledJob=com.apple.{job}' for job in expected_jobs])
-            for service in ('installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
+            for service in ('apsd', 'installd', 'nsurlsessiond', 'WebKit', 'SpringBoard', 'FrontBoard'):
                 self.assertNotIn(service, boot)
             self.assertEqual(ready, f'simctl bootstatus {simulator}')
         else:

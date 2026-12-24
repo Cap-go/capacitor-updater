@@ -56,6 +56,41 @@ try {
   // The server emits its first output only after listen() completes.
   await once(server.stdout, 'data', { signal: AbortSignal.timeout(5000) });
   await request('/health');
+  // A prepared release should not dispatch file reads on the app's launch request.
+  const checksumFile = path.join(bundles, 'legacy-true-v1.checksum');
+  await writeFile(path.join(bundles, 'legacy-true-v1.zip'), bytes);
+  const reset = () => request('/api/control/reset?scenario=legacy-true', { method: 'POST' });
+  const latest = async () =>
+    (
+      await request('/api/updates/legacy-true', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
+    ).json();
+  await reset();
+  await writeFile(checksumFile, 'first');
+  assert.equal((await latest()).checksum, 'first', 'A missing sidecar must not be cached');
+  await reset();
+  await writeFile(checksumFile, 'rebuilt');
+  assert.equal((await latest()).checksum, 'first');
+  await reset();
+  assert.equal((await latest()).checksum, 'rebuilt');
+  await writeFile(path.join(bundles, 'legacy-true-v2.zip'), bytes);
+  async function checkFailedControl(action, file, expectedChecksum) {
+    await mkdir(file);
+    const response = await fetch(base + '/api/control/' + action + '?scenario=legacy-true', {
+      method: 'POST',
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(response.status, 500);
+    await rm(file, { recursive: true });
+    assert.equal((await latest()).checksum, expectedChecksum, 'Failed ' + action + ' changed the active release');
+  }
+  const nextChecksum = path.join(bundles, 'legacy-true-v2.checksum');
+  await checkFailedControl('advance', nextChecksum, 'rebuilt');
+  await writeFile(nextChecksum, 'second');
+  await request('/api/control/advance?scenario=legacy-true', { method: 'POST' });
+  assert.equal((await latest()).checksum, 'second');
+  await rm(checksumFile);
+  await checkFailedControl('reset', checksumFile, 'second');
+
   // Start the recovery wait before the device requests the clean ZIP. A faulted
   // transfer cannot release it, and the wait must not block other server requests.
   await request('/api/control/fault?scenario=edge-deferred&target=bundle&mode=corrupt', { method: 'POST' });
