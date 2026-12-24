@@ -9,20 +9,12 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
-import com.getcapacitor.Bridge;
 import com.getcapacitor.PluginCall;
-import java.io.File;
 import java.io.IOException;
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
 import okhttp3.Interceptor;
 import okhttp3.Protocol;
@@ -32,9 +24,7 @@ import okhttp3.ResponseBody;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
-import org.junit.Rule;
 import org.junit.Test;
-import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
@@ -43,34 +33,12 @@ import org.robolectric.annotation.Config;
 /** httpsOnly and builtinMinimum download gates. */
 @RunWith(RobolectricTestRunner.class)
 @Config(manifest = Config.NONE)
-public class HttpsOnlyBuiltinMinimumTest {
-
-    @Rule
-    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
+public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
 
     @After
     public void tearDown() {
         DownloadService.setHttpsOnly(true);
         DownloadService.setAllowHttpsToHttpRedirect(false);
-    }
-
-    private static final class StatsCapturingUpdater extends CapgoUpdater {
-
-        final List<String> stats = new ArrayList<>();
-
-        @Override
-        public void sendStats(final String action, final String versionName, final String oldVersionName) {
-            stats.add(action + ":" + versionName);
-        }
-
-        StatsCapturingUpdater() {
-            super(mock(Logger.class));
-        }
-
-        @Override
-        public void sendStats(final String action, final String versionName) {
-            this.stats.add(action + ":" + versionName);
-        }
     }
 
     // --- defaults ---
@@ -193,28 +161,6 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertTrue(updater.stats.isEmpty());
     }
 
-    /** Creates isolated persistent updater state with the native version already upgraded to 2.0.0. */
-    private StatsCapturingUpdater activationUpdater() throws IOException {
-        StatsCapturingUpdater updater = new StatsCapturingUpdater();
-        updater.documentsDir = this.temporaryFolder.newFolder();
-        updater.CAP_SERVER_PATH = "server-path";
-        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("activation-floor", Context.MODE_PRIVATE);
-        updater.prefs.edit().clear().commit();
-        updater.editor = updater.prefs.edit();
-        updater.versionBuild = "2.0.0";
-        return updater;
-    }
-
-    /** Installs a real on-disk bundle and its metadata as if it survived a native upgrade. */
-    private BundleInfo retainedBundle(final CapgoUpdater updater, final String id, final String version) throws IOException {
-        File directory = CapgoUpdater.resolveBundleDirectory(updater.documentsDir, id);
-        assertTrue(directory.mkdirs());
-        Files.write(new File(directory, "index.html").toPath(), "<html></html>".getBytes(StandardCharsets.UTF_8));
-        BundleInfo bundle = new BundleInfo(id, version, BundleStatus.SUCCESS, new Date(), "checksum");
-        assertTrue(updater.saveBundleInfo(id, bundle));
-        return bundle;
-    }
-
     @Test
     public void previewFallbackRefusesOld() throws Exception {
         for (String exit : List.of("leavePreviewSessionFromShakeMenu", "leavePreviewSessionWithoutReload")) {
@@ -302,27 +248,6 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals("queued0001", updater.getNextBundle().getId());
         assertFalse(updater.setNextBundle(old.getId()));
         assertEquals("queued0001", updater.getNextBundle().getId());
-    }
-
-    @Test
-    public void goHomeReportsRefusedQueueWithoutReloadingCurrentBundle() throws IOException {
-        StatsCapturingUpdater updater = activationUpdater();
-        BundleInfo live = retainedBundle(updater, "current001", "2.2.0");
-        assertTrue(updater.stagePendingReload(live));
-        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
-        assertTrue(updater.setNextBundle(old.getId()));
-        updater.builtinMinimum = true;
-        Bridge bridge = mock(Bridge.class);
-        Logger logger = mock(Logger.class);
-
-        ShakeMenu.goHome(updater, bridge, logger);
-
-        assertNull(updater.getNextBundle());
-        assertEquals(live.getId(), updater.getCurrentBundle().getId());
-        assertTrue(new File(CapgoUpdater.resolveBundleDirectory(updater.documentsDir, live.getId()), "index.html").isFile());
-        verifyNoInteractions(bridge);
-        verify(logger).error("Go Home could not activate bundle " + old.getId());
-        verify(logger, never()).info("Reload app done");
     }
 
     @Test
