@@ -51,7 +51,7 @@ TRIMMED_SIMULATOR_DAEMONS=(
 
 boot_simulator() {
   local simulator_id="$1" label
-  # Keep boot and both readiness probes under one supervisor. A completed
+  # Keep boot and all readiness probes under one supervisor. A completed
   # bootstatus and a registered app alone do not prove UI services respond.
   # Leave the first foreground launch to XCTest. Opening Settings here
   # can stall a healthy boot before the real driver even starts.
@@ -105,6 +105,32 @@ boot_simulator() {
         echo "[bootstrap] simulator UI responded after ${SECONDS}s ($appearance, query took ${latency}s)"
         if (( latency < 3 )); then break; fi
       done
+      if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" == 0 ]]; then
+        # Short simctl probes can pass while first-boot workers saturate the host.
+        # Ignore the since-boot average. Require at least 5% idle in each of
+        # two live seconds before handing off to install and XCTest.
+        while true; do
+          samples=$(LC_ALL=C iostat -n 0 -w 1 -c 3)
+          count=0
+          minimum=100
+          while read -r user system idle rest; do
+            [[ "$user" =~ ^[0-9]+$ ]] || continue
+            count=$((count + 1))
+            if (( count == 1 )); then continue; fi
+            if ! [[ "$idle" =~ ^[0-9]{1,3}$ ]] || (( 10#$idle > 100 )); then
+              echo "[bootstrap] invalid iostat idle percentage" >&2
+              exit 1
+            fi
+            if (( 10#$idle < minimum )); then minimum=$((10#$idle)); fi
+          done <<< "$samples"
+          if (( count != 3 )); then
+            echo "[bootstrap] expected three iostat samples, got $count" >&2
+            exit 1
+          fi
+          echo "[bootstrap] minimum host CPU idle after ${SECONDS}s: $minimum%"
+          if (( minimum >= 5 )); then break; fi
+        done
+      fi
     fi
   ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
 }

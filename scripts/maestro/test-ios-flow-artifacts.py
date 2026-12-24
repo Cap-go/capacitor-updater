@@ -514,6 +514,12 @@ run_edge_case_once edge-direct-network-drop
     def test_boot_and_readiness_probes_share_one_deadline(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='shared-deadline')
 
+    def test_hosted_boot_waits_for_sustained_cpu_headroom(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='busy-host')
+
+    def test_hosted_boot_rejects_invalid_cpu_sample(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='bad-sample')
+
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
@@ -563,6 +569,24 @@ if [ "$*" = "simctl list devices available" ]; then
   echo "    iPhone 16e (11111111-2222-3333-4444-555555555555) (Shutdown)"
 fi
 """)
+        iostat = tools / 'iostat'
+        iostat.write_text("""#!/bin/sh
+[ "$*" = "-n 0 -w 1 -c 3" ] || exit 17
+echo iostat >> "$HOME/calls"
+echo "cpu load average"
+echo "us sy id 1m 5m 15m"
+echo "10 5 85 300 200 100"
+if [ "$BOOT_STATE" = busy-host ] && [ ! -f "$HOME/busy" ]; then
+  touch "$HOME/busy"
+  echo "80 20 0 300 200 100"
+elif [ "$BOOT_STATE" = bad-sample ]; then
+  echo "invalid"
+else
+  echo "70 20 10 300 200 100"
+fi
+echo "75 20 5 300 200 100"
+""")
+        iostat.chmod(0o755)
         sysctl = tools / 'sysctl'
         sysctl.write_text('''#!/bin/sh
 cat "$HOME/capgo-maestro-ios-bootstrap/stage" > "$HOME/diagnostic-stage"
@@ -599,7 +623,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline'):
+            if command == 'wait' and boot_state in ('bad-sample', 'ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text().splitlines()
@@ -645,6 +669,11 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
             self.assertLess(calls.index(preferences), calls.index(probe))
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
+        if trim and not prewarm:
+            self.assertEqual(calls.count('iostat'), 2 if boot_state == 'busy-host' else 1)
+            self.assertLess(calls.rindex(probe), calls.index('iostat'))
+        else:
+            self.assertNotIn('iostat', calls)
         if trim:
             boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]
             self.assertTrue(boot.startswith(f'simctl boot {simulator} '))
