@@ -444,7 +444,11 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
-    private struct PreviewSelectionRollbackState {
+    final class StagedPreviewSelection {
+        fileprivate var abandonedRollback: PreviewSelectionRollbackState?
+    }
+
+    fileprivate struct PreviewSelectionRollbackState {
         let previewSessionWasActive: Bool
         let resetState: CapgoUpdater.ResetState
         let stagedQueueGeneration: UInt64
@@ -542,6 +546,7 @@ extension CapacitorUpdaterPlugin {
         // A reset must see both the staged bundle and its session, or neither.
         if let preview {
             self.stagePreviewSelectionIdentity(from: preview, rollback: &rollback)
+            self.stagedPreviewSelection = StagedPreviewSelection()
         }
         return (rollback, previousBundleName)
     }
@@ -581,6 +586,8 @@ extension CapacitorUpdaterPlugin {
     private func revertFailedPreviewSelection(_ rollback: PreviewSelectionRollbackState) {
         // Global lock order: downloadLock -> nextBundleLock -> defaultChannelStateLock.
         self.nextBundleLock.lock()
+        let selection = self.stagedPreviewSelection
+        self.stagedPreviewSelection = nil
         self.defaultChannelStateLock.lock()
         if rollback.previewSessionWasActive,
            !(self.previewSessionEnabled && UserDefaults.standard.bool(forKey: self.previewSessionDefaultsKey)) {
@@ -593,14 +600,23 @@ extension CapacitorUpdaterPlugin {
             self.restoreLiveBundleStateAfterFailedReload()
             return
         }
-        // An overlapping exit may still roll back to the staged preview. Its bundle
-        // and routing metadata must stay together until that transition completes.
+        // If an exit displaced us, it must undo both stages if its reload also fails.
         guard self.activeBundleGeneration == rollback.stagedActiveGeneration else {
+            selection?.abandonedRollback = rollback
             self.finishPreviewChannelTransition()
             self.defaultChannelStateLock.unlock()
             self.nextBundleLock.unlock()
             return
         }
+        self.restorePreviewSelectionLocked(rollback)
+        self.defaultChannelStateLock.unlock()
+        self.nextBundleLock.unlock()
+        self.syncShakeMenuGestureRecognizer()
+        self.restoreLiveBundleStateAfterFailedReload()
+    }
+
+    // Requires nextBundleLock and defaultChannelStateLock, in that order.
+    private func restorePreviewSelectionLocked(_ rollback: PreviewSelectionRollbackState) {
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
             self.restoreBundleStatusIfActivationUnchangedUnderLock(
@@ -649,10 +665,6 @@ extension CapacitorUpdaterPlugin {
             appId: rollback.appId,
             stagedAppIdentityGeneration: rollback.stagedAppIdentityGeneration
         )
-        self.defaultChannelStateLock.unlock()
-        self.nextBundleLock.unlock()
-        self.syncShakeMenuGestureRecognizer()
-        self.restoreLiveBundleStateAfterFailedReload()
     }
 
     private func restorePreviewMetadataDefaults(
@@ -794,7 +806,10 @@ extension CapacitorUpdaterPlugin {
     ) -> Bool {
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
+        let selection = self.stagedPreviewSelection
+        self.stagedPreviewSelection = nil
         guard self.activeBundleGeneration == rollback.stagedActiveGeneration else {
+            selection?.abandonedRollback = rollback
             self.finishPreviewChannelTransition()
             return false
         }
@@ -1142,6 +1157,7 @@ extension CapacitorUpdaterPlugin {
         let previousState = self.implementation.captureResetState()
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
         let previousActiveGeneration = self.activeBundleGeneration
+        let displaced = self.stagedPreviewSelection
         guard self.stagePreviewFallbackLocked(fallback) else {
             self.nextBundleLock.unlock()
             if incoming { self.clearIncomingPreviewTransition() }
@@ -1157,8 +1173,8 @@ extension CapacitorUpdaterPlugin {
             return false
         }
         if !reloaded {
-            self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: staged.queued)
             self.activeBundleGeneration = previousActiveGeneration
+            self.restoreFailedExitLocked(previousState, queued: staged.queued, displaced: displaced)
             self.nextBundleLock.unlock()
             self.restoreLiveBundleStateAfterFailedReload()
             if incoming { self.clearIncomingPreviewTransition() }
@@ -1178,6 +1194,22 @@ extension CapacitorUpdaterPlugin {
             self.notifyBundleSet(fallback)
         }
         return true
+    }
+
+    // Called under nextBundleLock after returning ownership to the displaced generation.
+    // A switch still running will finish its own rollback or finalization.
+    private func restoreFailedExitLocked(
+        _ previousState: CapgoUpdater.ResetState, queued: UInt64, displaced: StagedPreviewSelection?
+    ) {
+        guard let rollback = displaced?.abandonedRollback,
+              rollback.stagedActiveGeneration == self.activeBundleGeneration else {
+            self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: queued)
+            return
+        }
+        self.defaultChannelStateLock.lock()
+        self.restorePreviewSelectionLocked(rollback)
+        self.defaultChannelStateLock.unlock()
+        self.syncShakeMenuGestureRecognizer()
     }
 
     private func resolvePreviewFallbackBundle(

@@ -325,6 +325,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     #if CAPGO_UPDATER_PREVIEW
     private var preparingPreviewChannel = false
     var shakeMenuSettingGeneration: UInt64 = 0
+    // Protected by nextBundleLock. An overlapping exit retains the selection it displaced.
+    var stagedPreviewSelection: StagedPreviewSelection?
     private var previewSelectionInProgress = false
     private let previewSelectionLock = NSLock()
     #endif

@@ -862,30 +862,49 @@ final class UpdateLifecycleTests: XCTestCase {
         assertPreviewResetWinsDuringSelection(reload: false)
     }
 
-    func testFailedSwitchDuringFailedExitKeepsStagedPreviewRouting() {
+    func testFailedSwitchDuringFailedExitRestoresOriginalPreview() {
+        assertFailedSwitchDuringExit(exitSucceeds: false, switchReloads: false)
+    }
+
+    func testSupersededSwitchDuringFailedExitRestoresOriginalPreview() {
+        assertFailedSwitchDuringExit(exitSucceeds: false, switchReloads: true)
+    }
+
+    func testFailedSwitchDuringSuccessfulExitKeepsLiveBundle() {
+        assertFailedSwitchDuringExit(exitSucceeds: true, switchReloads: false)
+        XCTAssertTrue(updater.currentBundleValue.isBuiltin())
+        XCTAssertFalse(plugin.previewSessionEnabled)
+        XCTAssertEqual(updater.statCount("reset"), 1)
+    }
+
+    private func assertFailedSwitchDuringExit(exitSucceeds: Bool, switchReloads: Bool) {
         let id = preparePreviewRace()
         let defaults = UserDefaults.standard
         let savedChannel = defaults.object(forKey: plugin.defaultChannelDefaultsKey)
         defer { defaults.set(savedChannel, forKey: plugin.defaultChannelDefaultsKey) }
+        let original = updater.currentBundleValue
+        updater.storedBundles[original.getId()] = original
+        defaults.set("Original", forKey: plugin.previewNameDefaultsKey)
         defaults.set("https://example.com/old", forKey: plugin.previewPayloadUrlDefaultsKey)
         defaults.set([id: ["name": "Saved", "appId": "saved.app", "payloadUrl": "https://example.com/saved"]],
                      forKey: plugin.previewSessionsDefaultsKey)
         updater.appId = "old.app"
         updater.defaultChannel = "old-channel"
-        plugin.reloadResult = false
+        plugin.reloadResult = switchReloads
         let exitStaged = expectation(description: "exit staged the fallback")
         let switchFailed = expectation(description: "switch rolled back while exit owns activation")
-        let exitFinished = expectation(description: "exit rolled back")
+        let exitFinished = expectation(description: "exit completed")
         plugin.duringReload = { [weak self] in
             guard let self else { return }
             if updater.currentBundleValue.isBuiltin() {
                 exitStaged.fulfill()
                 XCTAssertEqual(XCTWaiter.wait(for: [switchFailed], timeout: 5), .completed)
+                plugin.reloadResult = exitSucceeds
                 return
             }
             updater.defaultChannel = "saved-channel"
             DispatchQueue.global().async { [plugin] in
-                XCTAssertFalse(plugin.leavePreviewSessionFromShakeMenu())
+                XCTAssertEqual(plugin.leavePreviewSessionFromShakeMenu(), exitSucceeds)
                 exitFinished.fulfill()
             }
             self.wait(for: [exitStaged], timeout: 5)
@@ -894,13 +913,19 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: id))
         switchFailed.fulfill()
         wait(for: [exitFinished], timeout: 5)
-        XCTAssertEqual(updater.currentBundleValue.getId(), id)
-        XCTAssertEqual(plugin.captureActiveBundleGenerationForPreviewRollback(), 1)
+        XCTAssertEqual(updater.finalizeBundleActivationCalls, 0)
+        XCTAssertEqual(updater.statCount("set"), 0)
+        if exitSucceeds { return }
+        XCTAssertEqual(updater.currentBundleValue.getId(), original.getId())
+        XCTAssertEqual(updater.storedBundles[id]?.getStatus(), BundleStatus.SUCCESS.storedValue)
+        XCTAssertEqual(plugin.captureActiveBundleGenerationForPreviewRollback(), 0)
         XCTAssertTrue(plugin.previewSessionEnabled)
-        XCTAssertEqual(updater.appId, "saved.app")
-        XCTAssertEqual(updater.defaultChannel, "saved-channel")
-        XCTAssertEqual(defaults.string(forKey: plugin.previewPayloadUrlDefaultsKey), "https://example.com/saved")
-        XCTAssertEqual(defaults.string(forKey: plugin.previewNameDefaultsKey), "Saved")
+        XCTAssertTrue(updater.previewSession)
+        XCTAssertEqual(updater.statCount("reset"), 0)
+        XCTAssertEqual(updater.appId, "old.app")
+        XCTAssertEqual(updater.defaultChannel, "old-channel")
+        XCTAssertEqual(defaults.string(forKey: plugin.previewPayloadUrlDefaultsKey), "https://example.com/old")
+        XCTAssertEqual(defaults.string(forKey: plugin.previewNameDefaultsKey), "Original")
     }
 
     #if CAPGO_UPDATER_SHAKE_MENU
