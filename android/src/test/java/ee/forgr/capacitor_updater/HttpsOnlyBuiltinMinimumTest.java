@@ -9,9 +9,12 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.PluginCall;
 import java.io.File;
 import java.io.IOException;
@@ -299,6 +302,27 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals("queued0001", updater.getNextBundle().getId());
         assertFalse(updater.setNextBundle(old.getId()));
         assertEquals("queued0001", updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void goHomeReportsRefusedQueueWithoutReloadingCurrentBundle() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "current001", "2.2.0");
+        assertTrue(updater.stagePendingReload(live));
+        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.setNextBundle(old.getId()));
+        updater.builtinMinimum = true;
+        Bridge bridge = mock(Bridge.class);
+        Logger logger = mock(Logger.class);
+
+        ShakeMenu.goHome(updater, bridge, logger);
+
+        assertNull(updater.getNextBundle());
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+        assertTrue(new File(CapgoUpdater.resolveBundleDirectory(updater.documentsDir, live.getId()), "index.html").isFile());
+        verifyNoInteractions(bridge);
+        verify(logger).error("Go Home could not activate bundle " + old.getId());
+        verify(logger, never()).info("Reload app done");
     }
 
     @Test

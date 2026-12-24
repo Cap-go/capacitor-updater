@@ -385,6 +385,42 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
         }).start();
     }
 
+    static void goHome(CapgoUpdater updater, Bridge bridge, Logger logger) {
+        BundleInfo current = updater.getCurrentBundle();
+        logger.info("Current bundle: " + current.toString());
+
+        BundleInfo next = updater.getNextBundle();
+        logger.info("Next bundle: " + (next != null ? next.toString() : "null"));
+
+        if (next != null && !next.isBuiltin()) {
+            logger.info("Setting bundle to: " + next.toString());
+            if (!updater.set(next)) {
+                logger.error("Go Home could not activate bundle " + next.getId());
+                return;
+            }
+            String path = updater.getCurrentBundlePath();
+            logger.info("Setting server path: " + path);
+            if (updater.isUsingBuiltin()) {
+                bridge.setServerAssetPath(path);
+            } else {
+                bridge.setServerBasePath(path);
+            }
+        } else {
+            logger.info("Resetting to builtin");
+            updater.reset();
+            String path = updater.getCurrentBundlePath();
+            bridge.setServerAssetPath(path);
+        }
+
+        try {
+            updater.delete(current.getId());
+        } catch (Exception err) {
+            logger.warn("Cannot delete version " + current.getId() + ": " + err.getMessage());
+        }
+
+        logger.info("Reload app done");
+    }
+
     private void showConfiguredDefaultMenu() {
         activity.runOnUiThread(() -> {
             try {
@@ -408,36 +444,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
                     new DialogInterface.OnClickListener() {
                         public void onClick(DialogInterface dialog, int id) {
                             try {
-                                BundleInfo current = updater.getCurrentBundle();
-                                logger.info("Current bundle: " + current.toString());
-
-                                BundleInfo next = updater.getNextBundle();
-                                logger.info("Next bundle: " + (next != null ? next.toString() : "null"));
-
-                                if (next != null && !next.isBuiltin()) {
-                                    logger.info("Setting bundle to: " + next.toString());
-                                    updater.set(next);
-                                    String path = updater.getCurrentBundlePath();
-                                    logger.info("Setting server path: " + path);
-                                    if (updater.isUsingBuiltin()) {
-                                        bridge.setServerAssetPath(path);
-                                    } else {
-                                        bridge.setServerBasePath(path);
-                                    }
-                                } else {
-                                    logger.info("Resetting to builtin");
-                                    updater.reset();
-                                    String path = updater.getCurrentBundlePath();
-                                    bridge.setServerAssetPath(path);
-                                }
-
-                                try {
-                                    updater.delete(current.getId());
-                                } catch (Exception err) {
-                                    logger.warn("Cannot delete version " + current.getId() + ": " + err.getMessage());
-                                }
-
-                                logger.info("Reload app done");
+                                goHome(updater, bridge, logger);
                             } catch (Exception e) {
                                 logger.error("Error in Go Home action: " + e.getMessage());
                             } finally {
