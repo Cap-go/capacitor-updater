@@ -596,6 +596,15 @@ extension CapacitorUpdaterPlugin {
             self.nextBundleLock.unlock()
             return
         }
+        self.restorePreviewSelectionLocked(rollback)
+        self.defaultChannelStateLock.unlock()
+        self.nextBundleLock.unlock()
+        self.syncShakeMenuGestureRecognizer()
+        self.restoreLiveBundleStateAfterFailedReload()
+    }
+
+    // Requires nextBundleLock and defaultChannelStateLock, in that order.
+    private func restorePreviewSelectionLocked(_ rollback: PreviewSelectionRollbackState) {
         if let targetId = rollback.previewTargetBundleId,
            let previousStatus = rollback.previewTargetBundlePreviousStatus {
             self.restoreBundleStatusIfActivationUnchangedUnderLock(
@@ -641,10 +650,6 @@ extension CapacitorUpdaterPlugin {
             appId: rollback.appId,
             stagedAppIdentityGeneration: rollback.stagedAppIdentityGeneration
         )
-        self.defaultChannelStateLock.unlock()
-        self.nextBundleLock.unlock()
-        self.syncShakeMenuGestureRecognizer()
-        self.restoreLiveBundleStateAfterFailedReload()
     }
 
     private func restorePreviewMetadataDefaults(
