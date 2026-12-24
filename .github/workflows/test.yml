@@ -1025,7 +1025,7 @@ jobs:
         # The short-lived CLI shares CPU with first-boot services and XCTest.
         # Avoid C2 compilation and parallel GC workers during driver startup.
         env:
-          JAVA_TOOL_OPTIONS: '-XX:TieredStopAtLevel=1 -XX:+UseSerialGC'
+          JAVA_TOOL_OPTIONS: &ios-maestro-jvm '-XX:TieredStopAtLevel=1 -XX:+UseSerialGC'
         run: >-
           CAPGO_MAESTRO_SKIP_BUILD=1
           CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
@@ -1111,6 +1111,7 @@ jobs:
       - name: Run live update Maestro flows
         env:
           CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
+          JAVA_TOOL_OPTIONS: *ios-maestro-jvm
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \
@@ -1292,6 +1293,7 @@ jobs:
       - name: Run edge case Maestro flows
         env:
           CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
+          JAVA_TOOL_OPTIONS: *ios-maestro-jvm
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \
