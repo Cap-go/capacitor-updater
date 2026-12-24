@@ -30,7 +30,30 @@ try {
   );
   await writeFile(path.join(manifest, 'manual-manifest-v1/index.html'), 'manifest fixture');
   let logs = '';
-  server = fork(path.join(scripts, 'fake-capgo-server.mjs'), ['--ephemeral-loopback'], {
+  // Hold one archive read in the child until the parent verifies the server
+  // can still handle other requests and exposes only the committed release.
+  const launcher = path.join(scripts, 'delayed-read.mjs');
+  await writeFile(
+    launcher,
+    `
+    import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { once } from 'node:events';
+    const read = fs.readFile;
+    fs.readFile = async (file, ...args) => {
+      const bytes = await read(file, ...args);
+      if (String(file).endsWith('legacy-true-v2.zip')) {
+        const resume = once(process, 'message');
+        process.send('reading');
+        await resume;
+      }
+      return bytes;
+    };
+    syncBuiltinESMExports();
+    await import('./fake-capgo-server.mjs');
+  `,
+  );
+  server = fork(launcher, ['--ephemeral-loopback'], {
     execArgv: [],
     silent: true,
   });
@@ -94,7 +117,16 @@ try {
   await writeFile(nextChecksum, 'second');
   await checkFailedControl('advance', nextZip, 'rebuilt');
   await writeFile(nextZip, bytes);
-  await request('/api/control/advance?scenario=legacy-true', { method: 'POST' });
+  const reading = waitForEvent(server, 'message', AbortSignal.timeout(3000));
+  async function checkWhilePreparing() {
+    const [message] = await reading;
+    assert.equal(message, 'reading');
+    await request('/health');
+    await request('/api/control/reset?scenario=edge-deferred', { method: 'POST' });
+    assert.equal((await latest()).checksum, 'rebuilt');
+    server.send('resume');
+  }
+  await Promise.all([request('/api/control/advance?scenario=legacy-true', { method: 'POST' }), checkWhilePreparing()]);
   assert.equal((await latest()).checksum, 'second');
   await rm(checksumFile);
   await checkFailedControl('reset', checksumFile, 'second');

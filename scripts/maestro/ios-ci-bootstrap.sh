@@ -4,7 +4,7 @@
 #
 #   ios-ci-bootstrap.sh start            Start the background bootstrap (it also picks the simulator).
 #                                        Set CAPGO_MAESTRO_IOS_PREWARM_DRIVER=0 for boot only.
-#   ios-ci-bootstrap.sh maestro-ready    Tell the bootstrap that Maestro is installed.
+#   ios-ci-bootstrap.sh maestro-ready    Signal that Maestro and any required app assets are staged.
 #   ios-ci-bootstrap.sh wait [seconds]   Wait until the bootstrap finishes (default 300s).
 #   ios-ci-bootstrap.sh wait-boot [secs] Wait only until the simulator has booted. The app install and
 #                                        fault setup do not need the driver, so the runners call
@@ -23,6 +23,10 @@ SIMULATOR_ID_FILE="$STATE_DIR/simulator-id"
 PREWARM_FLOW="$ROOT_DIR/.maestro/ios/prewarm-driver.yaml"
 MAESTRO_BIN_DIR="$HOME/.maestro/bin"
 BOOT_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS:-240}"
+# After selection, hosted setup has at most half the 10-minute job for
+# Maestro setup, driver extraction, artifact download and app extraction.
+# Boot no longer overlaps setup. Leave time for boot and tests.
+ASSET_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_ASSET_SECONDS:-${CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS:-300}}"
 # Maestro comes from the cached setup-maestro step; this only bounds the background wait for it.
 INSTALL_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS:-300}"
 DRIVER_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DRIVER_SECONDS:-300}"
@@ -112,10 +116,10 @@ finish_bootstrap() {
 }
 
 wait_for_maestro_assets() {
-  local waited=0
+  local limit="$1" waited=0
   until [[ -f "$MAESTRO_READY_FILE" ]]; do
-    if ((waited >= INSTALL_TIMEOUT_SECONDS)); then
-      echo "Maestro was not installed within ${INSTALL_TIMEOUT_SECONDS}s."
+    if ((waited >= limit)); then
+      echo "$CURRENT_STAGE did not signal maestro-ready within ${limit}s."
       return 1
     fi
     sleep 1
@@ -145,7 +149,11 @@ run_bootstrap() {
   # Only start first-boot services once the foreground has staged all assets.
   if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" == 1 ]]; then
     stage_started "asset preparation"
-    wait_for_maestro_assets
+    if [[ ! "$ASSET_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,2}$ ]] || (( ASSET_TIMEOUT_SECONDS > 300 )); then
+      echo "Asset preparation requires a budget of 1 to 300 seconds."
+      return 1
+    fi
+    wait_for_maestro_assets "$ASSET_TIMEOUT_SECONDS"
     stage_done
   fi
 
@@ -163,7 +171,7 @@ run_bootstrap() {
     "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$simulator_id"
   fi
   if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" != 1 ]]; then
-    wait_for_maestro_assets
+    wait_for_maestro_assets "$INSTALL_TIMEOUT_SECONDS"
   fi
   stage_done
 

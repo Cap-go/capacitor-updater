@@ -297,6 +297,22 @@ function rememberManifestFileRequest(version, requestUrl, method) {
   debugState.manifestFiles = debugState.manifestFiles.slice(-24);
 }
 
+// Serialize mutations per scenario while allowing health checks, reads and
+// unrelated scenarios to proceed during asynchronous archive preparation.
+const pendingControls = new Map();
+
+async function enqueueControl(id, apply) {
+  const previous = pendingControls.get(id) ?? Promise.resolve();
+  // Each caller receives its own error. A failed control must not poison the next one.
+  const current = previous.then(apply, apply);
+  pendingControls.set(id, current);
+  try {
+    return await current;
+  } finally {
+    if (pendingControls.get(id) === current) pendingControls.delete(id);
+  }
+}
+
 function handleControl(requestUrl, action) {
   const scenario = getScenarioFromRequest(requestUrl);
 
@@ -308,6 +324,10 @@ function handleControl(requestUrl, action) {
     return jsonResponse({ error: 'unknown_action' }, { status: 400 });
   }
 
+  return enqueueControl(scenario.id, () => prepareRelease(scenario, action));
+}
+
+async function prepareRelease(scenario, action) {
   const currentIndex = scenarioState.get(scenario.id) ?? 0;
   const nextIndex = action === 'reset' ? 0 : Math.min(currentIndex + 1, scenario.releases.length - 1);
   // Snapshot both fixtures before changing state. Keep disk reads off the
@@ -317,7 +337,7 @@ function handleControl(requestUrl, action) {
     const checksum = loadBundleChecksum(version);
     const zipPath = getBundleZipPath(version);
     if (checksum && existsSync(zipPath)) {
-      preparedBundles.set(version, { checksum, file: readFileSync(zipPath) });
+      preparedBundles.set(version, { checksum, file: await readFile(zipPath) });
     } else {
       preparedBundles.delete(version);
     }
@@ -346,9 +366,11 @@ function handleControlFault(requestUrl) {
     return jsonResponse({ error: 'unknown_fault', target, mode }, { status: 400 });
   }
 
-  setScenarioFault(scenario.id, target, mode);
-  console.log(`[fake-capgo] scenario=${scenario.id} fault ${target}=${mode}`);
-  return jsonResponse(getScenarioStatePayload(scenario));
+  return enqueueControl(scenario.id, () => {
+    setScenarioFault(scenario.id, target, mode);
+    console.log(`[fake-capgo] scenario=${scenario.id} fault ${target}=${mode}`);
+    return jsonResponse(getScenarioStatePayload(scenario));
+  });
 }
 
 async function handleControlState(requestUrl) {

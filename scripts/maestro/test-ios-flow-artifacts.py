@@ -538,6 +538,9 @@ run_edge_case_once edge-direct-network-drop
     def test_hosted_selection_overlaps_setup_but_boot_requires_assets(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='stage-assets')
 
+    def test_asset_deadline_prevents_boot_when_setup_is_incomplete(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='missing-assets')
+
     def test_live_boot_excludes_jobs_before_waiting(self):
         self.run_bootstrap(prewarm=False, trim=True)
 
@@ -711,9 +714,13 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             env['CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS'] = '2'
         if boot_state == 'stalled-ui':
             env['CAPGO_MAESTRO_IOS_BOOTSTRAP_BOOT_SECONDS'] = '7'
-        if boot_state == 'stage-assets':
+        if boot_state in ('stage-assets', 'missing-assets'):
             env['CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS'] = '1'
+        if boot_state == 'missing-assets':
+            env['CAPGO_MAESTRO_IOS_BOOTSTRAP_ASSET_SECONDS'] = '1'
         for command in ('start', 'maestro-ready', 'wait'):
+            if command == 'maestro-ready' and boot_state == 'missing-assets':
+                continue
             if command == 'maestro-ready' and boot_state == 'stage-assets':
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
@@ -725,6 +732,12 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 self.assertNotIn('simctl boot', (self.root / 'calls').read_text())
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
+            if command == 'wait' and boot_state == 'missing-assets':
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((state / 'status').read_text().strip(), 'failed:asset preparation')
+                self.assertIn('within 1s', result.stdout)
+                self.assertNotIn('simctl boot', (self.root / 'calls').read_text())
+                return
             if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
