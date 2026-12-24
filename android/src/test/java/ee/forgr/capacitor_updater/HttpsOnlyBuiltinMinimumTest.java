@@ -427,6 +427,8 @@ public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
     @Test
     public void storedBundleBelowNativeResetsToBuiltinOnStartup() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo fallback = retainedBundle(updater, "fallback01", "2.1.0");
+        updater.setSuccess(fallback, false);
         BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
         assertTrue(updater.stagePendingReload(retained));
         updater.autoReset("8", false);
@@ -436,6 +438,7 @@ public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
         updater.autoReset("8", false);
         assertTrue(updater.isUsingBuiltin());
         assertTrue(updater.stats.contains("version_below_native:1.9.9"));
+        assertEquals(fallback.getId(), updater.getFallbackBundle().getId());
     }
 
     /**

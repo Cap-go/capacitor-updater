@@ -4306,7 +4306,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("Pending bundle is not installable")
                 return false
             }
-            let pendingPriorStatus = pending.getStatus()
             let rollback = ResetRollback(self)
             let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
             self.implementation.prepareResetStateForTransition()
@@ -4351,11 +4350,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Reset to pending bundle \(pending.getId()) failed after reload but a concurrent activation replaced it.")
                 return false
             }
-            self.restoreBundleStatusIfActivationUnchangedUnderLock(
-                id: pending.getId(),
-                status: pendingPriorStatus,
-                stagedActiveGeneration: stagedActiveGeneration
-            )
             self.restoreFailedResetLocked(rollback)
             self.nextBundleLock.unlock()
             self.restoreLiveBundleStateAfterFailedReload()

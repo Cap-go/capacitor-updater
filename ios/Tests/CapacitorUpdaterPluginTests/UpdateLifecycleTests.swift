@@ -1922,7 +1922,7 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(resetUpdater.setErrorCalls, 1)
     }
 
-    func testResetToPendingQueuedSuccessBundleRestoresStatusWhenReloadFails() {
+    func testResetToPendingQueuedSuccessBundleKeepsPendingWhenReloadFails() {
         let resetPlugin = ResetReloadLifecyclePlugin()
         let resetUpdater = LifecycleCapgoUpdater()
         resetUpdater.setLogger(Logger(withTag: "UpdateLifecycleTests", options: Logger.Options(level: .silent)))
@@ -1941,8 +1941,28 @@ final class UpdateLifecycleTests: XCTestCase {
         resetUpdater.nextBundleValue = queued
 
         XCTAssertFalse(resetPlugin._reset(toLastSuccessful: false, usePendingBundle: true))
-        XCTAssertEqual(resetUpdater.getBundleInfo(id: queued.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
+        XCTAssertEqual(resetUpdater.getBundleInfo(id: queued.getId()).getStatus(), BundleStatus.PENDING.storedValue)
         XCTAssertEqual(resetUpdater.getCurrentBundle().getId(), live.getId())
+    }
+
+    func testFailedPendingResetKeepsNextOfSameBundlePending() throws {
+        plugin = ResetReloadLifecyclePlugin()
+        plugin.implementation = updater
+        let live = updater.getCurrentBundle()
+        let queued = BundleInfo(id: "queued-success", version: "2.0.0", status: .SUCCESS, downloaded: Date(), checksum: "queued")
+        updater.storedBundles = [live.getId(): live, queued.getId(): queued]
+        updater.nextBundleValue = queued
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "next-during-reset", methodName: "next", options: ["id": queued.getId()],
+            success: { _, _ in }, error: { _ in XCTFail("next failed") }
+        ))
+        plugin.reloadResult = false
+        plugin.duringReload = { [weak plugin] in plugin?.next(call) }
+
+        XCTAssertFalse(plugin._reset(toLastSuccessful: false, usePendingBundle: true))
+        XCTAssertEqual(updater.getCurrentBundle().getId(), live.getId())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), queued.getId())
+        XCTAssertEqual(updater.getBundleInfo(id: queued.getId()).getStatus(), BundleStatus.PENDING.storedValue)
     }
 
     func testHandoffQueueClearsRetainedNoNeedUpdateWhenOlderGenerationQueues() {

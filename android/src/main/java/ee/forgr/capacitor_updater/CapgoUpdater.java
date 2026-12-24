@@ -3839,8 +3839,8 @@ public class CapgoUpdater {
             return;
         }
         if (!currentBundle.isBuiltin() && !this.meetsBuiltinMinimum(currentBundle)) {
-            // A native floor rejection invalidates the active bundle independently of the queue.
-            this.prepareBuiltinTransition();
+            // Reject only the active bundle, preserving the fallback and queue.
+            this.setCurrentBundle(new File("public"));
             this.finalizeBuiltinUpdate(currentBundle.getVersionName());
             return;
         }
