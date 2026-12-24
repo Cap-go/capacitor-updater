@@ -64,7 +64,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             CAPPluginMethod(name: "isAutoUpdateAvailable", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "getNextBundle", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "getFailedUpdate", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setShakeMenu", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "isShakeMenuEnabled", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "isShakeChannelSelectorEnabled", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "resetPreview", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "getAppId", returnType: CAPPluginReturnPromise),
@@ -84,12 +86,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             CAPPluginMethod(name: "deletePreview", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "checkPreviewUpdate", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "updatePreview", returnType: CAPPluginReturnPromise)
-        ])
-        #endif
-        #if CAPGO_UPDATER_SHAKE_MENU
-        methods.append(contentsOf: [
-            CAPPluginMethod(name: "setShakeMenu", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise)
         ])
         #endif
         return methods
@@ -117,10 +113,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let autoUpdateModeLaunch = "onLaunch"
     static let autoUpdateModeAlways = "always"
     static let autoUpdateModeOnlyDownload = "onlyDownload"
-    #if CAPGO_UPDATER_SHAKE_MENU
     static let shakeMenuGestureShake = "shake"
     static let shakeMenuGestureThreeFingerPinch = "threeFingerPinch"
-    #endif
     #if CAPGO_UPDATER_PREVIEW
     static let previewLoaderTimeoutMs = 60000
     #endif
@@ -332,8 +326,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         get { false }
         set { /* Disabled at build time. */ }
     }
+    private var configuredShakeMenuGesture = CapacitorUpdaterPlugin.shakeMenuGestureShake
     public var shakeMenuGesture: String {
-        get { "shake" }
+        get { configuredShakeMenuGesture }
         set { /* Disabled at build time. */ }
     }
     #endif
@@ -458,11 +453,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         implementation.builtinMinimum = getConfig().getBoolean("builtinMinimum", false)
         resetWhenUpdate = getConfig().getBoolean("resetWhenUpdate", true)
         implementation.preserveSavedPreviews = !resetWhenUpdate
-        #if CAPGO_UPDATER_SHAKE_MENU
-        shakeMenuEnabled = getConfig().getBoolean("shakeMenu", false)
-        shakeChannelSelectorEnabled = getConfig().getBoolean("allowShakeChannelSelector", false)
-        shakeMenuGesture = Self.normalizedShakeMenuGesture(getConfig().getString("shakeMenuGesture", Self.shakeMenuGestureShake))
-        #endif
+        configureShakeMenu(getConfig())
         #if CAPGO_UPDATER_PREVIEW
         let storedPreviewSessionEnabled = UserDefaults.standard.bool(forKey: previewSessionDefaultsKey)
         let shouldClearPreviewSessionBecauseDisabled = !allowPreview && storedPreviewSessionEnabled
@@ -4027,7 +4018,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    #if CAPGO_UPDATER_SHAKE_MENU
+    func configureShakeMenu(_ config: PluginConfig) {
+        let gesture = Self.normalizedShakeMenuGesture(config.getString("shakeMenuGesture"))
+        #if CAPGO_UPDATER_SHAKE_MENU
+        shakeMenuEnabled = config.getBoolean("shakeMenu", false)
+        shakeChannelSelectorEnabled = config.getBoolean("allowShakeChannelSelector", false)
+        shakeMenuGesture = gesture
+        #else
+        configuredShakeMenuGesture = gesture
+        #endif
+    }
+
     static func normalizedShakeMenuGesture(_ value: String?) -> String {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return shakeMenuGestureShake
@@ -4039,6 +4040,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return shakeMenuGestureShake
     }
 
+    #if CAPGO_UPDATER_SHAKE_MENU
     static func isSupportedShakeMenuGesture(_ value: String?) -> Bool {
         guard let value else {
             return true
@@ -5608,7 +5610,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         ])
     }
 
-    #if CAPGO_UPDATER_SHAKE_MENU
+    #if !CAPGO_UPDATER_SHAKE_MENU
+    private func warnShakeMenuExcluded() {
+        logger.warn(
+            "Native gesture code was excluded at cap sync. In plugins.CapacitorUpdater, set keepShakeMenu, shakeMenu, " +
+            "allowShakeChannelSelector or allowPreview to true, or stripShakeMenu to false, then run cap sync and rebuild."
+        )
+    }
+    #endif
+
     @objc func setShakeMenu(_ call: CAPPluginCall) {
         guard let enabled = call.getBool("enabled") else {
             logger.error("setShakeMenu called without enabled parameter")
@@ -5617,12 +5627,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         self.shakeMenuEnabled = enabled
+        #if CAPGO_UPDATER_SHAKE_MENU
         self.syncShakeMenuGestureRecognizer()
         logger.info("Shake menu \(enabled ? "enabled" : "disabled") with \(self.shakeMenuGesture) gesture")
+        #else
+        warnShakeMenuExcluded()
+        #endif
         call.resolve()
     }
 
     @objc func isShakeMenuEnabled(_ call: CAPPluginCall) {
+        #if !CAPGO_UPDATER_SHAKE_MENU
+        warnShakeMenuExcluded()
+        #endif
         call.resolve([
             "enabled": self.shakeMenuEnabled,
             "gesture": self.shakeMenuGesture
@@ -5637,8 +5654,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         self.shakeChannelSelectorEnabled = enabled
+        #if CAPGO_UPDATER_SHAKE_MENU
         self.syncShakeMenuGestureRecognizer()
         logger.info("Shake channel selector \(enabled ? "enabled" : "disabled")")
+        #else
+        warnShakeMenuExcluded()
+        #endif
         call.resolve()
     }
 
@@ -5647,20 +5668,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             "enabled": self.shakeChannelSelectorEnabled
         ])
     }
-    #else
-    @objc func isShakeMenuEnabled(_ call: CAPPluginCall) {
-        call.resolve([
-            "enabled": false,
-            "gesture": "shake"
-        ])
-    }
-
-    @objc func isShakeChannelSelectorEnabled(_ call: CAPPluginCall) {
-        call.resolve([
-            "enabled": false
-        ])
-    }
-    #endif
 
     func restorePreviewPreviousNextBundle(defaults: UserDefaults = .standard) {
         guard let previousNextBundleId = defaults.string(forKey: self.previewPreviousNextBundleDefaultsKey),

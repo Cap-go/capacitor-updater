@@ -9,8 +9,7 @@ package ee.forgr.capacitor_updater;
 import com.getcapacitor.BridgeActivity;
 
 /**
- * No-op factory compiled when shakeMenu and allowShakeChannelSelector are not
- * enabled in capacitor.config before running `cap sync`.
+ * No-op factory compiled when `cap sync` excludes native gestures.
  */
 final class ShakeMenuFactory {
 
@@ -22,9 +21,7 @@ final class ShakeMenuFactory {
 
     static ShakeMenuController create(CapacitorUpdaterPlugin plugin, BridgeActivity activity, Logger logger, String gesture) {
         if (logger != null) {
-            logger.info(
-                "Shake menu native code is excluded; enable shakeMenu or allowShakeChannelSelector in capacitor.config and run cap sync."
-            );
+            logger.warn(CapacitorUpdaterPlugin.SHAKE_MENU_EXCLUDED);
         }
         return new ShakeMenuController() {
             @Override

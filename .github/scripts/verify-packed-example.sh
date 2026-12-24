@@ -24,6 +24,10 @@ fi
 
 rm -rf "$pack_dir" "$test_app"
 mkdir -p "$pack_dir" "$test_app"
+if [[ "$platform" == android && "${GITHUB_ACTIONS:-}" == true ]]; then
+  # The preceding stripped build leaves its sync settings in the CI checkout.
+  git restore --source=HEAD --worktree -- android/gradle.properties
+fi
 bun pm pack --destination "$pack_dir" --quiet
 
 shopt -s nullglob

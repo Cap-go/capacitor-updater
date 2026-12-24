@@ -522,7 +522,8 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
-       * Native gesture support is included by default so runtime setters work even when disabled at launch.
+       * `cap sync` strips native gestures by default. Set this option to `true` to include them,
+       * or use `keepShakeMenu: true` to enable them only at runtime.
        *
        * @default false
        * @since  7.5.0
@@ -530,12 +531,22 @@ declare module '@capacitor/cli' {
       shakeMenu?: boolean;
 
       /**
-       * Exclude native gesture code from iOS and Android during `cap sync` when the app never uses
-       * the runtime menu setters. Enabling shakeMenu, allowShakeChannelSelector or allowPreview overrides this flag.
-       * Capacitor 5 keeps gesture support compiled because its CLI skips plugin sync hooks.
-       * @default false
+       * Strip native gesture code from iOS and Android during `cap sync` by default.
+       * Set to `false` to keep it. Enabling `shakeMenu`, `allowShakeChannelSelector`, `allowPreview`
+       * or `keepShakeMenu` keeps the code even when `stripShakeMenu` is `true`.
+       * Capacitor 5 CLI skips plugin sync hooks, so the checked-in settings keep gesture support.
+       *
+       * @default true
        */
       stripShakeMenu?: boolean;
+
+      /**
+       * Keep native gestures compiled without enabling a menu at launch. Set this to `true` before
+       * `cap sync` if you only use `setShakeMenu()` or `setShakeChannelSelector()` at runtime.
+       *
+       * @default false
+       */
+      keepShakeMenu?: boolean;
 
       /**
        * Choose which native gesture opens the preview/channel menu.
@@ -555,7 +566,8 @@ declare module '@capacitor/cli' {
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
        *
-       * Native gesture support is included by default so runtime setters work even when disabled at launch.
+       * `cap sync` strips native gestures by default. Set this option to `true` to include them,
+       * or use `keepShakeMenu: true` to enable them only at runtime.
        *
        * Only available for Android and iOS.
        *
@@ -1772,8 +1784,10 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * If native gestures were stripped at sync, this logs a warning and resolves without changing state.
+   *
    * @param options {@link SetShakeMenuOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied.
+   * @returns {Promise<void>} Resolves when the setting is applied or native gestures are unavailable.
    * @throws {Error} If the operation fails.
    * @since 7.5.0
    */
@@ -1789,6 +1803,8 @@ export interface CapacitorUpdaterPlugin {
    * - Check if debug features are enabled
    * - Show/hide debug settings UI
    * - Verify configuration during testing
+   *
+   * If native gestures were stripped at sync, this logs a warning and returns `enabled: false`.
    *
    * @returns {Promise<ShakeMenuEnabled>} Object with the current enabled state and gesture.
    * @throws {Error} If the operation fails.
@@ -1806,8 +1822,10 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * If native gestures were stripped at sync, this logs a warning and resolves without changing state.
+   *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied.
+   * @returns {Promise<void>} Resolves when the setting is applied or native gestures are unavailable.
    * @throws {Error} If the operation fails.
    * @since 8.43.0
    */

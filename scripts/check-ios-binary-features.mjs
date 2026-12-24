@@ -17,8 +17,8 @@ const FORBIDDEN_SYMBOLS = [
   'handleShakeMenuPinch',
   'startPreviewSession',
   'handleOpenURLForPreviewSession',
-  'setShakeMenu',
-  'setShakeChannelSelector',
+  'syncShakeMenuGestureRecognizer',
+  'motionEnded',
   'listPreviews',
   'checkPreviewUpdate',
 ];
@@ -86,6 +86,13 @@ function main() {
   }
 
   const symbolDump = execFileSync(NM_BIN, ['-U', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  // Only defined text symbols count. Bridge registration strings alone do not prove inclusion.
+  const defined = symbolDump.split('\n').filter((line) => /^[0-9a-f]+\s+t\s+/i.test(line));
+  for (const setter of ['setShakeMenu', 'setShakeChannelSelector']) {
+    if (!defined.some((line) => line.includes(setter))) {
+      throw new Error(`Missing public gesture setter: ${setter}`);
+    }
+  }
   if (expectedMode === 'absent') {
     const stringsDump = execFileSync(STRINGS_BIN, ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     const found = FORBIDDEN_SYMBOLS.filter((needle) => symbolDump.includes(needle) || stringsDump.includes(needle));
@@ -101,8 +108,6 @@ function main() {
     return;
   }
 
-  // Only defined text symbols count. Bridge registration strings alone do not prove inclusion.
-  const defined = symbolDump.split('\n').filter((line) => /^[0-9a-f]+\s+t\s+/i.test(line));
   const missing = FORBIDDEN_SYMBOLS.filter((needle) => !defined.some((line) => line.includes(needle)));
   if (missing.length > 0) {
     console.error(
