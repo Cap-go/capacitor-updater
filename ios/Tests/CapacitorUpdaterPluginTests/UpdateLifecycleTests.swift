@@ -828,6 +828,23 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.previewSessionEnabled = false
     }
 
+    func testFailedPreviewRollbackKeepsManualNextOfSameBundlePending() throws {
+        let id = prepareSavedPreview()
+        let previous = updater.currentBundleValue
+        updater.storedBundles[previous.getId()] = previous
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "next-during-preview", methodName: "next", options: ["id": id],
+            success: { _, _ in }, error: { _ in XCTFail("next failed") }
+        ))
+        plugin.reloadResult = false
+        plugin.duringReload = { [weak plugin] in plugin?.next(call) }
+
+        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: id))
+        XCTAssertEqual(updater.currentBundleValue.getId(), previous.getId())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), id)
+        XCTAssertEqual(updater.storedBundles[id]?.getStatus(), BundleStatus.PENDING.storedValue)
+    }
+
     private func preparePreviewRace() -> String {
         plugin = ResetReloadLifecyclePlugin()
         plugin.implementation = updater

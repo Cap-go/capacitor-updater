@@ -605,8 +605,11 @@ extension CapacitorUpdaterPlugin {
 
     // Requires nextBundleLock and defaultChannelStateLock, in that order.
     private func restorePreviewSelectionLocked(_ rollback: PreviewSelectionRollbackState) {
+        // A newer next() for this target owns its PENDING status until the app confirms readiness.
+        let queued = self.captureBundleGenerationsForPreviewRollbackUnderNextBundleLock().queued
         if let targetId = rollback.previewTargetBundleId,
-           let previousStatus = rollback.previewTargetBundlePreviousStatus {
+           let previousStatus = rollback.previewTargetBundlePreviousStatus,
+           queued == rollback.stagedQueueGeneration || self.implementation.getNextBundle()?.getId() != targetId {
             self.restoreBundleStatusIfActivationUnchangedUnderLock(
                 id: targetId,
                 status: previousStatus,
