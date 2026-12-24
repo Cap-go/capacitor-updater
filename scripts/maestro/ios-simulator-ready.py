@@ -33,6 +33,7 @@ def wait_for_ui(device):
     configured = False
     responsive = 0
     while responsive < required:
+        started = time.monotonic()
         appearance = sample("ui", device, "appearance")
         if appearance is None:
             responsive = 0
@@ -45,7 +46,14 @@ def wait_for_ui(device):
                             *preference, "-bool", "true"], check=True)
             configured = True
         read = sample("spawn", device, "defaults", "read", *preference)
-        responsive = 0 if read is None else responsive + 1
+        # A hosted launch needs both services in sequence. Count the whole
+        # round, including the first preference write, against one latency cap.
+        elapsed = time.monotonic() - started
+        if required > 1 and elapsed >= MAX_LATENCY:
+            print(f"[bootstrap] readiness round took {elapsed:.2f}s, resetting streak")
+            responsive = 0
+        else:
+            responsive = 0 if read is None else responsive + 1
 
 
 if __name__ == "__main__":

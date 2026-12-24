@@ -594,6 +594,9 @@ run_edge_case_once edge-direct-network-drop
     def test_hosted_boot_requires_consecutive_responsive_samples(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='second-slow')
 
+    def test_hosted_boot_rejects_slow_pair_of_individually_fast_probes(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-pair')
+
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
 
@@ -622,6 +625,9 @@ case "$BOOT_STATE:$2" in
       touch "$HOME/sampled"
       sleep 3.1
     fi ;;
+  slow-pair:ui|slow-pair:spawn)
+    if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 2 ]; then sleep 1.6; fi
+    if [ "$2" = ui ]; then echo light; fi ;;
   second-slow:ui)
     if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 2 ]; then sleep 3.1; fi
     echo light ;;
@@ -754,6 +760,8 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 expected = [probe, read] + expected
             if boot_state in ('slow-ui', 'stalled-ui'):
                 expected = [probe] + expected
+            if boot_state == 'slow-pair':
+                expected = [probe, read] * 4
             if boot_state == 'second-slow':
                 expected = [probe, read, probe] + [probe, read] * 2
             self.assertEqual([line for line in calls.splitlines() if line in (read, probe)], expected)
