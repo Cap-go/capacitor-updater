@@ -47,6 +47,12 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.spotlightknowledged.updater
   com.apple.knowledgeconstructiond
   com.apple.siriknowledged
+  # The test app does not use device search, Tips or iCloud Mail.
+  com.apple.searchd
+  com.apple.corespotlightd
+  com.apple.parsecd
+  com.apple.tipsd
+  com.apple.icloudmailagent
 )
 
 boot_simulator() {

@@ -1038,6 +1038,13 @@ jobs:
           CAPGO_MAESTRO_FAST_SERVER_POLL=1
           MAESTRO_DRIVER_STARTUP_TIMEOUT=90000
           ./scripts/test-maestro-ios.sh
+      - &ios-load-diagnostics
+        name: Report CPU use after iOS Maestro failure
+        if: failure()
+        run: |
+          source scripts/maestro/ios-driver-timeout.sh
+          # Just executable names and CPU usage, never process arguments.
+          run_with_timeout 5 ps -A -o %cpu=,ucomm= | LC_ALL=C sort -nr | sed -n '1,15p' || true
       - name: Upload Maestro artifacts
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
@@ -1115,6 +1122,7 @@ jobs:
           CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
           MAESTRO_DRIVER_STARTUP_TIMEOUT=120000 \
           ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
+      - *ios-load-diagnostics
       - name: Preserve simulator startup diagnostics
         if: failure() || cancelled()
         run: |
@@ -1294,6 +1302,7 @@ jobs:
           CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
           MAESTRO_DRIVER_STARTUP_TIMEOUT=120000 \
           ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
+      - *ios-load-diagnostics
       - name: Upload edge case Maestro artifacts
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
