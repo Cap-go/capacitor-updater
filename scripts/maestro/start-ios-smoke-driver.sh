@@ -30,7 +30,10 @@ echo "Installed Maestro XCTest runner after ${SECONDS}s"
 # On a busy first boot, install can finish before the bundle ID resolves.
 # Poll registration only. The supervisor bounds install, lookup and launch together.
 while true; do
-  if app="$(xcrun simctl get_app_container "$device" "$bundle" app 2>"$work/registration.log")" &&
+  # A single blocked lookup can otherwise consume most of startup. The
+  # alarm survives exec and keeps the client in the supervisor process group.
+  if app="$(perl -e 'alarm 3; exec "xcrun", "simctl", "get_app_container", @ARGV, "app" or die $!' \
+    "$device" "$bundle" 2>"$work/registration.log")" &&
     [[ -f "$app/Info.plist" ]]; then
     break
   fi

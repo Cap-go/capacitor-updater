@@ -120,7 +120,11 @@ class IOSFlowArtifactTests(unittest.TestCase):
 case "$2" in
   install) test -f "$4/Info.plist" ;;
   get_app_container)
-    if [ ! -f "$HOME/registered" ]; then touch "$HOME/registered"; exit 2; fi
+    if [ ! -f "$HOME/registered" ]; then
+      touch "$HOME/registered"
+      if [ "$LAUNCH" = slow-lookup ]; then sleep 3.5; touch "$HOME/late-lookup"; exit 2; fi
+      exit 2
+    fi
     echo "$HOME/prepared/maestro-driver-iosUITests-Runner.app" ;;
   launch)
     test -f "$HOME/registered" || exit 8
@@ -133,6 +137,7 @@ case "$2" in
         echo "$$" > "$HOME/client-pid"
         echo "$4: 123" >> "$HOME/started"
         exec sleep 30 ;;
+      slow-lookup) : ;;
       delayed|wrong)
         if [ ! -f "$HOME/denied" ]; then
           touch "$HOME/denied"
@@ -161,7 +166,7 @@ esac''',
         # Launch must use the already extracted app.
         (lib / 'maestro-ios-driver.jar').unlink()
         for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
-                                       ('1', 'blocked', 0), ('1', 'unavailable', 7)]:
+                                       ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
@@ -181,6 +186,7 @@ esac''',
             self.assertIn(f'simctl install selected {prepared}/{runner}.app', log)
             lookup = 'simctl get_app_container selected dev.mobile.maestro-driver-iosUITests.xctrunner app'
             self.assertEqual(log.count(lookup), 2)
+            self.assertFalse((self.root / "late-lookup").exists())
             self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
             self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'),
                              2 if launch == 'delayed' else 1)
