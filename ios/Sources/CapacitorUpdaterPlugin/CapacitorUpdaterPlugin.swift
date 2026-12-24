@@ -324,6 +324,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     internal var backgroundCheckNotifyAdmissionCheckpointForTesting: ((_ eventName: String, _ admitted: UInt64) -> Void)?
     #if CAPGO_UPDATER_PREVIEW
     private var preparingPreviewChannel = false
+    var shakeMenuSettingGeneration: UInt64 = 0
+    // Protected by nextBundleLock. An overlapping exit retains the selection it displaced.
+    var stagedPreviewSelection: StagedPreviewSelection?
+    var stagedPreviewExit: StagedPreviewExit?
     private var previewSelectionInProgress = false
     private let previewSelectionLock = NSLock()
     #endif
@@ -3824,7 +3828,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     /// Even a same-ID manual activation supersedes an unfinished reload.
-    private func trackManualActivation(_ activate: () -> Bool) -> Bool {
+    func trackManualActivation(_ activate: () -> Bool) -> Bool {
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
         guard activate() else { return false }
@@ -4257,22 +4261,32 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.performReset(toLastSuccessful: toLastSuccessful, usePendingBundle: usePendingBundle, isInternal: false)
     }
 
-    // Capture and restore the bundle and both generations under nextBundleLock.
+    // Capture and restore under nextBundleLock. A selector may abandon its
+    // rollback while the reset owns the activation and reloads without the lock.
     struct ResetRollback {
         let state: CapgoUpdater.ResetState
         let active: UInt64
         let queued: UInt64
+        #if CAPGO_UPDATER_PREVIEW
+        let displaced: StagedPreviewSelection?
+        #endif
 
         init(_ plugin: CapacitorUpdaterPlugin) {
             state = plugin.implementation.captureResetState()
             active = plugin.activeBundleGeneration
             queued = plugin.queuedBundleGeneration
+            #if CAPGO_UPDATER_PREVIEW
+            displaced = plugin.stagedPreviewSelection
+            #endif
         }
     }
 
     func restoreFailedResetLocked(_ rollback: ResetRollback) {
         self.activeBundleGeneration = rollback.active
         self.restoreResetStateKeepingAppQueueUnderLock(rollback.state, stagedQueueGeneration: rollback.queued)
+        #if CAPGO_UPDATER_PREVIEW
+        self.restoreAbandonedPreviewSelectionLocked(rollback.displaced)
+        #endif
     }
 
     func performReset(toLastSuccessful: Bool, usePendingBundle: Bool, isInternal: Bool) -> Bool {
@@ -7569,7 +7583,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        #if CAPGO_UPDATER_PREVIEW
+        self.nextBundleLock.lock()
+        self.shakeMenuSettingGeneration &+= 1
         self.shakeMenuEnabled = enabled
+        self.nextBundleLock.unlock()
+        #else
+        self.shakeMenuEnabled = enabled
+        #endif
         self.syncShakeMenuGestureRecognizer()
         logger.info("Shake menu \(enabled ? "enabled" : "disabled") with \(self.shakeMenuGesture) gesture")
         call.resolve()
