@@ -53,12 +53,29 @@ echo "Resolved Maestro XCTest runner by bundle ID after ${SECONDS}s"
 # the actual driver concurrently, inside the existing startup process group.
 launch_runner() {
   python3 - "$device" "$bundle" "$port" <<'PYTHON'
+import http.client
 import os
 import signal
 import subprocess
 import sys
 
 device, bundle, port = sys.argv[1:]
+
+
+def driver_responded():
+    # Keep polling in this process while the host is busy launching XCTest.
+    # The shell still verifies the full response before attaching Maestro.
+    connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=1)
+    try:
+        connection.request("GET", "/status")
+        with connection.getresponse() as response:
+            return 200 <= response.status < 300
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
 client = subprocess.Popen(
     ["xcrun", "simctl", "launch", device, bundle],
     env={**os.environ, "SIMCTL_CHILD_PORT": port},
@@ -73,12 +90,7 @@ try:
             if not probing:
                 print("simctl launch pending, checking Maestro status", flush=True)
                 probing = True
-        probe = subprocess.run(
-            ["curl", "--noproxy", "*", "--silent", "--fail", "--max-time", "1",
-             f"http://127.0.0.1:{port}/status"],
-            stdout=subprocess.DEVNULL,
-        )
-        if probe.returncode == 0 and client.poll() is None:
+        if driver_responded() and client.poll() is None:
             print("Maestro responded before simctl launch returned", flush=True)
             client.kill()
             client.wait()

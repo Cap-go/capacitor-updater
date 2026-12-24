@@ -1,4 +1,6 @@
+import http.server
 import io
+import threading
 import os
 import zipfile
 import pathlib
@@ -139,7 +141,7 @@ case "$2" in
     test -f "$HOME/registered" || exit 8
     case "$LAUNCH" in
       unavailable)
-        until grep -Fq 'http://127.0.0.1:7001/status' "$HOME/calls"; do sleep 0.05; done
+        until [ -f "$HOME/probed" ]; do sleep 0.05; done
         exit 7 ;;
       blocked)
         (sleep 2; echo leaked-launch-child) &
@@ -164,7 +166,24 @@ esac''',
             tool = self.root / name
             tool.write_text('#!/bin/sh\n' + body + '\n')
             tool.chmod(0o755)
-        script = pathlib.Path(__file__).with_name('start-ios-smoke-driver.sh')
+        root = self.root
+
+        class Driver(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                (root / 'probed').write_text(self.path)
+                self.send_response_only(200 if (root / 'started').exists() else 503)
+                self.end_headers()
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Driver)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        source = pathlib.Path(__file__).with_name('start-ios-smoke-driver.sh')
+        script = root / source.name
+        script.write_text(source.read_text().replace('port=7001', f'port={port}'))
         calls = self.root / 'calls'
         prepared = self.root / 'prepared'
         prepared.mkdir()
@@ -179,9 +198,9 @@ esac''',
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
-            for marker in ('registered', 'denied', 'started'):
+            for marker in ('registered', 'denied', 'started', 'probed'):
                 (self.root / marker).unlink(missing_ok=True)
-            supervisor = script.with_name('ios-driver-timeout.sh')
+            supervisor = source.with_name('ios-driver-timeout.sh')
             command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=5000; run_ios_driver_startup 5 bash "$2" selected "$3" "$4"'
             result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
@@ -197,12 +216,12 @@ esac''',
             self.assertEqual(log.count(lookup), 2)
             self.assertFalse((self.root / "late-lookup").exists())
             self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
-            self.assertEqual(log.count('simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port=7001'),
+            self.assertEqual(log.count(f'simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port={port}'),
                              2 if launch == 'delayed' else 1)
             if launch == 'blocked':
                 self.assertIn('Maestro responded before simctl launch returned', result.stdout)
                 self.assertNotIn('leaked-launch-child', result.stdout)
-                self.assertGreaterEqual(log.count('http://127.0.0.1:7001/status'), 2)
+                self.assertEqual((root / 'probed').read_text(), '/status')
                 client_pid = int((self.root / 'client-pid').read_text())
                 with self.assertRaises(ProcessLookupError):
                     os.kill(client_pid, 0)
@@ -210,8 +229,8 @@ esac''',
             self.assertEqual(len(started.read_text().splitlines()) if started.exists() else 0, int(expected == 0))
             if launch == 'unavailable':
                 self.assertIn('simctl launch pending', result.stdout)
-            if expected == 0 or launch == 'unavailable':
-                self.assertIn('http://127.0.0.1:7001/status', log)
+                self.assertEqual((root / 'probed').read_text(), '/status')
+            self.assertEqual(log.count(f'http://127.0.0.1:{port}/status'), int(expected == 0))
 
     def run_shell(self, script, ending='pass'):
         return subprocess.run(
