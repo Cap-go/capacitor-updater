@@ -488,9 +488,14 @@ run_flow() {
   await_ios_bootstrap_driver || return 1
   local -a flow_env=("${IOS_MAESTRO_ENV[@]}")
   local flow_timeout
-  local paired=0
+  local paired=0 work_dir="" prepared_dir=""
   if [[ "$label" == edge-kill-download-recovery && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" == 0 ]]; then
     paired=1
+    # Match the ordinary launcher's working directory for relative paths.
+    work_dir="$IOS_MAESTRO_BIN_DIR"
+    prepared_dir="$CAPGO_MAESTRO_LIVE_DRIVER_DIR"
+    [[ "$work_dir" == /* ]] || work_dir="$PWD/$work_dir"
+    [[ "$prepared_dir" == /* ]] || prepared_dir="$PWD/$prepared_dir"
   fi
   if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
     flow_env+=("USE_XCODE_TEST_RUNNER=1")
@@ -521,7 +526,7 @@ run_flow() {
       # Keep the original overall budget, including driver install and JVM startup.
       CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" exec_ios_supervisor "$flow_timeout" recovery \
         "${flow_env[@]}" bash "$ROOT_DIR/scripts/maestro/ios-kill-recovery.sh" "$SIMULATOR_ID" \
-        "$IOS_MAESTRO_BIN_DIR" "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" "$flow_results_dir" "${recovery_env[@]}" 2>&1 | tee "$output_file"
+        "$work_dir" "$prepared_dir" "$flow_results_dir" "${recovery_env[@]}" 2>&1 | tee "$output_file"
     else
       run_with_timeout "$flow_timeout" "${flow_env[@]}" maestro test "${test_args[@]}" 2>&1 | tee "$output_file"
     fi

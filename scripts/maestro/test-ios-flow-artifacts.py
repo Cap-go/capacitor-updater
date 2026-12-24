@@ -542,10 +542,16 @@ run_ios_driver_startup() {
 }
 run_with_timeout() { echo "recovery $1"; }
 exec_ios_supervisor() {
-  [[ "$2" == recovery && "$*" == *"USE_XCODE_TEST_RUNNER=1 bash /fake/scripts/maestro/ios-kill-recovery.sh fake-device /private-bin /prepared"* ]] || return 9
+  local prefix=""
+  if [[ "$TEST_END" == kill-relative ]]; then prefix="$PWD"; fi
+  [[ "$2" == recovery && "$*" == *"USE_XCODE_TEST_RUNNER=1 bash /fake/scripts/maestro/ios-kill-recovery.sh fake-device $prefix/private-bin $prefix/prepared"* ]] || return 9
   echo "paired $1"
 }
 if [[ "$TEST_END" == kill* ]]; then
+  if [[ "$TEST_END" == kill-relative ]]; then
+    CAPGO_MAESTRO_LIVE_DRIVER_DIR=prepared
+    IOS_MAESTRO_BIN_DIR=private-bin
+  fi
   edge_case_app_scenario() { echo edge-deferred; }
   wait_for_edge_case_fault_hit() { echo stalled; }
   kill_example_app() { echo killed; }
@@ -561,6 +567,7 @@ echo "original $MAESTRO_TIMEOUT_SECONDS"
         interrupted = ['launch', 'stalled', 'killed', 'disconnect']
         for ending, status, expected in [('kill-fail', 1, interrupted),
                                          ('kill', 0, interrupted + ['fault none', 'paired 10']),
+                                         ('kill-relative', 0, interrupted + ['fault none', 'paired 10']),
                                          ('pass', 0, ['driver 10', 'launch', 'recovery 7',
                                                      'reset', 'driver 10', 'launch', 'recovery 7', 'original 10']),
                                          ('fail', 7, ['driver 10']), ('expire', 124, ['driver 10'])]:
