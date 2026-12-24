@@ -1,7 +1,9 @@
 name: Build source code and test it
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # New PR commits supersede each other. Keep reruns on the original key
+  # so even a rerun of an older workflow cannot cancel current validation.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'pull_request' && github.run_attempt == 1 && '-current' || '' }}
   cancel-in-progress: true
 
 on:
