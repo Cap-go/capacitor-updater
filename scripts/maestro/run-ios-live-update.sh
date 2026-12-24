@@ -833,9 +833,9 @@ run_edge_case_once() {
     recovery_timeout=$((recovery_timeout - (SECONDS - driver_start)))
     (( recovery_timeout > 0 )) || return 124
   fi
-  launch_example_app || return 1
-
+  # For a killed transfer Maestro starts the stopped app after attaching to XCTest.
   if [[ "$edge_case_id" != "edge-kill-download" ]]; then
+    launch_example_app || return 1
     wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
     assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
   fi

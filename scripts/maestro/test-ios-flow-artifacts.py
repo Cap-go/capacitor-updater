@@ -495,7 +495,7 @@ echo "original $MAESTRO_TIMEOUT_SECONDS"
 ''')
         interrupted = ['launch', 'stalled', 'killed', 'disconnect']
         for ending, status, expected in [('kill-fail', 1, interrupted),
-                                         ('kill', 0, interrupted + ['fault none', 'driver 10', 'launch', 'recovery 7']),
+                                         ('kill', 0, interrupted + ['fault none', 'driver 10', 'recovery 7']),
                                          ('pass', 0, ['driver 10', 'launch', 'recovery 7',
                                                      'reset', 'driver 10', 'launch', 'recovery 7', 'original 10']),
                                          ('fail', 7, ['driver 10']), ('expire', 124, ['driver 10'])]:

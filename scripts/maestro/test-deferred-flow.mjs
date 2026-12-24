@@ -72,7 +72,18 @@ const runner = await readFile(new URL('run-ios-live-update.sh', import.meta.url)
 assert.match(runner, /edge-case-recover-deferred\.yaml[^|]+"EDGE_CASE_ID=\$edge_case_id"/);
 const killRecovery = runner.split('if [[ "$edge_case_id" == "edge-kill-download" ]]; then')[1]?.split('  else')[0];
 assert.ok(killRecovery, 'The runner must handle kill-download before Maestro starts');
-assert.match(killRecovery, /downloads\.aborted >= 1.*bundle none.*launch_example_app/s);
+assert.match(killRecovery, /downloads\.aborted >= 1.*bundle none/s);
+const restart = recovery[0].runFlow;
+assert.equal(restart.when.true, '${EDGE_CASE_ID == "edge-kill-download"}');
+assert.deepEqual(restart.commands[0], { runScript: 'edge-case-mark-launch.js' });
+assert.deepEqual(restart.commands[1], { launchApp: { stopApp: false } });
+assert.equal(restart.commands[2].runScript.file, 'edge-case-wait-launch.js');
+assert.equal(restart.commands[2].runScript.env.WAIT_STAGE, 'queued');
+assert.equal(recovery[1].runFlow.env.SUMMARY_PATTERN, '${BUILTIN_PATTERN}');
+assert.equal(
+  recovery[1].runFlow.env.CAPGO_MAESTRO_SUMMARY_WAIT_MS,
+  '${EDGE_CASE_ID == "edge-kill-download" ? output.remainingSummaryMs : (CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000)}',
+);
 assert.equal(recovery[coldLaunch - 1]?.runScript, 'edge-case-mark-launch.js');
 assert.equal(recovery[coldLaunch + 2]?.runFlow?.env?.CAPGO_MAESTRO_SUMMARY_WAIT_MS, '${output.remainingSummaryMs}');
 assert.deepEqual(recovery[coldLaunch + 1]?.runScript, {
