@@ -473,6 +473,7 @@ private class HealthStatsCapgoUpdater: CapgoUpdater {
     }
 
     var sentStatsAppIdOverrides: [String?] = []
+    var rejectedVersions: [String?] = []
 
     @discardableResult
     override func sendStats(
@@ -487,6 +488,9 @@ private class HealthStatsCapgoUpdater: CapgoUpdater {
         lastStatsOldVersionName = oldVersionName
         lastStatsMetadata = nil
         sentStatsAppIdOverrides.append(appIdOverride)
+        if action == "version_below_native" {
+            rejectedVersions.append(versionName)
+        }
         return true
     }
 
@@ -8157,6 +8161,20 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.flushPendingVersionBelowNativeStat()
         XCTAssertEqual(updater.statCount("version_below_native"), 0)
     }
+
+    func testStartupFlushOmitsRejectedPreviewVersion() {
+        for buildChanged in [false, true] {
+            let updater = prepareActiveStartupPreview(version: "1.9.9")
+            XCTAssertTrue(plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
+                resetWhenUpdate: false, nativeBuildVersionChanged: buildChanged
+            ))
+            XCTAssertFalse(plugin.previewSessionEnabled)
+            updater.flushPendingVersionBelowNativeStat()
+            XCTAssertEqual(updater.rejectedVersions, [""])
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+            XCTAssertEqual(updater.rejectedVersions, ["", "1.9.9"])
+        }
+    }
     #endif
 
 }
@@ -8316,12 +8334,14 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     override func requireVersionNotBelowBuiltin(
         _ version: String,
         deferVersionBelowNativeStat: Bool = false,
-        deferredStatAppId: String? = nil
+        deferredStatAppId: String? = nil,
+        redactStatVersion: Bool = false
     ) throws {
         try super.requireVersionNotBelowBuiltin(
             version,
             deferVersionBelowNativeStat: deferVersionBelowNativeStat,
-            deferredStatAppId: deferredStatAppId
+            deferredStatAppId: deferredStatAppId,
+            redactStatVersion: redactStatVersion
         )
         onVersionValidated?()
     }

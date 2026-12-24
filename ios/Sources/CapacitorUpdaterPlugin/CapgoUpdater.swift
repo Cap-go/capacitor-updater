@@ -850,7 +850,8 @@ import UIKit
     func requireVersionNotBelowBuiltin(
         _ version: String,
         deferVersionBelowNativeStat: Bool = false,
-        deferredStatAppId: String? = nil
+        deferredStatAppId: String? = nil,
+        redactStatVersion: Bool = false
     ) throws {
         guard self.builtinMinimum else {
             recordVersionFloorRejection(nil)
@@ -867,15 +868,17 @@ import UIKit
             let message = "Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)"
             logger?.error(message)
             let statsAppId = deferredStatAppId ?? self.appId
+            // An explicit empty version keeps the rejection count without falling back to the current bundle.
+            let statVersion = redactStatVersion ? "" : version
             if self.canQueueStats() {
                 self.flushPendingVersionBelowNativeStat()
-                if self.sendVersionBelowNativeStatIfNeeded(version: version, message: message, appId: statsAppId) {
-                    self.removePendingVersionBelowNativeStat(version, appId: statsAppId)
+                if self.sendVersionBelowNativeStatIfNeeded(version: statVersion, message: message, appId: statsAppId) {
+                    self.removePendingVersionBelowNativeStat(statVersion, appId: statsAppId)
                 } else if deferVersionBelowNativeStat {
-                    self.appendPendingVersionBelowNativeStat(version, appId: statsAppId)
+                    self.appendPendingVersionBelowNativeStat(statVersion, appId: statsAppId)
                 }
             } else if deferVersionBelowNativeStat {
-                self.appendPendingVersionBelowNativeStat(version, appId: statsAppId)
+                self.appendPendingVersionBelowNativeStat(statVersion, appId: statsAppId)
             }
             throw NSError(
                 domain: "CapgoUpdater",

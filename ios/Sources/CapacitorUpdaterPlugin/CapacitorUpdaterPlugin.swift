@@ -1547,13 +1547,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // Check if app was recently installed/updated BEFORE cleanup updates the stored native build version.
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
         #if CAPGO_UPDATER_PREVIEW
-        let startupPreviewFloorDeferral = self.previewSessionEnabled
+        // Teardown can leave the preview selected or replace it with a live fallback.
+        let startupPreviewId = self.previewSessionEnabled ? self.implementation.getCurrentBundle().getId() : nil
         if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange(resetOnUpdate: resetWhenUpdate)
         }
         self.leavePreviewSessionForLaunchURLIfNeeded()
         #else
-        let startupPreviewFloorDeferral = false
+        let startupPreviewId: String? = nil
         #endif
 
         if !resetWhenUpdate {
@@ -1567,16 +1568,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if !currentBundle.isBuiltin() {
             do {
                 #if CAPGO_UPDATER_PREVIEW
-                let startupDeferredStatAppId = startupPreviewFloorDeferral
-                    ? self.deferredVersionFloorStatsAppId()
-                    : nil
+                let startupDeferredStatAppId = startupPreviewId == nil ? nil : self.deferredVersionFloorStatsAppId()
                 #else
                 let startupDeferredStatAppId: String? = nil
                 #endif
                 try self.implementation.requireVersionNotBelowBuiltin(
                     currentBundle.getVersionName(),
-                    deferVersionBelowNativeStat: startupPreviewFloorDeferral,
-                    deferredStatAppId: startupDeferredStatAppId
+                    deferVersionBelowNativeStat: startupPreviewId != nil,
+                    deferredStatAppId: startupDeferredStatAppId,
+                    redactStatVersion: currentBundle.getId() == startupPreviewId
                 )
             } catch {
                 self.logger.warn("Stored bundle is below the native version. Resetting startup bundle to builtin.")

@@ -746,13 +746,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
-     * {@code implementation.set(id)}, marking a preview selection when it succeeds during a preview
+     * Sets the bundle, marking a preview selection when it succeeds during a preview
      * session. Both under previewSelectionLock, so a preview exit finalizes either before the switch or
      * after it was marked, and a rejected set leaves the count unchanged.
      */
-    private boolean setMarkingPreviewSelection(final String id) {
+    private boolean setMarkingPreviewSelection(final String id) throws CapgoUpdater.VersionBelowNativeException {
         synchronized (this.previewSelectionLock) {
-            if (!this.implementation.set(id)) {
+            if (!this.implementation.setOrThrowBelowNative(id)) {
                 return false;
             }
             if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
@@ -4744,12 +4744,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         try {
             logger.info("Setting next active id " + id);
-            if (!this.implementation.setNextBundle(id)) {
+            if (!this.implementation.setNextBundleOrThrowBelowNative(id, false)) {
                 logger.error("Set next id failed. Bundle " + id + " does not exist.");
                 call.reject("Set next id failed. Bundle " + id + " does not exist.");
             } else {
                 call.resolve(InternalUtils.mapToJSObject(this.implementation.getBundleInfo(id).toJSONMap()));
             }
+        } catch (final CapgoUpdater.VersionBelowNativeException e) {
+            call.reject(e.getMessage(), "VERSION_BELOW_NATIVE");
         } catch (final Exception e) {
             logger.error("Could not set next id " + id + " " + e.getMessage());
             call.reject("Could not set next id: " + id, e);
@@ -4800,6 +4802,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.showPreviewSessionNoticeIfNeeded();
                     call.resolve();
                 }
+            } catch (final CapgoUpdater.VersionBelowNativeException e) {
+                call.reject(e.getMessage(), "VERSION_BELOW_NATIVE");
             } catch (final Exception e) {
                 logger.error("Could not set id " + id + " " + e.getMessage());
                 call.reject("Could not set id " + id, e);

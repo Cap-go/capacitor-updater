@@ -1463,11 +1463,18 @@ public class CapgoUpdater {
         logger.debug("builtinMinimum skipped: cannot parse bundle version '" + version + "' or native version '" + this.versionBuild + "'");
     }
 
+    static final class VersionBelowNativeException extends IOException {
+
+        VersionBelowNativeException(final String message) {
+            super(message);
+        }
+    }
+
     /**
      * builtinMinimum gate: a bundle may never roll the app below its native version. Skipped (debug log) when
      * either version string does not parse, so unversioned bundles keep working.
      */
-    void requireVersionNotBelowBuiltin(final String version) throws IOException {
+    void requireVersionNotBelowBuiltin(final String version) throws VersionBelowNativeException {
         if (!this.builtinMinimum) {
             return;
         }
@@ -1481,7 +1488,7 @@ public class CapgoUpdater {
             final String message = "Bundle version " + version + " is below native version " + this.versionBuild + " (builtinMinimum)";
             logger.error(message);
             this.sendStats("version_below_native", version);
-            throw new IOException(message);
+            throw new VersionBelowNativeException(message);
         }
     }
 
@@ -3709,6 +3716,14 @@ public class CapgoUpdater {
     }
 
     public Boolean set(final String id) {
+        try {
+            return this.setOrThrowBelowNative(id);
+        } catch (VersionBelowNativeException belowMinimum) {
+            return false;
+        }
+    }
+
+    boolean setOrThrowBelowNative(final String id) throws VersionBelowNativeException {
         synchronized (deleteLock) {
             final BundleInfo newBundle = this.getBundleInfo(id);
             if ((id != null && this.isBundleBeingDeleted(id)) || newBundle.isDeleting()) {
@@ -3718,9 +3733,7 @@ public class CapgoUpdater {
                 this.reset();
                 return true;
             }
-            if (this.discardNextBelowMinimum(newBundle)) {
-                return false;
-            }
+            this.requireMinimumAndDiscardRejectedNext(newBundle);
             final File bundle;
             try {
                 bundle = this.getBundleDirectory(id);
@@ -5697,11 +5710,24 @@ public class CapgoUpdater {
     }
 
     boolean discardNextBelowMinimum(final BundleInfo next) {
-        if (next == null || next.isBuiltin() || this.meetsBuiltinMinimum(next)) {
+        try {
+            this.requireMinimumAndDiscardRejectedNext(next);
             return false;
+        } catch (VersionBelowNativeException belowMinimum) {
+            return true;
         }
-        this.clearNextBundleIfMatches(next.getId());
-        return true;
+    }
+
+    private void requireMinimumAndDiscardRejectedNext(final BundleInfo next) throws VersionBelowNativeException {
+        if (next == null || next.isBuiltin()) {
+            return;
+        }
+        try {
+            this.requireVersionNotBelowBuiltin(next.getVersionName());
+        } catch (VersionBelowNativeException belowMinimum) {
+            this.clearNextBundleIfMatches(next.getId());
+            throw belowMinimum;
+        }
     }
 
     public boolean clearNextBundleIfCurrent() {
@@ -5767,6 +5793,14 @@ public class CapgoUpdater {
     }
 
     private boolean setNextBundle(final String next, final boolean onlyIfEmpty) {
+        try {
+            return this.setNextBundleOrThrowBelowNative(next, onlyIfEmpty);
+        } catch (VersionBelowNativeException belowMinimum) {
+            return false;
+        }
+    }
+
+    boolean setNextBundleOrThrowBelowNative(final String next, final boolean onlyIfEmpty) throws VersionBelowNativeException {
         BundleInfo bundleToNotify = null;
         synchronized (nextBundleLock) {
             if (onlyIfEmpty && this.getNextBundle() != null) {
@@ -5776,8 +5810,11 @@ public class CapgoUpdater {
                 this.editor.remove(NEXT_VERSION);
             } else {
                 final BundleInfo newBundle = this.getBundleInfo(next);
-                if (!newBundle.isBuiltin() && (!this.bundleExists(next) || !this.meetsBuiltinMinimum(newBundle))) {
-                    return false;
+                if (!newBundle.isBuiltin()) {
+                    if (!this.bundleExists(next)) {
+                        return false;
+                    }
+                    this.requireVersionNotBelowBuiltin(newBundle.getVersionName());
                 }
                 if (next.equals(this.getCurrentBundleId()) && BundleStatus.SUCCESS == newBundle.getStatus()) {
                     logger.info("Bundle " + next + " is already the current successful bundle. Skip next().");

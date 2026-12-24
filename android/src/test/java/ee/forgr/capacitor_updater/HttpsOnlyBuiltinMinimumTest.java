@@ -342,6 +342,68 @@ public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
     }
 
     @Test
+    public void publicSetReportsBelowNativeAndClearsRejectedQueue() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.setNextBundle(old.getId()));
+        updater.builtinMinimum = true;
+        CapacitorUpdaterPlugin plugin = activationPlugin(updater);
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(old.getId());
+        plugin.set(call);
+
+        assertTrue(updater.isUsingBuiltin());
+        assertNull(updater.getNextBundle());
+        verify(call).reject("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)", "VERSION_BELOW_NATIVE");
+        verify(call, never()).resolve();
+    }
+
+    @Test
+    public void publicNextReportsBelowNativeAndPreservesQueue() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "2.1.0").getId()));
+        updater.builtinMinimum = true;
+        CapacitorUpdaterPlugin plugin = activationPlugin(updater);
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(old.getId());
+        plugin.next(call);
+
+        assertTrue(updater.isUsingBuiltin());
+        assertEquals("queued0001", updater.getNextBundle().getId());
+        verify(call).reject("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)", "VERSION_BELOW_NATIVE");
+        verify(call, never()).resolve(any(com.getcapacitor.JSObject.class));
+    }
+
+    @Test
+    public void publicActivationKeepsMissingBundleErrors() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        CapacitorUpdaterPlugin plugin = activationPlugin(updater);
+        PluginCall set = mock(PluginCall.class);
+        PluginCall next = mock(PluginCall.class);
+        when(set.getString("id")).thenReturn("missing001");
+        when(next.getString("id")).thenReturn("missing001");
+        plugin.set(set);
+        plugin.next(next);
+        verify(set).reject("Update failed, id missing001 does not exist.");
+        verify(next).reject("Set next id failed. Bundle missing001 does not exist.");
+    }
+
+    private CapacitorUpdaterPlugin activationPlugin(StatsCapturingUpdater updater) {
+        CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            public Thread startNewThread(final Runnable function) {
+                function.run();
+                return Thread.currentThread();
+            }
+        };
+        plugin.setLoggerForTesting(mock(Logger.class));
+        plugin.implementation = updater;
+        return plugin;
+    }
+
+    @Test
     public void storedBundleBelowNativeRejectedBySet() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
