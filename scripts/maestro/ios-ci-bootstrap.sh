@@ -81,20 +81,21 @@ boot_simulator() {
       # Exercise the preference service with the setting this flow needs.
       # Listing all domains can stall while first-boot services populate them.
       xcrun simctl spawn "$1" defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
-      # A quick UI query does not exercise guest process startup. Measure
-      # that separately with a read-only command under the same boot deadline.
-      while true; do
+      # Host CPU can stay fully occupied even when the simulator responds.
+      # On hosted shards confirm both guest process and UI latency twice in
+      # succession under the same boot deadline. A slow probe resets the pair.
+      required=1
+      if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" == 0 ]]; then required=2; fi
+      responsive=0
+      while (( responsive < required )); do
         probe_start=$SECONDS
         xcrun simctl spawn "$1" defaults read com.apple.Accessibility ReduceMotionEnabled >/dev/null
         latency=$((SECONDS - probe_start))
         echo "[bootstrap] simulator process responded after ${SECONDS}s (read took ${latency}s)"
-        if (( latency < 3 )); then break; fi
-      done
-      echo "[bootstrap] checking UI appearance after ${SECONDS}s"
-      # A valid appearance can still take tens of seconds during first boot.
-      # Require a responsive sample before launching XCTest. Each slow sample
-      # is itself the polling interval and consumes the same boot deadline.
-      while true; do
+        if (( latency >= 3 )); then
+          responsive=0
+          continue
+        fi
         probe_start=$SECONDS
         appearance=$(xcrun simctl ui "$1" appearance)
         latency=$((SECONDS - probe_start))
@@ -103,34 +104,12 @@ boot_simulator() {
           *) echo "[bootstrap] invalid UI appearance: ${appearance:-empty}" >&2; exit 1 ;;
         esac
         echo "[bootstrap] simulator UI responded after ${SECONDS}s ($appearance, query took ${latency}s)"
-        if (( latency < 3 )); then break; fi
+        if (( latency >= 3 )); then
+          responsive=0
+        else
+          responsive=$((responsive + 1))
+        fi
       done
-      if [[ "${CAPGO_MAESTRO_IOS_KEEP_DAEMONS:-1}" == 0 ]]; then
-        # Short simctl probes can pass while first-boot workers saturate the host.
-        # Ignore the since-boot average. Require at least 5% idle in each of
-        # two live seconds before handing off to install and XCTest.
-        while true; do
-          samples=$(LC_ALL=C iostat -n 0 -w 1 -c 3)
-          count=0
-          minimum=100
-          while read -r user system idle rest; do
-            [[ "$user" =~ ^[0-9]+$ ]] || continue
-            count=$((count + 1))
-            if (( count == 1 )); then continue; fi
-            if ! [[ "$idle" =~ ^[0-9]{1,3}$ ]] || (( 10#$idle > 100 )); then
-              echo "[bootstrap] invalid iostat idle percentage" >&2
-              exit 1
-            fi
-            if (( 10#$idle < minimum )); then minimum=$((10#$idle)); fi
-          done <<< "$samples"
-          if (( count != 3 )); then
-            echo "[bootstrap] expected three iostat samples, got $count" >&2
-            exit 1
-          fi
-          echo "[bootstrap] minimum host CPU idle after ${SECONDS}s: $minimum%"
-          if (( minimum >= 5 )); then break; fi
-        done
-      fi
     fi
   ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$@"
 }

@@ -514,11 +514,8 @@ run_edge_case_once edge-direct-network-drop
     def test_boot_and_readiness_probes_share_one_deadline(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='shared-deadline')
 
-    def test_hosted_boot_waits_for_sustained_cpu_headroom(self):
-        self.run_bootstrap(prewarm=False, trim=True, boot_state='busy-host')
-
-    def test_hosted_boot_rejects_invalid_cpu_sample(self):
-        self.run_bootstrap(prewarm=False, trim=True, boot_state='bad-sample')
+    def test_hosted_boot_requires_consecutive_responsive_samples(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='second-slow')
 
     def test_single_flow_bootstrap_defers_driver_until_test(self):
         self.run_bootstrap(prewarm=False)
@@ -548,6 +545,9 @@ case "$BOOT_STATE:$2" in
       touch "$HOME/sampled"
       sleep 3.1
     fi ;;
+  second-slow:ui)
+    if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 2 ]; then sleep 3.1; fi
+    echo light ;;
   slow-ui:ui)
     if [ ! -f "$HOME/sampled" ]; then
       touch "$HOME/sampled"
@@ -571,20 +571,8 @@ fi
 """)
         iostat = tools / 'iostat'
         iostat.write_text("""#!/bin/sh
-[ "$*" = "-n 0 -w 1 -c 3" ] || exit 17
 echo iostat >> "$HOME/calls"
-echo "cpu load average"
-echo "us sy id 1m 5m 15m"
-echo "10 5 85 300 200 100"
-if [ "$BOOT_STATE" = busy-host ] && [ ! -f "$HOME/busy" ]; then
-  touch "$HOME/busy"
-  echo "80 20 0 300 200 100"
-elif [ "$BOOT_STATE" = bad-sample ]; then
-  echo "invalid"
-else
-  echo "70 20 10 300 200 100"
-fi
-echo "75 20 5 300 200 100"
+exit 17
 """)
         iostat.chmod(0o755)
         sysctl = tools / 'sysctl'
@@ -623,7 +611,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         for command in ('start', 'maestro-ready', 'wait'):
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
-            if command == 'wait' and boot_state in ('bad-sample', 'ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline'):
+            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text().splitlines()
@@ -659,21 +647,21 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         if prewarm:
             self.assertNotIn(probe, calls)
         else:
-            self.assertEqual(calls.count(probe), 2 if boot_state == 'slow-ui' else 1)
             read = f'simctl spawn {simulator} defaults read com.apple.Accessibility ReduceMotionEnabled'
-            self.assertEqual(calls.count(read), 2 if boot_state == 'slow-spawn' else 1)
-            self.assertLess(calls.rindex(read), calls.index(probe))
+            samples = 2 if trim else 1
+            if boot_state == 'second-slow':
+                samples = 4
+            elif boot_state == 'slow-ui':
+                samples += 1
+            expected = ([read] if boot_state == 'slow-spawn' else []) + [read, probe] * samples
+            self.assertEqual([line for line in calls.splitlines() if line in (read, probe)], expected)
+            self.assertNotIn('iostat', calls)
             preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
             self.assertNotIn('defaults domains', calls)
             self.assertEqual(calls.count(preferences), 1)
             self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
             self.assertLess(calls.index(preferences), calls.index(probe))
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
-        if trim and not prewarm:
-            self.assertEqual(calls.count('iostat'), 2 if boot_state == 'busy-host' else 1)
-            self.assertLess(calls.rindex(probe), calls.index('iostat'))
-        else:
-            self.assertNotIn('iostat', calls)
         if trim:
             boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]
             self.assertTrue(boot.startswith(f'simctl boot {simulator} '))
