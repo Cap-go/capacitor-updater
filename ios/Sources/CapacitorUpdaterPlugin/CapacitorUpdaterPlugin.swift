@@ -4306,11 +4306,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     _ = self.implementation.setNextBundle(next: Optional<String>.none)
                 }
                 self.nextBundleLock.unlock()
-                if pending.isBuiltin() {
-                    self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
-                } else {
+                if !pending.isBuiltin() {
                     self.implementation.finalizePendingReload(bundle: pending, previousBundleName: previousBundleName)
                 }
+                self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
                 return true
             }
             self.nextBundleLock.lock()

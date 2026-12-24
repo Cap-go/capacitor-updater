@@ -1827,6 +1827,29 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(plugin.events.filter { $0 == "updateAvailable" }.count, 1)
     }
 
+    func testPendingOTAResetReportsOnlyCompletedTransitions() {
+        for (isInternal, succeeds) in [(false, true), (true, true), (false, false)] {
+            let resetPlugin = ResetReloadLifecyclePlugin()
+            let tracker = LifecycleCapgoUpdater()
+            tracker.setLogger(Logger(withTag: "UpdateLifecycleTests", options: Logger.Options(level: .silent)))
+            resetPlugin.implementation = tracker
+            let queued = pendingBundle()
+            tracker.storedBundles[queued.getId()] = queued
+            tracker.nextBundleValue = queued
+            resetPlugin.reloadResult = succeeds
+            resetPlugin.duringReload = {
+                XCTAssertEqual(tracker.statCount("set"), 0)
+                XCTAssertEqual(tracker.statCount("reset"), 0)
+            }
+            let result = resetPlugin.performReset(
+                toLastSuccessful: false, usePendingBundle: true, isInternal: isInternal
+            )
+            XCTAssertEqual(result, succeeds)
+            XCTAssertEqual(tracker.statCount("set"), succeeds ? 1 : 0)
+            XCTAssertEqual(tracker.statCount("reset"), succeeds && !isInternal ? 1 : 0)
+        }
+    }
+
     func testResetToPendingQueuedSuccessBundleMarksPendingForRevert() {
         let resetPlugin = ResetReloadLifecyclePlugin()
         let resetUpdater = LifecycleCapgoUpdater()
