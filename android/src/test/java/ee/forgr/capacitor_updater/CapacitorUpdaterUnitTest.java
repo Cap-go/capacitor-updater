@@ -14948,7 +14948,8 @@ public class CapacitorUpdaterUnitTest {
             final DirectUpdateDispatchPlugin plugin = new DirectUpdateDispatchPlugin();
             final Logger logger = mock(Logger.class);
             plugin.setLoggerForTesting(logger);
-            final boolean supported = ShakeMenuFactory.isSupported();
+            final boolean supported = CapacitorUpdaterUnitTest.class.getResource("ShakeMenu.class") != null;
+            assertEquals(supported, ShakeMenuFactory.isSupported());
             for (boolean enabled : new boolean[] { true, false }) {
                 final PluginCall setter = mock(PluginCall.class);
                 when(setter.getBoolean("enabled")).thenReturn(enabled);
@@ -14964,6 +14965,11 @@ public class CapacitorUpdaterUnitTest {
                 verify(status).resolve(result.capture());
                 assertEquals(supported && enabled, result.getValue().getBoolean("enabled"));
                 assertEquals("shake", result.getValue().getString("gesture"));
+
+                final PluginCall selector = mock(PluginCall.class);
+                plugin.isShakeChannelSelectorEnabled(selector);
+                verify(selector).resolve(result.capture());
+                assertEquals(supported && enabled, result.getValue().getBoolean("enabled"));
             }
             verify(logger, times(supported ? 0 : 6)).warn(contains("keepShakeMenu"));
 

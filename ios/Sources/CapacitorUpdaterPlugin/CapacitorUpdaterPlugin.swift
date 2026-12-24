@@ -113,10 +113,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let autoUpdateModeLaunch = "onLaunch"
     static let autoUpdateModeAlways = "always"
     static let autoUpdateModeOnlyDownload = "onlyDownload"
-    #if CAPGO_UPDATER_SHAKE_MENU
     static let shakeMenuGestureShake = "shake"
     static let shakeMenuGestureThreeFingerPinch = "threeFingerPinch"
-    #endif
     #if CAPGO_UPDATER_PREVIEW
     static let previewLoaderTimeoutMs = 60000
     #endif
@@ -328,8 +326,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         get { false }
         set { /* Disabled at build time. */ }
     }
+    private var configuredShakeMenuGesture = CapacitorUpdaterPlugin.shakeMenuGestureShake
     public var shakeMenuGesture: String {
-        get { "shake" }
+        get { configuredShakeMenuGesture }
         set { /* Disabled at build time. */ }
     }
     #endif
@@ -454,11 +453,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         implementation.builtinMinimum = getConfig().getBoolean("builtinMinimum", false)
         resetWhenUpdate = getConfig().getBoolean("resetWhenUpdate", true)
         implementation.preserveSavedPreviews = !resetWhenUpdate
-        #if CAPGO_UPDATER_SHAKE_MENU
-        shakeMenuEnabled = getConfig().getBoolean("shakeMenu", false)
-        shakeChannelSelectorEnabled = getConfig().getBoolean("allowShakeChannelSelector", false)
-        shakeMenuGesture = Self.normalizedShakeMenuGesture(getConfig().getString("shakeMenuGesture", Self.shakeMenuGestureShake))
-        #endif
+        configureShakeMenu(getConfig())
         #if CAPGO_UPDATER_PREVIEW
         let storedPreviewSessionEnabled = UserDefaults.standard.bool(forKey: previewSessionDefaultsKey)
         let shouldClearPreviewSessionBecauseDisabled = !allowPreview && storedPreviewSessionEnabled
@@ -4023,7 +4018,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    #if CAPGO_UPDATER_SHAKE_MENU
+    func configureShakeMenu(_ config: PluginConfig) {
+        let gesture = Self.normalizedShakeMenuGesture(config.getString("shakeMenuGesture"))
+        #if CAPGO_UPDATER_SHAKE_MENU
+        shakeMenuEnabled = config.getBoolean("shakeMenu", false)
+        shakeChannelSelectorEnabled = config.getBoolean("allowShakeChannelSelector", false)
+        shakeMenuGesture = gesture
+        #else
+        configuredShakeMenuGesture = gesture
+        #endif
+    }
+
     static func normalizedShakeMenuGesture(_ value: String?) -> String {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return shakeMenuGestureShake
@@ -4035,6 +4040,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return shakeMenuGestureShake
     }
 
+    #if CAPGO_UPDATER_SHAKE_MENU
     static func isSupportedShakeMenuGesture(_ value: String?) -> Bool {
         guard let value else {
             return true
