@@ -4334,7 +4334,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func createLoaderOverlay(
         backgroundColor: UIColor,
         isUserInteractionEnabled: Bool,
-        indicatorColor: UIColor?
+        indicatorColor: UIColor
     ) -> (container: UIView, indicator: UIActivityIndicatorView) {
         let container = UIView()
         container.translatesAutoresizingMaskIntoConstraints = false
@@ -4344,9 +4344,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let indicator = UIActivityIndicatorView(style: .large)
         indicator.translatesAutoresizingMaskIntoConstraints = false
         indicator.hidesWhenStopped = false
-        if let indicatorColor = indicatorColor {
-            indicator.color = indicatorColor
-        }
+        indicator.color = indicatorColor
         indicator.startAnimating()
 
         return (container, indicator)
