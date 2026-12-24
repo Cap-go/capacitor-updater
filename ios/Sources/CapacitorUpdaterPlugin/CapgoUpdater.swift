@@ -3809,8 +3809,13 @@ import UIKit
 
         self.setCurrentBundle(bundle: currentBundlePath)
         UserDefaults.standard.set(fallbackBundleId, forKey: self.FALLBACK_VERSION)
+        self.restoreNextBundleId(state.nextBundleId)
+    }
+
+    /// Restore a queue snapshot without replaying setNext events or changing bundle status.
+    func restoreNextBundleId(_ nextBundleId: String?) {
         nextBundleLock.lock()
-        if let nextBundleId = state.nextBundleId, !nextBundleId.isEmpty {
+        if let nextBundleId, !nextBundleId.isEmpty {
             UserDefaults.standard.set(nextBundleId, forKey: self.NEXT_VERSION)
         } else {
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)

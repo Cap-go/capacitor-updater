@@ -448,7 +448,19 @@ extension CapacitorUpdaterPlugin {
         fileprivate var abandonedRollback: PreviewSelectionRollbackState?
     }
 
+    // Protected by nextBundleLock. A selection that displaces an exit may finish
+    // either before the exit returns (give ownership back) or after (undo both).
+    final class StagedPreviewExit {
+        let generation: UInt64
+        var abandoned: ResetRollback?
+
+        init(generation: UInt64) {
+            self.generation = generation
+        }
+    }
+
     fileprivate struct PreviewSelectionRollbackState {
+        var displacedExit: StagedPreviewExit?
         let previewSessionWasActive: Bool
         let resetState: CapgoUpdater.ResetState
         let stagedQueueGeneration: UInt64
@@ -537,6 +549,9 @@ extension CapacitorUpdaterPlugin {
             previewTargetBundleId: id,
             previewTargetBundlePreviousStatus: targetStatus
         )
+        if let exit = self.stagedPreviewExit, exit.generation == rollback.previousActiveGeneration {
+            rollback.displacedExit = exit
+        }
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
         guard self.implementation.stageBundleActivation(id: id) else {
             return nil
@@ -625,12 +640,13 @@ extension CapacitorUpdaterPlugin {
                 stagedActiveGeneration: rollback.stagedActiveGeneration
             )
         }
+        let exit = rollback.displacedExit?.abandoned
         self.restoreResetStateKeepingAppQueueUnderLock(
-            rollback.resetState,
-            stagedQueueGeneration: rollback.stagedQueueGeneration,
+            exit?.state ?? rollback.resetState,
+            stagedQueueGeneration: exit?.queued ?? rollback.stagedQueueGeneration,
             stagedActiveGeneration: rollback.stagedActiveGeneration
         )
-        self.activeBundleGeneration = rollback.previousActiveGeneration
+        self.activeBundleGeneration = exit?.active ?? rollback.previousActiveGeneration
         self.restorePreviewMetadataDefaults(
             appId: rollback.previewAppId,
             payloadUrl: rollback.previewPayloadUrl,
@@ -1040,7 +1056,7 @@ extension CapacitorUpdaterPlugin {
                 }
                 let wasActive = self.previewSessionEnabled && self.implementation.getCurrentBundleId() == id
                 if wasActive {
-                    guard self.trackActiveBundleChange({ self.implementation.set(id: next.getId()) }) else {
+                    guard self.trackManualActivation({ self.implementation.set(id: next.getId()) }) else {
                         throw self.makePreviewError("Downloaded preview bundle cannot be applied")
                     }
                 }
@@ -1154,27 +1170,25 @@ extension CapacitorUpdaterPlugin {
             if incoming { self.clearIncomingPreviewTransition() }
             return false
         }
-        let previousState = self.implementation.captureResetState()
+        let rollback = ResetRollback(self)
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
-        let previousActiveGeneration = self.activeBundleGeneration
-        let displaced = self.stagedPreviewSelection
         guard self.stagePreviewFallbackLocked(fallback) else {
             self.nextBundleLock.unlock()
             if incoming { self.clearIncomingPreviewTransition() }
             return false
         }
-        let staged = self.captureBundleGenerationsForPreviewRollbackUnderNextBundleLock()
+        let exit = StagedPreviewExit(generation: self.activeBundleGeneration)
+        self.stagedPreviewExit = exit
         self.nextBundleLock.unlock()
 
         let reloaded = self.reloadWithoutWaitingForAppReady()
         self.nextBundleLock.lock()
-        guard self.activeBundleGeneration == staged.active else {
+        guard self.finishPreviewExitLocked(exit, rollback: rollback) else {
             self.nextBundleLock.unlock()
             return false
         }
         if !reloaded {
-            self.activeBundleGeneration = previousActiveGeneration
-            self.restoreFailedExitLocked(previousState, queued: staged.queued, displaced: displaced)
+            self.restoreFailedResetLocked(rollback)
             self.nextBundleLock.unlock()
             self.restoreLiveBundleStateAfterFailedReload()
             if incoming { self.clearIncomingPreviewTransition() }
@@ -1185,7 +1199,7 @@ extension CapacitorUpdaterPlugin {
         }
         if endSession {
             let current = self.captureBundleGenerationsForPreviewRollbackUnderNextBundleLock()
-            self.endPreviewSession(keepPreviewGuard: true, restoreQueue: current.queued == staged.queued)
+            self.endPreviewSession(keepPreviewGuard: true, restoreQueue: current.queued == rollback.queued)
         }
         self.nextBundleLock.unlock()
         if incoming {
@@ -1196,14 +1210,20 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
+    private func finishPreviewExitLocked(_ exit: StagedPreviewExit, rollback: ResetRollback) -> Bool {
+        if self.stagedPreviewExit === exit { self.stagedPreviewExit = nil }
+        guard self.activeBundleGeneration == exit.generation else {
+            exit.abandoned = rollback
+            return false
+        }
+        return true
+    }
+
     // Called under nextBundleLock after returning ownership to the displaced generation.
     // A switch still running will finish its own rollback or finalization.
-    private func restoreFailedExitLocked(
-        _ previousState: CapgoUpdater.ResetState, queued: UInt64, displaced: StagedPreviewSelection?
-    ) {
+    func restoreAbandonedPreviewSelectionLocked(_ displaced: StagedPreviewSelection?) {
         guard let rollback = displaced?.abandonedRollback,
               rollback.stagedActiveGeneration == self.activeBundleGeneration else {
-            self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: queued)
             return
         }
         self.defaultChannelStateLock.lock()
@@ -1596,7 +1616,7 @@ extension CapacitorUpdaterPlugin {
                 manifestEntries: payload.manifest
             )
 
-            guard self.trackActiveBundleChange({ self.implementation.set(id: next.getId()) }) else {
+            guard self.trackManualActivation({ self.implementation.set(id: next.getId()) }) else {
                 throw makePreviewError("Downloaded preview bundle cannot be applied")
             }
 

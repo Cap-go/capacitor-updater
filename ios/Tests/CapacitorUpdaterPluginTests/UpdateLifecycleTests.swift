@@ -2,7 +2,7 @@ import XCTest
 @testable import CapacitorUpdaterPlugin
 import Capacitor
 
-private final class LifecycleCapgoUpdater: CapgoUpdater {
+private class LifecycleCapgoUpdater: CapgoUpdater {
     var currentBundleValue = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
     var nextBundleValue: BundleInfo?
     var downloadedBundleValue: BundleInfo?
@@ -293,6 +293,16 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     override func sendStats(action: String, versionName: String?, oldVersionName: String?, metadata: [String: String], onSent: @escaping () -> Void) -> Bool {
         record(action)
         return true
+    }
+}
+
+private final class FallbackRecoveryUpdater: LifecycleCapgoUpdater {
+    override func restoreNextBundleId(_ id: String?) {
+        nextBundleValue = id.flatMap { storedBundles[$0] }
+    }
+
+    override func getFallbackBundle() -> BundleInfo {
+        getBundleInfo(id: "fallback")
     }
 }
 
@@ -860,6 +870,162 @@ final class UpdateLifecycleTests: XCTestCase {
 
     func testPreviewResetWinsBeforeFailedSelectionReload() {
         assertPreviewResetWinsDuringSelection(reload: false)
+    }
+
+    func testInternalFallbackFailureKeepsNextDuringBuiltinRecovery() throws {
+        updater = FallbackRecoveryUpdater()
+        updater.setLogger(Logger(withTag: "UpdateLifecycleTests", options: Logger.Options(level: .silent)))
+        plugin = ResetReloadLifecyclePlugin()
+        plugin.implementation = updater
+        updater.storedBundles[BundleInfo.ID_BUILTIN] = BundleInfo(
+            id: BundleInfo.ID_BUILTIN, version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: ""
+        )
+        let fallback = BundleInfo(id: "fallback", version: "1.5.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
+        updater.storedBundles[fallback.getId()] = fallback
+        let queued = pendingBundle()
+        updater.storedBundles[queued.getId()] = queued
+        updater.downloadedBundleValue = queued
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "queue", methodName: "next", options: ["id": queued.getId()],
+            success: { _, _ in }, error: { _ in XCTFail("next failed") }
+        ))
+        var loads: [String] = []
+        plugin.duringReload = { [weak self] in
+            guard let self else { return }
+            loads.append(updater.currentBundleValue.getId())
+            if loads.count == 1 {
+                plugin.next(call)
+                plugin.reloadResult = false
+            } else {
+                XCTAssertEqual(updater.getNextBundle()?.getId(), queued.getId())
+                plugin.reloadResult = true
+            }
+        }
+        XCTAssertTrue(plugin.performReset(toLastSuccessful: true, usePendingBundle: false, isInternal: true))
+        XCTAssertEqual(loads, [fallback.getId(), BundleInfo.ID_BUILTIN])
+        XCTAssertTrue(updater.currentBundleValue.isBuiltin())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), queued.getId())
+        XCTAssertEqual(updater.statCount("reset"), 0)
+    }
+
+    private func prepareOverlappingPreview() -> String {
+        let id = preparePreviewRace()
+        updater.storedBundles[updater.currentBundleValue.getId()] = updater.currentBundleValue
+        updater.appId = "original.app"
+        let defaults = UserDefaults.standard
+        defaults.set("Original", forKey: plugin.previewNameDefaultsKey)
+        defaults.set("original.app", forKey: plugin.previewAppIdDefaultsKey)
+        defaults.set([id: ["name": "Saved", "appId": "saved.app"]], forKey: plugin.previewSessionsDefaultsKey)
+        return id
+    }
+
+    private func assertOriginalPreviewRestored(_ id: String) {
+        XCTAssertEqual(updater.currentBundleValue.getId(), "current-id")
+        XCTAssertEqual(updater.appId, "original.app")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: plugin.previewNameDefaultsKey), "Original")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: plugin.previewAppIdDefaultsKey), "original.app")
+        XCTAssertEqual(updater.storedBundles[id]?.getStatus(), BundleStatus.SUCCESS.storedValue)
+        XCTAssertTrue(plugin.previewSessionEnabled)
+        XCTAssertTrue(updater.previewSession)
+        XCTAssertEqual(plugin.captureActiveBundleGenerationForPreviewRollback(), 0)
+        XCTAssertEqual(updater.finalizeBundleActivationCalls, 0)
+        XCTAssertEqual(updater.statCount("reset"), 0)
+    }
+
+    func testFailedMenuSelectionAfterFailedExitRestoresOriginalPreview() throws {
+        try assertFailedSelectionAfterFailedExit(fromJS: false)
+    }
+
+    func testFailedJSSelectionAfterFailedExitRestoresOriginalPreview() throws {
+        try assertFailedSelectionAfterFailedExit(fromJS: true)
+    }
+
+    private func assertFailedSelectionAfterFailedExit(fromJS: Bool) throws {
+        let id = prepareOverlappingPreview()
+        let staged = expectation(description: "selection staged over fallback")
+        let exited = expectation(description: "exit returned while selection owns activation")
+        let rejected = expectation(description: "selection rejected")
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "switch", methodName: "setPreview", options: ["id": id],
+            success: { _, _ in XCTFail("selection succeeded") }, error: { _ in rejected.fulfill() }
+        ))
+        plugin.reloadResult = false
+        plugin.duringReload = { [weak self] in
+            guard let self else { return }
+            if updater.currentBundleValue.isBuiltin() {
+                if fromJS {
+                    plugin.setPreview(call)
+                } else {
+                    DispatchQueue.global().async { [plugin] in
+                        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: id))
+                        rejected.fulfill()
+                    }
+                }
+                self.wait(for: [staged], timeout: 5)
+            } else {
+                XCTAssertEqual(updater.currentBundleValue.getId(), id)
+                staged.fulfill()
+                XCTAssertEqual(XCTWaiter.wait(for: [exited], timeout: 5), .completed)
+            }
+        }
+        XCTAssertFalse(plugin.leavePreviewSessionFromShakeMenu())
+        exited.fulfill()
+        wait(for: [rejected], timeout: 5)
+        assertOriginalPreviewRestored(id)
+    }
+
+    func testFailedPendingResetUndoesSupersededPreviewSelection() {
+        assertFailedResetUndoesSupersededPreviewSelection(usePending: true)
+    }
+
+    func testFailedLiveResetUndoesSupersededPreviewSelection() {
+        assertFailedResetUndoesSupersededPreviewSelection(usePending: false)
+    }
+
+    private func assertFailedResetUndoesSupersededPreviewSelection(usePending: Bool) {
+        let id = prepareOverlappingPreview()
+        let queued = BundleInfo(id: "queued", version: "3.0.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
+        updater.storedBundles[queued.getId()] = queued
+        updater.nextBundleValue = queued
+        let staged = expectation(description: "reset staged")
+        let rejected = expectation(description: "selection lost ownership")
+        let finished = expectation(description: "reset failed")
+        plugin.duringReload = { [weak self] in
+            guard let self else { return }
+            if updater.currentBundleValue.getId() == id {
+                DispatchQueue.global().async { [plugin] in
+                    XCTAssertFalse(plugin._reset(toLastSuccessful: false, usePendingBundle: usePending))
+                    finished.fulfill()
+                }
+                self.wait(for: [staged], timeout: 5)
+            } else {
+                XCTAssertEqual(updater.currentBundleValue.getId(), usePending ? queued.getId() : BundleInfo.ID_BUILTIN)
+                staged.fulfill()
+                XCTAssertEqual(XCTWaiter.wait(for: [rejected], timeout: 5), .completed)
+                plugin.reloadResult = false
+            }
+        }
+        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: id))
+        rejected.fulfill()
+        wait(for: [finished], timeout: 5)
+        assertOriginalPreviewRestored(id)
+        XCTAssertEqual(updater.getNextBundle()?.getId(), queued.getId())
+        XCTAssertEqual(updater.storedBundles[queued.getId()]?.getStatus(), BundleStatus.SUCCESS.storedValue)
+    }
+
+    func testSameIDPreviewRefreshOwnsActivation() {
+        let id = preparePreviewRace()
+        updater.downloadedBundleValue = BundleInfo(id: id, version: "3.0.0", status: .SUCCESS, downloaded: Date(), checksum: "abc")
+        plugin.duringReload = { [weak self] in
+            guard let self else { return }
+            plugin.duringReload = nil
+            UserDefaults.standard.set("https://example.com/preview", forKey: plugin.previewPayloadUrlDefaultsKey)
+            XCTAssertTrue(plugin.reloadPreviewSessionFromShakeMenu())
+            plugin.reloadResult = false
+        }
+        XCTAssertFalse(plugin.setPreviewFromShakeMenu(id: id))
+        XCTAssertEqual(updater.currentBundleValue.getId(), id)
+        XCTAssertEqual(plugin.captureActiveBundleGenerationForPreviewRollback(), 2)
     }
 
     func testFailedSwitchDuringFailedExitRestoresOriginalPreview() {
@@ -1780,6 +1946,27 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.backgroundDownload()
         XCTAssertNil(plugin.beforeBackgroundQueueCommitForTesting)
         XCTAssertEqual(updater.nextBundleValue?.getId(), noOffer ? nil : handoff.getId())
+    }
+
+    func testMalformedPublicTriggerRecoversTimedOutHandoffOnly() {
+        let handoff = pendingBundle()
+        updater.storedBundles[handoff.getId()] = handoff
+        updater.downloadedBundleValue = handoff
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        plugin.setUpdateUrlForTesting("http://invalid host with spaces")
+        plugin.supersedeInFlightBackgroundCheckGenerationForTesting()
+        plugin.simulateDownloadInProgressForTesting()
+        plugin.seedPendingVerifiedBundleHandoffForTesting(bundle: handoff, generation: 0)
+        XCTAssertEqual(plugin.triggerBackgroundUpdateCheck(), "unavailable")
+        XCTAssertEqual(plugin.pendingVerifiedBundleHandoffGenerationForTesting(), 0)
+        XCTAssertNil(updater.getNextBundle())
+        plugin.simulateTimedOutDownloadInProgressForTesting()
+        XCTAssertEqual(plugin.triggerBackgroundUpdateCheck(), "unavailable")
+        XCTAssertEqual(updater.getLatestCalls, 0)
+        XCTAssertEqual(plugin.captureBackgroundCheckGenerationForTesting(), 2)
+        XCTAssertEqual(updater.getNextBundle()?.getId(), handoff.getId())
+        XCTAssertNil(plugin.pendingVerifiedBundleHandoffGenerationForTesting())
+        XCTAssertEqual(plugin.events.filter { $0 == "updateAvailable" }.count, 1)
     }
 
     func testHandoffSupersededBeforeEventDelivery() {

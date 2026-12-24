@@ -327,6 +327,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     var shakeMenuSettingGeneration: UInt64 = 0
     // Protected by nextBundleLock. An overlapping exit retains the selection it displaced.
     var stagedPreviewSelection: StagedPreviewSelection?
+    var stagedPreviewExit: StagedPreviewExit?
     private var previewSelectionInProgress = false
     private let previewSelectionLock = NSLock()
     #endif
@@ -3826,20 +3827,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return result
     }
 
+    /// Even a same-ID manual activation supersedes an unfinished reload.
+    func trackManualActivation(_ activate: () -> Bool) -> Bool {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        guard activate() else { return false }
+        self.activeBundleGeneration &+= 1
+        return true
+    }
+
     @objc func set(_ call: CAPPluginCall) {
         guard let id = call.getString("id") else {
             logger.error("Set called without id")
             call.reject("Set called without id")
             return
         }
-        self.nextBundleLock.lock()
-        let res = self.implementation.set(id: id)
-        if res {
-            // Even setting the current ID stages a fresh activation and reload.
-            self.activeBundleGeneration &+= 1
+        let res = self.trackManualActivation {
+            guard self.implementation.set(id: id) else { return false }
             self.implementation.clearNextBundleIfCurrent()
+            return true
         }
-        self.nextBundleLock.unlock()
         logger.info("Set active bundle: \(id)")
         if !res {
             let bundle = self.implementation.getBundleInfo(id: id)
@@ -4053,7 +4060,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     public func triggerBackgroundUpdateCheck() -> String {
         guard !self.updateUrl.isEmpty, URL(string: self.updateUrl) != nil else {
-            logger.error("Error no url or wrong format")
+            // Let admission retire a timed-out owner, but never start work for this trigger.
+            _ = self.backgroundDownload(updateURL: nil)
             return "unavailable"
         }
         // The TS contract only knows queued / already_running / unavailable.
@@ -4253,6 +4261,34 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.performReset(toLastSuccessful: toLastSuccessful, usePendingBundle: usePendingBundle, isInternal: false)
     }
 
+    // Capture and restore under nextBundleLock. A selector may abandon its
+    // rollback while the reset owns the activation and reloads without the lock.
+    struct ResetRollback {
+        let state: CapgoUpdater.ResetState
+        let active: UInt64
+        let queued: UInt64
+        #if CAPGO_UPDATER_PREVIEW
+        let displaced: StagedPreviewSelection?
+        #endif
+
+        init(_ plugin: CapacitorUpdaterPlugin) {
+            state = plugin.implementation.captureResetState()
+            active = plugin.activeBundleGeneration
+            queued = plugin.queuedBundleGeneration
+            #if CAPGO_UPDATER_PREVIEW
+            displaced = plugin.stagedPreviewSelection
+            #endif
+        }
+    }
+
+    func restoreFailedResetLocked(_ rollback: ResetRollback) {
+        self.activeBundleGeneration = rollback.active
+        self.restoreResetStateKeepingAppQueueUnderLock(rollback.state, stagedQueueGeneration: rollback.queued)
+        #if CAPGO_UPDATER_PREVIEW
+        self.restoreAbandonedPreviewSelectionLocked(rollback.displaced)
+        #endif
+    }
+
     func performReset(toLastSuccessful: Bool, usePendingBundle: Bool, isInternal: Bool) -> Bool {
         guard self.canPerformResetTransition() else { return false }
 
@@ -4277,7 +4313,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return false
             }
             let pendingPriorStatus = pending.getStatus()
-            let previousState = self.implementation.captureResetState()
+            let rollback = ResetRollback(self)
             let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
             self.implementation.prepareResetStateForTransition()
             logger.info("Resetting to pending bundle: \(pending.toString())")
@@ -4287,14 +4323,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 didApplyPendingBundle = self.implementation.stageBundleActivation(id: pending.getId())
             }
-            if didApplyPendingBundle {
-                self.activeBundleGeneration &+= 1
+            guard didApplyPendingBundle else {
+                self.restoreFailedResetLocked(rollback)
+                self.nextBundleLock.unlock()
+                return false
             }
+            self.activeBundleGeneration &+= 1
             let stagedActiveGeneration = self.activeBundleGeneration
             let stagedQueueGeneration = self.queuedBundleGeneration
             self.nextBundleLock.unlock()
 
-            if didApplyPendingBundle && self._reload() {
+            if self._reload() {
                 self.nextBundleLock.lock()
                 guard self.activeBundleGeneration == stagedActiveGeneration else {
                     self.nextBundleLock.unlock()
@@ -4313,25 +4352,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return true
             }
             self.nextBundleLock.lock()
-            guard !didApplyPendingBundle || self.activeBundleGeneration == stagedActiveGeneration else {
+            guard self.activeBundleGeneration == stagedActiveGeneration else {
                 self.nextBundleLock.unlock()
                 logger.info("Reset to pending bundle \(pending.getId()) failed after reload but a concurrent activation replaced it.")
                 return false
             }
-            self.restoreResetStateKeepingAppQueueUnderLock(
-                previousState,
-                stagedQueueGeneration: stagedQueueGeneration,
+            self.restoreBundleStatusIfActivationUnchangedUnderLock(
+                id: pending.getId(),
+                status: pendingPriorStatus,
                 stagedActiveGeneration: stagedActiveGeneration
             )
+            self.restoreFailedResetLocked(rollback)
             self.nextBundleLock.unlock()
-            if didApplyPendingBundle {
-                self.restoreBundleStatusIfActivationUnchanged(
-                    id: pending.getId(),
-                    status: pendingPriorStatus,
-                    stagedActiveGeneration: stagedActiveGeneration
-                )
-                self.restoreLiveBundleStateAfterFailedReload()
-            }
+            self.restoreLiveBundleStateAfterFailedReload()
             return false
         }
 
@@ -4340,14 +4373,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func resetToLiveBundle(toLastSuccessful: Bool, isInternal: Bool) -> Bool {
         self.nextBundleLock.lock()
-        let previousActiveGeneration = self.activeBundleGeneration
-        let previousState = self.implementation.captureResetState()
+        let rollback = ResetRollback(self)
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
         let fallback = self.implementation.getFallbackBundle()
         var useFallback = toLastSuccessful && !fallback.isBuiltin()
             && self.implementation.canSet(bundle: fallback) && self.fallbackMeetsVersionFloor(fallback)
+        var retryQueue: (id: String, generation: UInt64)?
         while true {
             self.implementation.prepareResetStateForTransition()
+            if let retryQueue, self.queuedBundleGeneration == retryQueue.generation {
+                self.implementation.restoreNextBundleId(retryQueue.id)
+            }
             let applied = !useFallback || self.implementation.set(bundle: fallback)
             self.activeBundleGeneration &+= 1
             let staged = self.captureBundleGenerationsForPreviewRollbackUnderNextBundleLock()
@@ -4366,17 +4402,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return true
             }
             if !isInternal {
-                self.restoreResetStateKeepingAppQueueUnderLock(previousState, stagedQueueGeneration: staged.queued)
-                self.activeBundleGeneration = previousActiveGeneration
+                self.restoreFailedResetLocked(rollback)
                 self.nextBundleLock.unlock()
                 self.restoreLiveBundleStateAfterFailedReload()
                 return false
             }
-            guard useFallback, self.queuedBundleGeneration == staged.queued else {
+            guard useFallback else {
                 self.nextBundleLock.unlock()
                 return false
             }
-            // Internal recovery falls back to builtin if the last successful bundle failed.
+            // The builtin retry must not consume a next() accepted during the fallback reload.
+            if self.queuedBundleGeneration != staged.queued,
+               let id = self.implementation.captureResetState().nextBundleId {
+                retryQueue = (id, self.queuedBundleGeneration)
+            }
             useFallback = false
         }
     }
@@ -6267,6 +6306,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @discardableResult
     func backgroundDownload() -> BackgroundDownloadAdmission {
+        self.backgroundDownload(updateURL: URL(string: self.updateUrl))
+    }
+
+    private func backgroundDownload(updateURL: URL?) -> BackgroundDownloadAdmission {
         #if CAPGO_UPDATER_PREVIEW
         if self.shouldBlockAutoUpdateForPreviewSession() {
             return .unavailable
@@ -6298,6 +6341,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             clearAllRetainedNoNeedUpdateReplayOnMain()
         }
 
+        guard let url = updateURL else {
+            logger.error("Error no url or wrong format")
+            self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
+            return .unavailable
+        }
         let timeoutGeneration = self.getSplashscreenTimeoutGeneration()
         let plannedDirectUpdate = self.shouldUseDirectUpdate()
         let messageUpdate: String
@@ -6307,11 +6355,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             messageUpdate = "Update will occur next time app moves to background."
         } else {
             messageUpdate = "Update will be downloaded and made available."
-        }
-        guard let url = URL(string: self.updateUrl) else {
-            logger.error("Error no url or wrong format")
-            self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
-            return .unavailable
         }
 
         self.runBackgroundDownloadWork {
