@@ -581,6 +581,15 @@ run_edge_case_once edge-direct-network-drop
 
     def test_stalled_ui_probe_cannot_consume_the_boot_budget(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='stalled-ui')
+        child = int((self.root / 'probe-child').read_text())
+        try:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child, 0)
+        finally:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     def test_hosted_boot_requires_consecutive_responsive_samples(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='second-slow')
@@ -619,7 +628,9 @@ case "$BOOT_STATE:$2" in
   stalled-ui:ui)
     if [ ! -f "$HOME/sampled" ]; then
       touch "$HOME/sampled"
-      exec sleep 30
+      sleep 30 &
+      echo "$!" > "$HOME/probe-child"
+      wait
     fi
     echo dark ;;
   slow-ui:ui)

@@ -64,7 +64,7 @@ for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(sig, cancel)
 
 # A stalled simulator launch must not outlive its helper and race EXIT cleanup.
-startup = sys.argv[2] == "startup"
+cleanup_group = sys.argv[2] in ("startup", "boot")
 process = subprocess.Popen(sys.argv[3:], start_new_session=True)
 deadline = time.monotonic() + int(sys.argv[1])
 while not cancelled:
@@ -81,7 +81,8 @@ while not cancelled:
 status = process.returncode
 # XCTest runs in the simulator. No host-side launch helper should survive
 # startup, even when the status endpoint answered ahead of the launch client.
-if startup or cancelled or status is None or status < 0:
+# Timed-out readiness probes can also leave children after a successful boot.
+if cleanup_group or cancelled or status is None or status < 0:
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:

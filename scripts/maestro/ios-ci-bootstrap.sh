@@ -55,7 +55,7 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.icloudmailagent
 )
 
-boot_simulator() {
+boot_simulator() (
   local simulator_id="$1" label
   # Keep boot and all readiness probes under one supervisor. A completed
   # bootstatus and a registered app alone do not prove UI services respond.
@@ -68,7 +68,7 @@ boot_simulator() {
     done
     echo "[bootstrap] excluding ${#TRIMMED_SIMULATOR_DAEMONS[@]} simulator jobs at boot"
   fi
-  run_with_timeout "$BOOT_TIMEOUT_SECONDS" bash -ec '
+  exec_ios_supervisor "$BOOT_TIMEOUT_SECONDS" boot bash -ec '
     booted_check=$1
     readiness_check=$2
     shift 2
@@ -88,7 +88,7 @@ boot_simulator() {
       exec python3 -u "$readiness_check" "$1"
     fi
   ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$ROOT_DIR/scripts/maestro/ios-simulator-ready.py" "$@"
-}
+)
 
 stage_started() {
   CURRENT_STAGE="$1"
