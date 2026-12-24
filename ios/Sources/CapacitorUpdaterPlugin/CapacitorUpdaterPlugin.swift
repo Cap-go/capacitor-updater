@@ -1570,14 +1570,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 let startupDeferredStatAppId = startupPreviewFloorDeferral
                     ? self.deferredVersionFloorStatsAppId()
                     : nil
-                let deferStartupFloorStat = startupPreviewFloorDeferral && !self.isPreviewSessionStateActive()
                 #else
                 let startupDeferredStatAppId: String? = nil
-                let deferStartupFloorStat = false
                 #endif
                 try self.implementation.requireVersionNotBelowBuiltin(
                     currentBundle.getVersionName(),
-                    deferVersionBelowNativeStat: deferStartupFloorStat,
+                    deferVersionBelowNativeStat: startupPreviewFloorDeferral,
                     deferredStatAppId: startupDeferredStatAppId
                 )
             } catch {

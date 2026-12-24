@@ -8046,6 +8046,59 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(basePathAtLoadTime, targetPath)
     }
 
+    #if CAPGO_UPDATER_PREVIEW
+    private func prepareActiveStartupPreview(version: String) -> HealthStatsCapgoUpdater {
+        let defaults = UserDefaults.standard
+        for key in ["LatestNativeBuildVersion", plugin.previewSessionDefaultsKey, plugin.previewPreviousAppIdDefaultsKey] {
+            let previous = defaults.object(forKey: key)
+            addTeardownBlock { defaults.set(previous, forKey: key) }
+        }
+        defaults.set("2.0.0", forKey: "LatestNativeBuildVersion")
+        defaults.set(true, forKey: plugin.previewSessionDefaultsKey)
+        defaults.set("live.app", forKey: plugin.previewPreviousAppIdDefaultsKey)
+        let updater = ResettingHealthStatsCapgoUpdater()
+        plugin.logger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        updater.setLogger(plugin.logger)
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        updater.currentBundleValue = makeOnlyDownloadBundle(id: "preview", version: version, status: .SUCCESS)
+        updater.appId = "preview.app"
+        updater.statsUrl = "https://example.com/stats"
+        updater.previewSession = true
+        plugin.implementation = updater
+        plugin.previewSessionEnabled = true
+        XCTAssertFalse(updater.canQueueStats())
+        return updater
+    }
+
+    func testStartupFlushReportsRejectedActivePreviewOnceForLiveApp() {
+        let updater = prepareActiveStartupPreview(version: "1.9.9")
+        XCTAssertTrue(plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
+            resetWhenUpdate: false, nativeBuildVersionChanged: false
+        ))
+        XCTAssertFalse(plugin.previewSessionEnabled)
+        XCTAssertTrue(updater.canQueueStats())
+        XCTAssertEqual(updater.statCount("version_below_native"), 1)
+        XCTAssertEqual(updater.sentStatsAppIdOverrides.last ?? nil, "live.app")
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.statCount("version_below_native"), 1)
+    }
+
+    func testStartupFlushDoesNotReportCompatibleActivePreview() {
+        let updater = prepareActiveStartupPreview(version: "2.0.0")
+        XCTAssertFalse(plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
+            resetWhenUpdate: false, nativeBuildVersionChanged: false
+        ))
+        XCTAssertTrue(plugin.previewSessionEnabled)
+        XCTAssertTrue(updater.previewSession)
+        XCTAssertEqual(updater.statCount("version_below_native"), 0)
+        // Make a spurious pending rejection observable even though preview suppressed the launch flush.
+        updater.previewSession = false
+        updater.flushPendingVersionBelowNativeStat()
+        XCTAssertEqual(updater.statCount("version_below_native"), 0)
+    }
+    #endif
+
 }
 
 private final class OnceSignal {
