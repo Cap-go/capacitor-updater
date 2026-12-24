@@ -6062,7 +6062,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
-            if (this.implementation.canSet(fallback)) {
+            if (this.implementation.canSet(fallback) && this.implementation.meetsBuiltinMinimum(fallback)) {
                 this.implementation.prepareResetStateForTransition();
                 logger.info("Resetting to: " + fallback);
                 if (this.implementation.set(fallback)) {

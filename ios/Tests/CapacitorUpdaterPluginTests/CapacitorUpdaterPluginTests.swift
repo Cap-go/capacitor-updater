@@ -413,6 +413,18 @@ private final class SplashTimeoutCapgoUpdater: FreshDownloadCapgoUpdater {
     override func finalizePendingReload(bundle: BundleInfo, previousBundleName: String) {}
 }
 
+private final class ManualNextInterleavingPlugin: CapacitorUpdaterPlugin {
+    var afterSelection: ((ManualNextInterleavingPlugin) -> Void)?
+
+    override func queueSelectedBundle(id: String) -> UInt64? {
+        let generation = super.queueSelectedBundle(id: id)
+        afterSelection?(self)
+        return generation
+    }
+
+    override func _reload() -> Bool { true }
+}
+
 private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdaterPlugin {
     var reloadCalls = 0
     var resetCalls = 0
@@ -4732,6 +4744,54 @@ class CapacitorUpdaterTests: XCTestCase {
             XCTAssertEqual(updater.getNextBundle()?.getId(), succeeds ? bundle.getId() : nil)
             XCTAssertEqual(plugin.retainedEventArguments?.object(forKey: "noNeedUpdate") == nil, succeeds)
             XCTAssertEqual(plugin.retainedUpdaterEventPayloadTypesForTesting(), succeeds ? ["appReady"] : ["appReady", "noNeedUpdate"])
+        }
+    }
+
+    func testManualNextClearsOnlyReplayPredatingDirectInstall() throws {
+        for installBeforeClear in [false, true] {
+            let plugin = ManualNextInterleavingPlugin()
+            let updater = SplashTimeoutCapgoUpdater()
+            let selected = makeOnlyDownloadBundle(id: "selected", version: "2.1.0")
+            updater.currentBundleValue = updater.builtinBundleValue
+            updater.downloadedBundleValue = selected
+            plugin.implementation = updater
+            plugin.retainedEventArguments = NSMutableDictionary()
+            plugin.setPeriodCheckDelayForTesting(0)
+            let generation = plugin.captureBackgroundCheckGenerationForTesting()
+            plugin.notifyListenersOnMainForTesting(
+                "noNeedUpdate", data: ["bundle": updater.currentBundleValue.toJSON()], retainUntilConsumed: true
+            )
+            XCTAssertNotNil(plugin.retainedEventArguments?["noNeedUpdate"])
+            XCTAssertEqual(plugin.retainedUpdaterEventPayloadTypesForTesting(), ["noNeedUpdate"])
+
+            if installBeforeClear {
+                plugin.afterSelection = { plugin in
+                    XCTAssertEqual(updater.getNextBundle()?.getId(), selected.getId())
+                    XCTAssertEqual(plugin.applyDownloadedBundleForDirectUpdateForTesting(
+                        selected, admittedBackgroundCheckGeneration: generation
+                    ), .applied)
+                    XCTAssertNil(updater.getNextBundle())
+                    plugin.endBackGroundTaskWithNotifForTesting(
+                        msg: "installed", latestVersionName: selected.getVersionName(), current: updater.getCurrentBundle(), error: false
+                    )
+                }
+            }
+
+            var resolved = false
+            plugin.next(try XCTUnwrap(makeNextCall(id: selected.getId()) { resolved = true }))
+            XCTAssertTrue(resolved)
+            if installBeforeClear {
+                XCTAssertEqual(updater.getCurrentBundle().getId(), selected.getId())
+                let named = plugin.retainedEventArguments?["noNeedUpdate"] as? [[String: Any]]
+                XCTAssertEqual((named?.last?["bundle"] as? [String: Any])?["id"] as? String, selected.getId())
+                let forwarded = plugin.retainedEventArguments?[CapacitorUpdaterPlugin.updaterEvent] as? [[String: Any]]
+                let replay = forwarded?.last { $0["type"] as? String == "noNeedUpdate" }?["data"] as? [String: Any]
+                XCTAssertEqual((replay?["bundle"] as? [String: Any])?["id"] as? String, selected.getId())
+            } else {
+                XCTAssertEqual(updater.getNextBundle()?.getId(), selected.getId())
+                XCTAssertNil(plugin.retainedEventArguments?["noNeedUpdate"])
+                XCTAssertFalse(plugin.retainedUpdaterEventPayloadTypesForTesting().contains("noNeedUpdate"))
+            }
         }
     }
 

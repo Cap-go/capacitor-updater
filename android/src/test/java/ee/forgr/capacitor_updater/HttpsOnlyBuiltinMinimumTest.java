@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
@@ -263,6 +264,44 @@ public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
         assertFalse(updater.set(old));
         assertFalse(updater.stagePendingReload(old));
         assertEquals(newer.getId(), updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void resetToLastSuccessfulUsesBuiltinWhenFallbackIsBelowMinimum() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo fallback = retainedBundle(updater, "fallback01", "1.9.9");
+        updater.setSuccess(fallback, false);
+        BundleInfo live = retainedBundle(updater, "current001", "2.1.0");
+        assertTrue(updater.stagePendingReload(live));
+        updater.builtinMinimum = true;
+        assertEquals(fallback.getId(), updater.getFallbackBundle().getId());
+        assertTrue(updater.canSet(fallback));
+        assertFalse(updater.set(fallback));
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+
+        CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            public Thread startNewThread(final Runnable function) {
+                function.run();
+                return Thread.currentThread();
+            }
+
+            @Override
+            protected boolean _reload() {
+                return updater.isUsingBuiltin();
+            }
+        };
+        plugin.setLoggerForTesting(mock(Logger.class));
+        plugin.implementation = updater;
+        PluginCall call = mock(PluginCall.class);
+        when(call.getBoolean("toLastSuccessful", false)).thenReturn(true);
+        plugin.reset(call);
+
+        verify(call).resolve();
+        verify(call, never()).reject("Reset failed");
+        assertTrue(updater.isUsingBuiltin());
+        assertTrue(updater.getFallbackBundle().isBuiltin());
+        assertTrue(updater.stats.contains("reset:" + updater.getCurrentBundle().getVersionName()));
     }
 
     @Test

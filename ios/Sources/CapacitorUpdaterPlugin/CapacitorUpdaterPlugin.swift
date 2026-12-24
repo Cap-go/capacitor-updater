@@ -1929,8 +1929,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         clearSupersededForwardedUpdaterEventTypes(["noNeedUpdate"])
     }
 
-    private func clearAllRetainedNoNeedUpdateReplayOnMain() {
-        let work = { self.clearAllRetainedNoNeedUpdateReplay() }
+    private func clearAllRetainedNoNeedUpdateReplayOnMain(ifPending selection: (id: String, generation: UInt64)? = nil) {
+        let work = {
+            if let selection {
+                // A direct install can consume the queue without advancing its generation.
+                self.nextBundleLock.lock()
+                let pending = self.queuedBundleGeneration == selection.generation
+                    && self.implementation.getNextBundle()?.getId() == selection.id
+                self.nextBundleLock.unlock()
+                guard pending else { return }
+            }
+            self.clearAllRetainedNoNeedUpdateReplay()
+        }
         if Thread.isMainThread {
             work()
         } else {
@@ -3792,21 +3802,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
         }
-        if !self.queueSelectedBundle(id: id) {
+        guard let generation = self.queueSelectedBundle(id: id) else {
             logger.error("Set next version failed. id \(id) does not exist.")
             call.reject("Set next version failed. id \(id) does not exist.")
-        } else {
-            self.clearAllRetainedNoNeedUpdateReplayOnMain()
-            call.resolve(self.implementation.getBundleInfo(id: id).toJSON())
+            return
         }
+        self.clearAllRetainedNoNeedUpdateReplayOnMain(ifPending: (id, generation))
+        call.resolve(self.implementation.getBundleInfo(id: id).toJSON())
     }
 
-    func queueSelectedBundle(id: String) -> Bool {
+    func queueSelectedBundle(id: String) -> UInt64? {
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
-        guard self.implementation.setNextBundle(next: id) else { return false }
+        guard self.implementation.setNextBundle(next: id) else { return nil }
         self.queuedBundleGeneration &+= 1
-        return true
+        return self.queuedBundleGeneration
     }
 
     /// Serialize activation and its ownership token. Never hold the lock across a web view reload.
