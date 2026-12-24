@@ -53,6 +53,9 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.parsecd
   com.apple.tipsd
   com.apple.icloudmailagent
+  # News and Maps widget refreshes competed with XCTest during cold launch.
+  # The example app has no widgets or Live Activities.
+  com.apple.chronod
 )
 
 boot_simulator() {
