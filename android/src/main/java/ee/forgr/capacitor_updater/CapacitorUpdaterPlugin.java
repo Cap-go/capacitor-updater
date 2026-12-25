@@ -542,6 +542,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final Object previewFallbackLock = new Object();
     private int activePreviewFallbackEntries = 0;
     private PreviewFallbackSnapshot pendingPreviewFallbackSnapshot;
+    private int activeStagedPreviewNextEntries = 0;
+    private boolean hasPendingStagedPreviewNextBundle = false;
+    private String pendingStagedPreviewNextBundleId;
     // Serializes staging/rollback sequence advances with UI-thread host/load dispatch.
     private final Object bundleDispatchLock = new Object();
     private volatile long bundleStagingSequence = 0L;
@@ -5910,8 +5913,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private int beginPreviewFallbackEntry(final SharedPreferences.Editor targetEditor) {
+        return this.beginPreviewFallbackEntry(targetEditor, false, null);
+    }
+
+    private int beginPreviewFallbackEntry(
+        final SharedPreferences.Editor targetEditor,
+        final boolean captureStagedNextBundle,
+        final String[] stagedNextBundleOut
+    ) {
         synchronized (this.previewFallbackLock) {
             if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                if (stagedNextBundleOut != null && stagedNextBundleOut.length > 0) {
+                    stagedNextBundleOut[0] = null;
+                }
                 return 0;
             }
             if (this.activePreviewFallbackEntries == 0) {
@@ -5929,21 +5943,46 @@ public class CapacitorUpdaterPlugin extends Plugin {
             } else if (this.pendingPreviewFallbackSnapshot != null) {
                 this.writePreviewFallbackPreferences(this.pendingPreviewFallbackSnapshot, targetEditor);
             }
+            if (captureStagedNextBundle) {
+                if (!this.hasPendingStagedPreviewNextBundle) {
+                    synchronized (CapgoUpdater.nextBundleLock) {
+                        this.pendingStagedPreviewNextBundleId = this.capturePreviewNextBundleId();
+                    }
+                    this.hasPendingStagedPreviewNextBundle = true;
+                }
+                if (stagedNextBundleOut != null && stagedNextBundleOut.length > 0) {
+                    stagedNextBundleOut[0] = this.pendingStagedPreviewNextBundleId;
+                }
+                this.activeStagedPreviewNextEntries++;
+            }
             this.activePreviewFallbackEntries++;
             return 1;
         }
     }
 
     private void releasePreviewFallbackOnFailure(final boolean ownsPendingFallback) {
-        if (!ownsPendingFallback) {
+        this.releasePreviewFallbackOnFailure(ownsPendingFallback, false);
+    }
+
+    private void releasePreviewFallbackOnFailure(final boolean ownsPendingFallback, final boolean ownsPendingStagedNext) {
+        if (!ownsPendingFallback && !ownsPendingStagedNext) {
             return;
         }
         synchronized (this.previewFallbackLock) {
-            this.activePreviewFallbackEntries = Math.max(0, this.activePreviewFallbackEntries - 1);
-            if (this.activePreviewFallbackEntries == 0) {
-                this.pendingPreviewFallbackSnapshot = null;
-                if (!Boolean.TRUE.equals(this.previewSessionEnabled)) {
-                    this.implementation.setPreviewFallbackBundle(null);
+            if (ownsPendingStagedNext) {
+                this.activeStagedPreviewNextEntries = Math.max(0, this.activeStagedPreviewNextEntries - 1);
+                if (this.activeStagedPreviewNextEntries == 0) {
+                    this.hasPendingStagedPreviewNextBundle = false;
+                    this.pendingStagedPreviewNextBundleId = null;
+                }
+            }
+            if (ownsPendingFallback) {
+                this.activePreviewFallbackEntries = Math.max(0, this.activePreviewFallbackEntries - 1);
+                if (this.activePreviewFallbackEntries == 0) {
+                    this.pendingPreviewFallbackSnapshot = null;
+                    if (!Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                        this.implementation.setPreviewFallbackBundle(null);
+                    }
                 }
             }
         }
@@ -5991,7 +6030,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             final SharedPreferences.Editor localEditor = this.editPrefs();
-            final String previousNextId = this.capturePreviewNextBundleId();
+            final String previousNextId = this.hasPendingStagedPreviewNextBundle
+                ? this.pendingStagedPreviewNextBundleId
+                : this.capturePreviewNextBundleId();
             if (localEditor != null) {
                 if (previousNextId == null) {
                     localEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
@@ -6038,12 +6079,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void activatePreviewSessionStateLocked(final SharedPreferences.Editor targetEditor, final boolean ownsPendingFallback) {
-        this.activatePreviewSessionStateLocked(targetEditor, ownsPendingFallback, true, null);
+        this.activatePreviewSessionStateLocked(targetEditor, ownsPendingFallback, false, true, null);
     }
 
     private void activatePreviewSessionStateLocked(
         final SharedPreferences.Editor targetEditor,
         final boolean ownsPendingFallback,
+        final boolean ownsPendingStagedNext,
         final boolean recaptureNextBundle,
         final String stagedPreviousNextBundleId
     ) {
@@ -6053,7 +6095,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.hidePreviewTransitionLoader("preview-session-started");
             synchronized (CapgoUpdater.nextBundleLock) {
                 if (!wasActive && targetEditor != null) {
-                    final String currentNextId = recaptureNextBundle ? this.capturePreviewNextBundleId() : stagedPreviousNextBundleId;
+                    final String currentNextId;
+                    if (!recaptureNextBundle) {
+                        currentNextId = stagedPreviousNextBundleId;
+                    } else if (this.hasPendingStagedPreviewNextBundle) {
+                        currentNextId = this.pendingStagedPreviewNextBundleId;
+                    } else {
+                        currentNextId = this.capturePreviewNextBundleId();
+                    }
                     if (currentNextId == null) {
                         targetEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
                     } else {
@@ -6063,6 +6112,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.previewSessionEnabled = true;
                 this.previewSessionAlertPending = true;
                 this.implementation.previewSession = true;
+            }
+            this.hasPendingStagedPreviewNextBundle = false;
+            this.pendingStagedPreviewNextBundleId = null;
+            if (ownsPendingStagedNext) {
+                this.activeStagedPreviewNextEntries = Math.max(0, this.activeStagedPreviewNextEntries - 1);
             }
             this.shakeMenuEnabled = ShakeMenuFactory.isSupported();
             if (ownsPendingFallback) {
@@ -6204,22 +6258,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final StagedTransition transition;
                 final String stagedPreviousNextBundleId;
                 synchronized (this.previewSelectionLock) {
-                    final int fallbackState = this.beginPreviewFallbackEntry(localEditor);
+                    final String[] stagedNextBundleOut = new String[1];
+                    final int fallbackState = this.beginPreviewFallbackEntry(localEditor, true, stagedNextBundleOut);
                     if (fallbackState < 0) {
                         this.hidePreviewTransitionLoader("set-preview-fallback-failed");
                         call.reject("Could not save current bundle as preview fallback");
                         return;
                     }
                     ownsPendingFallback = fallbackState > 0;
-                    synchronized (CapgoUpdater.nextBundleLock) {
-                        stagedPreviousNextBundleId = Boolean.TRUE.equals(this.previewSessionEnabled)
-                            ? null
-                            : this.capturePreviewNextBundleId();
-                    }
+                    stagedPreviousNextBundleId = stagedNextBundleOut[0];
 
                     transition = this.stageTrackedTransition(BundleInfo.ID_BUILTIN.equals(id), true, () -> this.implementation.set(id));
                     if (transition == null) {
-                        this.releasePreviewFallbackOnFailure(ownsPendingFallback);
+                        this.releasePreviewFallbackOnFailure(ownsPendingFallback, ownsPendingFallback);
                         ownsPendingFallback = false;
                         this.hidePreviewTransitionLoader("set-preview-failed");
                         call.reject("Preview " + id + " cannot be applied");
@@ -6235,7 +6286,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     () -> {
                         final BundleInfo bundle = this.implementation.getBundleInfo(id);
                         this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
-                        this.activatePreviewSessionStateLocked(localEditor, ownsPendingFallbackForStage, false, stagedPreviousNextBundleId);
+                        this.activatePreviewSessionStateLocked(
+                            localEditor,
+                            ownsPendingFallbackForStage,
+                            ownsPendingFallbackForStage,
+                            false,
+                            stagedPreviousNextBundleId
+                        );
                         this.recordPreviewBundle(bundle);
                     },
                     () -> {
@@ -6245,7 +6302,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             this.showPreviewSessionNoticeIfNeeded();
                         }
                     },
-                    ownsPendingFallbackForStage ? () -> this.releasePreviewFallbackOnFailure(true) : null
+                    ownsPendingFallbackForStage ? () -> this.releasePreviewFallbackOnFailure(true, true) : null
                 );
 
                 if (!this.reloadWithoutWaitingForAppReady(transition)) {
@@ -6258,7 +6315,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.commitStagedTransition(transition);
                 call.resolve();
             } catch (final Exception e) {
-                this.releasePreviewFallbackOnFailure(ownsPendingFallback);
+                this.releasePreviewFallbackOnFailure(ownsPendingFallback, ownsPendingFallback);
                 this.hidePreviewTransitionLoader("set-preview-error");
                 logger.error("Could not set preview " + id + ": " + e.getMessage());
                 call.reject("Could not set preview " + id, e);
@@ -6284,19 +6341,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final StagedTransition transition;
             final String stagedPreviousNextBundleId;
             synchronized (this.previewSelectionLock) {
-                final int fallbackState = this.beginPreviewFallbackEntry(localEditor);
+                final String[] stagedNextBundleOut = new String[1];
+                final int fallbackState = this.beginPreviewFallbackEntry(localEditor, true, stagedNextBundleOut);
                 if (fallbackState < 0) {
                     this.hidePreviewTransitionLoader("set-preview-menu-fallback-failed");
                     return false;
                 }
                 ownsPendingFallback = fallbackState > 0;
-                synchronized (CapgoUpdater.nextBundleLock) {
-                    stagedPreviousNextBundleId = Boolean.TRUE.equals(this.previewSessionEnabled) ? null : this.capturePreviewNextBundleId();
-                }
+                stagedPreviousNextBundleId = stagedNextBundleOut[0];
 
                 transition = this.stageTrackedTransition(BundleInfo.ID_BUILTIN.equals(id), true, () -> this.implementation.set(id));
                 if (transition == null) {
-                    this.releasePreviewFallbackOnFailure(ownsPendingFallback);
+                    this.releasePreviewFallbackOnFailure(ownsPendingFallback, ownsPendingFallback);
                     ownsPendingFallback = false;
                     this.hidePreviewTransitionLoader("set-preview-menu-failed");
                     return false;
@@ -6311,7 +6367,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 () -> {
                     final BundleInfo bundle = this.implementation.getBundleInfo(id);
                     this.updateCurrentPreviewSessionMetadataFrom(preview, localEditor);
-                    this.activatePreviewSessionStateLocked(localEditor, ownsPendingFallbackForStage, false, stagedPreviousNextBundleId);
+                    this.activatePreviewSessionStateLocked(
+                        localEditor,
+                        ownsPendingFallbackForStage,
+                        ownsPendingFallbackForStage,
+                        false,
+                        stagedPreviousNextBundleId
+                    );
                     this.recordPreviewBundle(bundle);
                 },
                 () -> {
@@ -6321,7 +6383,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         this.showPreviewSessionNoticeIfNeeded();
                     }
                 },
-                ownsPendingFallbackForStage ? () -> this.releasePreviewFallbackOnFailure(true) : null
+                ownsPendingFallbackForStage ? () -> this.releasePreviewFallbackOnFailure(true, true) : null
             );
 
             if (!this.reloadWithoutWaitingForAppReady(transition)) {
@@ -6333,7 +6395,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.commitStagedTransition(transition);
             return true;
         } catch (final RuntimeException e) {
-            this.releasePreviewFallbackOnFailure(ownsPendingFallback);
+            this.releasePreviewFallbackOnFailure(ownsPendingFallback, ownsPendingFallback);
             this.hidePreviewTransitionLoader("set-preview-menu-error");
             throw e;
         }
