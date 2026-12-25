@@ -325,6 +325,7 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     var reloadCalls = 0
     var resetCalls = 0
 
+    override func canPerformResetTransition() -> Bool { true }
     override func beginDownloadBackgroundTask() {}
     override func checkAppReady() {}
 
@@ -3660,6 +3661,58 @@ class CapacitorUpdaterTests: XCTestCase {
             XCTAssertFalse(plugin.notifiedEventNames.contains("downloadFailed"))
             XCTAssertFalse(updater.sentStatsActions.contains("download_fail"))
         }
+    }
+
+    private func queueLegacyBundleForDiscard(_ updater: SplashTimeoutCapgoUpdater) -> BundleInfo {
+        let legacy = makeOnlyDownloadBundle(id: "legacy0001", version: "1.5.0")
+        updater.existingBundleValue = legacy
+        updater.storedBundleInfoOverrides[legacy.getId()] = legacy
+        XCTAssertTrue(updater.setNextBundle(next: legacy.getId()))
+        updater.versionBuild = "2.0.0"
+        updater.builtinMinimum = true
+        return legacy
+    }
+
+    func testFailedResetPreservesReloadFloorDiscard() throws {
+        let (plugin, updater) = try makeSplashTimeoutPlugin()
+        defer { plugin.onReload = nil; clearDelayStorage() }
+        let legacy = queueLegacyBundleForDiscard(updater)
+        let original = updater.getCurrentBundle().getId()
+        var resolved = false
+        let call = try XCTUnwrap(CAPPluginCall(callbackId: "discard", options: [:],
+            success: { _, _ in resolved = true }, error: { _ in XCTFail("Expected current bundle reload") }))
+        plugin.reloadResult = { $0 != 1 }
+        plugin.onReload = {
+            plugin.onReload = nil
+            // Staging cleared the queue. Model a concurrent rollback restoring the legacy ID before reload.
+            XCTAssertTrue(updater.setNextBundle(next: legacy.getId()))
+            plugin.reload(call)
+            XCTAssertNil(updater.getNextBundle())
+        }
+        XCTAssertFalse(plugin.performReset(toLastSuccessful: false, usePendingBundle: false, isInternal: false))
+        XCTAssertTrue(resolved)
+        XCTAssertEqual(updater.getCurrentBundle().getId(), original)
+        XCTAssertNil(updater.getNextBundle())
+    }
+
+    func testDirectUpdateRetriesAfterDiscardDuringRecovery() throws {
+        let (plugin, updater) = try makeSplashTimeoutPlugin()
+        defer { plugin.onRestoreLiveBundle = nil; clearDelayStorage() }
+        let legacy = queueLegacyBundleForDiscard(updater)
+        let update = try XCTUnwrap(updater.downloadedBundleValue)
+        var resolved = false
+        let call = try XCTUnwrap(CAPPluginCall(callbackId: "discard", options: [:],
+            success: { _, _ in resolved = true }, error: { _ in XCTFail("Expected current bundle reload") }))
+        plugin.reloadResult = { $0 != 1 }
+        plugin.onRestoreLiveBundle = {
+            XCTAssertEqual(updater.getNextBundle()?.getId(), legacy.getId())
+            plugin.reload(call)
+            XCTAssertNil(updater.getNextBundle())
+        }
+        plugin.backgroundDownload()
+        XCTAssertTrue(resolved)
+        XCTAssertEqual(updater.getNextBundle()?.getId(), update.getId())
+        XCTAssertTrue(plugin.notifiedEventNames.contains("updateAvailable"))
     }
 
     func testFailedDirectUpdateReplacesOlderQueuedBundle() throws {

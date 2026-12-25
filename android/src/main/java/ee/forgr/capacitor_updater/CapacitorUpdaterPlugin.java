@@ -4791,7 +4791,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (this.implementation.builtinMinimum && this.implementation.isBundleOnDisk(id)) {
                 this.implementation.requireVersionNotBelowBuiltin(this.implementation.getBundleInfo(id).getVersionName());
             }
-            if (!this.implementation.setNextBundle(id)) {
+            final boolean queued;
+            synchronized (this.previewSelectionLock) {
+                queued = this.implementation.setNextBundle(id);
+                // A live next() during preview startup belongs to the return session, not the preview.
+                if (queued && !Boolean.TRUE.equals(this.previewSessionEnabled) && this.previewStartOwnsFallback()) {
+                    final BundleInfo pending = this.implementation.getNextBundle();
+                    if (pending != null && id.equals(pending.getId())) {
+                        this.editor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, id).apply();
+                    }
+                }
+            }
+            if (!queued) {
                 logger.error("Set next id failed. Bundle " + id + " does not exist.");
                 call.reject("Set next id failed. Bundle " + id + " does not exist.");
             } else {
@@ -4893,7 +4904,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private void activatePreviewSessionState() {
         this.clearIncomingPreviewTransition();
         this.hidePreviewTransitionLoader("preview-session-started");
-        this.previewSessionEnabled = true;
+        synchronized (this.previewSelectionLock) {
+            this.previewSessionEnabled = true;
+        }
         this.previewSessionAlertPending = true;
         this.implementation.previewSession = true;
         this.shakeMenuEnabled = ShakeMenuFactory.isSupported();

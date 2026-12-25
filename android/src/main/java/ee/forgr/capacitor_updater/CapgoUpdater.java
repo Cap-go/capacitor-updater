@@ -1382,7 +1382,7 @@ public class CapgoUpdater {
         }
     }
 
-    private static String stripFloorWhitespace(final String value) {
+    private static String stripFloorWhitespace(final String value, final boolean nativeLabel) {
         final StringBuilder compact = new StringBuilder(value.length());
         boolean afterDigitSpace = false;
         for (int i = 0; i < value.length(); i++) {
@@ -1391,8 +1391,8 @@ public class CapgoUpdater {
                 afterDigitSpace = compact.length() > 0 && Character.isDigit(compact.charAt(compact.length() - 1));
                 continue;
             }
-            // A space between digits ends the numeric prefix. Never turn "1 2" into "12".
-            if (afterDigitSpace && Character.isDigit(c)) {
+            // A space between digits ends the offer prefix. Never turn "1 2" into "12".
+            if (!nativeLabel && afterDigitSpace && Character.isDigit(c)) {
                 break;
             }
             afterDigitSpace = false;
@@ -1407,7 +1407,7 @@ public class CapgoUpdater {
         if (withoutBuild == null) {
             return null;
         }
-        final String compact = stripFloorWhitespace(withoutBuild);
+        final String compact = stripFloorWhitespace(withoutBuild, false);
         if (compact.isEmpty()) {
             return null;
         }
@@ -1491,7 +1491,9 @@ public class CapgoUpdater {
         ) {
             start++;
         }
-        final String nativeVersion = this.versionBuild == null ? null : this.versionBuild.replaceFirst("^\\++", "");
+        // Preserve v8's configured threshold, including components after a space between digits.
+        final String nativeVersion =
+            this.versionBuild == null ? null : stripFloorWhitespace(this.versionBuild, true).replaceFirst("^\\++", "");
         final int cmp = compareCoreVersionStrings(version == null ? null : version.substring(start), nativeVersion);
         if (cmp == Integer.MIN_VALUE) {
             logBuiltinMinimumParseSkipped(version);

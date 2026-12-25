@@ -228,6 +228,49 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void nativeDigitSpacePreservesLaterFloorComponents() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "2.0 0.5";
+        BundleInfo older = retainedBundle(updater, "older00001", "2.0.4");
+        assertFalse(updater.set(older));
+        assertTrue(updater.isUsingBuiltin());
+        assertThrows(CapgoUpdater.VersionBelowNativeException.class, () ->
+            updater.download("https://example.com/a.zip", "2.0.4", "", "abc")
+        );
+        updater.requireVersionNotBelowBuiltin("2.0.5");
+    }
+
+    @Test
+    public void overlappingPreviewStartsPreserveLiveNextSelection() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo choice = retainedBundle(updater, "choice0001", "2.3.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, retainedBundle(updater, "preview001", "2.2.0"));
+        org.mockito.Mockito.doReturn(mock(com.getcapacitor.PluginConfig.class)).when(plugin).getConfig();
+        assertTrue(updater.set(live));
+        PluginCall first = mock(PluginCall.class);
+        PluginCall second = mock(PluginCall.class);
+        PluginCall next = mock(PluginCall.class);
+        when(next.getString("id")).thenReturn(choice.getId());
+        when(first.getString("name")).thenAnswer((invocation) -> {
+            assertFalse(plugin.previewSessionEnabled);
+            assertEquals(live.getId(), updater.getPreviewFallbackBundle().getId());
+            plugin.next(next);
+            verify(next).resolve(any(com.getcapacitor.JSObject.class));
+            plugin.startPreviewSession(second);
+            verify(second).resolve();
+            return "first";
+        });
+        plugin.startPreviewSession(first);
+        verify(first).resolve();
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+        assertNotNull(updater.getNextBundle());
+        assertEquals(choice.getId(), updater.getNextBundle().getId());
+    }
+
+    @Test
     public void embeddedSpacesCannotRaiseFloorVersion() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         updater.versionBuild = "10.0.0";
