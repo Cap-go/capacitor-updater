@@ -572,7 +572,8 @@ extension CapacitorUpdaterPlugin {
 
             self.nextBundleLock.lock()
             let previousState = self.implementation.captureResetState()
-            let stagedPreviousNextId = self.previewSessionEnabled ? nil : self.implementation.captureNextBundleId()
+            let stagedWhilePreviewActive = self.previewSessionEnabled
+            let stagedPreviousNextId = stagedWhilePreviewActive ? nil : self.implementation.captureNextBundleId()
             let previousBundleStatus = self.implementation.getBundleInfo(id: id).getStatus()
             guard self.implementation.set(id: id) else {
                 self.nextBundleLock.unlock()
@@ -607,7 +608,7 @@ extension CapacitorUpdaterPlugin {
             if isCurrentGeneration {
                 self.updateCurrentPreviewSessionMetadata(from: preview)
                 self.activatePreviewSessionStateLocked(
-                    recaptureNextBundle: false,
+                    recaptureNextBundle: stagedWhilePreviewActive,
                     stagedPreviousNextBundleId: stagedPreviousNextId
                 )
                 _ = self.recordPreviewBundle(bundle)
@@ -642,7 +643,8 @@ extension CapacitorUpdaterPlugin {
 
         self.nextBundleLock.lock()
         let previousState = self.implementation.captureResetState()
-        let stagedPreviousNextId = self.previewSessionEnabled ? nil : self.implementation.captureNextBundleId()
+        let stagedWhilePreviewActive = self.previewSessionEnabled
+        let stagedPreviousNextId = stagedWhilePreviewActive ? nil : self.implementation.captureNextBundleId()
         let previousBundleStatus = self.implementation.getBundleInfo(id: trimmedId).getStatus()
         guard self.implementation.set(id: trimmedId) else {
             self.nextBundleLock.unlock()
@@ -675,7 +677,7 @@ extension CapacitorUpdaterPlugin {
         if isCurrentGeneration {
             self.updateCurrentPreviewSessionMetadata(from: preview)
             self.activatePreviewSessionStateLocked(
-                recaptureNextBundle: false,
+                recaptureNextBundle: stagedWhilePreviewActive,
                 stagedPreviousNextBundleId: stagedPreviousNextId
             )
             _ = self.recordPreviewBundle(bundle)

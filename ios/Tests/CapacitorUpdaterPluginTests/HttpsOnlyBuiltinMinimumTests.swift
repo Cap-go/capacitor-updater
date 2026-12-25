@@ -1026,6 +1026,74 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
     }
+
+    private func verifyThreeWayExitRace(
+        callbackId: String,
+        trigger: (ReloadTrackingPlugin, BundleInfo) throws -> Void
+    ) throws {
+        let fixture = try makeVersionFloorBundleFixture()
+        let updater = fixture.updater
+        _ = try isolatePreviewDefaultsAndSnapshot()
+        let previewBundle = BundleInfo(id: UUID().uuidString, version: "2.5.0", status: .SUCCESS, downloaded: Date(), checksum: "p")
+        try saveFixtureBundles([previewBundle], in: updater)
+
+        let plugin = ReloadTrackingPlugin()
+        install(updater, into: plugin)
+        plugin.allowPreview = true
+        plugin.allowResetTransitions = true
+        _ = plugin.recordPreviewBundle(previewBundle)
+
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: fixture.validA.getId())
+        plugin.onReloadCurrentBundle = {
+            plugin.onReloadCurrentBundle = nil
+            XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+            XCTAssertFalse(plugin.previewSessionEnabled)
+            XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+            XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+            XCTAssertEqual(
+                UserDefaults.standard.string(forKey: "CapacitorUpdater.previewPreviousNextBundle"),
+                fixture.validA.getId()
+            )
+            return true
+        }
+
+        try trigger(plugin, previewBundle)
+
+        XCTAssertEqual(
+            UserDefaults.standard.string(forKey: "CapacitorUpdater.previewPreviousNextBundle"),
+            fixture.validA.getId()
+        )
+        plugin.activatePreviewSessionState()
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+        updater.previewSession = false
+        try assertReloadSucceeds(plugin, callbackId: "\(callbackId)-live-reload")
+        XCTAssertEqual(updater.getCurrentBundleId(), fixture.validA.getId())
+    }
+
+    /// If an active preview session exits while setPreview or setPreviewFromShakeMenu is reloading,
+    /// activation must recapture the queue instead of wiping a newer session's saved live queue.
+    func testSetPreviewAndShakeMenuRecaptureQueueWhenActiveSessionExitsDuringReload() throws {
+        try verifyThreeWayExitRace(callbackId: "set-preview-three-way-exit") { plugin, previewBundle in
+            let done = self.expectation(description: "set-preview-three-way-exit")
+            let call = try XCTUnwrap(CAPPluginCall(
+                callbackId: "set-preview-three-way-exit",
+                methodName: "setPreview",
+                options: ["id": previewBundle.getId()],
+                success: { _, _ in done.fulfill() },
+                error: { error in
+                    XCTFail("setPreview must succeed, got: \(error?.message ?? "")")
+                    done.fulfill()
+                }
+            ))
+            plugin.setPreview(call)
+            self.wait(for: [done], timeout: 5)
+        }
+
+        try verifyThreeWayExitRace(callbackId: "shake-menu-three-way-exit") { plugin, previewBundle in
+            XCTAssertTrue(plugin.setPreviewFromShakeMenu(id: previewBundle.getId()))
+        }
+    }
     #endif
 
     /// Upgrading from a preview-enabled build to a stripped build must discard a preview-queued bundle
