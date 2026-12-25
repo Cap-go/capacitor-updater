@@ -914,6 +914,18 @@ run_edge_case_once edge-direct-network-drop
             wait('device')
         self.assertEqual(events, [True, False, True, True, 'write'])
 
+    def test_preflight_reserves_time_for_write_and_readback(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=lambda *_: 'ok',
+                             time=mock.Mock(monotonic=mock.Mock(return_value=10))):
+            self.assertFalse(ready('device', 8.61))
+            self.assertFalse(ready('device', 9))
+            self.assertTrue(ready('device', 9.09))
+
+    def test_disabled_motion_setting_fails_boot_after_one_write(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='wrong-readback')
+        self.assertEqual((self.root / 'calls').read_text().count('defaults write'), 1)
+
     def test_preflight_pauses_only_when_both_services_stall(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         for ui, prefs in ((False, None), (False, 'ok'), (True, None), (True, 'ok')):
@@ -1019,6 +1031,9 @@ case "$BOOT_STATE:$2" in
   selected:ui) echo dark ;;
   *:ui) echo light ;;
 esac
+if [ "$5" = read ] && [ "$7" = ReduceMotionEnabled ]; then
+  if [ "$BOOT_STATE" = wrong-readback ]; then echo 0; else echo 1; fi
+fi
 case "$BOOT_STATE:$2" in selected:boot|booting:boot|other:boot|shutdown:boot) exit 19 ;; esac
 if [ "$*" = "simctl list devices -j" ]; then
   echo '{{"devices":{{"iOS":[{{"udid":"{booted_id}","state":"{state_name}"}}]}}}}'
@@ -1098,12 +1113,14 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 self.assertIn('within 1s', result.stdout)
                 self.assertNotIn('simctl boot', (self.root / 'calls').read_text())
                 return
-            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline', 'slow-write'):
+            if command == 'wait' and boot_state in ('ui-failure', 'ui-unknown', 'preferences-failure', 'read-failure', 'shared-deadline', 'slow-write', 'wrong-readback'):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:simulator boot')
                 calls = (self.root / 'calls').read_text().splitlines()
                 if boot_state in ('ui-failure', 'ui-unknown'):
                     self.assertFalse(any('defaults write' in line for line in calls))
+                if boot_state == 'wrong-readback':
+                    self.assertIn('Reduce Motion readback did not confirm the write', result.stdout)
                 if boot_state == 'read-failure':
                     self.assertTrue(any('defaults read com.apple.Accessibility' in line for line in calls))
                 if boot_state == 'preferences-failure':
