@@ -4112,7 +4112,11 @@ import UIKit
     var preserveSavedPreviews = false
 
     func isProtectedPreview(_ id: String, defaults: UserDefaults = .standard) -> Bool {
-        preserveSavedPreviews && defaults.dictionary(forKey: "CapacitorUpdater.previewSessions")?[id] is [String: Any]
+        preserveSavedPreviews && isSavedPreview(id, defaults: defaults)
+    }
+
+    func isSavedPreview(_ id: String, defaults: UserDefaults = .standard) -> Bool {
+        defaults.dictionary(forKey: "CapacitorUpdater.previewSessions")?[id] is [String: Any]
     }
 
     public func setSuccess(bundle: BundleInfo, autoDeletePrevious: Bool) {
