@@ -128,6 +128,15 @@ for (const args of [
   execFileSync(process.execPath, [fixture, ...args], { timeout: 5000 });
 }
 
+function checkFirstLaunch(steps) {
+  assert.equal(steps[0].evalScript, '${output.beforeLaunchMs = Number(PRELAUNCH_MS)}');
+  assert.deepEqual(steps[1].runFlow, {
+    when: { true: '${output.beforeLaunchMs == 0}' },
+    commands: [{ runScript: 'edge-case-mark-launch.js' }, { launchApp: { permissions: {} } }],
+  });
+  return 1;
+}
+
 for (const file of [
   'assert-live-update-summary.yaml',
   '../example-app-api-smoke-sequence-manual-zip-ios.yaml',
@@ -135,10 +144,10 @@ for (const file of [
   '../example-app-api-smoke-sequence-config-guards-ios.yaml',
 ]) {
   const [, steps] = Bun.YAML.parse(await readFile(new URL(file, flowDir), 'utf8'));
-  const index = steps.findIndex((step) => step === 'launchApp' || step.launchApp);
   const smoke = file.startsWith('../');
+  const index = smoke ? steps.findIndex((step) => step === 'launchApp' || step.launchApp) : checkFirstLaunch(steps);
   const prefix = smoke ? 'ios/' : '';
-  assert.equal(steps[index - 1].runScript, prefix + 'edge-case-mark-launch.js');
+  if (smoke) assert.equal(steps[index - 1].runScript, prefix + 'edge-case-mark-launch.js');
   const hint = steps[index + 1].runScript;
   assert.equal(hint.file, prefix + 'edge-case-wait-launch.js');
   assert.equal(hint.env.WAIT_STAGE, smoke ? 'smoke' : 'applied');
@@ -168,8 +177,11 @@ for (const [steps, visible, stage] of [
   [onLaunch, '${APPLIED_PATTERN}|${QUEUED_PATTERN}', 'queued'],
   [queued.commands, '${APPLIED_PATTERN}', 'applied'],
 ]) {
-  const index = steps.indexOf('launchApp');
-  assert.equal(steps[index - 1]?.runScript, 'edge-case-mark-launch.js');
+  const index = steps === onLaunch ? checkFirstLaunch(steps) : steps.findIndex((step) => step.launchApp);
+  if (steps !== onLaunch) {
+    assert.equal(steps[index - 1]?.runScript, 'edge-case-mark-launch.js');
+    assert.deepEqual(steps[index].launchApp.permissions, {});
+  }
   assert.deepEqual(steps[index + 1]?.runScript, {
     file: 'edge-case-wait-launch.js',
     env: {

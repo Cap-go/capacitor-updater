@@ -508,6 +508,16 @@ run_flow() {
       flow_timeout=$((flow_timeout - (SECONDS - driver_start)))
       (( flow_timeout > 0 )) || return 124
     fi
+    # Fresh direct-update installs need no privacy grants. Start the update
+    # after XCTest is ready so the WebView can load during JVM startup.
+    local launch_ms=0
+    if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$label" == *-first-release ]]; then
+      local launch_start=$SECONDS
+      launch_ms=$(python3 -c 'import time; print(time.time_ns() // 1000000)') || return 1
+      launch_example_app "$flow_timeout" || return $?
+      flow_timeout=$((flow_timeout - (SECONDS - launch_start)))
+      (( flow_timeout > 0 )) || return 124
+    fi
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
     output_file="$flow_results_dir/console.log"
@@ -519,6 +529,9 @@ run_flow() {
     local -a test_args=(--config "$MAESTRO_WORKSPACE_CONFIG" -p ios --device "$SIMULATOR_ID" --no-reinstall-driver)
     if ((${#maestro_args[@]} > 0)); then
       test_args+=("${maestro_args[@]}")
+    fi
+    if [[ "$label" == *-first-release ]]; then
+      test_args+=(-e "PRELAUNCH_MS=$launch_ms")
     fi
     test_args+=("$flow_path" --format junit --output "$flow_results_dir/junit.xml"
       --debug-output "$flow_results_dir/debug" --flatten-debug-output --test-output-dir "$flow_results_dir/artifacts")
@@ -731,7 +744,9 @@ launch_example_app() {
   # Install can return before the device resolves the bundle ID. Poll only
   # registration, then launch once under the same deadline, even on failure.
   echo "Waiting for $APP_ID registration on $SIMULATOR_ID"
-  run_with_timeout 90 bash -ec '
+  local limit=90
+  if [[ -n "${1:-}" ]] && (( $1 < limit )); then limit=$1; fi
+  run_with_timeout "$limit" bash -ec '
     until app=$(xcrun simctl get_app_container "$1" "$2" app 2>/dev/null) &&
       [[ -n "$app" && -f "$app/Info.plist" ]]; do
       sleep 0.5

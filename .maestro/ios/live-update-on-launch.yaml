@@ -1,7 +1,13 @@
 appId: app.capgo.updater
 ---
-- runScript: edge-case-mark-launch.js
-- launchApp
+- evalScript: '${output.beforeLaunchMs = Number(PRELAUNCH_MS)}'
+- runFlow:
+    when:
+      true: '${output.beforeLaunchMs == 0}'
+    commands:
+      - runScript: edge-case-mark-launch.js
+      - launchApp:
+          permissions: {}
 - runScript:
     file: edge-case-wait-launch.js
     env:
@@ -21,7 +27,8 @@ appId: app.capgo.updater
     commands:
       - pressKey: Home
       - runScript: edge-case-mark-launch.js
-      - launchApp
+      - launchApp:
+          permissions: {}
       - runScript:
           file: edge-case-wait-launch.js
           env:

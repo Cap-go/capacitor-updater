@@ -354,6 +354,27 @@ run_flow live fake-flow
         self.assertEqual(result.stdout.strip(), '10 bash fake-device /private-bin /prepared')
         self.assertEqual(list(self.results.rglob('attempt-*')), [])
 
+    def test_direct_launch_shares_driver_and_cli_budget(self):
+        fixture = (FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver')
+                   + runner_function('start_live_driver') + runner_function('run_flow') + r"""
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+unset SECONDS
+SECONDS=0
+run_ios_driver_startup() { echo driver; SECONDS=2; }
+launch_example_app() { echo "launch $1"; SECONDS=5; return "$launch_status"; }
+run_with_timeout() { echo "cli $*"; }
+run_flow on-launch-first-release fake-flow
+""")
+        result = self.run_shell('launch_status=0\n' + fixture)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith('driver\nlaunch 8\n'), result.stdout)
+        self.assertRegex(result.stdout, r'cli 5 .* -e PRELAUNCH_MS=[1-9][0-9]{12} ')
+        result = self.run_shell('launch_status=42\n' + fixture)
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertNotIn('cli ', result.stdout)
+
     def test_driver_reuse_and_reset_preserve_each_flow_budget(self):
         result = self.run_shell(
             FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('start_live_driver') + runner_function('run_flow')
