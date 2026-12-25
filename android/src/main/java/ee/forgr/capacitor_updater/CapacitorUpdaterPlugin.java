@@ -727,6 +727,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         SET
     }
 
+    // Under previewSelectionLock: an exit may clear the fallback before a start finishes publishing.
+    private boolean previewStartOwnsFallback() {
+        return this.previewStartsInProgress > 0 && this.implementation.getPreviewFallbackBundle() != null;
+    }
+
     /**
      * Selects preview {@code id} as setPreview and the Shake Menu do: saves the preview fallback if no
      * session is active, switches to the preview, and marks the selection only when the switch succeeded.
@@ -736,12 +741,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     private PreviewSelectionFailure selectPreviewMarkingIt(final String id) {
         synchronized (this.previewSelectionLock) {
-            final boolean needsFallback = !Boolean.TRUE.equals(this.previewSessionEnabled) && this.previewStartsInProgress == 0;
+            final boolean needsFallback = !Boolean.TRUE.equals(this.previewSessionEnabled) && !this.previewStartOwnsFallback();
             if (needsFallback && !this.preparePreviewFallbackIfNeeded()) {
                 return PreviewSelectionFailure.FALLBACK;
             }
             if (!this.implementation.set(id)) {
-                if (needsFallback && !Boolean.TRUE.equals(this.previewSessionEnabled) && this.previewStartsInProgress == 0) {
+                if (needsFallback && !Boolean.TRUE.equals(this.previewSessionEnabled)) {
                     this.implementation.setPreviewFallbackBundle(null);
                 }
                 return PreviewSelectionFailure.SET;
@@ -4919,7 +4924,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             boolean fallbackReady = false;
             try {
                 synchronized (this.previewSelectionLock) {
-                    fallbackReady = this.previewStartsInProgress > 0 || this.preparePreviewFallbackIfNeeded();
+                    fallbackReady = this.previewStartOwnsFallback() || this.preparePreviewFallbackIfNeeded();
                     if (fallbackReady) {
                         this.previewStartsInProgress++;
                     }

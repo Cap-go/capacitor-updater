@@ -135,10 +135,24 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(updater.sentStatsActions.isEmpty)
     }
 
+    func testLeadingPlusNativeVersionEnforcesFloor() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        for native in ["+2.0.0", "+2.0.0+build", "2.0.0+build"] {
+            updater.versionBuild = native
+            updater.sentStatsActions.removeAll()
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"), native) {
+                XCTAssertEqual(($0 as NSError).code, 8)
+            }
+            XCTAssertEqual(updater.sentStatsActions, ["version_below_native"], native)
+            XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0+build"))
+        }
+    }
+
     func testBuiltinMinimumSkipsEmptyNumericCore() {
         let updater = makeUpdater()
         updater.builtinMinimum = true
-        updater.versionBuild = "+2.0.0"
+        updater.versionBuild = "+"
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertTrue(updater.sentStatsActions.isEmpty)
     }

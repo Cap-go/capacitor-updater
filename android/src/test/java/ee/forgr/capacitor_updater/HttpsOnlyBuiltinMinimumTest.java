@@ -379,6 +379,50 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void selectionAfterCompletedExitSavesRestoredLiveBundle() throws Exception {
+        StatsCapturingUpdater updater = org.mockito.Mockito.spy(activationUpdater());
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo first = retainedBundle(updater, "preview001", "2.2.0");
+        BundleInfo second = retainedBundle(updater, "preview002", "2.3.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, first);
+        org.mockito.Mockito.doReturn(mock(com.getcapacitor.PluginConfig.class)).when(plugin).getConfig();
+        updater.prefs
+            .edit()
+            .putString(
+                "CapacitorUpdater.previewSessions",
+                new JSONObject().put(first.getId(), new JSONObject()).put(second.getId(), new JSONObject()).toString()
+            )
+            .commit();
+        assertTrue(updater.set(live));
+        PluginCall start = mock(PluginCall.class);
+        plugin.startPreviewSession(start);
+        verify(start).resolve();
+        Object lock = org.robolectric.util.ReflectionHelpers.getField(plugin, "previewSelectionLock");
+        java.util.concurrent.atomic.AtomicBoolean exited = new java.util.concurrent.atomic.AtomicBoolean();
+        // Exit after the switch but before the first selection publishes its session.
+        org.mockito.Mockito.doAnswer((invocation) -> {
+            if (updater.getCurrentBundlePath().endsWith(first.getId()) && !Thread.holdsLock(lock) && exited.compareAndSet(false, true)) {
+                assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+                assertFalse(plugin.previewSessionEnabled);
+                assertNull(updater.getPreviewFallbackBundle());
+                assertEquals(live.getId(), updater.getCurrentBundle().getId());
+                assertTrue(plugin.setPreviewFromShakeMenu(second.getId()));
+            }
+            return invocation.callRealMethod();
+        })
+            .when(updater)
+            .getBundleInfo(first.getId());
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(first.getId());
+        plugin.setPreview(call);
+        verify(call).resolve();
+        assertTrue(exited.get());
+        assertEquals(second.getId(), updater.getCurrentBundle().getId());
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+    }
+
+    @Test
     public void completedPreviewSelectionReleasesFallbackForNextSession() throws Exception {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo preview = retainedBundle(updater, "preview001", "2.3.0");
