@@ -61,7 +61,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             useQuietTestLogger()
         }
 
-        override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool) {
+        override func notifyListeners(_: String, data _: [String: Any]?, retainUntilConsumed _: Bool) {
             // This test has no WebView bridge to receive plugin events.
         }
 
