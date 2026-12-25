@@ -2592,7 +2592,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         } catch {
             if forSet {
-                implementation.clearNextBundleIfMatches(bundleId: id)
+                self.nextBundleLock.lock()
+                if implementation.clearNextBundleIfMatches(bundleId: id) {
+                    self.queuedBundleGeneration &+= 1
+                }
+                self.nextBundleLock.unlock()
             }
             call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
             return true
