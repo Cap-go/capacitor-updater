@@ -8,6 +8,7 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
@@ -674,6 +675,66 @@ public class HttpsOnlyBuiltinMinimumTest {
         );
         verify(plugin, never())._reload();
         assertEquals(retained.getId(), updater.getNextBundle().getId());
+    }
+
+    /** Rollback must not restore a below-floor bundle to an empty queue while preserving a queued replacement. */
+    @Test
+    public void rollbackDoesNotRestoreBelowFloorBundleToEmptyQueueWhilePreservingReplacement() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        BundleInfo validNext = retainedBundle(updater, "valid00001", "2.2.0");
+        CapgoUpdater.ResetState state = new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, retained.getId());
+
+        updater.restoreResetStatePreservingNextBundle(state, retained.getId());
+        assertNull(updater.getNextBundle());
+
+        assertFalse(updater.setNextBundleIfEmpty(retained.getId()));
+        assertNull(updater.getNextBundle());
+
+        assertTrue(updater.setNextBundle(validNext.getId()));
+        updater.restoreResetStatePreservingNextBundle(state, retained.getId());
+        assertEquals(validNext.getId(), updater.getNextBundle().getId());
+    }
+
+    /** Failed reload staging must preserve a queue cleared after snapshot capture even if the snapshot held a below-floor bundle. */
+    @Test
+    public void failedReloadStagingPreservesClearedQueueWhenSnapshotHadBelowFloorBundle() throws IOException {
+        StatsCapturingUpdater updater = spy(activationUpdater());
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        BundleInfo validNext = retainedBundle(updater, "valid00001", "2.2.0");
+        assertTrue(updater.setNextBundle(validNext.getId()));
+
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        doAnswer((invocation) -> {
+            Runnable work = invocation.getArgument(0);
+            work.run();
+            return new Thread();
+        })
+            .when(plugin)
+            .startNewThread(any(Runnable.class));
+
+        doAnswer((invocation) -> {
+            assertTrue(updater.setNextBundle(retained.getId()));
+            return invocation.callRealMethod();
+        })
+            .when(updater)
+            .captureResetState();
+        doAnswer((invocation) -> {
+            BundleInfo staged = invocation.getArgument(0);
+            assertEquals(validNext.getId(), staged.getId());
+            assertTrue(updater.ensureNextBundleClearedIfMatches(retained.getId()));
+            return false;
+        })
+            .when(updater)
+            .stagePendingReload(any(BundleInfo.class));
+
+        PluginCall call = mock(PluginCall.class);
+        plugin.reload(call);
+
+        verify(call).reject(contains("Reload failed"));
+        assertNull(updater.getNextBundle());
     }
 
     /** Manual set reports an incompatible existing bundle without reloading or mutating state. */

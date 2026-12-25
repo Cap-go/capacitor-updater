@@ -6249,20 +6249,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                        let requestedManifestEntries,
                        !existing.isErrorStatus(),
                        !Self.shouldRetryDownloadForExistingBundle(existing) {
-                        let recorded: CompletedDownloadFingerprint?
-                        if existing.getId() == versionSnapshot.existing?.getId() {
-                            recorded = versionSnapshot.recordedFingerprint
-                        } else {
-                            self.downloadLock.lock()
-                            recorded = self.completedDownloadFingerprintsByBundleId[existing.getId()]
-                            self.downloadLock.unlock()
-                        }
-                        if let recorded {
-                            if recorded == .manifest(requestedManifestEntries) {
-                                prNeedsDownload = false
-                            } else {
-                                hasMismatchedManifestFingerprint = true
-                            }
+                        self.downloadLock.lock()
+                        let currentRecorded = self.completedDownloadFingerprintsByBundleId[existing.getId()]
+                        self.downloadLock.unlock()
+                        if currentRecorded == .manifest(requestedManifestEntries) {
+                            prNeedsDownload = false
+                        } else if let recorded = currentRecorded
+                            ?? (existing.getId() == versionSnapshot.existing?.getId() ? versionSnapshot.recordedFingerprint : nil) {
+                            hasMismatchedManifestFingerprint = recorded != .manifest(requestedManifestEntries)
                         }
                     }
                     if effectiveManifest == nil && res.checksum.isEmpty && !retainedErrorBlocksAutoUpdate {

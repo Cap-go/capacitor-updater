@@ -5650,7 +5650,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     }
                     if (stagedSequence == null) {
                         // Failed builtin preparation already rolled back under the updater lock.
-                        if (!next.isBuiltin()) this.implementation.restoreResetState(previousState);
+                        if (!next.isBuiltin()) this.implementation.restoreResetStatePreservingNextBundle(previousState);
                     } else if (this.reloadSupersededByPageReplacement.get()) {
                         this.finishSupersededUntrackedStage(stagedSequence);
                     } else if (

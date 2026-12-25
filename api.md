@@ -832,9 +832,12 @@ Common use cases:
 If no update is pending (no call to {@link next}), this simply reloads the current bundle.
 If `builtinMinimum` rejects a pending bundle below the native version, that rejected pending
 update is cleared from the queue if it is still queued, and the promise rejects with code
-`VERSION_BELOW_NATIVE` and a message naming both versions. The current bundle remains
-unchanged, and a subsequent `reload()` re-evaluates the queue (reloading the current bundle
-when no other bundle is queued, or applying a newly queued bundle).
+`VERSION_BELOW_NATIVE` and a message naming both versions. On Android, if committing the
+preference removal fails, the rejected bundle may remain queued, `failed to clear pending
+bundle from queue` is appended to the rejection message, and a subsequent `reload()` can
+reject the same bundle again. Otherwise the current bundle remains unchanged, and a
+subsequent `reload()` re-evaluates the queue (reloading the current bundle when no other
+bundle is queued, or applying a newly queued bundle).
 
 **Returns**
 

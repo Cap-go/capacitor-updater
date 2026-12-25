@@ -1868,6 +1868,15 @@ public class CapgoUpdater {
         logger.debug("builtinMinimum skipped: cannot parse bundle version '" + version + "' or native version '" + this.versionBuild + "'");
     }
 
+    /** Pure version-floor predicate with no logging or stats side effects, for rollback eligibility checks. */
+    boolean isVersionBelowBuiltin(final String version) {
+        if (!this.builtinMinimum) {
+            return false;
+        }
+        final int cmp = compareCoreVersionStrings(version, this.versionBuild);
+        return cmp != Integer.MIN_VALUE && cmp < 0;
+    }
+
     /**
      * builtinMinimum gate: a bundle may never roll the app below its native version. Skipped (debug log) when
      * either version string does not parse, so unversioned bundles keep working. Consecutive identical
@@ -5618,6 +5627,7 @@ public class CapgoUpdater {
                                 !fallbackInfo.isErrorStatus() &&
                                 !fallbackInfo.isDeleted() &&
                                 !fallbackInfo.isDeleting() &&
+                                !this.isVersionBelowBuiltin(fallbackInfo.getVersionName()) &&
                                 this.bundleExists(fallbackNextBundleId);
                             final String resolvedNextBundleId = eligible ? fallbackNextBundleId : null;
                             final ResetState resolvedState =
@@ -8160,6 +8170,9 @@ public class CapgoUpdater {
                 }
                 synchronized (bundleInfoLockFor(next)) {
                     final BundleInfo newBundle = this.getBundleInfo(next);
+                    if (onlyIfEmpty && !newBundle.isBuiltin() && this.isVersionBelowBuiltin(newBundle.getVersionName())) {
+                        return false;
+                    }
                     if (!newBundle.isBuiltin() && !this.bundleExists(next)) {
                         return false;
                     }
