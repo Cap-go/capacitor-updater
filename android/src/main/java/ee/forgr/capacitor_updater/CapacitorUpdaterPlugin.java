@@ -316,6 +316,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final AtomicLong previewSelections = new AtomicLong();
     // Orders a preview selection against a preview exit's check-and-finalize (see finishPreviewExit).
     private final Object previewSelectionLock = new Object();
+    // Guarded by previewSelectionLock. A persisted fallback alone does not imply a live owner.
+    private int previewStartsInProgress;
     // The newest reload whose dispatch failed before loadUrl (guarded by readyGuardLock): its page never
     // loads, so a failed stage that would restore its guard gives readiness to the live page instead.
     private long lastUndispatchedReload = 0L;
@@ -734,9 +736,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     private PreviewSelectionFailure selectPreviewMarkingIt(final String id) {
         synchronized (this.previewSelectionLock) {
-            // Session start can already own a fallback before it marks the session active.
-            final boolean needsFallback =
-                !Boolean.TRUE.equals(this.previewSessionEnabled) && this.implementation.getPreviewFallbackBundle() == null;
+            final boolean needsFallback = !Boolean.TRUE.equals(this.previewSessionEnabled) && this.previewStartsInProgress == 0;
             if (needsFallback && !this.preparePreviewFallbackIfNeeded()) {
                 return PreviewSelectionFailure.FALLBACK;
             }
@@ -4668,6 +4668,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return true;
     }
 
+    private boolean pendingMeetsFloorForReload(final BundleInfo pending) {
+        if (this.implementation.meetsBuiltinMinimum(pending)) {
+            return true;
+        }
+        if (this.implementation.clearNextBundleIfMatches(pending.getId())) {
+            logger.warn("Discarded pending bundle below native version on reload: " + pending.getId());
+        }
+        return false;
+    }
+
     @PluginMethod
     public void reload(final PluginCall call) {
         startNewThread(() -> {
@@ -4680,7 +4690,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     next != null &&
                     !next.isErrorStatus() &&
                     !next.getId().equals(current.getId()) &&
-                    this.implementation.meetsBuiltinMinimum(next)
+                    this.pendingMeetsFloorForReload(next)
                 ) {
                     final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
                     final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
@@ -4887,10 +4897,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         startNewThread(() -> {
+            boolean fallbackReady = false;
             try {
-                final boolean fallbackReady;
                 synchronized (this.previewSelectionLock) {
-                    fallbackReady = this.preparePreviewFallbackIfNeeded();
+                    fallbackReady = this.previewStartsInProgress > 0 || this.preparePreviewFallbackIfNeeded();
+                    if (fallbackReady) {
+                        this.previewStartsInProgress++;
+                    }
                 }
                 if (!fallbackReady) {
                     this.hidePreviewTransitionLoader("preview-session-fallback-failed");
@@ -4931,6 +4944,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.hidePreviewTransitionLoader("preview-session-failed");
                 logger.error("Could not start preview session " + e.getMessage());
                 call.reject("Could not start preview session", e);
+            } finally {
+                if (fallbackReady) {
+                    synchronized (this.previewSelectionLock) {
+                        this.previewStartsInProgress--;
+                    }
+                }
             }
         });
     }

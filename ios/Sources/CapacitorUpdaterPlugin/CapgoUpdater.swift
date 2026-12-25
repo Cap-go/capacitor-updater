@@ -846,9 +846,11 @@ import UIKit
         guard self.builtinMinimum else {
             return
         }
-        guard CapgoSemanticVersion.hasFloorVersionSyntax(version),
+        // v8 ignored leading "+" separators on offers. Keep the native build syntax check unchanged.
+        let offered = String(version.drop { $0 == "+" || $0.isWhitespace })
+        guard CapgoSemanticVersion.hasFloorVersionSyntax(offered),
               CapgoSemanticVersion.hasFloorVersionSyntax(self.versionBuild),
-              let order = CapgoSemanticVersion.compareNumericCore(version, self.versionBuild) else {
+              let order = CapgoSemanticVersion.compareNumericCore(offered, self.versionBuild) else {
             logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
             return
         }

@@ -30,6 +30,19 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     // MARK: - builtinMinimum
 
+    func testLeadingPlusCannotBypassFloor() throws {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        for label in ["+1.2.0", "+1.2.0+build", "1.2.0+build"] {
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin(label), label) {
+                XCTAssertEqual(($0 as NSError).code, 8)
+            }
+        }
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0+build"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("+2.0.0"))
+    }
+
     func testEmbeddedSpacesCannotRaiseFloorVersion() throws {
         let updater = makeUpdater()
         updater.versionBuild = "10.0.0"

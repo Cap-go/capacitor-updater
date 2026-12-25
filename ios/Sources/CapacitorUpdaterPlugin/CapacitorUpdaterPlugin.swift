@@ -2377,6 +2377,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func pendingMeetsFloorForReload(_ pending: BundleInfo) -> Bool {
+        if self.fallbackMeetsVersionFloor(pending) {
+            return true
+        }
+        if self.implementation.clearNextBundleIfMatches(bundleId: pending.getId()) {
+            logger.warn("Discarded pending bundle below native version on reload: \(pending.getId())")
+        }
+        return false
+    }
+
     @objc func reload(_ call: CAPPluginCall) {
         // Decide and stage under nextBundleLock, like set() and the direct update, so a concurrent direct update
         // sees this activation through activeBundleGeneration.
@@ -2394,7 +2404,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            let next = next,
            !next.isErrorStatus(),
            next.getId() != current.getId(),
-           self.fallbackMeetsVersionFloor(next) {
+           self.pendingMeetsFloorForReload(next) {
             let previousState = self.implementation.captureResetState()
             let previousBundleName = current.getVersionName()
             logger.info("Applying pending bundle before reload: \(next.toString())")

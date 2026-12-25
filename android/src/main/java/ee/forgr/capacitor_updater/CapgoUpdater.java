@@ -1484,7 +1484,14 @@ public class CapgoUpdater {
         if (!this.builtinMinimum) {
             return;
         }
-        final int cmp = compareCoreVersionStrings(version, this.versionBuild);
+        // Match v8 iOS for offers without changing the native build syntax check.
+        int start = 0;
+        while (
+            version != null && start < version.length() && (version.charAt(start) == '+' || isFloorUnicodeWhitespace(version.charAt(start)))
+        ) {
+            start++;
+        }
+        final int cmp = compareCoreVersionStrings(version == null ? null : version.substring(start), this.versionBuild);
         if (cmp == Integer.MIN_VALUE) {
             logBuiltinMinimumParseSkipped(version);
             return;

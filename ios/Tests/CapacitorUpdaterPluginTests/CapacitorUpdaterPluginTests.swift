@@ -2076,6 +2076,25 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.getNextBundle()?.getId(), id)
     }
 
+    func testReloadDiscardsRejectedPendingBeforeRestart() throws {
+        let (plugin, updater) = try floorFixture()
+        let old = updater.getCurrentBundleId()
+        updater.restoreResetState(.init(currentBundlePath: "", fallbackBundleId: "last-good", nextBundleId: old))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), old)
+        var resolutions = 0
+        plugin.reload(try XCTUnwrap(CAPPluginCall(callbackId: "reload", options: [:],
+            success: { _, _ in
+                resolutions += 1
+                XCTAssertNil(updater.captureResetState().nextBundleId)
+                XCTAssertEqual(updater.getNextBundle()?.isUnknown(), true)
+            }, error: { _ in XCTFail("Current bundle should restart") })))
+        XCTAssertEqual(resolutions, 1)
+        XCTAssertEqual(plugin.reloadedIds, [BundleInfo.ID_BUILTIN])
+        XCTAssertTrue(updater.isUsingBuiltin())
+        XCTAssertEqual(updater.captureResetState().fallbackBundleId, "last-good")
+        XCTAssertNil(updater.captureResetState().nextBundleId)
+    }
+
     func testPublicFloorRejectionsAndResetTargets() throws {
         let (plugin, updater) = try floorFixture()
         let id = updater.getCurrentBundleId()
@@ -2099,9 +2118,9 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(reloaded)
         XCTAssertEqual(plugin.reloadedIds, [BundleInfo.ID_BUILTIN])
         XCTAssertTrue(updater.isUsingBuiltin())
-        XCTAssertEqual(updater.captureResetState().nextBundleId, id)
+        XCTAssertNil(updater.captureResetState().nextBundleId)
         XCTAssertFalse(updater.set(id: id))
-        XCTAssertEqual(updater.captureResetState().nextBundleId, id)
+        XCTAssertNil(updater.captureResetState().nextBundleId)
         queue()
         var rejected = false
         plugin.reset(try XCTUnwrap(CAPPluginCall(callbackId: "pending", options: ["usePendingBundle": true],

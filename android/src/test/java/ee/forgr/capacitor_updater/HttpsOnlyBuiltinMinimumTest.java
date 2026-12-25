@@ -270,6 +270,106 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void leadingPlusCannotBypassFloor() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        for (String label : List.of("+1.2.0", "+1.2.0+build", "1.2.0+build")) {
+            assertThrows(CapgoUpdater.VersionBelowNativeException.class, () -> updater.requireVersionNotBelowBuiltin(label));
+        }
+        updater.requireVersionNotBelowBuiltin("2.0.0+build");
+        updater.requireVersionNotBelowBuiltin("+2.0.0");
+    }
+
+    @Test
+    public void reloadDiscardsRejectedPendingBeforeRestart() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        assertTrue(updater.set(live));
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "1.9.9").getId()));
+        updater.builtinMinimum = true;
+        CapacitorUpdaterPlugin plugin = org.mockito.Mockito.spy(activationPlugin(updater));
+        org.mockito.Mockito.doAnswer((invocation) -> {
+            assertEquals(live.getId(), updater.getCurrentBundle().getId());
+            assertNull(updater.getNextBundle());
+            return true;
+        })
+            .when(plugin)
+            ._reload();
+        PluginCall call = mock(PluginCall.class);
+        plugin.reload(call);
+        verify(plugin)._reload();
+        verify(call).resolve();
+        verifyNoMoreInteractions(call);
+        assertNull(updater.getNextBundle());
+    }
+
+    private CapacitorUpdaterPlugin previewPlugin(StatsCapturingUpdater updater, BundleInfo preview) throws Exception {
+        updater.prefs
+            .edit()
+            .putString("CapacitorUpdater.previewSessions", new JSONObject().put(preview.getId(), new JSONObject()).toString())
+            .commit();
+        CapacitorUpdaterPlugin plugin = org.mockito.Mockito.spy(activationPlugin(updater));
+        plugin.setBridge(mock(com.getcapacitor.Bridge.class));
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "prefs", updater.prefs);
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "editor", updater.editor);
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "allowPreview", true);
+        org.mockito.Mockito.doReturn(true).when(plugin).reloadWithoutWaitingForAppReady();
+        return plugin;
+    }
+
+    @Test
+    public void savedPreviewReplacesStaleFallbackAndLiveSettings() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo preview = retainedBundle(updater, "preview001", "2.3.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, preview);
+        assertTrue(updater.setPreviewFallbackBundle(retainedBundle(updater, "stale00001", "2.0.0").getId()));
+        assertTrue(updater.set(retainedBundle(updater, "live000001", "2.1.0")));
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "2.2.0").getId()));
+        updater.appId = "live.app";
+        updater.prefs
+            .edit()
+            .putString(CapacitorUpdaterPlugin.DEFAULT_CHANNEL_PREF_KEY, "live-channel")
+            .putString("CapacitorUpdater.previewPreviousAppId", "old.app")
+            .putString("CapacitorUpdater.previewPreviousDefaultChannel", "old-channel")
+            .putString("CapacitorUpdater.previewPreviousNextBundle", "oldqueue01")
+            .commit();
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(preview.getId());
+        plugin.setPreview(call);
+        verify(call).resolve();
+        assertTrue(plugin.previewSessionEnabled);
+        assertEquals(preview.getId(), updater.getCurrentBundle().getId());
+        assertEquals("live000001", updater.getPreviewFallbackBundle().getId());
+        assertEquals("live.app", updater.prefs.getString("CapacitorUpdater.previewPreviousAppId", null));
+        assertEquals("live-channel", updater.prefs.getString("CapacitorUpdater.previewPreviousDefaultChannel", null));
+        assertEquals("queued0001", updater.prefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
+    }
+
+    @Test
+    public void failedStartLocksFallbackSaveAndDoesNotOwnItAfterFailure() throws Exception {
+        StatsCapturingUpdater updater = org.mockito.Mockito.spy(activationUpdater());
+        updater.builtinMinimum = true;
+        BundleInfo preview = retainedBundle(updater, "preview001", "1.9.9");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, preview);
+        assertTrue(updater.set(retainedBundle(updater, "live000001", "2.1.0")));
+        Object lock = org.robolectric.util.ReflectionHelpers.getField(plugin, "previewSelectionLock");
+        org.mockito.Mockito.doAnswer((invocation) -> {
+            assertTrue("Saving the fallback must exclude a concurrent selection", Thread.holdsLock(lock));
+            return invocation.callRealMethod();
+        })
+            .when(updater)
+            .setPreviewFallbackBundle("live000001");
+        PluginCall start = mock(PluginCall.class);
+        when(start.getString("name")).thenThrow(new IllegalStateException("interrupted start"));
+        plugin.startPreviewSession(start);
+        verify(updater).setPreviewFallbackBundle("live000001");
+        assertFalse(plugin.previewSessionEnabled);
+        assertFalse(plugin.setPreviewFromShakeMenu(preview.getId()));
+        assertTrue(updater.stats.contains("version_below_native:1.9.9"));
+        assertNull(updater.getPreviewFallbackBundle());
+    }
+
+    @Test
     public void rejectedSelectionPreservesFallbackDuringPreviewStart() throws Exception {
         StatsCapturingUpdater updater = activationUpdater();
         updater.builtinMinimum = true;
@@ -469,8 +569,9 @@ public class HttpsOnlyBuiltinMinimumTest {
         verify(call).resolve();
         verifyNoMoreInteractions(call);
         assertEquals(List.of(BundleInfo.ID_BUILTIN), reloaded);
-        assertFalse(updater.setQueuedBundle(updater.getNextBundle()));
-        assertEquals(old.getId(), updater.getNextBundle().getId());
+        assertNull(updater.getNextBundle());
+        assertFalse(updater.setQueuedBundle(old));
+        assertNull(updater.getNextBundle());
         assertTrue(updater.isUsingBuiltin());
     }
 
