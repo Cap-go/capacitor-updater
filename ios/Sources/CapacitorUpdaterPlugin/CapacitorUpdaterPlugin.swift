@@ -2477,8 +2477,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func queueBundleForNextBackgroundInstall(_ next: BundleInfo, retryGeneration: UInt64? = nil) -> QueueNextBundleResult {
         self.nextBundleLock.lock()
         // Recovery releases the lock to restore the page. A newer next() wins even if its queue was since consumed.
-        if let retryGeneration,
-           retryGeneration != self.queuedBundleGeneration || self.implementation.getNextBundle()?.isUnknown() == false {
+        if let retryGeneration, retryGeneration != self.queuedBundleGeneration {
             self.nextBundleLock.unlock()
             return .noUpdateNeeded
         }

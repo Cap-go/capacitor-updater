@@ -3662,6 +3662,39 @@ class CapacitorUpdaterTests: XCTestCase {
         }
     }
 
+    func testFailedDirectUpdateReplacesOlderQueuedBundle() throws {
+        let (plugin, updater) = try makeSplashTimeoutPlugin()
+        defer { clearDelayStorage() }
+        let older = makeOnlyDownloadBundle(id: "older00001", version: "1.5.0")
+        updater.existingBundleValue = older
+        XCTAssertTrue(updater.setNextBundle(next: older.getId()))
+        let update = try XCTUnwrap(updater.downloadedBundleValue)
+        plugin.reloadResult = { _ in false }
+
+        plugin.backgroundDownload()
+
+        XCTAssertEqual(plugin.reloadCalls, 1)
+        XCTAssertEqual(updater.getNextBundle()?.getId(), update.getId())
+        XCTAssertEqual(plugin.notifiedEventNames.filter { $0 == "updateAvailable" }.count, 1)
+        let bundle = plugin.notifiedEventPayloads["updateAvailable"]?["bundle"] as? [String: Any]
+        XCTAssertEqual(bundle?["id"] as? String, update.getId())
+        XCTAssertFalse(plugin.notifiedEventNames.contains("downloadFailed"))
+        XCTAssertFalse(updater.sentStatsActions.contains("download_fail"))
+    }
+
+    func testDirectUpdateRetryPreservesConsumedNextAfterReloadFloorDiscard() throws {
+        var resolved = false
+        let call = try XCTUnwrap(makeNextCall(id: BundleInfo.ID_BUILTIN) { resolved = true })
+        let (plugin, updater, _) = try runDirectUpdateWithReloadFloorDiscard(markStagedError: false) { plugin, updater in
+            plugin.next(call)
+            // Model consumption before the retry takes the lock again. Only the generation records the selection.
+            XCTAssertTrue(updater.clearNextBundleIfMatches(bundleId: BundleInfo.ID_BUILTIN))
+        }
+        XCTAssertTrue(resolved)
+        XCTAssertNil(updater.getNextBundle())
+        XCTAssertFalse(plugin.notifiedEventNames.contains("updateAvailable"))
+    }
+
     func testDirectUpdateRetryPreservesNextAfterReloadFloorDiscard() throws {
         let choice = makeOnlyDownloadBundle(id: "choice0001", version: "3.0.0")
         var resolved = false
