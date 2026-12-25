@@ -998,7 +998,8 @@ jobs:
             os: macos-latest
             runtime: '26.5'
     steps:
-      # Avoid indexing extracted apps and first-boot simulator data while XCTest launches.
+      # Spotlight workers stayed busy with only / disabled. Include the separate
+      # data and mounted runtime volumes before checkout on this disposable VM.
       - &maestro_host_indexing
         name: Pause Spotlight indexing on the disposable Mac
         if: runner.environment == 'github-hosted'
@@ -1007,7 +1008,7 @@ jobs:
           import subprocess
 
           try:
-              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-i', 'off', '/'], timeout=5, check=True)
+              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-a', '-i', 'off'], timeout=5, check=True)
           except (OSError, subprocess.SubprocessError) as error:
               print(f'::warning::Could not pause Spotlight indexing: {error}')
           PYTHON
