@@ -900,6 +900,9 @@ run_edge_case_once edge-direct-network-drop
             except ProcessLookupError:
                 pass
 
+    def test_fast_ui_waits_for_guest_preferences_before_write(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-preflight')
+
     def test_hosted_boot_defers_write_after_marginal_ui_response(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='marginal-ui')
 
@@ -928,13 +931,19 @@ run_edge_case_once edge-direct-network-drop
         xcrun.write_text(f"""#!/bin/sh
 echo "$*" >> "$HOME/calls"
 case "$BOOT_STATE:$2" in
-  ui-failure:ui|preferences-failure:spawn) exit 17 ;;
+  ui-failure:ui) exit 17 ;;
+  preferences-failure:spawn) if [ "$5" = write ]; then exit 17; fi ;;
   shared-deadline:bootstatus) sleep 0.7 ;;
   shared-deadline:ui) sleep 1.5; touch "$HOME/ui-complete"; echo light ;;
-  read-failure:spawn) if [ "$5" = read ]; then exit 17; fi ;;
-  slow-write:spawn) sleep 6 ;;
+  read-failure:spawn) if [ "$5" = read ] && [ "$6" != -g ]; then exit 17; fi ;;
+  slow-write:spawn) if [ "$5" = write ]; then sleep 6; fi ;;
+  slow-preflight:spawn)
+    if [ "$6" = -g ] && [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 3.1
+    fi ;;
   slow-spawn:spawn)
-    if [ "$5" = read ] && [ ! -f "$HOME/sampled" ]; then
+    if [ "$5" = read ] && [ "$6" != -g ] && [ ! -f "$HOME/sampled" ]; then
       touch "$HOME/sampled"
       sleep 3.1
     fi ;;
@@ -1053,9 +1062,11 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 calls = (self.root / 'calls').read_text().splitlines()
                 if boot_state in ('ui-failure', 'ui-unknown'):
                     self.assertFalse(any('defaults write' in line for line in calls))
+                if boot_state == 'read-failure':
+                    self.assertTrue(any('defaults read com.apple.Accessibility' in line for line in calls))
                 if boot_state == 'preferences-failure':
                     self.assertIn(f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true', calls)
-                    self.assertFalse(any('defaults read' in line for line in calls))
+                    self.assertFalse(any('defaults read com.apple.Accessibility' in line for line in calls))
                 if boot_state == 'shared-deadline':
                     self.assertIn(f'simctl ui {simulator} appearance', calls)
                     self.assertIn('Timed out after 2s: bash', result.stdout)
@@ -1090,7 +1101,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             expected = [probe, read] * samples
             if boot_state == 'slow-spawn':
                 expected = [probe, read] + expected
-            if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui'):
+            if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui', 'slow-preflight'):
                 expected = [probe] + expected
             if boot_state == 'slow-pair':
                 expected = [probe, read] * 4
@@ -1100,11 +1111,15 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertNotIn('iostat', calls)
             preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
             self.assertNotIn('defaults domains', calls)
+            preflight = f'simctl spawn {simulator} defaults read -g'
+            self.assertEqual(calls.count(preflight), 2 if boot_state == 'slow-preflight' else int(trim))
+            if trim:
+                self.assertLess(calls.rindex(preflight), calls.index(preferences))
             self.assertEqual(calls.count(preferences), 1)
             self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
             self.assertLess(calls.index(probe), calls.index(preferences))
             self.assertLess(calls.index(preferences), calls.index(read))
-            if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui'):
+            if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui', 'slow-preflight'):
                 self.assertEqual(calls[:calls.index(preferences)].count(probe), 2)
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
         if trim:

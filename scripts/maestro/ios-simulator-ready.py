@@ -55,6 +55,15 @@ def responsive_preferences(device, started, hosted):
     return read is not None
 
 
+def ready_to_write(device, started):
+    # A fast UI reply does not exercise guest process startup or cfprefsd.
+    # Read one existing domain without depending on Reduce Motion being set.
+    if time.monotonic() - started >= MAX_LATENCY / 2:
+        return False
+    read = sample("spawn", device, "defaults", "read", "-g")
+    return read is not None and time.monotonic() - started < MAX_LATENCY / 2
+
+
 def wait_for_ui(device):
     required = 2 if os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0" else 1
     configured = False
@@ -65,8 +74,7 @@ def wait_for_ui(device):
             responsive = 0
             continue
         # Reserve at least half the hosted round for the one-shot write.
-        # A UI reply just under the probe cap is still a busy simulator.
-        if not configured and required > 1 and time.monotonic() - started >= MAX_LATENCY / 2:
+        if not configured and required > 1 and not ready_to_write(device, started):
             continue
         if not configured:
             # Write once, only after the UI responds. Never repeat a mutation.
