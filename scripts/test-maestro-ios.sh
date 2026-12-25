@@ -164,7 +164,7 @@ install_example_app() {
   if (( $# )); then
     local remaining=$(( $1 - SECONDS ))
     (( remaining > 0 )) || return 124
-    run_with_timeout "$remaining" xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
+    run_ios_cancellable "$remaining" startup xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
   else
     xcrun simctl install "$SIMULATOR_ID" "$APP_PATH"
   fi
@@ -440,7 +440,7 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
     launch_ms=$(python3 -c 'import time; print(time.time_ns() // 1000000)')
     launch_limit=90
     if (( flow_seconds < launch_limit )); then launch_limit=$flow_seconds; fi
-    run_with_timeout "$launch_limit" bash -ec '
+    run_ios_cancellable "$launch_limit" startup bash -ec '
       until app=$(xcrun simctl get_app_container "$1" "$2" app 2>/dev/null) &&
         [[ -n "$app" && -f "$app/Info.plist" ]]; do
         sleep 0.5

@@ -135,10 +135,10 @@ APP_PATH=/example.app
 ASSUME_CLEAN_INSTALL=1
 await_ios_bootstrap_driver() { :; }
 run_ios_driver_startup() { SECONDS=$((SECONDS + 3)); }
-run_with_timeout() {
+run_ios_cancellable() {
   (( $1 > 0 && $1 <= 7 )) || exit 19
   shift
-  [[ "$*" == "xcrun simctl install fake-device /example.app" ]] || exit 20
+  [[ "$*" == "startup xcrun simctl install fake-device /example.app" ]] || exit 20
   SECONDS=$((SECONDS + 7))
 }
 """ + setup + '\necho unexpected-prelaunch')
@@ -160,7 +160,7 @@ run_cleanup_command() {
   echo "$4 $1"
   SECONDS=$((SECONDS + $1))
 }
-run_with_timeout() { exit 19; }
+run_ios_cancellable() { exit 19; }
 install_example_app "$((SECONDS + TEST_END))"
 """, ending=str(budget))
             self.assertEqual(result.returncode, 124, result.stderr)
@@ -191,6 +191,12 @@ touch "$RESULTS_DIR/runner-metadata.txt"
 install_example_app() { test -d "$RESULTS_DIR/artifacts/App.app" && echo install; }
 await_ios_bootstrap_driver() { echo bootstrap; }
 run_ios_driver_startup() { test -d "$CAPGO_MAESTRO_SMOKE_DRIVER_DIR" && echo driver; }
+run_ios_cancellable() {
+  [[ "$2" == startup ]] || exit 14
+  local limit=$1
+  shift 2
+  run_with_timeout "$limit" "$@"
+}
 run_with_timeout() {
   if [[ "$2" == bash ]]; then
     [[ "$5" == smoke-launch && "$6" == fake-device && "$7" == fake-app ]] || exit 10
@@ -441,6 +447,34 @@ run_ios_driver_startup 420 bash
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ['10', '90'])
+
+    def test_parent_cancellation_stops_smoke_registration(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        start = smoke.index('    run_ios_cancellable "$launch_limit"')
+        launch = smoke[start:smoke.index('    flow_seconds=', start)]
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        fake = self.root / 'xcrun'
+        fake.write_text("""#!/bin/sh
+if [ "$2" = get_app_container ]; then
+  kill -TERM "$RUNNER_PID"
+  sleep 1
+  echo "$RESULTS_DIR"
+else
+  echo late-launch
+fi
+""")
+        fake.chmod(0o755)
+        (self.results / 'Info.plist').touch()
+        result = self.run_shell(helper + """
+export PATH="$(dirname "$RESULTS_DIR"):$PATH"
+export RUNNER_PID=$$
+SIMULATOR_ID=fake-device
+APP_ID=fake-app
+launch_limit=5
+trap 'echo cleanup' EXIT
+""" + launch)
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['cleanup'])
 
     def test_parent_only_cancellation_stops_startup_before_cleanup(self):
         helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
@@ -921,6 +955,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
         env = {'PATH': f'{tools}:{self.root}/sdk/emulator:{os.environ["PATH"]}',
                'HOME': str(self.root), 'TMPDIR': str(self.root), 'ANDROID_HOME': str(self.root / 'sdk'),
+               'GITHUB_PATH': str(self.root / 'github-path'),
                'BOOT_STATE': boot_state,
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR': str(self.root),
                'CAPGO_MAESTRO_IOS_BOOTSTRAP_INSTALL_SECONDS': '5'}
@@ -951,6 +986,8 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 self.assertNotIn('simctl boot', (self.root / 'calls').read_text())
             result = subprocess.run(['bash', str(script), command], env=env,
                                     capture_output=True, text=True, timeout=10)
+            if command == 'start':
+                self.assertFalse((self.root / 'github-path').exists())
             if command == 'wait' and boot_state == 'missing-assets':
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((state / 'status').read_text().strip(), 'failed:asset preparation')

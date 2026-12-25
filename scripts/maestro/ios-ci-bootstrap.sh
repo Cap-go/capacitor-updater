@@ -212,9 +212,7 @@ start_bootstrap() {
   # Never recursively delete a caller-supplied directory. Only reset our coordination files.
   rm -f "$STATUS_FILE" "$STATUS_FILE.tmp" "$STAGE_FILE" "$PID_FILE" "$LOG_FILE" \
     "$MAESTRO_READY_FILE" "$SIMULATOR_ID_FILE" "$SIMULATOR_ID_FILE.tmp"
-  if [[ -n "${GITHUB_PATH:-}" ]]; then
-    echo "$MAESTRO_BIN_DIR" >> "$GITHUB_PATH"
-  fi
+  # Setup Maestro publishes its bin directory after checking the cached install.
 
   nohup bash "${BASH_SOURCE[0]}" run > "$LOG_FILE" 2>&1 < /dev/null &
   echo "$!" > "$PID_FILE"
