@@ -256,7 +256,7 @@ STUB
             'curl': 'echo "$*" >> "$HOME/calls"; test -f "$HOME/started"',
             'xcrun': r'''echo "$* port=${SIMCTL_CHILD_PORT:-}" >> "$HOME/calls"
 case "$2" in
-  install) test -f "$4/Info.plist" ;;
+  install) test -f "$4/Info.plist" && touch "$HOME/installed" ;;
   get_app_container)
     if [ ! -f "$HOME/registered" ]; then
       touch "$HOME/registered"
@@ -274,7 +274,10 @@ case "$2" in
     fi
     echo "$HOME/prepared/maestro-driver-iosUITests-Runner.app" ;;
   launch)
-    test -f "$HOME/registered" || exit 8
+    case "$LAUNCH" in
+      fresh|fresh-delayed|fresh-error) test -f "$HOME/installed" || exit 8 ;;
+      *) test -f "$HOME/registered" || exit 8 ;;
+    esac
     case "$LAUNCH" in
       handoff-status-failure)
         echo "$$" > "$HOME/failing-client"
@@ -292,8 +295,9 @@ case "$2" in
         echo "$$" > "$HOME/client-pid"
         echo "$4: 123" >> "$HOME/started"
         exec sleep 30 ;;
-      slow-lookup) : ;;
-      delayed|wrong)
+      fresh|slow-lookup) : ;;
+      fresh-error) exit 7 ;;
+      delayed|fresh-delayed|wrong)
         if [ ! -f "$HOME/denied" ]; then
           touch "$HOME/denied"
           bundle="$4"
@@ -357,6 +361,7 @@ esac''',
         # Launch must use the already extracted app.
         (lib / 'maestro-ios-driver.jar').unlink()
         for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
+                                       ('1', 'fresh', 0), ('1', 'fresh-delayed', 0), ('1', 'fresh-error', 7),
                                        ('1', 'handoff', 0), ('1', 'handoff-failure', 7), ('1', 'handoff-unready', 124),
                                        ('1', 'handoff-status-failure', 7), ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
             # Simulate the polling deadline elapsing while simctl is pending.
@@ -371,12 +376,15 @@ esac''',
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
-            for marker in ('registered', 'denied', 'started', 'probed', 'failing-client', 'responded-after-exit'):
+            for marker in ('installed', 'registered', 'denied', 'started', 'probed', 'failing-client', 'responded-after-exit'):
                 (self.root / marker).unlink(missing_ok=True)
             supervisor = source.with_name('ios-driver-timeout.sh')
             command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=4000; run_ios_driver_startup 4 bash "$2" selected "$3" "$4"'
             result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
+                                         'GITHUB_ACTIONS': 'true',
+                                         'CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL': '1' if launch.startswith('fresh') else '0',
+                                         'CAPGO_MAESTRO_LIVE_DRIVER_DIR': str(prepared),
                                          'FREE': free, 'LAUNCH': launch, 'CAPGO_DRIVER_LOG_DIR': str(work)},
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, expected, result.stderr)
@@ -389,11 +397,20 @@ esac''',
                 continue
             self.assertIn(f'simctl install selected {prepared}/{runner}.app', log)
             lookup = 'simctl get_app_container selected dev.mobile.maestro-driver-iosUITests.xctrunner app'
-            self.assertEqual(log.count(lookup), 2)
+            if launch.startswith('fresh'):
+                self.assertLess(log.index('simctl install'), log.index('simctl launch'))
+                if launch == 'fresh-delayed':
+                    self.assertEqual(log.count(lookup), 2)
+                    self.assertLess(log.index('simctl launch'), log.index(lookup))
+                    self.assertLess(log.rindex(lookup), log.rindex('simctl launch'))
+                else:
+                    self.assertNotIn(lookup, log)
+            else:
+                self.assertEqual(log.count(lookup), 2)
+                self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
             self.assertFalse((self.root / "late-lookup").exists())
-            self.assertLess(log.rindex(lookup), log.index('simctl launch selected'))
             self.assertEqual(log.count(f'simctl launch selected dev.mobile.maestro-driver-iosUITests.xctrunner port={port}'),
-                             2 if launch == 'delayed' else 1)
+                             2 if launch in ('delayed', 'fresh-delayed') else 1)
             if launch == 'blocked':
                 self.assertIn('Maestro responded before simctl launch returned', result.stdout)
                 self.assertNotIn('leaked-launch-child', result.stdout)

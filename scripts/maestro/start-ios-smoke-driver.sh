@@ -35,28 +35,42 @@ fi
 
 xcrun simctl install "$device" "$prepared/$runner.app"
 echo "Installed Maestro XCTest runner after ${SECONDS}s"
-# On a busy first boot, install can finish before the bundle ID resolves.
-# Poll registration only. The supervisor bounds install, lookup and launch together.
-while true; do
-  # A single blocked lookup can otherwise consume most of startup. The
-  # alarm survives exec and keeps the client in the supervisor process group.
-  # A descendant can hold a pipe open after the client exits. Unlink the
-  # prior file so its descendants cannot write into the next result.
-  rm -f "$work/registration.path"
-  if perl -e 'alarm 3; exec "xcrun", "simctl", "get_app_container", @ARGV, "app" or die $!' \
-    "$device" "$bundle" >"$work/registration.path" 2>"$work/registration.log" &&
-    app="$(<"$work/registration.path")" &&
-    [[ -f "$app/Info.plist" ]]; then
-    break
-  fi
-  if (( SECONDS >= 90 )); then
-    echo "Maestro XCTest runner did not register on $device" >&2
-    cat "$work/registration.log" >&2
-    exit 124
-  fi
-  sleep 0.5
-done
-echo "Resolved Maestro XCTest runner by bundle ID after ${SECONDS}s"
+wait_for_registration() {
+  # On a busy first boot, install can finish before the bundle ID resolves.
+  # Poll registration only. The supervisor bounds install, lookup and launch together.
+  while true; do
+    # A single blocked lookup can otherwise consume most of startup. The
+    # alarm survives exec and keeps the client in the supervisor process group.
+    # A descendant can hold a pipe open after the client exits. Unlink the
+    # prior file so its descendants cannot write into the next result.
+    rm -f "$work/registration.path"
+    if perl -e 'alarm 3; exec "xcrun", "simctl", "get_app_container", @ARGV, "app" or die $!' \
+      "$device" "$bundle" >"$work/registration.path" 2>"$work/registration.log" &&
+      app="$(<"$work/registration.path")" &&
+      [[ -f "$app/Info.plist" ]]; then
+      break
+    fi
+    if (( SECONDS >= 90 )); then
+      echo "Maestro XCTest runner did not register on $device" >&2
+      cat "$work/registration.log" >&2
+      exit 124
+    fi
+    sleep 0.5
+  done
+  echo "Resolved Maestro XCTest runner by bundle ID after ${SECONDS}s"
+}
+
+# Hosted live flows install into a fresh simulator. Launch by bundle ID
+# directly: resolving the container separately costs another simulator
+# round trip and still cannot establish FrontBoard readiness.
+registration_pending=0
+if [[ "${GITHUB_ACTIONS:-}" == true && "${CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL:-}" == 1 &&
+      "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" == "$prepared" ]]; then
+  registration_pending=1
+else
+  wait_for_registration
+fi
+
 # A foreground launch can leave the host client waiting for a reply. Probe
 # the actual driver concurrently, inside the existing startup process group.
 launch_runner() {
@@ -166,5 +180,9 @@ while true; do
     exit 124
   fi
   sleep 0.5
+  if (( registration_pending )); then
+    wait_for_registration
+    registration_pending=0
+  fi
 done
 echo "Prebuilt Maestro XCTest runner ready on $device after ${SECONDS}s"
