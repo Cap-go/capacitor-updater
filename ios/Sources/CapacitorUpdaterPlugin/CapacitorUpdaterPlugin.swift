@@ -2653,7 +2653,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    /// Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE before changing state.
+    /// Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE and clearing it from the queue.
     @objc func reload(_ call: CAPPluginCall) {
         // Decide and stage under nextBundleLock, like set() and the direct update, so a concurrent direct update
         // sees this activation through activeBundleGeneration.
@@ -2675,6 +2675,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 do {
                     try self.implementation.requireVersionNotBelowBuiltin(next.getVersionName())
                 } catch {
+                    if self.implementation.clearNextBundleIfMatches(bundleId: next.getId()) {
+                        self.queuedBundleGeneration &+= 1
+                    }
                     self.nextBundleLock.unlock()
                     call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
                     return

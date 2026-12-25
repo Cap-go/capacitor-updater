@@ -56,6 +56,15 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     private final class ReloadTrackingPlugin: CapacitorUpdaterPlugin {
         var reloadCalls = 0
 
+        override init() {
+            super.init()
+            useQuietTestLogger()
+        }
+
+        override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool) {
+            // This test has no WebView bridge to receive plugin events.
+        }
+
         /// Simulates a successful WebView reload and records whether activation reached that step.
         override func reloadCurrentBundle() -> Bool {
             reloadCalls += 1
@@ -458,37 +467,149 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
-    /// Explicit reload must reject an incompatible pending bundle before reloading or clearing its ID.
-    func testReloadRejectsRetainedBundleAndKeepsItPending() throws {
+    /// Explicit reload rejects a below-floor pending bundle, clears it from the queue, and lets the next reload succeed.
+    func testReloadRejectsBelowFloorBundleClearsQueueAndAllowsSubsequentReload() throws {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
             XCTAssertTrue(updater.setNextBundle(next: bundle.getId()))
             let previousState = updater.captureResetState()
             let plugin = ReloadTrackingPlugin()
             install(updater, into: plugin)
+            let previousQueueGeneration = plugin.queuedBundleGeneration
             var rejectionMessages: [String] = []
             var rejectionCodes: [String?] = []
-            let call = try XCTUnwrap(CAPPluginCall(
-                callbackId: "reload-version-floor",
+            let firstCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "reload-version-floor-first",
                 methodName: "reload",
                 options: [:],
-                success: { _, _ in XCTFail("Reload must reject the old bundle") },
+                success: { _, _ in XCTFail("First reload must reject the below-floor bundle") },
                 error: { error in
                     rejectionMessages.append(error?.message ?? "")
                     rejectionCodes.append(error?.code)
                 }
             ))
 
-            plugin.reload(call)
-            plugin.reload(call)
+            plugin.reload(firstCall)
 
-            XCTAssertEqual(rejectionMessages, Array(repeating: "Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)", count: 2))
-            XCTAssertEqual(rejectionCodes, ["VERSION_BELOW_NATIVE", "VERSION_BELOW_NATIVE"])
+            XCTAssertEqual(rejectionMessages, ["Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)"])
+            XCTAssertEqual(rejectionCodes, ["VERSION_BELOW_NATIVE"])
             XCTAssertEqual(plugin.reloadCalls, 0)
             XCTAssertEqual(updater.captureResetState().currentBundlePath, previousState.currentBundlePath)
             XCTAssertEqual(updater.captureResetState().fallbackBundleId, previousState.fallbackBundleId)
-            XCTAssertEqual(updater.getNextBundle()?.getId(), bundle.getId())
+            XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
+            XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+            XCTAssertEqual(plugin.queuedBundleGeneration, previousQueueGeneration + 1)
+            XCTAssertTrue(updater.bundleExists(id: bundle.getId()))
             XCTAssertEqual(updater.getBundleInfo(id: bundle.getId()).getStatus(), BundleStatus.PENDING.storedValue)
             XCTAssertEqual(updater.sentStatsActions, ["set_next", "version_below_native"])
+
+            var secondResolved = false
+            let secondCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "reload-version-floor-second",
+                methodName: "reload",
+                options: [:],
+                success: { _, _ in secondResolved = true },
+                error: { error in XCTFail("Second reload must succeed cleanly, got: \(error?.message ?? "")") }
+            ))
+
+            plugin.reload(secondCall)
+
+            XCTAssertTrue(secondResolved)
+            XCTAssertEqual(plugin.reloadCalls, 1)
+            XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
+            XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+            XCTAssertEqual(updater.sentStatsActions, ["set_next", "version_below_native"])
+        }
+    }
+
+    /// Clearing a below-floor queued bundle keeps the active bundle and does not break valid pending or builtin reloads.
+    func testReloadBelowFloorClearPreservesActiveBundleValidPendingAndBuiltinReload() throws {
+        try withStoredBundle(version: "1.9.9") { updater, belowFloor in
+            let active = BundleInfo(id: UUID().uuidString, version: "2.1.0", status: .SUCCESS, downloaded: Date(), checksum: "active")
+            let validNext = BundleInfo(id: UUID().uuidString, version: "2.2.0", status: .SUCCESS, downloaded: Date(), checksum: "valid")
+            let activeDir = try updater.getBundleDirectory(id: active.getId())
+            let validNextDir = try updater.getBundleDirectory(id: validNext.getId())
+            defer {
+                updater.saveBundleInfo(id: active.getId(), bundle: nil)
+                updater.saveBundleInfo(id: validNext.getId(), bundle: nil)
+                try? FileManager.default.removeItem(at: activeDir)
+                try? FileManager.default.removeItem(at: validNextDir)
+            }
+            for (info, dir) in [(active, activeDir), (validNext, validNextDir)] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try "<html>\(info.getVersionName())</html>".write(
+                    to: dir.appendingPathComponent("index.html"),
+                    atomically: true,
+                    encoding: .utf8
+                )
+                XCTAssertTrue(updater.saveBundleInfo(id: info.getId(), bundle: info))
+            }
+
+            let plugin = ReloadTrackingPlugin()
+            install(updater, into: plugin)
+            XCTAssertTrue(updater.set(id: active.getId()))
+            XCTAssertTrue(updater.setNextBundle(next: belowFloor.getId()))
+
+            var rejectionCodes: [String?] = []
+            let rejectCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "reload-below-floor-active",
+                methodName: "reload",
+                options: [:],
+                success: { _, _ in XCTFail("Reload must reject the below-floor bundle") },
+                error: { error in rejectionCodes.append(error?.code) }
+            ))
+            plugin.reload(rejectCall)
+
+            XCTAssertEqual(rejectionCodes, ["VERSION_BELOW_NATIVE"])
+            XCTAssertEqual(plugin.reloadCalls, 0)
+            XCTAssertEqual(updater.getCurrentBundleId(), active.getId())
+            XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+            var activeReloadResolved = false
+            let activeReloadCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "reload-keep-active",
+                methodName: "reload",
+                options: [:],
+                success: { _, _ in activeReloadResolved = true },
+                error: { error in XCTFail("Subsequent reload must succeed cleanly, got: \(error?.message ?? "")") }
+            ))
+            plugin.reload(activeReloadCall)
+
+            XCTAssertTrue(activeReloadResolved)
+            XCTAssertEqual(plugin.reloadCalls, 1)
+            XCTAssertEqual(updater.getCurrentBundleId(), active.getId())
+            XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+            XCTAssertTrue(updater.setNextBundle(next: validNext.getId()))
+            var validReloadResolved = false
+            let validReloadCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "reload-valid-next",
+                methodName: "reload",
+                options: [:],
+                success: { _, _ in validReloadResolved = true },
+                error: { error in XCTFail("Valid pending reload must succeed, got: \(error?.message ?? "")") }
+            ))
+            plugin.reload(validReloadCall)
+
+            XCTAssertTrue(validReloadResolved)
+            XCTAssertEqual(plugin.reloadCalls, 2)
+            XCTAssertEqual(updater.getCurrentBundleId(), validNext.getId())
+            XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+            XCTAssertTrue(updater.setNextBundle(next: BundleInfo.ID_BUILTIN))
+            var builtinReloadResolved = false
+            let builtinReloadCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "reload-builtin-next",
+                methodName: "reload",
+                options: [:],
+                success: { _, _ in builtinReloadResolved = true },
+                error: { error in XCTFail("Builtin pending reload must succeed, got: \(error?.message ?? "")") }
+            ))
+            plugin.reload(builtinReloadCall)
+
+            XCTAssertTrue(builtinReloadResolved)
+            XCTAssertEqual(plugin.reloadCalls, 3)
+            XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
+            XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
         }
     }
 

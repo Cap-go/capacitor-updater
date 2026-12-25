@@ -5594,7 +5594,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return true;
     }
 
-    /** Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE before changing state. */
+    /** Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE and clearing it from the queue. */
     @PluginMethod
     public void reload(final PluginCall call) {
         startNewThread(() -> {
@@ -5607,6 +5607,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         try {
                             this.implementation.requireVersionNotBelowBuiltin(next.getVersionName());
                         } catch (IOException e) {
+                            this.implementation.clearNextBundleIfMatches(next.getId());
                             call.reject(e.getMessage(), "VERSION_BELOW_NATIVE", e);
                             return;
                         }

@@ -10,6 +10,7 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -24,6 +25,7 @@ import android.content.Intent;
 import android.net.Uri;
 import androidx.appcompat.app.AppCompatActivity;
 import com.getcapacitor.Bridge;
+import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginConfig;
 import java.io.File;
@@ -481,9 +483,9 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals(List.of("version_below_native:1.9.9", "app_launch_start:2.0.0"), restored.startupEvents);
     }
 
-    /** Repeated reloads explain the policy rejection without changing the queue or reporting duplicate stats. */
+    /** Explicit reload rejects a below-floor pending bundle, clears it from the queue, and lets the next reload succeed. */
     @Test
-    public void reloadReportsVersionFloorRejectionWithoutRepeatingStats() throws IOException {
+    public void reloadRejectsBelowFloorBundleClearsQueueAndAllowsSubsequentReload() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
         assertTrue(updater.setNextBundle(retained.getId()));
@@ -497,20 +499,101 @@ public class HttpsOnlyBuiltinMinimumTest {
         })
             .when(plugin)
             .startNewThread(any(Runnable.class));
-        PluginCall call = mock(PluginCall.class);
+        doReturn(true).when(plugin)._reload();
+        doNothing().when(plugin).notifyListeners(anyString(), any(JSObject.class), anyBoolean());
+        PluginCall firstCall = mock(PluginCall.class);
+        PluginCall secondCall = mock(PluginCall.class);
 
-        plugin.reload(call);
-        plugin.reload(call);
+        plugin.reload(firstCall);
 
-        verify(call, times(2)).reject(
+        verify(firstCall).reject(
+            eq("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)"),
+            eq("VERSION_BELOW_NATIVE"),
+            any(IOException.class)
+        );
+        verify(firstCall, never()).resolve();
+        verify(plugin, never())._reload();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertNull(updater.getNextBundle());
+        assertTrue(updater.bundleExists(retained.getId()));
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(retained.getId()).getStatus());
+        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+
+        plugin.reload(secondCall);
+
+        verify(secondCall).resolve();
+        verify(secondCall, never()).reject(anyString(), anyString(), any(Exception.class));
+        verify(plugin, times(1))._reload();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertNull(updater.getNextBundle());
+        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+    }
+
+    /** Clearing a below-floor queued bundle keeps the active bundle and preserves valid pending and builtin reloads. */
+    @Test
+    public void reloadBelowFloorClearPreservesActiveBundleValidPendingAndBuiltinReload() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo current = retainedBundle(updater, "current001", "2.1.0");
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        BundleInfo validNext = retainedBundle(updater, "valid00001", "2.2.0");
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        plugin.setLoggerForTesting(mock(Logger.class));
+        doAnswer((invocation) -> {
+            Runnable work = invocation.getArgument(0);
+            work.run();
+            return new Thread();
+        })
+            .when(plugin)
+            .startNewThread(any(Runnable.class));
+        doReturn(true).when(plugin)._reload();
+        doNothing().when(plugin).notifyListeners(anyString(), any(JSObject.class), anyBoolean());
+
+        assertTrue(updater.set(current));
+        assertTrue(updater.setNextBundle(retained.getId()));
+
+        PluginCall rejectCall = mock(PluginCall.class);
+        plugin.reload(rejectCall);
+
+        verify(rejectCall).reject(
             eq("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)"),
             eq("VERSION_BELOW_NATIVE"),
             any(IOException.class)
         );
         verify(plugin, never())._reload();
+        assertEquals(current.getId(), updater.getCurrentBundle().getId());
+        assertNull(updater.getNextBundle());
+
+        PluginCall activeReloadCall = mock(PluginCall.class);
+        plugin.reload(activeReloadCall);
+
+        verify(activeReloadCall).resolve();
+        verify(plugin, times(1))._reload();
+        assertEquals(current.getId(), updater.getCurrentBundle().getId());
+        assertNull(updater.getNextBundle());
+
+        assertTrue(updater.setNextBundle(validNext.getId()));
+        PluginCall validReloadCall = mock(PluginCall.class);
+        plugin.reload(validReloadCall);
+
+        verify(validReloadCall).resolve();
+        verify(plugin, times(2))._reload();
+        assertEquals(validNext.getId(), updater.getCurrentBundle().getId());
+        assertNull(updater.getNextBundle());
+
+        assertTrue(updater.setNextBundle(BundleInfo.ID_BUILTIN));
+        PluginCall builtinReloadCall = mock(PluginCall.class);
+        plugin.reload(builtinReloadCall);
+
+        verify(builtinReloadCall).resolve();
+        verify(plugin, times(3))._reload();
         assertTrue(updater.getCurrentBundle().isBuiltin());
-        assertEquals(retained.getId(), updater.getNextBundle().getId());
-        assertEquals(List.of("version_below_native:1.9.9"), updater.stats);
+        assertNull(updater.getNextBundle());
+
+        // Clearing by the rejected id must not evict a newer valid bundle queued concurrently.
+        assertTrue(updater.setNextBundle(validNext.getId()));
+        assertFalse(updater.clearNextBundleIfMatches(retained.getId()));
+        assertEquals(validNext.getId(), updater.getNextBundle().getId());
     }
 
     /** Manual set reports an incompatible existing bundle without reloading or mutating state. */
