@@ -993,6 +993,23 @@ run_edge_case_once edge-direct-network-drop
                 drain(0)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
 
+    def test_hosted_readback_stalls_yield_without_repeating_the_write(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        events = mock.Mock()
+        events.read.side_effect = [False, True, False, True, True]
+        events.ui.side_effect = [False, True, True, True, True]
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0'), mock.patch.dict(
+            wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=lambda _: events.write(),
+            responsive_appearance=lambda _: events.ui(), responsive_preferences=lambda *_: events.read(),
+            time=mock.Mock(sleep=events.pause)
+        ):
+            wait('device')
+        self.assertEqual(events.mock_calls, [
+            mock.call.write(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.pause(1),
+            mock.call.ui(), mock.call.read(), mock.call.ui(), mock.call.read(), mock.call.pause(1),
+            mock.call.ui(), mock.call.read(), mock.call.ui(), mock.call.read(),
+        ])
+
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
         check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
         for hosted, duration, expected in [(True, 1.28, False), (True, 1, False), (True, 0.85, True), (False, 1.28, True)]:

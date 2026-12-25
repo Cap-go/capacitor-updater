@@ -172,6 +172,11 @@ def wait_for_ui(device):
     enable_reduce_motion(device)
     responsive = 1 if responsive_preferences(device, started, hosted) else 0
     while responsive < required:
+        if hosted and not responsive:
+            # A slow readback or timed-out UI query can leave work queued
+            # after the client exits. Yield one stage before sampling again
+            # inside the same boot deadline. Never repeat the write.
+            time.sleep(HOSTED_STAGE_LIMIT)
         started = time.monotonic()
         if responsive_appearance(device) and responsive_preferences(device, started, hosted):
             responsive += 1
