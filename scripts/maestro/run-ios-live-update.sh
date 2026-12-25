@@ -464,7 +464,8 @@ await_ios_bootstrap_driver() {
 
 start_live_driver() {
   local flow_seconds="$1"
-  CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" run_ios_driver_startup "$flow_seconds" bash \
+  # Use the same private xcrun wrapper for driver setup and the Maestro CLI.
+  PATH="$IOS_MAESTRO_BIN_DIR:$PATH" CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" run_ios_driver_startup "$flow_seconds" bash \
     "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
     "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
   IOS_LIVE_DRIVER_READY=1
@@ -813,7 +814,14 @@ run_edge_case_once() {
 
   control_server reset "$app_scenario" || return 1
   apply_edge_case_fault "$edge_case_id" "$app_scenario" || return 1
-  reinstall_example_app || return 1
+  # On a fresh hosted simulator let XCTest take the first foreground
+  # launch before installing another bundle into LaunchServices.
+  local defer_install=0
+  if [[ "${ASSUME_CLEAN_INSTALL:-0}" == 1 && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
+    defer_install=1
+  else
+    reinstall_example_app || return 1
+  fi
   # Replace a used session before the first launch. Resetting after the
   # kill-download relaunch can crash the app during recovery.
   if [[ "$IOS_DRIVER_USED_BY_FLOW" == 1 ]]; then
@@ -827,6 +835,12 @@ run_edge_case_once() {
     local driver_start=$SECONDS
     start_live_driver "$recovery_timeout" || return $?
     recovery_timeout=$((recovery_timeout - (SECONDS - driver_start)))
+    (( recovery_timeout > 0 )) || return 124
+  fi
+  if (( defer_install )); then
+    local install_start=$SECONDS
+    reinstall_example_app "$recovery_timeout" || return $?
+    recovery_timeout=$((recovery_timeout - (SECONDS - install_start)))
     (( recovery_timeout > 0 )) || return 124
   fi
   launch_example_app || return 1

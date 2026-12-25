@@ -728,11 +728,22 @@ terminate_maestro_xcodebuild() { echo reset; }
 unset SECONDS
 SECONDS=0
 run_ios_driver_startup() {
+  [[ "$PATH" == /private-bin:* ]] || return 8
   echo "driver $1"
   if [[ "$TEST_END" == fail || "$TEST_END" == kill-driver-fail ]]; then return 7; fi
   if [[ "$TEST_END" == expire ]]; then SECONDS=10; else SECONDS=$((SECONDS + 3)); fi
 }
 run_with_timeout() { echo "recovery $1"; }
+if [[ "$TEST_END" == fresh* ]]; then
+  ASSUME_CLEAN_INSTALL=1
+  reinstall_example_app() {
+    echo "install $1"
+    if [[ "$TEST_END" == fresh-fail ]]; then return 19; fi
+    if [[ "$TEST_END" == fresh-expire ]]; then SECONDS=10; else SECONDS=5; fi
+  }
+  run_edge_case_once edge-direct-network-drop || exit $?
+  exit 0
+fi
 if [[ "$TEST_END" == kill* ]]; then
   edge_case_app_scenario() { echo edge-deferred; }
   wait_for_edge_case_fault_hit() { echo stalled; }
@@ -748,6 +759,9 @@ echo "original $MAESTRO_TIMEOUT_SECONDS"
 ''')
         interrupted = ['driver 10', 'launch', 'stalled', 'killed', 'disconnect']
         for ending, status, expected in [('kill-fail', 1, interrupted),
+                                         ('fresh', 0, ['driver 10', 'install 7', 'launch', 'recovery 5']),
+                                         ('fresh-fail', 19, ['driver 10', 'install 7']),
+                                         ('fresh-expire', 124, ['driver 10', 'install 7']),
                                          ('kill', 0, interrupted + ['fault none', 'recovery 7']),
                                          ('kill-driver-fail', 7, ['driver 10']),
                                          ('pass', 0, ['driver 10', 'launch', 'recovery 7',
@@ -756,7 +770,7 @@ echo "original $MAESTRO_TIMEOUT_SECONDS"
             result = self.run_shell(script, ending=ending)
             self.assertEqual(result.returncode, status, result.stderr)
             events = [line for line in result.stdout.splitlines()
-                      if line.startswith(('reset', 'driver ', 'launch', 'recovery ', 'original ', 'stalled', 'killed', 'disconnect', 'fault '))]
+                      if line.startswith(('reset', 'driver ', 'install ', 'launch', 'recovery ', 'original ', 'stalled', 'killed', 'disconnect', 'fault '))]
             self.assertEqual(events, expected)
 
     def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):
