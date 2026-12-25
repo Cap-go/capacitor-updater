@@ -26,7 +26,12 @@ run_recovery() {
     --flatten-debug-output --test-output-dir "$attempt/artifacts"
 }
 
-[[ "$MAESTRO_DRIVER_STARTUP_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]] || exit 2
+[[ "$MAESTRO_DRIVER_STARTUP_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || exit 2
+# Bound the decimal string before arithmetic so even very large overrides
+# cannot overflow. The outer supervisor still enforces the shorter flow budget.
+if (( ${#MAESTRO_DRIVER_STARTUP_TIMEOUT} > 6 || MAESTRO_DRIVER_STARTUP_TIMEOUT > 600000 )); then
+  export MAESTRO_DRIVER_STARTUP_TIMEOUT=600000
+fi
 # A single timer avoids rounding the launch budget to a wall-clock second.
 # The recovery supervisor also owns this child if either command fails.
 printf -v duration '%d.%03d' "$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))" "$((MAESTRO_DRIVER_STARTUP_TIMEOUT % 1000))"

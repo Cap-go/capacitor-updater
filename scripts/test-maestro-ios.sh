@@ -11,6 +11,8 @@ source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
 source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
 RESULTS_DIR="${CAPGO_MAESTRO_RESULTS_DIR:-$ROOT_DIR/maestro-results-ios}"
+# Maestro runs from the checkout, including when invoked from elsewhere.
+if [[ "$RESULTS_DIR" != /* ]]; then RESULTS_DIR="$ROOT_DIR/$RESULTS_DIR"; fi
 # Fixed-path collectors must never see a previous run if setup fails.
 rm -f -- "${RESULTS_DIR:?}/junit.xml"
 SKIP_BUILD="${CAPGO_MAESTRO_SKIP_BUILD:-0}"

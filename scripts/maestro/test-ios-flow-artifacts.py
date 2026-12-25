@@ -106,6 +106,21 @@ class IOSFlowArtifactTests(unittest.TestCase):
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertEqual(result.stdout.strip(), 'starting')
 
+    def test_relative_smoke_results_use_checkout_before_cleanup(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        reset = smoke[smoke.index('RESULTS_DIR='):smoke.index('SKIP_BUILD=')]
+        result = self.run_shell("""
+ROOT_DIR="$RESULTS_DIR"
+cd "$ARTIFACT_DIR"
+CAPGO_MAESTRO_RESULTS_DIR=reports
+mkdir reports "$ROOT_DIR/reports"
+echo unrelated > reports/junit.xml
+echo stale > "$ROOT_DIR/reports/junit.xml"
+""" + reset)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.artifacts / 'reports/junit.xml').read_text().strip(), 'unrelated')
+        self.assertFalse((self.results / 'reports/junit.xml').exists())
+
     def test_smoke_install_order(self):
         smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
         reset = smoke[smoke.index('# Fixed-path collectors'):smoke.index('SKIP_BUILD=')]
@@ -157,6 +172,7 @@ run_with_timeout() {
         (self.root / script.name).write_text(script.read_text())
         (self.root / 'start-ios-smoke-driver.sh').write_text("""
 if [[ "$TEST_END" == reject ]]; then exit 7; fi
+if [[ "$TEST_END" == oversized && "$MAESTRO_DRIVER_STARTUP_TIMEOUT" != 600000 ]]; then exit 12; fi
 touch "$CAPGO_DRIVER_LAUNCH_MARKER"
 until [[ -f "$RESULTS_DIR/client" ]]; do sleep 0.05; done
 case "$TEST_END" in
@@ -173,12 +189,13 @@ if [ "$TEST_END" = client-fail ]; then exit 9; fi
 until [ -f "$RESULTS_DIR/ready" ]; do sleep 0.05; done
 """)
         client.chmod(0o755)
-        for ending, status in [('pass', 0), ('reject', 7), ('fail', 8), ('client-fail', 9), ('timeout', 124), ('invalid', 2)]:
+        for ending, status in [('pass', 0), ('oversized', 0), ('reject', 7), ('fail', 8), ('client-fail', 9), ('timeout', 124), ('invalid', 2)]:
             for marker in ('client', 'ready', 'launch-requested'):
                 (self.results / marker).unlink(missing_ok=True)
             result = self.run_shell(helper + """
 export PATH="$(dirname "$RESULTS_DIR"):$PATH"
 export MAESTRO_DRIVER_STARTUP_TIMEOUT=1000
+if [[ "$TEST_END" == oversized ]]; then MAESTRO_DRIVER_STARTUP_TIMEOUT=1000000; fi
 pattern=BUILTIN_PATTERN=ready
 if [[ "$TEST_END" == invalid ]]; then pattern=--config; fi
 exec_ios_supervisor 3 recovery bash "$(dirname "$RESULTS_DIR")/ios-kill-recovery.sh" 11111111-2222-3333-4444-555555555555 /work /prepared "$RESULTS_DIR" CAPGO_MAESTRO_SUMMARY_WAIT_MS=100 HOST_SERVER_URL=http://localhost EDGE_CASE_ID=edge-kill-download SCENARIO_ID=edge-deferred "$pattern" DOWNLOADED_PATTERN=queued APPLIED_PATTERN=active
