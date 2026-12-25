@@ -980,6 +980,8 @@ jobs:
       CAPGO_MAESTRO_BOOT_VERIFY_SLEEP_SECONDS: '1'
     name: iOS example app Maestro smoke / ${{ matrix.scenario }}
     strategy:
+      # Share the hosted Mac pool with the other single-slot matrix and two edge jobs.
+      max-parallel: 1
       fail-fast: false
       matrix:
         scenario:
@@ -1069,6 +1071,8 @@ jobs:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
     strategy:
+      # Share the hosted Mac pool with the other single-slot matrix and two edge jobs.
+      max-parallel: 1
       fail-fast: false
       matrix:
         scenario:
