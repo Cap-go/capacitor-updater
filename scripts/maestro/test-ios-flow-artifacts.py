@@ -900,6 +900,9 @@ run_edge_case_once edge-direct-network-drop
             except ProcessLookupError:
                 pass
 
+    def test_hosted_preflight_overlaps_only_read_only_probes(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')
+
     def test_fast_ui_waits_for_guest_preferences_before_write(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-preflight')
 
@@ -937,6 +940,19 @@ case "$BOOT_STATE:$2" in
   shared-deadline:ui) sleep 1.5; touch "$HOME/ui-complete"; echo light ;;
   read-failure:spawn) if [ "$5" = read ] && [ "$6" != -g ]; then exit 17; fi ;;
   slow-write:spawn) if [ "$5" = write ]; then sleep 6; fi ;;
+  paired-preflight:ui)
+    touch "$HOME/ui-start"
+    until [ -f "$HOME/read-start" ]; do sleep 0.02; done
+    touch "$HOME/ui-ready"
+    echo light ;;
+  paired-preflight:spawn)
+    if [ "$6" = -g ]; then
+      touch "$HOME/read-start"
+      until [ -f "$HOME/ui-start" ]; do sleep 0.02; done
+      touch "$HOME/read-ready"
+    elif [ "$5" = write ]; then
+      test -f "$HOME/ui-ready" && test -f "$HOME/read-ready" || exit 17
+    fi ;;
   slow-preflight:spawn)
     if [ "$6" = -g ] && [ ! -f "$HOME/sampled" ]; then
       touch "$HOME/sampled"
@@ -1112,7 +1128,8 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
             self.assertNotIn('defaults domains', calls)
             preflight = f'simctl spawn {simulator} defaults read -g'
-            self.assertEqual(calls.count(preflight), 2 if boot_state == 'slow-preflight' else int(trim))
+            expected_reads = calls[:calls.index(preferences)].count(probe) if trim else 0
+            self.assertEqual(calls.count(preflight), expected_reads)
             if trim:
                 self.assertLess(calls.rindex(preflight), calls.index(preferences))
             self.assertEqual(calls.count(preferences), 1)

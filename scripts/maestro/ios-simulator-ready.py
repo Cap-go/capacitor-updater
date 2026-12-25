@@ -1,5 +1,6 @@
 """Sample simulator readiness inside the bootstrap supervisor's boot deadline."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
@@ -56,12 +57,13 @@ def responsive_preferences(device, started, hosted):
 
 
 def ready_to_write(device, started):
-    # A fast UI reply does not exercise guest process startup or cfprefsd.
-    # Read one existing domain without depending on Reduce Motion being set.
-    if time.monotonic() - started >= MAX_LATENCY / 2:
-        return False
-    read = sample("spawn", device, "defaults", "read", "-g")
-    return read is not None and time.monotonic() - started < MAX_LATENCY / 2
+    # Only the two independent, read-only preflight probes overlap.
+    # Join both before mutating preferences and propagate either failure.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        appearance = worker.submit(responsive_appearance, device)
+        read = sample("spawn", device, "defaults", "read", "-g")
+        ui_ready = appearance.result()
+    return ui_ready and read is not None and time.monotonic() - started < MAX_LATENCY / 2
 
 
 def wait_for_ui(device):
@@ -70,11 +72,11 @@ def wait_for_ui(device):
     responsive = 0
     while responsive < required:
         started = time.monotonic()
-        if not responsive_appearance(device):
+        if not configured and required > 1:
+            if not ready_to_write(device, started):
+                continue
+        elif not responsive_appearance(device):
             responsive = 0
-            continue
-        # Reserve at least half the hosted round for the one-shot write.
-        if not configured and required > 1 and not ready_to_write(device, started):
             continue
         if not configured:
             # Write once, only after the UI responds. Never repeat a mutation.
