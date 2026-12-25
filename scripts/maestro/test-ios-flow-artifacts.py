@@ -361,7 +361,12 @@ esac''',
                                        ('1', 'handoff-status-failure', 7), ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
             # Simulate the polling deadline elapsing while simctl is pending.
             limit = 0 if launch.startswith('handoff') else 90
-            script.write_text(source.read_text().replace('port=7001', f'port={port}').replace(
+            fixture = source.read_text()
+            if launch == 'slow-lookup':
+                # Leave room for install and launch within the four-second supervisor.
+                self.assertIn('alarm 3;', fixture)
+                fixture = fixture.replace('alarm 3;', 'alarm 1;')
+            script.write_text(fixture.replace('port=7001', f'port={port}').replace(
                 'time.monotonic() + 90 - int(elapsed)', f'time.monotonic() + {limit} - int(elapsed)'))
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
