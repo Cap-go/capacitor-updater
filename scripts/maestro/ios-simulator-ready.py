@@ -106,14 +106,36 @@ def ready_to_write(device, started):
     return ui_ready and read is not None and time.monotonic() - started < HOSTED_STAGE_LIMIT
 
 
+def drain_boot_surge(started):
+    # A short run of fast simctl replies during first boot can precede
+    # another stall. Let the host's one-minute load stop climbing before
+    # probing again, for at most its first sampling window. Load alone
+    # never establishes readiness. The boot supervisor remains in force.
+    try:
+        previous = os.getloadavg()[0]
+        interval = 6  # Span a full five-second load update on macOS.
+        while time.monotonic() - started < 60 - interval:
+            time.sleep(interval)
+            current = os.getloadavg()[0]
+            print(f"[bootstrap] host load after stall: {previous:.2f} -> {current:.2f}")
+            if current <= previous:
+                break
+            previous = current
+    except OSError:
+        print("[bootstrap] host load unavailable, using simulator probes")
+
+
 def wait_for_preflight(device, required):
     # A first fast response after a stall can be transient.
     streak = 0
     recovering = False
+    first_probe = time.monotonic()
     while True:
         started = time.monotonic()
         ready = ready_to_write(device, started) if required > 1 else responsive_appearance(device)
         if not ready:
+            if required > 1 and not recovering and os.environ.get("GITHUB_ACTIONS") == "true":
+                drain_boot_surge(first_probe)
             recovering = True
             streak = 0
             continue

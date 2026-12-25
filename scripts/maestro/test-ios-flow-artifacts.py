@@ -972,13 +972,26 @@ run_edge_case_once edge-direct-network-drop
             events.append(next(samples))
             return events[-1]
 
-        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0'), mock.patch.dict(
-            wait.__globals__, time=mock.Mock(sleep=lambda delay: events.append(f'pause {delay:g}')),
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, drain_boot_surge=lambda _: events.append('drain'), time=mock.Mock(sleep=lambda delay: events.append(f'pause {delay:g}')),
             ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
         ):
             wait('device')
-        self.assertEqual(events, [True, False, True, 'pause 2', False, True, 'pause 2', True, 'write'])
+        self.assertEqual(events, [True, False, 'drain', True, 'pause 2', False, True, 'pause 2', True, 'write'])
+
+    def test_boot_surge_ends_on_stable_load_or_first_window(self):
+        drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']
+        for loads, elapsed, pauses in [([250, 300, 290], 0, 2), ([400, 400], 0, 1),
+                                       ([200, 300], 50, 1), ([200], 59, 0), ([OSError()], 0, 0)]:
+            clock = mock.Mock()
+            clock.monotonic.side_effect = lambda: elapsed + 6 * clock.sleep.call_count
+            values = [(load, 0, 0) if isinstance(load, int) else load for load in loads]
+            with self.subTest(loads=loads), mock.patch.dict(drain.__globals__, time=clock), mock.patch.object(
+                os, 'getloadavg', side_effect=values
+            ):
+                drain(0)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
 
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
         check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
