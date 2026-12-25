@@ -114,7 +114,11 @@ def drain_boot_surge(started):
     try:
         previous = os.getloadavg()[0]
         interval = 6  # Span a full five-second load update on macOS.
-        while time.monotonic() - started < 60 - interval:
+        # The hosted 300s foreground wait leaves 60s outside the 240s
+        # boot supervisor. Charge excess selection time to idle time only.
+        selection = int(os.environ.get("CAPGO_IOS_SELECTION_SECONDS", "0"))
+        window = 60 - max(0, selection - 60)
+        while time.monotonic() - started < window - interval:
             time.sleep(interval)
             current = os.getloadavg()[0]
             print(f"[bootstrap] host load after stall: {previous:.2f} -> {current:.2f}")

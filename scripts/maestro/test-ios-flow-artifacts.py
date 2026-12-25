@@ -993,6 +993,17 @@ run_edge_case_once edge-direct-network-drop
                 drain(0)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
 
+    def test_slow_selection_reclaims_only_optional_surge_time(self):
+        drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']
+        for selection, pauses in [(10, 8), (60, 8), (90, 3), (120, 0), (150, 0)]:
+            clock = mock.Mock()
+            clock.monotonic.side_effect = lambda: 6 + 6 * clock.sleep.call_count
+            with self.subTest(selection=selection), mock.patch.dict(drain.__globals__, time=clock), mock.patch.dict(
+                os.environ, CAPGO_IOS_SELECTION_SECONDS=str(selection)
+            ), mock.patch.object(os, 'getloadavg', side_effect=[(i, 0, 0) for i in range(10)]):
+                drain(0)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
+
     def test_hosted_readback_stalls_yield_without_repeating_the_write(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
         events = mock.Mock()

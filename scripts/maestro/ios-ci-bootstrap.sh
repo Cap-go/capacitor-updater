@@ -140,6 +140,7 @@ run_bootstrap() {
   IOS_MAESTRO_BIN_DIR=""
   trap finish_bootstrap EXIT
 
+  local selection_started="$SECONDS"
   stage_started "simulator select"
   simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
   echo "$simulator_id" > "$SIMULATOR_ID_FILE.tmp"
@@ -147,6 +148,7 @@ run_bootstrap() {
   echo "Selected iOS simulator: $simulator_id"
   stage_done
 
+  local selection_seconds=$((SECONDS - selection_started))
   # Hosted jobs overlap CoreSimulator discovery with cache and app extraction.
   # Only start first-boot services once the foreground has staged all assets.
   if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" == 1 ]]; then
@@ -159,6 +161,9 @@ run_bootstrap() {
     stage_done
   fi
 
+  # Once assets are ready the foreground waits 300s, including any
+  # remaining selection time. Keep that overlap out of the optional pause.
+  export CAPGO_IOS_SELECTION_SECONDS="$selection_seconds"
   stage_started "simulator boot"
   boot_simulator "$simulator_id"
   stage_done
