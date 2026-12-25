@@ -1813,8 +1813,8 @@ public class CapgoUpdater {
         if (withoutBuild == null) {
             return null;
         }
-        // Same order as iOS: drop whitespace first, so " 2.0.0" is read as 2.0.0 on both platforms.
-        final String core = withoutBuild.replaceAll("\\s", "");
+        // Drop leading, trailing, and delimiter whitespace, but end the numeric prefix when ASCII or Unicode whitespace separates digits.
+        final String core = Version.stripWhitespaceWithoutJoiningDigits(withoutBuild);
         if (core.isEmpty() || !isAsciiDigit(core.charAt(0))) {
             return null;
         }

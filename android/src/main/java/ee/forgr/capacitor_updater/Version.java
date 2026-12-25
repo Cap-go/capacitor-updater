@@ -56,8 +56,9 @@ public class Version implements Comparable<Version> {
 
     public Version(@Nullable String versionString) {
         originalString = versionString;
-        if (originalString != null && startsNumeric(originalString)) {
-            String[] versionTokens = originalString.replaceAll("\\s", "").split("\\.");
+        final String compact = originalString != null ? stripWhitespaceWithoutJoiningDigits(originalString) : "";
+        if (!compact.isEmpty() && Character.isDigit(compact.charAt(0))) {
+            String[] versionTokens = compact.split("\\.");
             boolean suffixFound = false;
             StringBuilder suffixSb = null;
 
@@ -270,9 +271,62 @@ public class Version implements Comparable<Version> {
         }
     }
 
-    private static boolean startsNumeric(@NonNull String str) {
-        str = str.trim();
-        return str.length() > 0 && Character.isDigit(str.charAt(0));
+    /**
+     * Returns whether {@code codePoint} is Unicode {@code White_Space} (matching Android/ICU {@code \s}
+     * rather than desktop OpenJDK {@code \s} or {@link Character#isWhitespace(int)}).
+     */
+    static boolean isUnicodeWhitespace(final int codePoint) {
+        switch (codePoint) {
+            case '\t':
+            case '\n':
+            case '\u000B':
+            case '\u000C':
+            case '\r':
+            case ' ':
+            case '\u0085':
+            case '\u00A0':
+            case '\u1680':
+            case '\u2028':
+            case '\u2029':
+            case '\u202F':
+            case '\u205F':
+            case '\u3000':
+                return true;
+            default:
+                if (codePoint >= '\u2000' && codePoint <= '\u200A') {
+                    return true;
+                }
+                final int type = Character.getType(codePoint);
+                return type == Character.SPACE_SEPARATOR || type == Character.LINE_SEPARATOR || type == Character.PARAGRAPH_SEPARATOR;
+        }
+    }
+
+    /**
+     * Strips ASCII and Unicode whitespace while stopping before whitespace would join two digits
+     * (for example {@code "1 2.0.0"} or {@code "1\u20032.0.0"} ends cleanly at {@code "1"}).
+     */
+    static String stripWhitespaceWithoutJoiningDigits(final String value) {
+        final StringBuilder compact = new StringBuilder(value.length());
+        boolean lastWasDigit = false;
+        boolean afterDigitSpace = false;
+        for (int i = 0; i < value.length(); ) {
+            final int codePoint = value.codePointAt(i);
+            i += Character.charCount(codePoint);
+            if (isUnicodeWhitespace(codePoint)) {
+                if (lastWasDigit) {
+                    afterDigitSpace = true;
+                }
+                continue;
+            }
+            final boolean digit = Character.isDigit(codePoint);
+            if (afterDigitSpace && digit) {
+                break;
+            }
+            afterDigitSpace = false;
+            lastWasDigit = digit;
+            compact.appendCodePoint(codePoint);
+        }
+        return compact.toString();
     }
 
     boolean hasOverflowingComponent() {
