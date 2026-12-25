@@ -5755,13 +5755,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return;
                 }
 
-                final AlertDialog.Builder noticeBuilder = new AlertDialog.Builder(getActivity()).setTitle("Preview started");
-                if (ShakeMenuFactory.isSupported()) {
-                    noticeBuilder.setMessage(
-                        "shake".equals(this.shakeMenuGesture) ? "Shake to open menu." : "Three-finger pinch to open menu."
-                    );
-                }
-                noticeBuilder.setPositiveButton("Got it", (dialog, which) -> dialog.dismiss()).show();
+                new AlertDialog.Builder(getActivity())
+                    .setTitle("Preview started")
+                    .setMessage("shake".equals(this.shakeMenuGesture) ? "Shake to open menu." : "Three-finger pinch to open menu.")
+                    .setPositiveButton("Got it", (dialog, which) -> dialog.dismiss())
+                    .show();
             } catch (final Exception e) {
                 this.previewSessionAlertPending = true;
                 this.editor.putBoolean(PREVIEW_SESSION_ALERT_PENDING_PREF_KEY, true);

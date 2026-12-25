@@ -14,8 +14,13 @@ import static org.mockito.Mockito.when;
 
 import android.content.Context;
 import com.getcapacitor.PluginCall;
+import java.io.File;
 import java.io.IOException;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import okhttp3.Interceptor;
 import okhttp3.Protocol;
@@ -25,7 +30,9 @@ import okhttp3.ResponseBody;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
@@ -34,12 +41,34 @@ import org.robolectric.annotation.Config;
 /** httpsOnly and builtinMinimum download gates. */
 @RunWith(RobolectricTestRunner.class)
 @Config(manifest = Config.NONE)
-public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
+public class HttpsOnlyBuiltinMinimumTest {
+
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @After
     public void tearDown() {
         DownloadService.setHttpsOnly(true);
         DownloadService.setAllowHttpsToHttpRedirect(false);
+    }
+
+    private static final class StatsCapturingUpdater extends CapgoUpdater {
+
+        final List<String> stats = new ArrayList<>();
+
+        @Override
+        public void sendStats(final String action, final String versionName, final String oldVersionName) {
+            stats.add(action + ":" + versionName);
+        }
+
+        StatsCapturingUpdater() {
+            super(mock(Logger.class));
+        }
+
+        @Override
+        public void sendStats(final String action, final String versionName) {
+            this.stats.add(action + ":" + versionName);
+        }
     }
 
     // --- defaults ---
@@ -162,9 +191,40 @@ public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
         assertTrue(updater.stats.isEmpty());
     }
 
+    /** Creates isolated persistent updater state with the native version already upgraded to 2.0.0. */
+    private StatsCapturingUpdater activationUpdater() throws IOException {
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.documentsDir = this.temporaryFolder.newFolder();
+        updater.CAP_SERVER_PATH = "server-path";
+        updater.prefs = RuntimeEnvironment.getApplication().getSharedPreferences("activation-floor", Context.MODE_PRIVATE);
+        updater.prefs.edit().clear().commit();
+        updater.editor = updater.prefs.edit();
+        updater.versionBuild = "2.0.0";
+        return updater;
+    }
+
+    /** Installs a real on-disk bundle and its metadata as if it survived a native upgrade. */
+    private BundleInfo retainedBundle(final CapgoUpdater updater, final String id, final String version) throws IOException {
+        File directory = CapgoUpdater.resolveBundleDirectory(updater.documentsDir, id);
+        assertTrue(directory.mkdirs());
+        Files.write(new File(directory, "index.html").toPath(), "<html></html>".getBytes(StandardCharsets.UTF_8));
+        BundleInfo bundle = new BundleInfo(id, version, BundleStatus.SUCCESS, new Date(), "checksum");
+        assertTrue(updater.saveBundleInfo(id, bundle));
+        return bundle;
+    }
+
+    @Test
+    public void previewFallbackStagingRejectsOldBundle() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+        assertNull(updater.stagePreviewFallbackReloadPath(old));
+        assertTrue(updater.isUsingBuiltin());
+    }
+
     @Test
     public void previewFallbackRefusesOld() throws Exception {
-        for (String exit : List.of("leavePreviewSessionFromShakeMenu", "leavePreviewSessionWithoutReload")) {
+        for (String exit : List.of("leavePreviewSessionWithoutReload", "leavePreviewSessionFromShakeMenu")) {
             StatsCapturingUpdater updater = activationUpdater();
             updater.builtinMinimum = true;
             updater.versionBuild = "1.0.0";
@@ -199,7 +259,6 @@ public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
             assertEquals(exit, true, method.invoke(plugin));
             assertTrue(exit, updater.isUsingBuiltin());
             assertFalse(plugin.hasActivePreviewSession());
-            assertNull(updater.stagePreviewFallbackReloadPath(old));
         }
     }
 
@@ -245,7 +304,7 @@ public class HttpsOnlyBuiltinMinimumTest extends ActivationTestFixture {
         updater.autoReset("8", false);
         assertNull(updater.getNextBundle());
         assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "2.1.0").getId()));
-        assertTrue(updater.discardNextBelowMinimum(old));
+        assertFalse(updater.stagePendingReload(old));
         assertEquals("queued0001", updater.getNextBundle().getId());
         assertFalse(updater.setNextBundle(old.getId()));
         assertEquals("queued0001", updater.getNextBundle().getId());

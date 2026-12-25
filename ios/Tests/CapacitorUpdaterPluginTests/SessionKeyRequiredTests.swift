@@ -44,15 +44,8 @@ final class SessionKeyRequiredTests: XCTestCase {
     private class StatsTrackingCapgoUpdater: CapgoUpdater {
         var sentStatsActions: [String] = []
 
-        @discardableResult
-        override func sendStats(
-            action: String,
-            versionName: String? = nil,
-            oldVersionName: String? = "",
-            appIdOverride: String? = nil
-        ) -> Bool {
+        override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
             sentStatsActions.append(action)
-            return true
         }
     }
 

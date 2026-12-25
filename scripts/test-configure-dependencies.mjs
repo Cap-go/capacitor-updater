@@ -7,41 +7,37 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_FEATURE_FLAGS,
   configureDependencies,
-  detachPathBeforeWrite,
   readFeatureFlags,
 } from './configure-dependencies.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function copyFixtureFileAsLf(sourcePath, destinationPath) {
-  const normalized = fs.readFileSync(sourcePath, 'utf8').replace(/\r\n/g, '\n');
-  fs.writeFileSync(destinationPath, normalized, 'utf8');
-}
-
 function makeTempFixture() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-updater-configure-'));
   fs.mkdirSync(path.join(tmpDir, 'android'), { recursive: true });
-  copyFixtureFileAsLf(path.join(repoRoot, 'Package.swift'), path.join(tmpDir, 'Package.swift'));
-  copyFixtureFileAsLf(
+  fs.copyFileSync(path.join(repoRoot, 'Package.swift'), path.join(tmpDir, 'Package.swift'));
+  fs.copyFileSync(
     path.join(repoRoot, 'CapgoCapacitorUpdater.podspec'),
     path.join(tmpDir, 'CapgoCapacitorUpdater.podspec'),
   );
-  copyFixtureFileAsLf(
+  fs.copyFileSync(
     path.join(repoRoot, 'android', 'gradle.properties'),
     path.join(tmpDir, 'android', 'gradle.properties'),
   );
   return tmpDir;
 }
 
+const stripped = { ...DEFAULT_FEATURE_FLAGS, shakeMenu: false };
 function testReadFeatureFlags() {
+  const flags = (options) => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: options } }));
+  assert.equal(flags({ shakeMenu: false, allowShakeChannelSelector: false }).shakeMenu, true);
+  assert.deepEqual(flags({ stripShakeMenu: true }), stripped);
+  for (const key of ['shakeMenu', 'allowShakeChannelSelector', 'allowPreview']) {
+    assert.equal(flags({ stripShakeMenu: true, [key]: true }).shakeMenu, true);
+  }
   assert.deepEqual(readFeatureFlags(undefined), DEFAULT_FEATURE_FLAGS);
   assert.deepEqual(readFeatureFlags(''), DEFAULT_FEATURE_FLAGS);
   assert.deepEqual(readFeatureFlags('{}'), DEFAULT_FEATURE_FLAGS);
-
-  assert.deepEqual(
-    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { shakeMenu: false, allowShakeChannelSelector: false } } })),
-    { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
-  );
 
   assert.deepEqual(
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { shakeMenu: true } } })),
@@ -57,44 +53,6 @@ function testReadFeatureFlags() {
   assert.deepEqual(
     readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { allowPreview: true } } })),
     { shakeMenu: true, preview: true, allowModifyUrl: false, allowModifyAppId: false },
-  );
-
-  const v8DefaultShake = {
-    shakeMenu: true,
-    preview: false,
-    allowModifyUrl: false,
-    allowModifyAppId: false,
-  };
-  const stripped = {
-    shakeMenu: false,
-    preview: false,
-    allowModifyUrl: false,
-    allowModifyAppId: false,
-  };
-  assert.deepEqual(readFeatureFlags('{}'), v8DefaultShake);
-  assert.deepEqual(
-    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true } } })),
-    stripped,
-  );
-  assert.deepEqual(
-    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: false } } })),
-    v8DefaultShake,
-  );
-  assert.deepEqual(
-    readFeatureFlags(
-      JSON.stringify({
-        plugins: { CapacitorUpdater: { stripShakeMenu: true, allowShakeChannelSelector: true } },
-      }),
-    ),
-    { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
-  );
-  assert.deepEqual(
-    readFeatureFlags(
-      JSON.stringify({
-        plugins: { CapacitorUpdater: { stripShakeMenu: true, shakeMenu: true } },
-      }),
-    ),
-    { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
   );
 
   assert.deepEqual(
@@ -115,17 +73,44 @@ function testReadFeatureFlags() {
     () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { allowPreview: 1 } } })),
     /CapacitorUpdater\.allowPreview must be a boolean/,
   );
-  assert.deepEqual(
-    readFeatureFlags(
-      JSON.stringify({
-        plugins: { CapacitorUpdater: { allowPreview: true, stripShakeMenu: true } },
-      }),
-    ),
-    { shakeMenu: true, preview: true, allowModifyUrl: false, allowModifyAppId: false },
-  );
+}
+
+const legacyCli = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).version.startsWith('5.');
+const allFeatures = { shakeMenu: true, preview: true, allowModifyUrl: true, allowModifyAppId: true };
+
+function testHardlinkIsolation() {
+  const tmpDir = makeTempFixture();
+  try {
+    configureDependencies(tmpDir, stripped);
+    const files = ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties'];
+    const snapshots = files.map((name) => {
+      const file = path.join(tmpDir, name);
+      fs.linkSync(file, file + '.other');
+      return fs.readFileSync(file, 'utf8');
+    });
+    assert.deepEqual(configureDependencies(tmpDir, allFeatures), files);
+    files.forEach((name, index) => {
+      const file = path.join(tmpDir, name);
+      assert.equal(fs.readFileSync(file + '.other', 'utf8'), snapshots[index]);
+      assert.notEqual(fs.readFileSync(file, 'utf8'), snapshots[index]);
+      assert.ok(!fs.readdirSync(path.dirname(file)).some((entry) => entry.startsWith('.capgo-features-')));
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 function testCheckedInDefaults() {
+  if (legacyCli) {
+    // Capacitor 5 runs app hooks only. Its package must include the runtime-gated features.
+    const tmpDir = makeTempFixture();
+    try {
+      assert.deepEqual(configureDependencies(tmpDir, allFeatures), []);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    return;
+  }
   const pkg = fs.readFileSync(path.join(repoRoot, 'Package.swift'), 'utf8');
   assert.match(pkg, /"PreviewSession\.swift"/);
   assert.doesNotMatch(pkg, /"ShakeMenu\.swift"/);
@@ -147,8 +132,8 @@ function testCheckedInDefaults() {
 function testConfigureRoundTrip() {
   const tmpDir = makeTempFixture();
   try {
-    // v8 checked-in manifests already match DEFAULT_FEATURE_FLAGS (shake on, preview off)
-    assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
+    if (legacyCli) configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS);
+    // Reapplying defaults should be a no-op.
     assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
 
     // Web platform should never modify native files
@@ -161,53 +146,23 @@ function testConfigureRoundTrip() {
       [],
     );
 
-    const tmpIosOnly = makeTempFixture();
-    try {
-      const strippedFlags = {
-        shakeMenu: false,
-        preview: false,
-        allowModifyUrl: false,
-        allowModifyAppId: false,
-      };
-      const wroteStripAll = configureDependencies(tmpIosOnly, strippedFlags);
-      assert.deepEqual(wroteStripAll.sort(), [
-        'CapgoCapacitorUpdater.podspec',
-        'Package.swift',
-        'android/gradle.properties',
-      ]);
+    configureDependencies(tmpDir, stripped);
+    // Enable shakeMenu only on iOS
+    const wroteIos = configureDependencies(
+      tmpDir,
+      { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
+      'ios',
+    );
+    assert.deepEqual(wroteIos, ['Package.swift', 'CapgoCapacitorUpdater.podspec']);
 
-      const pkgStripped = fs.readFileSync(path.join(tmpIosOnly, 'Package.swift'), 'utf8');
-      assert.match(pkgStripped, /shakeMenu=false/);
-      assert.match(pkgStripped, /exclude: \[\s*"PreviewSession\.swift",\s*"ShakeMenu\.swift",/);
-      assert.doesNotMatch(pkgStripped, /CAPGO_UPDATER_SHAKE_MENU/);
-      const gradleStripped = fs.readFileSync(
-        path.join(tmpIosOnly, 'android', 'gradle.properties'),
-        'utf8',
-      );
-      assert.match(gradleStripped, /capgoUpdater\.shakeMenu\.include=false/);
+    const pkgShakeOnly = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
+    assert.match(pkgShakeOnly, /"PreviewSession\.swift"/);
+    assert.doesNotMatch(pkgShakeOnly, /"ShakeMenu\.swift"/);
+    assert.match(pkgShakeOnly, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
+    assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_PREVIEW/);
 
-      const wroteIos = configureDependencies(
-        tmpIosOnly,
-        { shakeMenu: true, preview: false, allowModifyUrl: false, allowModifyAppId: false },
-        'ios',
-      );
-      assert.deepEqual(wroteIos.sort(), ['CapgoCapacitorUpdater.podspec', 'Package.swift']);
-
-      const pkgShakeOnly = fs.readFileSync(path.join(tmpIosOnly, 'Package.swift'), 'utf8');
-      assert.match(pkgShakeOnly, /shakeMenu=true/);
-      assert.match(pkgShakeOnly, /exclude: \[\s*"PreviewSession\.swift",\s*\],/);
-      assert.doesNotMatch(pkgShakeOnly, /exclude:[\s\S]*ShakeMenu\.swift/);
-      assert.match(pkgShakeOnly, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
-      assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_PREVIEW/);
-
-      const gradleUnchanged = fs.readFileSync(
-        path.join(tmpIosOnly, 'android', 'gradle.properties'),
-        'utf8',
-      );
-      assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=false/);
-    } finally {
-      fs.rmSync(tmpIosOnly, { recursive: true, force: true });
-    }
+    const gradleUnchanged = fs.readFileSync(path.join(tmpDir, 'android', 'gradle.properties'), 'utf8');
+    assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=false/);
 
     // Enable all features across all platforms
     const allFlags = {
@@ -247,63 +202,8 @@ function testConfigureRoundTrip() {
   }
 }
 
-function testDetachPathBeforeWrite() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-updater-detach-'));
-  const source = path.join(tmpDir, 'source.txt');
-  const linked = path.join(tmpDir, 'linked.txt');
-  fs.writeFileSync(source, 'before', 'utf8');
-  fs.linkSync(source, linked);
-  detachPathBeforeWrite(linked);
-  fs.writeFileSync(linked, 'after', 'utf8');
-  assert.equal(fs.readFileSync(source, 'utf8'), 'before');
-  assert.equal(fs.readFileSync(linked, 'utf8'), 'after');
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-}
-
-function testConfigureDoesNotMutateHardlinkedSources() {
-  const sourceDir = makeTempFixture();
-  const sourcePkg = path.join(sourceDir, 'Package.swift');
-  const sourcePod = path.join(sourceDir, 'CapgoCapacitorUpdater.podspec');
-  const sourceGradle = path.join(sourceDir, 'android', 'gradle.properties');
-  const beforePkg = fs.readFileSync(sourcePkg, 'utf8');
-  const beforePod = fs.readFileSync(sourcePod, 'utf8');
-  const beforeGradle = fs.readFileSync(sourceGradle, 'utf8');
-
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-updater-configure-work-'));
-  fs.mkdirSync(path.join(tmpDir, 'android'), { recursive: true });
-  const workPkg = path.join(tmpDir, 'Package.swift');
-  const workPod = path.join(tmpDir, 'CapgoCapacitorUpdater.podspec');
-  const workGradle = path.join(tmpDir, 'android', 'gradle.properties');
-  fs.linkSync(sourcePkg, workPkg);
-  fs.linkSync(sourcePod, workPod);
-  fs.linkSync(sourceGradle, workGradle);
-
-  try {
-    const wrote = configureDependencies(tmpDir, {
-      shakeMenu: false,
-      preview: false,
-      allowModifyUrl: false,
-      allowModifyAppId: false,
-    });
-    assert.deepEqual(wrote, ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties']);
-    assert.equal(fs.readFileSync(sourcePkg, 'utf8'), beforePkg);
-    assert.equal(fs.readFileSync(sourcePod, 'utf8'), beforePod);
-    assert.equal(fs.readFileSync(sourceGradle, 'utf8'), beforeGradle);
-    assert.notEqual(fs.readFileSync(workPkg, 'utf8'), beforePkg);
-    assert.notEqual(fs.readFileSync(workPod, 'utf8'), beforePod);
-    assert.notEqual(fs.readFileSync(workGradle, 'utf8'), beforeGradle);
-    for (const dir of [tmpDir, path.dirname(workGradle)]) {
-      assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith('.capgo-')), []);
-    }
-  } finally {
-    fs.rmSync(sourceDir, { recursive: true, force: true });
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
 testReadFeatureFlags();
 testCheckedInDefaults();
+testHardlinkIsolation();
 testConfigureRoundTrip();
-testDetachPathBeforeWrite();
-testConfigureDoesNotMutateHardlinkedSources();
 console.log('configure-dependencies tests OK.');

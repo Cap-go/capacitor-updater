@@ -92,7 +92,7 @@ final class ThreeFingerPinchGestureRecognizer: UIGestureRecognizer {
     }
 }
 
-extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
+extension CapacitorUpdaterPlugin {
     func syncShakeMenuGestureRecognizer() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -151,20 +151,6 @@ extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
         self.shakeMenuPinchGestureTriggered = true
         self.logger.info("Three finger pinch detected")
         _ = window.showCapacitorUpdaterMenu(plugin: self, bridge: bridge, gestureName: "Three finger pinch")
-    }
-
-    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === self.shakeMenuPinchGestureRecognizer {
-            self.shakeMenuPinchGestureTriggered = false
-        }
-        return true
-    }
-
-    public func gestureRecognizer(
-        _: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
-    ) -> Bool {
-        true
     }
 }
 
@@ -318,7 +304,7 @@ extension UIWindow {
         let updater = plugin.implementation
 
         func resetBuiltin() {
-            plugin.trackActiveBundleChange { updater.reset() }
+            updater.reset()
             bridge.setServerBasePath("")
             DispatchQueue.main.async {
                 if let viewController = (self.rootViewController as? CAPBridgeViewController) {
@@ -345,8 +331,8 @@ extension UIWindow {
             }
             if !next.isBuiltin() {
                 plugin.logger.info("Resetting to: \(next.toString())")
-                guard plugin.trackActiveBundleChange({ updater.set(bundle: next) }),
-                      let destHot = try? updater.getBundleDirectory(id: next.getId()) else {
+                _ = updater.set(bundle: next)
+                guard let destHot = try? updater.getBundleDirectory(id: next.getId()) else {
                     resetBuiltin()
                     return
                 }
@@ -668,18 +654,14 @@ extension UIWindow {
                             persist: assignment.persist
                         )
 
-                        if setResult.error == "persistence_failed" || !setResult.error.isEmpty {
+                        if !setResult.error.isEmpty {
                             DispatchQueue.main.async {
                                 progressAlert.dismiss(animated: true) {
-                                    let message = setResult.error == "persistence_failed"
-                                        ? "Could not persist channel for this session."
-                                        : "Failed to set channel: \(setResult.error)"
-                                    self.showError(message: message, plugin: plugin)
+                                    self.showError(message: "Failed to set channel: \(setResult.error)", plugin: plugin)
                                 }
                             }
                             return
                         }
-
                         // Update progress message
                         DispatchQueue.main.async {
                             progressAlert.message = "Checking for updates..."
@@ -778,7 +760,7 @@ extension UIWindow {
                             }
 
                             // Set as next bundle
-                            _ = plugin.queueSelectedBundle(id: bundle.getId())
+                            _ = updater.setNextBundle(next: bundle.getId())
 
                             DispatchQueue.main.async {
                                 progressAlert.dismiss(animated: true) {
@@ -787,7 +769,7 @@ extension UIWindow {
                                         plugin: plugin,
                                         bridge: bridge,
                                         onReload: {
-                                            _ = plugin.trackActiveBundleChange { updater.set(bundle: bundle) }
+                                            _ = updater.set(bundle: bundle)
                                             _ = plugin._reload()
                                         }
                                     )
