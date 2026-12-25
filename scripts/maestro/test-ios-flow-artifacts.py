@@ -937,18 +937,19 @@ run_edge_case_once edge-direct-network-drop
     def test_hosted_write_requires_consecutive_responsive_samples(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
         events = []
-        samples = iter([True, False, True, True])
+        samples = iter([True, False, True, False, True, True])
 
         def preflight(*_):
             events.append(next(samples))
             return events[-1]
 
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0'), mock.patch.dict(
-            wait.__globals__, ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
+            wait.__globals__, time=mock.Mock(sleep=lambda delay: events.append(f'pause {delay:g}')),
+            ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
         ):
             wait('device')
-        self.assertEqual(events, [True, False, True, True, 'write'])
+        self.assertEqual(events, [True, False, True, 'pause 2', False, True, 'pause 2', True, 'write'])
 
     def test_preflight_reserves_time_for_write_and_readback(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']

@@ -101,13 +101,23 @@ def ready_to_write(device, started):
 def wait_for_preflight(device, required):
     # A first fast response after a stall can be transient.
     streak = 0
+    recovering = False
     while True:
         started = time.monotonic()
         ready = ready_to_write(device, started) if required > 1 else responsive_appearance(device)
-        streak = streak + 1 if ready else 0
+        if not ready:
+            recovering = True
+            streak = 0
+            continue
+        streak += 1
         if streak == required:
             # Charge the final probe to the first write and readback round.
             return started
+        if recovering:
+            # Back-to-back fast samples can fit in a brief lull after a stall.
+            # Leave two of the three stage slots idle, then sample again
+            # before the one-shot write. The boot supervisor bounds the pause.
+            time.sleep(2 * MAX_LATENCY / 3)
 
 
 def wait_for_ui(device):
