@@ -949,7 +949,85 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
     }
-    #else
+
+    /// setPreview and setPreviewFromShakeMenu must capture the queue before reload so a next() call
+    /// issued while the preview page loads cannot overwrite the live snapshot.
+    func testSetPreviewAndShakeMenuIgnoreNextBundleQueuedDuringReload() throws {
+        let fixture = try makeVersionFloorBundleFixture()
+        let updater = fixture.updater
+        _ = try isolatePreviewDefaultsAndSnapshot()
+        let previewBundle = BundleInfo(id: UUID().uuidString, version: "2.5.0", status: .SUCCESS, downloaded: Date(), checksum: "p")
+        try saveFixtureBundles([previewBundle], in: updater)
+
+        let plugin = ReloadTrackingPlugin()
+        install(updater, into: plugin)
+        plugin.allowPreview = true
+        plugin.allowResetTransitions = true
+        _ = plugin.recordPreviewBundle(previewBundle)
+
+        let injectNextB: () -> Void = {
+            plugin.onReloadCurrentBundle = {
+                plugin.onReloadCurrentBundle = nil
+                var resolved = false
+                if let nextCall = CAPPluginCall(
+                    callbackId: "preview-reload-next-b",
+                    methodName: "next",
+                    options: ["id": fixture.validB.getId()],
+                    success: { _, _ in resolved = true },
+                    error: { error in XCTFail("next(validB) must succeed, got: \(error?.message ?? "")") }
+                ) {
+                    plugin.next(nextCall)
+                }
+                XCTAssertTrue(resolved)
+                return true
+            }
+        }
+
+        let runSetPreview: (String, String?) throws -> Void = { callbackId, savedId in
+            XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+            _ = updater.setNextBundle(next: savedId)
+            updater.previewSession = false
+            injectNextB()
+            let done = self.expectation(description: callbackId)
+            let call = try XCTUnwrap(CAPPluginCall(
+                callbackId: callbackId,
+                methodName: "setPreview",
+                options: ["id": previewBundle.getId()],
+                success: { _, _ in done.fulfill() },
+                error: { error in
+                    XCTFail("setPreview must succeed, got: \(error?.message ?? "")")
+                    done.fulfill()
+                }
+            ))
+            plugin.setPreview(call)
+            self.wait(for: [done], timeout: 5)
+            XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        }
+
+        try runSetPreview("set-preview-saved-a", fixture.validA.getId())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+
+        try runSetPreview("set-preview-empty", nil)
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
+        updater.previewSession = false
+        injectNextB()
+        XCTAssertTrue(plugin.setPreviewFromShakeMenu(id: previewBundle.getId()))
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        _ = updater.setNextBundle(next: Optional<String>.none)
+        updater.previewSession = false
+        injectNextB()
+        XCTAssertTrue(plugin.setPreviewFromShakeMenu(id: previewBundle.getId()))
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+    }
+    #endif
+
     /// Upgrading from a preview-enabled build to a stripped build must discard a preview-queued bundle
     /// and restore an eligible saved live bundle (or clear the queue when none or below-floor).
     func testLegacyPreviewCleanupDiscardsPreviewQueuedBundleAndRestoresSavedLiveBundle() throws {
@@ -986,7 +1064,6 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         plugin.cleanupLegacySessionIfNeeded()
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
     }
-    #endif
 
     /// Manual set reports its policy rejection without reloading or reporting duplicate telemetry.
     func testManualSetReportsVersionFloorRejection() throws {

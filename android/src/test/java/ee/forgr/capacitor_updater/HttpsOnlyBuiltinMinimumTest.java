@@ -1039,6 +1039,97 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals(validA.getId(), updater.getNextBundle().getId());
     }
 
+    /** setPreview and setPreviewFromShakeMenu capture the queue before reload; overlapping starts keep the newer snapshot. */
+    @Test
+    public void setPreviewAndShakeMenuIgnoreNextBundleQueuedDuringReloadAndOverlappingStartPreservesSnapshot() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo previewBundle = retainedBundle(updater, "preview001", "2.5.0");
+        BundleInfo validA = retainedBundle(updater, "valid00001", "2.2.0");
+        BundleInfo validB = retainedBundle(updater, "valid00002", "2.3.0");
+
+        CapacitorUpdaterPlugin plugin = previewPluginSpy(updater);
+        Method recordPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("recordPreviewBundle", BundleInfo.class);
+        recordPreview.setAccessible(true);
+        recordPreview.invoke(plugin, previewBundle);
+
+        Method beginPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("beginPreviewFallbackEntry", SharedPreferences.Editor.class);
+        beginPreview.setAccessible(true);
+        Method activateWithEditor = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+            "activatePreviewSessionState",
+            SharedPreferences.Editor.class,
+            boolean.class
+        );
+        activateWithEditor.setAccessible(true);
+        Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
+        endPreview.setAccessible(true);
+
+        boolean[] injectNextB = { false };
+        doAnswer((invocation) -> {
+            if (injectNextB[0]) {
+                injectNextB[0] = false;
+                PluginCall nextBCall = mock(PluginCall.class);
+                when(nextBCall.getString("id")).thenReturn(validB.getId());
+                plugin.next(nextBCall);
+                verify(nextBCall).resolve(any(JSObject.class));
+            }
+            return true;
+        })
+            .when(plugin)
+            .reloadWithoutWaitingForAppReady();
+
+        // Case 1: setPreview with validA saved; next(validB) during reload must not overwrite snapshot validA.
+        assertTrue(updater.setNextBundle(validA.getId()));
+        injectNextB[0] = true;
+        PluginCall setPreviewA = mock(PluginCall.class);
+        when(setPreviewA.getString("id")).thenReturn(previewBundle.getId());
+        plugin.setPreview(setPreviewA);
+        verify(setPreviewA).resolve();
+        endPreview.invoke(plugin, false);
+        assertNotNull("setPreview exit must restore validA, not preview-queued validB", updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+
+        // Case 2: setPreview with empty queue; next(validB) during reload must not survive preview exit.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        updater.setNextBundle(null);
+        injectNextB[0] = true;
+        PluginCall setPreviewEmpty = mock(PluginCall.class);
+        when(setPreviewEmpty.getString("id")).thenReturn(previewBundle.getId());
+        plugin.setPreview(setPreviewEmpty);
+        verify(setPreviewEmpty).resolve();
+        endPreview.invoke(plugin, false);
+        assertNull("setPreview exit must leave queue empty, not restore preview-queued validB", updater.getNextBundle());
+
+        // Case 3: setPreviewFromShakeMenu with validA saved, then with empty queue.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        injectNextB[0] = true;
+        assertTrue(plugin.setPreviewFromShakeMenu(previewBundle.getId()));
+        endPreview.invoke(plugin, false);
+        assertNotNull("shake-menu exit must restore validA, not preview-queued validB", updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        updater.setNextBundle(null);
+        injectNextB[0] = true;
+        assertTrue(plugin.setPreviewFromShakeMenu(previewBundle.getId()));
+        endPreview.invoke(plugin, false);
+        assertNull("shake-menu exit must leave queue empty, not restore preview-queued validB", updater.getNextBundle());
+
+        // Case 4: Overlapping preview starts must not overwrite the active session's snapshot with an older pending one.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        SharedPreferences.Editor editor1 = updater.prefs.edit();
+        assertEquals(1, beginPreview.invoke(plugin, editor1));
+        assertTrue(updater.setNextBundle(validB.getId()));
+        SharedPreferences.Editor editor2 = updater.prefs.edit();
+        assertEquals(1, beginPreview.invoke(plugin, editor2));
+        activateWithEditor.invoke(plugin, editor2, true);
+        activateWithEditor.invoke(plugin, editor1, true);
+        endPreview.invoke(plugin, false);
+        assertNotNull("Overlapping start must preserve validB captured at activation", updater.getNextBundle());
+        assertEquals(validB.getId(), updater.getNextBundle().getId());
+    }
+
     /** Manual set reports an incompatible existing bundle without reloading or mutating state. */
     @Test
     public void manualSetReportsVersionFloorRejectionWithoutRepeatingStats() throws IOException {

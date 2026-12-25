@@ -7253,6 +7253,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func resetPreview(_ call: CAPPluginCall) {
         call.resolve()
     }
+    #endif
 
     /// Restores the saved live bundle and channel state if an installed app upgrades
     /// from a preview-enabled build to a stripped build while a preview session was active.
@@ -7392,7 +7393,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
     }
-    #endif
 
     @objc func getAppId(_ call: CAPPluginCall) {
         call.resolve([
