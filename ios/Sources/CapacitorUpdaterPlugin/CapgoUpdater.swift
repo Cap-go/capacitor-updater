@@ -839,23 +839,27 @@ import UIKit
     /// `builtinMinimum`: refuse any bundle version lower than the native app version (`versionBuild`).
     /// Versions that do not parse as semver skip the check so odd native version strings never block updates.
     func requireVersionNotBelowBuiltin(_ version: String) throws {
+        try requireVersionNotBelowBuiltin(version, reportRejection: true)
+    }
+
+    func requireVersionNotBelowBuiltin(_ version: String, reportRejection: Bool) throws {
         guard self.builtinMinimum else {
             return
         }
-        // Build metadata (+...) never takes part in ordering, and may contain dots the parser rejects.
-        let bundleCore = String(version.split(separator: "+", maxSplits: 1).first ?? "")
-        let nativeCore = String(self.versionBuild.split(separator: "+", maxSplits: 1).first ?? "")
-        guard let parsedBundle = try? CapgoSemanticVersion(bundleCore),
-              let parsedNative = try? CapgoSemanticVersion(nativeCore) else {
+        // v8 ignored leading "+" separators before splitting off build metadata.
+        let offered = String(version.drop { $0 == "+" || $0.isWhitespace })
+        let native = String(self.versionBuild.drop { $0 == "+" })
+        guard CapgoSemanticVersion.hasFloorVersionSyntax(offered),
+              CapgoSemanticVersion.hasFloorVersionSyntax(native),
+              let order = CapgoSemanticVersion.compareNumericCore(offered, native) else {
             logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
             return
         }
-        // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
-        let bundleVersion = CapgoSemanticVersion(major: parsedBundle.major, minor: parsedBundle.minor, patch: parsedBundle.patch)
-        let nativeVersion = CapgoSemanticVersion(major: parsedNative.major, minor: parsedNative.minor, patch: parsedNative.patch)
-        if bundleVersion < nativeVersion {
+        if order == .orderedAscending {
             logger?.error("Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)")
-            self.sendStats(action: "version_below_native", versionName: version)
+            if reportRejection {
+                self.sendStats(action: "version_below_native", versionName: version)
+            }
             throw NSError(
                 domain: "CapgoUpdater",
                 code: 8,
@@ -3998,6 +4002,7 @@ import UIKit
             return true
         }
         if bundleExists(id: id) {
+            guard (try? self.requireVersionNotBelowBuiltin(newBundle.getVersionName())) != nil else { return false }
             let currentBundleName = self.getCurrentBundle().getVersionName()
             guard let bundleDir = try? self.getBundleDirectory(id: id) else {
                 self.setBundleStatus(id: id, status: BundleStatus.ERROR)
@@ -4015,7 +4020,7 @@ import UIKit
     }
 
     func stagePendingReload(bundle: BundleInfo) -> Bool {
-        guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()) else {
+        guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()), (try? self.requireVersionNotBelowBuiltin(bundle.getVersionName())) != nil else {
             return false
         }
         guard let bundleDir = try? self.getBundleDirectory(id: bundle.getId()) else {

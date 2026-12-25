@@ -81,6 +81,107 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         self.build = group(5)
     }
 
+    /// Compares only `MAJOR.MINOR.PATCH` of two version strings, with numeric components of any length
+    /// (no `Int` limit). Prerelease and build parts are ignored, missing minor/patch count as `0`, and extra
+    /// components (a `2.0.0.4` native version) are ignored, like Android's floor parser.
+    /// Returns nil when either string has no leading ASCII digit after build metadata and Unicode whitespace are removed.
+    static func compareNumericCore(_ lhs: String, _ rhs: String) -> ComparisonResult? {
+        guard let left = numericCore(lhs), let right = numericCore(rhs) else {
+            return nil
+        }
+        for (leftComponent, rightComponent) in zip(left, right) where leftComponent != rightComponent {
+            if leftComponent.count != rightComponent.count {
+                return leftComponent.count < rightComponent.count ? .orderedAscending : .orderedDescending
+            }
+            return leftComponent < rightComponent ? .orderedAscending : .orderedDescending
+        }
+        return .orderedSame
+    }
+
+    /// Keep v8's version grammar without converting potentially oversized components to Int.
+    static func hasFloorVersionSyntax(_ version: String) -> Bool {
+        let candidate = floorVersionPrefix(version)
+        return versionRegex?.firstMatch(in: candidate, range: NSRange(candidate.startIndex..., in: candidate)) != nil
+    }
+
+    private static func isFloorUnicodeWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        Character(scalar).isWhitespace
+    }
+
+    private static func isFloorAsciiDigitScalar(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.value >= 48 && scalar.value <= 57
+    }
+
+    /// Ignore build metadata and whitespace, but stop before a space would join two digits.
+    private static func floorVersionPrefix(_ string: String) -> String {
+        var compact = String.UnicodeScalarView()
+        var afterDigitSpace = false
+        for scalar in string.unicodeScalars {
+            if scalar == "+" {
+                break
+            }
+            if isFloorUnicodeWhitespace(scalar) {
+                afterDigitSpace = compact.last.map(isFloorAsciiDigitScalar) ?? false
+                continue
+            }
+            if afterDigitSpace && isFloorAsciiDigitScalar(scalar) {
+                break
+            }
+            afterDigitSpace = false
+            compact.append(scalar)
+        }
+        return String(compact)
+    }
+
+    private static func floorTokenLeadingDigits(_ token: Substring) -> String {
+        var digits = ""
+        for scalar in token.unicodeScalars {
+            if isFloorAsciiDigitScalar(scalar) {
+                digits.unicodeScalars.append(scalar)
+            } else {
+                break
+            }
+        }
+        let trimmed = digits.drop { $0 == "0" }
+        return trimmed.isEmpty ? "0" : String(trimmed)
+    }
+
+    private static func splitFloorCoreTokens(_ core: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for scalar in core.unicodeScalars {
+            if scalar == "." {
+                tokens.append(floorTokenLeadingDigits(Substring(current)))
+                current = ""
+            } else {
+                current.unicodeScalars.append(scalar)
+            }
+        }
+        tokens.append(floorTokenLeadingDigits(Substring(current)))
+        return tokens
+    }
+
+    /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
+    /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
+    /// read the leading digits of the first three dot-separated tokens.
+    private static func numericCore(_ string: String) -> [String]? {
+        let compact = floorVersionPrefix(string)
+        guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
+            return nil
+        }
+        var coreScalars = String.UnicodeScalarView()
+        for scalar in compact.unicodeScalars {
+            if scalar == "-" {
+                break
+            }
+            coreScalars.append(scalar)
+        }
+        let tokens = splitFloorCoreTokens(String(coreScalars))
+        return (0..<3).map { index in
+            index < tokens.count ? tokens[index] : "0"
+        }
+    }
+
     public var description: String {
         var result = "\(major)"
         if let minor {

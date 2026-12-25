@@ -30,6 +30,150 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     // MARK: - builtinMinimum
 
+    func testLeadingPlusCannotBypassFloor() throws {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        for label in ["+1.2.0", "+1.2.0+build", "1.2.0+build"] {
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin(label), label) {
+                XCTAssertEqual(($0 as NSError).code, 8)
+            }
+        }
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0+build"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("+2.0.0"))
+    }
+
+    func testEmbeddedSpacesCannotRaiseFloorVersion() throws {
+        let updater = makeUpdater()
+        updater.versionBuild = "10.0.0"
+        updater.builtinMinimum = true
+        let previous = updater.captureResetState()
+        defer { updater.restoreResetState(previous) }
+        let url = try XCTUnwrap(URL(string: "http://example.invalid/update.zip"))
+        for space in ["\u{2003}", "\u{00A0}", "\u{202F}"] {
+            let version = "1\(space)2.0.0"
+            XCTAssertEqual(CapgoSemanticVersion.compareNumericCore(version, "1.0.0"), .orderedSame)
+            XCTAssertEqual(CapgoSemanticVersion.compareNumericCore("10.1\(space)2.0", "10.2.0"), .orderedAscending)
+            XCTAssertThrowsError(try updater.downloadVerified(url: url, version: version, sessionKey: "", expectedChecksum: "abc")) {
+                XCTAssertEqual(($0 as NSError).code, 8)
+            }
+            let id = String(UUID().uuidString.prefix(8)) + "03"
+            let directory = try updater.getBundleDirectory(id: id)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer {
+                updater.saveBundleInfo(id: id, bundle: nil)
+                try? FileManager.default.removeItem(at: directory)
+            }
+            try Data("bundle".utf8).write(to: directory.appendingPathComponent("index.html"))
+            let bundle = BundleInfo(id: id, version: version, status: .SUCCESS, downloaded: Date(), checksum: "x")
+            XCTAssertTrue(updater.saveBundleInfo(id: id, bundle: bundle))
+            XCTAssertFalse(updater.set(id: id))
+            XCTAssertEqual(updater.captureResetState().currentBundlePath, previous.currentBundlePath)
+        }
+    }
+
+    func testFloorRejectsWhitespaceAroundVersionDelimiters() throws {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        updater.builtinMinimum = true
+        let previous = updater.captureResetState()
+        defer { updater.restoreResetState(previous) }
+        let url = try XCTUnwrap(URL(string: "http://example.invalid/update.zip"))
+        let labels = [
+            "1 .2.0", "1. 2.0", "1\u{2003}.2.0", "1.\u{00A0}2.0",
+            "1.2.0\u{202F}-rc", "1.2.0-\u{2003}rc", "\u{00A0}1.2.0", "1.2.0\u{202F}", "1.2.0\u{2003}+build"
+        ]
+        for version in labels {
+            XCTAssertThrowsError(try updater.downloadVerified(url: url, version: version, sessionKey: "", expectedChecksum: "abc")) {
+                XCTAssertEqual(($0 as NSError).code, 8, version)
+            }
+            let id = String(UUID().uuidString.prefix(10))
+            let directory = try updater.getBundleDirectory(id: id)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer {
+                updater.saveBundleInfo(id: id, bundle: nil)
+                try? FileManager.default.removeItem(at: directory)
+            }
+            try Data("bundle".utf8).write(to: directory.appendingPathComponent("index.html"))
+            let bundle = BundleInfo(id: id, version: version, status: .SUCCESS, downloaded: Date(), checksum: "x")
+            XCTAssertTrue(updater.saveBundleInfo(id: id, bundle: bundle))
+            XCTAssertFalse(updater.set(id: id), version)
+            XCTAssertEqual(updater.captureResetState().currentBundlePath, previous.currentBundlePath, version)
+        }
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1 f2a9c1"))
+    }
+
+    func testStoredBundleBelowMinimumCannotBeStagedOrActivated() throws {
+        let updater = makeUpdater()
+        let previous = updater.captureResetState()
+        let id = String(UUID().uuidString.prefix(8)) + "02"
+        let directory = try updater.getBundleDirectory(id: id)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            updater.restoreResetState(previous)
+            updater.saveBundleInfo(id: id, bundle: nil)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try Data("bundle".utf8).write(to: directory.appendingPathComponent("index.html"))
+        let bundle = BundleInfo(id: id, version: "1.9.9", status: .SUCCESS, downloaded: Date(), checksum: "x")
+        XCTAssertTrue(updater.saveBundleInfo(id: id, bundle: bundle))
+        XCTAssertTrue(updater.setNextBundle(next: id))
+        updater.versionBuild = "2.0.0"
+        updater.builtinMinimum = true
+        XCTAssertTrue(updater.setNextBundle(next: id))
+        XCTAssertFalse(updater.stagePendingReload(bundle: bundle))
+        XCTAssertFalse(updater.set(id: id))
+        XCTAssertEqual(updater.captureResetState().nextBundleId, id)
+        XCTAssertEqual(updater.captureResetState().currentBundlePath, previous.currentBundlePath)
+    }
+
+    func testBuiltinMinimumSkipsDigitPrefixedIdentifiers() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "10.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("3f2a9c1"))
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+    }
+
+    func testLeadingPlusNativeVersionEnforcesFloor() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        for native in ["+2.0.0", "+2.0.0+build", "2.0.0+build"] {
+            updater.versionBuild = native
+            updater.sentStatsActions.removeAll()
+            XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9.9"), native) {
+                XCTAssertEqual(($0 as NSError).code, 8)
+            }
+            XCTAssertEqual(updater.sentStatsActions, ["version_below_native"], native)
+            XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("2.0.0+build"))
+        }
+    }
+
+    func testBuiltinMinimumSkipsEmptyNumericCore() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "+"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9.9"))
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+    }
+
+    func testBuiltinMinimumComparesComponentsBeyondIntRange() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "2.0.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0")) { error in
+            XCTAssertEqual(
+                (error as NSError).localizedDescription,
+                "Bundle version 1.9223372036854775808.0 is below native version 2.0.0 (builtinMinimum)"
+            )
+        }
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("9223372036854775808.0.0"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("002.0.0"))
+        updater.versionBuild = "1.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9223372036854775808.0"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+    }
+
     func testBuiltinMinimumRejectsVersionBelowNative() throws {
         let updater = makeUpdater()
         updater.builtinMinimum = true

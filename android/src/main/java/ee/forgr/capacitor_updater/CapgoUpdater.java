@@ -1350,13 +1350,78 @@ public class CapgoUpdater {
         return 0;
     }
 
-    /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
-    static BigInteger[] parseCoreVersionComponents(final String version) {
-        final String core = stripBuildMetadata(version);
-        if (core == null || core.isEmpty() || !Character.isDigit(core.charAt(0))) {
+    private static boolean isFloorAsciiDigit(final char character) {
+        return character >= '0' && character <= '9';
+    }
+
+    /**
+     * Unicode White_Space scalars stripped before floor numeric-core parsing (matches iOS
+     * {@code Character.isWhitespace} on Foundation, not {@link Character#isWhitespace(int)} on the JVM).
+     */
+    private static boolean isFloorUnicodeWhitespace(final int codePoint) {
+        switch (codePoint) {
+            case '\t':
+            case '\n':
+            case '\u000B':
+            case '\u000C':
+            case '\r':
+            case '\u0085':
+            case '\u00A0':
+            case '\u1680':
+            case '\u2028':
+            case '\u2029':
+            case '\u202F':
+            case '\u205F':
+            case '\u3000':
+                return true;
+            default:
+                if (codePoint >= '\u2000' && codePoint <= '\u200A') {
+                    return true;
+                }
+                return Character.getType(codePoint) == Character.SPACE_SEPARATOR;
+        }
+    }
+
+    private static String stripFloorWhitespace(final String value, final boolean nativeLabel) {
+        final StringBuilder compact = new StringBuilder(value.length());
+        boolean afterDigitSpace = false;
+        for (int i = 0; i < value.length(); i++) {
+            final char c = value.charAt(i);
+            if (isFloorUnicodeWhitespace(c)) {
+                afterDigitSpace = compact.length() > 0 && Character.isDigit(compact.charAt(compact.length() - 1));
+                continue;
+            }
+            // A space between digits ends the offer prefix. Never turn "1 2" into "12".
+            if (!nativeLabel && afterDigitSpace && Character.isDigit(c)) {
+                break;
+            }
+            afterDigitSpace = false;
+            compact.append(c);
+        }
+        return compact.toString();
+    }
+
+    /** Numeric-core floor parser: strip build metadata, whitespace, then prerelease suffix before reading M.m.p. */
+    static String stripFloorNumericCore(final String version) {
+        final String withoutBuild = stripBuildMetadata(version);
+        if (withoutBuild == null) {
             return null;
         }
-        final String[] tokens = core.replaceAll("\\s", "").split("\\.");
+        final String compact = stripFloorWhitespace(withoutBuild, false);
+        if (compact.isEmpty()) {
+            return null;
+        }
+        final int dash = compact.indexOf('-');
+        return dash >= 0 ? compact.substring(0, dash) : compact;
+    }
+
+    /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
+    static BigInteger[] parseCoreVersionComponents(final String version) {
+        final String core = stripFloorNumericCore(version);
+        if (core == null || core.isEmpty() || !isFloorAsciiDigit(core.charAt(0))) {
+            return null;
+        }
+        final String[] tokens = core.split("\\.");
         final BigInteger[] components = new BigInteger[3];
         for (int i = 0; i < 3; i++) {
             if (i < tokens.length) {
@@ -1404,15 +1469,32 @@ public class CapgoUpdater {
         logger.debug("builtinMinimum skipped: cannot parse bundle version '" + version + "' or native version '" + this.versionBuild + "'");
     }
 
+    static final class VersionBelowNativeException extends IOException {
+
+        VersionBelowNativeException(final String message) {
+            super(message);
+        }
+    }
+
     /**
      * builtinMinimum gate: a bundle may never roll the app below its native version. Skipped (debug log) when
      * either version string does not parse, so unversioned bundles keep working.
      */
-    void requireVersionNotBelowBuiltin(final String version) throws IOException {
+    void requireVersionNotBelowBuiltin(final String version) throws VersionBelowNativeException {
         if (!this.builtinMinimum) {
             return;
         }
-        final int cmp = compareCoreVersionStrings(version, this.versionBuild);
+        // Match iOS by ignoring leading plus signs before stripping build metadata.
+        int start = 0;
+        while (
+            version != null && start < version.length() && (version.charAt(start) == '+' || isFloorUnicodeWhitespace(version.charAt(start)))
+        ) {
+            start++;
+        }
+        // Preserve v8's configured threshold, including components after a space between digits.
+        final String nativeVersion =
+            this.versionBuild == null ? null : stripFloorWhitespace(this.versionBuild, true).replaceFirst("^\\++", "");
+        final int cmp = compareCoreVersionStrings(version == null ? null : version.substring(start), nativeVersion);
         if (cmp == Integer.MIN_VALUE) {
             logBuiltinMinimumParseSkipped(version);
             return;
@@ -1422,7 +1504,7 @@ public class CapgoUpdater {
             final String message = "Bundle version " + version + " is below native version " + this.versionBuild + " (builtinMinimum)";
             logger.error(message);
             this.sendStats("version_below_native", version);
-            throw new IOException(message);
+            throw new VersionBelowNativeException(message);
         }
     }
 
@@ -3627,6 +3709,18 @@ public class CapgoUpdater {
         return bundle != null && !bundle.isErrorStatus() && (bundle.isBuiltin() || this.bundleExists(bundle.getId()));
     }
 
+    boolean meetsBuiltinMinimum(final BundleInfo bundle) {
+        if (bundle.isBuiltin()) {
+            return true;
+        }
+        try {
+            this.requireVersionNotBelowBuiltin(bundle.getVersionName());
+            return true;
+        } catch (IOException belowMinimum) {
+            return false;
+        }
+    }
+
     public Boolean set(final BundleInfo bundle) {
         return this.set(bundle.getId());
     }
@@ -3641,6 +3735,14 @@ public class CapgoUpdater {
     }
 
     public Boolean set(final String id) {
+        try {
+            return this.setOrThrowBelowNative(id);
+        } catch (VersionBelowNativeException belowMinimum) {
+            return false;
+        }
+    }
+
+    boolean setOrThrowBelowNative(final String id) throws VersionBelowNativeException {
         synchronized (deleteLock) {
             final BundleInfo newBundle = this.getBundleInfo(id);
             if ((id != null && this.isBundleBeingDeleted(id)) || newBundle.isDeleting()) {
@@ -3650,6 +3752,7 @@ public class CapgoUpdater {
                 this.reset();
                 return true;
             }
+            this.requireVersionNotBelowBuiltin(newBundle.getVersionName());
             final File bundle;
             try {
                 bundle = this.getBundleDirectory(id);
@@ -3677,6 +3780,9 @@ public class CapgoUpdater {
     boolean stagePendingReload(final BundleInfo bundle) {
         synchronized (deleteLock) {
             if (bundle == null || bundle.isBuiltin() || !this.bundleExists(bundle.getId())) {
+                return false;
+            }
+            if (!this.meetsBuiltinMinimum(bundle)) {
                 return false;
             }
             try {

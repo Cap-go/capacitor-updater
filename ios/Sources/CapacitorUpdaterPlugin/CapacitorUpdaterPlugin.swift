@@ -240,21 +240,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         case manifest([ManifestFingerprintEntry])
     }
 
-    private enum DirectUpdateResult {
+    private enum DirectUpdateResult: Equatable {
         case applied
         case alreadyActive
         /// A concurrent set() activated another bundle during the reload; it owns the active state.
         case superseded
         /// The bundle was marked ERROR before it could be committed.
         case rejectedError
-        case failed
+        case failed(queueGeneration: UInt64)
         /// The reload failed after the app queued its own next bundle; that queue is kept as-is.
         case failedKeepingAppQueue
     }
 
     private enum QueueNextBundleResult {
         case queued
-        case alreadyActive
+        case noUpdateNeeded
         /// The bundle was marked ERROR before it could be committed.
         case rejectedError
         case failed
@@ -281,6 +281,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var activeBundleGeneration: UInt64 = 0
     /// Bumped under `nextBundleLock` whenever the queued next bundle is actually changed by next() or the queue path.
     private var queuedBundleGeneration: UInt64 = 0
+    // Discards invalidate rollback snapshots, but only selections supersede a direct-update retry.
+    private var lastSelectionGeneration: UInt64 = 0
+
+    private func recordQueueSelection() {
+        self.queuedBundleGeneration &+= 1
+        self.lastSelectionGeneration = self.queuedBundleGeneration
+    }
+
     private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
     private var completedDownloadFingerprintsByBundleId: [String: CompletedDownloadFingerprint] = [:]
     internal var onCoalesceWaiterJoinedForTesting: ((String) -> Void)?
@@ -2377,6 +2385,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func pendingMeetsFloorForReload(_ pending: BundleInfo) -> Bool {
+        if self.fallbackMeetsVersionFloor(pending) {
+            return true
+        }
+        if self.implementation.clearNextBundleIfMatches(bundleId: pending.getId()) {
+            self.queuedBundleGeneration &+= 1
+            logger.warn("Discarded pending bundle below native version on reload: \(pending.getId())")
+        }
+        return false
+    }
+
     @objc func reload(_ call: CAPPluginCall) {
         // Decide and stage under nextBundleLock, like set() and the direct update, so a concurrent direct update
         // sees this activation through activeBundleGeneration.
@@ -2393,7 +2412,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if !isPreviewActive,
            let next = next,
            !next.isErrorStatus(),
-           next.getId() != current.getId() {
+           next.getId() != current.getId(),
+           self.pendingMeetsFloorForReload(next) {
             let previousState = self.implementation.captureResetState()
             let previousBundleName = current.getVersionName()
             logger.info("Applying pending bundle before reload: \(next.toString())")
@@ -2462,13 +2482,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func queueBundleForNextBackgroundInstall(_ next: BundleInfo) -> QueueNextBundleResult {
+    private func queueBundleForNextBackgroundInstall(_ next: BundleInfo, retryGeneration: UInt64? = nil) -> QueueNextBundleResult {
         self.nextBundleLock.lock()
+        // Recovery releases the lock to restore the page. A newer next() wins even if its queue was since consumed.
+        if let retryGeneration, retryGeneration != self.lastSelectionGeneration {
+            self.nextBundleLock.unlock()
+            return .noUpdateNeeded
+        }
         let currentBundle = self.implementation.getCurrentBundle()
         if currentBundle.getId() == next.getId() {
             self.nextBundleLock.unlock()
             self.logger.info("Downloaded bundle \(next.getId()) is already active; skipping next queue.")
-            return .alreadyActive
+            return .noUpdateNeeded
         }
         // setBundleError takes nextBundleLock, so this status check is ordered with manual error marks.
         if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
@@ -2478,7 +2503,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let didSetNext = self.implementation.setNextBundle(next: next.getId())
         if didSetNext {
-            self.queuedBundleGeneration &+= 1
+            self.recordQueueSelection()
         }
         self.nextBundleLock.unlock()
         guard didSetNext else {
@@ -2495,7 +2520,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { self.nextBundleLock.unlock() }
         let didSetNext = self.implementation.setNextBundle(next: BundleInfo.ID_BUILTIN)
         if didSetNext {
-            self.queuedBundleGeneration &+= 1
+            self.recordQueueSelection()
         }
         return didSetNext
     }
@@ -2533,15 +2558,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let previousState = self.implementation.captureResetState()
         let previousBundleName = activeBundle.getVersionName()
+        let stagedQueueGeneration = self.queuedBundleGeneration
+        let retryGeneration = self.lastSelectionGeneration
         guard self.implementation.stagePendingReload(bundle: next) else {
             self.implementation.restoreResetState(previousState)
             self.nextBundleLock.unlock()
             logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
-            return .failed
+            return .failed(queueGeneration: retryGeneration)
         }
         self.activeBundleGeneration &+= 1
         let stagedActiveGeneration = self.activeBundleGeneration
-        let stagedQueueGeneration = self.queuedBundleGeneration
         self.nextBundleLock.unlock()
 
         // The reload hops to the main thread, so it must not run under nextBundleLock.
@@ -2569,6 +2595,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .applied
         }
         self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: appChangedQueue)
+        // A reload can advance the generation by discarding a bundle, leaving room for a retry.
+        let keepingAppQueue = appChangedQueue && self.implementation.getNextBundle()?.isUnknown() == false
         self.nextBundleLock.unlock()
         self.restoreLiveBundleStateAfterFailedReload()
         if markedErrorDuringReload {
@@ -2576,7 +2604,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .rejectedError
         }
         logger.error("Direct update reload failed after staging bundle: \(next.toString())")
-        return appChangedQueue ? .failedKeepingAppQueue : .failed
+        return keepingAppQueue ? .failedKeepingAppQueue : .failed(queueGeneration: retryGeneration)
+    }
+
+    private func rejectsBelowMinimum(_ id: String, call: CAPPluginCall, forSet: Bool) -> Bool {
+        guard implementation.builtinMinimum, implementation.hasStoredDownloadedBundle(id: id) else { return false }
+        do {
+            let version = implementation.getBundleInfo(id: id).getVersionName()
+            try implementation.requireVersionNotBelowBuiltin(version, reportRejection: forSet)
+            return false
+        } catch {
+            call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
+            return true
+        }
     }
 
     @objc func next(_ call: CAPPluginCall) {
@@ -2585,11 +2625,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Next called without id")
             return
         }
+        if self.rejectsBelowMinimum(id, call: call, forSet: false) { return }
         logger.info("Setting next active id \(id)")
         self.nextBundleLock.lock()
         let didSetNext = self.implementation.setNextBundle(next: id)
         if didSetNext {
-            self.queuedBundleGeneration &+= 1
+            self.recordQueueSelection()
         }
         self.nextBundleLock.unlock()
         if !didSetNext {
@@ -2606,6 +2647,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Set called without id")
             return
         }
+        if self.rejectsBelowMinimum(id, call: call, forSet: true) { return }
         self.nextBundleLock.lock()
         let res = implementation.set(id: id)
         if res {
@@ -3022,17 +3064,28 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func performReset(toLastSuccessful: Bool, usePendingBundle: Bool, isInternal: Bool) -> Bool {
         guard self.canPerformResetTransition() else { return false }
 
+        self.nextBundleLock.lock()
+        let resetGeneration = self.queuedBundleGeneration
         let fallback: BundleInfo = self.implementation.getFallbackBundle()
         let pending: BundleInfo? = self.implementation.getNextBundle()
         let previousState = self.implementation.captureResetState()
         let previousBundleName = self.implementation.getCurrentBundle().getVersionName()
 
+        func rollback() {
+            self.nextBundleLock.lock()
+            self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: self.queuedBundleGeneration != resetGeneration)
+            self.nextBundleLock.unlock()
+            self.restoreLiveBundleStateAfterFailedReload()
+        }
+
         if usePendingBundle {
             guard let pending = pending, !pending.isErrorStatus() else {
+                self.nextBundleLock.unlock()
                 logger.error("No pending bundle available to reset to")
                 return false
             }
-            guard self.implementation.canSet(bundle: pending) else {
+            guard self.fallbackMeetsVersionFloor(pending), self.implementation.canSet(bundle: pending) else {
+                self.nextBundleLock.unlock()
                 logger.error("Pending bundle is not installable")
                 return false
             }
@@ -3044,48 +3097,50 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 didApplyPendingBundle = self.implementation.set(bundle: pending)
             }
+            self.nextBundleLock.unlock()
             if didApplyPendingBundle && self._reload() {
                 self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
                 self.notifyBundleSet(pending)
                 _ = self.implementation.setNextBundle(next: Optional<String>.none)
                 return true
             }
-            self.implementation.restoreResetState(previousState)
-            self.restoreLiveBundleStateAfterFailedReload()
+            rollback()
             return false
         }
 
         // If developer wants to reset to the last successful bundle, and that bundle is not
         // the built-in bundle, set it as the bundle to use and reload.
         if toLastSuccessful && !fallback.isBuiltin() {
-            if self.implementation.canSet(bundle: fallback) {
+            if self.implementation.canSet(bundle: fallback), self.fallbackMeetsVersionFloor(fallback) {
                 self.implementation.prepareResetStateForTransition()
                 logger.info("Resetting to: \(fallback.toString())")
-                if self.implementation.set(bundle: fallback) && self._reload() {
+                let applied = self.implementation.set(bundle: fallback)
+                self.nextBundleLock.unlock()
+                if applied && self._reload() {
                     self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
                     self.notifyBundleSet(fallback)
                     return true
                 }
                 if !isInternal {
-                    self.implementation.restoreResetState(previousState)
-                    self.restoreLiveBundleStateAfterFailedReload()
+                    rollback()
                     return false
                 }
                 logger.warn("Fallback reload failed during internal reset, resetting to builtin instead")
+                self.nextBundleLock.lock()
             } else {
                 logger.warn("Fallback bundle is not installable, resetting to builtin instead")
             }
         }
 
         self.implementation.prepareResetStateForTransition()
+        self.nextBundleLock.unlock()
         logger.info("Resetting to builtin version")
         if self._reload() {
             self.implementation.finalizeResetTransition(previousBundleName: previousBundleName, isInternal: isInternal)
             return true
         }
         if !isInternal {
-            self.implementation.restoreResetState(previousState)
-            self.restoreLiveBundleStateAfterFailedReload()
+            rollback()
         }
         return false
     }
@@ -5201,8 +5256,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 current: self.implementation.getCurrentBundle(),
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
-                        } else {
-                            switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
+                        } else if case .failed(let generation) = directUpdateResult {
+                            switch self.queueBundleForNextBackgroundInstall(resolvedNext, retryGeneration: generation) {
                             case .queued:
                                 self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
                                 self.endBackGroundTaskWithNotif(
@@ -5212,7 +5267,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     error: false,
                                     plannedDirectUpdate: plannedDirectUpdate
                                 )
-                            case .alreadyActive:
+                            case .noUpdateNeeded:
                                 self.endBackGroundTaskWithNotif(
                                     msg: "No need to update",
                                     latestVersionName: latestVersionName,
@@ -5251,7 +5306,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
-                        case .alreadyActive:
+                        case .noUpdateNeeded:
                             self.endBackGroundTaskWithNotif(
                                 msg: "No need to update",
                                 latestVersionName: latestVersionName,
