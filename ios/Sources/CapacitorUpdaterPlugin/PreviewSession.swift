@@ -415,8 +415,8 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
-        let nextSnapshot = self.implementation.captureNextBundleSnapshot()
-        if let previousNextId = nextSnapshot.nextBundleId {
+        let previousNextId = self.implementation.captureNextBundleId()
+        if let previousNextId {
             UserDefaults.standard.set(previousNextId, forKey: self.previewPreviousNextBundleDefaultsKey)
         } else {
             UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
@@ -428,9 +428,6 @@ extension CapacitorUpdaterPlugin {
             logger.error("Could not durably save the default channel preview snapshot")
             return false
         }
-        previewStateLock.lock()
-        self.backingPreviewPreviousNextGeneration = nextSnapshot.generation
-        previewStateLock.unlock()
         UserDefaults.standard.set(self.implementation.appId, forKey: self.previewPreviousAppIdDefaultsKey)
         if let previousDefaultChannel = previousDefaultChannel {
             UserDefaults.standard.set(previousDefaultChannel, forKey: self.previewPreviousDefaultChannelDefaultsKey)
@@ -1058,9 +1055,6 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func clearPreviewSessionPreferences() {
-        previewStateLock.lock()
-        self.backingPreviewPreviousNextGeneration = nil
-        previewStateLock.unlock()
         let keepDefaultChannelSnapshotFallback = self.hasPendingDefaultChannelPreviewSnapshot()
         _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
         UserDefaults.standard.removeObject(forKey: self.previewSessionDefaultsKey)
@@ -1414,16 +1408,10 @@ extension CapacitorUpdaterPlugin {
         UserDefaults.standard.synchronize()
     }
 
-    func restorePreviewPreviousNextBundle() {
+    private func restorePreviewPreviousNextBundle() {
         let previousNextBundleId = UserDefaults.standard.string(forKey: self.previewPreviousNextBundleDefaultsKey)
-        previewStateLock.lock()
-        let expectedGeneration = self.backingPreviewPreviousNextGeneration
-        previewStateLock.unlock()
         self.nextBundleLock.lock()
-        if self.implementation.restoreNextBundleSnapshot(
-            previousNextBundleId: previousNextBundleId,
-            expectedGeneration: expectedGeneration
-        ) {
+        if self.implementation.restoreNextBundleSnapshot(previousNextBundleId: previousNextBundleId) {
             self.queuedBundleGeneration &+= 1
         }
         self.nextBundleLock.unlock()

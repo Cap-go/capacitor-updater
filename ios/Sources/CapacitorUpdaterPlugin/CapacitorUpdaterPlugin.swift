@@ -550,7 +550,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
     var backingIsLeavingPreviewForIncomingLink = false
-    var backingPreviewPreviousNextGeneration: UInt64?
     var isLeavingPreviewForIncomingLink: Bool {
         get {
             previewStateLock.lock()
@@ -2686,7 +2685,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 do {
                     try self.implementation.requireVersionNotBelowBuiltin(next.getVersionName())
                 } catch {
-                    if self.implementation.clearNextBundleIfMatches(bundleId: next.getId()) {
+                    if self.implementation.clearNextBundleIfMatches(bundleId: next.getId(), recordBelowFloorRejection: true) {
                         self.queuedBundleGeneration &+= 1
                     }
                     self.nextBundleLock.unlock()
@@ -7271,7 +7270,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
         let previousNextId = defaults.string(forKey: prevNextKey)
         self.nextBundleLock.lock()
-        if self.implementation.restoreNextBundleSnapshot(previousNextBundleId: previousNextId, expectedGeneration: nil) {
+        if self.implementation.restoreNextBundleSnapshot(previousNextBundleId: previousNextId) {
             self.queuedBundleGeneration &+= 1
         }
         self.nextBundleLock.unlock()

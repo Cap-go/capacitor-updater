@@ -86,19 +86,8 @@ public class CapgoUpdater {
 
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
+    private static final String REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID = "capgo_rejected_below_floor_next_bundle_id";
     private static final Object nextBundleLock = new Object();
-    private long nextBundleGeneration = 0L;
-
-    static final class NextBundleSnapshot {
-
-        final String nextBundleId;
-        final long generation;
-
-        NextBundleSnapshot(final String nextBundleId, final long generation) {
-            this.nextBundleId = nextBundleId;
-            this.generation = generation;
-        }
-    }
 
     private final ThreadLocal<Boolean> trackingClearedNextBundle = new ThreadLocal<>();
     private final ThreadLocal<String> trackedClearedNextBundleId = new ThreadLocal<>();
@@ -5553,8 +5542,6 @@ public class CapgoUpdater {
                 if (prefsEditor == null) {
                     return;
                 }
-                final String rawPreviousNext = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
-                final String previousNext = rawPreviousNext == null || rawPreviousNext.isEmpty() ? null : rawPreviousNext;
                 final String targetNext = state.nextBundleId == null || state.nextBundleId.isEmpty() ? null : state.nextBundleId;
                 prefsEditor.putString(this.CAP_SERVER_PATH, currentBundlePath);
                 prefsEditor.putString(FALLBACK_VERSION, fallbackBundleId);
@@ -5571,9 +5558,6 @@ public class CapgoUpdater {
                     if (!commitResetMarker(prefsEditor)) logger.warn("Could not persist reset rollback and manifest cutoff");
                 } else {
                     prefsEditor.commit();
-                }
-                if (!Objects.equals(previousNext, targetNext)) {
-                    this.nextBundleGeneration++;
                 }
             }
         } finally {
@@ -5678,8 +5662,6 @@ public class CapgoUpdater {
             if (prefsEditor == null) {
                 return;
             }
-            final String rawPreviousNext = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
-            final String previousNext = rawPreviousNext == null || rawPreviousNext.isEmpty() ? null : rawPreviousNext;
             final String targetNext = state.nextBundleId == null || state.nextBundleId.isEmpty() ? null : state.nextBundleId;
             prefsEditor.putString(FALLBACK_VERSION, fallbackBundleId);
             if (targetNext == null) {
@@ -5688,9 +5670,6 @@ public class CapgoUpdater {
                 prefsEditor.putString(NEXT_VERSION, targetNext);
             }
             prefsEditor.commit();
-            if (!Objects.equals(previousNext, targetNext)) {
-                this.nextBundleGeneration++;
-            }
         }
     }
 
@@ -8066,57 +8045,134 @@ public class CapgoUpdater {
         }
     }
 
-    /** Captures the current next bundle and queue generation atomically under {@code nextBundleLock}. */
-    NextBundleSnapshot captureNextBundleSnapshot() {
+    /**
+     * Captures the raw stored next bundle ID atomically under {@code nextBundleLock}.
+     * Returns an empty string when no next bundle is queued (distinguishing an empty slot from null mock returns).
+     */
+    String captureNextBundleId() {
         synchronized (nextBundleLock) {
-            final BundleInfo previousNext = this.getNextBundle();
-            final String previousNextId =
-                previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus() ? null : previousNext.getId();
-            return new NextBundleSnapshot(previousNextId, this.nextBundleGeneration);
+            final String rawCurrent = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
+            return rawCurrent == null || rawCurrent.isEmpty() ? "" : rawCurrent;
+        }
+    }
+
+    private void clearRejectedBelowFloorMarkerLocked() {
+        if (this.prefs == null || !this.prefs.contains(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)) {
+            return;
+        }
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor != null) {
+            prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+            prefsEditor.commit();
+        }
+    }
+
+    private boolean isNextBundleEligibleLocked(final String bundleId) {
+        if (BundleInfo.ID_BUILTIN.equals(bundleId)) {
+            return true;
+        }
+        if (this.hasUnpublishedDownloadFinalizationLocked(bundleId)) {
+            return false;
+        }
+        synchronized (bundleInfoLockFor(bundleId)) {
+            final boolean hasStoredInfo = this.hasStoredBundleInfo(bundleId);
+            final BundleInfo info = this.getBundleInfo(bundleId);
+            return (
+                hasStoredInfo &&
+                !this.isBundleBeingDeleted(bundleId) &&
+                !info.isErrorStatus() &&
+                !info.isDeleted() &&
+                !info.isDeleting() &&
+                !this.isVersionBelowBuiltin(info.getVersionName()) &&
+                this.bundleExists(bundleId)
+            );
         }
     }
 
     /**
-     * Validates or clears the pre-preview {@code next} bundle atomically under {@code nextBundleLock}.
-     * Only modifies {@code NEXT_VERSION} when no intervening queue mutation occurred (matching
-     * {@code expectedGeneration} when captured in this process) and the slot still holds
-     * {@code previousNextBundleId}. Never revives a bundle cleared by {@code reload()} (including
-     * for {@code VERSION_BELOW_NATIVE}), never overwrites a different bundle queued during preview,
-     * and clears a snapshot that is missing, errored, deleted, or below {@code builtinMinimum}.
+     * Restores, preserves, or clears the pre-preview {@code next} bundle atomically under {@code nextBundleLock}.
+     * Preserves any different bundle currently queued, never revives a bundle cleared by {@code reload()} for
+     * {@code VERSION_BELOW_NATIVE}, clears an unchanged ineligible or below-floor snapshot, and restores an
+     * eligible snapshot when the slot was emptied for another reason (such as {@code reset()} or shake menu).
      */
-    boolean restoreNextBundleSnapshot(final String previousNextBundleId, final Long expectedGeneration) {
+    boolean restoreNextBundleSnapshot(final String previousNextBundleId) {
         final String normalizedSnapshot = previousNextBundleId == null || previousNextBundleId.isEmpty() ? null : previousNextBundleId;
         deleteLock.lock();
         try {
             synchronized (nextBundleLock) {
-                if (expectedGeneration != null && this.nextBundleGeneration != expectedGeneration.longValue()) {
-                    return true;
-                }
                 final String rawCurrent = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
                 final String currentNextId = rawCurrent == null || rawCurrent.isEmpty() ? null : rawCurrent;
-                if (!Objects.equals(currentNextId, normalizedSnapshot)) {
+                final String rawRejected = this.prefs != null ? this.prefs.getString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, null) : null;
+                final String rejectedNextId = rawRejected == null || rawRejected.isEmpty() ? null : rawRejected;
+
+                if (currentNextId != null && !currentNextId.equals(normalizedSnapshot)) {
+                    this.clearRejectedBelowFloorMarkerLocked();
                     return true;
                 }
-                if (normalizedSnapshot == null || BundleInfo.ID_BUILTIN.equals(normalizedSnapshot)) {
+                if (normalizedSnapshot == null) {
+                    this.clearRejectedBelowFloorMarkerLocked();
                     return true;
                 }
-                synchronized (bundleInfoLockFor(normalizedSnapshot)) {
-                    final boolean hasStoredInfo = this.hasStoredBundleInfo(normalizedSnapshot);
-                    final BundleInfo info = this.getBundleInfo(normalizedSnapshot);
-                    final boolean eligible =
-                        hasStoredInfo &&
-                        !this.isBundleBeingDeleted(normalizedSnapshot) &&
-                        !info.isErrorStatus() &&
-                        !info.isDeleted() &&
-                        !info.isDeleting() &&
-                        !this.isVersionBelowBuiltin(info.getVersionName()) &&
-                        this.bundleExists(normalizedSnapshot);
+                if (currentNextId == null && normalizedSnapshot.equals(rejectedNextId)) {
+                    this.clearRejectedBelowFloorMarkerLocked();
+                    return true;
+                }
+
+                final boolean eligible = this.isNextBundleEligibleLocked(normalizedSnapshot);
+                if (currentNextId != null) {
                     if (eligible) {
+                        this.clearRejectedBelowFloorMarkerLocked();
                         return true;
                     }
+                    logger.warn("Clearing ineligible or below-floor pre-preview next bundle: " + normalizedSnapshot);
+                    final SharedPreferences.Editor prefsEditor = this.editPrefs();
+                    if (prefsEditor == null) {
+                        return false;
+                    }
+                    prefsEditor.remove(NEXT_VERSION);
+                    prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                    if (!prefsEditor.commit()) {
+                        logger.error("Failed to clear ineligible pre-preview next bundle: " + normalizedSnapshot);
+                        final SharedPreferences.Editor rollbackEditor = this.editPrefs();
+                        if (rollbackEditor != null) {
+                            rollbackEditor.putString(NEXT_VERSION, currentNextId);
+                            if (rejectedNextId != null) {
+                                rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, rejectedNextId);
+                            } else {
+                                rollbackEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                            }
+                            rollbackEditor.commit();
+                        }
+                        return false;
+                    }
+                    return true;
                 }
-                logger.warn("Clearing ineligible or below-floor pre-preview next bundle: " + normalizedSnapshot);
-                return this.setNextBundle(null);
+
+                if (!eligible) {
+                    this.clearRejectedBelowFloorMarkerLocked();
+                    return true;
+                }
+                final SharedPreferences.Editor prefsEditor = this.editPrefs();
+                if (prefsEditor == null) {
+                    return false;
+                }
+                prefsEditor.putString(NEXT_VERSION, normalizedSnapshot);
+                prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                if (!prefsEditor.commit()) {
+                    logger.error("Failed to restore pre-preview next bundle: " + normalizedSnapshot);
+                    final SharedPreferences.Editor rollbackEditor = this.editPrefs();
+                    if (rollbackEditor != null) {
+                        rollbackEditor.remove(NEXT_VERSION);
+                        if (rejectedNextId != null) {
+                            rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, rejectedNextId);
+                        } else {
+                            rollbackEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                        }
+                        rollbackEditor.commit();
+                    }
+                    return false;
+                }
+                return true;
             }
         } finally {
             deleteLock.unlock();
@@ -8124,7 +8180,8 @@ public class CapgoUpdater {
     }
 
     /**
-     * Clears the stored next bundle if it still matches {@code expectedBundleId}.
+     * Clears the stored next bundle if it still matches {@code expectedBundleId} and persists a marker
+     * so preview exit will not revive the rejected bundle.
      * Returns true when {@code expectedBundleId} is no longer queued (cleared now, already absent,
      * or concurrently replaced), and false only when it remains queued because the preference commit failed.
      */
@@ -8134,7 +8191,32 @@ public class CapgoUpdater {
             if (next == null || !next.getId().equals(expectedBundleId)) {
                 return true;
             }
-            return this.setNextBundle(null);
+            final SharedPreferences.Editor prefsEditor = this.editPrefs();
+            if (prefsEditor == null) {
+                return false;
+            }
+            final boolean hadPreviousRejected = this.prefs != null && this.prefs.contains(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+            final String previousRejected = hadPreviousRejected ? this.prefs.getString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, null) : null;
+            prefsEditor.remove(NEXT_VERSION);
+            prefsEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, expectedBundleId);
+            if (!prefsEditor.commit()) {
+                logger.error("Failed to commit next bundle preference");
+                final SharedPreferences.Editor rollbackEditor = this.editPrefs();
+                if (rollbackEditor != null) {
+                    rollbackEditor.putString(NEXT_VERSION, expectedBundleId);
+                    if (hadPreviousRejected && previousRejected != null) {
+                        rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, previousRejected);
+                    } else {
+                        rollbackEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                    }
+                    rollbackEditor.commit();
+                }
+                return false;
+            }
+            if (Boolean.TRUE.equals(this.trackingClearedNextBundle.get())) {
+                this.trackedClearedNextBundleId.set(expectedBundleId);
+            }
+            return true;
         }
     }
 
@@ -8246,11 +8328,12 @@ public class CapgoUpdater {
                 if (Boolean.TRUE.equals(this.trackingClearedNextBundle.get())) {
                     this.trackedClearedNextBundleId.set(previousNext != null && !previousNext.isEmpty() ? previousNext : null);
                 }
-                this.nextBundleGeneration++;
             } else {
                 if (!BundleInfo.ID_BUILTIN.equals(next) && this.hasUnpublishedDownloadFinalizationLocked(next)) {
                     return false;
                 }
+                final String rejectedNextId = this.prefs != null ? this.prefs.getString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, null) : null;
+                final boolean clearRejectedMarker = next.equals(rejectedNextId);
                 synchronized (bundleInfoLockFor(next)) {
                     final BundleInfo newBundle = this.getBundleInfo(next);
                     if (onlyIfEmpty && !newBundle.isBuiltin() && this.isVersionBelowBuiltin(newBundle.getVersionName())) {
@@ -8264,6 +8347,9 @@ public class CapgoUpdater {
                         return true;
                     }
                     prefsEditor.putString(NEXT_VERSION, next);
+                    if (clearRejectedMarker) {
+                        prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                    }
                     String writtenInfoKey = null;
                     String writtenInfoValue = null;
                     boolean hadPreviousInfo = false;
@@ -8298,6 +8384,9 @@ public class CapgoUpdater {
                             } else {
                                 rollbackEditor.remove(NEXT_VERSION);
                             }
+                            if (clearRejectedMarker) {
+                                rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, rejectedNextId);
+                            }
                             if (writtenInfoKey != null && writtenInfoValue != null) {
                                 final String currentInfo = this.prefs != null ? this.prefs.getString(writtenInfoKey, null) : null;
                                 if (writtenInfoValue.equals(currentInfo)) {
@@ -8312,7 +8401,6 @@ public class CapgoUpdater {
                         }
                         return false;
                     }
-                    this.nextBundleGeneration++;
                 }
             }
         }

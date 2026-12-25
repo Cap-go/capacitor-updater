@@ -55,6 +55,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     private final class ReloadTrackingPlugin: CapacitorUpdaterPlugin {
         var reloadCalls = 0
+        var allowResetTransitions = false
         var onReloadCurrentBundle: (() -> Bool)?
 
         override init() {
@@ -70,6 +71,14 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         override func reloadCurrentBundle() -> Bool {
             reloadCalls += 1
             return onReloadCurrentBundle?() ?? true
+        }
+
+        override func canPerformResetTransition() -> Bool {
+            allowResetTransitions
+        }
+
+        override func reloadWithoutWaitingForAppReady() -> Bool {
+            reloadCurrentBundle()
         }
 
         override func restoreLiveBundleStateAfterFailedReload() {
@@ -727,7 +736,8 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     }
 
     /// Snapshot restore never revives a below-floor bundle cleared by reload, never overwrites a replacement,
-    /// clears an ineligible below-floor snapshot, and keeps an unchanged compatible snapshot.
+    /// clears an ineligible below-floor snapshot, keeps an unchanged compatible snapshot, and restores an
+    /// eligible snapshot emptied by reset.
     func testRestoreNextBundleSnapshotRespectsMutationsAndVersionFloor() throws {
         let fixture = try makeVersionFloorBundleFixture()
         let updater = fixture.updater
@@ -736,60 +746,93 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let plugin = ReloadTrackingPlugin()
         install(updater, into: plugin)
         XCTAssertTrue(updater.setNextBundle(next: fixture.belowFloor.getId()))
-        let clearedSnapshot = updater.captureNextBundleSnapshot()
-        XCTAssertEqual(clearedSnapshot.nextBundleId, fixture.belowFloor.getId())
+        let clearedSnapshot = updater.captureNextBundleId()
+        XCTAssertEqual(clearedSnapshot, fixture.belowFloor.getId())
 
         try assertReloadRejectsBelowFloor(plugin, callbackId: "snapshot-reject-reload")
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
 
-        XCTAssertFalse(updater.restoreNextBundleSnapshot(
-            previousNextBundleId: clearedSnapshot.nextBundleId,
-            expectedGeneration: clearedSnapshot.generation
-        ))
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(previousNextBundleId: clearedSnapshot))
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
 
         // (B) next(validB) after snapshotting validA preserves validB.
         XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
-        let validASnapshot = updater.captureNextBundleSnapshot()
+        let validASnapshot = updater.captureNextBundleId()
         XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
-        XCTAssertFalse(updater.restoreNextBundleSnapshot(
-            previousNextBundleId: validASnapshot.nextBundleId,
-            expectedGeneration: validASnapshot.generation
-        ))
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(previousNextBundleId: validASnapshot))
         XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validB.getId())
 
         // (C) next(validB) after snapshotting empty queue preserves validB.
         _ = updater.setNextBundle(next: Optional<String>.none)
-        let emptySnapshot = updater.captureNextBundleSnapshot()
-        XCTAssertNil(emptySnapshot.nextBundleId)
+        let emptySnapshot = updater.captureNextBundleId()
+        XCTAssertNil(emptySnapshot)
         XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
-        XCTAssertFalse(updater.restoreNextBundleSnapshot(
-            previousNextBundleId: emptySnapshot.nextBundleId,
-            expectedGeneration: emptySnapshot.generation
-        ))
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(previousNextBundleId: emptySnapshot))
         XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validB.getId())
 
         // (D) Below-floor snapshot with no intervening mutation is cleared.
         XCTAssertTrue(updater.setNextBundle(next: fixture.belowFloor.getId()))
-        let belowFloorSnapshot = updater.captureNextBundleSnapshot()
-        XCTAssertTrue(updater.restoreNextBundleSnapshot(
-            previousNextBundleId: belowFloorSnapshot.nextBundleId,
-            expectedGeneration: belowFloorSnapshot.generation
-        ))
+        let belowFloorSnapshot = updater.captureNextBundleId()
+        XCTAssertTrue(updater.restoreNextBundleSnapshot(previousNextBundleId: belowFloorSnapshot))
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
 
         // (E) Unchanged compatible snapshot stays queued.
         XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
-        let unchangedSnapshot = updater.captureNextBundleSnapshot()
-        XCTAssertFalse(updater.restoreNextBundleSnapshot(
-            previousNextBundleId: unchangedSnapshot.nextBundleId,
-            expectedGeneration: unchangedSnapshot.generation
-        ))
+        let unchangedSnapshot = updater.captureNextBundleId()
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(previousNextBundleId: unchangedSnapshot))
         XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+
+        // (F) reset() clearing the queue restores eligible validA.
+        updater.prepareResetStateForTransition()
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+        XCTAssertTrue(updater.restoreNextBundleSnapshot(previousNextBundleId: unchangedSnapshot))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+
+        // (G) Below-floor bundle rejected by reload() stays cleared even if builtinMinimum is later disabled.
+        XCTAssertTrue(updater.setNextBundle(next: fixture.belowFloor.getId()))
+        let rejectedSnapshot = updater.captureNextBundleId()
+        try assertReloadRejectsBelowFloor(plugin, callbackId: "snapshot-reject-persist")
+        updater.builtinMinimum = false
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(previousNextBundleId: rejectedSnapshot))
+        updater.builtinMinimum = true
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        // (H) Pre-preview ERROR bundle is captured by raw ID and cleared on restore.
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
+        XCTAssertTrue(updater.saveBundleInfo(
+            id: fixture.validA.getId(),
+            bundle: fixture.validA.setStatus(status: BundleStatus.ERROR.storedValue)
+        ))
+        let erroredSnapshot = updater.captureNextBundleId()
+        XCTAssertEqual(erroredSnapshot, fixture.validA.getId())
+        XCTAssertTrue(updater.restoreNextBundleSnapshot(previousNextBundleId: erroredSnapshot))
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        // (I) Absent legacy snapshot must not clear a non-empty queue.
+        XCTAssertTrue(updater.saveBundleInfo(
+            id: fixture.validA.getId(),
+            bundle: fixture.validA.setStatus(status: BundleStatus.SUCCESS.storedValue)
+        ))
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(previousNextBundleId: nil))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validB.getId())
     }
 
     #if CAPGO_UPDATER_PREVIEW
-    /// Preview exit must not revive a below-floor bundle cleared by reload or overwrite a bundle queued during preview.
+    private func beginPreviewForTest(
+        _ plugin: ReloadTrackingPlugin,
+        updater: StatsTrackingCapgoUpdater,
+        queuedBundleId: String?
+    ) {
+        plugin.previewSessionEnabled = false
+        updater.previewSession = false
+        _ = updater.setNextBundle(next: queuedBundleId)
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        plugin.previewSessionEnabled = true
+        updater.previewSession = true
+    }
+
+    /// Exercises real preview exit paths for rejection, replacement, ineligible snapshots, reset, and shake-menu switch.
     func testPreviewExitDoesNotReviveBelowFloorBundleClearedByReloadOrOverwriteQueuedReplacement() throws {
         let fixture = try makeVersionFloorBundleFixture()
         let updater = fixture.updater
@@ -798,6 +841,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         let plugin = ReloadTrackingPlugin()
         install(updater, into: plugin)
         plugin.allowPreview = true
+        plugin.allowResetTransitions = true
 
         // (A) Startup race: preview snapshots below-floor bundle before previewSessionEnabled turns true,
         // reload() rejects and clears it, then preview exit runs.
@@ -808,14 +852,13 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
         plugin.previewSessionEnabled = true
         updater.previewSession = true
+        updater.builtinMinimum = false
         plugin.clearPreviewSessionBecauseDisabled()
+        updater.builtinMinimum = true
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
 
         // (B) next(validB) during preview must not be overwritten by pre-preview validA.
-        XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
-        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
-        plugin.previewSessionEnabled = true
-        updater.previewSession = true
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: fixture.validA.getId())
         var nextBResolved = false
         let nextBCall = try XCTUnwrap(CAPPluginCall(
             callbackId: "preview-next-b",
@@ -826,17 +869,47 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         ))
         plugin.next(nextBCall)
         XCTAssertTrue(nextBResolved)
-        plugin.restorePreviewPreviousNextBundle()
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
         XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validB.getId())
 
         // (C) Below-floor snapshot with no intervening reload() must be cleared on exit.
-        plugin.previewSessionEnabled = false
-        updater.previewSession = false
-        XCTAssertTrue(updater.setNextBundle(next: fixture.belowFloor.getId()))
-        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
-        plugin.previewSessionEnabled = true
-        updater.previewSession = true
-        plugin.restorePreviewPreviousNextBundle()
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: fixture.belowFloor.getId())
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        // (D) Pre-preview ERROR bundle is captured by raw ID and cleared on exit.
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: fixture.validA.getId())
+        XCTAssertTrue(updater.saveBundleInfo(
+            id: fixture.validA.getId(),
+            bundle: fixture.validA.setStatus(status: BundleStatus.ERROR.storedValue)
+        ))
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        // (E) reset() during preview clears the queue; exit restores eligible validA.
+        XCTAssertTrue(updater.saveBundleInfo(
+            id: fixture.validA.getId(),
+            bundle: fixture.validA.setStatus(status: BundleStatus.SUCCESS.storedValue)
+        ))
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: fixture.validA.getId())
+        XCTAssertTrue(plugin._reset(toLastSuccessful: false, usePendingBundle: false))
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+
+        // (F) Shake-menu channel switch queues validB over validA and clears it once applied; exit restores validA.
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: fixture.validA.getId())
+        XCTAssertTrue(plugin.queueDownloadedBundleFromShakeMenu(fixture.validB))
+        XCTAssertTrue(plugin.activateAndReloadBundleFromShakeMenu(fixture.validB))
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+
+        // (G) Below-floor bundle emptied by reset() during preview must not be restored on exit.
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: fixture.belowFloor.getId())
+        XCTAssertTrue(plugin._reset(toLastSuccessful: false, usePendingBundle: false))
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
     }
     #endif
