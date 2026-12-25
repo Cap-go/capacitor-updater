@@ -10,6 +10,28 @@ import uuid
 MAX_LATENCY = 3
 REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
+XCRUN_SIMCTL = ("xcrun", "simctl")
+CORE_SIMCTL = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+
+
+def probe_command():
+    # The caller already ran bootstatus through Xcode. Its simctl shim can
+    # run xcodebuild -runFirstLaunch on each invocation. Avoid repeating that
+    # work in parallel on hosted runners with the installed backend.
+    if os.environ.get("GITHUB_ACTIONS") != "true" or not os.access(CORE_SIMCTL, os.X_OK):
+        return XCRUN_SIMCTL
+    if not os.environ.get("DEVELOPER_DIR"):
+        try:
+            selected = subprocess.check_output(
+                ["/usr/bin/xcode-select", "-p"], text=True, timeout=MAX_LATENCY
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            return XCRUN_SIMCTL
+        if not selected:
+            return XCRUN_SIMCTL
+        os.environ["DEVELOPER_DIR"] = selected
+    print("[bootstrap] using installed CoreSimulator for readiness checks")
+    return (CORE_SIMCTL,)
 
 
 def sample(*args):
@@ -18,7 +40,7 @@ def sample(*args):
     start = time.monotonic()
     try:
         result = subprocess.run(
-            ["xcrun", "simctl", *args], check=True, stdout=subprocess.PIPE,
+            [*SIMCTL, *args], check=True, stdout=subprocess.PIPE,
             text=True, timeout=MAX_LATENCY,
         )
     except subprocess.TimeoutExpired:
@@ -31,7 +53,7 @@ def sample(*args):
 
 def enable_reduce_motion(device):
     try:
-        subprocess.run(["xcrun", "simctl", "spawn", device, "defaults", "write",
+        subprocess.run([*SIMCTL, "spawn", device, "defaults", "write",
                         *REDUCE_MOTION, "-bool", "true"], check=True, timeout=MAX_LATENCY)
     except subprocess.TimeoutExpired:
         sys.exit("[bootstrap] Reduce Motion write timed out")
@@ -106,4 +128,5 @@ if __name__ == "__main__":
     device = str(device_id).upper()
     if sys.argv[1].upper() != device:
         sys.exit(INVALID_DEVICE)
+    SIMCTL = probe_command()
     wait_for_ui(device)

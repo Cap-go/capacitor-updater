@@ -902,6 +902,28 @@ run_edge_case_once edge-direct-network-drop
             except ProcessLookupError:
                 pass
 
+    def test_hosted_readiness_reuses_installed_simctl_after_boot(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        command = module['probe_command']
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(os, 'access') as access, \
+                mock.patch.object(subprocess, 'check_output', return_value='/selected/Xcode\n') as select:
+            self.assertEqual(command(), ('xcrun', 'simctl'))
+            os.environ['GITHUB_ACTIONS'] = 'true'
+            access.return_value = False
+            self.assertEqual(command(), ('xcrun', 'simctl'))
+            select.assert_not_called()
+            access.return_value = True
+            self.assertEqual(command(), (module['CORE_SIMCTL'],))
+            self.assertEqual(os.environ['DEVELOPER_DIR'], '/selected/Xcode')
+            os.environ['DEVELOPER_DIR'] = '/custom/Xcode'
+            self.assertEqual(command(), (module['CORE_SIMCTL'],))
+            self.assertEqual(os.environ['DEVELOPER_DIR'], '/custom/Xcode')
+            select.assert_called_once()
+            del os.environ['DEVELOPER_DIR']
+            select.side_effect = subprocess.TimeoutExpired('xcode-select', 3)
+            self.assertEqual(command(), ('xcrun', 'simctl'))
+            self.assertNotIn('DEVELOPER_DIR', os.environ)
+
     def test_preflight_pauses_only_when_both_services_stall(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         for ui, prefs in ((False, None), (False, 'ok'), (True, None), (True, 'ok')):
