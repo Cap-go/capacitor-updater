@@ -281,6 +281,17 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void leadingPlusNativeVersionEnforcesFloor() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        for (String nativeVersion : List.of("+2.0.0", "+2.0.0+build", "2.0.0+build")) {
+            updater.versionBuild = nativeVersion;
+            assertThrows(CapgoUpdater.VersionBelowNativeException.class, () -> updater.requireVersionNotBelowBuiltin("1.9.9"));
+            updater.requireVersionNotBelowBuiltin("2.0.0+build");
+        }
+    }
+
+    @Test
     public void reloadDiscardsRejectedPendingBeforeRestart() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");

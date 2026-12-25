@@ -1484,14 +1484,15 @@ public class CapgoUpdater {
         if (!this.builtinMinimum) {
             return;
         }
-        // Match v8 iOS for offers without changing the native build syntax check.
+        // Match iOS by ignoring leading plus signs before stripping build metadata.
         int start = 0;
         while (
             version != null && start < version.length() && (version.charAt(start) == '+' || isFloorUnicodeWhitespace(version.charAt(start)))
         ) {
             start++;
         }
-        final int cmp = compareCoreVersionStrings(version == null ? null : version.substring(start), this.versionBuild);
+        final String nativeVersion = this.versionBuild == null ? null : this.versionBuild.replaceFirst("^\\++", "");
+        final int cmp = compareCoreVersionStrings(version == null ? null : version.substring(start), nativeVersion);
         if (cmp == Integer.MIN_VALUE) {
             logBuiltinMinimumParseSkipped(version);
             return;

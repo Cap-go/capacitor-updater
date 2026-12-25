@@ -328,6 +328,13 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     override func beginDownloadBackgroundTask() {}
     override func checkAppReady() {}
 
+    var onRestoreLiveBundle: (() -> Void)?
+
+    override func restoreLiveBundleStateAfterFailedReload() {
+        super.restoreLiveBundleStateAfterFailedReload()
+        onRestoreLiveBundle?()
+    }
+
     var onReload: (() -> Void)?
     /// Result of the n-th `_reload()` call (1-based); nil means success.
     var reloadResult: ((Int) -> Bool)?
@@ -3595,10 +3602,14 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     private func runDirectUpdateWithReloadFloorDiscard(
-        markStagedError: Bool, emptyQueueBundle: BundleInfo? = nil
+        markStagedError: Bool, emptyQueueBundle: BundleInfo? = nil,
+        onRestore: ((SplashTimeoutCapacitorUpdaterPlugin, SplashTimeoutCapgoUpdater) -> Void)? = nil
     ) throws -> (SplashTimeoutCapacitorUpdaterPlugin, SplashTimeoutCapgoUpdater, BundleInfo) {
         let (plugin, updater) = try makeSplashTimeoutPlugin()
-        defer { plugin.onReload = nil; clearDelayStorage() }
+        if let onRestore {
+            plugin.onRestoreLiveBundle = { onRestore(plugin, updater) }
+        }
+        defer { plugin.onReload = nil; plugin.onRestoreLiveBundle = nil; clearDelayStorage() }
         let legacy = makeOnlyDownloadBundle(id: "legacy0001", version: "1.5.0")
         updater.existingBundleValue = legacy
         updater.storedBundleInfoOverrides[legacy.getId()] = legacy
@@ -3649,6 +3660,22 @@ class CapacitorUpdaterTests: XCTestCase {
             XCTAssertFalse(plugin.notifiedEventNames.contains("downloadFailed"))
             XCTAssertFalse(updater.sentStatsActions.contains("download_fail"))
         }
+    }
+
+    func testDirectUpdateRetryPreservesNextAfterReloadFloorDiscard() throws {
+        let choice = makeOnlyDownloadBundle(id: "choice0001", version: "3.0.0")
+        var resolved = false
+        let call = try XCTUnwrap(makeNextCall(id: choice.getId()) { resolved = true })
+        let (plugin, updater, _) = try runDirectUpdateWithReloadFloorDiscard(markStagedError: false) { plugin, updater in
+            // Rollback observed the empty queue and released the lock to restore the live page.
+            XCTAssertNil(updater.getNextBundle())
+            updater.existingBundleValue = choice
+            updater.storedBundleInfoOverrides[choice.getId()] = choice
+            plugin.next(call)
+        }
+        XCTAssertTrue(resolved)
+        XCTAssertEqual(updater.getNextBundle()?.getId(), choice.getId())
+        XCTAssertFalse(plugin.notifiedEventNames.contains("updateAvailable"))
     }
 
     func testDirectUpdateRollbackPreservesReloadFloorDiscard() throws {

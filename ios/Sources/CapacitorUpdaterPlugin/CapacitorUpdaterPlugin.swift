@@ -240,21 +240,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         case manifest([ManifestFingerprintEntry])
     }
 
-    private enum DirectUpdateResult {
+    private enum DirectUpdateResult: Equatable {
         case applied
         case alreadyActive
         /// A concurrent set() activated another bundle during the reload; it owns the active state.
         case superseded
         /// The bundle was marked ERROR before it could be committed.
         case rejectedError
-        case failed
+        case failed(queueGeneration: UInt64)
         /// The reload failed after the app queued its own next bundle; that queue is kept as-is.
         case failedKeepingAppQueue
     }
 
     private enum QueueNextBundleResult {
         case queued
-        case alreadyActive
+        case noUpdateNeeded
         /// The bundle was marked ERROR before it could be committed.
         case rejectedError
         case failed
@@ -2474,13 +2474,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func queueBundleForNextBackgroundInstall(_ next: BundleInfo) -> QueueNextBundleResult {
+    private func queueBundleForNextBackgroundInstall(_ next: BundleInfo, retryGeneration: UInt64? = nil) -> QueueNextBundleResult {
         self.nextBundleLock.lock()
+        // Recovery releases the lock to restore the page. A newer next() wins even if its queue was since consumed.
+        if let retryGeneration,
+           retryGeneration != self.queuedBundleGeneration || self.implementation.getNextBundle()?.isUnknown() == false {
+            self.nextBundleLock.unlock()
+            return .noUpdateNeeded
+        }
         let currentBundle = self.implementation.getCurrentBundle()
         if currentBundle.getId() == next.getId() {
             self.nextBundleLock.unlock()
             self.logger.info("Downloaded bundle \(next.getId()) is already active; skipping next queue.")
-            return .alreadyActive
+            return .noUpdateNeeded
         }
         // setBundleError takes nextBundleLock, so this status check is ordered with manual error marks.
         if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
@@ -2545,15 +2551,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let previousState = self.implementation.captureResetState()
         let previousBundleName = activeBundle.getVersionName()
+        let stagedQueueGeneration = self.queuedBundleGeneration
         guard self.implementation.stagePendingReload(bundle: next) else {
             self.implementation.restoreResetState(previousState)
             self.nextBundleLock.unlock()
             logger.error("Direct update failed to stage downloaded bundle: \(next.toString())")
-            return .failed
+            return .failed(queueGeneration: stagedQueueGeneration)
         }
         self.activeBundleGeneration &+= 1
         let stagedActiveGeneration = self.activeBundleGeneration
-        let stagedQueueGeneration = self.queuedBundleGeneration
         self.nextBundleLock.unlock()
 
         // The reload hops to the main thread, so it must not run under nextBundleLock.
@@ -2582,6 +2588,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: appChangedQueue)
         // A reload can advance the generation by discarding a bundle, leaving room for a retry.
+        let retryGeneration = self.queuedBundleGeneration
         let keepingAppQueue = appChangedQueue && self.implementation.getNextBundle()?.isUnknown() == false
         self.nextBundleLock.unlock()
         self.restoreLiveBundleStateAfterFailedReload()
@@ -2590,7 +2597,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .rejectedError
         }
         logger.error("Direct update reload failed after staging bundle: \(next.toString())")
-        return keepingAppQueue ? .failedKeepingAppQueue : .failed
+        return keepingAppQueue ? .failedKeepingAppQueue : .failed(queueGeneration: retryGeneration)
     }
 
     private func rejectsBelowMinimum(_ id: String, call: CAPPluginCall, forSet: Bool) -> Bool {
@@ -5229,8 +5236,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 current: self.implementation.getCurrentBundle(),
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
-                        } else {
-                            switch self.queueBundleForNextBackgroundInstall(resolvedNext) {
+                        } else if case .failed(let generation) = directUpdateResult {
+                            switch self.queueBundleForNextBackgroundInstall(resolvedNext, retryGeneration: generation) {
                             case .queued:
                                 self.notifyListenersOnMain("updateAvailable", data: ["bundle": resolvedNext.toJSON()])
                                 self.endBackGroundTaskWithNotif(
@@ -5240,7 +5247,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     error: false,
                                     plannedDirectUpdate: plannedDirectUpdate
                                 )
-                            case .alreadyActive:
+                            case .noUpdateNeeded:
                                 self.endBackGroundTaskWithNotif(
                                     msg: "No need to update",
                                     latestVersionName: latestVersionName,
@@ -5279,7 +5286,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 error: false,
                                 plannedDirectUpdate: plannedDirectUpdate
                             )
-                        case .alreadyActive:
+                        case .noUpdateNeeded:
                             self.endBackGroundTaskWithNotif(
                                 msg: "No need to update",
                                 latestVersionName: latestVersionName,
