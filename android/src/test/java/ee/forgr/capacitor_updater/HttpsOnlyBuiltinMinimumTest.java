@@ -318,6 +318,67 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void rejectedSelectionPreservesStartingSavedPreviewFallback() throws Exception {
+        checkOverlappingPreviewSelection(false);
+    }
+
+    @Test
+    public void rejectedSelectionPreservesStartingShakePreviewFallback() throws Exception {
+        checkOverlappingPreviewSelection(true);
+    }
+
+    private void checkOverlappingPreviewSelection(boolean menu) throws Exception {
+        StatsCapturingUpdater updater = org.mockito.Mockito.spy(activationUpdater());
+        updater.builtinMinimum = true;
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo preview = retainedBundle(updater, "preview001", "2.3.0");
+        BundleInfo old = retainedBundle(updater, "preview002", "1.9.9");
+        assertTrue(updater.set(live));
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, preview);
+        updater.prefs
+            .edit()
+            .putString(
+                "CapacitorUpdater.previewSessions",
+                new JSONObject().put(preview.getId(), new JSONObject()).put(old.getId(), new JSONObject()).toString()
+            )
+            .commit();
+        Object lock = org.robolectric.util.ReflectionHelpers.getField(plugin, "previewSelectionLock");
+        java.util.concurrent.atomic.AtomicBoolean overlapped = new java.util.concurrent.atomic.AtomicBoolean();
+        // The metadata lookup after the switch runs outside the lock, before activation.
+        org.mockito.Mockito.doAnswer((invocation) -> {
+            if (
+                updater.getCurrentBundlePath().endsWith(preview.getId()) &&
+                !Thread.holdsLock(lock) &&
+                !plugin.previewSessionEnabled &&
+                overlapped.compareAndSet(false, true)
+            ) {
+                assertEquals(preview.getId(), updater.getCurrentBundle().getId());
+                assertEquals(live.getId(), updater.getPreviewFallbackBundle().getId());
+                PluginCall rejected = mock(PluginCall.class);
+                when(rejected.getString("id")).thenReturn(old.getId());
+                plugin.setPreview(rejected);
+                verify(rejected).reject("Preview " + old.getId() + " cannot be applied");
+            }
+            return invocation.callRealMethod();
+        })
+            .when(updater)
+            .getBundleInfo(preview.getId());
+        if (menu) {
+            assertTrue(plugin.setPreviewFromShakeMenu(preview.getId()));
+        } else {
+            PluginCall call = mock(PluginCall.class);
+            when(call.getString("id")).thenReturn(preview.getId());
+            plugin.setPreview(call);
+            verify(call).resolve();
+        }
+        assertTrue(overlapped.get());
+        assertTrue(plugin.previewSessionEnabled);
+        assertEquals(preview.getId(), updater.getCurrentBundle().getId());
+        assertNotNull("Rejected selection cleared the starting preview fallback", updater.getPreviewFallbackBundle());
+        assertEquals(live.getId(), updater.getPreviewFallbackBundle().getId());
+    }
+
+    @Test
     public void savedPreviewReplacesStaleFallbackAndLiveSettings() throws Exception {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo preview = retainedBundle(updater, "preview001", "2.3.0");
@@ -543,7 +604,7 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
-    public void reloadRestartsCurrentAndKeepsBelowFloorPending() throws IOException {
+    public void reloadRestartsCurrentAndDiscardsBelowFloorPending() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
         assertTrue(updater.setNextBundle(old.getId()));

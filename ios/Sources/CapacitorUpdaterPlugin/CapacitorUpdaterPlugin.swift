@@ -2382,6 +2382,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return true
         }
         if self.implementation.clearNextBundleIfMatches(bundleId: pending.getId()) {
+            self.queuedBundleGeneration &+= 1
             logger.warn("Discarded pending bundle below native version on reload: \(pending.getId())")
         }
         return false

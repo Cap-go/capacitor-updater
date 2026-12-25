@@ -741,13 +741,32 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return PreviewSelectionFailure.FALLBACK;
             }
             if (!this.implementation.set(id)) {
-                if (needsFallback && !Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                if (needsFallback && !Boolean.TRUE.equals(this.previewSessionEnabled) && this.previewStartsInProgress == 0) {
                     this.implementation.setPreviewFallbackBundle(null);
                 }
                 return PreviewSelectionFailure.SET;
             }
             this.previewSelections.incrementAndGet();
+            // Keep the live fallback owned until activateSelectedPreview publishes the session.
+            this.previewStartsInProgress++;
             return null;
+        }
+    }
+
+    private BundleInfo activateSelectedPreview(final String id, final JSObject preview) {
+        try {
+            final BundleInfo bundle = this.implementation.getBundleInfo(id);
+            this.updateCurrentPreviewSessionMetadataFrom(preview);
+            this.activatePreviewSessionState();
+            return bundle;
+        } finally {
+            this.finishPreviewStart();
+        }
+    }
+
+    private void finishPreviewStart() {
+        synchronized (this.previewSelectionLock) {
+            this.previewStartsInProgress--;
         }
     }
 
@@ -4946,9 +4965,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 call.reject("Could not start preview session", e);
             } finally {
                 if (fallbackReady) {
-                    synchronized (this.previewSelectionLock) {
-                        this.previewStartsInProgress--;
-                    }
+                    this.finishPreviewStart();
                 }
             }
         });
@@ -5013,9 +5030,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
 
-            final BundleInfo bundle = this.implementation.getBundleInfo(id);
-            this.updateCurrentPreviewSessionMetadataFrom(preview);
-            this.activatePreviewSessionState();
+            final BundleInfo bundle = this.activateSelectedPreview(id, preview);
             this.recordPreviewBundle(bundle);
             if (!this.reloadWithoutWaitingForAppReady()) {
                 this.hidePreviewTransitionLoader("set-preview-reload-failed");
@@ -5050,9 +5065,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
 
-        final BundleInfo bundle = this.implementation.getBundleInfo(id);
-        this.updateCurrentPreviewSessionMetadataFrom(preview);
-        this.activatePreviewSessionState();
+        final BundleInfo bundle = this.activateSelectedPreview(id, preview);
         this.recordPreviewBundle(bundle);
         if (!this.reloadWithoutWaitingForAppReady()) {
             this.hidePreviewTransitionLoader("set-preview-menu-reload-failed");
