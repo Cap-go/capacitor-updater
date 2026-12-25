@@ -290,6 +290,20 @@ jobs:
     timeout-minutes: 5
     runs-on: macOS-latest
     steps:
+      # Spotlight workers stayed busy with only / disabled. Include the separate
+      # data and mounted runtime volumes before checkout on this disposable VM.
+      - &ios_host_indexing
+        name: Pause Spotlight indexing on the disposable Mac
+        if: runner.environment == 'github-hosted'
+        run: |
+          python3 - <<'PYTHON'
+          import subprocess
+
+          try:
+              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-a', '-i', 'off'], timeout=5, check=True)
+          except (OSError, subprocess.SubprocessError) as error:
+              print(f'::warning::Could not pause Spotlight indexing: {error}')
+          PYTHON
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -297,7 +311,7 @@ jobs:
         env:
           CAPGO_IOS_STRIPPED: '1'
         run: |
-          ./scripts/test-ios.sh \
+          ./scripts/test-ios.sh COMPILER_INDEX_STORE_ENABLE=NO \
             -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupClearsRestoredPreviewSnapshot \
             -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupReportsStateWriteFailure \
             -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelPreviewSnapshotStatesRoundTrip \
@@ -998,20 +1012,7 @@ jobs:
             os: macos-latest
             runtime: '26.5'
     steps:
-      # Spotlight workers stayed busy with only / disabled. Include the separate
-      # data and mounted runtime volumes before checkout on this disposable VM.
-      - &maestro_host_indexing
-        name: Pause Spotlight indexing on the disposable Mac
-        if: runner.environment == 'github-hosted'
-        run: |
-          python3 - <<'PYTHON'
-          import subprocess
-
-          try:
-              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-a', '-i', 'off'], timeout=5, check=True)
-          except (OSError, subprocess.SubprocessError) as error:
-              print(f'::warning::Could not pause Spotlight indexing: {error}')
-          PYTHON
+      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1112,7 +1113,7 @@ jobs:
           - legacy-true
           - on-launch
     steps:
-      - *maestro_host_indexing
+      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1291,7 +1292,7 @@ jobs:
             app: edge-direct
             edge_case_retries: 1
     steps:
-      - *maestro_host_indexing
+      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
