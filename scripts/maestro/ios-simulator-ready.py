@@ -94,27 +94,27 @@ def ready_to_write(device, started):
     return ui_ready and read is not None and time.monotonic() - started < MAX_LATENCY / 2
 
 
+def wait_for_preflight(device, required):
+    # A first fast response after a stall can be transient.
+    streak = 0
+    while True:
+        started = time.monotonic()
+        ready = ready_to_write(device, started) if required > 1 else responsive_appearance(device)
+        streak = streak + 1 if ready else 0
+        if streak == required:
+            # Charge the final probe to the first write and readback round.
+            return started
+
+
 def wait_for_ui(device):
-    required = 2 if os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0" else 1
-    # A first fast response after a stall can be transient. Require the
-    # same streak before the single write as for the subsequent readback.
-    preflight = 0
-    configured = False
-    responsive = 0
+    hosted = os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0"
+    required = 2 if hosted else 1
+    started = wait_for_preflight(device, required)
+    enable_reduce_motion(device)
+    responsive = 1 if responsive_preferences(device, started, hosted) else 0
     while responsive < required:
         started = time.monotonic()
-        if not configured and required > 1:
-            preflight = preflight + 1 if ready_to_write(device, started) else 0
-            if preflight < required:
-                continue
-        elif not responsive_appearance(device):
-            responsive = 0
-            continue
-        if not configured:
-            # Write once, only after the UI responds. Never repeat a mutation.
-            enable_reduce_motion(device)
-            configured = True
-        if responsive_preferences(device, started, required > 1):
+        if responsive_appearance(device) and responsive_preferences(device, started, hosted):
             responsive += 1
         else:
             responsive = 0
