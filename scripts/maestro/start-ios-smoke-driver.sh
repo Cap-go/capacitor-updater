@@ -135,9 +135,6 @@ PYTHON
 }
 
 touch "$work/driver-started"
-if [[ -n "${CAPGO_DRIVER_LAUNCH_MARKER:-}" ]]; then
-  touch "$CAPGO_DRIVER_LAUNCH_MARKER"
-fi
 # LaunchServices can resolve the container before FrontBoard knows the app.
 # Only an explicit pre-launch rejection means no runner was started. Never
 # repeat an accepted request, an ambiguous failure, or a Maestro flow.

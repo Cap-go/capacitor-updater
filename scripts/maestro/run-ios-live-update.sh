@@ -476,7 +476,6 @@ run_flow() {
   shift 2
   local flow_results_root="$RESULTS_DIR/$label"
   local flow_results_dir=""
-  local -a recovery_env=("$@")
   local -a maestro_args=()
   local attempt=1
   local env_arg=""
@@ -493,21 +492,12 @@ run_flow() {
   await_ios_bootstrap_driver || return 1
   local -a flow_env=("${IOS_MAESTRO_ENV[@]}")
   local flow_timeout
-  local paired=0 work_dir="" prepared_dir=""
-  if [[ "$label" == edge-kill-download-recovery && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" == 0 ]]; then
-    paired=1
-    # Match the ordinary launcher's working directory for relative paths.
-    work_dir="$IOS_MAESTRO_BIN_DIR"
-    prepared_dir="$CAPGO_MAESTRO_LIVE_DRIVER_DIR"
-    [[ "$work_dir" == /* ]] || work_dir="$PWD/$work_dir"
-    [[ "$prepared_dir" == /* ]] || prepared_dir="$PWD/$prepared_dir"
-  fi
   if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
     flow_env+=("USE_XCODE_TEST_RUNNER=1")
   fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     flow_timeout=$MAESTRO_TIMEOUT_SECONDS
-    if [[ "$paired" == 0 && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
+    if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
       local driver_start=$SECONDS
       start_live_driver "$flow_timeout" || return $?
       flow_timeout=$((flow_timeout - (SECONDS - driver_start)))
@@ -547,25 +537,15 @@ run_flow() {
     fi
     test_args+=("$flow_path" --format junit --output "$flow_results_dir/junit.xml"
       --debug-output "$flow_results_dir/debug" --flatten-debug-output --test-output-dir "$flow_results_dir/artifacts")
-    if (( paired )); then
-      # Keep the original overall budget, including driver install and JVM startup.
-      CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" run_ios_cancellable "$flow_timeout" recovery \
-        "${flow_env[@]}" bash "$ROOT_DIR/scripts/maestro/ios-kill-recovery.sh" "$SIMULATOR_ID" \
-        "$work_dir" "$prepared_dir" "$flow_results_dir" "${recovery_env[@]}" >"$output_file" 2>&1
-      status=$?
-      cat "$output_file"
-    else
-      run_with_timeout "$flow_timeout" "${flow_env[@]}" maestro test "${test_args[@]}" 2>&1 | tee "$output_file"
-      status=${PIPESTATUS[0]}
-    fi
+    run_with_timeout "$flow_timeout" "${flow_env[@]}" maestro test "${test_args[@]}" 2>&1 | tee "$output_file"
+    status=${PIPESTATUS[0]}
     set -e
 
     if [[ $status -eq 0 ]]; then
       return 0
     fi
 
-    # A paired timeout may belong to the launcher, even if the CLI printed a pass.
-    if [[ $paired == 0 && $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
+    if [[ "$label" != edge-kill-download-recovery && $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
       echo "Maestro flow passed but CLI teardown exceeded ${flow_timeout}s; resetting iOS driver." >&2
       reset_ios_maestro_driver
       return 0
@@ -839,34 +819,25 @@ run_edge_case_once() {
   if [[ "$IOS_DRIVER_USED_BY_FLOW" == 1 ]]; then
     reset_ios_maestro_driver || return 1
   fi
-  # Only the recovery launch needs XCTest. Keep the driver out of the
-  # interrupted transfer and kill immediately when the server sees it.
-  if [[ "$edge_case_id" == "edge-kill-download" ]]; then
-    launch_example_app || return 1
-    wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
-    assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
-    kill_example_app || return 1
-    wait_for_server_condition "$app_scenario" 'server saw the killed download disconnect' 'downloads.aborted >= 1' 60 || return 1
-    set_server_fault "$app_scenario" bundle none || return 1
-  fi
-
-  # Start the driver with the app stopped. Charge startup to recovery.
+  # Registration alone does not establish foreground readiness. Start
+  # XCTest before launching the app and reuse it across the app kill.
   local recovery_timeout="$MAESTRO_TIMEOUT_SECONDS"
-  if [[ "$edge_case_id" != edge-kill-download && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
     await_ios_bootstrap_driver || return 1
     local driver_start=$SECONDS
     start_live_driver "$recovery_timeout" || return $?
     recovery_timeout=$((recovery_timeout - (SECONDS - driver_start)))
     (( recovery_timeout > 0 )) || return 124
   fi
-  # For a killed transfer Maestro starts the stopped app after attaching to XCTest.
-  if [[ "$edge_case_id" != "edge-kill-download" ]]; then
-    launch_example_app || return 1
-    wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
-    assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
-  fi
+  launch_example_app || return 1
+  wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
+  assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
 
-  if [[ "$edge_case_id" == "edge-network-drop" ]]; then
+  if [[ "$edge_case_id" == "edge-kill-download" ]]; then
+    kill_example_app || return 1
+    wait_for_server_condition "$app_scenario" 'server saw the killed download disconnect' 'downloads.aborted >= 1' 60 || return 1
+    set_server_fault "$app_scenario" bundle none || return 1
+  elif [[ "$edge_case_id" == "edge-network-drop" ]]; then
     # Restore the bundle endpoint before the recovery flow so the deferred download can finish
     # inside the Maestro flow timeout (same timing as the Android edge-network-drop path).
     set_server_fault "$app_scenario" bundle none || return 1

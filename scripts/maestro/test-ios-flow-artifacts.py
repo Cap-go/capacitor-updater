@@ -242,49 +242,6 @@ STUB
             for attempt in attempts:
                 self.assertEqual(sorted(f.name for f in attempt.iterdir()), ['artifacts', 'debug'])
 
-    def test_paired_recovery_requires_both_processes(self):
-        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
-        script = pathlib.Path(__file__).with_name('ios-kill-recovery.sh')
-        (self.root / script.name).write_text(script.read_text())
-        (self.root / 'start-ios-smoke-driver.sh').write_text("""
-if [[ "$TEST_END" == reject ]]; then exit 7; fi
-if [[ "$TEST_END" == oversized && "$MAESTRO_DRIVER_STARTUP_TIMEOUT" != 600000 ]]; then exit 12; fi
-if [[ "$TEST_END" == padded && "$MAESTRO_DRIVER_STARTUP_TIMEOUT" != 1080 ]]; then exit 13; fi
-touch "$CAPGO_DRIVER_LAUNCH_MARKER"
-until [[ -f "$RESULTS_DIR/client" ]]; do sleep 0.05; done
-case "$TEST_END" in
-  fail) exit 8 ;;
-  timeout|client-fail) sleep 5 ;;
-esac
-touch "$RESULTS_DIR/ready"
-""")
-        client = self.root / 'maestro'
-        client.write_text("""#!/bin/sh
-test "$1" = test || exit 11
-echo started >> "$RESULTS_DIR/client"
-if [ "$TEST_END" = client-fail ]; then exit 9; fi
-until [ -f "$RESULTS_DIR/ready" ]; do sleep 0.05; done
-""")
-        client.chmod(0o755)
-        for ending, status in [('pass', 0), ('oversized', 0), ('padded', 0), ('zero', 2), ('reject', 7), ('fail', 8), ('client-fail', 9), ('timeout', 124), ('invalid', 2)]:
-            for marker in ('client', 'ready', 'launch-requested'):
-                (self.results / marker).unlink(missing_ok=True)
-            result = self.run_shell(helper + """
-export PATH="$(dirname "$RESULTS_DIR"):$PATH"
-export MAESTRO_DRIVER_STARTUP_TIMEOUT=1000
-if [[ "$TEST_END" == oversized ]]; then MAESTRO_DRIVER_STARTUP_TIMEOUT=1000000; fi
-if [[ "$TEST_END" == padded ]]; then MAESTRO_DRIVER_STARTUP_TIMEOUT=0001080; fi
-if [[ "$TEST_END" == zero ]]; then MAESTRO_DRIVER_STARTUP_TIMEOUT=000; fi
-pattern=BUILTIN_PATTERN=ready
-if [[ "$TEST_END" == invalid ]]; then pattern=--config; fi
-exec_ios_supervisor 3 recovery bash "$(dirname "$RESULTS_DIR")/ios-kill-recovery.sh" 11111111-2222-3333-4444-555555555555 /work /prepared "$RESULTS_DIR" CAPGO_MAESTRO_SUMMARY_WAIT_MS=100 HOST_SERVER_URL=http://localhost EDGE_CASE_ID=edge-kill-download SCENARIO_ID=edge-deferred "$pattern" DOWNLOADED_PATTERN=queued APPLIED_PATTERN=active
-""", ending=ending)
-            self.assertEqual(result.returncode, status, result.stderr)
-            if ending in ('reject', 'invalid', 'zero'):
-                self.assertFalse((self.results / 'client').exists())
-            else:
-                self.assertEqual((self.results / 'client').read_text().splitlines(), ['started'])
-
     def test_prebuilt_smoke_driver(self):
         runner = 'maestro-driver-iosUITests-Runner'
         lib = self.root / '.maestro/lib'
@@ -759,21 +716,11 @@ unset SECONDS
 SECONDS=0
 run_ios_driver_startup() {
   echo "driver $1"
-  if [[ "$TEST_END" == fail ]]; then return 7; fi
+  if [[ "$TEST_END" == fail || "$TEST_END" == kill-driver-fail ]]; then return 7; fi
   if [[ "$TEST_END" == expire ]]; then SECONDS=10; else SECONDS=$((SECONDS + 3)); fi
 }
 run_with_timeout() { echo "recovery $1"; }
-run_ios_cancellable() {
-  local prefix=""
-  if [[ "$TEST_END" == kill-relative ]]; then prefix="$PWD"; fi
-  [[ "$2" == recovery && "$*" == *"USE_XCODE_TEST_RUNNER=1 bash /fake/scripts/maestro/ios-kill-recovery.sh fake-device $prefix/private-bin $prefix/prepared"* ]] || return 9
-  echo "paired $1"
-}
 if [[ "$TEST_END" == kill* ]]; then
-  if [[ "$TEST_END" == kill-relative ]]; then
-    CAPGO_MAESTRO_LIVE_DRIVER_DIR=prepared
-    IOS_MAESTRO_BIN_DIR=private-bin
-  fi
   edge_case_app_scenario() { echo edge-deferred; }
   wait_for_edge_case_fault_hit() { echo stalled; }
   kill_example_app() { echo killed; }
@@ -786,17 +733,17 @@ run_edge_case_once edge-direct-network-drop || exit $?
 run_edge_case_once edge-direct-network-drop || exit $?
 echo "original $MAESTRO_TIMEOUT_SECONDS"
 ''')
-        interrupted = ['launch', 'stalled', 'killed', 'disconnect']
+        interrupted = ['driver 10', 'launch', 'stalled', 'killed', 'disconnect']
         for ending, status, expected in [('kill-fail', 1, interrupted),
-                                         ('kill', 0, interrupted + ['fault none', 'paired 10']),
-                                         ('kill-relative', 0, interrupted + ['fault none', 'paired 10']),
+                                         ('kill', 0, interrupted + ['fault none', 'recovery 7']),
+                                         ('kill-driver-fail', 7, ['driver 10']),
                                          ('pass', 0, ['driver 10', 'launch', 'recovery 7',
                                                      'reset', 'driver 10', 'launch', 'recovery 7', 'original 10']),
                                          ('fail', 7, ['driver 10']), ('expire', 124, ['driver 10'])]:
             result = self.run_shell(script, ending=ending)
             self.assertEqual(result.returncode, status, result.stderr)
             events = [line for line in result.stdout.splitlines()
-                      if line.startswith(('reset', 'driver ', 'launch', 'paired ', 'recovery ', 'original ', 'stalled', 'killed', 'disconnect', 'fault '))]
+                      if line.startswith(('reset', 'driver ', 'launch', 'recovery ', 'original ', 'stalled', 'killed', 'disconnect', 'fault '))]
             self.assertEqual(events, expected)
 
     def test_edge_recovery_reuses_prewarm_then_resets_used_driver(self):

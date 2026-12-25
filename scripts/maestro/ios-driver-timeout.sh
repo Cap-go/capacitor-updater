@@ -68,7 +68,7 @@ for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(sig, cancel)
 
 # A stalled simulator launch must not outlive its helper and race EXIT cleanup.
-cleanup_group = sys.argv[2] in ("startup", "boot", "recovery")
+cleanup_group = sys.argv[2] in ("startup", "boot")
 process = subprocess.Popen(sys.argv[3:], start_new_session=True)
 deadline = time.monotonic() + int(sys.argv[1])
 while not cancelled:

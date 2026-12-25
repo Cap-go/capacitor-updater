@@ -1256,7 +1256,7 @@ jobs:
           - scenario: edge-network-drop
             app: edge-deferred
             edge_case_retries: 1
-          # Only this scenario cold-launches before XCTest starts. Use
+          # This scenario needs two cold launches. Use
           # the compact SE to reduce first-launch load during that window.
           - scenario: edge-kill-download
             runner: macos-15
