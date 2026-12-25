@@ -8031,6 +8031,21 @@ public class CapgoUpdater {
         }
     }
 
+    /**
+     * Clears the stored next bundle if it still matches {@code expectedBundleId}.
+     * Returns true when {@code expectedBundleId} is no longer queued (cleared now, already absent,
+     * or concurrently replaced), and false only when it remains queued because the preference commit failed.
+     */
+    boolean ensureNextBundleClearedIfMatches(final String expectedBundleId) {
+        synchronized (nextBundleLock) {
+            final BundleInfo next = this.getNextBundle();
+            if (next == null || !next.getId().equals(expectedBundleId)) {
+                return true;
+            }
+            return this.setNextBundle(null);
+        }
+    }
+
     public BundleInfo getPreviewFallbackBundle() {
         final String id = this.prefs.getString(PREVIEW_FALLBACK_VERSION, null);
         if (id == null) return null;

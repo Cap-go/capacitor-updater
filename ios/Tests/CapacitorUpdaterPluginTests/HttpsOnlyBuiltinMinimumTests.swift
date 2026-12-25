@@ -55,6 +55,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     private final class ReloadTrackingPlugin: CapacitorUpdaterPlugin {
         var reloadCalls = 0
+        var onReloadCurrentBundle: (() -> Bool)?
 
         override init() {
             super.init()
@@ -65,10 +66,10 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             // This test has no WebView bridge to receive plugin events.
         }
 
-        /// Simulates a successful WebView reload and records whether activation reached that step.
+        /// Simulates a WebView reload and records whether activation reached that step.
         override func reloadCurrentBundle() -> Bool {
             reloadCalls += 1
-            return true
+            return onReloadCurrentBundle?() ?? true
         }
 
         override func restoreLiveBundleStateAfterFailedReload() {
@@ -610,6 +611,93 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertEqual(plugin.reloadCalls, 3)
             XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
             XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+        }
+    }
+
+    /// Clearing a below-floor queue entry during a failing direct update must not suppress requeueing the download,
+    /// whereas a replacement queued by next() must still be kept.
+    func testDirectUpdateFailureStillRequeuesWhenReloadClearedBelowFloorQueue() throws {
+        try withStoredBundle(version: "1.9.9") { updater, belowFloor in
+            let validDownload = BundleInfo(
+                id: UUID().uuidString,
+                version: "2.2.0",
+                status: .SUCCESS,
+                downloaded: Date(),
+                checksum: "download"
+            )
+            let appReplacement = BundleInfo(
+                id: UUID().uuidString,
+                version: "2.3.0",
+                status: .SUCCESS,
+                downloaded: Date(),
+                checksum: "replacement"
+            )
+            let downloadDir = try updater.getBundleDirectory(id: validDownload.getId())
+            let replacementDir = try updater.getBundleDirectory(id: appReplacement.getId())
+            defer {
+                updater.saveBundleInfo(id: validDownload.getId(), bundle: nil)
+                updater.saveBundleInfo(id: appReplacement.getId(), bundle: nil)
+                try? FileManager.default.removeItem(at: downloadDir)
+                try? FileManager.default.removeItem(at: replacementDir)
+            }
+            for (info, dir) in [(validDownload, downloadDir), (appReplacement, replacementDir)] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try "<html>\(info.getVersionName())</html>".write(
+                    to: dir.appendingPathComponent("index.html"),
+                    atomically: true,
+                    encoding: .utf8
+                )
+                XCTAssertTrue(updater.saveBundleInfo(id: info.getId(), bundle: info))
+            }
+
+            let plugin = ReloadTrackingPlugin()
+            install(updater, into: plugin)
+            XCTAssertTrue(updater.setNextBundle(next: belowFloor.getId()))
+
+            var rejectionCodes: [String?] = []
+            plugin.onReloadCurrentBundle = {
+                plugin.onReloadCurrentBundle = nil
+                guard let rejectCall = CAPPluginCall(
+                    callbackId: "reload-during-direct-update",
+                    methodName: "reload",
+                    options: [:],
+                    success: { _, _ in XCTFail("Reload must reject the below-floor bundle") },
+                    error: { error in rejectionCodes.append(error?.code) }
+                ) else {
+                    XCTFail("Failed to construct reject CAPPluginCall")
+                    return false
+                }
+                plugin.reload(rejectCall)
+                return false
+            }
+
+            let clearedResult = plugin.applyDownloadedBundleForDirectUpdate(validDownload)
+
+            XCTAssertEqual(clearedResult, .failed)
+            XCTAssertEqual(rejectionCodes, ["VERSION_BELOW_NATIVE"])
+            XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
+            XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+            plugin.onReloadCurrentBundle = {
+                plugin.onReloadCurrentBundle = nil
+                guard let nextCall = CAPPluginCall(
+                    callbackId: "next-during-direct-update",
+                    methodName: "next",
+                    options: ["id": appReplacement.getId()],
+                    success: { _, _ in },
+                    error: { error in XCTFail("next() must succeed, got: \(error?.message ?? "")") }
+                ) else {
+                    XCTFail("Failed to construct next CAPPluginCall")
+                    return false
+                }
+                plugin.next(nextCall)
+                return false
+            }
+
+            let replacementResult = plugin.applyDownloadedBundleForDirectUpdate(validDownload)
+
+            XCTAssertEqual(replacementResult, .failedKeepingAppQueue)
+            XCTAssertEqual(updater.getNextBundle()?.getId(), appReplacement.getId())
         }
     }
 

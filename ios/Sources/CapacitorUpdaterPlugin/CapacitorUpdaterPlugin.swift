@@ -437,7 +437,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         case manifest([ManifestFingerprintEntry])
     }
 
-    private enum DirectUpdateResult {
+    enum DirectUpdateResult {
         case applied
         case alreadyActive
         /// A concurrent set() activated another bundle during the reload; it owns the active state.
@@ -2832,7 +2832,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         ))
     }
 
-    private func applyDownloadedBundleForDirectUpdate(_ next: BundleInfo) -> DirectUpdateResult {
+    func applyDownloadedBundleForDirectUpdate(_ next: BundleInfo) -> DirectUpdateResult {
         // Recheck the active bundle and stage under nextBundleLock (like queueBundleForNextBackgroundInstall),
         // so a concurrent JS set() of the same bundle is not staged and reloaded a second time.
         self.nextBundleLock.lock()
@@ -2886,6 +2886,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .applied
         }
         self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: appChangedQueue)
+        let keptAppQueue: Bool
+        if appChangedQueue,
+           let queued = self.implementation.getNextBundle(),
+           !queued.isUnknown(),
+           !queued.getId().isEmpty {
+            keptAppQueue = true
+        } else {
+            keptAppQueue = false
+        }
         self.nextBundleLock.unlock()
         self.restoreLiveBundleStateAfterFailedReload()
         if markedErrorDuringReload {
@@ -2893,7 +2902,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .rejectedError
         }
         logger.error("Direct update reload failed after staging bundle: \(next.toString())")
-        return appChangedQueue ? .failedKeepingAppQueue : .failed
+        return keptAppQueue ? .failedKeepingAppQueue : .failed
     }
 
     @objc func next(_ call: CAPPluginCall) {

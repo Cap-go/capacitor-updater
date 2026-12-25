@@ -5607,7 +5607,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         try {
                             this.implementation.requireVersionNotBelowBuiltin(next.getVersionName());
                         } catch (IOException e) {
-                            this.implementation.clearNextBundleIfMatches(next.getId());
+                            if (!this.implementation.ensureNextBundleClearedIfMatches(next.getId())) {
+                                logger.error("Failed to clear below-floor pending bundle " + next.getId() + " from queue after rejection");
+                                call.reject(e.getMessage() + "; failed to clear pending bundle from queue", "VERSION_BELOW_NATIVE", e);
+                                return;
+                            }
                             call.reject(e.getMessage(), "VERSION_BELOW_NATIVE", e);
                             return;
                         }
