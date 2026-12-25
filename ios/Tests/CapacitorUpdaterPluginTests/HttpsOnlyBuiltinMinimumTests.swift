@@ -655,18 +655,15 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertTrue(updater.setNextBundle(next: belowFloor.getId()))
 
             var rejectionCodes: [String?] = []
+            let rejectCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "reload-during-direct-update",
+                methodName: "reload",
+                options: [:],
+                success: { _, _ in XCTFail("Reload must reject the below-floor bundle") },
+                error: { error in rejectionCodes.append(error?.code) }
+            ))
             plugin.onReloadCurrentBundle = {
                 plugin.onReloadCurrentBundle = nil
-                guard let rejectCall = CAPPluginCall(
-                    callbackId: "reload-during-direct-update",
-                    methodName: "reload",
-                    options: [:],
-                    success: { _, _ in XCTFail("Reload must reject the below-floor bundle") },
-                    error: { error in rejectionCodes.append(error?.code) }
-                ) else {
-                    XCTFail("Failed to construct reject CAPPluginCall")
-                    return false
-                }
                 plugin.reload(rejectCall)
                 return false
             }
@@ -678,18 +675,16 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertTrue(updater.getCurrentBundle().isBuiltin())
             XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
 
+            var nextResolved = false
+            let nextCall = try XCTUnwrap(CAPPluginCall(
+                callbackId: "next-during-direct-update",
+                methodName: "next",
+                options: ["id": appReplacement.getId()],
+                success: { _, _ in nextResolved = true },
+                error: { error in XCTFail("next() must succeed, got: \(error?.message ?? "")") }
+            ))
             plugin.onReloadCurrentBundle = {
                 plugin.onReloadCurrentBundle = nil
-                guard let nextCall = CAPPluginCall(
-                    callbackId: "next-during-direct-update",
-                    methodName: "next",
-                    options: ["id": appReplacement.getId()],
-                    success: { _, _ in },
-                    error: { error in XCTFail("next() must succeed, got: \(error?.message ?? "")") }
-                ) else {
-                    XCTFail("Failed to construct next CAPPluginCall")
-                    return false
-                }
                 plugin.next(nextCall)
                 return false
             }
@@ -697,6 +692,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             let replacementResult = plugin.applyDownloadedBundleForDirectUpdate(validDownload)
 
             XCTAssertEqual(replacementResult, .failedKeepingAppQueue)
+            XCTAssertTrue(nextResolved)
             XCTAssertEqual(updater.getNextBundle()?.getId(), appReplacement.getId())
         }
     }
