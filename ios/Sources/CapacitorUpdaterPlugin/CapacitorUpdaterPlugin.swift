@@ -253,6 +253,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private enum QueueNextBundleResult {
+        case deferred
         case queued
         case alreadyActive
         /// The bundle was marked ERROR before it could be committed.
@@ -1922,6 +1923,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func hasDistinctPendingBundleUnderLock() -> Bool {
+        guard let next = self.implementation.getNextBundle(), !next.isUnknown(), !next.isErrorStatus() else { return false }
+        return next.getId() != self.implementation.getCurrentBundle().getId()
+    }
+
     private func clearAllRetainedNoNeedUpdateReplay() {
         retainedEventArguments?.removeObject(forKey: "noNeedUpdate")
         clearSupersededForwardedUpdaterEventTypes(["noNeedUpdate"])
@@ -2088,8 +2094,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let retainedRetentionAllowed = !(guardRetainedRetention
                 && admittedBackgroundCheckGeneration != nil
                 && !backgroundCheckStillOwnsGeneration(admittedBackgroundCheckGeneration!))
-            let effectiveRetainNamedEvent = retainNamedEvent && retainedRetentionAllowed
-            let effectiveRetainUpdaterEvent = retainUpdaterEvent && retainedRetentionAllowed
+            // An in-flight check can finish after next() or the channel selector queued a different bundle.
+            let checkQueue = retainedRetentionAllowed && holdDownloadLockForRetentionOwnership && eventName == "noNeedUpdate"
+            if checkQueue { self.nextBundleLock.lock() }
+            defer { if checkQueue { self.nextBundleLock.unlock() } }
+            let allowReplay = retainedRetentionAllowed && !(checkQueue && self.hasDistinctPendingBundleUnderLock())
+            let effectiveRetainNamedEvent = retainNamedEvent && allowReplay
+            let effectiveRetainUpdaterEvent = retainUpdaterEvent && allowReplay
             if retainedClearsAllowed {
                 for retainedEventName in clearRetainedEvents {
                     self.retainedEventArguments?.removeObject(forKey: retainedEventName)
@@ -3079,7 +3090,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     /// Caller must hold `downloadLock` and `nextBundleLock`.
-    private func queueNextBundleUnderLocks(_ next: BundleInfo) -> QueueNextBundleResult {
+    private func queueNextBundleUnderLocks(_ next: BundleInfo, generation: UInt64?) -> QueueNextBundleResult {
         let currentBundle = self.implementation.getCurrentBundle()
         if currentBundle.getId() == next.getId() {
             return .alreadyActive
@@ -3088,6 +3099,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if self.implementation.getBundleInfo(id: next.getId()).isErrorStatus() {
             return .rejectedError
         }
+        #if CAPGO_UPDATER_PREVIEW
+        // Serialize preview entry with the write, after downloadLock and nextBundleLock.
+        self.defaultChannelStateLock.lock()
+        defer { self.defaultChannelStateLock.unlock() }
+        if self.isPreviewSessionStateActive() {
+            self.deferVerifiedHandoffUnlocked(next, generation: generation ?? self.backgroundCheckGeneration)
+            return .deferred
+        }
+        #endif
         if self.implementation.setNextBundle(next: next.getId()) {
             self.queuedBundleGeneration &+= 1
             return .queued
@@ -3106,7 +3126,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let ownsCommit = self.performIfBackgroundCheckOwnsBundleCommit(
             admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
         ) {
-            queueResult = self.queueNextBundleUnderLocks(next)
+            queueResult = self.queueNextBundleUnderLocks(next, generation: admittedBackgroundCheckGeneration)
             switch queueResult {
             case .alreadyActive:
                 self.logger.info("Downloaded bundle \(next.getId()) is already active; skipping next queue.")
@@ -3114,7 +3134,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.logger.error("Downloaded bundle \(next.getId()) was marked as error; not queuing it.")
             case .failed:
                 self.logger.error("Failed to queue downloaded bundle as next: \(next.toString())")
-            case .queued, .superseded:
+            case .queued, .superseded, .deferred:
                 break
             }
             if queueResult == .queued, let admitted = admittedBackgroundCheckGeneration {
@@ -3336,6 +3356,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return false
     }
 
+    private func deferVerifiedHandoffUnlocked(_ bundle: BundleInfo, generation: UInt64) {
+        guard (self.pendingVerifiedBundleHandoffForGeneration ?? 0) <= generation else { return }
+        self.pendingVerifiedBundleHandoff = bundle
+        self.pendingVerifiedBundleHandoffForGeneration = generation
+    }
+
     private func queueVerifiedHandoffBundleAtomically(
         _ bundle: BundleInfo,
         handoffCheckGeneration: UInt64?,
@@ -3370,14 +3396,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            self.hasUndecidedCurrentBackgroundCheckUnlocked(),
            let owner = ownerGeneration ?? handoffCheckGeneration,
            !self.backgroundCheckGenerationStillCurrentUnlocked(owner) {
-            let stashGeneration = handoffCheckGeneration ?? owner
-            if (self.pendingVerifiedBundleHandoffForGeneration ?? 0) <= stashGeneration {
-                self.pendingVerifiedBundleHandoff = bundle
-                self.pendingVerifiedBundleHandoffForGeneration = stashGeneration
-            }
+            self.deferVerifiedHandoffUnlocked(bundle, generation: handoffCheckGeneration ?? owner)
             return .deferred
         }
-        let queueResult = self.queueNextBundleUnderLocks(bundle)
+        let queueResult = self.queueNextBundleUnderLocks(bundle, generation: handoffCheckGeneration)
+        if queueResult == .deferred { return .deferred }
         if queueResult == .queued {
             replayClearToken = self.backgroundCheckGeneration
         }
@@ -3803,21 +3826,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
         }
-        guard let generation = self.queueSelectedBundle(id: id) else {
+        guard self.queueSelectedBundle(id: id) != nil else {
             logger.error("Set next version failed. id \(id) does not exist.")
             call.reject("Set next version failed. id \(id) does not exist.")
             return
         }
-        self.clearAllRetainedNoNeedUpdateReplayOnMain(ifPending: (id, generation))
         call.resolve(self.implementation.getBundleInfo(id: id).toJSON())
     }
 
     func queueSelectedBundle(id: String) -> UInt64? {
         self.nextBundleLock.lock()
-        defer { self.nextBundleLock.unlock() }
-        guard self.implementation.setNextBundle(next: id) else { return nil }
+        guard self.implementation.setNextBundle(next: id) else {
+            self.nextBundleLock.unlock()
+            return nil
+        }
         self.queuedBundleGeneration &+= 1
-        return self.queuedBundleGeneration
+        let generation = self.queuedBundleGeneration
+        self.nextBundleLock.unlock()
+        self.clearAllRetainedNoNeedUpdateReplayOnMain(ifPending: (id, generation))
+        return generation
     }
 
     /// Serialize activation and its ownership token. Never hold the lock across a web view reload.
@@ -7099,6 +7126,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                     plannedDirectUpdate: plannedDirectUpdate,
                                     admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                                 )
+                            case .deferred:
+                                self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
+                                self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
                             case .superseded:
                                 self.recordSupersededVerifiedBundleHandoff(
                                     resolvedNext,
@@ -7170,6 +7200,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 plannedDirectUpdate: plannedDirectUpdate,
                                 admittedBackgroundCheckGeneration: admittedBackgroundCheckGeneration
                             )
+                        case .deferred:
+                            self.clearDownloadInProgressState(forCheckGeneration: admittedBackgroundCheckGeneration)
+                            self.endBackGroundTask(forCheckGeneration: admittedBackgroundCheckGeneration)
                         case .superseded:
                             self.recordSupersededVerifiedBundleHandoff(
                                 resolvedNext,

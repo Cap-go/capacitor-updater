@@ -8177,6 +8177,78 @@ class CapacitorUpdaterTests: XCTestCase {
     }
     #endif
 
+    func testErrorAndQueuedNoNeedUpdateCompletionsAreLiveOnly() {
+        let (plugin, updater) = makeAtBackgroundPlugin(existing: makeOnlyDownloadBundle())
+        plugin.setPeriodCheckDelayForTesting(0)
+        plugin.endBackGroundTaskWithNotifForTesting(
+            msg: "check failed", latestVersionName: "1.0.0", current: updater.getCurrentBundle(), error: true
+        )
+        plugin.backgroundDownload()
+
+        XCTAssertEqual(updater.setNextBundleCalls, 1)
+        let named = plugin.notifiedEvents.filter { $0.name == "noNeedUpdate" }
+        let forwarded = plugin.notifiedEvents.filter {
+            $0.name == CapacitorUpdaterPlugin.updaterEvent && $0.data?["type"] as? String == "noNeedUpdate"
+        }
+        XCTAssertEqual(named.map { $0.retain }, [false, false])
+        XCTAssertEqual(forwarded.map { $0.retain }, [false, false])
+    }
+
+    func testManualNextClearsReplayEvenWhenSelectionIsConsumedImmediately() throws {
+        let plugin = ManualNextInterleavingPlugin()
+        let updater = FreshDownloadCapgoUpdater()
+        let bundle = makeOnlyDownloadBundle()
+        updater.downloadedBundleValue = bundle
+        plugin.implementation = updater
+        plugin.retainedEventArguments = NSMutableDictionary()
+        plugin.setPeriodCheckDelayForTesting(0)
+        plugin.notifyListenersOnMainForTesting("noNeedUpdate", data: ["bundle": [:]], retainUntilConsumed: true)
+        plugin.afterSelection = { _ in
+            XCTAssertEqual(updater.getNextBundle()?.getId(), bundle.getId())
+            _ = updater.setNextBundle(next: nil)
+        }
+        var resolved = false
+        plugin.next(try XCTUnwrap(makeNextCall(id: bundle.getId()) { resolved = true }))
+        XCTAssertTrue(resolved)
+        XCTAssertNil(plugin.retainedEventArguments?["noNeedUpdate"])
+        XCTAssertFalse(plugin.retainedUpdaterEventPayloadTypesForTesting().contains("noNeedUpdate"))
+    }
+
+    func testShakeSelectionClearsNoNeedUpdateReplayOnlyOnSuccess() {
+        let plugin = CapacitorUpdaterPlugin()
+        let updater = FreshDownloadCapgoUpdater()
+        let bundle = makeOnlyDownloadBundle()
+        updater.downloadedBundleValue = bundle
+        plugin.implementation = updater
+        plugin.retainedEventArguments = NSMutableDictionary()
+        plugin.setPeriodCheckDelayForTesting(0)
+        plugin.notifyListenersOnMainForTesting("appReady", data: ["status": "ok"], retainUntilConsumed: true)
+        plugin.notifyListenersOnMainForTesting("noNeedUpdate", data: ["bundle": [:]], retainUntilConsumed: true)
+        for succeeds in [false, true] {
+            updater.setNextBundleSucceeds = succeeds
+            XCTAssertEqual(plugin.queueSelectedBundle(id: bundle.getId()) != nil, succeeds)
+            XCTAssertEqual(plugin.retainedEventArguments?["noNeedUpdate"] == nil, succeeds)
+            XCTAssertEqual(plugin.retainedUpdaterEventPayloadTypesForTesting(), succeeds ? ["appReady"] : ["appReady", "noNeedUpdate"])
+        }
+    }
+
+    func testInFlightCheckDoesNotRetainNoNeedUpdateAfterManualNext() throws {
+        let bundle = makeOnlyDownloadBundle()
+        let (plugin, updater) = makeAtBackgroundPlugin(downloaded: bundle)
+        plugin.setPeriodCheckDelayForTesting(0)
+        updater.latestResponse.version = updater.getCurrentBundle().getVersionName()
+        var resolved = false
+        let call = try XCTUnwrap(makeNextCall(id: bundle.getId()) { resolved = true })
+        updater.onGetLatest = { [weak plugin] in plugin?.next(call) }
+
+        plugin.backgroundDownload()
+
+        XCTAssertTrue(resolved)
+        XCTAssertEqual(updater.getNextBundle()?.getId(), bundle.getId())
+        XCTAssertEqual(plugin.notifiedEventRetainValues["noNeedUpdate"], false)
+        XCTAssertFalse(plugin.retainedUpdaterEventPayloadTypesForTesting().contains("noNeedUpdate"))
+    }
+
 }
 
 private final class OnceSignal {

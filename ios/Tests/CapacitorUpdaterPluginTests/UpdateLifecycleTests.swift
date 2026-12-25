@@ -828,6 +828,39 @@ final class UpdateLifecycleTests: XCTestCase {
         plugin.previewSessionEnabled = false
     }
 
+    func testPreviewStartingDuringHandoffFlushDefersQueueCommit() {
+        final class PreviewStartingUpdater: LifecycleCapgoUpdater {
+            var startPreview: (() -> Void)?
+
+            override func getBundleInfo(id: String?) -> BundleInfo {
+                let info = super.getBundleInfo(id: id)
+                startPreview?()
+                startPreview = nil
+                return info
+            }
+        }
+        let tracker = PreviewStartingUpdater()
+        tracker.setLogger(Logger(withTag: "PreviewHandoff", options: Logger.Options(level: .silent)))
+        plugin.implementation = tracker
+        plugin.setAutoUpdateModeForTesting("atBackground")
+        let bundle = pendingBundle()
+        tracker.storedBundles[bundle.getId()] = bundle
+        plugin.seedPendingVerifiedBundleHandoffForTesting(bundle: bundle, generation: 0)
+        tracker.startPreview = { [weak plugin] in plugin?.previewSessionEnabled = true }
+
+        plugin.flushPendingVerifiedBundleHandoffForTesting()
+        XCTAssertTrue(plugin.previewSessionEnabled)
+        XCTAssertNil(tracker.getNextBundle())
+        XCTAssertFalse(plugin.events.contains("updateAvailable"))
+        XCTAssertEqual(plugin.pendingVerifiedBundleHandoffGenerationForTesting(), 0)
+
+        plugin.previewSessionEnabled = false
+        plugin.flushPendingVerifiedBundleHandoffForTesting()
+        XCTAssertEqual(tracker.getNextBundle()?.getId(), bundle.getId())
+        XCTAssertEqual(plugin.events.filter { $0 == "updateAvailable" }.count, 1)
+        XCTAssertNil(plugin.pendingVerifiedBundleHandoffGenerationForTesting())
+    }
+
     func testPreviewDefersVerifiedHandoffDuringCheckCleanup() {
         plugin.setAutoUpdateModeForTesting("atBackground")
         let bundle = pendingBundle()
