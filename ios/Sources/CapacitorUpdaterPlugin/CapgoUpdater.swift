@@ -839,10 +839,10 @@ import UIKit
     /// `builtinMinimum`: refuse any bundle version lower than the native app version (`versionBuild`).
     /// Versions that do not parse as semver skip the check so odd native version strings never block updates.
     func requireVersionNotBelowBuiltin(_ version: String) throws {
-        try requireVersionNotBelowBuiltin(version, redactStatVersion: false)
+        try requireVersionNotBelowBuiltin(version, reportRejection: true)
     }
 
-    func requireVersionNotBelowBuiltin(_ version: String, redactStatVersion: Bool) throws {
+    func requireVersionNotBelowBuiltin(_ version: String, reportRejection: Bool) throws {
         guard self.builtinMinimum else {
             return
         }
@@ -854,7 +854,9 @@ import UIKit
         }
         if order == .orderedAscending {
             logger?.error("Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)")
-            self.sendStats(action: "version_below_native", versionName: redactStatVersion ? "" : version)
+            if reportRejection {
+                self.sendStats(action: "version_below_native", versionName: version)
+            }
             throw NSError(
                 domain: "CapgoUpdater",
                 code: 8,

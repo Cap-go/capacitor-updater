@@ -2047,6 +2047,9 @@ class CapacitorUpdaterTests: XCTestCase {
         }
 
         override func sendStats(action: String, versionName: String? = nil, oldVersionName: String? = "") {
+            if !statsUrl.isEmpty {
+                super.sendStats(action: action, versionName: versionName, oldVersionName: oldVersionName)
+            }
             if action == "version_below_native" {
                 rejectionVersions.append(versionName ?? getCurrentBundle().getVersionName())
             }
@@ -2123,6 +2126,50 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 
     #if CAPGO_UPDATER_PREVIEW
+    private func previewStatsFixture() throws -> (FloorPlugin, FloorUpdater) {
+        let (plugin, updater) = try floorFixture()
+        updater.pendingStatsDirectoryOverride = plugin.root
+        updater.statsUrl = "https://example.invalid/stats"
+        updater.appId = "preview"
+        updater.previewSession = true
+        plugin.previewSessionEnabled = true
+        UserDefaults.standard.set("live", forKey: plugin.previewPreviousAppIdDefaultsKey)
+        return (plugin, updater)
+    }
+
+    private func persistedFloorEvents(_ updater: FloorUpdater) throws -> [StatsEvent] {
+        updater.shutdown()
+        let root = try XCTUnwrap(updater.pendingStatsDirectoryOverride)
+        let data = try Data(contentsOf: root.appendingPathComponent("capgo_pending_stats.json"))
+        return try JSONDecoder().decode([StatsEvent].self, from: data).filter { $0.action == "version_below_native" }
+    }
+
+    func testNextRejectsSavedPreviewWithoutReportingVersion() throws {
+        let (plugin, updater) = try previewStatsFixture()
+        let bundle = updater.getCurrentBundle()
+        _ = plugin.recordPreviewBundle(bundle)
+        defer { UserDefaults.standard.removeObject(forKey: plugin.previewSessionsDefaultsKey) }
+        plugin.clearPreviewSessionBecauseDisabled()
+        XCTAssertEqual(updater.appId, "live")
+        XCTAssertFalse(updater.previewSession)
+        var code: String?
+        let call = try XCTUnwrap(CAPPluginCall(callbackId: "next", options: ["id": bundle.getId()],
+            success: { _, _ in XCTFail("Expected rejection") }, error: { code = $0?.code }))
+        plugin.next(call)
+        XCTAssertEqual(code, "VERSION_BELOW_NATIVE")
+        XCTAssertEqual(try persistedFloorEvents(updater).map(\.version_name), [])
+    }
+
+    func testStartupFloorReportsOnceAfterPreviewEnds() throws {
+        let (plugin, updater) = try previewStatsFixture()
+        XCTAssertTrue(plugin.resetStartupBundleAndReportAppLaunchStartForTesting(resetWhenUpdate: false, nativeBuildVersionChanged: false))
+        XCTAssertTrue(updater.isUsingBuiltin())
+        let events = try persistedFloorEvents(updater)
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events.first?.app_id, "live")
+        XCTAssertEqual(events.first?.version_name, "")
+    }
+
     func testStartupFloorRedactsPreviewAfterNativeChange() throws {
         let (plugin, updater) = try floorFixture()
         plugin.previewSessionEnabled = true

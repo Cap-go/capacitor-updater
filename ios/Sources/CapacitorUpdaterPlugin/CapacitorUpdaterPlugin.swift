@@ -1357,9 +1357,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         var didResetCurrentBundle = resetWhenUpdate ? self.resetCurrentBundleForNativeBuildChangeIfNeeded() : false
         let current = implementation.getCurrentBundle()
-        if implementation.builtinMinimum, !fallbackMeetsVersionFloor(current, redactStatVersion: current.getId() == startupPreviewId) {
+        let isStartupPreview = current.getId() == startupPreviewId
+        if implementation.builtinMinimum, !fallbackMeetsVersionFloor(current, reportRejection: !isStartupPreview) {
             #if CAPGO_UPDATER_PREVIEW
             self.endActivePreviewSessionForStartupFloorRejection()
+            if isStartupPreview {
+                implementation.sendStats(action: "version_below_native", versionName: "")
+            }
             #endif
             self.implementation.resetRejectedStartupBundle()
             didResetCurrentBundle = true
@@ -2132,11 +2136,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         NSError(domain: "CapacitorUpdater", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    func fallbackMeetsVersionFloor(_ fallback: BundleInfo, redactStatVersion: Bool = false) -> Bool {
+    func fallbackMeetsVersionFloor(_ fallback: BundleInfo, reportRejection: Bool = true) -> Bool {
         if fallback.isBuiltin() {
             return true
         }
-        return (try? self.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName(), redactStatVersion: redactStatVersion)) != nil
+        return (try? self.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName(), reportRejection: reportRejection)) != nil
     }
 
     func downloadBundle(urlString: String?, version: String, sessionKey: String, checksum rawChecksum: String, manifestEntries: [ManifestEntry]?) throws -> BundleInfo {
@@ -2595,13 +2599,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return appChangedQueue ? .failedKeepingAppQueue : .failed
     }
 
-    private func rejectsBelowMinimum(_ id: String, call: CAPPluginCall, clearMatchingQueue: Bool = false) -> Bool {
+    private func rejectsBelowMinimum(_ id: String, call: CAPPluginCall, forSet: Bool) -> Bool {
         guard implementation.builtinMinimum, implementation.hasStoredDownloadedBundle(id: id) else { return false }
         do {
-            try implementation.requireVersionNotBelowBuiltin(implementation.getBundleInfo(id: id).getVersionName())
+            let version = implementation.getBundleInfo(id: id).getVersionName()
+            try implementation.requireVersionNotBelowBuiltin(version, reportRejection: forSet)
             return false
         } catch {
-            if clearMatchingQueue {
+            if forSet {
                 implementation.clearNextBundleIfMatches(bundleId: id)
             }
             call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
@@ -2615,7 +2620,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Next called without id")
             return
         }
-        if self.rejectsBelowMinimum(id, call: call) { return }
+        if self.rejectsBelowMinimum(id, call: call, forSet: false) { return }
         logger.info("Setting next active id \(id)")
         self.nextBundleLock.lock()
         let didSetNext = self.implementation.setNextBundle(next: id)
@@ -2637,7 +2642,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Set called without id")
             return
         }
-        if self.rejectsBelowMinimum(id, call: call, clearMatchingQueue: true) { return }
+        if self.rejectsBelowMinimum(id, call: call, forSet: true) { return }
         self.nextBundleLock.lock()
         let res = implementation.set(id: id)
         if res {
