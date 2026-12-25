@@ -3791,7 +3791,7 @@ public class CapgoUpdater {
             if (bundle.isBuiltin()) {
                 staged = new File("public");
             } else {
-                if (!this.meetsBuiltinMinimum(bundle) || !this.bundleExists(bundle.getId())) {
+                if (!this.bundleExists(bundle.getId())) {
                     return null;
                 }
                 try {
@@ -3822,23 +3822,17 @@ public class CapgoUpdater {
     }
 
     public void autoReset(final String currentNativeBuildVersion, final boolean resetWhenNativeVersionChanged) {
-        this.autoResetForStartup(currentNativeBuildVersion, resetWhenNativeVersionChanged);
-    }
-
-    /** Returns true only when the version floor rejected the active bundle. */
-    boolean autoResetForStartup(final String currentNativeBuildVersion, final boolean resetWhenNativeVersionChanged) {
-        this.discardNextBelowMinimum(this.getNextBundle());
         final BundleInfo currentBundle = this.getCurrentBundle();
         if (!currentBundle.isBuiltin() && !this.bundleExists(currentBundle.getId())) {
             logger.info("Folder at bundle path does not exist. Triggering reset.");
             this.reset();
-            return false;
+            return;
         }
         String bundlePath = this.prefs.getString(this.CAP_SERVER_PATH, null);
         if (shouldResetForForeignBundle(bundlePath, currentBundle.isBuiltin(), this.hasStoredBundleInfo(currentBundle.getId()))) {
             logger.info("Current bundle id is not one of the bundle ids stored by this plugin. Triggering reset.");
             this.reset();
-            return false;
+            return;
         }
         final String previousNativeBuildVersion = this.getStoredNativeBuildVersion();
         if (
@@ -3856,15 +3850,7 @@ public class CapgoUpdater {
                     ". Triggering reset."
             );
             this.reset();
-            return false;
         }
-        if (!currentBundle.isBuiltin() && !this.meetsBuiltinMinimum(currentBundle)) {
-            // Reject only the active bundle, preserving the fallback and queue.
-            this.setCurrentBundle(new File("public"));
-            this.finalizeBuiltinUpdate(currentBundle.getVersionName());
-            return true;
-        }
-        return false;
     }
 
     private String getStoredNativeBuildVersion() {

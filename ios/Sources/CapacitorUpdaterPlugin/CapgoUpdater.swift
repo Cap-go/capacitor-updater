@@ -3679,11 +3679,6 @@ import UIKit
         nextBundleLock.unlock()
     }
 
-    func resetRejectedStartupBundle() {
-        self.clearNextBundleIfCurrent()
-        self.setCurrentBundle(bundle: "")
-    }
-
     func prepareResetStateForTransition() {
         self.setCurrentBundle(bundle: "")
         self.setFallbackBundle(fallback: Optional<BundleInfo>.none)
@@ -4078,9 +4073,6 @@ import UIKit
     }
 
     public func autoReset() {
-        if self.builtinMinimum, let next = self.getNextBundle() {
-            _ = self.discardNextBelowMinimum(next)
-        }
         let currentBundle: BundleInfo = self.getCurrentBundle()
         if !currentBundle.isBuiltin() && !self.bundleExists(id: currentBundle.getId()) {
             logger.info("Folder at bundle path does not exist. Triggering reset.")
@@ -4112,11 +4104,7 @@ import UIKit
     var preserveSavedPreviews = false
 
     func isProtectedPreview(_ id: String, defaults: UserDefaults = .standard) -> Bool {
-        preserveSavedPreviews && isSavedPreview(id, defaults: defaults)
-    }
-
-    func isSavedPreview(_ id: String, defaults: UserDefaults = .standard) -> Bool {
-        defaults.dictionary(forKey: "CapacitorUpdater.previewSessions")?[id] is [String: Any]
+        preserveSavedPreviews && defaults.dictionary(forKey: "CapacitorUpdater.previewSessions")?[id] is [String: Any]
     }
 
     public func setSuccess(bundle: BundleInfo, autoDeletePrevious: Bool) {

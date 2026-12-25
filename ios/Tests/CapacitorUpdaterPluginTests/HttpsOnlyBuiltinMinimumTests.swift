@@ -47,8 +47,6 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(updater.setNextBundle(next: id))
         updater.versionBuild = "2.0.0"
         updater.builtinMinimum = true
-        updater.autoReset()
-        XCTAssertNil(updater.captureResetState().nextBundleId)
         XCTAssertFalse(updater.setNextBundle(next: id))
         XCTAssertFalse(updater.stagePendingReload(bundle: bundle))
         XCTAssertFalse(updater.set(id: id))

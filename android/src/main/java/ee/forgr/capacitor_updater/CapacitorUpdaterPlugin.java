@@ -3366,10 +3366,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void resetStartupBundleAndReportAppLaunchStart(final boolean resetWhenUpdate, final boolean nativeBuildVersionChanged) {
-        boolean rejected = this.implementation.autoResetForStartup(this.currentBuildVersion, resetWhenUpdate);
-        if (!nativeBuildVersionChanged && rejected && Boolean.TRUE.equals(this.previewSessionEnabled)) {
-            this.endPreviewSession();
-        }
+        this.implementation.autoReset(this.currentBuildVersion, resetWhenUpdate);
         if (nativeBuildVersionChanged) {
             this.clearPreviewSessionForNativeBuildChange();
         }
@@ -5351,12 +5348,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private BundleInfo resolvePreviewFallbackBundle(final String reason) {
         final BundleInfo fallback = this.implementation.getPreviewFallbackBundle();
-        if (
-            fallback != null &&
-            !fallback.isErrorStatus() &&
-            this.implementation.canSet(fallback) &&
-            (fallback.isBuiltin() || this.implementation.meetsBuiltinMinimum(fallback))
-        ) {
+        if (fallback != null && !fallback.isErrorStatus() && this.implementation.canSet(fallback)) {
             return fallback;
         }
 

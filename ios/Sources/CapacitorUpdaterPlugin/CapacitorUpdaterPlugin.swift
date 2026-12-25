@@ -1342,41 +1342,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // Check if app was recently installed/updated BEFORE cleanup updates the stored native build version.
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
         #if CAPGO_UPDATER_PREVIEW
-        let startupPreviewId = previewSessionEnabled ? implementation.getCurrentBundleId() : nil
-        let deferPreviewCleanup = nativeBuildVersionChanged && !resetWhenUpdate && previewSessionEnabled && implementation.builtinMinimum
-        if nativeBuildVersionChanged && !deferPreviewCleanup {
+        if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange(resetOnUpdate: resetWhenUpdate)
         }
-        if !nativeBuildVersionChanged {
-            self.leavePreviewSessionForLaunchURLIfNeeded()
-        }
-        #else
-        let startupPreviewId: String? = nil
+        self.leavePreviewSessionForLaunchURLIfNeeded()
         #endif
 
         if !resetWhenUpdate {
             UserDefaults.standard.set(self.currentBuildVersion, forKey: "LatestNativeBuildVersion")
             UserDefaults.standard.synchronize()
         }
-        var didResetCurrentBundle = resetWhenUpdate ? self.resetCurrentBundleForNativeBuildChangeIfNeeded() : false
-        let current = implementation.getCurrentBundle()
-        let isStartupPreview = current.getId() == startupPreviewId || implementation.isSavedPreview(current.getId())
-        let rejected = implementation.builtinMinimum && !fallbackMeetsVersionFloor(current, reportRejection: !isStartupPreview)
-        if rejected {
-            // Persist builtin before teardown can remove the preview marker.
-            self.implementation.resetRejectedStartupBundle()
-            didResetCurrentBundle = true
-        }
-        #if CAPGO_UPDATER_PREVIEW
-        if deferPreviewCleanup {
-            self.clearPreviewSessionForNativeBuildChange(resetOnUpdate: false)
-        } else if rejected {
-            self.endActivePreviewSessionForStartupFloorRejection()
-        }
-        #endif
-        if rejected && isStartupPreview {
-            implementation.sendStats(action: "version_below_native", versionName: "")
-        }
+        let didResetCurrentBundle = resetWhenUpdate ? self.resetCurrentBundleForNativeBuildChangeIfNeeded() : false
         self.reportAppLaunchStart()
         return didResetCurrentBundle
     }
@@ -2145,11 +2121,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         NSError(domain: "CapacitorUpdater", code: 0, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
-    func fallbackMeetsVersionFloor(_ fallback: BundleInfo, reportRejection: Bool = true) -> Bool {
+    func fallbackMeetsVersionFloor(_ fallback: BundleInfo) -> Bool {
         if fallback.isBuiltin() {
             return true
         }
-        return (try? self.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName(), reportRejection: reportRejection)) != nil
+        return (try? self.implementation.requireVersionNotBelowBuiltin(fallback.getVersionName())) != nil
     }
 
     func downloadBundle(urlString: String?, version: String, sessionKey: String, checksum rawChecksum: String, manifestEntries: [ManifestEntry]?) throws -> BundleInfo {

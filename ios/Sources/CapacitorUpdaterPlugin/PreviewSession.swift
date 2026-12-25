@@ -798,15 +798,6 @@ extension CapacitorUpdaterPlugin {
         return nil
     }
 
-    func endActivePreviewSessionForStartupFloorRejection() {
-        if self.isPreviewSessionStateActive() {
-            self.endPreviewSession()
-            if let file = self.defaultChannelPreviewSnapshotFile(), self.defaultChannelPreviewSnapshot(file: file) == .unreadable {
-                implementation.defaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
-            }
-        }
-    }
-
     private func endPreviewSession(keepPreviewGuard: Bool = false) {
         let previousShakeMenuEnabled = UserDefaults.standard.object(forKey: self.previewPreviousShakeMenuDefaultsKey) as? Bool
             ?? self.getBooleanConfig("shakeMenu", defaultValue: false)
