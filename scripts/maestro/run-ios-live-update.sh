@@ -363,7 +363,11 @@ reinstall_example_app() {
     run_cleanup_command 20 xcrun simctl uninstall "$SIMULATOR_ID" "$APP_ID"
   fi
 
-  xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
+  if (( $# )); then
+    run_ios_cancellable "$1" startup xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
+  else
+    xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
+  fi
   echo "Installed iOS app in $((SECONDS - started))s."
   ASSUME_CLEAN_INSTALL=0
 }
@@ -506,6 +510,13 @@ run_flow() {
       local driver_start=$SECONDS
       start_live_driver "$flow_timeout" || return $?
       flow_timeout=$((flow_timeout - (SECONDS - driver_start)))
+      (( flow_timeout > 0 )) || return 124
+    fi
+    if [[ "${install_after_driver:-0}" == 1 ]]; then
+      local install_start=$SECONDS
+      reinstall_example_app "$flow_timeout" || return $?
+      install_after_driver=0
+      flow_timeout=$((flow_timeout - (SECONDS - install_start)))
       (( flow_timeout > 0 )) || return 124
     fi
     # Fresh direct-update installs need no privacy grants. Start the update
@@ -748,7 +759,7 @@ launch_example_app() {
   echo "Waiting for $APP_ID registration on $SIMULATOR_ID"
   local limit=90 remaining_seconds="${1:-90}"
   if (( remaining_seconds < limit )); then limit=$remaining_seconds; fi
-  run_with_timeout "$limit" bash -ec '
+  run_ios_cancellable "$limit" startup bash -ec '
     until app=$(xcrun simctl get_app_container "$1" "$2" app 2>/dev/null) &&
       [[ -n "$app" && -f "$app/Info.plist" ]]; do
       sleep 0.5
@@ -985,7 +996,19 @@ run_scenario() {
   echo "=== Running iOS Maestro scenario: $scenario_id ==="
 
   control_server reset "$scenario_id"
-  build_and_install_scenario "$scenario_id"
+  # Give XCTest the first install on a fresh hosted simulator. The direct
+  # flow owns both installs so their elapsed time comes out of one budget.
+  local install_after_driver=0
+  case "$scenario_id" in
+    always|legacy-true|on-launch|at-install)
+      if [[ "$SKIP_BUILD" == 1 && "$ASSUME_CLEAN_INSTALL" == 1 && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
+        install_after_driver=1
+      fi
+      ;;
+  esac
+  if [[ "$install_after_driver" == 0 ]]; then
+    build_and_install_scenario "$scenario_id"
+  fi
 
   case "$scenario_id" in
     deferred)

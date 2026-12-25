@@ -509,6 +509,50 @@ run_flow live fake-flow
         self.assertEqual(result.stdout.strip(), '10 bash fake-device /private-bin /prepared')
         self.assertEqual(list(self.results.rglob('attempt-*')), [])
 
+    def test_fresh_live_install_follows_driver_and_consumes_budget(self):
+        fixture = (FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver')
+                   + runner_function('start_live_driver') + runner_function('reinstall_example_app')
+                   + runner_function('run_flow')
+                   + RUNNER[RUNNER.index('run_scenario() {'):RUNNER.index('run_selected_scenarios() {')] + r"""
+unset SECONDS
+SECONDS=0
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_MAESTRO_BIN_DIR=/private-bin
+APP_PATH="$RESULTS_DIR"
+ASSUME_CLEAN_INSTALL=1
+SKIP_BUILD=1
+ASSERT_AUTO_UPDATE_ENABLED=yes
+ASSERT_AUTO_UPDATE_AVAILABLE=yes
+ASSERT_SOURCE_DOWNLOADED=yes
+is_supported_scenario() { return 0; }
+is_edge_case() { return 1; }
+load_scenario_config() { echo fixture; }
+control_server() { :; }
+build_and_install_scenario() { exit 21; }
+run_core_assert() { run_flow "$1" fake-flow; }
+run_ios_driver_startup() { echo driver; SECONDS=2; }
+run_ios_cancellable() {
+  echo "install $*"
+  SECONDS=$((SECONDS + TEST_END))
+  if [[ "$TEST_END" == 4 ]]; then return 19; fi
+  return 0
+}
+launch_example_app() { echo "launch $1"; SECONDS=6; }
+run_with_timeout() { echo "cli $1"; }
+run_scenario legacy-true
+""")
+        for elapsed, status in [(3, 0), (4, 19), (8, 124)]:
+            result = self.run_shell(fixture, ending=str(elapsed))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertIn(f'driver\nInstalling iOS app without pre-uninstall on clean simulator.\ninstall 8 startup xcrun simctl install fake-device {self.results}', result.stdout)
+            if status:
+                self.assertNotIn('launch ', result.stdout)
+                self.assertNotIn('cli ', result.stdout)
+            else:
+                self.assertIn('launch 5', result.stdout)
+                self.assertIn('cli 4', result.stdout)
+
     def test_direct_launch_shares_driver_and_cli_budget(self):
         fixture = (FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver')
                    + runner_function('start_live_driver') + runner_function('run_flow') + r"""
@@ -619,11 +663,11 @@ sleep() { :; }
                 FLOW_FIXTURE + runner_function('launch_example_app') + r'''
 await_ios_bootstrap_driver() { return "$TEST_END"; }
 xcrun() { echo unbounded >&2; }
-run_with_timeout() { echo "$1 $2 ${@: -2}" >&2; return 124; }
+run_ios_cancellable() { echo "$1 $2 $3 ${@: -2}" >&2; return 124; }
 launch_example_app
 ''', ending=str(boot))
             self.assertEqual(result.returncode, expected, result.stderr)
-            self.assertEqual(result.stderr.strip(), '' if boot else '90 bash fake-device fake-app')
+            self.assertEqual(result.stderr.strip(), '' if boot else '90 startup bash fake-device fake-app')
 
     def test_edge_install_propagates_simctl_failure(self):
         result = self.run_shell(FLOW_FIXTURE + runner_function('reinstall_example_app') + r'''
