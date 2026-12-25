@@ -276,6 +276,10 @@ case "$2" in
   launch)
     test -f "$HOME/registered" || exit 8
     case "$LAUNCH" in
+      handoff-status-failure)
+        echo "$$" > "$HOME/failing-client"
+        until [ -f "$HOME/probed" ]; do sleep 0.02; done
+        exit 7 ;;
       handoff|handoff-failure|handoff-unready)
         until [ -f "$HOME/probed" ]; do sleep 0.02; done
         if [ "$LAUNCH" = handoff-failure ]; then exit 7; fi
@@ -316,6 +320,20 @@ esac''',
             def do_GET(self):
                 started = (root / 'started').exists()
                 (root / 'probed').write_text(self.path)
+                failing = root / 'failing-client'
+                if failing.exists():
+                    # The probe holds the parent in getresponse(). Wait until
+                    # the launch client has exited but has not been reaped.
+                    pid = int(failing.read_text())
+                    deadline = time.monotonic() + 0.8
+                    while time.monotonic() < deadline:
+                        state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)],
+                                               capture_output=True, text=True, timeout=0.5)
+                        if state.stdout.strip().startswith('Z'):
+                            (root / 'responded-after-exit').touch()
+                            started = True
+                            break
+                        time.sleep(0.01)
                 self.send_response_only(200 if started else 503)
                 self.end_headers()
 
@@ -340,7 +358,7 @@ esac''',
         (lib / 'maestro-ios-driver.jar').unlink()
         for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
                                        ('1', 'handoff', 0), ('1', 'handoff-failure', 7), ('1', 'handoff-unready', 124),
-                                       ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
+                                       ('1', 'handoff-status-failure', 7), ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
             # Simulate the polling deadline elapsing while simctl is pending.
             limit = 0 if launch.startswith('handoff') else 90
             script.write_text(source.read_text().replace('port=7001', f'port={port}').replace(
@@ -348,10 +366,10 @@ esac''',
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
-            for marker in ('registered', 'denied', 'started', 'probed'):
+            for marker in ('registered', 'denied', 'started', 'probed', 'failing-client', 'responded-after-exit'):
                 (self.root / marker).unlink(missing_ok=True)
             supervisor = source.with_name('ios-driver-timeout.sh')
-            command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=5000; run_ios_driver_startup 5 bash "$2" selected "$3" "$4"'
+            command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=4000; run_ios_driver_startup 4 bash "$2" selected "$3" "$4"'
             result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
                                          'FREE': free, 'LAUNCH': launch, 'CAPGO_DRIVER_LOG_DIR': str(work)},
@@ -380,7 +398,10 @@ esac''',
                     os.kill(client_pid, 0)
             started = self.root / 'started'
             self.assertEqual(len(started.read_text().splitlines()) if started.exists() else 0, int(expected == 0))
-            if launch == 'unavailable':
+            if launch == 'handoff-status-failure':
+                self.assertTrue((root / 'responded-after-exit').exists())
+                self.assertNotIn('ready on selected', startup_log)
+            if launch in ('unavailable', 'handoff-status-failure'):
                 self.assertIn('simctl launch pending', result.stdout)
                 self.assertEqual((root / 'probed').read_text(), '/status')
             self.assertNotIn(f'http://127.0.0.1:{port}/status', log)
