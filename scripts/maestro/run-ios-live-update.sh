@@ -744,8 +744,8 @@ launch_example_app() {
   # Install can return before the device resolves the bundle ID. Poll only
   # registration, then launch once under the same deadline, even on failure.
   echo "Waiting for $APP_ID registration on $SIMULATOR_ID"
-  local limit=90
-  if [[ -n "${1:-}" ]] && (( $1 < limit )); then limit=$1; fi
+  local limit=90 remaining_seconds="${1:-90}"
+  if (( remaining_seconds < limit )); then limit=$remaining_seconds; fi
   run_with_timeout "$limit" bash -ec '
     until app=$(xcrun simctl get_app_container "$1" "$2" app 2>/dev/null) &&
       [[ -n "$app" && -f "$app/Info.plist" ]]; do
