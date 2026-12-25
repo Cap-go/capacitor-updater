@@ -255,6 +255,54 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void nativeUpgradeRejectingPreviewPreservesSetChannel() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "1.0.0";
+        assertTrue(updater.stagePendingReload(retainedBundle(updater, "preview001", "1.9.9")));
+        updater.previewSession = true;
+        updater.defaultChannel = "preview";
+        updater.editor
+            .putBoolean(CapacitorUpdaterPlugin.PREVIEW_SESSION_PREF_KEY, true)
+            .putString("CapacitorUpdater.previewSessions", new JSONObject().put("preview001", new JSONObject()).toString())
+            .putString(CapacitorUpdaterPlugin.DEFAULT_CHANNEL_PREF_KEY, "preview")
+            .putBoolean(CapacitorUpdaterPlugin.DEFAULT_CHANNEL_FROM_SET_CHANNEL_PREF_KEY, true)
+            .putBoolean("CapacitorUpdater.previewPreviousDefaultChannelWasSet", true)
+            .putString("CapacitorUpdater.previewPreviousDefaultChannel", "beta")
+            .commit();
+        var config = mock(com.getcapacitor.PluginConfig.class);
+        when(config.getString("defaultChannel", "")).thenReturn("production");
+        CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            public com.getcapacitor.PluginConfig getConfig() {
+                return config;
+            }
+        };
+        plugin.setBridge(mock(com.getcapacitor.Bridge.class));
+        plugin.setLoggerForTesting(mock(Logger.class));
+        plugin.implementation = updater;
+        plugin.previewSessionEnabled = true;
+        var allowPreview = CapacitorUpdaterPlugin.class.getDeclaredField("allowPreview");
+        allowPreview.setAccessible(true);
+        allowPreview.set(plugin, true);
+        for (String name : List.of("prefs", "editor")) {
+            var field = CapacitorUpdaterPlugin.class.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(plugin, name.equals("prefs") ? updater.prefs : updater.editor);
+        }
+
+        updater.versionBuild = "2.0.0";
+        plugin.resetStartupBundleAndReportAppLaunchStartForTesting(false, true);
+
+        assertTrue(updater.isUsingBuiltin());
+        assertFalse(plugin.hasActivePreviewSession());
+        assertEquals("beta", updater.defaultChannel);
+        assertEquals("beta", updater.prefs.getString(CapacitorUpdaterPlugin.DEFAULT_CHANNEL_PREF_KEY, null));
+        assertTrue(updater.prefs.getBoolean(CapacitorUpdaterPlugin.DEFAULT_CHANNEL_FROM_SET_CHANNEL_PREF_KEY, false));
+        assertFalse(updater.prefs.contains("CapacitorUpdater.previewSessions"));
+    }
+
+    @Test
     public void nativeUpgradeResetTakesPrecedenceOverFloor() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         assertTrue(updater.stagePendingReload(retainedBundle(updater, "retained01", "1.9.9")));

@@ -3367,7 +3367,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private void resetStartupBundleAndReportAppLaunchStart(final boolean resetWhenUpdate, final boolean nativeBuildVersionChanged) {
         boolean rejected = this.implementation.autoResetForStartup(this.currentBuildVersion, resetWhenUpdate);
-        if (rejected && Boolean.TRUE.equals(this.previewSessionEnabled)) {
+        if (!nativeBuildVersionChanged && rejected && Boolean.TRUE.equals(this.previewSessionEnabled)) {
             this.endPreviewSession();
         }
         if (nativeBuildVersionChanged) {
