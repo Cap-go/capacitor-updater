@@ -26,7 +26,9 @@ run_recovery() {
     --flatten-debug-output --test-output-dir "$attempt/artifacts"
 }
 
-[[ "$MAESTRO_DRIVER_STARTUP_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || exit 2
+# Accept padded milliseconds without letting Bash interpret them as octal.
+[[ "$MAESTRO_DRIVER_STARTUP_TIMEOUT" =~ ^0*([1-9][0-9]*)$ ]] || exit 2
+export MAESTRO_DRIVER_STARTUP_TIMEOUT="${BASH_REMATCH[1]}"
 # Bound the decimal string before arithmetic so even very large overrides
 # cannot overflow. The outer supervisor still enforces the shorter flow budget.
 if (( ${#MAESTRO_DRIVER_STARTUP_TIMEOUT} > 6 || MAESTRO_DRIVER_STARTUP_TIMEOUT > 600000 )); then

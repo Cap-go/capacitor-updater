@@ -6,6 +6,7 @@ import zipfile
 import pathlib
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -173,6 +174,7 @@ run_with_timeout() {
         (self.root / 'start-ios-smoke-driver.sh').write_text("""
 if [[ "$TEST_END" == reject ]]; then exit 7; fi
 if [[ "$TEST_END" == oversized && "$MAESTRO_DRIVER_STARTUP_TIMEOUT" != 600000 ]]; then exit 12; fi
+if [[ "$TEST_END" == padded && "$MAESTRO_DRIVER_STARTUP_TIMEOUT" != 1080 ]]; then exit 13; fi
 touch "$CAPGO_DRIVER_LAUNCH_MARKER"
 until [[ -f "$RESULTS_DIR/client" ]]; do sleep 0.05; done
 case "$TEST_END" in
@@ -189,19 +191,21 @@ if [ "$TEST_END" = client-fail ]; then exit 9; fi
 until [ -f "$RESULTS_DIR/ready" ]; do sleep 0.05; done
 """)
         client.chmod(0o755)
-        for ending, status in [('pass', 0), ('oversized', 0), ('reject', 7), ('fail', 8), ('client-fail', 9), ('timeout', 124), ('invalid', 2)]:
+        for ending, status in [('pass', 0), ('oversized', 0), ('padded', 0), ('zero', 2), ('reject', 7), ('fail', 8), ('client-fail', 9), ('timeout', 124), ('invalid', 2)]:
             for marker in ('client', 'ready', 'launch-requested'):
                 (self.results / marker).unlink(missing_ok=True)
             result = self.run_shell(helper + """
 export PATH="$(dirname "$RESULTS_DIR"):$PATH"
 export MAESTRO_DRIVER_STARTUP_TIMEOUT=1000
 if [[ "$TEST_END" == oversized ]]; then MAESTRO_DRIVER_STARTUP_TIMEOUT=1000000; fi
+if [[ "$TEST_END" == padded ]]; then MAESTRO_DRIVER_STARTUP_TIMEOUT=0001080; fi
+if [[ "$TEST_END" == zero ]]; then MAESTRO_DRIVER_STARTUP_TIMEOUT=000; fi
 pattern=BUILTIN_PATTERN=ready
 if [[ "$TEST_END" == invalid ]]; then pattern=--config; fi
 exec_ios_supervisor 3 recovery bash "$(dirname "$RESULTS_DIR")/ios-kill-recovery.sh" 11111111-2222-3333-4444-555555555555 /work /prepared "$RESULTS_DIR" CAPGO_MAESTRO_SUMMARY_WAIT_MS=100 HOST_SERVER_URL=http://localhost EDGE_CASE_ID=edge-kill-download SCENARIO_ID=edge-deferred "$pattern" DOWNLOADED_PATTERN=queued APPLIED_PATTERN=active
 """, ending=ending)
             self.assertEqual(result.returncode, status, result.stderr)
-            if ending in ('reject', 'invalid'):
+            if ending in ('reject', 'invalid', 'zero'):
                 self.assertFalse((self.results / 'client').exists())
             else:
                 self.assertEqual((self.results / 'client').read_text().splitlines(), ['started'])
@@ -267,6 +271,10 @@ esac''',
             tool.write_text('#!/bin/sh\n' + body + '\n')
             tool.chmod(0o755)
         root = self.root
+        # The isolated PATH otherwise launches the macOS /usr/bin/python3
+        # developer tool shim inside the five-second startup check. Use the
+        # interpreter already running this suite for both supervisor and probe.
+        (root / 'python3').symlink_to(sys.executable)
 
         class Driver(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
