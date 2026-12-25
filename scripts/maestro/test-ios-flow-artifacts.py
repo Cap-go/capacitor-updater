@@ -109,22 +109,42 @@ class IOSFlowArtifactTests(unittest.TestCase):
     def test_smoke_install_order(self):
         smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
         start = smoke.index('# On hosted smoke runs')
-        setup = smoke[start:smoke.index('\nattempt=1', start)]
+        setup = smoke[start:smoke.index('\ndone', start) + len('\ndone')]
         for mode, expected in [('0', ['install', 'bootstrap']), ('1', ['bootstrap', 'driver', 'install'])]:
+            previous = set(self.results.glob('attempt-1.*'))
             result = self.run_shell(FLOW_FIXTURE + """
 ROOT_DIR=/fake
 IOS_MAESTRO_BIN_DIR=/private
-CAPGO_MAESTRO_SMOKE_DRIVER_DIR=/prepared
+CAPGO_MAESTRO_SMOKE_DRIVER_DIR="$RESULTS_DIR/debug/driver"
+HOST_SERVER_URL=http://localhost
+SCENARIO_ID=manual-zip
+FLOW_PATH=fake-flow
+MAESTRO_TEST_RETRIES=1
 CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER=$TEST_END
-mkdir -p "$RESULTS_DIR/App.app" "$RESULTS_DIR/debug" "$RESULTS_DIR/artifacts"
+mkdir -p "$RESULTS_DIR/artifacts/App.app" "$CAPGO_MAESTRO_SMOKE_DRIVER_DIR"
 touch "$RESULTS_DIR/junit.xml" "$RESULTS_DIR/runner-metadata.txt"
-install_example_app() { test -d "$RESULTS_DIR/App.app" && echo install; }
+install_example_app() { test -d "$RESULTS_DIR/artifacts/App.app" && echo install; }
 await_ios_bootstrap_driver() { echo bootstrap; }
-run_ios_driver_startup() { echo driver; }
+run_ios_driver_startup() { test -d "$CAPGO_MAESTRO_SMOKE_DRIVER_DIR" && echo driver; }
+run_with_timeout() {
+  while (( $# )); do
+    case "$1" in
+      --output) touch "$2" ;;
+      --debug-output|--test-output-dir) mkdir "$2" ;;
+    esac
+    shift
+  done
+}
 """ + setup, ending=mode)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines(), expected)
-            self.assertEqual(sorted(f.name for f in self.results.iterdir()), ['App.app', 'runner-metadata.txt'])
+            self.assertEqual(result.stdout.splitlines()[:len(expected)], expected)
+            self.assertTrue((self.results / 'debug/driver').is_dir())
+            self.assertTrue((self.results / 'artifacts/App.app').is_dir())
+            self.assertTrue((self.results / 'runner-metadata.txt').is_file())
+            attempts = set(self.results.glob('attempt-1.*')) - previous
+            self.assertEqual(len(attempts), 1)
+            for attempt in attempts:
+                self.assertEqual(sorted(f.name for f in attempt.iterdir()), ['artifacts', 'debug', 'junit.xml'])
 
     def test_paired_recovery_requires_both_processes(self):
         helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()

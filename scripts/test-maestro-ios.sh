@@ -395,11 +395,6 @@ if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" != "1" ]]; then
 fi
 await_ios_bootstrap_driver
 
-# Callers can stage App.app alongside the runner outputs.
-clear_smoke_outputs() {
-  rm -rf -- "${RESULTS_DIR:?}/debug" "$RESULTS_DIR/artifacts" "$RESULTS_DIR/junit.xml"
-}
-clear_smoke_outputs
 if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == "1" ]]; then
   # Charge setup to the existing smoke budget. A failed launch must fail the job.
   driver_start="$SECONDS"
@@ -415,9 +410,10 @@ fi
 
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
-  if (( attempt > 1 )); then
-    clear_smoke_outputs
-  fi
+  # App and driver inputs may be staged anywhere under the results root.
+  # Only write Maestro outputs into a fresh directory owned by this attempt.
+  attempt_dir="$(mktemp -d "$RESULTS_DIR/attempt-${attempt}.XXXXXX")"
+  echo "Maestro smoke results: $attempt_dir"
   output_file="$(mktemp)"
 
   echo "Running iOS Maestro smoke flow (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
@@ -431,10 +427,10 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
     -e "HOST_SERVER_URL=$HOST_SERVER_URL" -e "SCENARIO_ID=$SCENARIO_ID" \
     "$FLOW_PATH" \
     --format junit \
-    --output "$RESULTS_DIR/junit.xml" \
-    --debug-output "$RESULTS_DIR/debug" \
+    --output "$attempt_dir/junit.xml" \
+    --debug-output "$attempt_dir/debug" \
     --flatten-debug-output \
-    --test-output-dir "$RESULTS_DIR/artifacts" 2>&1 | tee "$output_file"
+    --test-output-dir "$attempt_dir/artifacts" 2>&1 | tee "$output_file"
   status=${PIPESTATUS[0]}
   set -e
 
