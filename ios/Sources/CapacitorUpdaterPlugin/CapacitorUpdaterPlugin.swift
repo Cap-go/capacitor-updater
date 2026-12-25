@@ -478,7 +478,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Bumped under `nextBundleLock` whenever the active bundle actually changes (set() or a staged direct update),
     /// so a direct update that releases the lock to reload can tell whether another activation happened meanwhile.
     var activeBundleGeneration: UInt64 = 0
-    /// Bumped under `nextBundleLock` whenever the queued next bundle is actually changed by next() or the queue path.
+    /// Bumped under `nextBundleLock` whenever the queued next bundle is actually changed by next(), reload(), or the queue path.
     var queuedBundleGeneration: UInt64 = 0
     private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
     private var completedDownloadFingerprintsByBundleId: [String: CompletedDownloadFingerprint] = [:]
@@ -2213,14 +2213,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private struct VersionDownloadSnapshot {
         let inFlight: Bool
+        let matchingBundles: [BundleInfo]
+        let diskMatch: BundleInfo?
+        let registryMatch: BundleInfo?
         let existing: BundleInfo?
         let retainedErrorBundle: BundleInfo?
         let recordedFingerprint: CompletedDownloadFingerprint?
     }
 
-    /// Reads the in-flight slot, the stored bundles for `version` and the recorded manifest fingerprint
-    /// under `downloadLock`. A leader records its fingerprint before releasing its slot under the same lock,
-    /// so a bundle seen here without an in-flight slot can never be a half-published in-process download.
+    /// Reads the in-flight slot, the stored bundles for `version` (disk and registry fallback) and the recorded
+    /// manifest fingerprint under `downloadLock`. A leader records its fingerprint before releasing its slot under
+    /// the same lock, so a bundle seen here without an in-flight slot can never be a half-published in-process download.
     private func snapshotVersionDownloadState(
         version: String,
         requestedManifest: [ManifestFingerprintEntry]?
@@ -2230,6 +2233,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { self.downloadLock.unlock() }
         let inFlight = !key.isEmpty && self.inFlightDownloadsByVersion[key] != nil
         let matchingBundles = self.implementation.getBundleInfosByVersionName(version: version)
+        let diskMatch = matchingBundles.first
+        let registryMatch = diskMatch == nil
+            ? self.implementation.findRegistryBundleByVersionName(version: version)
+            : nil
         // A retained ERROR copy of the version must block automatic updates wherever it is listed.
         let retainedErrorBundle = matchingBundles.first { $0.isErrorStatus() }
         // For a manifest request, prefer a complete copy delivered with that exact manifest over the first match.
@@ -2240,10 +2247,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     && self.completedDownloadFingerprintsByBundleId[bundle.getId()] == .manifest(requested)
             }
         }
-        let existing = matchingManifestCopy ?? matchingBundles.first
+        let existing = matchingManifestCopy ?? diskMatch
         let recordedFingerprint = existing.flatMap { self.completedDownloadFingerprintsByBundleId[$0.getId()] }
         return VersionDownloadSnapshot(
             inFlight: inFlight,
+            matchingBundles: matchingBundles,
+            diskMatch: diskMatch,
+            registryMatch: registryMatch,
             existing: existing,
             retainedErrorBundle: retainedErrorBundle,
             recordedFingerprint: recordedFingerprint
@@ -6173,8 +6183,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     var downloadedByThisCheck = false
                     var expectedZipChecksum: String?
 
-                    let diskMatch = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
-                    var nextImpl = diskMatch ?? self.implementation.findRegistryBundleByVersionName(version: latestVersionName)
+                    let diskMatch = versionSnapshot.diskMatch
+                    var nextImpl = diskMatch ?? versionSnapshot.registryMatch
                     // A registry-only DOWNLOADING row (no bundle directory yet) may be a live manual download(), which
                     // the auto check does not track: only launch reconciliation's interruption marker proves it is
                     // abandoned, so leave it alone otherwise. An in-process slot is joined through coalescing instead.
@@ -6226,37 +6236,34 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         // The snapshot prefers a complete copy whose recorded manifest matches this request,
                         // even when an earlier same-version row is a different complete manifest.
                         nextImpl = snapshotExisting
-                    } else if nextImpl == nil {
-                        nextImpl = versionSnapshot.existing
                     }
                     var prNeedsDownload = nextImpl.map {
                         self.shouldRetryDownloadForExistingBundle($0, latestVersionName: latestVersionName, current: current)
                     } ?? self.shouldRetryDownloadForMissingBundle(latestVersionName: latestVersionName)
                     // A copy whose recorded in-process manifest matches this request is complete, even when a
                     // disk lookup does not see that later same-version row. Do not take a download slot for it.
-                    if let nextImpl,
-                       let requestedManifestEntries,
-                       !nextImpl.isErrorStatus(),
-                       !Self.shouldRetryDownloadForExistingBundle(nextImpl) {
-                        self.downloadLock.lock()
-                        let nextImplRecordedFingerprint = self.completedDownloadFingerprintsByBundleId[nextImpl.getId()]
-                        self.downloadLock.unlock()
-                        if nextImplRecordedFingerprint == .manifest(requestedManifestEntries) {
-                            prNeedsDownload = false
-                        }
-                    }
-                    // A copy completed in this process for a manifest request must carry the same manifest; a ZIP
-                    // or a different manifest is a mismatch. A copy with no record predates this process and keeps
-                    // the legacy version-name reuse.
-                    let hasMismatchedManifestFingerprint: Bool
+                    // Conversely, a copy completed in this process for a different manifest or ZIP is a mismatch;
+                    // a copy with no record predates this process and keeps the legacy version-name reuse.
+                    var hasMismatchedManifestFingerprint = false
                     if let existing = nextImpl,
-                       !existing.isErrorStatus(),
-                       !Self.shouldRetryDownloadForExistingBundle(existing),
                        let requestedManifestEntries,
-                       let recorded = versionSnapshot.recordedFingerprint {
-                        hasMismatchedManifestFingerprint = recorded != .manifest(requestedManifestEntries)
-                    } else {
-                        hasMismatchedManifestFingerprint = false
+                       !existing.isErrorStatus(),
+                       !Self.shouldRetryDownloadForExistingBundle(existing) {
+                        let recorded: CompletedDownloadFingerprint?
+                        if existing.getId() == versionSnapshot.existing?.getId() {
+                            recorded = versionSnapshot.recordedFingerprint
+                        } else {
+                            self.downloadLock.lock()
+                            recorded = self.completedDownloadFingerprintsByBundleId[existing.getId()]
+                            self.downloadLock.unlock()
+                        }
+                        if let recorded {
+                            if recorded == .manifest(requestedManifestEntries) {
+                                prNeedsDownload = false
+                            } else {
+                                hasMismatchedManifestFingerprint = true
+                            }
+                        }
                     }
                     if effectiveManifest == nil && res.checksum.isEmpty && !retainedErrorBlocksAutoUpdate {
                         self.deleteStaleIncompleteBundleIfIdle(version: latestVersionName)
@@ -6301,7 +6308,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                            !preferred.getChecksum().isEmpty,
                            preferred.getChecksum() == offeredZipChecksum {
                             nextImpl = preferred
-                        } else if let matchingZip = self.implementation.getBundleInfosByVersionName(version: latestVersionName)
+                        } else if let matchingZip = versionSnapshot.matchingBundles
                                     .first(where: { candidate in
                                         !candidate.isErrorStatus()
                                             && !Self.shouldRetryDownloadForExistingBundle(candidate)

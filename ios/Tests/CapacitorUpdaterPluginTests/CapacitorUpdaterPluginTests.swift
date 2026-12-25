@@ -6488,6 +6488,11 @@ class CapacitorUpdaterTests: XCTestCase {
         // i.e. after it decided whether a download is in flight, and give it time to persist A before the lookup
         // returns. With an atomic snapshot the JS download cannot claim its slot (and so cannot persist A) until the
         // lookup is done; without it, A is persisted here and was previously reused without a fingerprint check.
+        // Fail deterministically if backgroundDownload performs an unlocked getBundleInfoByVersionName
+        // lookup after snapshotVersionDownloadState releases downloadLock.
+        updater.onDirectVersionLookup = {
+            _ = jsManifestPersisted.wait(timeout: .now() + 0.5)
+        }
         updater.onVersionLookup = {
             guard backgroundLookupStarted.signal() else {
                 return
@@ -6895,6 +6900,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     var manifestBundlesByFirstHash: [String: BundleInfo] = [:]
     var onManifestDownload: (([ManifestEntry]) -> Void)?
     var onVersionLookup: (() -> Void)?
+    var onDirectVersionLookup: (() -> Void)?
     var zipDownloadBundles: [BundleInfo?] = []
     private var manifestCallCount = 0
 
@@ -6989,6 +6995,11 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
             return bundle
         }
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
+    }
+
+    override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
+        onDirectVersionLookup?()
+        return super.getBundleInfoByVersionName(version: version)
     }
 
     override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
