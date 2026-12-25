@@ -972,8 +972,8 @@ jobs:
     needs: [maestro_ios_apps, maestro_ios_live_update]
     if: ${{ !cancelled() && needs.maestro_ios_apps.result == 'success' }}
     timeout-minutes: 10
-    # Run the baseline ZIP flow on the compact simulator used by live updates.
-    # Keep persistence and configuration variants on the latest image.
+    # Compare both ZIP persistence modes on the same compact simulator.
+    # Keep configuration guards on the latest image.
     runs-on: ${{ matrix.os }}
     env:
       CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: ${{ matrix.runtime }}
@@ -992,8 +992,8 @@ jobs:
             os: macos-15
             runtime: '18.5'
           - scenario: manual-zip-no-persist
-            os: macos-latest
-            runtime: '26.5'
+            os: macos-15
+            runtime: '18.5'
           - scenario: manual-zip-config-guards
             os: macos-latest
             runtime: '26.5'
@@ -1093,7 +1093,7 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Use the compact iPhone SE for direct updates and edge cases. Smoke jobs
+    # Use the compact iPhone SE for direct updates and edge cases. Config guards
     # keep the latest image so both simulator generations exercise the app.
     runs-on: macos-15
     env:
