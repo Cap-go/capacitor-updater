@@ -412,9 +412,10 @@ run_ios_driver_startup 420 bash
         for value, status, expected in [('0001080', 0, '1 1080'), ('9' * 30, 0, '600 600000'),
                                         ('600001', 0, '600 600000'), ('000', 2, ''), ('1+2', 2, '')]:
             result = self.run_shell(helper + r'''
-exec_ios_supervisor() { echo "$1 $MAESTRO_DRIVER_STARTUP_TIMEOUT"; }
+exec_ios_supervisor() { bash -c 'echo "$1 $MAESTRO_DRIVER_STARTUP_TIMEOUT"' child "$1"; }
 MAESTRO_DRIVER_STARTUP_TIMEOUT="$TEST_END"
-run_ios_driver_startup 600 bash
+run_ios_driver_startup 600 bash || exit $?
+[[ "$MAESTRO_DRIVER_STARTUP_TIMEOUT" == "$TEST_END" ]]
 ''', ending=value)
             self.assertEqual(result.returncode, status, result.stderr)
             self.assertEqual(result.stdout.strip(), expected)

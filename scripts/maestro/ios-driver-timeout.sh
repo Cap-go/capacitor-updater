@@ -14,12 +14,11 @@ run_ios_driver_startup() {
   local milliseconds="${BASH_REMATCH[1]}"
   if (( ${#milliseconds} > 6 || milliseconds > 600000 )); then milliseconds=600000; fi
   local flow_seconds="$1" startup_seconds=$((milliseconds / 1000))
-  local -x MAESTRO_DRIVER_STARTUP_TIMEOUT="$milliseconds"
   shift
   if (( flow_seconds < startup_seconds )); then startup_seconds=$flow_seconds; fi
   (( startup_seconds > 0 )) || return 124
 
-  run_ios_cancellable "$startup_seconds" startup "$@"
+  MAESTRO_DRIVER_STARTUP_TIMEOUT="$milliseconds" run_ios_cancellable "$startup_seconds" startup "$@"
 }
 
 run_ios_cancellable() {
