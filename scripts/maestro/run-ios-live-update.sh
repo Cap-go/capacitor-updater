@@ -537,13 +537,15 @@ run_flow() {
       --debug-output "$flow_results_dir/debug" --flatten-debug-output --test-output-dir "$flow_results_dir/artifacts")
     if (( paired )); then
       # Keep the original overall budget, including driver install and JVM startup.
-      CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" exec_ios_supervisor "$flow_timeout" recovery \
+      CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" run_ios_cancellable "$flow_timeout" recovery \
         "${flow_env[@]}" bash "$ROOT_DIR/scripts/maestro/ios-kill-recovery.sh" "$SIMULATOR_ID" \
-        "$work_dir" "$prepared_dir" "$flow_results_dir" "${recovery_env[@]}" 2>&1 | tee "$output_file"
+        "$work_dir" "$prepared_dir" "$flow_results_dir" "${recovery_env[@]}" >"$output_file" 2>&1
+      status=$?
+      cat "$output_file"
     else
       run_with_timeout "$flow_timeout" "${flow_env[@]}" maestro test "${test_args[@]}" 2>&1 | tee "$output_file"
+      status=${PIPESTATUS[0]}
     fi
-    status=${PIPESTATUS[0]}
     set -e
 
     if [[ $status -eq 0 ]]; then

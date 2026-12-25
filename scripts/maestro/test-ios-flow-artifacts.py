@@ -116,12 +116,15 @@ ROOT_DIR=/fake
 IOS_MAESTRO_BIN_DIR=/private
 CAPGO_MAESTRO_SMOKE_DRIVER_DIR=/prepared
 CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER=$TEST_END
-install_example_app() { echo install; }
+mkdir -p "$RESULTS_DIR/App.app" "$RESULTS_DIR/debug" "$RESULTS_DIR/artifacts"
+touch "$RESULTS_DIR/junit.xml" "$RESULTS_DIR/runner-metadata.txt"
+install_example_app() { test -d "$RESULTS_DIR/App.app" && echo install; }
 await_ios_bootstrap_driver() { echo bootstrap; }
 run_ios_driver_startup() { echo driver; }
 """ + setup, ending=mode)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), expected)
+            self.assertEqual(sorted(f.name for f in self.results.iterdir()), ['App.app', 'runner-metadata.txt'])
 
     def test_paired_recovery_requires_both_processes(self):
         helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
@@ -324,16 +327,17 @@ run_ios_driver_startup 420 bash
 
     def test_parent_only_cancellation_stops_startup_before_cleanup(self):
         helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(signal=sig):
-                result = self.run_shell(helper + r'''
-MAESTRO_DRIVER_STARTUP_TIMEOUT=5000
-trap 'echo cleanup' EXIT
-run_ios_driver_startup 5 bash -c 'echo installing; kill -"$1" "$2"; sleep 1; echo late-launch' _ SIGNAL "$$"
-echo unexpected
-'''.replace('SIGNAL', sig.name[3:]))
-                self.assertEqual(result.returncode, 128 + sig, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), ['installing', 'cleanup'])
+        for command in ('run_ios_driver_startup 5', 'run_ios_cancellable 5 recovery'):
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(signal=sig, command=command):
+                    result = self.run_shell(helper + r'''
+    MAESTRO_DRIVER_STARTUP_TIMEOUT=5000
+    trap 'echo cleanup' EXIT
+    COMMAND bash -c 'echo installing; kill -"$1" "$2"; sleep 1; echo late-launch' _ SIGNAL "$$"
+    echo unexpected
+    '''.replace('SIGNAL', sig.name[3:]).replace('COMMAND', command))
+                    self.assertEqual(result.returncode, 128 + sig, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), ['installing', 'cleanup'])
 
     def test_live_driver_exhausting_flow_budget_cannot_start_a_second_attempt(self):
         result = self.run_shell(
@@ -562,7 +566,7 @@ run_ios_driver_startup() {
   if [[ "$TEST_END" == expire ]]; then SECONDS=10; else SECONDS=$((SECONDS + 3)); fi
 }
 run_with_timeout() { echo "recovery $1"; }
-exec_ios_supervisor() {
+run_ios_cancellable() {
   local prefix=""
   if [[ "$TEST_END" == kill-relative ]]; then prefix="$PWD"; fi
   [[ "$2" == recovery && "$*" == *"USE_XCODE_TEST_RUNNER=1 bash /fake/scripts/maestro/ios-kill-recovery.sh fake-device $prefix/private-bin $prefix/prepared"* ]] || return 9

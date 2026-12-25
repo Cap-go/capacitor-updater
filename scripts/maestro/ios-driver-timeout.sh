@@ -14,13 +14,17 @@ run_ios_driver_startup() {
   if (( flow_seconds < startup_seconds )); then startup_seconds=$flow_seconds; fi
   (( startup_seconds > 0 )) || return 124
 
+  run_ios_cancellable "$startup_seconds" startup "$@"
+}
+
+run_ios_cancellable() {
   # These scripts have only an EXIT handler outside the Maestro attempt.
   # Record signals even in the window before $! can be captured.
   local cancelled=0 status=0 supervisor=""
   trap 'cancel_ios_startup 130' INT
   trap 'cancel_ios_startup 143' TERM
   trap 'cancel_ios_startup 129' HUP
-  exec_ios_supervisor "$startup_seconds" startup "$@" &
+  exec_ios_supervisor "$@" &
   supervisor=$!
   if (( cancelled )); then cancel_ios_startup "$cancelled"; fi
   wait "$supervisor" || status=$?

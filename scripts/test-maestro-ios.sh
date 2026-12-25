@@ -395,8 +395,11 @@ if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" != "1" ]]; then
 fi
 await_ios_bootstrap_driver
 
-rm -rf "$RESULTS_DIR"
-mkdir -p "$RESULTS_DIR"
+# Callers can stage App.app alongside the runner outputs.
+clear_smoke_outputs() {
+  rm -rf -- "${RESULTS_DIR:?}/debug" "$RESULTS_DIR/artifacts" "$RESULTS_DIR/junit.xml"
+}
+clear_smoke_outputs
 if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == "1" ]]; then
   # Charge setup to the existing smoke budget. A failed launch must fail the job.
   driver_start="$SECONDS"
@@ -413,8 +416,7 @@ fi
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
   if (( attempt > 1 )); then
-    rm -rf "$RESULTS_DIR"
-    mkdir -p "$RESULTS_DIR"
+    clear_smoke_outputs
   fi
   output_file="$(mktemp)"
 
