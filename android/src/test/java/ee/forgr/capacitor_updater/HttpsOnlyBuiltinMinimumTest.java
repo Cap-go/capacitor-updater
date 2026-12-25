@@ -308,6 +308,81 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void queuedBundleInstalledDuringPreviewStartIsRestored() throws Exception {
+        checkQueuedBundleInstalledDuringPreviewStart(false);
+    }
+
+    @Test
+    public void queuedBundleInstalledDuringOverlappingPreviewStartsIsRestored() throws Exception {
+        checkQueuedBundleInstalledDuringPreviewStart(true);
+    }
+
+    private void checkQueuedBundleInstalledDuringPreviewStart(boolean overlapping) throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo choice = retainedBundle(updater, "choice0001", "2.3.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, retainedBundle(updater, "preview001", "2.2.0"));
+        org.mockito.Mockito.doReturn(mock(com.getcapacitor.PluginConfig.class)).when(plugin).getConfig();
+        org.mockito.Mockito.doReturn(true).when(plugin)._reload();
+        assertTrue(updater.set(live));
+        PluginCall next = mock(PluginCall.class);
+        when(next.getString("id")).thenReturn(choice.getId());
+        plugin.next(next);
+        verify(next).resolve(any(com.getcapacitor.JSObject.class));
+        PluginCall reset = mock(PluginCall.class);
+        when(reset.getBoolean("toLastSuccessful", false)).thenReturn(false);
+        when(reset.getBoolean("usePendingBundle", false)).thenReturn(true);
+        PluginCall first = mock(PluginCall.class);
+        PluginCall second = mock(PluginCall.class);
+        when(first.getString("name")).thenAnswer((invocation) -> {
+            assertFalse(plugin.previewSessionEnabled);
+            assertEquals(live.getId(), updater.getPreviewFallbackBundle().getId());
+            plugin.reset(reset);
+            verify(reset).resolve();
+            assertEquals(choice.getId(), updater.getCurrentBundle().getId());
+            assertNull(updater.getNextBundle());
+            if (overlapping) {
+                plugin.startPreviewSession(second);
+                verify(second).resolve();
+            }
+            return "first";
+        });
+        plugin.startPreviewSession(first);
+        verify(first).resolve();
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+        assertNotNull("Queued bundle lost on preview exit", updater.getNextBundle());
+        assertEquals(choice.getId(), updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void reloadFloorDiscardDuringPreviewStartStaysDiscarded() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, retainedBundle(updater, "preview001", "2.2.0"));
+        org.mockito.Mockito.doReturn(mock(com.getcapacitor.PluginConfig.class)).when(plugin).getConfig();
+        org.mockito.Mockito.doReturn(true).when(plugin)._reload();
+        assertTrue(updater.set(live));
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "1.9.9").getId()));
+        updater.builtinMinimum = true;
+        PluginCall reload = mock(PluginCall.class);
+        PluginCall start = mock(PluginCall.class);
+        when(start.getString("name")).thenAnswer((invocation) -> {
+            assertFalse(plugin.previewSessionEnabled);
+            assertEquals("queued0001", updater.getNextBundle().getId());
+            plugin.reload(reload);
+            verify(reload).resolve();
+            assertNull(updater.getNextBundle());
+            return "preview";
+        });
+        plugin.startPreviewSession(start);
+        verify(start).resolve();
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+        assertNull("Preview exit restored a bundle discarded by reload", updater.getNextBundle());
+    }
+
+    @Test
     public void embeddedSpacesCannotRaiseFloorVersion() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         updater.versionBuild = "10.0.0";

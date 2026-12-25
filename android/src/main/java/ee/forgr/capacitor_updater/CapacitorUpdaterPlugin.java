@@ -4696,8 +4696,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (this.implementation.meetsBuiltinMinimum(pending)) {
             return true;
         }
-        if (this.implementation.clearNextBundleIfMatches(pending.getId())) {
-            logger.warn("Discarded pending bundle below native version on reload: " + pending.getId());
+        synchronized (this.previewSelectionLock) {
+            if (this.implementation.clearNextBundleIfMatches(pending.getId())) {
+                logger.warn("Discarded pending bundle below native version on reload: " + pending.getId());
+                // A discard during preview startup must not come back when the preview exits.
+                if (!Boolean.TRUE.equals(this.previewSessionEnabled) && this.previewStartOwnsFallback()) {
+                    this.editor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY).apply();
+                }
+            }
         }
         return false;
     }
@@ -4880,7 +4886,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
 
-        this.savePreviewPreviousNextBundle();
+        this.savePreviewPreviousNextBundle(this.implementation.getNextBundle());
         this.editor.putString(PREVIEW_PREVIOUS_APP_ID_PREF_KEY, this.implementation.appId);
         if (this.prefs.contains(DEFAULT_CHANNEL_PREF_KEY)) {
             this.editor.putString(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY, this.prefs.getString(DEFAULT_CHANNEL_PREF_KEY, ""));
@@ -4895,8 +4901,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return true;
     }
 
-    private void savePreviewPreviousNextBundle() {
-        final BundleInfo previousNext = this.implementation.getNextBundle();
+    private void savePreviewPreviousNextBundle(final BundleInfo previousNext) {
         if (previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus()) {
             this.editor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
         } else {
@@ -4911,7 +4916,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (!Boolean.TRUE.equals(this.previewSessionEnabled)) {
                 this.previewSessionEnabled = true;
                 // Automatic updates can queue after fallback capture. Only the first start owns the live queue.
-                this.savePreviewPreviousNextBundle();
+                // An empty queue means the saved bundle was installed meanwhile, so exit must queue it again.
+                final BundleInfo pending = this.implementation.getNextBundle();
+                if (pending != null) {
+                    this.savePreviewPreviousNextBundle(pending);
+                }
             }
         }
         this.previewSessionAlertPending = true;
