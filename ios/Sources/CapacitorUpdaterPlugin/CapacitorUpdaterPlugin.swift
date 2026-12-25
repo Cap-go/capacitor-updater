@@ -2581,6 +2581,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .applied
         }
         self.restoreResetStateKeepingAppQueue(previousState, appChangedQueue: appChangedQueue)
+        // A reload can advance the generation by discarding a bundle, leaving room for a retry.
+        let keepingAppQueue = appChangedQueue && self.implementation.getNextBundle()?.isUnknown() == false
         self.nextBundleLock.unlock()
         self.restoreLiveBundleStateAfterFailedReload()
         if markedErrorDuringReload {
@@ -2588,7 +2590,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .rejectedError
         }
         logger.error("Direct update reload failed after staging bundle: \(next.toString())")
-        return appChangedQueue ? .failedKeepingAppQueue : .failed
+        return keepingAppQueue ? .failedKeepingAppQueue : .failed
     }
 
     private func rejectsBelowMinimum(_ id: String, call: CAPPluginCall, forSet: Bool) -> Bool {

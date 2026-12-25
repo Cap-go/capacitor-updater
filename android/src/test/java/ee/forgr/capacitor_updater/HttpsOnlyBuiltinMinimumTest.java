@@ -379,6 +379,30 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void completedPreviewSelectionReleasesFallbackForNextSession() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo preview = retainedBundle(updater, "preview001", "2.3.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, preview);
+        org.mockito.Mockito.doReturn(mock(com.getcapacitor.PluginConfig.class)).when(plugin).getConfig();
+        BundleInfo first = retainedBundle(updater, "live000001", "2.1.0");
+        assertTrue(updater.set(first));
+        PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn(preview.getId());
+        plugin.setPreview(call);
+        verify(call).resolve();
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        assertFalse(plugin.previewSessionEnabled);
+        assertEquals(first.getId(), updater.getCurrentBundle().getId());
+        assertNull(updater.getPreviewFallbackBundle());
+
+        BundleInfo second = retainedBundle(updater, "live000002", "2.2.0");
+        assertTrue(updater.set(second));
+        assertTrue(plugin.setPreviewFromShakeMenu(preview.getId()));
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        assertEquals(second.getId(), updater.getCurrentBundle().getId());
+    }
+
+    @Test
     public void savedPreviewReplacesStaleFallbackAndLiveSettings() throws Exception {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo preview = retainedBundle(updater, "preview001", "2.3.0");

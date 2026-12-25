@@ -3593,6 +3593,39 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(implementation.getNextBundle()?.getId(), BundleInfo.ID_BUILTIN)
     }
 
+    func testFailedDirectUpdateQueuesRetryAfterReloadFloorDiscard() throws {
+        let (plugin, updater) = try makeSplashTimeoutPlugin()
+        defer { plugin.onReload = nil; clearDelayStorage() }
+        let legacy = makeOnlyDownloadBundle(id: "legacy0001", version: "1.5.0")
+        updater.existingBundleValue = legacy
+        updater.storedBundleInfoOverrides[legacy.getId()] = legacy
+        XCTAssertTrue(updater.setNextBundle(next: legacy.getId()))
+        updater.versionBuild = "2.0.0"
+        updater.builtinMinimum = true
+        let previousId = updater.getCurrentBundle().getId()
+        let staged = try XCTUnwrap(updater.downloadedBundleValue)
+        var reloaded = false
+        let call = try XCTUnwrap(CAPPluginCall(callbackId: "floor", options: [:],
+            success: { _, _ in reloaded = true }, error: { _ in XCTFail("Expected current bundle reload") }))
+        // The direct reload fails, but the nested JS reload succeeds and discards the legacy entry.
+        plugin.reloadResult = { call in call != 1 }
+        plugin.onReload = {
+            plugin.onReload = nil
+            XCTAssertEqual(updater.getNextBundle()?.getId(), legacy.getId())
+            plugin.reload(call)
+            XCTAssertNil(updater.getNextBundle())
+        }
+
+        plugin.backgroundDownload()
+
+        XCTAssertTrue(reloaded)
+        XCTAssertEqual(updater.getCurrentBundle().getId(), previousId)
+        XCTAssertEqual(updater.getNextBundle()?.getId(), staged.getId())
+        XCTAssertTrue(plugin.notifiedEventNames.contains("updateAvailable"))
+        XCTAssertFalse(plugin.notifiedEventNames.contains("downloadFailed"))
+        XCTAssertFalse(updater.sentStatsActions.contains("download_fail"))
+    }
+
     func testDirectUpdateRollbackPreservesReloadFloorDiscard() throws {
         let (plugin, updater) = try makeSplashTimeoutPlugin()
         defer { plugin.onReload = nil; clearDelayStorage() }
