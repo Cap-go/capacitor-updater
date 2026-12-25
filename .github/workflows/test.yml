@@ -991,6 +991,19 @@ jobs:
           - manual-zip-no-persist
           - manual-zip-config-guards
     steps:
+      # Avoid indexing extracted apps and first-boot simulator data while XCTest launches.
+      - &maestro_host_indexing
+        name: Pause Spotlight indexing on the disposable Mac
+        if: runner.environment == 'github-hosted'
+        run: |
+          python3 - <<'PYTHON'
+          import subprocess
+
+          try:
+              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-i', 'off', '/'], timeout=5, check=True)
+          except (OSError, subprocess.SubprocessError) as error:
+              print(f'::warning::Could not pause Spotlight indexing: {error}')
+          PYTHON
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1091,6 +1104,7 @@ jobs:
           - legacy-true
           - on-launch
     steps:
+      - *maestro_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1269,6 +1283,7 @@ jobs:
             app: edge-direct
             edge_case_retries: 1
     steps:
+      - *maestro_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
