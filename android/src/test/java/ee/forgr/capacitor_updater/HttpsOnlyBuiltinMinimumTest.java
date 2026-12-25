@@ -33,6 +33,7 @@ import com.getcapacitor.PluginConfig;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -735,6 +736,110 @@ public class HttpsOnlyBuiltinMinimumTest {
 
         verify(call).reject(contains("Reload failed"));
         assertNull(updater.getNextBundle());
+    }
+
+    /** Preview exit must not revive a below-floor bundle cleared by reload or overwrite a bundle queued during preview. */
+    @Test
+    public void previewExitDoesNotReviveBelowFloorBundleClearedByReloadOrOverwriteQueuedReplacement() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        BundleInfo validA = retainedBundle(updater, "valid00001", "2.2.0");
+        BundleInfo validB = retainedBundle(updater, "valid00002", "2.3.0");
+
+        CapacitorUpdaterPlugin plugin = spy(new CapacitorUpdaterPlugin());
+        plugin.implementation = updater;
+        Field prefsField = CapacitorUpdaterPlugin.class.getDeclaredField("prefs");
+        prefsField.setAccessible(true);
+        prefsField.set(plugin, updater.prefs);
+        Field allowPreviewField = CapacitorUpdaterPlugin.class.getDeclaredField("allowPreview");
+        allowPreviewField.setAccessible(true);
+        allowPreviewField.set(plugin, Boolean.TRUE);
+        plugin.setLoggerForTesting(mock(Logger.class));
+        doReturn(null).when(plugin).getActivity();
+        doReturn(mock(PluginConfig.class)).when(plugin).getConfig();
+        doAnswer((invocation) -> {
+            Runnable work = invocation.getArgument(0);
+            work.run();
+            return new Thread();
+        })
+            .when(plugin)
+            .startNewThread(any(Runnable.class));
+        doReturn(true).when(plugin)._reload();
+        doNothing().when(plugin).notifyListeners(anyString(), any(JSObject.class), anyBoolean());
+
+        Method beginPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("beginPreviewFallbackEntry", SharedPreferences.Editor.class);
+        beginPreview.setAccessible(true);
+        Method preparePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("preparePreviewFallbackIfNeeded");
+        preparePreview.setAccessible(true);
+        Method clearDisabled = CapacitorUpdaterPlugin.class.getDeclaredMethod("clearPreviewSessionBecauseDisabled");
+        clearDisabled.setAccessible(true);
+        Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
+        endPreview.setAccessible(true);
+
+        // (A) Startup race: preview snapshots below-floor bundle before previewSessionEnabled turns true,
+        // reload() rejects with VERSION_BELOW_NATIVE and clears NEXT_VERSION, then preview exit runs.
+        assertTrue(updater.setNextBundle(retained.getId()));
+        SharedPreferences.Editor editor = updater.prefs.edit();
+        assertEquals(1, beginPreview.invoke(plugin, editor));
+        editor.apply();
+
+        PluginCall rejectedReload = mock(PluginCall.class);
+        plugin.reload(rejectedReload);
+        verify(rejectedReload).reject(
+            eq("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)"),
+            eq("VERSION_BELOW_NATIVE"),
+            any(IOException.class)
+        );
+        assertNull(updater.getNextBundle());
+
+        plugin.previewSessionEnabled = true;
+        updater.previewSession = true;
+        clearDisabled.invoke(plugin);
+        assertNull("Preview exit must not revive a below-floor bundle cleared by reload()", updater.getNextBundle());
+
+        PluginCall subsequentReload = mock(PluginCall.class);
+        plugin.reload(subsequentReload);
+        verify(subsequentReload).resolve();
+
+        // (B) next(validB) during preview must not be overwritten by pre-preview validA.
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        plugin.previewSessionEnabled = true;
+        updater.previewSession = true;
+        PluginCall nextBCall = mock(PluginCall.class);
+        when(nextBCall.getString("id")).thenReturn(validB.getId());
+        plugin.next(nextBCall);
+        verify(nextBCall).resolve(any(JSObject.class));
+        endPreview.invoke(plugin, false);
+        assertEquals(validB.getId(), updater.getNextBundle().getId());
+
+        // (C) next(validB) during preview must not be wiped when pre-preview snapshot was empty.
+        updater.setNextBundle(null);
+        assertEquals(true, preparePreview.invoke(plugin));
+        plugin.previewSessionEnabled = true;
+        updater.previewSession = true;
+        PluginCall nextBFromEmptyCall = mock(PluginCall.class);
+        when(nextBFromEmptyCall.getString("id")).thenReturn(validB.getId());
+        plugin.next(nextBFromEmptyCall);
+        verify(nextBFromEmptyCall).resolve(any(JSObject.class));
+        endPreview.invoke(plugin, false);
+        assertEquals(validB.getId(), updater.getNextBundle().getId());
+
+        // (D) Below-floor snapshot with no intervening reload() must not remain queued after preview exit.
+        assertTrue(updater.setNextBundle(retained.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        plugin.previewSessionEnabled = true;
+        updater.previewSession = true;
+        endPreview.invoke(plugin, false);
+        assertNull("Preview exit must not keep a below-floor snapshot queued", updater.getNextBundle());
+
+        // (E) Unchanged compatible snapshot validA stays queued after preview exit.
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        plugin.previewSessionEnabled = true;
+        updater.previewSession = true;
+        endPreview.invoke(plugin, false);
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
     }
 
     /** Manual set reports an incompatible existing bundle without reloading or mutating state. */

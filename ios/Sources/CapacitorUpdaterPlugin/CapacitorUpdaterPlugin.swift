@@ -550,6 +550,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
     var backingIsLeavingPreviewForIncomingLink = false
+    var backingPreviewPreviousNextGeneration: UInt64?
     var isLeavingPreviewForIncomingLink: Bool {
         get {
             previewStateLock.lock()
@@ -7268,10 +7269,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.restoreLegacyFallbackBundle(fallbackId: defaults.string(forKey: fallbackKey))
 
         let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
-        let previousNextId = defaults.string(forKey: prevNextKey) ?? ""
-        if previousNextId.isEmpty || !self.implementation.setNextBundle(next: previousNextId) {
-            _ = self.implementation.setNextBundle(next: Optional<String>.none)
+        let previousNextId = defaults.string(forKey: prevNextKey)
+        self.nextBundleLock.lock()
+        if self.implementation.restoreNextBundleSnapshot(previousNextBundleId: previousNextId, expectedGeneration: nil) {
+            self.queuedBundleGeneration &+= 1
         }
+        self.nextBundleLock.unlock()
 
         let channelRestored = self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: true)
         if !channelRestored,

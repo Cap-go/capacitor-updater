@@ -87,6 +87,19 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final Object nextBundleLock = new Object();
+    private long nextBundleGeneration = 0L;
+
+    static final class NextBundleSnapshot {
+
+        final String nextBundleId;
+        final long generation;
+
+        NextBundleSnapshot(final String nextBundleId, final long generation) {
+            this.nextBundleId = nextBundleId;
+            this.generation = generation;
+        }
+    }
+
     private final ThreadLocal<Boolean> trackingClearedNextBundle = new ThreadLocal<>();
     private final ThreadLocal<String> trackedClearedNextBundleId = new ThreadLocal<>();
     // Fixed-size striped leaf lock serializing per-bundle metadata writes (saveBundleInfo) against
@@ -5540,12 +5553,15 @@ public class CapgoUpdater {
                 if (prefsEditor == null) {
                     return;
                 }
+                final String rawPreviousNext = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
+                final String previousNext = rawPreviousNext == null || rawPreviousNext.isEmpty() ? null : rawPreviousNext;
+                final String targetNext = state.nextBundleId == null || state.nextBundleId.isEmpty() ? null : state.nextBundleId;
                 prefsEditor.putString(this.CAP_SERVER_PATH, currentBundlePath);
                 prefsEditor.putString(FALLBACK_VERSION, fallbackBundleId);
-                if (state.nextBundleId == null || state.nextBundleId.isEmpty()) {
+                if (targetNext == null) {
                     prefsEditor.remove(NEXT_VERSION);
                 } else {
-                    prefsEditor.putString(NEXT_VERSION, state.nextBundleId);
+                    prefsEditor.putString(NEXT_VERSION, targetNext);
                 }
                 if (prefs != null && PROCESS_ID.equals(prefs.getString(RESET_STAGING_PROCESS, null))) {
                     // Restore selection, never publication authority. Pre-reset workers may already
@@ -5555,6 +5571,9 @@ public class CapgoUpdater {
                     if (!commitResetMarker(prefsEditor)) logger.warn("Could not persist reset rollback and manifest cutoff");
                 } else {
                     prefsEditor.commit();
+                }
+                if (!Objects.equals(previousNext, targetNext)) {
+                    this.nextBundleGeneration++;
                 }
             }
         } finally {
@@ -5659,13 +5678,19 @@ public class CapgoUpdater {
             if (prefsEditor == null) {
                 return;
             }
+            final String rawPreviousNext = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
+            final String previousNext = rawPreviousNext == null || rawPreviousNext.isEmpty() ? null : rawPreviousNext;
+            final String targetNext = state.nextBundleId == null || state.nextBundleId.isEmpty() ? null : state.nextBundleId;
             prefsEditor.putString(FALLBACK_VERSION, fallbackBundleId);
-            if (state.nextBundleId == null || state.nextBundleId.isEmpty()) {
+            if (targetNext == null) {
                 prefsEditor.remove(NEXT_VERSION);
             } else {
-                prefsEditor.putString(NEXT_VERSION, state.nextBundleId);
+                prefsEditor.putString(NEXT_VERSION, targetNext);
             }
             prefsEditor.commit();
+            if (!Objects.equals(previousNext, targetNext)) {
+                this.nextBundleGeneration++;
+            }
         }
     }
 
@@ -8041,6 +8066,63 @@ public class CapgoUpdater {
         }
     }
 
+    /** Captures the current next bundle and queue generation atomically under {@code nextBundleLock}. */
+    NextBundleSnapshot captureNextBundleSnapshot() {
+        synchronized (nextBundleLock) {
+            final BundleInfo previousNext = this.getNextBundle();
+            final String previousNextId =
+                previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus() ? null : previousNext.getId();
+            return new NextBundleSnapshot(previousNextId, this.nextBundleGeneration);
+        }
+    }
+
+    /**
+     * Validates or clears the pre-preview {@code next} bundle atomically under {@code nextBundleLock}.
+     * Only modifies {@code NEXT_VERSION} when no intervening queue mutation occurred (matching
+     * {@code expectedGeneration} when captured in this process) and the slot still holds
+     * {@code previousNextBundleId}. Never revives a bundle cleared by {@code reload()} (including
+     * for {@code VERSION_BELOW_NATIVE}), never overwrites a different bundle queued during preview,
+     * and clears a snapshot that is missing, errored, deleted, or below {@code builtinMinimum}.
+     */
+    boolean restoreNextBundleSnapshot(final String previousNextBundleId, final Long expectedGeneration) {
+        final String normalizedSnapshot = previousNextBundleId == null || previousNextBundleId.isEmpty() ? null : previousNextBundleId;
+        deleteLock.lock();
+        try {
+            synchronized (nextBundleLock) {
+                if (expectedGeneration != null && this.nextBundleGeneration != expectedGeneration.longValue()) {
+                    return true;
+                }
+                final String rawCurrent = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
+                final String currentNextId = rawCurrent == null || rawCurrent.isEmpty() ? null : rawCurrent;
+                if (!Objects.equals(currentNextId, normalizedSnapshot)) {
+                    return true;
+                }
+                if (normalizedSnapshot == null || BundleInfo.ID_BUILTIN.equals(normalizedSnapshot)) {
+                    return true;
+                }
+                synchronized (bundleInfoLockFor(normalizedSnapshot)) {
+                    final boolean hasStoredInfo = this.hasStoredBundleInfo(normalizedSnapshot);
+                    final BundleInfo info = this.getBundleInfo(normalizedSnapshot);
+                    final boolean eligible =
+                        hasStoredInfo &&
+                        !this.isBundleBeingDeleted(normalizedSnapshot) &&
+                        !info.isErrorStatus() &&
+                        !info.isDeleted() &&
+                        !info.isDeleting() &&
+                        !this.isVersionBelowBuiltin(info.getVersionName()) &&
+                        this.bundleExists(normalizedSnapshot);
+                    if (eligible) {
+                        return true;
+                    }
+                }
+                logger.warn("Clearing ineligible or below-floor pre-preview next bundle: " + normalizedSnapshot);
+                return this.setNextBundle(null);
+            }
+        } finally {
+            deleteLock.unlock();
+        }
+    }
+
     /**
      * Clears the stored next bundle if it still matches {@code expectedBundleId}.
      * Returns true when {@code expectedBundleId} is no longer queued (cleared now, already absent,
@@ -8164,6 +8246,7 @@ public class CapgoUpdater {
                 if (Boolean.TRUE.equals(this.trackingClearedNextBundle.get())) {
                     this.trackedClearedNextBundleId.set(previousNext != null && !previousNext.isEmpty() ? previousNext : null);
                 }
+                this.nextBundleGeneration++;
             } else {
                 if (!BundleInfo.ID_BUILTIN.equals(next) && this.hasUnpublishedDownloadFinalizationLocked(next)) {
                     return false;
@@ -8229,6 +8312,7 @@ public class CapgoUpdater {
                         }
                         return false;
                     }
+                    this.nextBundleGeneration++;
                 }
             }
         }

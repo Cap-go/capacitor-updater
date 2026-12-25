@@ -542,6 +542,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final Object previewFallbackLock = new Object();
     private int activePreviewFallbackEntries = 0;
     private PreviewFallbackSnapshot pendingPreviewFallbackSnapshot;
+    private volatile Long previewPreviousNextGeneration = null;
     // Serializes staging/rollback sequence advances with UI-thread host/load dispatch.
     private final Object bundleDispatchLock = new Object();
     private volatile long bundleStagingSequence = 0L;
@@ -5850,6 +5851,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final boolean alreadyInPreviewSession;
         final String fallbackBundleId;
         final String previousNextBundleId;
+        final Long previousNextBundleGeneration;
         final String previousAppId;
         final boolean hadDefaultChannel;
         final String previousDefaultChannel;
@@ -5860,6 +5862,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final boolean alreadyInPreviewSession,
             final String fallbackBundleId,
             final String previousNextBundleId,
+            final Long previousNextBundleGeneration,
             final String previousAppId,
             final boolean hadDefaultChannel,
             final String previousDefaultChannel,
@@ -5869,6 +5872,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.alreadyInPreviewSession = alreadyInPreviewSession;
             this.fallbackBundleId = fallbackBundleId;
             this.previousNextBundleId = previousNextBundleId;
+            this.previousNextBundleGeneration = previousNextBundleGeneration;
             this.previousAppId = previousAppId;
             this.hadDefaultChannel = hadDefaultChannel;
             this.previousDefaultChannel = previousDefaultChannel;
@@ -5879,7 +5883,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private PreviewFallbackSnapshot capturePreviewFallbackIfNeeded() {
         if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
-            return new PreviewFallbackSnapshot(true, null, null, null, false, null, false, false);
+            return new PreviewFallbackSnapshot(true, null, null, null, null, false, null, false, false);
         }
 
         final BundleInfo current = this.implementation.getCurrentBundle();
@@ -5888,9 +5892,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return null;
         }
 
-        final BundleInfo previousNext = this.implementation.getNextBundle();
-        final String previousNextId =
-            previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus() ? null : previousNext.getId();
+        final CapgoUpdater.NextBundleSnapshot nextSnapshot = this.implementation.captureNextBundleSnapshot();
+        final String previousNextId;
+        final Long previousNextGeneration;
+        if (nextSnapshot != null) {
+            previousNextId = nextSnapshot.nextBundleId;
+            previousNextGeneration = nextSnapshot.generation;
+        } else {
+            final BundleInfo previousNext = this.implementation.getNextBundle();
+            previousNextId = previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus() ? null : previousNext.getId();
+            previousNextGeneration = null;
+        }
         final boolean hadDefaultChannel = this.prefs != null && this.prefs.contains(DEFAULT_CHANNEL_PREF_KEY);
         final String previousDefaultChannel = hadDefaultChannel ? this.prefs.getString(DEFAULT_CHANNEL_PREF_KEY, "") : null;
 
@@ -5898,6 +5910,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             false,
             current.getId(),
             previousNextId,
+            previousNextGeneration,
             this.implementation.appId,
             hadDefaultChannel,
             previousDefaultChannel,
@@ -5940,6 +5953,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (this.activePreviewFallbackEntries == 0) {
                 this.pendingPreviewFallbackSnapshot = null;
                 if (!Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                    this.previewPreviousNextGeneration = null;
                     this.implementation.setPreviewFallbackBundle(null);
                 }
             }
@@ -5978,6 +5992,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
         this.writePreviewFallbackPreferences(snapshot, targetEditor);
+        this.previewPreviousNextGeneration = snapshot.previousNextBundleGeneration;
         logger.info("Preview session started with fallback bundle: " + snapshot.fallbackBundleId);
         return true;
     }
@@ -5993,12 +6008,24 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             final SharedPreferences.Editor localEditor = this.editPrefs();
-            if (localEditor != null) {
+            final CapgoUpdater.NextBundleSnapshot nextSnapshot = this.implementation.captureNextBundleSnapshot();
+            final String previousNextId;
+            final Long previousNextGeneration;
+            if (nextSnapshot != null) {
+                previousNextId = nextSnapshot.nextBundleId;
+                previousNextGeneration = nextSnapshot.generation;
+            } else {
                 final BundleInfo previousNext = this.implementation.getNextBundle();
-                if (previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus()) {
+                previousNextId =
+                    previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus() ? null : previousNext.getId();
+                previousNextGeneration = null;
+            }
+            this.previewPreviousNextGeneration = previousNextGeneration;
+            if (localEditor != null) {
+                if (previousNextId == null) {
                     localEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
                 } else {
-                    localEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousNext.getId());
+                    localEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousNextId);
                 }
                 localEditor.putString(PREVIEW_PREVIOUS_APP_ID_PREF_KEY, this.implementation.appId);
                 if (this.prefs != null && this.prefs.contains(DEFAULT_CHANNEL_PREF_KEY)) {
@@ -7014,6 +7041,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void clearPreviewSessionPreferences() {
+        synchronized (this.previewFallbackLock) {
+            this.previewPreviousNextGeneration = null;
+        }
         if (this.implementation != null) {
             this.implementation.setPreviewFallbackBundle(null);
         }
@@ -7307,15 +7337,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void restorePreviewPreviousNextBundle() {
-        final String previousNextBundleId = this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null);
-        if (previousNextBundleId == null || previousNextBundleId.isEmpty()) {
-            this.implementation.setNextBundle(null);
-            return;
+        final String previousNextBundleId = this.prefs != null ? this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null) : null;
+        final Long expectedGeneration;
+        synchronized (this.previewFallbackLock) {
+            expectedGeneration = this.previewPreviousNextGeneration;
         }
-        if (!this.implementation.setNextBundle(previousNextBundleId)) {
-            logger.warn("Could not restore pre-preview next bundle: " + previousNextBundleId);
-            this.implementation.setNextBundle(null);
-        }
+        this.implementation.restoreNextBundleSnapshot(previousNextBundleId, expectedGeneration);
     }
 
     private void ensureShakeMenuStarted() {

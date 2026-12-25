@@ -697,6 +697,202 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
+    /// Snapshot restore never revives a below-floor bundle cleared by reload, never overwrites a replacement,
+    /// clears an ineligible below-floor snapshot, and keeps an unchanged compatible snapshot.
+    func testRestoreNextBundleSnapshotRespectsMutationsAndVersionFloor() throws {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        updater.builtinMinimum = true
+        let previousState = updater.captureResetState()
+        let belowFloor = BundleInfo(id: UUID().uuidString, version: "1.9.9", status: .SUCCESS, downloaded: Date(), checksum: "old")
+        let validA = BundleInfo(id: UUID().uuidString, version: "2.2.0", status: .SUCCESS, downloaded: Date(), checksum: "a")
+        let validB = BundleInfo(id: UUID().uuidString, version: "2.3.0", status: .SUCCESS, downloaded: Date(), checksum: "b")
+        let bundles = [belowFloor, validA, validB]
+        let dirs = try bundles.map { try updater.getBundleDirectory(id: $0.getId()) }
+        defer {
+            updater.restoreResetState(previousState)
+            for (info, dir) in zip(bundles, dirs) {
+                updater.saveBundleInfo(id: info.getId(), bundle: nil)
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
+        for (info, dir) in zip(bundles, dirs) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try "<html>\(info.getVersionName())</html>".write(
+                to: dir.appendingPathComponent("index.html"),
+                atomically: true,
+                encoding: .utf8
+            )
+            XCTAssertTrue(updater.saveBundleInfo(id: info.getId(), bundle: info))
+        }
+
+        // (A) Snapshot below-floor bundle, clear via reload(), then restore: stays cleared.
+        let plugin = ReloadTrackingPlugin()
+        install(updater, into: plugin)
+        XCTAssertTrue(updater.setNextBundle(next: belowFloor.getId()))
+        let clearedSnapshot = updater.captureNextBundleSnapshot()
+        XCTAssertEqual(clearedSnapshot.nextBundleId, belowFloor.getId())
+
+        var rejectionCodes: [String?] = []
+        let rejectCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "snapshot-reject-reload",
+            methodName: "reload",
+            options: [:],
+            success: { _, _ in XCTFail("Reload must reject below-floor bundle") },
+            error: { error in rejectionCodes.append(error?.code) }
+        ))
+        plugin.reload(rejectCall)
+        XCTAssertEqual(rejectionCodes, ["VERSION_BELOW_NATIVE"])
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(
+            previousNextBundleId: clearedSnapshot.nextBundleId,
+            expectedGeneration: clearedSnapshot.generation
+        ))
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        // (B) next(validB) after snapshotting validA preserves validB.
+        XCTAssertTrue(updater.setNextBundle(next: validA.getId()))
+        let validASnapshot = updater.captureNextBundleSnapshot()
+        XCTAssertTrue(updater.setNextBundle(next: validB.getId()))
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(
+            previousNextBundleId: validASnapshot.nextBundleId,
+            expectedGeneration: validASnapshot.generation
+        ))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), validB.getId())
+
+        // (C) next(validB) after snapshotting empty queue preserves validB.
+        _ = updater.setNextBundle(next: Optional<String>.none)
+        let emptySnapshot = updater.captureNextBundleSnapshot()
+        XCTAssertNil(emptySnapshot.nextBundleId)
+        XCTAssertTrue(updater.setNextBundle(next: validB.getId()))
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(
+            previousNextBundleId: emptySnapshot.nextBundleId,
+            expectedGeneration: emptySnapshot.generation
+        ))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), validB.getId())
+
+        // (D) Below-floor snapshot with no intervening mutation is cleared.
+        XCTAssertTrue(updater.setNextBundle(next: belowFloor.getId()))
+        let belowFloorSnapshot = updater.captureNextBundleSnapshot()
+        XCTAssertTrue(updater.restoreNextBundleSnapshot(
+            previousNextBundleId: belowFloorSnapshot.nextBundleId,
+            expectedGeneration: belowFloorSnapshot.generation
+        ))
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        // (E) Unchanged compatible snapshot stays queued.
+        XCTAssertTrue(updater.setNextBundle(next: validA.getId()))
+        let unchangedSnapshot = updater.captureNextBundleSnapshot()
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(
+            previousNextBundleId: unchangedSnapshot.nextBundleId,
+            expectedGeneration: unchangedSnapshot.generation
+        ))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), validA.getId())
+    }
+
+    #if CAPGO_UPDATER_PREVIEW
+    /// Preview exit must not revive a below-floor bundle cleared by reload or overwrite a bundle queued during preview.
+    func testPreviewExitDoesNotReviveBelowFloorBundleClearedByReloadOrOverwriteQueuedReplacement() throws {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        updater.builtinMinimum = true
+        let previousState = updater.captureResetState()
+        let defaults = UserDefaults.standard
+        let previousPreviewValues = defaults.dictionaryRepresentation().filter {
+            $0.key.hasPrefix("CapacitorUpdater.preview") || $0.key == "previewFallbackVersion"
+        }
+        let supportDirectory = try XCTUnwrap(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first)
+        let snapshotFile = supportDirectory.appendingPathComponent("CapacitorUpdater.defaultChannelPreviewSnapshot")
+        let previousSnapshot = try FileManager.default.fileExists(atPath: snapshotFile.path) ? Data(contentsOf: snapshotFile) : nil
+        let belowFloor = BundleInfo(id: UUID().uuidString, version: "1.9.9", status: .SUCCESS, downloaded: Date(), checksum: "old")
+        let validA = BundleInfo(id: UUID().uuidString, version: "2.2.0", status: .SUCCESS, downloaded: Date(), checksum: "a")
+        let validB = BundleInfo(id: UUID().uuidString, version: "2.3.0", status: .SUCCESS, downloaded: Date(), checksum: "b")
+        let bundles = [belowFloor, validA, validB]
+        let dirs = try bundles.map { try updater.getBundleDirectory(id: $0.getId()) }
+        defer {
+            updater.restoreResetState(previousState)
+            for (info, dir) in zip(bundles, dirs) {
+                updater.saveBundleInfo(id: info.getId(), bundle: nil)
+                try? FileManager.default.removeItem(at: dir)
+            }
+            for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("CapacitorUpdater.preview") || key == "previewFallbackVersion" {
+                defaults.removeObject(forKey: key)
+            }
+            previousPreviewValues.forEach { defaults.set($0.value, forKey: $0.key) }
+            if let previousSnapshot {
+                try? previousSnapshot.write(to: snapshotFile, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: snapshotFile)
+            }
+            defaults.synchronize()
+        }
+        previousPreviewValues.keys.forEach { defaults.removeObject(forKey: $0) }
+        for (info, dir) in zip(bundles, dirs) {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try "<html>\(info.getVersionName())</html>".write(
+                to: dir.appendingPathComponent("index.html"),
+                atomically: true,
+                encoding: .utf8
+            )
+            XCTAssertTrue(updater.saveBundleInfo(id: info.getId(), bundle: info))
+        }
+
+        let plugin = ReloadTrackingPlugin()
+        install(updater, into: plugin)
+        plugin.allowPreview = true
+
+        // (A) Startup race: preview snapshots below-floor bundle before previewSessionEnabled turns true,
+        // reload() rejects and clears it, then preview exit runs.
+        XCTAssertTrue(updater.setNextBundle(next: belowFloor.getId()))
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        var rejectionCodes: [String?] = []
+        let rejectCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "preview-startup-reject",
+            methodName: "reload",
+            options: [:],
+            success: { _, _ in XCTFail("Reload must reject below-floor bundle") },
+            error: { error in rejectionCodes.append(error?.code) }
+        ))
+        plugin.reload(rejectCall)
+        XCTAssertEqual(rejectionCodes, ["VERSION_BELOW_NATIVE"])
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        plugin.previewSessionEnabled = true
+        updater.previewSession = true
+        plugin.clearPreviewSessionBecauseDisabled()
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        // (B) next(validB) during preview must not be overwritten by pre-preview validA.
+        XCTAssertTrue(updater.setNextBundle(next: validA.getId()))
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        plugin.previewSessionEnabled = true
+        updater.previewSession = true
+        var nextBResolved = false
+        let nextBCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "preview-next-b",
+            methodName: "next",
+            options: ["id": validB.getId()],
+            success: { _, _ in nextBResolved = true },
+            error: { error in XCTFail("next(validB) must succeed, got: \(error?.message ?? "")") }
+        ))
+        plugin.next(nextBCall)
+        XCTAssertTrue(nextBResolved)
+        plugin.restorePreviewPreviousNextBundle()
+        XCTAssertEqual(updater.getNextBundle()?.getId(), validB.getId())
+
+        // (C) Below-floor snapshot with no intervening reload() must be cleared on exit.
+        plugin.previewSessionEnabled = false
+        updater.previewSession = false
+        XCTAssertTrue(updater.setNextBundle(next: belowFloor.getId()))
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        plugin.previewSessionEnabled = true
+        updater.previewSession = true
+        plugin.restorePreviewPreviousNextBundle()
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+    }
+    #endif
+
     /// Manual set reports its policy rejection without reloading or reporting duplicate telemetry.
     func testManualSetReportsVersionFloorRejection() throws {
         try withStoredBundle(version: "1.9.9") { updater, bundle in
