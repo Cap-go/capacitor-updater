@@ -45,6 +45,16 @@ def responsive_appearance(device):
     return True
 
 
+def responsive_preferences(device, started, hosted):
+    read = sample("spawn", device, "defaults", "read", *REDUCE_MOTION)
+    # Count the entire hosted round, including the first write.
+    elapsed = time.monotonic() - started
+    if hosted and elapsed >= MAX_LATENCY:
+        print(f"[bootstrap] readiness round took {elapsed:.2f}s, resetting streak")
+        return False
+    return read is not None
+
+
 def wait_for_ui(device):
     required = 2 if os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0" else 1
     configured = False
@@ -62,15 +72,10 @@ def wait_for_ui(device):
             # Write once, only after the UI responds. Never repeat a mutation.
             enable_reduce_motion(device)
             configured = True
-        read = sample("spawn", device, "defaults", "read", *REDUCE_MOTION)
-        # A hosted launch needs both services in sequence. Count the whole
-        # round, including the first preference write, against one latency cap.
-        elapsed = time.monotonic() - started
-        if required > 1 and elapsed >= MAX_LATENCY:
-            print(f"[bootstrap] readiness round took {elapsed:.2f}s, resetting streak")
-            responsive = 0
+        if responsive_preferences(device, started, required > 1):
+            responsive += 1
         else:
-            responsive = 0 if read is None else responsive + 1
+            responsive = 0
 
 
 if __name__ == "__main__":
