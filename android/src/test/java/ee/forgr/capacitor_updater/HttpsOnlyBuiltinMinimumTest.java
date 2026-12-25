@@ -9,6 +9,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
@@ -226,6 +227,83 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void embeddedSpacesCannotRaiseFloorVersion() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.versionBuild = "10.0.0";
+        updater.builtinMinimum = true;
+        for (String space : List.of("\u2003", "\u00a0", "\u202f")) {
+            String version = "1" + space + "2.0.0";
+            assertEquals(BigInteger.ONE, CapgoUpdater.parseCoreVersionComponents(version)[0]);
+            assertEquals(-1, CapgoUpdater.compareCoreVersionStrings("10.1" + space + "2.0", "10.2.0"));
+            assertThrows(CapgoUpdater.VersionBelowNativeException.class, () ->
+                updater.download("https://example.com/a.zip", version, "", "abc")
+            );
+            BundleInfo old = retainedBundle(updater, "stored" + space.codePointAt(0), version);
+            assertFalse(updater.set(old));
+            assertTrue(updater.isUsingBuiltin());
+        }
+    }
+
+    private void checkRejectedPreview(boolean menu, boolean active) throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo old = retainedBundle(updater, "preview001", "1.9.9");
+        assertTrue(updater.set(live));
+        updater.prefs
+            .edit()
+            .putString("CapacitorUpdater.previewSessions", new JSONObject().put(old.getId(), new JSONObject()).toString())
+            .commit();
+        CapacitorUpdaterPlugin plugin = activationPlugin(updater);
+        plugin.setBridge(mock(com.getcapacitor.Bridge.class));
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "prefs", updater.prefs);
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "editor", updater.editor);
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "allowPreview", true);
+        if (active) {
+            assertTrue(updater.setPreviewFallbackBundle(live.getId()));
+            assertTrue(updater.set(retainedBundle(updater, "active0001", "2.2.0")));
+            plugin.previewSessionEnabled = true;
+            updater.previewSession = true;
+        }
+        String current = updater.getCurrentBundle().getId();
+        if (menu) {
+            assertFalse(plugin.setPreviewFromShakeMenu(old.getId()));
+        } else {
+            PluginCall call = mock(PluginCall.class);
+            when(call.getString("id")).thenReturn(old.getId());
+            plugin.setPreview(call);
+            verify(call).reject("Preview " + old.getId() + " cannot be applied");
+        }
+        assertTrue(updater.stats.contains("version_below_native:1.9.9"));
+        assertEquals(current, updater.getCurrentBundle().getId());
+        assertEquals(active, plugin.previewSessionEnabled.booleanValue());
+        assertEquals(active, updater.previewSession);
+        if (active) {
+            assertEquals(live.getId(), updater.getPreviewFallbackBundle().getId());
+        } else {
+            assertNull(updater.getPreviewFallbackBundle());
+            assertTrue(updater.set(retainedBundle(updater, "newlive001", "2.3.0")));
+            assertTrue(updater.delete(live.getId(), true, false));
+        }
+    }
+
+    @Test
+    public void rejectedSavedPreviewReleasesFallback() throws Exception {
+        checkRejectedPreview(false, false);
+    }
+
+    @Test
+    public void rejectedShakePreviewReleasesFallback() throws Exception {
+        checkRejectedPreview(true, false);
+    }
+
+    @Test
+    public void rejectedPreviewKeepsActiveSessionFallback() throws Exception {
+        checkRejectedPreview(false, true);
+        checkRejectedPreview(true, true);
+    }
+
+    @Test
     public void queuedBelowMinimumNeverActivates() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
@@ -307,12 +385,19 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
-    public void reloadRejectsWithoutClearingQueue() throws IOException {
+    public void reloadRestartsCurrentAndKeepsBelowFloorPending() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
         assertTrue(updater.setNextBundle(old.getId()));
         updater.builtinMinimum = true;
+        List<String> reloaded = new ArrayList<>();
         CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            protected boolean _reload() {
+                reloaded.add(updater.getCurrentBundle().getId());
+                return true;
+            }
+
             @Override
             public Thread startNewThread(final Runnable function) {
                 function.run();
@@ -323,7 +408,10 @@ public class HttpsOnlyBuiltinMinimumTest {
         plugin.implementation = updater;
         PluginCall call = mock(PluginCall.class);
         plugin.reload(call);
-        verify(call).reject("Pending bundle is below the native version", "VERSION_BELOW_NATIVE");
+        verify(call).resolve();
+        verifyNoMoreInteractions(call);
+        assertEquals(List.of(BundleInfo.ID_BUILTIN), reloaded);
+        assertFalse(updater.setQueuedBundle(updater.getNextBundle()));
         assertEquals(old.getId(), updater.getNextBundle().getId());
         assertTrue(updater.isUsingBuiltin());
     }

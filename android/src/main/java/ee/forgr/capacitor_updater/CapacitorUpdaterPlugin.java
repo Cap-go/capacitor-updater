@@ -734,10 +734,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     private PreviewSelectionFailure selectPreviewMarkingIt(final String id) {
         synchronized (this.previewSelectionLock) {
+            final boolean enteringPreview = !Boolean.TRUE.equals(this.previewSessionEnabled);
             if (!this.preparePreviewFallbackIfNeeded()) {
                 return PreviewSelectionFailure.FALLBACK;
             }
             if (!this.implementation.set(id)) {
+                if (enteringPreview && !Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                    this.implementation.setPreviewFallbackBundle(null);
+                }
                 return PreviewSelectionFailure.SET;
             }
             this.previewSelections.incrementAndGet();
@@ -4669,11 +4673,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final BundleInfo current = this.implementation.getCurrentBundle();
                 final BundleInfo next = this.implementation.getNextBundle();
 
-                if (!this.isPreviewSessionStateActive() && next != null && !next.isErrorStatus() && !next.getId().equals(current.getId())) {
-                    if (!this.implementation.meetsBuiltinMinimum(next)) {
-                        call.reject("Pending bundle is below the native version", "VERSION_BELOW_NATIVE");
-                        return;
-                    }
+                if (
+                    !this.isPreviewSessionStateActive() &&
+                    next != null &&
+                    !next.isErrorStatus() &&
+                    !next.getId().equals(current.getId()) &&
+                    this.implementation.meetsBuiltinMinimum(next)
+                ) {
                     final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
                     final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
                     logger.info("Applying pending bundle before reload: " + next.getVersionName());

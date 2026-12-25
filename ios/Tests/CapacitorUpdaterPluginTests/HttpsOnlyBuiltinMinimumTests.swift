@@ -30,6 +30,35 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     // MARK: - builtinMinimum
 
+    func testEmbeddedSpacesCannotRaiseFloorVersion() throws {
+        let updater = makeUpdater()
+        updater.versionBuild = "10.0.0"
+        updater.builtinMinimum = true
+        let previous = updater.captureResetState()
+        defer { updater.restoreResetState(previous) }
+        let url = try XCTUnwrap(URL(string: "http://example.invalid/update.zip"))
+        for space in ["\u{2003}", "\u{00A0}", "\u{202F}"] {
+            let version = "1\(space)2.0.0"
+            XCTAssertEqual(CapgoSemanticVersion.compareNumericCore(version, "1.0.0"), .orderedSame)
+            XCTAssertEqual(CapgoSemanticVersion.compareNumericCore("10.1\(space)2.0", "10.2.0"), .orderedAscending)
+            XCTAssertThrowsError(try updater.downloadVerified(url: url, version: version, sessionKey: "", expectedChecksum: "abc")) {
+                XCTAssertEqual(($0 as NSError).code, 8)
+            }
+            let id = String(UUID().uuidString.prefix(8)) + "03"
+            let directory = try updater.getBundleDirectory(id: id)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer {
+                updater.saveBundleInfo(id: id, bundle: nil)
+                try? FileManager.default.removeItem(at: directory)
+            }
+            try Data("bundle".utf8).write(to: directory.appendingPathComponent("index.html"))
+            let bundle = BundleInfo(id: id, version: version, status: .SUCCESS, downloaded: Date(), checksum: "x")
+            XCTAssertTrue(updater.saveBundleInfo(id: id, bundle: bundle))
+            XCTAssertFalse(updater.set(id: id))
+            XCTAssertEqual(updater.captureResetState().currentBundlePath, previous.currentBundlePath)
+        }
+    }
+
     func testStoredBundleBelowMinimumCannotBeStagedOrActivated() throws {
         let updater = makeUpdater()
         let previous = updater.captureResetState()

@@ -2393,12 +2393,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if !isPreviewActive,
            let next = next,
            !next.isErrorStatus(),
-           next.getId() != current.getId() {
-            if !self.fallbackMeetsVersionFloor(next) {
-                self.nextBundleLock.unlock()
-                call.reject("Pending bundle is below the native version", "VERSION_BELOW_NATIVE")
-                return
-            }
+           next.getId() != current.getId(),
+           self.fallbackMeetsVersionFloor(next) {
             let previousState = self.implementation.captureResetState()
             let previousBundleName = current.getVersionName()
             logger.info("Applying pending bundle before reload: \(next.toString())")

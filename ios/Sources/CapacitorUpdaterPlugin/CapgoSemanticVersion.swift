@@ -101,7 +101,10 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
     /// Keep v8's version grammar without converting potentially oversized components to Int.
     static func hasFloorVersionSyntax(_ version: String) -> Bool {
         let core = String(version.prefix { $0 != "+" })
-        return versionRegex?.firstMatch(in: core, range: NSRange(core.startIndex..., in: core)) != nil
+        let parsed = stripFloorWhitespace(core)
+        // Validate the same prefix we compare, without accepting other non-semver labels.
+        let candidate = parsed.splitDigits ? parsed.value : core
+        return versionRegex?.firstMatch(in: candidate, range: NSRange(candidate.startIndex..., in: candidate)) != nil
     }
 
     private static func isFloorUnicodeWhitespace(_ scalar: Unicode.Scalar) -> Bool {
@@ -112,8 +115,21 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         scalar.value >= 48 && scalar.value <= 57
     }
 
-    private static func stripFloorWhitespace(_ string: String) -> String {
-        String(string.unicodeScalars.filter { !isFloorUnicodeWhitespace($0) })
+    private static func stripFloorWhitespace(_ string: String) -> (value: String, splitDigits: Bool) {
+        var compact = String.UnicodeScalarView()
+        var afterDigitSpace = false
+        for scalar in string.unicodeScalars {
+            if isFloorUnicodeWhitespace(scalar) {
+                afterDigitSpace = compact.last.map(isFloorAsciiDigitScalar) ?? false
+                continue
+            }
+            if afterDigitSpace && isFloorAsciiDigitScalar(scalar) {
+                return (String(compact), true)
+            }
+            afterDigitSpace = false
+            compact.append(scalar)
+        }
+        return (String(compact), false)
     }
 
     private static func floorTokenLeadingDigits(_ token: Substring) -> String {
@@ -155,7 +171,7 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
             }
             withoutBuildScalars.append(scalar)
         }
-        let compact = stripFloorWhitespace(String(withoutBuildScalars))
+        let compact = stripFloorWhitespace(String(withoutBuildScalars)).value
         guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
             return nil
         }

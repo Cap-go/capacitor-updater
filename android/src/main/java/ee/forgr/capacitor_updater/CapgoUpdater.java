@@ -1384,11 +1384,20 @@ public class CapgoUpdater {
 
     private static String stripFloorWhitespace(final String value) {
         final StringBuilder compact = new StringBuilder(value.length());
-        value.codePoints().forEach((codePoint) -> {
-            if (!isFloorUnicodeWhitespace(codePoint)) {
-                compact.appendCodePoint(codePoint);
+        boolean afterDigitSpace = false;
+        for (int i = 0; i < value.length(); i++) {
+            final char c = value.charAt(i);
+            if (isFloorUnicodeWhitespace(c)) {
+                afterDigitSpace = compact.length() > 0 && Character.isDigit(compact.charAt(compact.length() - 1));
+                continue;
             }
-        });
+            // A space between digits ends the numeric prefix. Never turn "1 2" into "12".
+            if (afterDigitSpace && Character.isDigit(c)) {
+                break;
+            }
+            afterDigitSpace = false;
+            compact.append(c);
+        }
         return compact.toString();
     }
 
