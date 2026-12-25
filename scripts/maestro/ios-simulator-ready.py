@@ -96,12 +96,16 @@ def ready_to_write(device, started):
 
 def wait_for_ui(device):
     required = 2 if os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0" else 1
+    # A first fast response after a stall can be transient. Require the
+    # same streak before the single write as for the subsequent readback.
+    preflight = 0
     configured = False
     responsive = 0
     while responsive < required:
         started = time.monotonic()
         if not configured and required > 1:
-            if not ready_to_write(device, started):
+            preflight = preflight + 1 if ready_to_write(device, started) else 0
+            if preflight < required:
                 continue
         elif not responsive_appearance(device):
             responsive = 0

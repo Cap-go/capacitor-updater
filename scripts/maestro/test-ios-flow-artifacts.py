@@ -898,6 +898,22 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(command(), ('xcrun', 'simctl'))
             self.assertNotIn('DEVELOPER_DIR', os.environ)
 
+    def test_hosted_write_requires_consecutive_responsive_samples(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        events = []
+        samples = iter([True, False, True, True])
+
+        def preflight(*_):
+            events.append(next(samples))
+            return events[-1]
+
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0'), mock.patch.dict(
+            wait.__globals__, ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
+            responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
+        ):
+            wait('device')
+        self.assertEqual(events, [True, False, True, True, 'write'])
+
     def test_preflight_pauses_only_when_both_services_stall(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         for ui, prefs in ((False, None), (False, 'ok'), (True, None), (True, 'ok')):
@@ -974,7 +990,7 @@ case "$BOOT_STATE:$2" in
       sleep 3.1
     fi ;;
   slow-pair:ui|slow-pair:spawn)
-    if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 2 ]; then sleep 1.6; fi
+    if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 3 ]; then sleep 1.6; fi
     if [ "$2" = ui ]; then echo light; fi ;;
   marginal-ui:ui)
     if [ ! -f "$HOME/sampled" ]; then
@@ -983,7 +999,7 @@ case "$BOOT_STATE:$2" in
     fi
     echo light ;;
   second-slow:ui)
-    if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 2 ]; then sleep 3.1; fi
+    if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 3 ]; then sleep 3.1; fi
     echo light ;;
   stalled-ui:ui)
     if [ ! -f "$HOME/sampled" ]; then
@@ -1133,6 +1149,8 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
                 expected = [probe, read] * 4
             if boot_state == 'second-slow':
                 expected = [probe, read, probe] + [probe, read] * 2
+            if trim:
+                expected.insert(0, probe)  # First fast sample alone cannot authorize the write.
             self.assertEqual([line for line in calls.splitlines() if line in (read, probe)], expected)
             self.assertNotIn('iostat', calls)
             preferences = f'simctl spawn {simulator} defaults write com.apple.Accessibility ReduceMotionEnabled -bool true'
@@ -1147,7 +1165,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertLess(calls.index(probe), calls.index(preferences))
             self.assertLess(calls.index(preferences), calls.index(read))
             if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui', 'slow-preflight'):
-                self.assertEqual(calls[:calls.index(preferences)].count(probe), 2)
+                self.assertEqual(calls[:calls.index(preferences)].count(probe), 3)
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
         if trim:
             boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]
