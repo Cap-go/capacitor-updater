@@ -145,6 +145,27 @@ run_with_timeout() {
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assertNotIn('unexpected-prelaunch', result.stdout)
 
+    def test_smoke_cleanup_shares_install_deadline(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        start = smoke.index('install_example_app() {')
+        install = smoke[start:smoke.index('\n}', start) + 2]
+        for budget, expected in [(1, ['terminate 1']), (14, ['terminate 10', 'uninstall 4'])]:
+            result = self.run_shell(FLOW_FIXTURE + install + """
+# Unsetting Bash SECONDS turns it into a deterministic fixture clock.
+unset SECONDS
+SECONDS=0
+ASSUME_CLEAN_INSTALL=0
+APP_PATH=/example.app
+run_cleanup_command() {
+  echo "$4 $1"
+  SECONDS=$((SECONDS + $1))
+}
+run_with_timeout() { exit 19; }
+install_example_app "$((SECONDS + TEST_END))"
+""", ending=str(budget))
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), expected)
+
     def test_smoke_install_order(self):
         smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
         reset = smoke[smoke.index('# Fixed-path collectors'):smoke.index('SKIP_BUILD=')]

@@ -148,8 +148,17 @@ install_example_app() {
   if [[ "$ASSUME_CLEAN_INSTALL" == "1" ]]; then
     echo "Installing iOS app without pre-uninstall on clean simulator."
   else
-    run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" "$APP_ID"
-    run_cleanup_command 20 xcrun simctl uninstall "$SIMULATOR_ID" "$APP_ID"
+    local operation limit remaining
+    for operation in terminate uninstall; do
+      limit=10
+      if [[ "$operation" == uninstall ]]; then limit=20; fi
+      if (( $# )); then
+        remaining=$(($1 - SECONDS))
+        (( remaining > 0 )) || return 124
+        if (( remaining < limit )); then limit=$remaining; fi
+      fi
+      run_cleanup_command "$limit" xcrun simctl "$operation" "$SIMULATOR_ID" "$APP_ID"
+    done
   fi
 
   if (( $# )); then
