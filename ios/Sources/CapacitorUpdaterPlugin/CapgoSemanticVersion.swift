@@ -98,9 +98,12 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         return .orderedSame
     }
 
-    /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
-    /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
-    /// read the leading digits of the first three dot-separated tokens.
+    /// Keep v8's version grammar without converting potentially oversized components to Int.
+    static func hasFloorVersionSyntax(_ version: String) -> Bool {
+        let core = String(version.prefix { $0 != "+" })
+        return versionRegex?.firstMatch(in: core, range: NSRange(core.startIndex..., in: core)) != nil
+    }
+
     private static func isFloorUnicodeWhitespace(_ scalar: Unicode.Scalar) -> Bool {
         Character(scalar).isWhitespace
     }
@@ -141,6 +144,9 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         return tokens
     }
 
+    /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
+    /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
+    /// read the leading digits of the first three dot-separated tokens.
     private static func numericCore(_ string: String) -> [String]? {
         var withoutBuildScalars = String.UnicodeScalarView()
         for scalar in string.unicodeScalars {

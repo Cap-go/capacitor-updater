@@ -801,6 +801,9 @@ extension CapacitorUpdaterPlugin {
     func endActivePreviewSessionForStartupFloorRejection() {
         if self.isPreviewSessionStateActive() {
             self.endPreviewSession()
+            if let file = self.defaultChannelPreviewSnapshotFile(), self.defaultChannelPreviewSnapshot(file: file) == .unreadable {
+                implementation.defaultChannel = self.getStringConfig("defaultChannel", defaultValue: "")
+            }
         }
     }
 

@@ -223,6 +223,50 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void startupFloorEndsOnlyRejectedPreview() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        assertTrue(updater.stagePendingReload(retainedBundle(updater, "preview001", "1.9.9")));
+        updater.previewSession = true;
+        updater.appId = "preview";
+        updater.editor.putString("CapacitorUpdater.previewPreviousAppId", "live").commit();
+        CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            public com.getcapacitor.PluginConfig getConfig() {
+                return mock(com.getcapacitor.PluginConfig.class);
+            }
+        };
+        plugin.setBridge(mock(com.getcapacitor.Bridge.class));
+        plugin.setLoggerForTesting(mock(Logger.class));
+        plugin.implementation = updater;
+        plugin.previewSessionEnabled = true;
+        for (String name : List.of("prefs", "editor")) {
+            var field = CapacitorUpdaterPlugin.class.getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(plugin, name.equals("prefs") ? updater.prefs : updater.editor);
+        }
+        plugin.resetStartupBundleAndReportAppLaunchStartForTesting(false, false);
+        assertTrue(plugin.hasActivePreviewSession());
+        updater.builtinMinimum = true;
+        plugin.resetStartupBundleAndReportAppLaunchStartForTesting(false, false);
+        assertTrue(updater.isUsingBuiltin());
+        assertFalse(plugin.hasActivePreviewSession());
+        assertFalse(updater.previewSession);
+        assertEquals("live", updater.appId);
+    }
+
+    @Test
+    public void nativeUpgradeResetTakesPrecedenceOverFloor() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        assertTrue(updater.stagePendingReload(retainedBundle(updater, "retained01", "1.9.9")));
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "2.1.0").getId()));
+        updater.editor.putString("LatestNativeBuildVersion", "7").commit();
+        updater.builtinMinimum = true;
+        updater.autoReset("8", true);
+        assertTrue(updater.isUsingBuiltin());
+        assertNull(updater.getNextBundle());
+    }
+
+    @Test
     public void previewFallbackRefusesOld() throws Exception {
         for (String exit : List.of("leavePreviewSessionWithoutReload", "leavePreviewSessionFromShakeMenu")) {
             StatsCapturingUpdater updater = activationUpdater();
@@ -395,7 +439,9 @@ public class HttpsOnlyBuiltinMinimumTest {
         };
         plugin.setLoggerForTesting(mock(Logger.class));
         plugin.implementation = updater;
-        plugin.reload(mock(PluginCall.class));
+        PluginCall call = mock(PluginCall.class);
+        plugin.reload(call);
+        verify(call).reject("Pending bundle is below the native version", "VERSION_BELOW_NATIVE");
         assertNull(updater.getNextBundle());
         assertTrue(updater.isUsingBuiltin());
     }

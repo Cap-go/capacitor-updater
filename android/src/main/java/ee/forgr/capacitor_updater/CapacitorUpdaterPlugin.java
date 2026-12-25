@@ -3366,7 +3366,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void resetStartupBundleAndReportAppLaunchStart(final boolean resetWhenUpdate, final boolean nativeBuildVersionChanged) {
-        this.implementation.autoReset(this.currentBuildVersion, resetWhenUpdate);
+        boolean rejected = this.implementation.autoResetForStartup(this.currentBuildVersion, resetWhenUpdate);
+        if (rejected && Boolean.TRUE.equals(this.previewSessionEnabled)) {
+            this.endPreviewSession();
+        }
         if (nativeBuildVersionChanged) {
             this.clearPreviewSessionForNativeBuildChange();
         }
@@ -4670,6 +4673,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final BundleInfo next = this.implementation.getNextBundle();
 
                 if (!this.isPreviewSessionStateActive() && next != null && !next.isErrorStatus() && !next.getId().equals(current.getId())) {
+                    if (this.implementation.discardNextBelowMinimum(next)) {
+                        call.reject("Pending bundle is below the native version", "VERSION_BELOW_NATIVE");
+                        return;
+                    }
                     final CapgoUpdater.ResetState previousState = this.implementation.captureResetState();
                     final String previousBundleName = this.implementation.getCurrentBundle().getVersionName();
                     logger.info("Applying pending bundle before reload: " + next.getVersionName());

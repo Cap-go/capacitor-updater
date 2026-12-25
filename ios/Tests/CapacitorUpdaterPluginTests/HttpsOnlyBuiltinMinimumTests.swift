@@ -55,6 +55,14 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertEqual(updater.captureResetState().currentBundlePath, previous.currentBundlePath)
     }
 
+    func testBuiltinMinimumSkipsDigitPrefixedIdentifiers() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "10.0.0"
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("3f2a9c1"))
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+    }
+
     func testBuiltinMinimumSkipsEmptyNumericCore() {
         let updater = makeUpdater()
         updater.builtinMinimum = true
