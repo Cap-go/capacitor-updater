@@ -2394,7 +2394,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            let next = next,
            !next.isErrorStatus(),
            next.getId() != current.getId() {
-            if self.implementation.discardNextBelowMinimum(next) {
+            if !self.fallbackMeetsVersionFloor(next) {
                 self.nextBundleLock.unlock()
                 call.reject("Pending bundle is below the native version", "VERSION_BELOW_NATIVE")
                 return
@@ -2591,13 +2591,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             try implementation.requireVersionNotBelowBuiltin(version, reportRejection: forSet)
             return false
         } catch {
-            if forSet {
-                self.nextBundleLock.lock()
-                if implementation.clearNextBundleIfMatches(bundleId: id) {
-                    self.queuedBundleGeneration &+= 1
-                }
-                self.nextBundleLock.unlock()
-            }
             call.reject(error.localizedDescription, "VERSION_BELOW_NATIVE", error)
             return true
         }
@@ -3058,7 +3051,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("No pending bundle available to reset to")
                 return false
             }
-            guard !self.implementation.discardNextBelowMinimum(pending), self.implementation.canSet(bundle: pending) else {
+            guard self.fallbackMeetsVersionFloor(pending), self.implementation.canSet(bundle: pending) else {
                 logger.error("Pending bundle is not installable")
                 return false
             }

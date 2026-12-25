@@ -213,7 +213,7 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
-    public void belowMinimumCannotReplaceValidQueue() throws IOException {
+    public void rejectedStagingPreservesValidQueue() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         updater.builtinMinimum = true;
         updater.versionBuild = "1.0.0";
@@ -223,19 +223,28 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "2.1.0").getId()));
         assertFalse(updater.stagePendingReload(old));
         assertEquals("queued0001", updater.getNextBundle().getId());
-        assertFalse(updater.setNextBundle(old.getId()));
-        assertEquals("queued0001", updater.getNextBundle().getId());
     }
 
     @Test
-    public void manualActivationDiscardsOnlyRejectedQueueEntry() throws IOException {
+    public void queuedBelowMinimumNeverActivates() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
+        updater.builtinMinimum = true;
+        assertTrue(updater.setNextBundle(old.getId()));
+        assertFalse(updater.setQueuedBundle(updater.getNextBundle()));
+        assertTrue(updater.isUsingBuiltin());
+        assertEquals(old.getId(), updater.getNextBundle().getId());
+    }
+
+    @Test
+    public void manualActivationPreservesQueueOnFloorRejection() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
         BundleInfo newer = retainedBundle(updater, "queued0001", "2.1.0");
         assertTrue(updater.setNextBundle(old.getId()));
         updater.builtinMinimum = true;
         assertFalse(updater.set(old));
-        assertNull(updater.getNextBundle());
+        assertEquals(old.getId(), updater.getNextBundle().getId());
         assertTrue(updater.setNextBundle(newer.getId()));
         assertFalse(updater.set(old));
         assertFalse(updater.stagePendingReload(old));
@@ -293,12 +302,12 @@ public class HttpsOnlyBuiltinMinimumTest {
         var reset = CapacitorUpdaterPlugin.class.getDeclaredMethod("_reset", Boolean.class, Boolean.class);
         reset.setAccessible(true);
         assertEquals(false, reset.invoke(plugin, false, true));
-        assertNull(updater.getNextBundle());
+        assertEquals("retained01", updater.getNextBundle().getId());
         assertEquals(live.getId(), updater.getCurrentBundle().getId());
     }
 
     @Test
-    public void reloadDoesNotRestoreRejectedQueueEntry() throws IOException {
+    public void reloadRejectsWithoutClearingQueue() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
         assertTrue(updater.setNextBundle(old.getId()));
@@ -315,12 +324,12 @@ public class HttpsOnlyBuiltinMinimumTest {
         PluginCall call = mock(PluginCall.class);
         plugin.reload(call);
         verify(call).reject("Pending bundle is below the native version", "VERSION_BELOW_NATIVE");
-        assertNull(updater.getNextBundle());
+        assertEquals(old.getId(), updater.getNextBundle().getId());
         assertTrue(updater.isUsingBuiltin());
     }
 
     @Test
-    public void publicSetReportsBelowNativeAndClearsRejectedQueue() throws IOException {
+    public void publicSetReportsBelowNativeAndPreservesQueue() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         BundleInfo old = retainedBundle(updater, "retained01", "1.9.9");
         assertTrue(updater.setNextBundle(old.getId()));
@@ -331,7 +340,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         plugin.set(call);
 
         assertTrue(updater.isUsingBuiltin());
-        assertNull(updater.getNextBundle());
+        assertEquals(old.getId(), updater.getNextBundle().getId());
         verify(call).reject("Bundle version 1.9.9 is below native version 2.0.0 (builtinMinimum)", "VERSION_BELOW_NATIVE");
         verify(call, never()).resolve();
     }

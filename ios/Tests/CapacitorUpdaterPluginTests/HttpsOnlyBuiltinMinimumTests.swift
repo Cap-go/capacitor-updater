@@ -30,7 +30,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     // MARK: - builtinMinimum
 
-    func testStoredBundleBelowMinimumCannotBeQueuedStagedOrActivated() throws {
+    func testStoredBundleBelowMinimumCannotBeStagedOrActivated() throws {
         let updater = makeUpdater()
         let previous = updater.captureResetState()
         let id = String(UUID().uuidString.prefix(8)) + "02"
@@ -47,9 +47,10 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(updater.setNextBundle(next: id))
         updater.versionBuild = "2.0.0"
         updater.builtinMinimum = true
-        XCTAssertFalse(updater.setNextBundle(next: id))
+        XCTAssertTrue(updater.setNextBundle(next: id))
         XCTAssertFalse(updater.stagePendingReload(bundle: bundle))
         XCTAssertFalse(updater.set(id: id))
+        XCTAssertEqual(updater.captureResetState().nextBundleId, id)
         XCTAssertEqual(updater.captureResetState().currentBundlePath, previous.currentBundlePath)
     }
 

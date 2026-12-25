@@ -4670,7 +4670,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 final BundleInfo next = this.implementation.getNextBundle();
 
                 if (!this.isPreviewSessionStateActive() && next != null && !next.isErrorStatus() && !next.getId().equals(current.getId())) {
-                    if (this.implementation.discardNextBelowMinimum(next)) {
+                    if (!this.implementation.meetsBuiltinMinimum(next)) {
                         call.reject("Pending bundle is below the native version", "VERSION_BELOW_NATIVE");
                         return;
                     }
@@ -4696,9 +4696,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         call.resolve();
                         return;
                     }
-                    // Failed staging never changed the active path. Restoring would resurrect a rejected queue entry.
                     if (
-                        didApplyPendingBundle &&
                         !this.reloadSupersededByPageReplacement.get() &&
                         CapacitorUpdaterPlugin.shouldRestoreStateAfterPendingBundleReloadFailure(
                             CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get(),
@@ -4748,7 +4746,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         try {
             logger.info("Setting next active id " + id);
-            if (!this.implementation.setNextBundleOrThrowBelowNative(id, false)) {
+            if (this.implementation.builtinMinimum && this.implementation.isBundleOnDisk(id)) {
+                this.implementation.requireVersionNotBelowBuiltin(this.implementation.getBundleInfo(id).getVersionName());
+            }
+            if (!this.implementation.setNextBundle(id)) {
                 logger.error("Set next id failed. Bundle " + id + " does not exist.");
                 call.reject("Set next id failed. Bundle " + id + " does not exist.");
             } else {
@@ -6022,7 +6023,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("No pending bundle available to reset to");
                 return false;
             }
-            if (this.implementation.discardNextBelowMinimum(pending) || !this.implementation.canSet(pending)) {
+            if (!this.implementation.meetsBuiltinMinimum(pending) || !this.implementation.canSet(pending)) {
                 logger.error("Pending bundle is not installable");
                 return false;
             }
@@ -8038,9 +8039,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             final BundleInfo current = this.implementation.getCurrentBundle();
             final BundleInfo next = this.implementation.getNextBundle();
-            if (this.implementation.discardNextBelowMinimum(next)) {
-                return null;
-            }
             if (next == null || next.isErrorStatus() || next.getId().equals(current.getId()) || next.getId().equals(excludedBundleId)) {
                 return null;
             }

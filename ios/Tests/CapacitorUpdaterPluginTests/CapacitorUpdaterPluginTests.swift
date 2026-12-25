@@ -241,16 +241,6 @@ private final class SplashTimeoutCapgoUpdater: FreshDownloadCapgoUpdater {
         queuedBundle
     }
 
-    override func hasStoredDownloadedBundle(id: String) -> Bool {
-        storedBundleInfoOverrides[id] != nil || super.hasStoredDownloadedBundle(id: id)
-    }
-
-    override func clearNextBundleIfMatches(bundleId: String) -> Bool {
-        guard queuedBundle?.getId() == bundleId else { return false }
-        queuedBundle = nil
-        return true
-    }
-
     override func setNextBundle(next: String?) -> Bool {
         guard super.setNextBundle(next: next) else {
             return false
@@ -2070,6 +2060,18 @@ class CapacitorUpdaterTests: XCTestCase {
         return (plugin, updater)
     }
 
+    func testRestoredBelowFloorQueueCannotRunOnBackgroundInstall() throws {
+        let savedDelay = UserDefaults.standard.object(forKey: delayPreferencesKey)
+        defer { UserDefaults.standard.set(savedDelay, forKey: delayPreferencesKey) }
+        UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
+        let (plugin, updater) = try floorFixture()
+        let id = updater.getCurrentBundleId()
+        updater.restoreResetState(.init(currentBundlePath: "", fallbackBundleId: BundleInfo.ID_BUILTIN, nextBundleId: id))
+        XCTAssertFalse(plugin.installNextForTesting())
+        XCTAssertTrue(updater.isUsingBuiltin())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), id)
+    }
+
     func testPublicFloorRejectionsAndResetTargets() throws {
         let (plugin, updater) = try floorFixture()
         let id = updater.getCurrentBundleId()
@@ -2084,14 +2086,14 @@ class CapacitorUpdaterTests: XCTestCase {
             method(call)
             XCTAssertEqual(code, "VERSION_BELOW_NATIVE")
             XCTAssertTrue(updater.isUsingBuiltin())
+            XCTAssertEqual(updater.captureResetState().nextBundleId, id)
         }
-        XCTAssertNil(updater.captureResetState().nextBundleId)
         queue()
         var rejected = false
         plugin.reset(try XCTUnwrap(CAPPluginCall(callbackId: "pending", options: ["usePendingBundle": true],
             success: { _, _ in XCTFail("Expected pending reset rejection") }, error: { _ in rejected = true })))
         XCTAssertTrue(rejected)
-        XCTAssertNil(updater.captureResetState().nextBundleId)
+        XCTAssertEqual(updater.captureResetState().nextBundleId, id)
         var resolved = false
         plugin.reset(try XCTUnwrap(CAPPluginCall(callbackId: "fallback", options: ["toLastSuccessful": true],
             success: { _, _ in resolved = true }, error: { _ in XCTFail("Expected builtin reset") })))
@@ -3550,35 +3552,6 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(testPlugin.notifiedEventNames.contains("set"))
         // ...but keeps the bundle the app queued instead of clearing it.
         XCTAssertEqual(implementation.getNextBundle()?.getId(), BundleInfo.ID_BUILTIN)
-    }
-
-    func testDirectUpdateRollbackKeepsFloorRejectedQueueEmpty() throws {
-        let (plugin, updater) = try makeSplashTimeoutPlugin()
-        defer { plugin.onReload = nil; clearDelayStorage() }
-        let legacy = makeOnlyDownloadBundle(id: "legacy0001", version: "1.5.0")
-        updater.existingBundleValue = legacy
-        updater.storedBundleInfoOverrides[legacy.getId()] = legacy
-        XCTAssertTrue(updater.setNextBundle(next: legacy.getId()))
-        updater.versionBuild = "2.0.0"
-        updater.builtinMinimum = true
-        let previousId = updater.getCurrentBundle().getId()
-        let staged = try XCTUnwrap(updater.downloadedBundleValue)
-        var rejection: String?
-        let call = try XCTUnwrap(CAPPluginCall(callbackId: "floor", options: ["id": legacy.getId()],
-            success: { _, _ in XCTFail("Expected floor rejection") }, error: { rejection = $0?.code }))
-        plugin.onReload = {
-            plugin.set(call)
-            XCTAssertNil(updater.getNextBundle())
-            updater.storedBundleInfoOverrides[staged.getId()] = self.makeOnlyDownloadBundle(
-                id: staged.getId(), version: staged.getVersionName(), status: .ERROR
-            )
-        }
-
-        plugin.backgroundDownload()
-
-        XCTAssertEqual(rejection, "VERSION_BELOW_NATIVE")
-        XCTAssertEqual(updater.getCurrentBundle().getId(), previousId)
-        XCTAssertNil(updater.getNextBundle()?.getId())
     }
 
     func testDirectUpdateRollsBackBundleMarkedErrorDuringReload() throws {

@@ -3992,14 +3992,6 @@ import UIKit
         return false
     }
 
-    func discardNextBelowMinimum(_ bundle: BundleInfo) -> Bool {
-        guard !bundle.isBuiltin(), (try? self.requireVersionNotBelowBuiltin(bundle.getVersionName())) == nil else {
-            return false
-        }
-        self.clearNextBundleIfMatches(bundleId: bundle.getId())
-        return true
-    }
-
     public func set(id: String) -> Bool {
         let newBundle: BundleInfo = self.getBundleInfo(id: id)
         if newBundle.isBuiltin() {
@@ -4007,7 +3999,7 @@ import UIKit
             return true
         }
         if bundleExists(id: id) {
-            guard !self.discardNextBelowMinimum(newBundle) else { return false }
+            guard (try? self.requireVersionNotBelowBuiltin(newBundle.getVersionName())) != nil else { return false }
             let currentBundleName = self.getCurrentBundle().getVersionName()
             guard let bundleDir = try? self.getBundleDirectory(id: id) else {
                 self.setBundleStatus(id: id, status: BundleStatus.ERROR)
@@ -4025,7 +4017,7 @@ import UIKit
     }
 
     func stagePendingReload(bundle: BundleInfo) -> Bool {
-        guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()), !self.discardNextBelowMinimum(bundle) else {
+        guard !bundle.isBuiltin(), bundleExists(id: bundle.getId()), (try? self.requireVersionNotBelowBuiltin(bundle.getVersionName())) != nil else {
             return false
         }
         guard let bundleDir = try? self.getBundleDirectory(id: bundle.getId()) else {
@@ -5091,11 +5083,8 @@ import UIKit
             return false
         }
         let newBundle: BundleInfo = self.getBundleInfo(id: nextId)
-        if !newBundle.isBuiltin() {
-            guard self.bundleExists(id: nextId),
-                  (try? self.requireVersionNotBelowBuiltin(newBundle.getVersionName())) != nil else {
-                return false
-            }
+        if !newBundle.isBuiltin() && !self.bundleExists(id: nextId) {
+            return false
         }
         nextBundleLock.lock()
         UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
