@@ -87,7 +87,7 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final String REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID = "capgo_rejected_below_floor_next_bundle_id";
-    private static final Object nextBundleLock = new Object();
+    static final Object nextBundleLock = new Object();
 
     private final ThreadLocal<Boolean> trackingClearedNextBundle = new ThreadLocal<>();
     private final ThreadLocal<String> trackedClearedNextBundleId = new ThreadLocal<>();
@@ -8090,10 +8090,10 @@ public class CapgoUpdater {
     }
 
     /**
-     * Restores, preserves, or clears the pre-preview {@code next} bundle atomically under {@code nextBundleLock}.
-     * Preserves any different bundle currently queued, never revives a bundle cleared by {@code reload()} for
-     * {@code VERSION_BELOW_NATIVE}, clears an unchanged ineligible or below-floor snapshot, and restores an
-     * eligible snapshot when the slot was emptied for another reason (such as {@code reset()} or shake menu).
+     * Restores or clears the pre-preview {@code next} bundle atomically under {@code nextBundleLock}.
+     * Discards preview-owned selections by returning the slot to the eligible pre-preview snapshot (or empty
+     * when there was none), never revives a bundle cleared by {@code reload()} for {@code VERSION_BELOW_NATIVE},
+     * and clears an ineligible or below-floor snapshot.
      */
     boolean restoreNextBundleSnapshot(final String previousNextBundleId) {
         final String normalizedSnapshot = previousNextBundleId == null || previousNextBundleId.isEmpty() ? null : previousNextBundleId;
@@ -8105,50 +8105,17 @@ public class CapgoUpdater {
                 final String rawRejected = this.prefs != null ? this.prefs.getString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, null) : null;
                 final String rejectedNextId = rawRejected == null || rawRejected.isEmpty() ? null : rawRejected;
 
-                if (currentNextId != null && !currentNextId.equals(normalizedSnapshot)) {
-                    this.clearRejectedBelowFloorMarkerLocked();
-                    return true;
-                }
-                if (normalizedSnapshot == null) {
-                    this.clearRejectedBelowFloorMarkerLocked();
-                    return true;
-                }
-                if (currentNextId == null && normalizedSnapshot.equals(rejectedNextId)) {
-                    this.clearRejectedBelowFloorMarkerLocked();
-                    return true;
-                }
-
-                final boolean eligible = this.isNextBundleEligibleLocked(normalizedSnapshot);
-                if (currentNextId != null) {
-                    if (eligible) {
-                        this.clearRejectedBelowFloorMarkerLocked();
-                        return true;
-                    }
+                final String targetNextId;
+                if (normalizedSnapshot == null || normalizedSnapshot.equals(rejectedNextId)) {
+                    targetNextId = null;
+                } else if (this.isNextBundleEligibleLocked(normalizedSnapshot)) {
+                    targetNextId = normalizedSnapshot;
+                } else {
                     logger.warn("Clearing ineligible or below-floor pre-preview next bundle: " + normalizedSnapshot);
-                    final SharedPreferences.Editor prefsEditor = this.editPrefs();
-                    if (prefsEditor == null) {
-                        return false;
-                    }
-                    prefsEditor.remove(NEXT_VERSION);
-                    prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
-                    if (!prefsEditor.commit()) {
-                        logger.error("Failed to clear ineligible pre-preview next bundle: " + normalizedSnapshot);
-                        final SharedPreferences.Editor rollbackEditor = this.editPrefs();
-                        if (rollbackEditor != null) {
-                            rollbackEditor.putString(NEXT_VERSION, currentNextId);
-                            if (rejectedNextId != null) {
-                                rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, rejectedNextId);
-                            } else {
-                                rollbackEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
-                            }
-                            rollbackEditor.commit();
-                        }
-                        return false;
-                    }
-                    return true;
+                    targetNextId = null;
                 }
 
-                if (!eligible) {
+                if (Objects.equals(currentNextId, targetNextId)) {
                     this.clearRejectedBelowFloorMarkerLocked();
                     return true;
                 }
@@ -8156,13 +8123,21 @@ public class CapgoUpdater {
                 if (prefsEditor == null) {
                     return false;
                 }
-                prefsEditor.putString(NEXT_VERSION, normalizedSnapshot);
+                if (targetNextId == null) {
+                    prefsEditor.remove(NEXT_VERSION);
+                } else {
+                    prefsEditor.putString(NEXT_VERSION, targetNextId);
+                }
                 prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
                 if (!prefsEditor.commit()) {
-                    logger.error("Failed to restore pre-preview next bundle: " + normalizedSnapshot);
+                    logger.error("Failed to restore pre-preview next bundle target: " + targetNextId);
                     final SharedPreferences.Editor rollbackEditor = this.editPrefs();
                     if (rollbackEditor != null) {
-                        rollbackEditor.remove(NEXT_VERSION);
+                        if (currentNextId == null) {
+                            rollbackEditor.remove(NEXT_VERSION);
+                        } else {
+                            rollbackEditor.putString(NEXT_VERSION, currentNextId);
+                        }
                         if (rejectedNextId != null) {
                             rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, rejectedNextId);
                         } else {

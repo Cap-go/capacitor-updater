@@ -5903,10 +5903,10 @@ import UIKit
             && self.bundleExists(id: bundleId)
     }
 
-    /// Restores, preserves, or clears the pre-preview `next` bundle atomically under `nextBundleLock`.
-    /// Preserves any different bundle currently queued, never revives a bundle cleared by `reload()` for
-    /// `VERSION_BELOW_NATIVE`, clears an unchanged ineligible or below-floor snapshot, and restores an
-    /// eligible snapshot when the slot was emptied for another reason (such as `reset()` or shake menu).
+    /// Restores or clears the pre-preview `next` bundle atomically under `nextBundleLock`.
+    /// Discards preview-owned selections by returning the slot to the eligible pre-preview snapshot (or empty
+    /// when there was none), never revives a bundle cleared by `reload()` for `VERSION_BELOW_NATIVE`, and
+    /// clears an ineligible or below-floor snapshot.
     /// Returns true only when `NEXT_VERSION` was modified (cleared or restored).
     @discardableResult
     func restoreNextBundleSnapshot(previousNextBundleId: String?) -> Bool {
@@ -5920,37 +5920,27 @@ import UIKit
         let rawRejected = UserDefaults.standard.string(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
         let rejectedNextId = rawRejected.flatMap { $0.isEmpty ? nil : $0 }
 
-        if let currentNextId, currentNextId != normalizedSnapshot {
-            self.clearRejectedBelowFloorMarkerLocked()
-            return false
-        }
-        guard let normalizedSnapshot else {
-            self.clearRejectedBelowFloorMarkerLocked()
-            return false
-        }
-        if currentNextId == nil, normalizedSnapshot == rejectedNextId {
-            self.clearRejectedBelowFloorMarkerLocked()
-            return false
-        }
-
-        let eligible = self.isNextBundleEligibleLocked(bundleId: normalizedSnapshot)
-        if currentNextId != nil {
-            if eligible {
-                self.clearRejectedBelowFloorMarkerLocked()
-                return false
+        let targetNextId: String?
+        if let normalizedSnapshot, normalizedSnapshot != rejectedNextId {
+            if self.isNextBundleEligibleLocked(bundleId: normalizedSnapshot) {
+                targetNextId = normalizedSnapshot
+            } else {
+                logger?.warn("Clearing ineligible or below-floor pre-preview next bundle: \(normalizedSnapshot)")
+                targetNextId = nil
             }
-            logger?.warn("Clearing ineligible or below-floor pre-preview next bundle: \(normalizedSnapshot)")
-            UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
-            UserDefaults.standard.removeObject(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
-            UserDefaults.standard.synchronize()
-            return true
+        } else {
+            targetNextId = nil
         }
 
-        guard eligible else {
+        guard currentNextId != targetNextId else {
             self.clearRejectedBelowFloorMarkerLocked()
             return false
         }
-        UserDefaults.standard.set(normalizedSnapshot, forKey: self.NEXT_VERSION)
+        if let targetNextId {
+            UserDefaults.standard.set(targetNextId, forKey: self.NEXT_VERSION)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        }
         UserDefaults.standard.removeObject(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
         UserDefaults.standard.synchronize()
         return true

@@ -6049,11 +6049,22 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private void activatePreviewSessionStateLocked(final SharedPreferences.Editor targetEditor, final boolean ownsPendingFallback) {
         synchronized (this.previewFallbackLock) {
+            final boolean wasActive = Boolean.TRUE.equals(this.previewSessionEnabled);
             this.clearIncomingPreviewTransition();
             this.hidePreviewTransitionLoader("preview-session-started");
-            this.previewSessionEnabled = true;
-            this.previewSessionAlertPending = true;
-            this.implementation.previewSession = true;
+            synchronized (CapgoUpdater.nextBundleLock) {
+                if (!wasActive && targetEditor != null) {
+                    final String currentNextId = this.capturePreviewNextBundleId();
+                    if (currentNextId == null) {
+                        targetEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+                    } else {
+                        targetEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, currentNextId);
+                    }
+                }
+                this.previewSessionEnabled = true;
+                this.previewSessionAlertPending = true;
+                this.implementation.previewSession = true;
+            }
             this.shakeMenuEnabled = ShakeMenuFactory.isSupported();
             if (ownsPendingFallback) {
                 this.activePreviewFallbackEntries = Math.max(0, this.activePreviewFallbackEntries - 1);

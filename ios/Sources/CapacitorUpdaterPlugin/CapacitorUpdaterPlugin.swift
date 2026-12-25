@@ -7256,7 +7256,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Restores the saved live bundle and channel state if an installed app upgrades
     /// from a preview-enabled build to a stripped build while a preview session was active.
-    private func cleanupLegacySessionIfNeeded() {
+    func cleanupLegacySessionIfNeeded() {
         let defaults = UserDefaults.standard
         let sessionActiveKey = "CapacitorUpdater.previewSession"
         guard defaults.bool(forKey: sessionActiveKey) else {

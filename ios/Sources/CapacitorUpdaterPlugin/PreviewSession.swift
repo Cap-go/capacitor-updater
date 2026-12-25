@@ -442,9 +442,23 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
-    private func activatePreviewSessionState() {
+    func activatePreviewSessionState() {
+        self.nextBundleLock.lock()
+        defer { self.nextBundleLock.unlock() }
+        self.activatePreviewSessionStateLocked()
+    }
+
+    private func activatePreviewSessionStateLocked() {
+        let wasActive = self.previewSessionEnabled
         self.clearIncomingPreviewTransition()
         self.hidePreviewTransitionLoader(reason: "preview-session-started")
+        if !wasActive {
+            if let previousNextId = self.implementation.captureNextBundleId() {
+                UserDefaults.standard.set(previousNextId, forKey: self.previewPreviousNextBundleDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
+            }
+        }
         self.previewSessionEnabled = true
         self.previewSessionAlertPending = true
         self.implementation.previewSession = true
@@ -590,7 +604,7 @@ extension CapacitorUpdaterPlugin {
             let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
             if isCurrentGeneration {
                 self.updateCurrentPreviewSessionMetadata(from: preview)
-                self.activatePreviewSessionState()
+                self.activatePreviewSessionStateLocked()
                 _ = self.recordPreviewBundle(bundle)
                 self.notifyBundleSet(bundle)
             }
@@ -654,7 +668,7 @@ extension CapacitorUpdaterPlugin {
         let isCurrentGeneration = self.activeBundleGeneration == stagedActiveGeneration
         if isCurrentGeneration {
             self.updateCurrentPreviewSessionMetadata(from: preview)
-            self.activatePreviewSessionState()
+            self.activatePreviewSessionStateLocked()
             _ = self.recordPreviewBundle(bundle)
             self.notifyBundleSet(bundle)
         }

@@ -771,6 +771,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
         BundleInfo validA = retainedBundle(updater, "valid00001", "2.2.0");
         BundleInfo validB = retainedBundle(updater, "valid00002", "2.3.0");
+        BundleInfo validC = retainedBundle(updater, "valid00003", "2.4.0");
 
         CapacitorUpdaterPlugin plugin = previewPluginSpy(updater);
 
@@ -778,13 +779,15 @@ public class HttpsOnlyBuiltinMinimumTest {
         beginPreview.setAccessible(true);
         Method preparePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("preparePreviewFallbackIfNeeded");
         preparePreview.setAccessible(true);
+        Method activatePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("activatePreviewSessionState");
+        activatePreview.setAccessible(true);
         Method clearDisabled = CapacitorUpdaterPlugin.class.getDeclaredMethod("clearPreviewSessionBecauseDisabled");
         clearDisabled.setAccessible(true);
         Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
         endPreview.setAccessible(true);
 
         // (A) Startup race: preview snapshots below-floor bundle before previewSessionEnabled turns true,
-        // reload() rejects with VERSION_BELOW_NATIVE and clears NEXT_VERSION, then preview exit runs.
+        // reload() rejects with VERSION_BELOW_NATIVE and clears NEXT_VERSION, then preview activates and exits.
         assertTrue(updater.setNextBundle(retained.getId()));
         SharedPreferences.Editor editor = updater.prefs.edit();
         assertEquals(1, beginPreview.invoke(plugin, editor));
@@ -799,8 +802,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         );
         assertNull(updater.getNextBundle());
 
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
+        activatePreview.invoke(plugin);
         // Persisted rejection marker keeps the bundle cleared even if builtinMinimum is later disabled.
         updater.builtinMinimum = false;
         try {
@@ -810,47 +812,54 @@ public class HttpsOnlyBuiltinMinimumTest {
         }
         assertNull("Preview exit must not revive a below-floor bundle cleared by reload()", updater.getNextBundle());
 
+        // Narrow race: activation captured retained just before ensureNextBundleClearedIfMatches persisted the marker.
+        assertTrue(updater.setNextBundle(retained.getId()));
+        assertTrue(updater.ensureNextBundleClearedIfMatches(retained.getId()));
+        updater.builtinMinimum = false;
+        try {
+            assertTrue(updater.restoreNextBundleSnapshot(retained.getId()));
+        } finally {
+            updater.builtinMinimum = true;
+        }
+        assertNull("Persisted rejection marker must block revival even with builtinMinimum disabled", updater.getNextBundle());
+
         PluginCall subsequentReload = mock(PluginCall.class);
         plugin.reload(subsequentReload);
         verify(subsequentReload).resolve();
 
-        // (B) next(validB) during preview must not be overwritten by pre-preview validA.
+        // (B) Pre-activation live next(validB) before activation is preserved across preview exit.
         assertTrue(updater.setNextBundle(validA.getId()));
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
         PluginCall nextBCall = mock(PluginCall.class);
         when(nextBCall.getString("id")).thenReturn(validB.getId());
         plugin.next(nextBCall);
         verify(nextBCall).resolve(any(JSObject.class));
+        activatePreview.invoke(plugin);
         endPreview.invoke(plugin, false);
         assertEquals(validB.getId(), updater.getNextBundle().getId());
 
-        // (C) next(validB) during preview must not be wiped when pre-preview snapshot was empty.
+        // (C) Pre-activation live next(validB) from an empty pre-preview snapshot is preserved across preview exit.
         updater.setNextBundle(null);
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
         PluginCall nextBFromEmptyCall = mock(PluginCall.class);
         when(nextBFromEmptyCall.getString("id")).thenReturn(validB.getId());
         plugin.next(nextBFromEmptyCall);
         verify(nextBFromEmptyCall).resolve(any(JSObject.class));
+        activatePreview.invoke(plugin);
         endPreview.invoke(plugin, false);
         assertEquals(validB.getId(), updater.getNextBundle().getId());
 
         // (D) Below-floor snapshot with no intervening reload() must not remain queued after preview exit.
         assertTrue(updater.setNextBundle(retained.getId()));
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
+        activatePreview.invoke(plugin);
         endPreview.invoke(plugin, false);
         assertNull("Preview exit must not keep a below-floor snapshot queued", updater.getNextBundle());
 
         // (E) Unchanged compatible snapshot validA stays queued after preview exit.
         assertTrue(updater.setNextBundle(validA.getId()));
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
+        activatePreview.invoke(plugin);
         endPreview.invoke(plugin, false);
         assertEquals(validA.getId(), updater.getNextBundle().getId());
 
@@ -858,26 +867,28 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertTrue(updater.setNextBundle(validA.getId()));
         assertTrue(updater.saveBundleInfo(validA.getId(), validA.setStatus(BundleStatus.ERROR)));
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
+        activatePreview.invoke(plugin);
         endPreview.invoke(plugin, false);
         assertNull("Preview exit must clear an unchanged pre-preview ERROR bundle", updater.getNextBundle());
 
-        // (G) Absent legacy snapshot must not clear a non-empty queue.
+        // (G) Absent snapshot clears a preview-queued bundle (matching main and legacy cleanup semantics).
         assertTrue(updater.saveBundleInfo(validA.getId(), validA.setStatus(BundleStatus.SUCCESS)));
         assertTrue(updater.setNextBundle(validB.getId()));
         assertTrue(updater.restoreNextBundleSnapshot(null));
-        assertEquals("Absent legacy snapshot must not clear a non-empty queue", validB.getId(), updater.getNextBundle().getId());
+        assertNull("Absent snapshot must clear a preview-queued bundle", updater.getNextBundle());
 
-        // (H) Replacement queued through another CapgoUpdater instance sharing prefs is preserved on exit.
+        // (H) Pre-activation cross-instance setNextBundle(validB) is preserved, while post-activation validC is discarded.
         assertTrue(updater.setNextBundle(validA.getId()));
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
         CapgoUpdater secondInstance = activationUpdater();
         secondInstance.prefs = updater.prefs;
         secondInstance.documentsDir = updater.documentsDir;
         assertTrue(secondInstance.setNextBundle(validB.getId()));
+        activatePreview.invoke(plugin);
+        PluginCall previewNextCCall = mock(PluginCall.class);
+        when(previewNextCCall.getString("id")).thenReturn(validC.getId());
+        plugin.next(previewNextCCall);
+        verify(previewNextCCall).resolve(any(JSObject.class));
         endPreview.invoke(plugin, false);
         assertEquals(validB.getId(), updater.getNextBundle().getId());
     }
@@ -893,14 +904,15 @@ public class HttpsOnlyBuiltinMinimumTest {
         CapacitorUpdaterPlugin plugin = previewPluginSpy(updater);
         Method preparePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("preparePreviewFallbackIfNeeded");
         preparePreview.setAccessible(true);
+        Method activatePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("activatePreviewSessionState");
+        activatePreview.setAccessible(true);
         Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
         endPreview.setAccessible(true);
 
         // (1) reset() during preview clears the queue; exit restores validA.
         assertTrue(updater.setNextBundle(validA.getId()));
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
+        activatePreview.invoke(plugin);
         PluginCall resetCall = mock(PluginCall.class);
         when(resetCall.getBoolean("toLastSuccessful", false)).thenReturn(false);
         when(resetCall.getBoolean("usePendingBundle", false)).thenReturn(false);
@@ -914,8 +926,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         // (2) Shake-menu channel switch queues validB over validA and clears it once applied; exit restores validA.
         assertTrue(updater.setNextBundle(validA.getId()));
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
+        activatePreview.invoke(plugin);
         assertTrue(updater.setNextBundle(validB.getId()));
         assertTrue(plugin.applyBundleFromShakeMenu(validB));
         assertNull(updater.getNextBundle());
@@ -926,8 +937,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         // (3) Below-floor bundle emptied by reset() during preview must not be restored on exit.
         assertTrue(updater.setNextBundle(retained.getId()));
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
+        activatePreview.invoke(plugin);
         PluginCall resetBelowFloorCall = mock(PluginCall.class);
         when(resetBelowFloorCall.getBoolean("toLastSuccessful", false)).thenReturn(false);
         when(resetBelowFloorCall.getBoolean("usePendingBundle", false)).thenReturn(false);
@@ -942,8 +952,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertTrue(updater.setNextBundle(BundleInfo.ID_BUILTIN));
         assertEquals(BundleInfo.ID_BUILTIN, updater.getNextBundle().getId());
         assertEquals(true, preparePreview.invoke(plugin));
-        plugin.previewSessionEnabled = true;
-        updater.previewSession = true;
+        activatePreview.invoke(plugin);
         PluginCall resetBuiltinCall = mock(PluginCall.class);
         when(resetBuiltinCall.getBoolean("toLastSuccessful", false)).thenReturn(false);
         when(resetBuiltinCall.getBoolean("usePendingBundle", false)).thenReturn(false);
@@ -953,6 +962,81 @@ public class HttpsOnlyBuiltinMinimumTest {
         endPreview.invoke(plugin, false);
         assertNotNull("Preview exit must restore builtin after reset()", updater.getNextBundle());
         assertEquals(BundleInfo.ID_BUILTIN, updater.getNextBundle().getId());
+    }
+
+    /** Preview-queued bundles are discarded on exit while live changes before activation are preserved. */
+    @Test
+    public void previewExitDiscardsPreviewQueuedBundleAndPreservesPreActivationLiveChanges() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo validA = retainedBundle(updater, "valid00001", "2.2.0");
+        BundleInfo validB = retainedBundle(updater, "valid00002", "2.3.0");
+        BundleInfo validC = retainedBundle(updater, "valid00003", "2.4.0");
+
+        CapacitorUpdaterPlugin plugin = previewPluginSpy(updater);
+        Method preparePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("preparePreviewFallbackIfNeeded");
+        preparePreview.setAccessible(true);
+        Method activatePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("activatePreviewSessionState");
+        activatePreview.setAccessible(true);
+        Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
+        endPreview.setAccessible(true);
+
+        // Probe 1 (Finding 1, A saved): preview next(B) is discarded on exit and live reload activates A.
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        PluginCall previewNextB = mock(PluginCall.class);
+        when(previewNextB.getString("id")).thenReturn(validB.getId());
+        plugin.next(previewNextB);
+        verify(previewNextB).resolve(any(JSObject.class));
+        endPreview.invoke(plugin, false);
+        assertNotNull("Preview exit must restore validA over preview-queued validB", updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+        PluginCall liveReloadA = mock(PluginCall.class);
+        plugin.reload(liveReloadA);
+        verify(liveReloadA).resolve();
+        assertEquals(validA.getId(), updater.getCurrentBundle().getId());
+
+        // Probe 2 (Finding 1, empty saved): preview next(B) is cleared on exit and live reload stays builtin.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        updater.setNextBundle(null);
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        PluginCall previewNextBEmpty = mock(PluginCall.class);
+        when(previewNextBEmpty.getString("id")).thenReturn(validB.getId());
+        plugin.next(previewNextBEmpty);
+        verify(previewNextBEmpty).resolve(any(JSObject.class));
+        endPreview.invoke(plugin, false);
+        assertNull("Preview exit must clear preview-queued validB when pre-preview queue was empty", updater.getNextBundle());
+        PluginCall liveReloadBuiltin = mock(PluginCall.class);
+        plugin.reload(liveReloadBuiltin);
+        verify(liveReloadBuiltin).resolve();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+
+        // Probe 3 (live next() before activation): preserved even after preview queues validC.
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        assertTrue(updater.setNextBundle(validB.getId()));
+        activatePreview.invoke(plugin);
+        PluginCall previewNextC = mock(PluginCall.class);
+        when(previewNextC.getString("id")).thenReturn(validC.getId());
+        plugin.next(previewNextC);
+        verify(previewNextC).resolve(any(JSObject.class));
+        endPreview.invoke(plugin, false);
+        assertNotNull(updater.getNextBundle());
+        assertEquals(validB.getId(), updater.getNextBundle().getId());
+
+        // Probe 4 (switching previews while already active): second activation must not adopt preview-queued validB.
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        PluginCall previewSwitchNextB = mock(PluginCall.class);
+        when(previewSwitchNextB.getString("id")).thenReturn(validB.getId());
+        plugin.next(previewSwitchNextB);
+        verify(previewSwitchNextB).resolve(any(JSObject.class));
+        activatePreview.invoke(plugin);
+        endPreview.invoke(plugin, false);
+        assertNotNull(updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
     }
 
     /** Manual set reports an incompatible existing bundle without reloading or mutating state. */
