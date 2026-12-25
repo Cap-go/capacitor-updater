@@ -127,7 +127,7 @@ echo stale > "$ROOT_DIR/reports/junit.xml"
         reset = smoke[smoke.index('# Fixed-path collectors'):smoke.index('SKIP_BUILD=')]
         start = smoke.index('# On hosted smoke runs')
         setup = smoke[start:smoke.index('\ndone', start) + len('\ndone')]
-        for mode, expected in [('0', ['install', 'bootstrap']), ('1', ['bootstrap', 'driver', 'install'])]:
+        for mode, expected in [('0', ['install', 'bootstrap']), ('1', ['bootstrap', 'driver', 'install', 'launch'])]:
             previous = set(self.results.glob('attempt-1.*'))
             result = self.run_shell(FLOW_FIXTURE + """
 ROOT_DIR=/fake
@@ -138,6 +138,7 @@ SCENARIO_ID=manual-zip
 FLOW_PATH=fake-flow
 MAESTRO_TEST_RETRIES=1
 CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER=$TEST_END
+CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1
 mkdir -p "$RESULTS_DIR/artifacts/App.app" "$CAPGO_MAESTRO_SMOKE_DRIVER_DIR"
 echo stale > "$RESULTS_DIR/junit.xml"
 touch "$RESULTS_DIR/runner-metadata.txt"
@@ -147,6 +148,28 @@ install_example_app() { test -d "$RESULTS_DIR/artifacts/App.app" && echo install
 await_ios_bootstrap_driver() { echo bootstrap; }
 run_ios_driver_startup() { test -d "$CAPGO_MAESTRO_SMOKE_DRIVER_DIR" && echo driver; }
 run_with_timeout() {
+  if [[ "$2" == bash ]]; then
+    [[ "$5" == smoke-launch && "$6" == fake-device && "$7" == fake-app ]] || exit 10
+    mkdir -p "$RESULTS_DIR/tools"
+    touch "$RESULTS_DIR/Info.plist"
+    cat > "$RESULTS_DIR/tools/xcrun" <<'STUB'
+#!/bin/sh
+case "$*" in
+  'simctl get_app_container fake-device fake-app app') echo "$RESULTS_DIR" ;;
+  'simctl launch fake-device fake-app -isE2E true') echo launch ;;
+  *) exit 13 ;;
+esac
+STUB
+    chmod +x "$RESULTS_DIR/tools/xcrun"
+    shift
+    PATH="$RESULTS_DIR/tools:$PATH" "$@"
+    return
+  fi
+  if [[ "$TEST_END" == 1 ]]; then
+    [[ "$*" =~ PRELAUNCH_MS=[1-9][0-9]{12} ]] || exit 11
+  else
+    [[ "$*" == *" PRELAUNCH_MS=0 "* ]] || exit 12
+  fi
   while (( $# )); do
     case "$1" in
       --output) echo current > "$2" ;;

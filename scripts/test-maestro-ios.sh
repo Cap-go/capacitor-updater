@@ -414,6 +414,26 @@ fi
 
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
+  # On a fresh hosted install, overlap WebView startup with the Maestro JVM.
+  # Keep the launch inside the flow budget and never repeat an accepted launch.
+  launch_ms=0
+  flow_seconds=$MAESTRO_TIMEOUT_SECONDS
+  if [[ "$attempt" == 1 && "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == 1 &&
+        "${CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL:-0}" == 1 ]]; then
+    launch_start=$SECONDS
+    launch_ms=$(python3 -c 'import time; print(time.time_ns() // 1000000)')
+    launch_limit=90
+    if (( flow_seconds < launch_limit )); then launch_limit=$flow_seconds; fi
+    run_with_timeout "$launch_limit" bash -ec '
+      until app=$(xcrun simctl get_app_container "$1" "$2" app 2>/dev/null) &&
+        [[ -n "$app" && -f "$app/Info.plist" ]]; do
+        sleep 0.5
+      done
+      exec xcrun simctl launch "$1" "$2" -isE2E true
+    ' smoke-launch "$SIMULATOR_ID" "$APP_ID"
+    flow_seconds=$((flow_seconds - (SECONDS - launch_start)))
+    (( flow_seconds > 0 )) || exit 124
+  fi
   # Keep debug and artifact directories separate from staged app and driver inputs.
   attempt_dir="$(mktemp -d "$RESULTS_DIR/attempt-${attempt}.XXXXXX")"
   echo "Maestro smoke results: $attempt_dir"
@@ -422,13 +442,13 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
   echo "Running iOS Maestro smoke flow (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
 
   set +e
-  run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" "${IOS_MAESTRO_ENV[@]}" maestro test \
+  run_with_timeout "$flow_seconds" "${IOS_MAESTRO_ENV[@]}" maestro test \
     --config "$MAESTRO_WORKSPACE_CONFIG" \
     -p ios \
     --device "$SIMULATOR_ID" \
     --no-reinstall-driver \
     -e "HOST_SERVER_URL=$HOST_SERVER_URL" -e "SCENARIO_ID=$SCENARIO_ID" \
-    "$FLOW_PATH" \
+    -e "PRELAUNCH_MS=$launch_ms" "$FLOW_PATH" \
     --format junit \
     --output "$RESULTS_DIR/junit.xml" \
     --debug-output "$attempt_dir/debug" \
@@ -443,14 +463,14 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
   fi
 
   if [[ $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
-    echo "Maestro flow passed but CLI teardown exceeded ${MAESTRO_TIMEOUT_SECONDS}s; resetting iOS driver." >&2
+    echo "Maestro flow passed but CLI teardown exceeded ${flow_seconds}s; resetting iOS driver." >&2
     reset_ios_maestro_driver
     rm -f "$output_file"
     break
   fi
 
   if [[ $status -eq 124 ]]; then
-    echo "Maestro test timed out after ${MAESTRO_TIMEOUT_SECONDS} seconds." >&2
+    echo "Maestro test timed out after ${flow_seconds} seconds." >&2
   fi
 
   if (( attempt < MAESTRO_TEST_RETRIES )) && { [[ $status -eq 124 ]] || grep -Eq "$FLOW_RETRY_PATTERN" "$output_file"; }; then
