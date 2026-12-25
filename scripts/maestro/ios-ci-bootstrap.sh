@@ -38,6 +38,8 @@ source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 # health services from competing with XCTest. Post-boot launchctl calls were
 # themselves starved. These exclusions apply only to this simulator boot.
 TRIMMED_SIMULATOR_DAEMONS=(
+  # Widget timeline refreshes compete with app registration on first boot.
+  com.apple.chronod
   com.apple.healthd
   com.apple.healthappd
   com.apple.healthrecordsd

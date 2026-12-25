@@ -900,6 +900,9 @@ run_edge_case_once edge-direct-network-drop
             except ProcessLookupError:
                 pass
 
+    def test_hosted_boot_defers_write_after_marginal_ui_response(self):
+        self.run_bootstrap(prewarm=False, trim=True, boot_state='marginal-ui')
+
     def test_hosted_boot_requires_consecutive_responsive_samples(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='second-slow')
 
@@ -938,6 +941,12 @@ case "$BOOT_STATE:$2" in
   slow-pair:ui|slow-pair:spawn)
     if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 2 ]; then sleep 1.6; fi
     if [ "$2" = ui ]; then echo light; fi ;;
+  marginal-ui:ui)
+    if [ ! -f "$HOME/sampled" ]; then
+      touch "$HOME/sampled"
+      sleep 1.7
+    fi
+    echo light ;;
   second-slow:ui)
     if [ "$(grep -c '^simctl ui ' "$HOME/calls")" = 2 ]; then sleep 3.1; fi
     echo light ;;
@@ -1081,7 +1090,7 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             expected = [probe, read] * samples
             if boot_state == 'slow-spawn':
                 expected = [probe, read] + expected
-            if boot_state in ('slow-ui', 'stalled-ui'):
+            if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui'):
                 expected = [probe] + expected
             if boot_state == 'slow-pair':
                 expected = [probe, read] * 4
@@ -1095,14 +1104,14 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertLess(calls.index('simctl bootstatus'), calls.index(preferences))
             self.assertLess(calls.index(probe), calls.index(preferences))
             self.assertLess(calls.index(preferences), calls.index(read))
-            if boot_state in ('slow-ui', 'stalled-ui'):
+            if boot_state in ('slow-ui', 'stalled-ui', 'marginal-ui'):
                 self.assertEqual(calls[:calls.index(preferences)].count(probe), 2)
         self.assertEqual((self.root / 'diagnostic-stage').read_text().strip(), 'maestro install')
         if trim:
             boot, ready = [line for line in calls.splitlines() if line.startswith('simctl boot')]
             self.assertTrue(boot.startswith(f'simctl boot {simulator} '))
             expected_jobs = (
-                'healthd', 'healthappd', 'healthrecordsd', 'fitnessintelligenced', 'fitnesscoachingd',
+                'chronod', 'healthd', 'healthappd', 'healthrecordsd', 'fitnessintelligenced', 'fitnesscoachingd',
                 'finhealthd', 'photoanalysisd', 'mediaanalysisd', 'suggestd',
                 'spotlightknowledged', 'spotlightknowledged.updater', 'knowledgeconstructiond',
                 'siriknowledged', 'searchd', 'corespotlightd', 'parsecd', 'tipsd', 'icloudmailagent',

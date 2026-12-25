@@ -36,18 +36,28 @@ def enable_reduce_motion(device):
         sys.exit("[bootstrap] Reduce Motion write timed out")
 
 
+def responsive_appearance(device):
+    appearance = sample("ui", device, "appearance")
+    if appearance is None:
+        return False
+    if appearance not in ("light", "dark"):
+        sys.exit(f"[bootstrap] invalid UI appearance: {appearance!r}")
+    return True
+
+
 def wait_for_ui(device):
     required = 2 if os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0" else 1
     configured = False
     responsive = 0
     while responsive < required:
         started = time.monotonic()
-        appearance = sample("ui", device, "appearance")
-        if appearance is None:
+        if not responsive_appearance(device):
             responsive = 0
             continue
-        if appearance not in ("light", "dark"):
-            sys.exit(f"[bootstrap] invalid UI appearance: {appearance!r}")
+        # Reserve at least half the hosted round for the one-shot write.
+        # A UI reply just under the probe cap is still a busy simulator.
+        if not configured and required > 1 and time.monotonic() - started >= MAX_LATENCY / 2:
+            continue
         if not configured:
             # Write once, only after the UI responds. Never repeat a mutation.
             enable_reduce_motion(device)
