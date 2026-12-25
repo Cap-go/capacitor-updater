@@ -101,7 +101,7 @@
     "@capacitor/core": "^9.0.0",
     "@capacitor/docgen": "^0.3.1",
     "@capacitor/ios": "^9.0.0",
-    "@capgo/cli": "8.120.0",
+    "@capgo/cli": "8.132.3",
     "@ionic/eslint-config": "^0.5.0",
     "@typescript-eslint/eslint-plugin": "^8.70.0",
     "@typescript-eslint/parser": "^8.70.0",
