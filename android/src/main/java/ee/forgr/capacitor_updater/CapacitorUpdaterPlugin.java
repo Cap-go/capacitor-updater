@@ -7336,7 +7336,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private void restorePreviewPreviousNextBundle() {
         final String previousNextBundleId = this.prefs != null ? this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null) : null;
-        this.implementation.restoreNextBundleSnapshot(previousNextBundleId);
+        if (!this.implementation.restoreNextBundleSnapshot(previousNextBundleId)) {
+            logger.warn("Failed to commit pre-preview next bundle restoration");
+        }
     }
 
     private void ensureShakeMenuStarted() {

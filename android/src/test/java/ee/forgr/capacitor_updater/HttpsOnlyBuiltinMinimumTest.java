@@ -41,6 +41,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import okhttp3.Interceptor;
 import okhttp3.Protocol;
 import okhttp3.Request;
@@ -1128,6 +1129,194 @@ public class HttpsOnlyBuiltinMinimumTest {
         endPreview.invoke(plugin, false);
         assertNotNull("Overlapping start must preserve validB captured at activation", updater.getNextBundle());
         assertEquals(validB.getId(), updater.getNextBundle().getId());
+    }
+
+    private SharedPreferences failNextVersionCommitOnce(
+        final StatsCapturingUpdater updater,
+        final CapacitorUpdaterPlugin plugin,
+        final SharedPreferences realPrefs,
+        final boolean updateMemoryOnFailure,
+        final int[] failedCommits
+    ) throws Exception {
+        SharedPreferences prefsSpy = spy(realPrefs);
+        Field prefsField = CapacitorUpdaterPlugin.class.getDeclaredField("prefs");
+        prefsField.setAccessible(true);
+        doAnswer((invocation) -> {
+            SharedPreferences.Editor realEditor = realPrefs.edit();
+            boolean[] touchesNextVersion = { false };
+            return new SharedPreferences.Editor() {
+                @Override
+                public SharedPreferences.Editor putString(String key, String value) {
+                    if ("nextVersion".equals(key)) {
+                        touchesNextVersion[0] = true;
+                    }
+                    realEditor.putString(key, value);
+                    return this;
+                }
+
+                @Override
+                public SharedPreferences.Editor putStringSet(String key, Set<String> values) {
+                    realEditor.putStringSet(key, values);
+                    return this;
+                }
+
+                @Override
+                public SharedPreferences.Editor putInt(String key, int value) {
+                    realEditor.putInt(key, value);
+                    return this;
+                }
+
+                @Override
+                public SharedPreferences.Editor putLong(String key, long value) {
+                    realEditor.putLong(key, value);
+                    return this;
+                }
+
+                @Override
+                public SharedPreferences.Editor putFloat(String key, float value) {
+                    realEditor.putFloat(key, value);
+                    return this;
+                }
+
+                @Override
+                public SharedPreferences.Editor putBoolean(String key, boolean value) {
+                    realEditor.putBoolean(key, value);
+                    return this;
+                }
+
+                @Override
+                public SharedPreferences.Editor remove(String key) {
+                    if ("nextVersion".equals(key)) {
+                        touchesNextVersion[0] = true;
+                    }
+                    realEditor.remove(key);
+                    return this;
+                }
+
+                @Override
+                public SharedPreferences.Editor clear() {
+                    touchesNextVersion[0] = true;
+                    realEditor.clear();
+                    return this;
+                }
+
+                @Override
+                public boolean commit() {
+                    if (touchesNextVersion[0] && failedCommits[0] == 0) {
+                        failedCommits[0]++;
+                        if (updateMemoryOnFailure) {
+                            realEditor.apply();
+                        }
+                        return false;
+                    }
+                    return realEditor.commit();
+                }
+
+                @Override
+                public void apply() {
+                    realEditor.apply();
+                }
+            };
+        })
+            .when(prefsSpy)
+            .edit();
+        updater.prefs = prefsSpy;
+        prefsField.set(plugin, prefsSpy);
+        return prefsSpy;
+    }
+
+    /** Failing to commit pre-preview queue restore must never roll back to or install a preview-queued bundle. */
+    @Test
+    public void previewExitCommitFailureDoesNotLetPreviewQueuedBundleGoLive() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo validA = retainedBundle(updater, "valid00001", "2.2.0");
+        BundleInfo validB = retainedBundle(updater, "valid00002", "2.3.0");
+        SharedPreferences realPrefs = updater.prefs;
+        Field prefsField = CapacitorUpdaterPlugin.class.getDeclaredField("prefs");
+        prefsField.setAccessible(true);
+
+        CapacitorUpdaterPlugin plugin = previewPluginSpy(updater);
+        Method preparePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("preparePreviewFallbackIfNeeded");
+        preparePreview.setAccessible(true);
+        Method activatePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("activatePreviewSessionState");
+        activatePreview.setAccessible(true);
+        Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
+        endPreview.setAccessible(true);
+        Method clearDisabled = CapacitorUpdaterPlugin.class.getDeclaredMethod("clearPreviewSessionBecauseDisabled");
+        clearDisabled.setAccessible(true);
+
+        // Case 1: validA saved, preview queues validB, restore commit updates memory and returns false.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        PluginCall previewNext1 = mock(PluginCall.class);
+        when(previewNext1.getString("id")).thenReturn(validB.getId());
+        plugin.next(previewNext1);
+        verify(previewNext1).resolve(any(JSObject.class));
+        int[] failedCommits1 = { 0 };
+        failNextVersionCommitOnce(updater, plugin, realPrefs, true, failedCommits1);
+        try {
+            endPreview.invoke(plugin, false);
+        } finally {
+            updater.prefs = realPrefs;
+            prefsField.set(plugin, realPrefs);
+        }
+        assertEquals(1, failedCommits1[0]);
+        assertNotNull("Commit failure after memory update must keep validA, not roll back to validB", updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+        PluginCall liveReload1 = mock(PluginCall.class);
+        plugin.reload(liveReload1);
+        verify(liveReload1).resolve();
+        assertEquals(validA.getId(), updater.getCurrentBundle().getId());
+
+        // Case 2: empty queue saved, preview queues validB, restore commit updates memory and returns false.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        updater.setNextBundle(null);
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        PluginCall previewNext2 = mock(PluginCall.class);
+        when(previewNext2.getString("id")).thenReturn(validB.getId());
+        plugin.next(previewNext2);
+        verify(previewNext2).resolve(any(JSObject.class));
+        int[] failedCommits2 = { 0 };
+        failNextVersionCommitOnce(updater, plugin, realPrefs, true, failedCommits2);
+        try {
+            clearDisabled.invoke(plugin);
+        } finally {
+            updater.prefs = realPrefs;
+            prefsField.set(plugin, realPrefs);
+        }
+        assertEquals(1, failedCommits2[0]);
+        assertNull("Commit failure after memory update must keep queue empty, not roll back to validB", updater.getNextBundle());
+        PluginCall liveReload2 = mock(PluginCall.class);
+        plugin.reload(liveReload2);
+        verify(liveReload2).resolve();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+
+        // Case 3: non-updating failing editor leaves validB in memory; fallback clear removes nextVersion.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        PluginCall previewNext3 = mock(PluginCall.class);
+        when(previewNext3.getString("id")).thenReturn(validB.getId());
+        plugin.next(previewNext3);
+        verify(previewNext3).resolve(any(JSObject.class));
+        int[] failedCommits3 = { 0 };
+        failNextVersionCommitOnce(updater, plugin, realPrefs, false, failedCommits3);
+        try {
+            endPreview.invoke(plugin, false);
+        } finally {
+            updater.prefs = realPrefs;
+            prefsField.set(plugin, realPrefs);
+        }
+        assertEquals(1, failedCommits3[0]);
+        assertNull("Non-updating commit failure must clear preview-queued validB", updater.getNextBundle());
+        PluginCall liveReload3 = mock(PluginCall.class);
+        plugin.reload(liveReload3);
+        verify(liveReload3).resolve();
+        assertTrue(updater.getCurrentBundle().isBuiltin());
     }
 
     /** Manual set reports an incompatible existing bundle without reloading or mutating state. */

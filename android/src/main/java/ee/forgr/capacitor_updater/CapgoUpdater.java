@@ -8131,19 +8131,15 @@ public class CapgoUpdater {
                 prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
                 if (!prefsEditor.commit()) {
                     logger.error("Failed to restore pre-preview next bundle target: " + targetNextId);
-                    final SharedPreferences.Editor rollbackEditor = this.editPrefs();
-                    if (rollbackEditor != null) {
-                        if (currentNextId == null) {
-                            rollbackEditor.remove(NEXT_VERSION);
-                        } else {
-                            rollbackEditor.putString(NEXT_VERSION, currentNextId);
+                    final String rawAfterFail = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
+                    final String afterFailNextId = rawAfterFail == null || rawAfterFail.isEmpty() ? null : rawAfterFail;
+                    if (!Objects.equals(afterFailNextId, targetNextId)) {
+                        final SharedPreferences.Editor clearEditor = this.editPrefs();
+                        if (clearEditor != null) {
+                            clearEditor.remove(NEXT_VERSION);
+                            clearEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                            clearEditor.commit();
                         }
-                        if (rejectedNextId != null) {
-                            rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, rejectedNextId);
-                        } else {
-                            rollbackEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
-                        }
-                        rollbackEditor.commit();
                     }
                     return false;
                 }
