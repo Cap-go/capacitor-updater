@@ -6239,7 +6239,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     let hasMismatchedManifestFingerprint: Bool
                     if let existing = nextImpl,
                        !existing.isErrorStatus(),
-                       !Self.shouldRetryDownloadForExistingBundle(
+                       !self.shouldRetryDownloadForExistingBundle(
                            existing,
                            latestVersionName: latestVersionName,
                            current: current

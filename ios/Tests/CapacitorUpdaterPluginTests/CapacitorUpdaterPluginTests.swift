@@ -6530,6 +6530,68 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
     }
 
+    func testBackgroundDownloadDoesNotReuseManifestBundlePublishedAfterSnapshot() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+        let manifestABundle = BundleInfo(id: "late-manifest-a", version: "9.4.1", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestBBundle = BundleInfo(id: "late-manifest-b", version: "9.4.1", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestA = [
+            ManifestEntry(file_name: "index.html", file_hash: "late-hash-a", download_url: "https://example.com/a/index.html")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "late-hash-b", download_url: "https://example.com/b/index.html")
+        ]
+        let latest = AppVersion()
+        latest.version = "9.4.1"
+        latest.url = "https://example.com/manifest-9.4.1"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestBundlesByFirstHash = [
+            "late-hash-a": manifestABundle,
+            "late-hash-b": manifestBBundle
+        ]
+
+        let testPlugin = ManifestReusePlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        // The snapshot sees no stored bundle and no flight. Manifest A then completes in full, fingerprint included,
+        // right before the lookup that selects the bundle to reuse, so only a live fingerprint read can reject it.
+        var snapshotLookups = 0
+        updater.onVersionLookup = { snapshotLookups += 1 }
+        var snapshotLookupsBeforePublish: Int?
+        var publishedBundleId: String?
+        updater.onStoredBundleLookup = { [weak updater, weak testPlugin] in
+            guard let updater, let testPlugin, snapshotLookupsBeforePublish == nil else {
+                return
+            }
+            snapshotLookupsBeforePublish = snapshotLookups
+            publishedBundleId = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/manifest-9.4.1",
+                version: "9.4.1",
+                sessionKey: "",
+                checksum: "",
+                manifestEntries: manifestA
+            ).getId()
+            updater.existingBundleValue = manifestABundle
+        }
+
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
+
+        XCTAssertEqual(snapshotLookupsBeforePublish, 1)
+        XCTAssertEqual(publishedBundleId, "late-manifest-a")
+        XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.lastSetNextBundleId, "late-manifest-b")
+    }
+
     func testBackgroundDownloadDoesNotReuseCompletedZipForManifestRequest() throws {
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
@@ -6895,6 +6957,8 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     var manifestBundlesByFirstHash: [String: BundleInfo] = [:]
     var onManifestDownload: (([ManifestEntry]) -> Void)?
     var onVersionLookup: (() -> Void)?
+    /// Runs before the single-bundle lookup, which an automatic check performs right after its download snapshot.
+    var onStoredBundleLookup: (() -> Void)?
     var zipDownloadBundles: [BundleInfo?] = []
     private var manifestCallCount = 0
 
@@ -6989,6 +7053,11 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
             return bundle
         }
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
+    }
+
+    override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
+        onStoredBundleLookup?()
+        return super.getBundleInfoByVersionName(version: version)
     }
 
     override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {
