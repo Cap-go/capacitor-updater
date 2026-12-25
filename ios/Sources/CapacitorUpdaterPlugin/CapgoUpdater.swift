@@ -5905,45 +5905,69 @@ import UIKit
 
     /// Restores or clears the pre-preview `next` bundle atomically under `nextBundleLock`.
     /// Discards preview-owned selections by returning the slot to the eligible pre-preview snapshot (or empty
-    /// when there was none), never revives a bundle cleared by `reload()` for `VERSION_BELOW_NATIVE`, and
-    /// clears an ineligible or below-floor snapshot.
+    /// when there was none), never revives a bundle cleared by `reload()` for `VERSION_BELOW_NATIVE`,
+    /// normalizes a restored non-current bundle back to `PENDING` for readiness protection, clears an
+    /// ineligible or below-floor snapshot, and emits `setNext` only when an eligible bundle changes the slot.
     /// Returns true only when `NEXT_VERSION` was modified (cleared or restored).
     @discardableResult
     func restoreNextBundleSnapshot(previousNextBundleId: String?) -> Bool {
         let normalizedSnapshot = previousNextBundleId.flatMap { $0.isEmpty ? nil : $0 }
-        deleteLock.lock()
-        defer { deleteLock.unlock() }
-        nextBundleLock.lock()
-        defer { nextBundleLock.unlock() }
-        let rawCurrent = UserDefaults.standard.string(forKey: self.NEXT_VERSION)
-        let currentNextId = rawCurrent.flatMap { $0.isEmpty ? nil : $0 }
-        let rawRejected = UserDefaults.standard.string(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
-        let rejectedNextId = rawRejected.flatMap { $0.isEmpty ? nil : $0 }
+        let outcome: (changed: Bool, notifiedBundle: BundleInfo?) = {
+            deleteLock.lock()
+            defer { deleteLock.unlock() }
+            nextBundleLock.lock()
+            defer { nextBundleLock.unlock() }
+            let rawCurrent = UserDefaults.standard.string(forKey: self.NEXT_VERSION)
+            let currentNextId = rawCurrent.flatMap { $0.isEmpty ? nil : $0 }
+            let rawRejected = UserDefaults.standard.string(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
+            let rejectedNextId = rawRejected.flatMap { $0.isEmpty ? nil : $0 }
 
-        let targetNextId: String?
-        if let normalizedSnapshot, normalizedSnapshot != rejectedNextId {
-            if self.isNextBundleEligibleLocked(bundleId: normalizedSnapshot) {
-                targetNextId = normalizedSnapshot
+            let targetNextId: String?
+            if let normalizedSnapshot, normalizedSnapshot != rejectedNextId {
+                if self.isNextBundleEligibleLocked(bundleId: normalizedSnapshot) {
+                    targetNextId = normalizedSnapshot
+                } else {
+                    logger?.warn("Clearing ineligible or below-floor pre-preview next bundle: \(normalizedSnapshot)")
+                    targetNextId = nil
+                }
             } else {
-                logger?.warn("Clearing ineligible or below-floor pre-preview next bundle: \(normalizedSnapshot)")
                 targetNextId = nil
             }
-        } else {
-            targetNextId = nil
-        }
 
-        guard currentNextId != targetNextId else {
-            self.clearRejectedBelowFloorMarkerLocked()
-            return false
+            let currentBundle = self.getCurrentBundle()
+            let isCurrentSuccess = targetNextId != nil
+                && targetNextId == currentBundle.getId()
+                && currentBundle.getStatus() == BundleStatus.SUCCESS.storedValue
+            if let targetNextId, targetNextId != BundleInfo.ID_BUILTIN, !isCurrentSuccess {
+                let targetInfo = self.getBundleInfo(id: targetNextId)
+                if !targetInfo.isUnknown() && targetInfo.getStatus() != BundleStatus.PENDING.storedValue {
+                    self.setBundleStatus(id: targetNextId, status: BundleStatus.PENDING)
+                }
+            }
+
+            guard currentNextId != targetNextId else {
+                self.clearRejectedBelowFloorMarkerLocked()
+                return (false, nil)
+            }
+            if let targetNextId {
+                UserDefaults.standard.set(targetNextId, forKey: self.NEXT_VERSION)
+            } else {
+                UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+            }
+            UserDefaults.standard.removeObject(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
+            UserDefaults.standard.synchronize()
+            let notifiedBundle: BundleInfo?
+            if let targetNextId, !isCurrentSuccess {
+                notifiedBundle = self.getBundleInfo(id: targetNextId)
+            } else {
+                notifiedBundle = nil
+            }
+            return (true, notifiedBundle)
+        }()
+        if let notifiedBundle = outcome.notifiedBundle {
+            self.notifyListeners("setNext", ["bundle": notifiedBundle.toJSON()])
         }
-        if let targetNextId {
-            UserDefaults.standard.set(targetNextId, forKey: self.NEXT_VERSION)
-        } else {
-            UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
-        }
-        UserDefaults.standard.removeObject(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
-        UserDefaults.standard.synchronize()
-        return true
+        return outcome.changed
     }
 
     /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).

@@ -5595,6 +5595,8 @@ public class CapgoUpdater {
             }
             final ResetState target = targetAvailable ? state : new ResetState("public", BundleInfo.ID_BUILTIN, state.nextBundleId);
             synchronized (nextBundleLock) {
+                final String rawRejected = this.prefs != null ? this.prefs.getString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, null) : null;
+                final String rejectedNextId = rawRejected == null || rawRejected.isEmpty() ? null : rawRejected;
                 final BundleInfo next = this.getNextBundle();
                 if (next != null) {
                     final String resolvedNextBundleId = next.getId();
@@ -5603,7 +5605,9 @@ public class CapgoUpdater {
                             ? state
                             : new ResetState(target.currentBundlePath, target.fallbackBundleId, resolvedNextBundleId);
                     this.restoreResetState(resolvedState);
-                } else if (fallbackNextBundleId != null && !fallbackNextBundleId.isEmpty()) {
+                } else if (
+                    fallbackNextBundleId != null && !fallbackNextBundleId.isEmpty() && !fallbackNextBundleId.equals(rejectedNextId)
+                ) {
                     if (BundleInfo.ID_BUILTIN.equals(fallbackNextBundleId)) {
                         final ResetState resolvedState =
                             target == state && Objects.equals(state.nextBundleId, fallbackNextBundleId)
@@ -8089,14 +8093,64 @@ public class CapgoUpdater {
         }
     }
 
+    private boolean commitNextBundleSnapshotLocked(
+        final String currentNextId,
+        final String targetNextId,
+        final boolean isCurrentSuccess,
+        final boolean needsPendingStatus,
+        final BundleInfo pendingBundle,
+        final BundleInfo[] bundleToNotifyOut
+    ) {
+        final boolean queueChanged = !Objects.equals(currentNextId, targetNextId);
+        if (!queueChanged && !needsPendingStatus) {
+            this.clearRejectedBelowFloorMarkerLocked();
+            return true;
+        }
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor == null) {
+            return false;
+        }
+        if (targetNextId == null) {
+            prefsEditor.remove(NEXT_VERSION);
+        } else {
+            prefsEditor.putString(NEXT_VERSION, targetNextId);
+        }
+        if (needsPendingStatus && targetNextId != null && pendingBundle != null) {
+            logger.debug("Setting status for bundle [" + targetNextId + "] to " + BundleStatus.PENDING);
+            prefsEditor.putString(targetNextId + INFO_SUFFIX, pendingBundle.toString());
+        }
+        prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+        if (!prefsEditor.commit()) {
+            logger.error("Failed to restore pre-preview next bundle target: " + targetNextId);
+            final String rawAfterFail = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
+            final String afterFailNextId = rawAfterFail == null || rawAfterFail.isEmpty() ? null : rawAfterFail;
+            if (!Objects.equals(afterFailNextId, targetNextId)) {
+                final SharedPreferences.Editor clearEditor = this.editPrefs();
+                if (clearEditor != null) {
+                    clearEditor.remove(NEXT_VERSION);
+                    clearEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                    clearEditor.commit();
+                }
+            }
+            return false;
+        }
+        if (queueChanged && targetNextId != null && !isCurrentSuccess) {
+            bundleToNotifyOut[0] = pendingBundle;
+        }
+        return true;
+    }
+
     /**
      * Restores or clears the pre-preview {@code next} bundle atomically under {@code nextBundleLock}.
      * Discards preview-owned selections by returning the slot to the eligible pre-preview snapshot (or empty
      * when there was none), never revives a bundle cleared by {@code reload()} for {@code VERSION_BELOW_NATIVE},
-     * and clears an ineligible or below-floor snapshot.
+     * normalizes a restored non-current bundle back to {@code PENDING} for readiness protection, clears an
+     * ineligible or below-floor snapshot, and emits {@code setNext} only when an eligible bundle changes the slot.
      */
     boolean restoreNextBundleSnapshot(final String previousNextBundleId) {
         final String normalizedSnapshot = previousNextBundleId == null || previousNextBundleId.isEmpty() ? null : previousNextBundleId;
+        final BundleInfo[] bundleToNotifyOut = new BundleInfo[1];
+        final boolean result;
         deleteLock.lock();
         try {
             synchronized (nextBundleLock) {
@@ -8105,49 +8159,60 @@ public class CapgoUpdater {
                 final String rawRejected = this.prefs != null ? this.prefs.getString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, null) : null;
                 final String rejectedNextId = rawRejected == null || rawRejected.isEmpty() ? null : rawRejected;
 
-                final String targetNextId;
                 if (normalizedSnapshot == null || normalizedSnapshot.equals(rejectedNextId)) {
-                    targetNextId = null;
-                } else if (this.isNextBundleEligibleLocked(normalizedSnapshot)) {
-                    targetNextId = normalizedSnapshot;
-                } else {
+                    result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, false, null, bundleToNotifyOut);
+                } else if (BundleInfo.ID_BUILTIN.equals(normalizedSnapshot)) {
+                    final BundleInfo builtin = this.getBundleInfo(BundleInfo.ID_BUILTIN);
+                    final boolean isCurrentSuccess =
+                        BundleInfo.ID_BUILTIN.equals(this.getCurrentBundleId()) && BundleStatus.SUCCESS == builtin.getStatus();
+                    result = this.commitNextBundleSnapshotLocked(
+                        currentNextId,
+                        BundleInfo.ID_BUILTIN,
+                        isCurrentSuccess,
+                        false,
+                        builtin,
+                        bundleToNotifyOut
+                    );
+                } else if (this.hasUnpublishedDownloadFinalizationLocked(normalizedSnapshot)) {
                     logger.warn("Clearing ineligible or below-floor pre-preview next bundle: " + normalizedSnapshot);
-                    targetNextId = null;
-                }
-
-                if (Objects.equals(currentNextId, targetNextId)) {
-                    this.clearRejectedBelowFloorMarkerLocked();
-                    return true;
-                }
-                final SharedPreferences.Editor prefsEditor = this.editPrefs();
-                if (prefsEditor == null) {
-                    return false;
-                }
-                if (targetNextId == null) {
-                    prefsEditor.remove(NEXT_VERSION);
+                    result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, false, null, bundleToNotifyOut);
                 } else {
-                    prefsEditor.putString(NEXT_VERSION, targetNextId);
-                }
-                prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
-                if (!prefsEditor.commit()) {
-                    logger.error("Failed to restore pre-preview next bundle target: " + targetNextId);
-                    final String rawAfterFail = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
-                    final String afterFailNextId = rawAfterFail == null || rawAfterFail.isEmpty() ? null : rawAfterFail;
-                    if (!Objects.equals(afterFailNextId, targetNextId)) {
-                        final SharedPreferences.Editor clearEditor = this.editPrefs();
-                        if (clearEditor != null) {
-                            clearEditor.remove(NEXT_VERSION);
-                            clearEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
-                            clearEditor.commit();
+                    synchronized (bundleInfoLockFor(normalizedSnapshot)) {
+                        if (!this.isNextBundleEligibleLocked(normalizedSnapshot)) {
+                            logger.warn("Clearing ineligible or below-floor pre-preview next bundle: " + normalizedSnapshot);
+                            result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, false, null, bundleToNotifyOut);
+                        } else {
+                            final BundleInfo info = this.getBundleInfo(normalizedSnapshot);
+                            final boolean isCurrentSuccess =
+                                normalizedSnapshot.equals(this.getCurrentBundleId()) && BundleStatus.SUCCESS == info.getStatus();
+                            final boolean needsPendingStatus =
+                                !info.isUnknown() &&
+                                !isCurrentSuccess &&
+                                (BundleStatus.PENDING != info.getStatus() || !normalizedSnapshot.equals(info.getId()));
+                            final BundleInfo pendingBundle = needsPendingStatus
+                                ? info.setStatus(BundleStatus.PENDING).setId(normalizedSnapshot)
+                                : info;
+                            result = this.commitNextBundleSnapshotLocked(
+                                currentNextId,
+                                normalizedSnapshot,
+                                isCurrentSuccess,
+                                needsPendingStatus,
+                                pendingBundle,
+                                bundleToNotifyOut
+                            );
                         }
                     }
-                    return false;
                 }
-                return true;
             }
         } finally {
             deleteLock.unlock();
         }
+        if (bundleToNotifyOut[0] != null) {
+            final Map<String, Object> payload = new HashMap<>();
+            payload.put("bundle", bundleToNotifyOut[0].toJSONMap());
+            this.notifyListeners("setNext", payload);
+        }
+        return result;
     }
 
     /**

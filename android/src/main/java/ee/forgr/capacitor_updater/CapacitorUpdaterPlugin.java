@@ -5665,7 +5665,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             false
                         )
                     ) {
-                        this.restoreUntrackedStagingFailure(stagedSequence, () -> this.implementation.restoreResetState(previousState));
+                        this.restoreUntrackedStagingFailure(stagedSequence, () ->
+                            this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                        );
                     } else {
                         this.delegateUntrackedStageToWatchdog(stagedSequence);
                     }
@@ -6799,7 +6801,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         return true;
                     }
                 } else {
-                    this.restoreUntrackedStagingFailure(stagedSequence, () -> this.implementation.restoreResetState(previousState));
+                    this.restoreUntrackedStagingFailure(stagedSequence, () ->
+                        this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                    );
                 }
                 return false;
             }
@@ -6982,10 +6986,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return true;
                 }
             } else {
-                this.restoreUntrackedStagingFailure(stagedSequence, () -> this.implementation.restoreResetState(previousState));
+                this.restoreUntrackedStagingFailure(stagedSequence, () ->
+                    this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                );
             }
         } else {
-            this.implementation.restoreResetState(previousState);
+            this.implementation.restoreResetStatePreservingNextBundle(previousState);
         }
         return false;
     }
@@ -7788,7 +7794,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return markerSaved ? ResetOutcome.APPLIED : ResetOutcome.CANCELLATION_UNCONFIRMED;
             }
             if (stagedPendingSequence == null) {
-                this.implementation.restoreResetState(previousState);
+                this.implementation.restoreResetStatePreservingNextBundle(previousState, previousState.nextBundleId);
             } else if (this.reloadSupersededByPageReplacement.get()) {
                 this.finishSupersededUntrackedStage(stagedPendingSequence);
             } else if (
@@ -7800,7 +7806,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     this.isPreviewSessionStateActive()
                 )
             ) {
-                this.restoreUntrackedStagingFailure(stagedPendingSequence, () -> this.implementation.restoreResetState(previousState));
+                this.restoreUntrackedStagingFailure(stagedPendingSequence, () ->
+                    this.implementation.restoreResetStatePreservingNextBundle(previousState)
+                );
             } else if (CapacitorUpdaterPlugin.reloadFailedDueToAppReadyTimeout.get()) {
                 this.delegateUntrackedStageToWatchdog(stagedPendingSequence);
                 // prepareResetStateForTransition cleared fallback; checkRevert needs the previous target.
@@ -7857,7 +7865,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         )
                     ) {
                         this.restoreUntrackedStagingFailure(stagedFallbackSequence, () ->
-                            this.implementation.restoreResetState(previousState)
+                            this.implementation.restoreResetStatePreservingNextBundle(previousState)
                         );
                         return ResetOutcome.FAILED;
                     }
@@ -7869,7 +7877,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         return ResetOutcome.FAILED;
                     }
                 } else if (!internal) {
-                    this.implementation.restoreResetState(previousState);
+                    this.implementation.restoreResetStatePreservingNextBundle(previousState, previousState.nextBundleId);
                     return ResetOutcome.FAILED;
                 }
                 logger.warn("Fallback reload failed during internal reset, resetting to native instead");
@@ -7904,7 +7912,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 this.isPreviewSessionStateActive()
             )
         ) {
-            this.restoreUntrackedStagingFailure(stagedNativeSequence, () -> this.implementation.restoreResetState(previousState));
+            this.restoreUntrackedStagingFailure(stagedNativeSequence, () ->
+                this.implementation.restoreResetStatePreservingNextBundle(previousState)
+            );
         } else {
             this.delegateUntrackedStageToWatchdog(stagedNativeSequence);
         }

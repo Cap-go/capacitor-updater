@@ -5182,7 +5182,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return queued
     }
 
-    private func preferredAutoUpdateBundle(existing: BundleInfo?, latestVersionName: String, offeredZipChecksum: String? = nil) -> BundleInfo? {
+    private func preferredAutoUpdateBundle(
+        existing: BundleInfo?,
+        latestVersionName: String,
+        offeredZipChecksum: String? = nil,
+        requestedManifestEntries: [ManifestFingerprintEntry]? = nil
+    ) -> BundleInfo? {
         guard let existing else {
             return nil
         }
@@ -5194,10 +5199,28 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            self.implementation.isBundleOnDisk(id: existing.getId()) {
             return existing
         }
-        // Prefer the queued bundle only when it is usable; an errored or missing queued bundle must not
-        // displace a usable lookup result.
+        if let requestedManifestEntries,
+           !existing.isErrorStatus(), !existing.isDeleted(), !existing.isDeleting(), !existing.isDownloading(),
+           self.implementation.isBundleOnDisk(id: existing.getId()) {
+            self.downloadLock.lock()
+            let existingRecorded = self.completedDownloadFingerprintsByBundleId[existing.getId()]
+            self.downloadLock.unlock()
+            if existingRecorded == .manifest(requestedManifestEntries) {
+                return existing
+            }
+        }
+        // Prefer the queued bundle only when it is usable and does not carry a different manifest/ZIP fingerprint.
         if let queued = self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: existing.getId()) {
-            return queued
+            if let requestedManifestEntries {
+                self.downloadLock.lock()
+                let queuedRecorded = self.completedDownloadFingerprintsByBundleId[queued.getId()]
+                self.downloadLock.unlock()
+                if queuedRecorded == nil || queuedRecorded == .manifest(requestedManifestEntries) {
+                    return queued
+                }
+            } else {
+                return queued
+            }
         }
         if existing.isDeleted() || existing.isDeleting() {
             return nil
@@ -6254,8 +6277,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.downloadLock.unlock()
                         if currentRecorded == .manifest(requestedManifestEntries) {
                             prNeedsDownload = false
-                        } else if let recorded = currentRecorded
-                            ?? (existing.getId() == versionSnapshot.existing?.getId() ? versionSnapshot.recordedFingerprint : nil) {
+                        } else if let recorded = currentRecorded ?? versionSnapshot.recordedFingerprint {
                             hasMismatchedManifestFingerprint = recorded != .manifest(requestedManifestEntries)
                         }
                     }
@@ -6321,7 +6343,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         nextImpl = self.preferredAutoUpdateBundle(
                             existing: existing,
                             latestVersionName: latestVersionName,
-                            offeredZipChecksum: offeredZipChecksum
+                            offeredZipChecksum: offeredZipChecksum,
+                            requestedManifestEntries: requestedManifestEntries
                         )
                     }
                     if !needsDownload, !inFlightDownload, let active = nextImpl, active.isDownloading() {

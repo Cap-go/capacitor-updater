@@ -77,6 +77,20 @@ public class HttpsOnlyBuiltinMinimumTest {
 
         final List<String> stats = new ArrayList<>();
         final List<String> startupEvents = new ArrayList<>();
+        final List<String> setNextEventIds = new ArrayList<>();
+
+        @Override
+        void notifyListeners(final String id, final Map<String, Object> res) {
+            if ("setNext".equals(id) && res != null) {
+                final Object bundleObj = res.get("bundle");
+                if (bundleObj instanceof Map) {
+                    final Object bundleId = ((Map<?, ?>) bundleObj).get("id");
+                    if (bundleId != null) {
+                        this.setNextEventIds.add(bundleId.toString());
+                    }
+                }
+            }
+        }
 
         StatsCapturingUpdater() {
             super(mock(Logger.class));
@@ -881,9 +895,8 @@ public class HttpsOnlyBuiltinMinimumTest {
         // (H) Pre-activation cross-instance setNextBundle(validB) is preserved, while post-activation validC is discarded.
         assertTrue(updater.setNextBundle(validA.getId()));
         assertEquals(true, preparePreview.invoke(plugin));
-        CapgoUpdater secondInstance = activationUpdater();
-        secondInstance.prefs = updater.prefs;
-        secondInstance.documentsDir = updater.documentsDir;
+        CapgoUpdater secondInstance = restoredUpdater(updater);
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
         assertTrue(secondInstance.setNextBundle(validB.getId()));
         activatePreview.invoke(plugin);
         PluginCall previewNextCCall = mock(PluginCall.class);
@@ -1434,6 +1447,144 @@ public class HttpsOnlyBuiltinMinimumTest {
         plugin.reload(liveReload5);
         verify(liveReload5).resolve();
         assertEquals(validA.getId(), updater.getCurrentBundle().getId());
+    }
+
+    /** Preview exit normalizes restored non-current bundles to PENDING and emits setNext only when an eligible slot changes. */
+    @Test
+    public void previewExitRestoresPendingStatusAndEmitsSetNextOnlyOnEligibleQueueChange() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        BundleInfo validA = retainedBundle(updater, "valid00001", "2.2.0");
+        BundleInfo validB = retainedBundle(updater, "valid00002", "2.3.0");
+
+        CapacitorUpdaterPlugin plugin = previewPluginSpy(updater);
+        Method preparePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("preparePreviewFallbackIfNeeded");
+        preparePreview.setAccessible(true);
+        Method activatePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("activatePreviewSessionState");
+        activatePreview.setAccessible(true);
+        Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
+        endPreview.setAccessible(true);
+
+        // (a) Restoring a SUCCESS bundle over preview-queued validB resets status to PENDING and emits setNext.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertTrue(updater.saveBundleInfo(validA.getId(), validA.setStatus(BundleStatus.SUCCESS)));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertTrue(updater.setNextBundle(validB.getId()));
+        updater.setNextEventIds.clear();
+        endPreview.invoke(plugin, false);
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(validA.getId()).getStatus());
+        assertEquals(List.of(validA.getId()), updater.setNextEventIds);
+
+        // (b) Unchanged slot whose status became SUCCESS during preview still resets to PENDING without re-emitting setNext.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertTrue(updater.saveBundleInfo(validA.getId(), validA.setStatus(BundleStatus.SUCCESS)));
+        updater.setNextEventIds.clear();
+        endPreview.invoke(plugin, false);
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(validA.getId()).getStatus());
+        assertTrue("Unchanged queue slot must not emit setNext", updater.setNextEventIds.isEmpty());
+
+        // (c) Current running SUCCESS bundle must never be demoted to PENDING.
+        assertTrue(updater.set(validA));
+        assertTrue(updater.saveBundleInfo(validA.getId(), validA.setStatus(BundleStatus.SUCCESS)));
+        assertTrue(updater.prefs.edit().putString("nextVersion", validA.getId()).commit());
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        updater.setNextEventIds.clear();
+        endPreview.invoke(plugin, false);
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+        assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo(validA.getId()).getStatus());
+        assertTrue("Current running SUCCESS bundle must not emit setNext", updater.setNextEventIds.isEmpty());
+
+        // (d) Clearing an ineligible (below-floor) snapshot must not emit setNext.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(retained.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        updater.setNextEventIds.clear();
+        endPreview.invoke(plugin, false);
+        assertNull(updater.getNextBundle());
+        assertTrue("Clearing ineligible snapshot must not emit setNext", updater.setNextEventIds.isEmpty());
+    }
+
+    /** Immediate reset rollback branches must not revive a rejected or below-floor bundle or clobber a newer queued bundle. */
+    @Test
+    public void immediateResetRollbackDoesNotReviveRejectedOrBelowFloorPendingBundle() throws Exception {
+        StatsCapturingUpdater updater = spy(activationUpdater());
+        BundleInfo retained = retainedBundle(updater, "retained01", "1.9.9");
+        BundleInfo validA = retainedBundle(updater, "valid00001", "2.2.0");
+        BundleInfo validB = retainedBundle(updater, "valid00002", "2.3.0");
+        BundleInfo validC = retainedBundle(updater, "valid00003", "2.4.0");
+
+        // (a) Persisted rejection marker blocks restoreResetStatePreservingNextBundle even if builtinMinimum is later disabled.
+        assertTrue(updater.setNextBundle(retained.getId()));
+        CapgoUpdater.ResetState rejectedState = new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, retained.getId());
+        assertTrue(updater.ensureNextBundleClearedIfMatches(retained.getId()));
+        updater.builtinMinimum = false;
+        try {
+            updater.restoreResetStatePreservingNextBundle(rejectedState, retained.getId());
+        } finally {
+            updater.builtinMinimum = true;
+        }
+        assertNull("Rejected marker must block revival in restoreResetStatePreservingNextBundle", updater.getNextBundle());
+
+        CapacitorUpdaterPlugin plugin = previewPluginSpy(updater);
+        Method resetToFallback = CapacitorUpdaterPlugin.class.getDeclaredMethod("resetToPreviewFallbackBundle");
+        resetToFallback.setAccessible(true);
+
+        // (b) resetToPreviewFallbackBundle immediate rollback (stagedSequence == null) must not revive rejected retained bundle.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setPreviewFallbackBundle(BundleInfo.ID_BUILTIN));
+        assertTrue(updater.setNextBundle(retained.getId()));
+        doAnswer((invocation) -> {
+            assertTrue(updater.ensureNextBundleClearedIfMatches(retained.getId()));
+            return null;
+        })
+            .when(updater)
+            .stagePreviewFallbackReloadPath(any(BundleInfo.class));
+        assertEquals(false, resetToFallback.invoke(plugin));
+        assertNull("resetToPreviewFallbackBundle rollback must not revive rejected retained bundle", updater.getNextBundle());
+
+        // (c) performResetBody toLastSuccessful=true immediate rollback (stagedFallbackSequence == null)
+        // must neither revive a rejected below-floor bundle nor overwrite a newer queued bundle.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.prefs.edit().putString("pastVersion", validA.getId()).commit());
+        assertTrue(updater.setNextBundle(retained.getId()));
+        doAnswer((invocation) -> {
+            assertTrue(updater.ensureNextBundleClearedIfMatches(retained.getId()));
+            return false;
+        })
+            .when(updater)
+            .set(eq(validA));
+        PluginCall resetCallRejected = mock(PluginCall.class);
+        when(resetCallRejected.getBoolean("toLastSuccessful", false)).thenReturn(true);
+        when(resetCallRejected.getBoolean("usePendingBundle", false)).thenReturn(false);
+        plugin.reset(resetCallRejected);
+        verify(resetCallRejected).reject(contains("Reset failed"));
+        assertNull("toLastSuccessful rollback must not revive rejected retained bundle", updater.getNextBundle());
+
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.prefs.edit().putString("pastVersion", validA.getId()).commit());
+        assertTrue(updater.setNextBundle(validB.getId()));
+        doAnswer((invocation) -> {
+            assertTrue(updater.setNextBundle(validC.getId()));
+            return false;
+        })
+            .when(updater)
+            .set(eq(validA));
+        PluginCall resetCallReplacement = mock(PluginCall.class);
+        when(resetCallReplacement.getBoolean("toLastSuccessful", false)).thenReturn(true);
+        when(resetCallReplacement.getBoolean("usePendingBundle", false)).thenReturn(false);
+        plugin.reset(resetCallReplacement);
+        verify(resetCallReplacement).reject(contains("Reset failed"));
+        assertNotNull(updater.getNextBundle());
+        assertEquals("toLastSuccessful rollback must preserve newer queued validC", validC.getId(), updater.getNextBundle().getId());
     }
 
     /** Manual set reports an incompatible existing bundle without reloading or mutating state. */

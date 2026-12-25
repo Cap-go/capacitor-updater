@@ -836,6 +836,70 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
     }
 
+    /// Restoring a pre-preview snapshot normalizes non-current bundles to PENDING and emits setNext
+    /// only when an eligible non-current bundle actually changes the queue slot.
+    func testRestoreNextBundleSnapshotNormalizesPendingStatusAndEmitsSetNext() throws {
+        let fixture = try makeVersionFloorBundleFixture()
+        let updater = fixture.updater
+        _ = try isolatePreviewDefaultsAndSnapshot()
+
+        var setNextEvents: [String] = []
+        updater.notifyListeners = { event, data in
+            if event == "setNext",
+               let bundle = data["bundle"] as? [String: Any],
+               let id = bundle["id"] as? String {
+                setNextEvents.append(id)
+            }
+        }
+
+        // (a) Restoring a SUCCESS bundle over preview-queued validB resets status to PENDING and emits setNext.
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
+        XCTAssertTrue(updater.saveBundleInfo(
+            id: fixture.validA.getId(),
+            bundle: fixture.validA.setStatus(status: BundleStatus.SUCCESS.storedValue)
+        ))
+        let snapshotA = updater.captureNextBundleId()
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
+        setNextEvents.removeAll()
+        XCTAssertTrue(updater.restoreNextBundleSnapshot(previousNextBundleId: snapshotA))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+        XCTAssertEqual(updater.getBundleInfo(id: fixture.validA.getId()).getStatus(), BundleStatus.PENDING.storedValue)
+        XCTAssertEqual(setNextEvents, [fixture.validA.getId()])
+
+        // (b) Unchanged slot whose status became SUCCESS during preview resets to PENDING without emitting setNext.
+        XCTAssertTrue(updater.saveBundleInfo(
+            id: fixture.validA.getId(),
+            bundle: fixture.validA.setStatus(status: BundleStatus.SUCCESS.storedValue)
+        ))
+        setNextEvents.removeAll()
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(previousNextBundleId: snapshotA))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+        XCTAssertEqual(updater.getBundleInfo(id: fixture.validA.getId()).getStatus(), BundleStatus.PENDING.storedValue)
+        XCTAssertTrue(setNextEvents.isEmpty)
+
+        // (c) Current running SUCCESS bundle is never demoted to PENDING and does not emit setNext.
+        XCTAssertTrue(updater.set(id: fixture.validA.getId()))
+        XCTAssertTrue(updater.saveBundleInfo(
+            id: fixture.validA.getId(),
+            bundle: fixture.validA.setStatus(status: BundleStatus.SUCCESS.storedValue)
+        ))
+        UserDefaults.standard.set(fixture.validA.getId(), forKey: "nextVersion")
+        setNextEvents.removeAll()
+        XCTAssertFalse(updater.restoreNextBundleSnapshot(previousNextBundleId: snapshotA))
+        XCTAssertEqual(updater.getBundleInfo(id: fixture.validA.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
+        XCTAssertTrue(setNextEvents.isEmpty)
+
+        // (d) Clearing an ineligible (below-floor) snapshot does not emit setNext.
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        XCTAssertTrue(updater.setNextBundle(next: fixture.belowFloor.getId()))
+        let belowFloorSnapshot = updater.captureNextBundleId()
+        setNextEvents.removeAll()
+        XCTAssertTrue(updater.restoreNextBundleSnapshot(previousNextBundleId: belowFloorSnapshot))
+        XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+        XCTAssertTrue(setNextEvents.isEmpty)
+    }
+
     #if CAPGO_UPDATER_PREVIEW
     private func beginPreviewForTest(
         _ plugin: ReloadTrackingPlugin,
