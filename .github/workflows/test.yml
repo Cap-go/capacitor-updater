@@ -1073,10 +1073,11 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Match the app build image and prefer its Xcode 26.6 simulator SDK.
-    runs-on: macOS-latest
+    # Use the compact iPhone SE for direct updates. Smoke and edge jobs
+    # keep the latest image so both simulator generations exercise the app.
+    runs-on: macos-15
     env:
-      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '26.5'
+      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '18.5'
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
