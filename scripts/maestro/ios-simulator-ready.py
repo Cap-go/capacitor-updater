@@ -132,7 +132,12 @@ def recover_preflight(device, surge_start, both_stalled):
         # A timed-out spawn may still be queued inside CoreSimulator.
         # Probe only the UI while it is stalled. This sample never
         # counts towards the required paired readiness streak.
-        while not responsive_appearance(device):
+        while True:
+            started = time.monotonic()
+            # A slow UI reply cannot fit in a paired sample. Avoid adding
+            # another spawn to the queue until UI alone fits that budget.
+            if responsive_appearance(device) and time.monotonic() - started < HOSTED_STAGE_LIMIT:
+                return
             time.sleep(HOSTED_STAGE_LIMIT)
 
 
