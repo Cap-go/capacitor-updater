@@ -4,12 +4,14 @@ import threading
 import os
 import zipfile
 import pathlib
+import runpy
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 RUNNER = pathlib.Path(__file__).with_name('run-ios-live-update.sh').read_text()
 ENV_SCRIPT = pathlib.Path(__file__).with_name('ios-maestro-env.sh').read_text()
@@ -899,6 +901,18 @@ run_edge_case_once edge-direct-network-drop
                 os.kill(child, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+    def test_preflight_pauses_only_when_both_services_stall(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        for ui, prefs in ((False, None), (False, 'ok'), (True, None), (True, 'ok')):
+            with self.subTest(ui=ui, prefs=prefs), mock.patch.dict(
+                ready.__globals__, responsive_appearance=mock.Mock(return_value=ui), sample=mock.Mock(return_value=prefs)
+            ), mock.patch.object(time, 'sleep') as pause:
+                self.assertEqual(ready('device', time.monotonic()), ui and prefs is not None)
+                if not ui and prefs is None:
+                    pause.assert_called_once_with(3)
+                else:
+                    pause.assert_not_called()
 
     def test_hosted_preflight_overlaps_only_read_only_probes(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')

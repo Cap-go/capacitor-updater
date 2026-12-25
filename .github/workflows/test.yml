@@ -968,7 +968,9 @@ jobs:
     permissions:
       contents: read
       actions: write
-    needs: maestro_ios_apps
+    # Serialize smoke and live cold boots, but keep smoke coverage on live failures.
+    needs: [maestro_ios_apps, maestro_ios_live_update]
+    if: ${{ !cancelled() && needs.maestro_ios_apps.result == 'success' }}
     timeout-minutes: 10
     # Match the app build image and prefer its Xcode 26.6 simulator SDK.
     runs-on: macOS-latest
@@ -980,7 +982,7 @@ jobs:
       CAPGO_MAESTRO_BOOT_VERIFY_SLEEP_SECONDS: '1'
     name: iOS example app Maestro smoke / ${{ matrix.scenario }}
     strategy:
-      # Share the hosted Mac pool with the other single-slot matrix and two edge jobs.
+      # Allow one cold boot alongside the two edge jobs.
       max-parallel: 1
       fail-fast: false
       matrix:
@@ -1079,7 +1081,7 @@ jobs:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
     strategy:
-      # Share the hosted Mac pool with the other single-slot matrix and two edge jobs.
+      # Allow one cold boot alongside the two edge jobs.
       max-parallel: 1
       fail-fast: false
       matrix:

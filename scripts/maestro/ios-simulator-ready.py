@@ -63,6 +63,12 @@ def ready_to_write(device, started):
         appearance = worker.submit(responsive_appearance, device)
         read = sample("spawn", device, "defaults", "read", "-g")
         ui_ready = appearance.result()
+    if not ui_ready and read is None:
+        # Killing both clients does not cancel queued work in CoreSimulator.
+        # Let it drain for one probe interval inside the same boot deadline.
+        print("[bootstrap] both probes stalled, pausing before the next sample")
+        time.sleep(MAX_LATENCY)
+        return False
     return ui_ready and read is not None and time.monotonic() - started < MAX_LATENCY / 2
 
 
