@@ -152,7 +152,13 @@ install_example_app() {
     run_cleanup_command 20 xcrun simctl uninstall "$SIMULATOR_ID" "$APP_ID"
   fi
 
-  xcrun simctl install "$SIMULATOR_ID" "$APP_PATH"
+  if (( $# )); then
+    local remaining=$(( $1 - SECONDS ))
+    (( remaining > 0 )) || return 124
+    run_with_timeout "$remaining" xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
+  else
+    xcrun simctl install "$SIMULATOR_ID" "$APP_PATH"
+  fi
   echo "Installed iOS app in $((SECONDS - started))s."
   ASSUME_CLEAN_INSTALL=0
 }
@@ -401,15 +407,16 @@ await_ios_bootstrap_driver
 
 if [[ "${CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER:-0}" == "1" ]]; then
   # Charge setup to the existing smoke budget. A failed launch must fail the job.
-  driver_start="$SECONDS"
+  setup_deadline=$((SECONDS + MAESTRO_TIMEOUT_SECONDS))
   CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" run_ios_driver_startup "$MAESTRO_TIMEOUT_SECONDS" bash \
     "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
     "${CAPGO_MAESTRO_SMOKE_DRIVER_DIR:?missing prebuilt smoke driver directory}"
-  MAESTRO_TIMEOUT_SECONDS=$((MAESTRO_TIMEOUT_SECONDS - (SECONDS - driver_start)))
-  (( MAESTRO_TIMEOUT_SECONDS > 0 )) || exit 124
+  (( SECONDS < setup_deadline )) || exit 124
   # Attach only. Maestro must not start a second driver via xcodebuild.
   IOS_MAESTRO_ENV+=("USE_XCODE_TEST_RUNNER=1")
-  install_example_app
+  install_example_app "$setup_deadline"
+  MAESTRO_TIMEOUT_SECONDS=$((setup_deadline - SECONDS))
+  (( MAESTRO_TIMEOUT_SECONDS > 0 )) || exit 124
 fi
 
 attempt=1

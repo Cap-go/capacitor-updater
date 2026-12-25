@@ -122,6 +122,29 @@ echo stale > "$ROOT_DIR/reports/junit.xml"
         self.assertEqual((self.artifacts / 'reports/junit.xml').read_text().strip(), 'unrelated')
         self.assertFalse((self.results / 'reports/junit.xml').exists())
 
+    def test_smoke_install_consumes_remaining_budget(self):
+        smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
+        install = smoke[smoke.index('install_example_app() {'):smoke.index('\n}', smoke.index('install_example_app() {')) + 2]
+        setup = smoke[smoke.index('# On hosted smoke runs'):smoke.index('\nattempt=1', smoke.index('# On hosted smoke runs'))]
+        result = self.run_shell(FLOW_FIXTURE + install + """
+CAPGO_MAESTRO_PREBUILT_SMOKE_DRIVER=1
+CAPGO_MAESTRO_SMOKE_DRIVER_DIR=/prepared
+ROOT_DIR=/fake
+IOS_MAESTRO_BIN_DIR=/private
+APP_PATH=/example.app
+ASSUME_CLEAN_INSTALL=1
+await_ios_bootstrap_driver() { :; }
+run_ios_driver_startup() { SECONDS=$((SECONDS + 3)); }
+run_with_timeout() {
+  (( $1 > 0 && $1 <= 7 )) || exit 19
+  shift
+  [[ "$*" == "xcrun simctl install fake-device /example.app" ]] || exit 20
+  SECONDS=$((SECONDS + 7))
+}
+""" + setup + '\necho unexpected-prelaunch')
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertNotIn('unexpected-prelaunch', result.stdout)
+
     def test_smoke_install_order(self):
         smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
         reset = smoke[smoke.index('# Fixed-path collectors'):smoke.index('SKIP_BUILD=')]
