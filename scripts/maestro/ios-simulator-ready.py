@@ -8,6 +8,7 @@ import time
 import uuid
 
 MAX_LATENCY = 3
+HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
 XCRUN_SIMCTL = ("xcrun", "simctl")
@@ -69,11 +70,18 @@ def responsive_appearance(device):
 
 
 def responsive_preferences(device, started, hosted):
+    read_started = time.monotonic()
     read = sample("spawn", device, "defaults", "read", *REDUCE_MOTION)
     if read is not None and read != "1":
         sys.exit("[bootstrap] Reduce Motion readback did not confirm the write")
     # Count the entire hosted round, including the first write.
-    elapsed = time.monotonic() - started
+    finished = time.monotonic()
+    elapsed = finished - started
+    # A fast appearance query must not mask a slow simulator process spawn
+    # just before XCTest. Apply the same stage limit as hosted preflight.
+    if hosted and finished - read_started >= HOSTED_STAGE_LIMIT:
+        print("[bootstrap] slow preference readback, resetting streak")
+        return False
     if hosted and elapsed >= MAX_LATENCY:
         print(f"[bootstrap] readiness round took {elapsed:.2f}s, resetting streak")
         return False
@@ -95,7 +103,7 @@ def ready_to_write(device, started):
         return False
     # The first hosted round has three serial stages: paired probes,
     # one write and its readback. Reserve two thirds for the latter two.
-    return ui_ready and read is not None and time.monotonic() - started < MAX_LATENCY / 3
+    return ui_ready and read is not None and time.monotonic() - started < HOSTED_STAGE_LIMIT
 
 
 def wait_for_preflight(device, required):
@@ -117,7 +125,7 @@ def wait_for_preflight(device, required):
             # Back-to-back fast samples can fit in a brief lull after a stall.
             # Leave two of the three stage slots idle, then sample again
             # before the one-shot write. The boot supervisor bounds the pause.
-            time.sleep(2 * MAX_LATENCY / 3)
+            time.sleep(2 * HOSTED_STAGE_LIMIT)
 
 
 def wait_for_ui(device):

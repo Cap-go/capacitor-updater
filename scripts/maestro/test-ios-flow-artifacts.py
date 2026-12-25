@@ -951,6 +951,15 @@ run_edge_case_once edge-direct-network-drop
             wait('device')
         self.assertEqual(events, [True, False, True, 'pause 2', False, True, 'pause 2', True, 'write'])
 
+    def test_fast_ui_cannot_mask_slow_hosted_readback(self):
+        check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
+        for hosted, duration, expected in [(True, 1.28, False), (True, 1, False), (True, 0.85, True), (False, 1.28, True)]:
+            clock = mock.Mock(monotonic=mock.Mock(side_effect=[0.25, 0.25 + duration]))
+            with self.subTest(hosted=hosted, duration=duration), mock.patch.dict(
+                check.__globals__, time=clock, sample=lambda *_: '1'
+            ):
+                self.assertEqual(check('device', 0, hosted), expected)
+
     def test_preflight_reserves_time_for_write_and_readback(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=lambda *_: 'ok',
