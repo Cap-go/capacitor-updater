@@ -11,6 +11,8 @@ source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
 source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
 RESULTS_DIR="${CAPGO_MAESTRO_RESULTS_DIR:-$ROOT_DIR/maestro-results-ios}"
+# Fixed-path collectors must never see a previous run if setup fails.
+rm -f -- "${RESULTS_DIR:?}/junit.xml"
 SKIP_BUILD="${CAPGO_MAESTRO_SKIP_BUILD:-0}"
 SKIP_BUNDLE_BUILD="${CAPGO_MAESTRO_SKIP_BUNDLE_BUILD:-0}"
 RUN_NATIVE_RESET="${CAPGO_MAESTRO_RUN_NATIVE_RESET:-0}"
@@ -410,8 +412,7 @@ fi
 
 attempt=1
 while (( attempt <= MAESTRO_TEST_RETRIES )); do
-  # App and driver inputs may be staged anywhere under the results root.
-  # Only write Maestro outputs into a fresh directory owned by this attempt.
+  # Keep debug and artifact directories separate from staged app and driver inputs.
   attempt_dir="$(mktemp -d "$RESULTS_DIR/attempt-${attempt}.XXXXXX")"
   echo "Maestro smoke results: $attempt_dir"
   output_file="$(mktemp)"
@@ -427,7 +428,7 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
     -e "HOST_SERVER_URL=$HOST_SERVER_URL" -e "SCENARIO_ID=$SCENARIO_ID" \
     "$FLOW_PATH" \
     --format junit \
-    --output "$attempt_dir/junit.xml" \
+    --output "$RESULTS_DIR/junit.xml" \
     --debug-output "$attempt_dir/debug" \
     --flatten-debug-output \
     --test-output-dir "$attempt_dir/artifacts" 2>&1 | tee "$output_file"
@@ -451,6 +452,7 @@ while (( attempt <= MAESTRO_TEST_RETRIES )); do
   fi
 
   if (( attempt < MAESTRO_TEST_RETRIES )) && { [[ $status -eq 124 ]] || grep -Eq "$FLOW_RETRY_PATTERN" "$output_file"; }; then
+    rm -f -- "${RESULTS_DIR:?}/junit.xml"
     echo "Retrying iOS Maestro smoke flow after simulator/XCTest instability." >&2
     rm -f "$output_file"
     run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" "$APP_ID"
