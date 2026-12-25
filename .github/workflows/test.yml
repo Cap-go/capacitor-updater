@@ -1073,7 +1073,7 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Use the compact iPhone SE for direct updates. Smoke and most edge jobs
+    # Use the compact iPhone SE for direct updates and edge cases. Smoke jobs
     # keep the latest image so both simulator generations exercise the app.
     runs-on: macos-15
     env:
@@ -1241,9 +1241,9 @@ jobs:
     needs:
       - maestro_ios_edge_apps
     timeout-minutes: 10
-    runs-on: ${{ matrix.runner || 'macOS-latest' }}
+    runs-on: macos-15
     env:
-      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: ${{ matrix.runtime || '26.5' }}
+      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '18.5'
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
@@ -1256,11 +1256,7 @@ jobs:
           - scenario: edge-network-drop
             app: edge-deferred
             edge_case_retries: 1
-          # This scenario needs two cold launches. Use
-          # the compact SE to reduce first-launch load during that window.
           - scenario: edge-kill-download
-            runner: macos-15
-            runtime: '18.5'
             app: edge-deferred
             edge_case_retries: 1
           - scenario: edge-corrupt-bundle

@@ -1359,6 +1359,34 @@ grep -q 'exec /usr/bin/xcrun "$@"' "{self.root}/xcrun"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '{"result":{"devices":[]}}\n')
 
+    def test_hosted_maestro_simctl_dispatch(self):
+        backend = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['CORE_SIMCTL']
+        wrapper = runner_function('write_ios_maestro_xcrun')
+        self.assertIn(backend, wrapper)
+        for command, body in [('simctl', 'echo "$DEVELOPER_DIR:$#:$1:$2"; exit 7'),
+                              ('xcrun-real', 'echo "fallback $*"'),
+                              ('select', 'echo /selected; exit "${SELECT_STATUS:-0}"')]:
+            path = self.root / command
+            path.write_text('#!/bin/sh\n' + body + '\n')
+            path.chmod(0o755)
+        wrapper = wrapper.replace(backend, str(self.root / 'simctl')).replace(
+            '/usr/bin/xcode-select', str(self.root / 'select')).replace('/usr/bin/xcrun', str(self.root / 'xcrun-real'))
+        result = self.run_shell(wrapper + f'''
+write_ios_maestro_xcrun "{self.root}"
+export GITHUB_ACTIONS=true
+unset DEVELOPER_DIR
+tool="{self.root}/xcrun"
+"$tool" simctl list -j && exit 10 || test $? = 7
+DEVELOPER_DIR=/custom "$tool" simctl launch "two words" && exit 10 || test $? = 7
+SELECT_STATUS=1 "$tool" simctl list
+"$tool" other
+rm "{self.root}/simctl"
+"$tool" simctl list -j
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['/selected:2:list:-j', '/custom:2:launch:two words',
+                                                     'fallback simctl list', 'fallback other', 'fallback simctl list -j'])
+
     def test_maestro_xcrun_forwards_other_commands(self):
         fake_bin = self.root / 'fake-usr-bin'
         result = self.run_shell(runner_function('write_ios_maestro_xcrun') + f'''
@@ -1367,7 +1395,7 @@ sed 's#/usr/bin/xcrun#{fake_bin}/xcrun#' "{self.root}/xcrun" > "{self.root}/xcru
 mkdir -p "{fake_bin}"
 printf '#!/bin/sh\necho "real xcrun $*"\n' > "{fake_bin}/xcrun"
 chmod +x "{fake_bin}/xcrun" "{self.root}/xcrun-test"
-"{self.root}/xcrun-test" simctl list -j
+GITHUB_ACTIONS=false "{self.root}/xcrun-test" simctl list -j
 "{self.root}/xcrun-test" devicectl device uninstall app --device x y
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
