@@ -271,6 +271,43 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void overlappingPreviewStartsPreserveAutomaticUpdate() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo older = retainedBundle(updater, "older00001", "2.2.0");
+        BundleInfo update = retainedBundle(updater, "update0001", "2.3.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, retainedBundle(updater, "preview001", "2.4.0"));
+        org.mockito.Mockito.doReturn(mock(com.getcapacitor.PluginConfig.class)).when(plugin).getConfig();
+        assertTrue(updater.set(live));
+        assertTrue(updater.setNextBundle(older.getId()));
+        PluginCall first = mock(PluginCall.class);
+        PluginCall second = mock(PluginCall.class);
+        CapgoUpdater.BackgroundDownloadContext owner = new CapgoUpdater.BackgroundDownloadContext(0, false);
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "backgroundDownloadContext", owner);
+        java.lang.reflect.Method queue = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+            "queueBackgroundUpdateResponse",
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        queue.setAccessible(true);
+        when(first.getString("name")).thenAnswer((invocation) -> {
+            assertFalse(plugin.previewSessionEnabled);
+            assertEquals(live.getId(), updater.getPreviewFallbackBundle().getId());
+            assertEquals(Boolean.TRUE, queue.invoke(plugin, update.getId(), false, owner));
+            assertEquals(update.getId(), updater.getNextBundle().getId());
+            plugin.startPreviewSession(second);
+            verify(second).resolve();
+            return "first";
+        });
+        plugin.startPreviewSession(first);
+        verify(first).resolve();
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+        assertEquals(update.getId(), updater.getNextBundle().getId());
+    }
+
+    @Test
     public void embeddedSpacesCannotRaiseFloorVersion() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         updater.versionBuild = "10.0.0";

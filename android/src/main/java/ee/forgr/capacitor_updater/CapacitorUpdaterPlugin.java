@@ -4880,13 +4880,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
 
-        final BundleInfo previousNext = this.implementation.getNextBundle();
-        if (previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus()) {
-            this.editor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
-        } else {
-            this.editor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousNext.getId());
-        }
-
+        this.savePreviewPreviousNextBundle();
         this.editor.putString(PREVIEW_PREVIOUS_APP_ID_PREF_KEY, this.implementation.appId);
         if (this.prefs.contains(DEFAULT_CHANNEL_PREF_KEY)) {
             this.editor.putString(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY, this.prefs.getString(DEFAULT_CHANNEL_PREF_KEY, ""));
@@ -4901,11 +4895,24 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return true;
     }
 
+    private void savePreviewPreviousNextBundle() {
+        final BundleInfo previousNext = this.implementation.getNextBundle();
+        if (previousNext == null || previousNext.isDeleted() || previousNext.isErrorStatus()) {
+            this.editor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+        } else {
+            this.editor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousNext.getId());
+        }
+    }
+
     private void activatePreviewSessionState() {
         this.clearIncomingPreviewTransition();
         this.hidePreviewTransitionLoader("preview-session-started");
         synchronized (this.previewSelectionLock) {
-            this.previewSessionEnabled = true;
+            if (!Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                this.previewSessionEnabled = true;
+                // Automatic updates can queue after fallback capture. Only the first start owns the live queue.
+                this.savePreviewPreviousNextBundle();
+            }
         }
         this.previewSessionAlertPending = true;
         this.implementation.previewSession = true;
