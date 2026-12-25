@@ -283,10 +283,10 @@ case "$2" in
         echo "$$" > "$HOME/failing-client"
         until [ -f "$HOME/probed" ]; do sleep 0.02; done
         exit 7 ;;
-      handoff|handoff-failure|handoff-unready)
+      handoff|handoff-failure|handoff-unready|handoff-truncated)
         until [ -f "$HOME/probed" ]; do sleep 0.02; done
         if [ "$LAUNCH" = handoff-failure ]; then exit 7; fi
-        if [ "$LAUNCH" = handoff-unready ]; then exit 0; fi ;;
+        if [ "$LAUNCH" = handoff-unready ] || [ "$LAUNCH" = handoff-truncated ]; then exit 0; fi ;;
       unavailable)
         until [ -f "$HOME/probed" ]; do sleep 0.05; done
         exit 7 ;;
@@ -324,6 +324,12 @@ esac''',
             def do_GET(self):
                 started = (root / 'started').exists()
                 (root / 'probed').write_text(self.path)
+                if (root / 'truncate').exists():
+                    self.send_response_only(200)
+                    self.send_header('Content-Length', '2')
+                    self.end_headers()
+                    self.wfile.write(b'x')
+                    return
                 failing = root / 'failing-client'
                 if failing.exists():
                     # The probe holds the parent in getresponse(). Wait until
@@ -363,7 +369,8 @@ esac''',
         for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
                                        ('1', 'fresh', 0), ('1', 'fresh-delayed', 0), ('1', 'fresh-error', 7),
                                        ('1', 'handoff', 0), ('1', 'handoff-failure', 7), ('1', 'handoff-unready', 124),
-                                       ('1', 'handoff-status-failure', 7), ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
+                                       ('1', 'handoff-truncated', 124), ('1', 'handoff-status-failure', 7),
+                                       ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
             # Simulate the polling deadline elapsing while simctl is pending.
             limit = 0 if launch.startswith('handoff') else 90
             fixture = source.read_text()
@@ -376,8 +383,10 @@ esac''',
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
-            for marker in ('installed', 'registered', 'denied', 'started', 'probed', 'failing-client', 'responded-after-exit'):
+            for marker in ('truncate', 'installed', 'registered', 'denied', 'started', 'probed', 'failing-client', 'responded-after-exit'):
                 (self.root / marker).unlink(missing_ok=True)
+            if launch == 'handoff-truncated':
+                (root / 'truncate').touch()
             supervisor = source.with_name('ios-driver-timeout.sh')
             command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=4000; run_ios_driver_startup 4 bash "$2" selected "$3" "$4"'
             result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
@@ -423,7 +432,10 @@ esac''',
             if launch == 'handoff-status-failure':
                 self.assertTrue((root / 'responded-after-exit').exists())
                 self.assertNotIn('ready on selected', startup_log)
-            if launch in ('unavailable', 'handoff-status-failure'):
+            if launch == 'handoff-truncated':
+                self.assertIn('Maestro XCTest runner did not become ready', startup_log)
+                self.assertNotIn('ready on selected', startup_log)
+            if launch in ('unavailable', 'handoff-status-failure', 'handoff-truncated'):
                 self.assertIn('simctl launch pending', result.stdout)
                 self.assertEqual((root / 'probed').read_text(), '/status')
             self.assertNotIn(f'http://127.0.0.1:{port}/status', log)
