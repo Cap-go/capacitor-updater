@@ -97,18 +97,29 @@ try:
     while True:
         try:
             client.wait(timeout=0.5)
-            break
+            if client.returncode or not probing:
+                break
+            # Finish the pending launch sample even if simctl returned during
+            # this wait. The startup supervisor still bounds the HTTP call.
         except subprocess.TimeoutExpired:
             if not probing:
                 print("simctl launch pending, checking Maestro status", flush=True)
                 probing = True
-        if driver_responded() and client.poll() is None:
+        if not driver_responded():
+            if client.returncode is not None:
+                break
+            continue
+        # A successful response may race the launch client's exit.
+        # Preserve a nonzero exit even when /status answered.
+        if client.poll() is None:
             print("Maestro responded before simctl launch returned", flush=True)
             client.kill()
             client.wait()
             if client.returncode == -signal.SIGKILL:
                 sys.exit(0)
-            break
+        if client.returncode == 0:
+            sys.exit(0)
+        break
 finally:
     if client.poll() is None:
         client.kill()

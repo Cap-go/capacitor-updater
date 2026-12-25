@@ -276,6 +276,10 @@ case "$2" in
   launch)
     test -f "$HOME/registered" || exit 8
     case "$LAUNCH" in
+      handoff|handoff-failure|handoff-unready)
+        until [ -f "$HOME/probed" ]; do sleep 0.02; done
+        if [ "$LAUNCH" = handoff-failure ]; then exit 7; fi
+        if [ "$LAUNCH" = handoff-unready ]; then exit 0; fi ;;
       unavailable)
         until [ -f "$HOME/probed" ]; do sleep 0.05; done
         exit 7 ;;
@@ -310,8 +314,9 @@ esac''',
 
         class Driver(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                started = (root / 'started').exists()
                 (root / 'probed').write_text(self.path)
-                self.send_response_only(200 if (root / 'started').exists() else 503)
+                self.send_response_only(200 if started else 503)
                 self.end_headers()
 
         server = http.server.HTTPServer(('127.0.0.1', 0), Driver)
@@ -334,7 +339,12 @@ esac''',
         # Launch must use the already extracted app.
         (lib / 'maestro-ios-driver.jar').unlink()
         for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
+                                       ('1', 'handoff', 0), ('1', 'handoff-failure', 7), ('1', 'handoff-unready', 124),
                                        ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
+            # Simulate the polling deadline elapsing while simctl is pending.
+            limit = 0 if launch.startswith('handoff') else 90
+            script.write_text(source.read_text().replace('port=7001', f'port={port}').replace(
+                'time.monotonic() + 90 - int(elapsed)', f'time.monotonic() + {limit} - int(elapsed)'))
             work = self.root / f'work-{free}-{launch}'
             work.mkdir()
             calls.write_text('')
