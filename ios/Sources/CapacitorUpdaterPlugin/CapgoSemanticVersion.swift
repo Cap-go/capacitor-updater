@@ -100,10 +100,7 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
 
     /// Keep v8's version grammar without converting potentially oversized components to Int.
     static func hasFloorVersionSyntax(_ version: String) -> Bool {
-        let core = String(version.prefix { $0 != "+" })
-        let parsed = stripFloorWhitespace(core)
-        // Validate the same prefix we compare, without accepting other non-semver labels.
-        let candidate = parsed.splitDigits ? parsed.value : core
+        let candidate = floorVersionPrefix(version)
         return versionRegex?.firstMatch(in: candidate, range: NSRange(candidate.startIndex..., in: candidate)) != nil
     }
 
@@ -115,21 +112,25 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         scalar.value >= 48 && scalar.value <= 57
     }
 
-    private static func stripFloorWhitespace(_ string: String) -> (value: String, splitDigits: Bool) {
+    /// Ignore build metadata and whitespace, but stop before a space would join two digits.
+    private static func floorVersionPrefix(_ string: String) -> String {
         var compact = String.UnicodeScalarView()
         var afterDigitSpace = false
         for scalar in string.unicodeScalars {
+            if scalar == "+" {
+                break
+            }
             if isFloorUnicodeWhitespace(scalar) {
                 afterDigitSpace = compact.last.map(isFloorAsciiDigitScalar) ?? false
                 continue
             }
             if afterDigitSpace && isFloorAsciiDigitScalar(scalar) {
-                return (String(compact), true)
+                break
             }
             afterDigitSpace = false
             compact.append(scalar)
         }
-        return (String(compact), false)
+        return String(compact)
     }
 
     private static func floorTokenLeadingDigits(_ token: Substring) -> String {
@@ -164,14 +165,7 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
     /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
     /// read the leading digits of the first three dot-separated tokens.
     private static func numericCore(_ string: String) -> [String]? {
-        var withoutBuildScalars = String.UnicodeScalarView()
-        for scalar in string.unicodeScalars {
-            if scalar == "+" {
-                break
-            }
-            withoutBuildScalars.append(scalar)
-        }
-        let compact = stripFloorWhitespace(String(withoutBuildScalars)).value
+        let compact = floorVersionPrefix(string)
         guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {
             return nil
         }

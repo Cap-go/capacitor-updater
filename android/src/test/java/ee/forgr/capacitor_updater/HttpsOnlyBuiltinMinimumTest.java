@@ -2,6 +2,7 @@ package ee.forgr.capacitor_updater;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -242,6 +243,63 @@ public class HttpsOnlyBuiltinMinimumTest {
             assertFalse(updater.set(old));
             assertTrue(updater.isUsingBuiltin());
         }
+    }
+
+    @Test
+    public void floorRejectsWhitespaceAroundVersionDelimiters() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        int index = 0;
+        for (String version : List.of(
+            "1 .2.0",
+            "1. 2.0",
+            "1\u2003.2.0",
+            "1.\u00a02.0",
+            "1.2.0\u202f-rc",
+            "1.2.0-\u2003rc",
+            "\u00a01.2.0",
+            "1.2.0\u202f",
+            "1.2.0\u2003+build"
+        )) {
+            assertThrows(CapgoUpdater.VersionBelowNativeException.class, () ->
+                updater.download("https://example.com/a.zip", version, "", "abc")
+            );
+            assertFalse(version, updater.set(retainedBundle(updater, "spaced000" + index++, version)));
+            assertTrue(updater.isUsingBuiltin());
+        }
+    }
+
+    @Test
+    public void rejectedSelectionPreservesFallbackDuringPreviewStart() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo old = retainedBundle(updater, "preview001", "1.9.9");
+        assertTrue(updater.set(live));
+        updater.prefs
+            .edit()
+            .putString("CapacitorUpdater.previewSessions", new JSONObject().put(old.getId(), new JSONObject()).toString())
+            .commit();
+        CapacitorUpdaterPlugin plugin = activationPlugin(updater);
+        plugin.setBridge(mock(com.getcapacitor.Bridge.class));
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "prefs", updater.prefs);
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "editor", updater.editor);
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "allowPreview", true);
+        PluginCall start = mock(PluginCall.class);
+        // Metadata is read after the fallback is saved and before the session becomes active.
+        when(start.getString("name")).thenAnswer((invocation) -> {
+            assertFalse(plugin.previewSessionEnabled);
+            assertEquals(live.getId(), updater.getPreviewFallbackBundle().getId());
+            assertFalse(plugin.setPreviewFromShakeMenu(old.getId()));
+            return "preview";
+        });
+        plugin.startPreviewSession(start);
+        verify(start).getString("name");
+        verify(start).resolve();
+        assertTrue(plugin.previewSessionEnabled);
+        assertNotNull("Failed selection released the starting session fallback", updater.getPreviewFallbackBundle());
+        assertTrue(updater.stats.contains("version_below_native:1.9.9"));
+        assertEquals(live.getId(), updater.getPreviewFallbackBundle().getId());
     }
 
     private void checkRejectedPreview(boolean menu, boolean active) throws Exception {

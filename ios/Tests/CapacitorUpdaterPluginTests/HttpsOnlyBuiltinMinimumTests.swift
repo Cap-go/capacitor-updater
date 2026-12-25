@@ -59,6 +59,37 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         }
     }
 
+    func testFloorRejectsWhitespaceAroundVersionDelimiters() throws {
+        let updater = makeUpdater()
+        updater.versionBuild = "2.0.0"
+        updater.builtinMinimum = true
+        let previous = updater.captureResetState()
+        defer { updater.restoreResetState(previous) }
+        let url = try XCTUnwrap(URL(string: "http://example.invalid/update.zip"))
+        let labels = [
+            "1 .2.0", "1. 2.0", "1\u{2003}.2.0", "1.\u{00A0}2.0",
+            "1.2.0\u{202F}-rc", "1.2.0-\u{2003}rc", "\u{00A0}1.2.0", "1.2.0\u{202F}", "1.2.0\u{2003}+build"
+        ]
+        for version in labels {
+            XCTAssertThrowsError(try updater.downloadVerified(url: url, version: version, sessionKey: "", expectedChecksum: "abc")) {
+                XCTAssertEqual(($0 as NSError).code, 8, version)
+            }
+            let id = String(UUID().uuidString.prefix(10))
+            let directory = try updater.getBundleDirectory(id: id)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer {
+                updater.saveBundleInfo(id: id, bundle: nil)
+                try? FileManager.default.removeItem(at: directory)
+            }
+            try Data("bundle".utf8).write(to: directory.appendingPathComponent("index.html"))
+            let bundle = BundleInfo(id: id, version: version, status: .SUCCESS, downloaded: Date(), checksum: "x")
+            XCTAssertTrue(updater.saveBundleInfo(id: id, bundle: bundle))
+            XCTAssertFalse(updater.set(id: id), version)
+            XCTAssertEqual(updater.captureResetState().currentBundlePath, previous.currentBundlePath, version)
+        }
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1 f2a9c1"))
+    }
+
     func testStoredBundleBelowMinimumCannotBeStagedOrActivated() throws {
         let updater = makeUpdater()
         let previous = updater.captureResetState()

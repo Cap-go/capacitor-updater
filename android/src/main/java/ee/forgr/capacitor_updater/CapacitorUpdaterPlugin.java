@@ -734,12 +734,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     private PreviewSelectionFailure selectPreviewMarkingIt(final String id) {
         synchronized (this.previewSelectionLock) {
-            final boolean enteringPreview = !Boolean.TRUE.equals(this.previewSessionEnabled);
-            if (!this.preparePreviewFallbackIfNeeded()) {
+            // Session start can already own a fallback before it marks the session active.
+            final boolean needsFallback =
+                !Boolean.TRUE.equals(this.previewSessionEnabled) && this.implementation.getPreviewFallbackBundle() == null;
+            if (needsFallback && !this.preparePreviewFallbackIfNeeded()) {
                 return PreviewSelectionFailure.FALLBACK;
             }
             if (!this.implementation.set(id)) {
-                if (enteringPreview && !Boolean.TRUE.equals(this.previewSessionEnabled)) {
+                if (needsFallback && !Boolean.TRUE.equals(this.previewSessionEnabled)) {
                     this.implementation.setPreviewFallbackBundle(null);
                 }
                 return PreviewSelectionFailure.SET;
@@ -4886,7 +4888,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         startNewThread(() -> {
             try {
-                if (!this.preparePreviewFallbackIfNeeded()) {
+                final boolean fallbackReady;
+                synchronized (this.previewSelectionLock) {
+                    fallbackReady = this.preparePreviewFallbackIfNeeded();
+                }
+                if (!fallbackReady) {
                     this.hidePreviewTransitionLoader("preview-session-fallback-failed");
                     call.reject("Could not save current bundle as preview fallback");
                     return;
