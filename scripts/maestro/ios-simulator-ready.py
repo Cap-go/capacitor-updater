@@ -100,7 +100,7 @@ def ready_to_write(device, started):
         # Let it drain for one probe interval inside the same boot deadline.
         print("[bootstrap] both probes stalled, pausing before the next sample")
         time.sleep(MAX_LATENCY)
-        return False
+        return None  # Both services stalled. Suppress further spawns until UI recovery.
     # The first hosted round has three serial stages: paired probes,
     # one write and its readback. Reserve two thirds for the latter two.
     return ui_ready and read is not None and time.monotonic() - started < HOSTED_STAGE_LIMIT
@@ -125,6 +125,17 @@ def drain_boot_surge(started):
         print("[bootstrap] host load unavailable, using simulator probes")
 
 
+def recover_preflight(device, surge_start, both_stalled):
+    if surge_start is not None and os.environ.get("GITHUB_ACTIONS") == "true":
+        drain_boot_surge(surge_start)
+    if both_stalled:
+        # A timed-out spawn may still be queued inside CoreSimulator.
+        # Probe only the UI while it is stalled. This sample never
+        # counts towards the required paired readiness streak.
+        while not responsive_appearance(device):
+            time.sleep(HOSTED_STAGE_LIMIT)
+
+
 def wait_for_preflight(device, required):
     # A first fast response after a stall can be transient.
     streak = 0
@@ -134,8 +145,7 @@ def wait_for_preflight(device, required):
         started = time.monotonic()
         ready = ready_to_write(device, started) if required > 1 else responsive_appearance(device)
         if not ready:
-            if required > 1 and not recovering and os.environ.get("GITHUB_ACTIONS") == "true":
-                drain_boot_surge(first_probe)
+            recover_preflight(device, first_probe if required > 1 and not recovering else None, ready is None)
             recovering = True
             streak = 0
             continue

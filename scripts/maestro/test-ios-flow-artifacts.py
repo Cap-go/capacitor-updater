@@ -1020,11 +1020,28 @@ run_edge_case_once edge-direct-network-drop
             with self.subTest(ui=ui, prefs=prefs), mock.patch.dict(
                 ready.__globals__, responsive_appearance=mock.Mock(return_value=ui), sample=mock.Mock(return_value=prefs)
             ), mock.patch.object(time, 'sleep') as pause:
-                self.assertEqual(ready('device', time.monotonic()), ui and prefs is not None)
+                result = ready('device', time.monotonic())
                 if not ui and prefs is None:
+                    self.assertIsNone(result)
                     pause.assert_called_once_with(3)
                 else:
+                    self.assertEqual(result, ui and prefs is not None)
                     pause.assert_not_called()
+
+    def test_double_stall_suspends_spawns_until_ui_recovery(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        probes = mock.Mock()
+        probes.pair.side_effect = [True, None, True, True]
+        probes.ui.side_effect = [False, False, True]
+        with mock.patch.dict(wait.__globals__, ready_to_write=lambda *_: probes.pair(),
+                             responsive_appearance=lambda _: probes.ui(), drain_boot_surge=lambda _: None), \
+                mock.patch.object(time, 'sleep') as pause:
+            wait('device', 2)
+        self.assertEqual(probes.mock_calls, [
+            mock.call.pair(), mock.call.pair(), mock.call.ui(), mock.call.ui(), mock.call.ui(),
+            mock.call.pair(), mock.call.pair(),
+        ])
+        self.assertEqual(pause.call_args_list, [mock.call(1), mock.call(1), mock.call(2)])
 
     def test_hosted_preflight_overlaps_only_read_only_probes(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')
