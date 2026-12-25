@@ -972,10 +972,11 @@ jobs:
     needs: [maestro_ios_apps, maestro_ios_live_update]
     if: ${{ !cancelled() && needs.maestro_ios_apps.result == 'success' }}
     timeout-minutes: 10
-    # Match the app build image and prefer its Xcode 26.6 simulator SDK.
-    runs-on: macOS-latest
+    # Run the baseline ZIP flow on the compact simulator used by live updates.
+    # Keep persistence and configuration variants on the latest image.
+    runs-on: ${{ matrix.os }}
     env:
-      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '26.5'
+      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: ${{ matrix.runtime }}
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
       CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
@@ -986,10 +987,16 @@ jobs:
       max-parallel: 1
       fail-fast: false
       matrix:
-        scenario:
-          - manual-zip
-          - manual-zip-no-persist
-          - manual-zip-config-guards
+        include:
+          - scenario: manual-zip
+            os: macos-15
+            runtime: '18.5'
+          - scenario: manual-zip-no-persist
+            os: macos-latest
+            runtime: '26.5'
+          - scenario: manual-zip-config-guards
+            os: macos-latest
+            runtime: '26.5'
     steps:
       # Avoid indexing extracted apps and first-boot simulator data while XCTest launches.
       - &maestro_host_indexing
