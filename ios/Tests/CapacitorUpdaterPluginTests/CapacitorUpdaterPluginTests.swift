@@ -236,9 +236,10 @@ private class FreshDownloadCapgoUpdater: CapgoUpdater {
 private final class SplashTimeoutCapgoUpdater: FreshDownloadCapgoUpdater {
     var stagePendingReloadCalls = 0
     private var queuedBundle: BundleInfo?
+    var emptyQueueBundle: BundleInfo?
 
     override func getNextBundle() -> BundleInfo? {
-        queuedBundle
+        queuedBundle ?? emptyQueueBundle
     }
 
     override func clearNextBundleIfMatches(bundleId: String) -> Bool {
@@ -3593,7 +3594,9 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(implementation.getNextBundle()?.getId(), BundleInfo.ID_BUILTIN)
     }
 
-    func testFailedDirectUpdateQueuesRetryAfterReloadFloorDiscard() throws {
+    private func runDirectUpdateWithReloadFloorDiscard(
+        markStagedError: Bool, emptyQueueBundle: BundleInfo? = nil
+    ) throws -> (SplashTimeoutCapacitorUpdaterPlugin, SplashTimeoutCapgoUpdater, BundleInfo) {
         let (plugin, updater) = try makeSplashTimeoutPlugin()
         defer { plugin.onReload = nil; clearDelayStorage() }
         let legacy = makeOnlyDownloadBundle(id: "legacy0001", version: "1.5.0")
@@ -3607,53 +3610,49 @@ class CapacitorUpdaterTests: XCTestCase {
         var reloaded = false
         let call = try XCTUnwrap(CAPPluginCall(callbackId: "floor", options: [:],
             success: { _, _ in reloaded = true }, error: { _ in XCTFail("Expected current bundle reload") }))
-        // The direct reload fails, but the nested JS reload succeeds and discards the legacy entry.
-        plugin.reloadResult = { call in call != 1 }
+        updater.emptyQueueBundle = emptyQueueBundle
+        if !markStagedError {
+            // The direct reload fails, but the nested JS reload succeeds and discards the legacy entry.
+            plugin.reloadResult = { call in call != 1 }
+        }
         plugin.onReload = {
             plugin.onReload = nil
             XCTAssertEqual(updater.getNextBundle()?.getId(), legacy.getId())
             plugin.reload(call)
-            XCTAssertNil(updater.getNextBundle())
+            if emptyQueueBundle == nil {
+                XCTAssertNil(updater.getNextBundle())
+            } else {
+                XCTAssertEqual(updater.getNextBundle()?.isUnknown(), true)
+            }
+            if markStagedError {
+                updater.storedBundleInfoOverrides[staged.getId()] = self.makeOnlyDownloadBundle(
+                    id: staged.getId(), version: staged.getVersionName(), status: .ERROR
+                )
+            }
         }
 
         plugin.backgroundDownload()
 
         XCTAssertTrue(reloaded)
         XCTAssertEqual(updater.getCurrentBundle().getId(), previousId)
-        XCTAssertEqual(updater.getNextBundle()?.getId(), staged.getId())
-        XCTAssertTrue(plugin.notifiedEventNames.contains("updateAvailable"))
-        XCTAssertFalse(plugin.notifiedEventNames.contains("downloadFailed"))
-        XCTAssertFalse(updater.sentStatsActions.contains("download_fail"))
+        return (plugin, updater, staged)
+    }
+
+    func testFailedDirectUpdateQueuesRetryAfterReloadFloorDiscard() throws {
+        // Production resolves a missing next ID to an unknown bundle. Also exercise the fixture's nil case.
+        for emptyQueueBundle in [nil, CapgoUpdater().getBundleInfo(id: nil)] {
+            let (plugin, updater, staged) = try runDirectUpdateWithReloadFloorDiscard(
+                markStagedError: false, emptyQueueBundle: emptyQueueBundle
+            )
+            XCTAssertEqual(updater.getNextBundle()?.getId(), staged.getId())
+            XCTAssertTrue(plugin.notifiedEventNames.contains("updateAvailable"))
+            XCTAssertFalse(plugin.notifiedEventNames.contains("downloadFailed"))
+            XCTAssertFalse(updater.sentStatsActions.contains("download_fail"))
+        }
     }
 
     func testDirectUpdateRollbackPreservesReloadFloorDiscard() throws {
-        let (plugin, updater) = try makeSplashTimeoutPlugin()
-        defer { plugin.onReload = nil; clearDelayStorage() }
-        let legacy = makeOnlyDownloadBundle(id: "legacy0001", version: "1.5.0")
-        updater.existingBundleValue = legacy
-        updater.storedBundleInfoOverrides[legacy.getId()] = legacy
-        XCTAssertTrue(updater.setNextBundle(next: legacy.getId()))
-        updater.versionBuild = "2.0.0"
-        updater.builtinMinimum = true
-        let previousId = updater.getCurrentBundle().getId()
-        let staged = try XCTUnwrap(updater.downloadedBundleValue)
-        var reloaded = false
-        let call = try XCTUnwrap(CAPPluginCall(callbackId: "floor", options: [:],
-            success: { _, _ in reloaded = true }, error: { _ in XCTFail("Expected current bundle reload") }))
-        plugin.onReload = {
-            plugin.onReload = nil
-            XCTAssertEqual(updater.getNextBundle()?.getId(), legacy.getId())
-            plugin.reload(call)
-            XCTAssertNil(updater.getNextBundle())
-            updater.storedBundleInfoOverrides[staged.getId()] = self.makeOnlyDownloadBundle(
-                id: staged.getId(), version: staged.getVersionName(), status: .ERROR
-            )
-        }
-
-        plugin.backgroundDownload()
-
-        XCTAssertTrue(reloaded)
-        XCTAssertEqual(updater.getCurrentBundle().getId(), previousId)
+        let (_, updater, _) = try runDirectUpdateWithReloadFloorDiscard(markStagedError: true)
         XCTAssertNil(updater.getNextBundle())
     }
 
