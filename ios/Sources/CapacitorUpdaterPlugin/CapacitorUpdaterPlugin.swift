@@ -5160,7 +5160,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return queued
     }
 
-    private func preferredAutoUpdateBundle(existing: BundleInfo?, latestVersionName: String, offeredZipChecksum: String? = nil) -> BundleInfo? {
+    private func recordedDownloadFingerprint(bundleId: String) -> CompletedDownloadFingerprint? {
+        self.downloadLock.lock()
+        defer { self.downloadLock.unlock() }
+        return self.completedDownloadFingerprintsByBundleId[bundleId]
+    }
+
+    private func preferredAutoUpdateBundle(
+        existing: BundleInfo?,
+        latestVersionName: String,
+        offeredZipChecksum: String? = nil,
+        requestedManifest: [ManifestFingerprintEntry]? = nil
+    ) -> BundleInfo? {
         guard let existing else {
             return nil
         }
@@ -5172,10 +5183,21 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            self.implementation.isBundleOnDisk(id: existing.getId()) {
             return existing
         }
+        // Same rule for a manifest offer: a usable lookup result recorded with that exact manifest is the right bundle.
+        if let requestedManifest,
+           self.recordedDownloadFingerprint(bundleId: existing.getId()) == .manifest(requestedManifest),
+           !existing.isErrorStatus(), !existing.isDeleted(), !existing.isDeleting(), !existing.isDownloading(),
+           self.implementation.isBundleOnDisk(id: existing.getId()) {
+            return existing
+        }
         // Prefer the queued bundle only when it is usable; an errored or missing queued bundle must not
-        // displace a usable lookup result.
+        // displace a usable lookup result, nor may one recorded in this process with other content than the
+        // requested manifest. A queued bundle with no record keeps the legacy version-name reuse.
         if let queued = self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: existing.getId()) {
-            return queued
+            let recorded = self.recordedDownloadFingerprint(bundleId: queued.getId())
+            if requestedManifest == nil || recorded == nil || recorded == requestedManifest.map({ .manifest($0) }) {
+                return queued
+            }
         }
         if existing.isDeleted() || existing.isDeleting() {
             return nil
@@ -6237,18 +6259,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     // or a different manifest is a mismatch. A copy with no record predates this process and keeps
                     // the legacy version-name reuse.
                     let hasMismatchedManifestFingerprint: Bool
+                    // The instance check also returns false once retries are exhausted, so incomplete rows are excluded
+                    // explicitly: a mismatch on one must not start an uncharged download past the retry cap.
                     if let existing = nextImpl,
                        !existing.isErrorStatus(),
+                       !Self.shouldRetryDownloadForExistingBundle(existing),
                        !self.shouldRetryDownloadForExistingBundle(
                            existing,
                            latestVersionName: latestVersionName,
                            current: current
                        ),
                        let requestedManifestEntries {
-                        self.downloadLock.lock()
-                        let recorded = self.completedDownloadFingerprintsByBundleId[existing.getId()]
+                        let recorded = self.recordedDownloadFingerprint(bundleId: existing.getId())
                             ?? versionSnapshot.recordedFingerprint
-                        self.downloadLock.unlock()
                         if let recorded {
                             hasMismatchedManifestFingerprint = recorded != .manifest(requestedManifestEntries)
                         } else {
@@ -6319,7 +6342,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         nextImpl = self.preferredAutoUpdateBundle(
                             existing: existing,
                             latestVersionName: latestVersionName,
-                            offeredZipChecksum: offeredZipChecksum
+                            offeredZipChecksum: offeredZipChecksum,
+                            requestedManifest: requestedManifestEntries
                         )
                     }
                     if !needsDownload, !inFlightDownload, let active = nextImpl, active.isDownloading() {
