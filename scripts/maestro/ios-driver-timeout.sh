@@ -9,7 +9,12 @@ run_with_timeout() (
 )
 
 run_ios_driver_startup() {
-  local flow_seconds="$1" startup_seconds=$((MAESTRO_DRIVER_STARTUP_TIMEOUT / 1000))
+  # Strip decimal padding and bound the string before Bash arithmetic.
+  [[ "$MAESTRO_DRIVER_STARTUP_TIMEOUT" =~ ^0*([1-9][0-9]*)$ ]] || return 2
+  local milliseconds="${BASH_REMATCH[1]}"
+  if (( ${#milliseconds} > 6 || milliseconds > 600000 )); then milliseconds=600000; fi
+  local flow_seconds="$1" startup_seconds=$((milliseconds / 1000))
+  local -x MAESTRO_DRIVER_STARTUP_TIMEOUT="$milliseconds"
   shift
   if (( flow_seconds < startup_seconds )); then startup_seconds=$flow_seconds; fi
   (( startup_seconds > 0 )) || return 124

@@ -407,6 +407,18 @@ run_ios_driver_startup 420 bash
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ['10', '90'])
 
+    def test_driver_startup_bounds_decimal_milliseconds(self):
+        helper = pathlib.Path(__file__).with_name('ios-driver-timeout.sh').read_text()
+        for value, status, expected in [('0001080', 0, '1 1080'), ('9' * 30, 0, '600 600000'),
+                                        ('600001', 0, '600 600000'), ('000', 2, ''), ('1+2', 2, '')]:
+            result = self.run_shell(helper + r'''
+exec_ios_supervisor() { echo "$1 $MAESTRO_DRIVER_STARTUP_TIMEOUT"; }
+MAESTRO_DRIVER_STARTUP_TIMEOUT="$TEST_END"
+run_ios_driver_startup 600 bash
+''', ending=value)
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected)
+
     def test_parent_cancellation_stops_smoke_registration(self):
         smoke = (pathlib.Path(__file__).resolve().parents[1] / 'test-maestro-ios.sh').read_text()
         start = smoke.index('    run_ios_cancellable "$launch_limit"')
