@@ -364,7 +364,8 @@ reinstall_example_app() {
   fi
 
   if (( $# )); then
-    run_ios_cancellable "$1" startup xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
+    local install_timeout="$1"
+    run_ios_cancellable "$install_timeout" startup xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
   else
     xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
   fi
@@ -998,13 +999,16 @@ run_scenario() {
   control_server reset "$scenario_id"
   # Give XCTest the first install on a fresh hosted simulator. The direct
   # flow owns both installs so their elapsed time comes out of one budget.
-  local install_after_driver=0
+  local install_after_driver
   case "$scenario_id" in
     always|legacy-true|on-launch|at-install)
       if [[ "$SKIP_BUILD" == 1 && "$ASSUME_CLEAN_INSTALL" == 1 && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
         install_after_driver=1
+      else
+        install_after_driver=0
       fi
       ;;
+    *) install_after_driver=0 ;;
   esac
   if [[ "$install_after_driver" == 0 ]]; then
     build_and_install_scenario "$scenario_id"
