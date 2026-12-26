@@ -30,6 +30,19 @@ def process_running(pid):
 
 
 class AndroidDriverTests(unittest.TestCase):
+    def test_driver_timeout_preserves_shell_status(self):
+        run = runpy.run_path(str(RUNNER))['run']
+        for error in (subprocess.TimeoutExpired('adb', 30), TimeoutError('deadline'), None):
+            cli = mock.Mock()
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(run.__globals__, ROOT=pathlib.Path(directory), run_command=cli,
+                                    install_driver=mock.Mock(side_effect=error)), \
+                    mock.patch.dict(os.environ, CAPGO_PREINSTALL_ANDROID_DRIVER='1',
+                                    MAESTRO_DRIVER_STARTUP_TIMEOUT='300000'), \
+                    mock.patch.object(time, 'monotonic', side_effect=[0, 300]):
+                self.assertEqual(run(600, 'manual-zip', 'emulator-5554'), 124)
+                cli.assert_not_called()
+
     def test_driver_preinstall(self):
         run = runpy.run_path(str(RUNNER))['run']
         with tempfile.TemporaryDirectory() as directory:

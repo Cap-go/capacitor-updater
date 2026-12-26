@@ -79,12 +79,17 @@ def run(timeout, scenario, device):
     if env.get('CAPGO_PREINSTALL_ANDROID_DRIVER') == '1':
         started = time.monotonic()
         driver_budget = int(env['MAESTRO_DRIVER_STARTUP_TIMEOUT'])
-        install_driver(device, started + min(timeout, driver_budget / 1000))
+        try:
+            install_driver(device, started + min(timeout, driver_budget / 1000))
+        except (subprocess.TimeoutExpired, TimeoutError) as error:
+            print(f'Android driver installation timed out: {error}', file=sys.stderr)
+            return 124
         elapsed = time.monotonic() - started
         remaining_ms = driver_budget - int(elapsed * 1000)
         timeout -= elapsed
         if remaining_ms <= 0 or timeout <= 0:
-            raise TimeoutError('Android driver installation exhausted startup budget')
+            print('Android driver installation exhausted startup budget', file=sys.stderr)
+            return 124
         env['MAESTRO_DRIVER_STARTUP_TIMEOUT'] = str(remaining_ms)
         command.append('--no-reinstall-driver')
     return run_command(command, report, timeout, env)
