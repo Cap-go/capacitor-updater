@@ -150,8 +150,7 @@ def deprioritize_simulator_engagement():
 
 
 def recover_preflight(device, surge_start, both_stalled):
-    if surge_start is not None and os.environ.get("GITHUB_ACTIONS") == "true":
-        drain_boot_surge(surge_start)
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     if both_stalled:
         # A timed-out spawn may still be queued inside CoreSimulator.
         # Probe only the UI while it is stalled. This sample never
@@ -163,9 +162,13 @@ def recover_preflight(device, surge_start, both_stalled):
             if responsive_appearance(device) and time.monotonic() - started < HOSTED_STAGE_LIMIT:
                 break
             time.sleep(HOSTED_STAGE_LIMIT)
+    elif surge_start is not None and hosted:
+        # Only partial stalls lack a UI recovery gate. Do not spend the
+        # first minute watching host load before checking a stalled UI.
+        drain_boot_surge(surge_start)
     # On-demand services can start during the UI stall, including a later
     # stall after the initial surge. Avoid scanning on every slow sample.
-    if (surge_start is not None or both_stalled) and os.environ.get("GITHUB_ACTIONS") == "true":
+    if hosted and (surge_start is not None or both_stalled):
         deprioritize_simulator_engagement()
 
 

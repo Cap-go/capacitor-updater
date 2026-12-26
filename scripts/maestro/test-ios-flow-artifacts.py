@@ -1091,7 +1091,7 @@ run_edge_case_once edge-direct-network-drop
         ])
         self.assertEqual(pause.call_args_list, [mock.call(1), mock.call(1), mock.call(2)])
 
-    def test_late_engagement_service_checked_after_each_ui_recovery(self):
+    def test_double_stalls_gate_on_ui_without_serial_load_wait(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         events = mock.Mock()
         events.pair.side_effect = [None, None, True, True]
@@ -1103,7 +1103,7 @@ run_edge_case_once edge-direct-network-drop
         ):
             wait('device', 2)
         self.assertEqual(events.mock_calls, [
-            mock.call.pair(), mock.call.drain(), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
+            mock.call.pair(), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
             mock.call.priority(), mock.call.pair(), mock.call.ui(), mock.call.priority(),
             mock.call.pair(), mock.call.pause(2), mock.call.pair(),
         ])
