@@ -90,7 +90,7 @@ console.log(
   'Smoke sequence checks passed (refresh failure cleanup, stale marker reset, action serialization, duplicate suppression).',
 );
 
-const bootstrapStart = source.indexOf('async function bootstrap()');
+const bootstrapStart = source.indexOf('async function notifyDuringBootstrap()');
 const bootstrapEnd = source.indexOf('\nbindActionButton(', bootstrapStart);
 const verifyStart = source.indexOf('async function verifyPersistedRuntimeConfig(');
 const verifyEnd = source.indexOf('\nasync function runGetLatestCheck()', verifyStart);
@@ -155,7 +155,7 @@ function bootHarness(overrides = {}) {
     },
     ...overrides,
   });
-  // Only the two fixed functions read from the checked-in example app are executed.
+  // Only the fixed functions read from the checked-in example app are executed.
   vm.runInContext(bootSource, context); // NOSONAR trusted repository code executed in this isolated test harness
   return context;
 }
