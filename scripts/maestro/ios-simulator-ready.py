@@ -151,8 +151,9 @@ def deprioritize_simulator_engagement():
 
 def recover_preflight(device, surge_start, both_stalled):
     if surge_start is not None and os.environ.get("GITHUB_ACTIONS") == "true":
-        deprioritize_simulator_engagement()
         drain_boot_surge(surge_start)
+        # On-demand services may not exist yet at the first missed probe.
+        deprioritize_simulator_engagement()
     if both_stalled:
         # A timed-out spawn may still be queued inside CoreSimulator.
         # Probe only the UI while it is stalled. This sample never
@@ -197,10 +198,10 @@ def wait_for_ui(device):
     enable_reduce_motion(device)
     responsive = 1 if responsive_preferences(device, started, hosted) else 0
     while responsive < required:
-        if hosted and not responsive:
-            # A slow readback or timed-out UI query can leave work queued
-            # after the client exits. Yield one stage before sampling again
-            # inside the same boot deadline. Never repeat the write.
+        if hosted:
+            # A fast read during recovery can still leave the next spawn
+            # queued. Space both samples inside the existing boot deadline.
+            # The pause is outside the measured round. Never repeat the write.
             time.sleep(HOSTED_STAGE_LIMIT)
         started = time.monotonic()
         if responsive_appearance(device) and responsive_preferences(device, started, hosted):

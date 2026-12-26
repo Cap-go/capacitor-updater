@@ -974,11 +974,12 @@ run_edge_case_once edge-direct-network-drop
 
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true', CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), mock.patch.dict(
             wait.__globals__, drain_boot_surge=lambda _: events.append('drain'), time=mock.Mock(sleep=lambda delay: events.append(f'pause {delay:g}')),
+            deprioritize_simulator_engagement=lambda: events.append('priority'),
             ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
         ):
             wait('device')
-        self.assertEqual(events, [True, False, 'drain', True, 'pause 2', False, True, 'pause 2', True, 'write'])
+        self.assertEqual(events, [True, False, 'drain', 'priority', True, 'pause 2', False, True, 'pause 2', True, 'write', 'pause 1'])
 
     def test_engagement_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_engagement']
@@ -1036,8 +1037,8 @@ run_edge_case_once edge-direct-network-drop
             wait('device')
         self.assertEqual(events.mock_calls, [
             mock.call.write(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.pause(1),
-            mock.call.ui(), mock.call.read(), mock.call.ui(), mock.call.read(), mock.call.pause(1),
-            mock.call.ui(), mock.call.read(), mock.call.ui(), mock.call.read(),
+            mock.call.ui(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.read(), mock.call.pause(1),
+            mock.call.ui(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.read(),
         ])
 
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
