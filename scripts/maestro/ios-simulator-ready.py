@@ -224,13 +224,17 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     return next_scan
 
 
-def pace_slow_pairs(ready, required, recovering, slow_pairs):
+def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
     # Double stalls already pause and wait for UI recovery.
     if required == 1 or ready is None:
         return 0
     slow_pairs += 1
     if recovering:
-        time.sleep(min(slow_pairs * HOSTED_STAGE_LIMIT, MAX_LATENCY))
+        # A slow pair already spaces out requests. Keep one quiet stage
+        # after it, but do not add a full probe budget to a near-timeout.
+        interval = min(slow_pairs * HOSTED_STAGE_LIMIT, MAX_LATENCY)
+        elapsed = time.monotonic() - started
+        time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
     return slow_pairs
 
 
@@ -253,7 +257,7 @@ def sample_preflight(device, required, worker):
         started = time.monotonic()
         ready = ready_to_write(device, started, worker) if required > 1 else responsive_appearance(device)
         if not ready:
-            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs)
+            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started)
             # After both services time out, even two fast pairs can be a
             # brief lull. Sample once more before the one-shot write.
             double_stall_seen = double_stall_seen or ready is None

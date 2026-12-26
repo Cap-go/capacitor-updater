@@ -1125,6 +1125,17 @@ run_edge_case_once edge-direct-network-drop
             mock.call(3), mock.call(1), mock.call(1), mock.call(2), mock.call(2), mock.call(1), mock.call(2), mock.call(2),
         ])
 
+    def test_slow_pairs_credit_probe_time_but_preserve_a_quiet_stage(self):
+        pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
+        clock = mock.Mock()
+        with mock.patch.dict(pace.__globals__, time=clock):
+            for elapsed, pause in [(1.25, 1.75), (2.99, 1), (3.5, 1)]:
+                with self.subTest(elapsed=elapsed):
+                    clock.monotonic.return_value = 10 + elapsed
+                    self.assertEqual(pace(False, 2, True, 2, 10), 3)
+                    clock.sleep.assert_called_once_with(pause)
+                    clock.sleep.reset_mock()
+
     def test_slow_pairs_back_off_and_reset_after_fast_sample(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         pairs = mock.Mock(side_effect=[None, False, False, False, False, True, False, True, True, True])
