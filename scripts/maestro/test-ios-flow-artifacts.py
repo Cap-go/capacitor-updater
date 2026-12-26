@@ -1130,10 +1130,15 @@ run_edge_case_once edge-direct-network-drop
     def test_slow_ui_reply_does_not_resume_spawns_after_double_stall(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
         clock = mock.Mock()
-        clock.monotonic.side_effect = [0, 2.30, 4, 6.91, 8, 10.47, 12, 13, 14, 14.99]
+        clock.monotonic.side_effect = [0, 2.30, 4, 6.91, 8, 10.47, 12, 13, 14, 14.99, 15]
         ui = mock.Mock(return_value=True)
-        with mock.patch.dict(recover.__globals__, responsive_appearance=ui, time=clock):
-            recover('device', None, True)
+        adjust = mock.Mock()
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            recover.__globals__, responsive_appearance=ui, time=clock, deprioritize_simulator_engagement=adjust,
+        ):
+            next_scan = recover('device', None, True)
+        adjust.assert_called_once_with()
+        self.assertEqual(next_scan, 30)
         self.assertEqual(ui.call_count, 5)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
 
