@@ -81,12 +81,13 @@ wait_for_registration() {
   echo "Resolved Maestro XCTest runner by bundle ID after ${SECONDS}s"
 }
 
-# Hosted live flows install into a fresh simulator. Launch by bundle ID
+# Hosted live and smoke flows install into a fresh simulator. Launch by bundle ID
 # directly: resolving the container separately costs another simulator
 # round trip and still cannot establish FrontBoard readiness.
 registration_pending=0
 if [[ "${GITHUB_ACTIONS:-}" == true && "${CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL:-}" == 1 &&
-      "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" == "$prepared" ]]; then
+      ( "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" == "$prepared" ||
+        "${CAPGO_MAESTRO_SMOKE_DRIVER_DIR:-}" == "$prepared" ) ]]; then
   registration_pending=1
 else
   wait_for_registration

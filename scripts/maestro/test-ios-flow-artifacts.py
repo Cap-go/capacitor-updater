@@ -276,7 +276,7 @@ case "$2" in
     echo "$HOME/prepared/maestro-driver-iosUITests-Runner.app" ;;
   launch)
     case "$LAUNCH" in
-      fresh|fresh-delayed|fresh-error) test -f "$HOME/installed" || exit 8 ;;
+      fresh|fresh-smoke|fresh-delayed|fresh-error) test -f "$HOME/installed" || exit 8 ;;
       *) test -f "$HOME/registered" || exit 8 ;;
     esac
     case "$LAUNCH" in
@@ -296,7 +296,7 @@ case "$2" in
         echo "$$" > "$HOME/client-pid"
         echo "$4: 123" >> "$HOME/started"
         exec sleep 30 ;;
-      fresh|slow-lookup) : ;;
+      fresh|fresh-smoke|slow-lookup) : ;;
       fresh-error) exit 7 ;;
       delayed|fresh-delayed|wrong)
         if [ ! -f "$HOME/denied" ]; then
@@ -368,7 +368,7 @@ esac''',
         # Launch must use the already extracted app.
         (lib / 'maestro-ios-driver.jar').unlink()
         for free, launch, expected in [('0', '0', 1), ('1', '7', 7), ('1', '0', 0), ('1', 'wrong', 1), ('1', 'delayed', 0),
-                                       ('1', 'fresh', 0), ('1', 'fresh-delayed', 0), ('1', 'fresh-error', 7),
+                                       ('1', 'fresh', 0), ('1', 'fresh-smoke', 0), ('1', 'fresh-delayed', 0), ('1', 'fresh-error', 7),
                                        ('1', 'handoff', 0), ('1', 'handoff-failure', 7), ('1', 'handoff-unready', 124),
                                        ('1', 'handoff-truncated', 124), ('1', 'handoff-status-failure', 7),
                                        ('1', 'blocked', 0), ('1', 'unavailable', 7), ('1', 'slow-lookup', 0)]:
@@ -390,11 +390,12 @@ esac''',
                 (root / 'truncate').touch()
             supervisor = source.with_name('ios-driver-timeout.sh')
             command = 'source "$1"; MAESTRO_DRIVER_STARTUP_TIMEOUT=4000; run_ios_driver_startup 4 bash "$2" selected "$3" "$4"'
+            driver_dir = 'CAPGO_MAESTRO_SMOKE_DRIVER_DIR' if launch == 'fresh-smoke' else 'CAPGO_MAESTRO_LIVE_DRIVER_DIR'
             result = subprocess.run(['bash', '-c', command, '_', str(supervisor), str(script), str(work), str(prepared)],
                                     env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin',
                                          'GITHUB_ACTIONS': 'true',
                                          'CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL': '1' if launch.startswith('fresh') else '0',
-                                         'CAPGO_MAESTRO_LIVE_DRIVER_DIR': str(prepared),
+                                         driver_dir: str(prepared),
                                          'FREE': free, 'LAUNCH': launch, 'CAPGO_DRIVER_LOG_DIR': str(work)},
                                     capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, expected, result.stderr)
