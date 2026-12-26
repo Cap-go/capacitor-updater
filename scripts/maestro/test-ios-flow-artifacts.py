@@ -973,7 +973,8 @@ run_edge_case_once edge-direct-network-drop
             return events[-1]
 
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true', CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), mock.patch.dict(
-            wait.__globals__, drain_boot_surge=lambda _: events.append('drain'), time=mock.Mock(sleep=lambda delay: events.append(f'pause {delay:g}')),
+            wait.__globals__, drain_boot_surge=lambda _: events.append('drain'),
+            time=mock.Mock(monotonic=lambda: 0, sleep=lambda delay: events.append(f'pause {delay:g}')),
             deprioritize_simulator_engagement=lambda: events.append('priority'),
             ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
@@ -1107,6 +1108,24 @@ run_edge_case_once edge-direct-network-drop
             mock.call.priority(), mock.call.pair(), mock.call.ui(), mock.call.priority(),
             mock.call.pair(), mock.call.pause(2), mock.call.pair(),
         ])
+
+    def test_late_engagement_activation_during_slow_pairs(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        scans = []
+        samples = iter([(0, None), (6, False), (14, False), (15, False), (17, True), (19, True)])
+
+        def pair(*_):
+            now, ready = next(samples)
+            clock.monotonic.return_value = now
+            return ready
+
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, responsive_appearance=lambda _: True, time=clock,
+            deprioritize_simulator_engagement=lambda: scans.append(clock.monotonic()),
+        ):
+            wait('device', 2)
+        self.assertEqual(scans, [0, 15])
 
     def test_slow_ui_reply_does_not_resume_spawns_after_double_stall(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']

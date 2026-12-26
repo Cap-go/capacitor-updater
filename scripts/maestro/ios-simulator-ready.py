@@ -149,7 +149,7 @@ def deprioritize_simulator_engagement():
         print(f"[bootstrap] skipped engagement priority adjustment: {type(error).__name__}")
 
 
-def recover_preflight(device, surge_start, both_stalled):
+def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     if both_stalled:
         # A timed-out spawn may still be queued inside CoreSimulator.
@@ -166,15 +166,20 @@ def recover_preflight(device, surge_start, both_stalled):
         # Only partial stalls lack a UI recovery gate. Do not spend the
         # first minute watching host load before checking a stalled UI.
         drain_boot_surge(surge_start)
-    # On-demand services can start during the UI stall, including a later
-    # stall after the initial surge. Avoid scanning on every slow sample.
-    if hosted and (surge_start is not None or both_stalled):
+    # Engagement can start after UI recovery while paired probes are
+    # still slow. Space process snapshots by five probe budgets unless
+    # both services stall again. No extra sleep is needed.
+    if hosted and (both_stalled or surge_start is not None or
+                   (next_scan is not None and time.monotonic() >= next_scan)):
         deprioritize_simulator_engagement()
+        return time.monotonic() + 5 * MAX_LATENCY
+    return next_scan
 
 
 def wait_for_preflight(device, required):
     # A first fast response after a stall can be transient.
     streak = 0
+    next_scan = None
     recovering = False
     # Only paired probes have a one-time boot surge window.
     surge_start = time.monotonic() if required > 1 else None
@@ -187,7 +192,7 @@ def wait_for_preflight(device, required):
             # Double stalls already pause and wait for UI recovery.
             if recovering and required > 1 and ready is False:
                 time.sleep(HOSTED_STAGE_LIMIT)
-            recover_preflight(device, surge_start, ready is None)
+            next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
             surge_start = None
             recovering = True
             streak = 0
