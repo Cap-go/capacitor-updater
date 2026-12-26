@@ -1054,6 +1054,18 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(events.mock_calls, [mock.call.sleep(15), mock.call.adjust(services | late_services)]
                              + [mock.call.sleep(15), mock.call.adjust(late_services)] * 4)
 
+    def test_health_priority_only_targets_simulator_children_in_both_stages(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = '1 0 launchd\n2 1 launchd_sim\n3 1 healthd\n4 1 healthappd\n5 2 healthd\n6 2 healthappd\n7 2 Health'
+        for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
+            lower = mock.Mock()
+            with self.subTest(stage=stage), mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                self.assertEqual(lower.mock_calls, [mock.call(5, 'healthd'), mock.call(6, 'healthappd')])
+
     def test_driver_scan_ignores_host_services_and_simulator_ui(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
@@ -1186,7 +1198,12 @@ run_edge_case_once edge-direct-network-drop
                              time=mock.Mock(monotonic=mock.Mock(return_value=10))), ThreadPoolExecutor(max_workers=1) as worker:
             self.assertFalse(ready('device', 8.61, worker))
             self.assertFalse(ready('device', 9, worker))
-            self.assertTrue(ready('device', 9.09, worker))
+            with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
+                self.assertTrue(ready('device', 9.09, worker))
+            with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                self.assertFalse(ready('device', 9.34, worker))
+                self.assertFalse(ready('device', 9.50, worker))
+                self.assertTrue(ready('device', 9.51, worker))
 
     def test_disabled_motion_setting_fails_boot_after_one_write(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='wrong-readback')

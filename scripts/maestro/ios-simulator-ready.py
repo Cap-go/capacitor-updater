@@ -11,7 +11,9 @@ MAX_LATENCY = 3
 HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 # First-boot calendar and widget work also competes with UI probes.
 # Match ps ucomm exactly, including its truncated extraction service name.
-BACKGROUND_SERVICES = frozenset((
+# Health indexing can start during boot or later during driver installation.
+HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
+BACKGROUND_SERVICES = HEALTH_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
     "amsengagementd", "AMDEngagementExt", "diagnosticd", "mobileassetd",
     "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
@@ -19,7 +21,7 @@ BACKGROUND_SERVICES = frozenset((
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
-DRIVER_BACKGROUND_SERVICES = frozenset((
+DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | frozenset((
     "assistantd", "assistant_servic",
     "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
     "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
@@ -116,7 +118,12 @@ def ready_to_write(device, started, worker):
         return None  # Both services stalled. Suppress further spawns until UI recovery.
     # The first hosted round has three serial stages: paired probes,
     # one write and its readback. Reserve two thirds for the latter two.
-    return ui_ready and read is not None and time.monotonic() - started < HOSTED_STAGE_LIMIT
+    # Hosted responses near half a second have preceded a stalled write.
+    # Require headroom for first-boot contention before the one-shot mutation.
+    limit = HOSTED_STAGE_LIMIT
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+        limit /= 2
+    return ui_ready and read is not None and time.monotonic() - started < limit
 
 
 def load_spike(recent, baseline):
