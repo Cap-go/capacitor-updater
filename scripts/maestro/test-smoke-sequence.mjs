@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import vm from 'node:vm';
 
 const source = await readFile(new URL('../../example-app/src/main.js', import.meta.url), 'utf8');
@@ -185,17 +186,30 @@ assert.equal(iosBoot.bootResult, undefined);
 assert.equal(iosBoot.state.harnessReady, false);
 console.log('Boot checks passed (Android native fallback, native failure, iOS debug gate).');
 
-for (const [label, platform, skip, concurrent] of [
+const listenerError = new Error('listener registration failed');
+const listenerFailure = bootHarness({
+  platform: 'ios',
+  scenarioId: 'on-launch',
+  buildLabel: 'on-launch-v1',
+  bootActionFromStorage: 'none',
+  attachListeners: async () => {
+    throw listenerError;
+  },
+});
+await listenerFailure.startBootstrap();
+assert.equal(listenerFailure.bootError, listenerError);
+assert.equal(listenerFailure.state.harnessReady, false);
+
+for (const [label, platform, skip, concurrent, notifyFirst] of [
+  ['on-launch-v1', 'ios', false, true, true],
   ['on-launch-v1', 'ios', false, true],
   ['on-launch-builtin', 'ios', false, false],
   ['on-launch-v1', 'android', false, false],
   ['on-launch-v1', 'ios', true, false],
 ]) {
   const events = [];
-  let finishListeners;
-  const listeners = new Promise((resolve) => {
-    finishListeners = resolve;
-  });
+  const listeners = Promise.withResolvers();
+  const notification = Promise.withResolvers();
   const boot = bootHarness({
     platform,
     scenarioId: 'on-launch',
@@ -205,16 +219,21 @@ for (const [label, platform, skip, concurrent] of [
     renderState: () => events.push('render'),
     attachListeners: () => {
       events.push('listeners');
-      return listeners;
+      return listeners.promise;
     },
-    performNotifyAppReady: async () => events.push('notify'),
+    performNotifyAppReady: () => {
+      events.push('notify');
+      return notification.promise;
+    },
     addEvent: () => events.push('skip'),
   });
   const pending = boot.bootstrap();
   assert.deepEqual(events, concurrent ? ['render', 'listeners', 'notify'] : ['render', 'listeners']);
-  await Promise.resolve();
+  const [first, second] = notifyFirst || skip ? [notification, listeners] : [listeners, notification];
+  first.resolve();
+  await nextTurn();
   assert.equal(boot.state.harnessReady, false);
-  finishListeners();
+  second.resolve();
   await pending;
   assert.equal(boot.state.harnessReady, true);
   assert.deepEqual(events, ['render', 'listeners', skip ? 'skip' : 'notify', 'render']);

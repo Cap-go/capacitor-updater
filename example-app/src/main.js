@@ -3634,6 +3634,14 @@ async function bootstrap() {
   await attachMaestroDeepLinks();
 }
 
+async function startBootstrap() {
+  try {
+    await bootstrap();
+  } catch (error) {
+    console.error('Example app bootstrap failed', error);
+  }
+}
+
 bindActionButton(elements.refreshButton, () => {
   if (shouldIgnoreActionTrigger()) {
     return;
@@ -3659,4 +3667,4 @@ bindActionButton(elements.quickRunSmokeSequenceButton, () => {
   });
 });
 
-void bootstrap();
+void startBootstrap();
