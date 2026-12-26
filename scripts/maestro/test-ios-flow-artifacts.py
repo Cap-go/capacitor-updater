@@ -986,7 +986,9 @@ run_edge_case_once edge-direct-network-drop
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
                     '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd\n8 1 diagnosticd\n'
-                    '9 1 mobileassetd\n10 3 mobileassetd\n11 3 mobileassetd2')
+                    '9 1 mobileassetd\n10 3 mobileassetd\n11 3 mobileassetd2\n'
+                    '12 3 MobileCal\n13 3 PeopleWidget_iOS\n14 3 STExtractionServ\n'
+                    '15 1 MobileCal\n16 1 PeopleWidget_iOS\n17 1 STExtractionServ\n18 3 MobileCalendar')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -998,10 +1000,10 @@ run_edge_case_once edge-direct-network-drop
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10)]
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
-            priority.side_effect = [ProcessLookupError(), None, None]
+            priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
             adjust()
             self.assertEqual(priority.call_args_list, expected)
             ps.side_effect = subprocess.TimeoutExpired('ps', 3)

@@ -9,8 +9,12 @@ import uuid
 
 MAX_LATENCY = 3
 HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
-# Let first-boot asset downloads, engagement and diagnostics run behind UI work.
-BACKGROUND_SERVICES = frozenset(("amsengagementd", "diagnosticd", "mobileassetd"))
+# First-boot calendar and widget work also competes with UI probes.
+# Match ps ucomm exactly, including its truncated extraction service name.
+BACKGROUND_SERVICES = frozenset((
+    "amsengagementd", "diagnosticd", "mobileassetd",
+    "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
+))
 REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
 XCRUN_SIMCTL = ("xcrun", "simctl")
