@@ -983,6 +983,19 @@ run_edge_case_once edge-direct-network-drop
             wait('device')
         self.assertEqual(events, [True, False, 'drain', 'priority', True, 'pause 2', False, 'pause 1', True, 'pause 2', True, 'write', 'pause 1'])
 
+    def test_extraction_background_policy_preserves_nice(self):
+        lower = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['lower_service_priority']
+        with mock.patch.object(os, 'PRIO_DARWIN_PROCESS', 4, create=True), mock.patch.object(
+            os, 'PRIO_DARWIN_BG', 4096, create=True
+        ), mock.patch.object(os, 'setpriority') as priority:
+            lower(14, 'STExtractionServ')
+            expected = [mock.call(os.PRIO_PROCESS, 14, 19), mock.call(4, 14, 4096)]
+            self.assertEqual(priority.call_args_list, expected)
+            priority.reset_mock()
+            priority.side_effect = [None, PermissionError()]
+            lower(14, 'STExtractionServ')
+            self.assertEqual(priority.call_args_list, expected)
+
     def test_background_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
@@ -996,7 +1009,10 @@ run_edge_case_once edge-direct-network-drop
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
-        with mock.patch.object(subprocess, 'check_output', return_value=snapshot) as ps, mock.patch.object(
+        background = mock.Mock(return_value=False)
+        with mock.patch.dict(adjust.__globals__, background_extraction=background), mock.patch.object(
+            subprocess, 'check_output', return_value=snapshot
+        ) as ps, mock.patch.object(
             os, 'setpriority'
         ) as priority, mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
             adjust()
@@ -1004,6 +1020,7 @@ run_edge_case_once edge-direct-network-drop
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
+            background.assert_called_once_with(14)
             expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()

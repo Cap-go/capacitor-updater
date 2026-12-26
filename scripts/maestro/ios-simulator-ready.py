@@ -133,9 +133,21 @@ def drain_boot_surge(started):
         print("[bootstrap] host load unavailable, using simulator probes")
 
 
+def background_extraction(pid):
+    # Nice alone leaves first-boot extraction competing for disk I/O.
+    # Darwin background scheduling also throttles I/O where supported.
+    try:
+        os.setpriority(os.PRIO_DARWIN_PROCESS, pid, os.PRIO_DARWIN_BG)
+    except (AttributeError, OSError):
+        return False
+    return True
+
+
 def lower_service_priority(pid, name):
     try:
         os.setpriority(os.PRIO_PROCESS, pid, 19)
+        if name == "STExtractionServ" and background_extraction(pid):
+            print(f"[bootstrap] requested simulator {name} background scheduling")
         print(f"[bootstrap] lowered simulator {name} priority")
     except OSError as error:
         print(f"[bootstrap] skipped {name} priority adjustment: {type(error).__name__}")
