@@ -928,11 +928,12 @@ jobs:
       - name: Clear Android SDK temp cache
         shell: bash
         run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
-      # Same emulator teardown hazard as the live update job: bound the step below the job cap
-      # and let the success marker decide the result.
+      # Reserve two minutes of the ten-minute job for setup, SDK cleanup
+      # and reporting. Each four-minute step includes emulator startup and
+      # teardown. Only the completed scenario writes the success marker.
       - name: Run Maestro smoke tests
         id: maestro_smoke_flow_1
-        timeout-minutes: 10
+        timeout-minutes: 4
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -944,11 +945,11 @@ jobs:
           script: >-
             CAPGO_MAESTRO_SKIP_BUILD=1
             CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
-            CAPGO_MAESTRO_TIMEOUT_SECONDS=600
+            CAPGO_MAESTRO_TIMEOUT_SECONDS=120
             CAPGO_MAESTRO_TEST_RETRIES=2
             CAPGO_MAESTRO_APP_UI_TIMEOUT_SECONDS=150
             CAPGO_MAESTRO_APP_LAUNCH_RETRIES=2
-            MAESTRO_DRIVER_STARTUP_TIMEOUT=300000
+            MAESTRO_DRIVER_STARTUP_TIMEOUT=90000
             CAPGO_MAESTRO_SMOKE_SCENARIO=${{ matrix.scenario }}
             bun run test:maestro:android && : > "$CAPGO_MAESTRO_SUCCESS_MARKER"
       - name: Clear Android SDK temp cache (retry)
@@ -957,7 +958,7 @@ jobs:
         run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
       - name: Run Maestro smoke tests (retry after emulator SDK flake)
         if: steps.maestro_smoke_flow_1.outcome == 'failure'
-        timeout-minutes: 10
+        timeout-minutes: 4
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -969,11 +970,11 @@ jobs:
           script: >-
             CAPGO_MAESTRO_SKIP_BUILD=1
             CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
-            CAPGO_MAESTRO_TIMEOUT_SECONDS=600
+            CAPGO_MAESTRO_TIMEOUT_SECONDS=120
             CAPGO_MAESTRO_TEST_RETRIES=2
             CAPGO_MAESTRO_APP_UI_TIMEOUT_SECONDS=150
             CAPGO_MAESTRO_APP_LAUNCH_RETRIES=2
-            MAESTRO_DRIVER_STARTUP_TIMEOUT=300000
+            MAESTRO_DRIVER_STARTUP_TIMEOUT=90000
             CAPGO_MAESTRO_SMOKE_SCENARIO=${{ matrix.scenario }}
             bun run test:maestro:android && : > "$CAPGO_MAESTRO_SUCCESS_MARKER"
       - name: Verify smoke scenario passed
