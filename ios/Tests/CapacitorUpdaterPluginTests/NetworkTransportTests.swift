@@ -41,7 +41,7 @@ private final class LoopbackHTTPServer {
 
     private let listenSocket: Int32
     private let port: UInt16
-    private let acceptQueue = DispatchQueue(label: "capgo.loopback-http.accept")
+    private let acceptQueue = DispatchQueue(label: "capgo.loopback-http.accept", qos: .userInitiated)
     private let acceptSource: DispatchSourceRead
     private let lock = NSLock()
     private var handler: (RecordedRequest) -> Response = { _ in Response(status: 200, body: Data()) }
@@ -244,7 +244,7 @@ private final class LoopbackHTTPServer {
 private final class LoopbackConnection {
     private let socketFD: Int32
     private let server: LoopbackHTTPServer
-    private let queue = DispatchQueue(label: "capgo.loopback-http.connection")
+    private let queue = DispatchQueue(label: "capgo.loopback-http.connection", qos: .userInitiated)
     private var readSource: DispatchSourceRead?
     private var buffer = Data()
     private var answered = false

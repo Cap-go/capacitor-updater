@@ -109,7 +109,7 @@ function createScenarioDebugState() {
   };
 }
 
-const preparedChecksums = new Map();
+const preparedBundles = new Map();
 const scenarioState = new Map(Object.keys(scenarios).map((scenarioId) => [scenarioId, 0]));
 const scenarioDebugState = new Map(
   Object.keys(scenarios).map((scenarioId) => [scenarioId, createScenarioDebugState()]),
@@ -297,7 +297,27 @@ function rememberManifestFileRequest(version, requestUrl, method) {
   debugState.manifestFiles = debugState.manifestFiles.slice(-24);
 }
 
-function handleControl(requestUrl, action) {
+// Serialize mutations per scenario while allowing health checks, reads and
+// unrelated scenarios to proceed during asynchronous archive preparation.
+const pendingControls = new Map();
+
+async function enqueueControl(id, signal, apply) {
+  function run() {
+    signal.throwIfAborted();
+    return apply();
+  }
+  const previous = pendingControls.get(id) ?? Promise.resolve();
+  // Each caller receives its own error. A failed control must not poison the next one.
+  const current = previous.then(run, run);
+  pendingControls.set(id, current);
+  try {
+    return await current;
+  } finally {
+    if (pendingControls.get(id) === current) pendingControls.delete(id);
+  }
+}
+
+function handleControl(requestUrl, action, signal) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
@@ -308,15 +328,40 @@ function handleControl(requestUrl, action) {
     return jsonResponse({ error: 'unknown_action' }, { status: 400 });
   }
 
+  return enqueueControl(scenario.id, signal, () => prepareRelease(scenario, action, signal));
+}
+
+async function readArchive(zipPath, signal) {
+  // A filesystem operation can outlive cancellation. Race only the read,
+  // never the state mutation, so a late result cannot change the release.
+  let onAbort;
+  const cancelled = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([readFile(zipPath, { signal }), cancelled]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function prepareRelease(scenario, action, signal) {
   const currentIndex = scenarioState.get(scenario.id) ?? 0;
   const nextIndex = action === 'reset' ? 0 : Math.min(currentIndex + 1, scenario.releases.length - 1);
-  // Read the small local sidecar before committing any changes. Keep this
-  // synchronous so concurrent controls cannot race on the release index.
+  // Snapshot both fixtures before changing state. Keep disk reads off the
+  // launch and download paths and serialize controls on the release index.
   if (scenario.delivery === 'zip') {
     const { version } = scenario.releases[nextIndex];
     const checksum = loadBundleChecksum(version);
-    if (checksum) preparedChecksums.set(version, checksum);
-    else preparedChecksums.delete(version);
+    const zipPath = getBundleZipPath(version);
+    if (checksum && existsSync(zipPath)) {
+      const file = await readArchive(zipPath, signal);
+      signal.throwIfAborted();
+      preparedBundles.set(version, { checksum, file });
+    } else {
+      preparedBundles.delete(version);
+    }
   }
 
   scenarioState.set(scenario.id, nextIndex);
@@ -328,7 +373,7 @@ function handleControl(requestUrl, action) {
   return jsonResponse(getScenarioStatePayload(scenario));
 }
 
-function handleControlFault(requestUrl) {
+function handleControlFault(requestUrl, signal) {
   const scenario = getScenarioFromRequest(requestUrl);
 
   if (scenario instanceof Response) {
@@ -342,9 +387,11 @@ function handleControlFault(requestUrl) {
     return jsonResponse({ error: 'unknown_fault', target, mode }, { status: 400 });
   }
 
-  setScenarioFault(scenario.id, target, mode);
-  console.log(`[fake-capgo] scenario=${scenario.id} fault ${target}=${mode}`);
-  return jsonResponse(getScenarioStatePayload(scenario));
+  return enqueueControl(scenario.id, signal, () => {
+    setScenarioFault(scenario.id, target, mode);
+    console.log(`[fake-capgo] scenario=${scenario.id} fault ${target}=${mode}`);
+    return jsonResponse(getScenarioStatePayload(scenario));
+  });
 }
 
 async function handleControlState(requestUrl) {
@@ -424,7 +471,7 @@ async function loadManifestEntries(version) {
 
   return files.map((entry) => ({
     ...entry,
-    download_url: `${defaultDeviceBaseUrl}/manifest/${version}/${encodeFilePath(entry.file_name)}`,
+    download_url: `${deviceBaseUrl}/manifest/${version}/${encodeFilePath(entry.file_name)}`,
   }));
 }
 
@@ -485,15 +532,16 @@ async function handleUpdate(request, scenarioId) {
 
     return jsonResponse({
       manifest: manifestEntries,
-      url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+      url: `${deviceBaseUrl}/bundles/${activeRelease.version}.zip`,
       version: activeRelease.version,
     });
   }
 
   const zipPath = getBundleZipPath(activeRelease.version);
-  const checksum = preparedChecksums.get(activeRelease.version) ?? loadBundleChecksum(activeRelease.version);
+  const prepared = preparedBundles.get(activeRelease.version);
+  const checksum = prepared?.checksum ?? loadBundleChecksum(activeRelease.version);
 
-  if (!existsSync(zipPath)) {
+  if (!prepared && !existsSync(zipPath)) {
     return jsonResponse(
       {
         error: 'missing_bundle',
@@ -515,7 +563,7 @@ async function handleUpdate(request, scenarioId) {
 
   return jsonResponse({
     checksum,
-    url: `${defaultDeviceBaseUrl}/bundles/${activeRelease.version}.zip`,
+    url: `${deviceBaseUrl}/bundles/${activeRelease.version}.zip`,
     version: activeRelease.version,
   });
 }
@@ -610,8 +658,7 @@ function parseRangeStart(rangeHeader, size) {
 
 // Honours open-ended Range requests so clients that resume a dropped download (Android's
 // WorkManager worker does) exercise their 206 append path against real partial content.
-async function serveBundle(request, version, zipPath, debugState) {
-  const file = await readFile(zipPath);
+function serveBundle(request, version, file, debugState) {
   const rangeStart = parseRangeStart(request.headers.get('range'), file.byteLength);
 
   if (rangeStart === null) {
@@ -643,7 +690,8 @@ async function handleBundle(request, method, version) {
 
   const zipPath = getBundleZipPath(version);
 
-  if (!existsSync(zipPath)) {
+  const prepared = preparedBundles.get(version);
+  if (!prepared && !existsSync(zipPath)) {
     return new Response('bundle not found', { status: 404, headers: baseHeaders });
   }
 
@@ -673,7 +721,7 @@ async function handleBundle(request, method, version) {
     if (debugState) {
       debugState.bundleDownloads.served += 1;
     }
-    return serveBundle(request, version, zipPath, debugState);
+    return serveBundle(request, version, prepared?.file ?? (await readFile(zipPath)), debugState);
   }
 
   debugState.bundleDownloads.faulted += 1;
@@ -683,7 +731,7 @@ async function handleBundle(request, method, version) {
     return new Response('injected bundle failure', { status: 500, headers: baseHeaders });
   }
 
-  const bytes = new Uint8Array(await readFile(zipPath));
+  const bytes = new Uint8Array(prepared?.file ?? (await readFile(zipPath)));
 
   if (bundleFault === 'corrupt') {
     // Same length as the real archive, so only the checksum gate can catch it.
@@ -890,27 +938,27 @@ async function handleExactRoute(request, requestUrl, method, pathname) {
     },
     'GET /api/control/reset': async () => {
       logRequest(requestUrl, method);
-      return handleControl(requestUrl, 'reset');
+      return handleControl(requestUrl, 'reset', request.signal);
     },
     'POST /api/control/reset': async () => {
       logRequest(requestUrl, method);
-      return handleControl(requestUrl, 'reset');
+      return handleControl(requestUrl, 'reset', request.signal);
     },
     'GET /api/control/advance': async () => {
       logRequest(requestUrl, method);
-      return handleControl(requestUrl, 'advance');
+      return handleControl(requestUrl, 'advance', request.signal);
     },
     'POST /api/control/advance': async () => {
       logRequest(requestUrl, method);
-      return handleControl(requestUrl, 'advance');
+      return handleControl(requestUrl, 'advance', request.signal);
     },
     'GET /api/control/fault': async () => {
       logRequest(requestUrl, method);
-      return handleControlFault(requestUrl);
+      return handleControlFault(requestUrl, request.signal);
     },
     'POST /api/control/fault': async () => {
       logRequest(requestUrl, method);
-      return handleControlFault(requestUrl);
+      return handleControlFault(requestUrl, request.signal);
     },
     'GET /api/control/state': async () => {
       logRequest(requestUrl, method);
@@ -1023,8 +1071,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     const hasBody = acceptsBody && chunks.length > 0;
-    const request = new Request(new URL(req.url ?? '/', 'http://127.0.0.1'), {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const control = new AbortController();
+    if (/^\/api\/control\/(reset|advance|fault)$/.test(url.pathname)) {
+      const timer = setTimeout(() => control.abort(), 5000);
+      res.once('finish', () => clearTimeout(timer));
+      res.once('close', () => {
+        clearTimeout(timer);
+        if (!res.writableFinished) control.abort();
+      });
+    }
+    const request = new Request(url, {
       method: req.method,
+      signal: control.signal,
       headers: toRequestHeaders(req.headers),
       body: hasBody ? Buffer.concat(chunks) : undefined,
     });
@@ -1045,11 +1104,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-await new Promise((resolve) => server.listen(defaultPort, '0.0.0.0', resolve));
-
-const defaultPortSuffix = `:${defaultPort}`;
-const listeningUrl = defaultHostBaseUrl.endsWith(defaultPortSuffix)
-  ? `${defaultHostBaseUrl.slice(0, -defaultPortSuffix.length)}:${server.address().port}`
-  : defaultHostBaseUrl;
-
+// The Node regression fixture owns its socket from allocation through shutdown.
+const fixture = process.argv.includes('--ephemeral-loopback');
+await new Promise((resolve) => {
+  if (fixture) server.listen(0, '127.0.0.1', resolve);
+  else server.listen(defaultPort, '0.0.0.0', resolve);
+});
+const port = server.address().port;
+const deviceBaseUrl = fixture ? `http://127.0.0.1:${port}` : defaultDeviceBaseUrl;
+const listeningUrl = fixture ? deviceBaseUrl : defaultHostBaseUrl;
 console.log(`[fake-capgo] listening on ${listeningUrl}`);
+if (fixture) process.send?.(port);

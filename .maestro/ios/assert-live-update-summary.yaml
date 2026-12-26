@@ -1,7 +1,13 @@
 appId: app.capgo.updater
 ---
-- runScript: edge-case-mark-launch.js
-- launchApp
+- evalScript: '${output.beforeLaunchMs = Number(PRELAUNCH_MS)}'
+- runFlow:
+    when:
+      true: '${output.beforeLaunchMs == 0}'
+    commands:
+      - runScript: edge-case-mark-launch.js
+      - launchApp:
+          permissions: {}
 # The pinned summary must contain every expected field in the same ready state.
 - runScript:
     file: edge-case-wait-launch.js

@@ -3524,6 +3524,14 @@ function startStateRefreshWatchers() {
   });
 }
 
+async function notifyDuringBootstrap() {
+  try {
+    await performNotifyAppReady();
+  } catch (error) {
+    console.error('notifyAppReady() bootstrap failed', error);
+  }
+}
+
 async function bootstrap() {
   if ('scrollRestoration' in window.history) {
     window.history.scrollRestoration = 'manual';
@@ -3542,16 +3550,23 @@ async function bootstrap() {
   renderActions();
   bindDemoActions();
   renderState();
-  await attachListeners();
 
-  if (!skipNotifyAppReady) {
-    try {
-      await performNotifyAppReady();
-    } catch (error) {
-      console.error('notifyAppReady() bootstrap failed', error);
-    }
+  // Once the downloaded page has rendered, let iOS acknowledge it without
+  // waiting for every diagnostic listener to round-trip through the bridge.
+  const directRelease =
+    isMaestroE2E &&
+    platform === 'ios' &&
+    ['always', 'legacy-true', 'at-install', 'on-launch'].includes(scenarioId) &&
+    buildLabel.startsWith(`${scenarioId}-v`);
+  if (directRelease && !skipNotifyAppReady) {
+    await Promise.all([attachListeners(), notifyDuringBootstrap()]);
   } else {
-    addEvent('notifyAppReady skipped', { message: 'disabled by VITE_CAPGO_SKIP_NOTIFY_APP_READY' });
+    await attachListeners();
+    if (skipNotifyAppReady) {
+      addEvent('notifyAppReady skipped', { message: 'disabled by VITE_CAPGO_SKIP_NOTIFY_APP_READY' });
+    } else {
+      await notifyDuringBootstrap();
+    }
   }
 
   await refreshState();
@@ -3619,6 +3634,13 @@ async function bootstrap() {
   await attachMaestroDeepLinks();
 }
 
+// Let module evaluation finish while the native bridge initializes.
+function startBootstrap() {
+  return bootstrap().catch((error) => {
+    console.error('Example app bootstrap failed', error);
+  });
+}
+
 bindActionButton(elements.refreshButton, () => {
   if (shouldIgnoreActionTrigger()) {
     return;
@@ -3644,4 +3666,4 @@ bindActionButton(elements.quickRunSmokeSequenceButton, () => {
   });
 });
 
-void bootstrap();
+void startBootstrap();

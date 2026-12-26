@@ -2,7 +2,7 @@
 // Missing telemetry still leaves the UI assertion as the source of truth.
 const budget = Number(SUMMARY_BUDGET);
 const start = Date.now();
-// Kill-download already relaunched before Maestro started and proved its UI.
+// The resumed stage already proved the recovery launch through the builtin UI.
 const applied = WAIT_STAGE === 'applied';
 const after = WAIT_STAGE === 'resumed' ? 0 : output.beforeLaunchMs;
 const maxPolls = WAIT_STAGE === 'resumed' ? 1 : 6;
