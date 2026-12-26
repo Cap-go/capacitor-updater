@@ -34,18 +34,10 @@ DRIVER_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DRIVER_SECONDS:-300}"
 # shellcheck source=scripts/maestro/ios-driver-timeout.sh
 source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 
-# On disposable Maestro runners, prevent unrelated first-boot indexing and
-# health services from competing with XCTest. Post-boot launchctl calls were
-# themselves starved. These exclusions apply only to this simulator boot.
+# Trim unrelated indexing for this simulator boot only. Keep WidgetKit,
+# Health and Fitness services available to stock extensions that still
+# launch on first boot even when their backing services are disabled.
 TRIMMED_SIMULATOR_DAEMONS=(
-  # Widget timeline refreshes compete with app registration on first boot.
-  com.apple.chronod
-  com.apple.healthd
-  com.apple.healthappd
-  com.apple.healthrecordsd
-  com.apple.fitnessintelligenced
-  com.apple.fitnesscoachingd
-  com.apple.finhealthd
   com.apple.photoanalysisd
   com.apple.mediaanalysisd
   com.apple.suggestd

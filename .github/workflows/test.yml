@@ -1085,6 +1085,18 @@ jobs:
                 print cpu[pid], origin, name[pid]
               }
             }' | LC_ALL=C sort -nr | sed -n '1,15p' || true
+          # Count recent reports without publishing report contents or paths.
+          run_with_timeout 5 python3 -c '
+          import collections, pathlib, re, time
+          reports = pathlib.Path.home() / "Library/Logs/DiagnosticReports"
+          counts = collections.Counter()
+          cutoff = time.time() - 600
+          for report in reports.glob("*.ips"):
+              match = re.match(r"([A-Za-z0-9_.-]+)-[0-9]{4}-[0-9]{2}-[0-9]{2}-", report.name)
+              if match and report.stat().st_mtime >= cutoff:
+                  counts[match[1]] += 1
+          print("Recent diagnostic reports by process:", counts.most_common(15))
+          ' || true
       - name: Preserve smoke startup diagnostics
         if: failure() || cancelled()
         run: |
