@@ -151,6 +151,17 @@ def deprioritize_simulator_engagement():
 
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    if hosted and not both_stalled and surge_start is not None:
+        # Only partial stalls lack a UI recovery gate. Do not spend the
+        # first minute watching host load before checking a stalled UI.
+        drain_boot_surge(surge_start)
+    # Engagement can start after UI recovery while paired probes are
+    # still slow. Space process snapshots by five probe budgets unless
+    # both services stall again. No extra sleep is needed.
+    if hosted and (both_stalled or surge_start is not None or
+                   (next_scan is not None and time.monotonic() >= next_scan)):
+        deprioritize_simulator_engagement()
+        next_scan = time.monotonic() + 5 * MAX_LATENCY
     if both_stalled:
         # A timed-out spawn may still be queued inside CoreSimulator.
         # Probe only the UI while it is stalled. This sample never
@@ -162,17 +173,6 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
             if responsive_appearance(device) and time.monotonic() - started < HOSTED_STAGE_LIMIT:
                 break
             time.sleep(HOSTED_STAGE_LIMIT)
-    elif surge_start is not None and hosted:
-        # Only partial stalls lack a UI recovery gate. Do not spend the
-        # first minute watching host load before checking a stalled UI.
-        drain_boot_surge(surge_start)
-    # Engagement can start after UI recovery while paired probes are
-    # still slow. Space process snapshots by five probe budgets unless
-    # both services stall again. No extra sleep is needed.
-    if hosted and (both_stalled or surge_start is not None or
-                   (next_scan is not None and time.monotonic() >= next_scan)):
-        deprioritize_simulator_engagement()
-        return time.monotonic() + 5 * MAX_LATENCY
     return next_scan
 
 

@@ -1104,8 +1104,8 @@ run_edge_case_once edge-direct-network-drop
         ):
             wait('device', 2)
         self.assertEqual(events.mock_calls, [
-            mock.call.pair(), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
-            mock.call.priority(), mock.call.pair(), mock.call.ui(), mock.call.priority(),
+            mock.call.pair(), mock.call.priority(), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
+            mock.call.pair(), mock.call.priority(), mock.call.ui(),
             mock.call.pair(), mock.call.pause(2), mock.call.pair(),
         ])
 
@@ -1130,7 +1130,7 @@ run_edge_case_once edge-direct-network-drop
     def test_slow_ui_reply_does_not_resume_spawns_after_double_stall(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
         clock = mock.Mock()
-        clock.monotonic.side_effect = [0, 2.30, 4, 6.91, 8, 10.47, 12, 13, 14, 14.99, 15]
+        clock.monotonic.side_effect = [0, 0, 2.30, 4, 6.91, 8, 10.47, 12, 13, 14, 14.99]
         ui = mock.Mock(return_value=True)
         adjust = mock.Mock()
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
@@ -1138,7 +1138,7 @@ run_edge_case_once edge-direct-network-drop
         ):
             next_scan = recover('device', None, True)
         adjust.assert_called_once_with()
-        self.assertEqual(next_scan, 30)
+        self.assertEqual(next_scan, 15)
         self.assertEqual(ui.call_count, 5)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
 
