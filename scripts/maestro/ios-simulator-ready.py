@@ -147,7 +147,7 @@ def deprioritize_simulator_background_services():
         snapshot = subprocess.check_output(
             ["/bin/ps", "-A", "-o", "pid=,ppid=,ucomm="], text=True, timeout=MAX_LATENCY
         )
-        rows = [line.split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
+        rows = [line.rstrip().split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
         processes = {pid: (parent, name) for pid, parent, name in rows if pid.isdecimal() and pid != "0"}
         for pid, (parent, name) in processes.items():
             if name not in ("amsengagementd", "diagnosticd") or processes.get(parent, (None, None))[1] != "launchd_sim":

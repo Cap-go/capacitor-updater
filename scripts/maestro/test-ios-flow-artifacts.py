@@ -986,6 +986,9 @@ run_edge_case_once edge-direct-network-drop
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
                     '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd\n8 1 diagnosticd')
+        # macOS ps pads the final ucomm column, including launchd_sim.
+        snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
+                           for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
         with mock.patch.object(subprocess, 'check_output', return_value=snapshot) as ps, mock.patch.object(
             os, 'setpriority'
         ) as priority, mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
