@@ -147,7 +147,7 @@ def request_background_scheduling(pid):
 def lower_service_priority(pid, name):
     try:
         os.setpriority(os.PRIO_PROCESS, pid, 19)
-        if name in ("STExtractionServ", "CalendarWidgetEx"):
+        if name in ("STExtractionServ", "CalendarWidgetEx", "diagnosticd"):
             outcome = "requested" if request_background_scheduling(pid) else "skipped"
             print(f"[bootstrap] {outcome} simulator {name} background scheduling")
         print(f"[bootstrap] lowered simulator {name} priority")
