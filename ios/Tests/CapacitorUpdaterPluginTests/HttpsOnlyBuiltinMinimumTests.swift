@@ -7,6 +7,9 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
     private final class StatsTrackingCapgoUpdater: CapgoUpdater {
         var sentStatsActions: [String] = []
         var sentStatsVersions: [String?] = []
+        #if CAPGO_UPDATER_PREVIEW
+        var onSetPreviewFallback: (() -> Void)?
+        #endif
 
         override func sendStats(action: String, versionName: String? = nil, oldVersionName _: String? = "") {
             sentStatsActions.append(action)
@@ -17,6 +20,17 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             sentStatsActions.append(action)
             sentStatsVersions.append(versionName)
         }
+
+        #if CAPGO_UPDATER_PREVIEW
+        override func setPreviewFallbackBundle(fallback: String?) -> Bool {
+            let result = super.setPreviewFallbackBundle(fallback: fallback)
+            if fallback != nil, let callback = onSetPreviewFallback {
+                onSetPreviewFallback = nil
+                callback()
+            }
+            return result
+        }
+        #endif
     }
 
     private func makeUpdater(statsUrl: String = "captured-by-test-double") -> StatsTrackingCapgoUpdater {
@@ -1235,6 +1249,77 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
         XCTAssertEqual(setNextEvents, [fixture.validA.getId()])
         XCTAssertEqual(lockAvailableStates, [true])
+    }
+
+    /// Overlapping preparePreviewFallbackIfNeeded() must neither clear nor overwrite an active
+    /// session's saved next bundle ID when channel snapshot persistence fails or succeeds late.
+    func testOverlappingPrepareFailureDoesNotClearActivePreviewSavedNextBundle() throws {
+        let fixture = try makeVersionFloorBundleFixture()
+        let updater = fixture.updater
+        let snapshotFile = try isolatePreviewDefaultsAndSnapshot()
+        let fileManager = FileManager.default
+        let defaults = UserDefaults.standard
+
+        let plugin = ReloadTrackingPlugin()
+        install(updater, into: plugin)
+        plugin.allowPreview = true
+        plugin.allowResetTransitions = true
+
+        // (1) Session B's channel snapshot write fails after Session A activates: keep A's saved ID.
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        let savedChannelSnapshotData = fileManager.fileExists(atPath: snapshotFile.path)
+            ? try Data(contentsOf: snapshotFile)
+            : nil
+        defer {
+            try? fileManager.removeItem(at: snapshotFile)
+            if let savedChannelSnapshotData {
+                try? savedChannelSnapshotData.write(to: snapshotFile, options: .atomic)
+            }
+        }
+        updater.onSetPreviewFallback = {
+            plugin.activatePreviewSessionState()
+            try? fileManager.removeItem(at: snapshotFile)
+            try? fileManager.createDirectory(at: snapshotFile, withIntermediateDirectories: true)
+        }
+        XCTAssertFalse(plugin.preparePreviewFallbackIfNeeded())
+        XCTAssertEqual(
+            defaults.string(forKey: "CapacitorUpdater.previewPreviousNextBundle"),
+            fixture.validA.getId()
+        )
+        try? fileManager.removeItem(at: snapshotFile)
+        if let savedChannelSnapshotData {
+            try savedChannelSnapshotData.write(to: snapshotFile, options: .atomic)
+        }
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+
+        // (2) Session B overlaps Session A activation and succeeds: do not overwrite A's saved ID.
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        updater.onSetPreviewFallback = {
+            plugin.activatePreviewSessionState()
+            XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
+        }
+        XCTAssertTrue(plugin.preparePreviewFallbackIfNeeded())
+        XCTAssertEqual(
+            defaults.string(forKey: "CapacitorUpdater.previewPreviousNextBundle"),
+            fixture.validA.getId()
+        )
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+
+        // (3) With no active session, failing channel snapshot write leaves no saved next bundle ID.
+        plugin.previewSessionEnabled = false
+        updater.previewSession = false
+        defaults.removeObject(forKey: "CapacitorUpdater.previewPreviousNextBundle")
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validA.getId()))
+        try? fileManager.removeItem(at: snapshotFile)
+        try fileManager.createDirectory(at: snapshotFile, withIntermediateDirectories: true)
+        XCTAssertFalse(plugin.preparePreviewFallbackIfNeeded())
+        XCTAssertNil(defaults.string(forKey: "CapacitorUpdater.previewPreviousNextBundle"))
     }
     #endif
 

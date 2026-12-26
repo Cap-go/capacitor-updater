@@ -1267,6 +1267,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         when(previewNext1.getString("id")).thenReturn(validB.getId());
         plugin.next(previewNext1);
         verify(previewNext1).resolve(any(JSObject.class));
+        updater.setNextEventIds.clear();
         int[] failedCommits1 = { 0 };
         failNextVersionCommitOnce(updater, plugin, realPrefs, true, failedCommits1);
         try {
@@ -1278,10 +1279,26 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals(1, failedCommits1[0]);
         assertNotNull("Commit failure after memory update must keep validA, not roll back to validB", updater.getNextBundle());
         assertEquals(validA.getId(), updater.getNextBundle().getId());
+        assertEquals(
+            "Commit failure after memory update must emit setNext for restored validA",
+            List.of(validA.getId()),
+            updater.setNextEventIds
+        );
+        assertTrue(
+            "Commit failure must preserve pending recovery flag",
+            realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false)
+        );
+        assertEquals(
+            "Commit failure must preserve saved pre-preview next bundle ID",
+            validA.getId(),
+            realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null)
+        );
         PluginCall liveReload1 = mock(PluginCall.class);
         plugin.reload(liveReload1);
         verify(liveReload1).resolve();
         assertEquals(validA.getId(), updater.getCurrentBundle().getId());
+        assertFalse(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        assertNull(realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
 
         // Case 2: empty queue saved, preview queues validB, restore commit updates memory and returns false.
         assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
@@ -1292,6 +1309,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         when(previewNext2.getString("id")).thenReturn(validB.getId());
         plugin.next(previewNext2);
         verify(previewNext2).resolve(any(JSObject.class));
+        updater.setNextEventIds.clear();
         int[] failedCommits2 = { 0 };
         failNextVersionCommitOnce(updater, plugin, realPrefs, true, failedCommits2);
         try {
@@ -1302,10 +1320,19 @@ public class HttpsOnlyBuiltinMinimumTest {
         }
         assertEquals(1, failedCommits2[0]);
         assertNull("Commit failure after memory update must keep queue empty, not roll back to validB", updater.getNextBundle());
+        assertTrue("Clearing queue on failed commit must not emit setNext", updater.setNextEventIds.isEmpty());
+        assertTrue(
+            "Commit failure must preserve pending recovery flag when clearing queue",
+            realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false)
+        );
         PluginCall liveReload2 = mock(PluginCall.class);
         plugin.reload(liveReload2);
         verify(liveReload2).resolve();
         assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertTrue(
+            "Empty-queue reload does not touch NEXT_VERSION, so recovery flag stays pending until recovery commits",
+            realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false)
+        );
 
         // Case 3: non-updating failing editor leaves validB in memory; fallback clear removes nextVersion.
         assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
@@ -1316,6 +1343,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         when(previewNext3.getString("id")).thenReturn(validB.getId());
         plugin.next(previewNext3);
         verify(previewNext3).resolve(any(JSObject.class));
+        updater.setNextEventIds.clear();
         int[] failedCommits3 = { 0 };
         failNextVersionCommitOnce(updater, plugin, realPrefs, false, failedCommits3);
         try {
@@ -1326,10 +1354,125 @@ public class HttpsOnlyBuiltinMinimumTest {
         }
         assertEquals(1, failedCommits3[0]);
         assertNull("Non-updating commit failure must clear preview-queued validB", updater.getNextBundle());
+        assertTrue("Non-updating commit failure must not emit setNext for unapplied target", updater.setNextEventIds.isEmpty());
+        assertTrue(
+            "Non-updating commit failure must preserve pending recovery flag",
+            realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false)
+        );
+        assertEquals(
+            "Non-updating commit failure must preserve saved pre-preview next bundle ID",
+            validA.getId(),
+            realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null)
+        );
         PluginCall liveReload3 = mock(PluginCall.class);
         plugin.reload(liveReload3);
         verify(liveReload3).resolve();
         assertTrue(updater.getCurrentBundle().isBuiltin());
+    }
+
+    /** Failed preview-exit commits preserve a durable recovery record until startup recovery or a live queue mutation succeeds. */
+    @Test
+    public void previewExitCommitFailurePreservesRecoveryRecordAndRecoversOnStartup() throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo validA = retainedBundle(updater, "valid00001", "2.2.0");
+        BundleInfo validB = retainedBundle(updater, "valid00002", "2.3.0");
+        BundleInfo validC = retainedBundle(updater, "valid00003", "2.4.0");
+        SharedPreferences realPrefs = updater.prefs;
+        Field prefsField = CapacitorUpdaterPlugin.class.getDeclaredField("prefs");
+        prefsField.setAccessible(true);
+
+        CapacitorUpdaterPlugin plugin = previewPluginSpy(updater);
+        Method preparePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("preparePreviewFallbackIfNeeded");
+        preparePreview.setAccessible(true);
+        Method activatePreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("activatePreviewSessionState");
+        activatePreview.setAccessible(true);
+        Method endPreview = CapacitorUpdaterPlugin.class.getDeclaredMethod("endPreviewSession", boolean.class);
+        endPreview.setAccessible(true);
+        Method clearDisabled = CapacitorUpdaterPlugin.class.getDeclaredMethod("clearPreviewSessionBecauseDisabled");
+        clearDisabled.setAccessible(true);
+        Method recoverPending = CapacitorUpdaterPlugin.class.getDeclaredMethod("recoverPendingPreviewNextBundleRestore");
+        recoverPending.setAccessible(true);
+
+        // (a) Memory-updating commit failure on endPreview preserves recovery record; simulated crash before flush recovers validA.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertTrue(updater.setNextBundle(validB.getId()));
+        int[] failedCommitsA = { 0 };
+        failNextVersionCommitOnce(updater, plugin, realPrefs, true, failedCommitsA);
+        try {
+            endPreview.invoke(plugin, false);
+        } finally {
+            updater.prefs = realPrefs;
+            prefsField.set(plugin, realPrefs);
+        }
+        assertEquals(1, failedCommitsA[0]);
+        assertTrue(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        assertEquals(validA.getId(), realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
+        // Simulate process death before NEXT_VERSION hit disk: stale preview bundle validB remains on disk.
+        assertTrue(realPrefs.edit().putString("nextVersion", validB.getId()).commit());
+        updater.setNextEventIds.clear();
+        recoverPending.invoke(plugin);
+        assertNotNull(updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(validA.getId()).getStatus());
+        assertEquals(List.of(validA.getId()), updater.setNextEventIds);
+        assertFalse(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        assertNull(realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
+
+        // (b) Non-updating commit failure on clearPreviewSessionBecauseDisabled recovers validA on next startup.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertTrue(updater.setNextBundle(validB.getId()));
+        int[] failedCommitsB = { 0 };
+        failNextVersionCommitOnce(updater, plugin, realPrefs, false, failedCommitsB);
+        try {
+            clearDisabled.invoke(plugin);
+        } finally {
+            updater.prefs = realPrefs;
+            prefsField.set(plugin, realPrefs);
+        }
+        assertEquals(1, failedCommitsB[0]);
+        assertNull(updater.getNextBundle());
+        assertTrue(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        assertEquals(validA.getId(), realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
+        updater.setNextEventIds.clear();
+        recoverPending.invoke(plugin);
+        assertNotNull(updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(validA.getId()).getStatus());
+        assertEquals(List.of(validA.getId()), updater.setNextEventIds);
+        assertFalse(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        assertNull(realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
+
+        // (c) A subsequent live next(validC) atomically clears recovery keys so later recovery never overwrites validC.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertTrue(updater.setNextBundle(validB.getId()));
+        int[] failedCommitsC = { 0 };
+        failNextVersionCommitOnce(updater, plugin, realPrefs, false, failedCommitsC);
+        try {
+            endPreview.invoke(plugin, false);
+        } finally {
+            updater.prefs = realPrefs;
+            prefsField.set(plugin, realPrefs);
+        }
+        assertEquals(1, failedCommitsC[0]);
+        assertTrue(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        PluginCall liveNextC = mock(PluginCall.class);
+        when(liveNextC.getString("id")).thenReturn(validC.getId());
+        plugin.next(liveNextC);
+        verify(liveNextC).resolve(any(JSObject.class));
+        assertFalse(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        assertNull(realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
+        recoverPending.invoke(plugin);
+        assertNotNull(updater.getNextBundle());
+        assertEquals(validC.getId(), updater.getNextBundle().getId());
     }
 
     /** Overlapping shake-menu switch or startPreviewSession during setPreview reload must reuse the pre-preview queue. */

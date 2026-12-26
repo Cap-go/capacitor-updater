@@ -415,19 +415,22 @@ extension CapacitorUpdaterPlugin {
             return false
         }
 
-        let previousNextId = self.implementation.captureNextBundleId()
-        if let previousNextId {
-            UserDefaults.standard.set(previousNextId, forKey: self.previewPreviousNextBundleDefaultsKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
-        }
-
         let previousDefaultChannel = self.persistedDefaultChannel()
         guard self.persistDefaultChannelPreviewSnapshot(channel: previousDefaultChannel) else {
-            UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
             logger.error("Could not durably save the default channel preview snapshot")
             return false
         }
+
+        self.nextBundleLock.lock()
+        if !self.previewSessionEnabled {
+            let previousNextId = self.implementation.captureNextBundleId()
+            if let previousNextId {
+                UserDefaults.standard.set(previousNextId, forKey: self.previewPreviousNextBundleDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
+            }
+        }
+        self.nextBundleLock.unlock()
         UserDefaults.standard.set(self.implementation.appId, forKey: self.previewPreviousAppIdDefaultsKey)
         if let previousDefaultChannel = previousDefaultChannel {
             UserDefaults.standard.set(previousDefaultChannel, forKey: self.previewPreviousDefaultChannelDefaultsKey)

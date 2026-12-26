@@ -87,6 +87,8 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final String REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID = "capgo_rejected_below_floor_next_bundle_id";
+    static final String PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY = "CapacitorUpdater.previewPreviousNextBundle";
+    static final String PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY = "CapacitorUpdater.previewNextBundleRestorePending";
     static final Object nextBundleLock = new Object();
 
     private final ThreadLocal<Boolean> trackingClearedNextBundle = new ThreadLocal<>();
@@ -8130,6 +8132,8 @@ public class CapgoUpdater {
                     clearEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
                     clearEditor.commit();
                 }
+            } else if (queueChanged && targetNextId != null) {
+                bundleToNotifyOut[0] = pendingBundle;
             }
             return false;
         }
@@ -8222,8 +8226,18 @@ public class CapgoUpdater {
             }
             final boolean hadPreviousRejected = this.prefs != null && this.prefs.contains(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
             final String previousRejected = hadPreviousRejected ? this.prefs.getString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, null) : null;
+            final boolean clearPendingPreviewRestore =
+                this.prefs != null && this.prefs.getBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, false);
+            final boolean hadPreviousPreviewNext = clearPendingPreviewRestore && this.prefs.contains(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+            final String previousPreviewNext = hadPreviousPreviewNext
+                ? this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null)
+                : null;
             prefsEditor.remove(NEXT_VERSION);
             prefsEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, expectedBundleId);
+            if (clearPendingPreviewRestore) {
+                prefsEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
+                prefsEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+            }
             if (!prefsEditor.commit()) {
                 logger.error("Failed to commit next bundle preference");
                 final SharedPreferences.Editor rollbackEditor = this.editPrefs();
@@ -8233,6 +8247,14 @@ public class CapgoUpdater {
                         rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, previousRejected);
                     } else {
                         rollbackEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                    }
+                    if (clearPendingPreviewRestore) {
+                        rollbackEditor.putBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, true);
+                        if (hadPreviousPreviewNext && previousPreviewNext != null) {
+                            rollbackEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousPreviewNext);
+                        } else {
+                            rollbackEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+                        }
                     }
                     rollbackEditor.commit();
                 }
@@ -8335,8 +8357,18 @@ public class CapgoUpdater {
             }
             final boolean hadPreviousNext = this.prefs != null && this.prefs.contains(NEXT_VERSION);
             final String previousNext = hadPreviousNext ? this.prefs.getString(NEXT_VERSION, null) : null;
+            final boolean clearPendingPreviewRestore =
+                this.prefs != null && this.prefs.getBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, false);
+            final boolean hadPreviousPreviewNext = clearPendingPreviewRestore && this.prefs.contains(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+            final String previousPreviewNext = hadPreviousPreviewNext
+                ? this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null)
+                : null;
             if (next == null) {
                 prefsEditor.remove(NEXT_VERSION);
+                if (clearPendingPreviewRestore) {
+                    prefsEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
+                    prefsEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+                }
                 if (!prefsEditor.commit()) {
                     logger.error("Failed to commit next bundle preference");
                     final SharedPreferences.Editor rollbackEditor = this.editPrefs();
@@ -8345,6 +8377,14 @@ public class CapgoUpdater {
                             rollbackEditor.putString(NEXT_VERSION, previousNext);
                         } else {
                             rollbackEditor.remove(NEXT_VERSION);
+                        }
+                        if (clearPendingPreviewRestore) {
+                            rollbackEditor.putBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, true);
+                            if (hadPreviousPreviewNext && previousPreviewNext != null) {
+                                rollbackEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousPreviewNext);
+                            } else {
+                                rollbackEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+                            }
                         }
                         rollbackEditor.commit();
                     }
@@ -8374,6 +8414,10 @@ public class CapgoUpdater {
                     prefsEditor.putString(NEXT_VERSION, next);
                     if (clearRejectedMarker) {
                         prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
+                    }
+                    if (clearPendingPreviewRestore) {
+                        prefsEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
+                        prefsEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
                     }
                     String writtenInfoKey = null;
                     String writtenInfoValue = null;
@@ -8411,6 +8455,14 @@ public class CapgoUpdater {
                             }
                             if (clearRejectedMarker) {
                                 rollbackEditor.putString(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID, rejectedNextId);
+                            }
+                            if (clearPendingPreviewRestore) {
+                                rollbackEditor.putBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, true);
+                                if (hadPreviousPreviewNext && previousPreviewNext != null) {
+                                    rollbackEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousPreviewNext);
+                                } else {
+                                    rollbackEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+                                }
                             }
                             if (writtenInfoKey != null && writtenInfoValue != null) {
                                 final String currentInfo = this.prefs != null ? this.prefs.getString(writtenInfoKey, null) : null;

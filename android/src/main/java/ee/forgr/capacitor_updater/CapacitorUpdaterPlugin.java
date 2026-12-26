@@ -130,7 +130,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final String DEFAULT_CHANNEL_INSTALL_MARKER_FILE = "CapacitorUpdater.defaultChannelInstallMarker";
     private static final String PREVIEW_PREVIOUS_SHAKE_MENU_PREF_KEY = "CapacitorUpdater.previewPreviousShakeMenu";
     private static final String PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY = "CapacitorUpdater.previewPreviousShakeChannelSelector";
-    private static final String PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY = "CapacitorUpdater.previewPreviousNextBundle";
+    private static final String PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY = CapgoUpdater.PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY;
+    private static final String PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY = CapgoUpdater.PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY;
     private static final String PREVIEW_PREVIOUS_APP_ID_PREF_KEY = "CapacitorUpdater.previewPreviousAppId";
     private static final String PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY = "CapacitorUpdater.previewPreviousDefaultChannel";
     private static final String PREVIEW_PREVIOUS_DEFAULT_CHANNEL_WAS_SET_PREF_KEY = "CapacitorUpdater.previewPreviousDefaultChannelWasSet";
@@ -1564,6 +1565,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.previewSessionEnabled = Boolean.TRUE.equals(this.allowPreview) && this.prefs.getBoolean(PREVIEW_SESSION_PREF_KEY, false);
         if (!Boolean.TRUE.equals(this.allowPreview) && this.prefs.getBoolean(PREVIEW_SESSION_PREF_KEY, false)) {
             this.clearPreviewSessionBecauseDisabled();
+        }
+        if (
+            !Boolean.TRUE.equals(this.previewSessionEnabled) && this.prefs.getBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, false)
+        ) {
+            this.recoverPendingPreviewNextBundleRestore();
         }
         this.implementation.previewSession = Boolean.TRUE.equals(this.previewSessionEnabled);
         if (Boolean.TRUE.equals(this.previewSessionEnabled)) {
@@ -5886,7 +5892,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         final BundleInfo previousNext = this.implementation.getNextBundle();
         final String rawNextId = previousNext == null ? null : previousNext.getId();
-        return rawNextId == null || rawNextId.isEmpty() ? null : rawNextId;
+        if (rawNextId != null && !rawNextId.isEmpty()) {
+            return rawNextId;
+        }
+        if (this.prefs != null && this.prefs.getBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, false)) {
+            final String pendingRecoveryId = this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null);
+            return pendingRecoveryId == null || pendingRecoveryId.isEmpty() ? null : pendingRecoveryId;
+        }
+        return null;
     }
 
     private PreviewFallbackSnapshot capturePreviewFallbackIfNeeded() {
@@ -6041,6 +6054,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 } else {
                     localEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousNextId);
                 }
+                localEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
                 localEditor.putString(PREVIEW_PREVIOUS_APP_ID_PREF_KEY, this.implementation.appId);
                 if (this.prefs != null && this.prefs.contains(DEFAULT_CHANNEL_PREF_KEY)) {
                     localEditor.putString(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY, this.prefs.getString(DEFAULT_CHANNEL_PREF_KEY, ""));
@@ -6110,6 +6124,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     } else {
                         targetEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, currentNextId);
                     }
+                    targetEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
                 }
                 this.previewSessionEnabled = true;
                 this.previewSessionAlertPending = true;
@@ -7053,7 +7068,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY,
             this.getConfig().getBoolean("allowShakeChannelSelector", false)
         );
-        this.restorePreviewPreviousNextBundle();
+        final boolean nextBundleRestored = this.restorePreviewPreviousNextBundle();
         this.restorePreviewPreviousAppId();
         this.restorePreviewPreviousDefaultChannel();
 
@@ -7080,7 +7095,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.shakeChannelSelectorEnabled = ShakeMenuFactory.isSupported() && previousShakeChannelSelectorEnabled;
         this.syncShakeMenuLifecycle();
         this.implementation.setPreviewFallbackBundle(null);
-        this.clearPreviewSessionPreferences();
+        this.clearPreviewSessionPreferences(!nextBundleRestored);
         logger.info("Preview session ended");
     }
 
@@ -7093,7 +7108,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.warn("Could not restore preview fallback while disabling preview");
         }
 
-        this.restorePreviewPreviousNextBundle();
+        final boolean nextBundleRestored = this.restorePreviewPreviousNextBundle();
         this.restorePreviewPreviousAppId();
         this.restorePreviewPreviousDefaultChannel();
         this.previewSessionEnabled = false;
@@ -7106,10 +7121,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
             ShakeMenuFactory.isSupported() && this.getConfig().getBoolean("allowShakeChannelSelector", false);
         this.shakeMenuGesture = normalizedShakeMenuGesture(this.getConfig().getString("shakeMenuGesture", SHAKE_MENU_GESTURE_SHAKE));
         this.syncShakeMenuLifecycle();
-        this.clearPreviewSessionPreferences();
+        this.clearPreviewSessionPreferences(!nextBundleRestored);
     }
 
     private void clearPreviewSessionPreferences() {
+        this.clearPreviewSessionPreferences(false);
+    }
+
+    private void clearPreviewSessionPreferences(final boolean keepPendingNextBundleRestore) {
         if (this.implementation != null) {
             this.implementation.setPreviewFallbackBundle(null);
         }
@@ -7120,7 +7139,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
         localEditor.remove(PREVIEW_SESSION_PREF_KEY);
         localEditor.remove(PREVIEW_PREVIOUS_SHAKE_MENU_PREF_KEY);
         localEditor.remove(PREVIEW_PREVIOUS_SHAKE_CHANNEL_SELECTOR_PREF_KEY);
-        localEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+        if (keepPendingNextBundleRestore) {
+            localEditor.putBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, true);
+        } else {
+            localEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
+            localEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+        }
         localEditor.remove(PREVIEW_PREVIOUS_APP_ID_PREF_KEY);
         localEditor.remove(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY);
         localEditor.remove(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_WAS_SET_PREF_KEY);
@@ -7129,7 +7153,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
         localEditor.remove(PREVIEW_NAME_PREF_KEY);
         localEditor.remove(PREVIEW_SOURCE_PREF_KEY);
         localEditor.remove(PREVIEW_SESSION_ALERT_PENDING_PREF_KEY);
-        localEditor.apply();
+        if (keepPendingNextBundleRestore) {
+            localEditor.commit();
+        } else {
+            localEditor.apply();
+        }
     }
 
     private void setActiveAppId(final String appId) {
@@ -7402,11 +7430,41 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private void restorePreviewPreviousNextBundle() {
+    private void recoverPendingPreviewNextBundleRestore() {
+        if (
+            Boolean.TRUE.equals(this.previewSessionEnabled) ||
+            this.prefs == null ||
+            !this.prefs.getBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, false)
+        ) {
+            return;
+        }
+        if (!this.restorePreviewPreviousNextBundle()) {
+            return;
+        }
+        synchronized (CapgoUpdater.nextBundleLock) {
+            if (
+                Boolean.TRUE.equals(this.previewSessionEnabled) ||
+                this.prefs == null ||
+                !this.prefs.getBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, false)
+            ) {
+                return;
+            }
+            final SharedPreferences.Editor localEditor = this.editPrefs();
+            if (localEditor != null) {
+                localEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
+                localEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
+                localEditor.commit();
+            }
+        }
+    }
+
+    private boolean restorePreviewPreviousNextBundle() {
         final String previousNextBundleId = this.prefs != null ? this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null) : null;
-        if (!this.implementation.restoreNextBundleSnapshot(previousNextBundleId)) {
+        final boolean restored = this.implementation.restoreNextBundleSnapshot(previousNextBundleId);
+        if (!restored) {
             logger.warn("Failed to commit pre-preview next bundle restoration");
         }
+        return restored;
     }
 
     private void ensureShakeMenuStarted() {
