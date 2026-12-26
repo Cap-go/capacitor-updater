@@ -14,6 +14,7 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 BACKGROUND_SERVICES = frozenset((
     "amsengagementd", "diagnosticd", "mobileassetd",
     "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
+    "NewsTag", "CalendarWidgetEx", "BatteriesAvocado",
 ))
 REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
