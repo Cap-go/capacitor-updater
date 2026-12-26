@@ -1755,6 +1755,31 @@ grep -q 'exec /usr/bin/xcrun "$@"' "{self.root}/xcrun"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '{"result":{"devices":[]}}\n')
 
+    def test_bootstrap_exports_selected_xcode_once_and_allows_fallback(self):
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
+        start = script.index('cache_bootstrap_developer_dir() {')
+        result = self.run_shell(script[start:script.index('\n}', start) + 2] + r'''
+run_with_timeout() {
+  echo "$*" >&2
+  echo "/selected Xcode"
+  return "$status"
+}
+unset DEVELOPER_DIR
+status=124
+cache_bootstrap_developer_dir
+test -z "${DEVELOPER_DIR:-}" || exit 1
+status=0
+cache_bootstrap_developer_dir
+cache_bootstrap_developer_dir
+bash -c 'echo "$DEVELOPER_DIR"'
+export DEVELOPER_DIR=/custom
+cache_bootstrap_developer_dir
+echo "$DEVELOPER_DIR"
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ['/selected Xcode', '/custom'])
+        self.assertEqual(result.stderr.splitlines(), ['3 /usr/bin/xcode-select -p'] * 2)
+
     def test_hosted_maestro_simctl_dispatch(self):
         backend = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['CORE_SIMCTL']
         wrapper = runner_function('write_ios_maestro_xcrun')

@@ -120,6 +120,17 @@ wait_for_maestro_assets() {
   done
 }
 
+# Resolve once before boot load peaks. Child wrappers and Python probes
+# otherwise repeat xcode-select independently, including during UI stalls.
+cache_bootstrap_developer_dir() {
+  local selected=""
+  [[ -z "${DEVELOPER_DIR:-}" ]] || return 0
+  selected="$(run_with_timeout 3 /usr/bin/xcode-select -p)" || return 0
+  if [[ -n "$selected" ]]; then
+    export DEVELOPER_DIR="$selected"
+  fi
+}
+
 run_bootstrap() {
   local simulator_id=""
   CURRENT_STAGE="setup"
@@ -137,6 +148,7 @@ run_bootstrap() {
   if [[ "${GITHUB_ACTIONS:-}" == true && "$(command -v xcrun)" == /usr/bin/xcrun ]]; then
     # shellcheck source=scripts/maestro/ios-maestro-env.sh
     source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
+    cache_bootstrap_developer_dir
     export PATH="$IOS_MAESTRO_BIN_DIR:$PATH"
   fi
 
