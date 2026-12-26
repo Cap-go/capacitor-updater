@@ -228,21 +228,30 @@ start_bootstrap() {
   echo "Started iOS Maestro bootstrap in the background (pid $!, log $LOG_FILE)."
 }
 
+# Avoid forking cat on every poll while CoreSimulator is under load.
+bootstrap_alive() {
+  local pid=""
+  IFS= read -r pid 2>/dev/null < "$PID_FILE" || [[ -n "$pid" ]] || return 1
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null
+}
+
 wait_for_bootstrap() {
   local max_seconds="${1:-300}"
   local started="$SECONDS"
-  local status=""
+  local status="" stage=""
 
   local reported_driver_wait=0
 
   until [[ -f "$STATUS_FILE" ]]; do
-    if ! kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null && [[ ! -f "$STATUS_FILE" ]]; then
+    if ! bootstrap_alive && [[ ! -f "$STATUS_FILE" ]]; then
       cat "$LOG_FILE" >&2 || true
       echo "iOS Maestro bootstrap exited without a status." >&2
       return 1
     fi
     if ((SECONDS - started >= max_seconds)); then
-      if [[ "$(cat "$STAGE_FILE" 2>/dev/null)" != "maestro driver" ]]; then
+      stage=""
+      IFS= read -r stage 2>/dev/null < "$STAGE_FILE" || true
+      if [[ "$stage" != "maestro driver" ]]; then
         cat "$LOG_FILE" >&2 || true
         echo "iOS Maestro bootstrap did not finish within ${max_seconds}s." >&2
         return 1
@@ -293,11 +302,12 @@ wait_for_simulator_boot() {
       wait_for_bootstrap "$max_seconds"
       return $?
     fi
-    stage="$(cat "$STAGE_FILE" 2>/dev/null || true)"
+    stage=""
+    IFS= read -r stage 2>/dev/null < "$STAGE_FILE" || true
     if [[ "$stage" == "maestro install" || "$stage" == "maestro driver" ]]; then
       break
     fi
-    if ! kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null && [[ ! -f "$STATUS_FILE" ]]; then
+    if ! bootstrap_alive && [[ ! -f "$STATUS_FILE" ]]; then
       cat "$LOG_FILE" >&2 || true
       echo "iOS Maestro bootstrap exited without a status." >&2
       return 1

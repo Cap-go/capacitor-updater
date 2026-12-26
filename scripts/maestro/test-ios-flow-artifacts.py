@@ -1534,6 +1534,31 @@ xcrun devicectl --json-output "$HOME/devices.json" list devices
             self.assertEqual(result.returncode == 0, bool(expected), result.stderr)
             self.assertEqual(result.stdout.strip(), expected)
 
+    def test_bootstrap_polls_without_external_stage_or_pid_reads(self):
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh')
+        state = self.root / 'capgo-maestro-ios-bootstrap'
+        state.mkdir()
+        (state / 'bootstrap.log').touch()
+        (state / 'stage').write_text('simulator boot\n')
+        (self.root / 'cat').write_text("""#!/bin/bash
+case "$1" in
+  */pid|*/stage) touch "$CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR/external-read"; exit 1 ;;
+esac
+exec /bin/cat "$@"
+""")
+        (self.root / 'cat').chmod(0o755)
+        env = dict(os.environ, CAPGO_MAESTRO_IOS_BOOTSTRAP_DIR=str(self.root),
+                   PATH=f"{self.root}:{os.environ['PATH']}")
+        for mode in ('wait', 'wait-boot'):
+            for pid, message in [(str(os.getpid()), 'within 0s'), ('999999999', 'exited without a status')]:
+                with self.subTest(mode=mode, pid=pid):
+                    (state / 'pid').write_text(pid + '\n')
+                    result = subprocess.run(['bash', str(script), mode, '0'], env=env,
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse((self.root / 'external-read').exists())
+
     def test_server_precedes_boot_wait_and_failed_boot_blocks_scenario(self):
         helper = self.root / 'scripts/maestro/ios-ci-bootstrap.sh'
         helper.parent.mkdir(parents=True)
