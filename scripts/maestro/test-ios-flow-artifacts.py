@@ -1255,6 +1255,21 @@ run_edge_case_once edge-direct-network-drop
                     clock.sleep.assert_called_once_with(pause)
                     clock.sleep.reset_mock()
 
+    def test_repeated_slow_pairs_require_confirmation_before_write(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        for misses, required in [(1, 2), (2, 3), (3, 3)]:
+            with self.subTest(misses=misses):
+                pairs = mock.Mock(side_effect=[False] * misses + [True] * required)
+                write = mock.Mock()
+                with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0'), mock.patch.dict(
+                    wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+                    time=mock.Mock(monotonic=lambda: 0), enable_reduce_motion=write,
+                    responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True,
+                ):
+                    wait('device')
+                self.assertEqual(pairs.call_count, misses + required)
+                write.assert_called_once_with('device')
+
     def test_slow_pairs_back_off_and_reset_after_fast_sample(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         pairs = mock.Mock(side_effect=[None, False, False, False, False, True, False, True, True, True])

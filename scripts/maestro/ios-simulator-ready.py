@@ -275,7 +275,7 @@ def wait_for_preflight(device, required):
 def sample_preflight(device, required, worker):
     # A first fast response after a stall can be transient.
     streak = 0
-    double_stall_seen = False
+    needs_confirmation = False
     next_scan = None
     recovering = False
     slow_pairs = 0
@@ -286,9 +286,9 @@ def sample_preflight(device, required, worker):
         ready = ready_to_write(device, started, worker) if required > 1 else responsive_appearance(device)
         if not ready:
             slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started)
-            # After both services time out, even two fast pairs can be a
-            # brief lull. Sample once more before the one-shot write.
-            double_stall_seen = double_stall_seen or ready is None
+            # Two fast pairs can be a brief lull after either a double
+            # timeout or repeated slow pairs. Confirm recovery before writing.
+            needs_confirmation = needs_confirmation or ready is None or slow_pairs >= 2
             next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
             surge_start = None
             recovering = True
@@ -296,7 +296,7 @@ def sample_preflight(device, required, worker):
             continue
         slow_pairs = 0
         streak += 1
-        if streak == required + int(double_stall_seen):
+        if streak == required + int(needs_confirmation):
             # Charge the final probe to the first write and readback round.
             return started
         if recovering:
