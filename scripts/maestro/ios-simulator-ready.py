@@ -12,7 +12,8 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 # First-boot calendar and widget work also competes with UI probes.
 # Match ps ucomm exactly, including its truncated extraction service name.
 BACKGROUND_SERVICES = frozenset((
-    "amsengagementd", "diagnosticd", "mobileassetd",
+    # The engagement extension runs independently of amsengagementd.
+    "amsengagementd", "AMDEngagementExt", "diagnosticd", "mobileassetd",
     "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
     "NewsTag", "CalendarWidgetEx", "BatteriesAvocado",
 ))
