@@ -609,7 +609,12 @@ run_flow on-launch-first-release fake-flow
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith('driver\nlaunch 8\n'), result.stdout)
         self.assertRegex(result.stdout, r'cli 5 .* -e PRELAUNCH_MS=[1-9][0-9]{12} ')
-        self.assertIn('USE_XCODE_TEST_RUNNER=1 nice -n 10 maestro test', result.stdout)
+        policy = '/usr/sbin/taskpolicy -b' if os.access('/usr/sbin/taskpolicy', os.X_OK) else 'nice -n 10'
+        self.assertIn(f'USE_XCODE_TEST_RUNNER=1 {policy} maestro test', result.stdout)
+        fallback = self.run_shell('RUNNER_ENVIRONMENT=github-hosted\nlaunch_status=0\n'
+                                  + fixture.replace('-x /usr/sbin/taskpolicy', '-x /missing/taskpolicy'))
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        self.assertIn('USE_XCODE_TEST_RUNNER=1 nice -n 10 maestro test', fallback.stdout)
         hosted = self.run_shell('RUNNER_ENVIRONMENT=github-hosted\nlaunch_status=0\n'
                                 + 'wait_for_direct_webview() { echo "hint $*"; SECONDS=12; }\n'
                                 + fixture.replace('MAESTRO_TIMEOUT_SECONDS=10', 'MAESTRO_TIMEOUT_SECONDS=40'))

@@ -516,7 +516,13 @@ run_flow() {
     # The cold WebView must acknowledge the direct update while the JVM
     # starts. Yield CPU in the CLI only, leaving XCTest and the app alone.
     if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "$label" == *-first-release ]]; then
-      flow_env+=(nice -n 10)
+      # Darwin background policy also yields disk I/O while WebKit loads
+      # the downloaded resources. Keep nice as the portable fallback.
+      if [[ -x /usr/sbin/taskpolicy ]]; then
+        flow_env+=(/usr/sbin/taskpolicy -b)
+      else
+        flow_env+=(nice -n 10)
+      fi
     fi
   fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
