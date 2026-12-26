@@ -996,11 +996,10 @@ jobs:
     needs: [maestro_ios_apps, maestro_ios_live_update]
     if: ${{ !cancelled() && needs.maestro_ios_apps.result == 'success' }}
     timeout-minutes: 10
-    # Compare both ZIP persistence modes on the same compact simulator.
-    # Keep configuration guards on the latest image.
-    runs-on: ${{ matrix.os }}
+    # Use the same compact simulator for all ZIP smoke scenarios.
+    runs-on: macos-15
     env:
-      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: ${{ matrix.runtime }}
+      CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '18.5'
       CAPGO_MAESTRO_IOS_FIRST_IPHONE: '1'
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
       CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
@@ -1011,16 +1010,10 @@ jobs:
       max-parallel: 1
       fail-fast: false
       matrix:
-        include:
-          - scenario: manual-zip
-            os: macos-15
-            runtime: '18.5'
-          - scenario: manual-zip-no-persist
-            os: macos-15
-            runtime: '18.5'
-          - scenario: manual-zip-config-guards
-            os: macos-latest
-            runtime: '26.5'
+        scenario:
+          - manual-zip
+          - manual-zip-no-persist
+          - manual-zip-config-guards
     steps:
       - *ios_host_indexing
       - name: Check out
