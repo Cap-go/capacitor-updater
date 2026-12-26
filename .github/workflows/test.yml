@@ -304,9 +304,15 @@ jobs:
           except (OSError, subprocess.SubprocessError) as error:
               print(f'::warning::Could not pause Spotlight indexing: {error}')
           PYTHON
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+      # Resolving the checkout action alone took four of this job's five
+      # minutes. Fetch the public event commit (including PR merge commits)
+      # directly without storing or exposing a token to the test process.
+      - name: Check out the exact event commit
+        run: |
+          git init -q
+          git fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --quiet --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - name: Verify upgrade from a preview build to a stripped build
         env:
           CAPGO_IOS_STRIPPED: '1'
