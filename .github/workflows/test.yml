@@ -1124,8 +1124,7 @@ jobs:
       actions: write
     needs: maestro_ios_apps
     timeout-minutes: 10
-    # Use the compact iPhone SE for direct updates and edge cases. Config guards
-    # keep the latest image so both simulator generations exercise the app.
+    # Prefer the same compact simulator as the edge and smoke jobs.
     runs-on: macos-15
     env:
       CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '18.5'
