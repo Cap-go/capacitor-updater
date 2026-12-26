@@ -9,6 +9,8 @@ import uuid
 
 MAX_LATENCY = 3
 HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
+# Let first-boot asset downloads, engagement and diagnostics run behind UI work.
+BACKGROUND_SERVICES = frozenset(("amsengagementd", "diagnosticd", "mobileassetd"))
 REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
 XCRUN_SIMCTL = ("xcrun", "simctl")
@@ -150,7 +152,7 @@ def deprioritize_simulator_background_services():
         rows = [line.rstrip().split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
         processes = {pid: (parent, name) for pid, parent, name in rows if pid.isdecimal() and pid != "0"}
         for pid, (parent, name) in processes.items():
-            if name not in ("amsengagementd", "diagnosticd") or processes.get(parent, (None, None))[1] != "launchd_sim":
+            if name not in BACKGROUND_SERVICES or processes.get(parent, (None, None))[1] != "launchd_sim":
                 continue
             lower_service_priority(int(pid), name)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -163,7 +165,7 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
         # Only partial stalls lack a UI recovery gate. Do not spend the
         # first minute watching host load before checking a stalled UI.
         drain_boot_surge(surge_start)
-    # Engagement can start after UI recovery while paired probes are
+    # Background services can start after UI recovery while probes are
     # still slow. Space process snapshots by five probe budgets unless
     # both services stall again. No extra sleep is needed.
     if hosted and (both_stalled or surge_start is not None or

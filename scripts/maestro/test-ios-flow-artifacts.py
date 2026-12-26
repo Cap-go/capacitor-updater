@@ -985,7 +985,8 @@ run_edge_case_once edge-direct-network-drop
     def test_background_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
-                    '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd\n8 1 diagnosticd')
+                    '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd\n8 1 diagnosticd\n'
+                    '9 1 mobileassetd\n10 3 mobileassetd\n11 3 mobileassetd2')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -997,15 +998,15 @@ run_edge_case_once edge-direct-network-drop
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5)]
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
-            priority.side_effect = [ProcessLookupError(), None]
+            priority.side_effect = [ProcessLookupError(), None, None]
             adjust()
             self.assertEqual(priority.call_args_list, expected)
             ps.side_effect = subprocess.TimeoutExpired('ps', 3)
             adjust()
-            self.assertEqual(priority.call_count, 2)
+            self.assertEqual(priority.call_count, len(expected))
 
     def test_boot_surge_ends_on_stable_load_or_first_window(self):
         drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']
