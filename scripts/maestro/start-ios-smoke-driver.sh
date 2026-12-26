@@ -14,7 +14,28 @@ port=7001
 if [[ "$device" == "--extract" ]]; then
   unzip -p "$jar" "driver-iPhoneSimulator/Debug-iphonesimulator/$runner.zip" > "$work/runner.zip"
   unzip -q "$work/runner.zip" -d "$work"
-  [[ -f "$work/$runner.app/Info.plist" ]]
+  app="$work/$runner.app"
+  [[ -f "$app/Info.plist" ]]
+  # The pinned simulator runner embeds Intel slices in XCTest and its
+  # frameworks. Avoid copying them through a busy first-boot installd.
+  if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${RUNNER_OS:-}" == macOS && "${RUNNER_ARCH:-}" == ARM64 ]]; then
+    plugin="$app/PlugIns/maestro-driver-iosUITests.xctest"
+    for target in "$plugin" "$app"; do
+      codesign --verify --deep --strict "$target"
+      codesign -dv "$target" 2>&1 | grep -Fx 'Signature=adhoc'
+    done
+    while IFS= read -r -d '' binary; do
+      if [[ "$(lipo -archs "$binary")" == *x86_64* ]]; then
+        lipo "$binary" -thin arm64 -output "$binary"
+      fi
+    done < <(find "$app" -type f -perm -111 -print0)
+    # Both resource seals cover nested files. Refresh inside out without
+    # changing the bundle identifiers or the simulator entitlements.
+    for target in "$plugin" "$app"; do
+      codesign --force --sign - --preserve-metadata=identifier,entitlements,flags "$target"
+      codesign --verify --deep --strict "$target"
+    done
+  fi
   echo "Extracted Maestro XCTest runner in ${SECONDS}s"
   exit 0
 fi
