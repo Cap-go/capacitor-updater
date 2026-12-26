@@ -610,12 +610,40 @@ run_flow on-launch-first-release fake-flow
         self.assertTrue(result.stdout.startswith('driver\nlaunch 8\n'), result.stdout)
         self.assertRegex(result.stdout, r'cli 5 .* -e PRELAUNCH_MS=[1-9][0-9]{12} ')
         self.assertIn('USE_XCODE_TEST_RUNNER=1 nice -n 10 maestro test', result.stdout)
+        hosted = self.run_shell('RUNNER_ENVIRONMENT=github-hosted\nlaunch_status=0\n'
+                                + 'wait_for_direct_webview() { echo "hint $*"; SECONDS=12; }\n'
+                                + fixture.replace('MAESTRO_TIMEOUT_SECONDS=10', 'MAESTRO_TIMEOUT_SECONDS=40'))
+        self.assertEqual(hosted.returncode, 0, hosted.stderr)
+        self.assertRegex(hosted.stdout, r'hint on-launch ([0-9]{13})\nRunning .*\ncli 28 .* -e PRELAUNCH_MS=\1 ')
         local = self.run_shell('RUNNER_ENVIRONMENT=self-hosted\nlaunch_status=0\n' + fixture)
         self.assertEqual(local.returncode, 0, local.stderr)
         self.assertIn('USE_XCODE_TEST_RUNNER=1 maestro test', local.stdout)
         result = self.run_shell('launch_status=42\n' + fixture)
         self.assertEqual(result.returncode, 42, result.stderr)
         self.assertNotIn('cli ', result.stdout)
+
+    def test_direct_webview_hint_requires_current_launch_and_release(self):
+        fixture = runner_function('wait_for_direct_webview') + r"""
+HOST_SERVER_URL=http://fixture
+curl() {
+  echo "$*" >&2
+  case "$TEST_END" in
+    missing) return 7 ;;
+    stale) stamp=100 ;;
+    ready|wrong) stamp=101 ;;
+  esac
+  printf '{"debug":{"readyLaunchMs":%s,"lastReadyVersion":"v1"},"activeRelease":"%s"}' "$stamp" "$release"
+}
+release=v1
+if [[ "$TEST_END" == wrong ]]; then release=v2; fi
+wait_for_direct_webview always 100
+echo continue
+"""
+        for mode, count in [('missing', 1), ('stale', 4), ('wrong', 4), ('ready', 1)]:
+            result = self.run_shell(fixture, ending=mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr.count('scenario=always&waitForAppliedBundle=1&readyAfterMs=100'), count)
+            self.assertEqual(result.stdout.strip(), 'continue')
 
     def test_driver_reuse_and_reset_preserve_each_flow_budget(self):
         result = self.run_shell(

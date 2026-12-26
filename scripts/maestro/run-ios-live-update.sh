@@ -471,6 +471,24 @@ start_live_driver() {
   IOS_LIVE_DRIVER_READY=1
 }
 
+wait_for_direct_webview() {
+  local scenario="$1" after="$2" poll state
+  local url="$HOST_SERVER_URL/api/control/state?scenario=$scenario&waitForAppliedBundle=1&readyAfterMs=$after"
+  # Give the first WebView the CPU during the example app's 20s ready
+  # window. The server long-polls for up to 5s. Missing telemetry must
+  # still reach the real UI assertion, never stand in for it.
+  local end=$((SECONDS + 20))
+  for ((poll=0; poll<4; poll++)); do
+    local remaining=$((end - SECONDS))
+    (( remaining > 0 )) || break
+    state=$(curl -fsS --max-time "$remaining" "$url") || break
+    if jq -e --argjson after "$after" '.debug.readyLaunchMs > $after and .debug.lastReadyVersion == .activeRelease' <<<"$state" >/dev/null; then
+      break
+    fi
+  done
+  return 0
+}
+
 run_flow() {
   local label="$1"
   local flow_path="$2"
@@ -517,12 +535,15 @@ run_flow() {
       (( flow_timeout > 0 )) || return 124
     fi
     # Fresh direct-update installs need no privacy grants. Start the update
-    # after XCTest is ready so the WebView can load during JVM startup.
+    # after XCTest is ready and charge prelaunch to the same budget.
     local launch_ms=0
     if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$label" == *-first-release ]]; then
       local launch_start=$SECONDS
       launch_ms=$(python3 -c 'import time; print(time.time_ns() // 1000000)') || return 1
       launch_example_app "$flow_timeout" || return $?
+      if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] && (( flow_timeout - (SECONDS - launch_start) > 20 )); then
+        wait_for_direct_webview "${label%-first-release}" "$launch_ms"
+      fi
       flow_timeout=$((flow_timeout - (SECONDS - launch_start)))
       (( flow_timeout > 0 )) || return 124
     fi
