@@ -134,8 +134,8 @@ def drain_boot_surge(started):
         print("[bootstrap] host load unavailable, using simulator probes")
 
 
-def background_extraction(pid):
-    # Nice alone leaves first-boot extraction competing for disk I/O.
+def request_background_scheduling(pid):
+    # Nice alone leaves first-boot services competing for disk I/O.
     # Darwin background scheduling also throttles I/O where supported.
     try:
         os.setpriority(os.PRIO_DARWIN_PROCESS, pid, os.PRIO_DARWIN_BG)
@@ -147,7 +147,7 @@ def background_extraction(pid):
 def lower_service_priority(pid, name):
     try:
         os.setpriority(os.PRIO_PROCESS, pid, 19)
-        if name == "STExtractionServ" and background_extraction(pid):
+        if name in ("STExtractionServ", "CalendarWidgetEx") and request_background_scheduling(pid):
             print(f"[bootstrap] requested simulator {name} background scheduling")
         print(f"[bootstrap] lowered simulator {name} priority")
     except OSError as error:
@@ -196,14 +196,18 @@ def wait_for_ui_recovery(device, drain_until, next_scan):
         finished = time.monotonic()
         if responsive and finished - started < HOSTED_STAGE_LIMIT:
             return next_scan
-        # The first snapshot can itself time out. Keep the same cadence
-        # during long UI stalls without adding another sleep or spawn.
-        pause = HOSTED_STAGE_LIMIT
-        if next_scan is not None and finished >= next_scan:
-            next_scan = scan_background_services()
-            pause -= time.monotonic() - finished
-        if pause > 0:
-            time.sleep(pause)
+        next_scan = pause_between_probes(finished, next_scan)
+
+
+def pause_between_probes(finished, next_scan):
+    # Charge host-side scans to the existing quiet interval.
+    pause = HOSTED_STAGE_LIMIT
+    if next_scan is not None and finished >= next_scan:
+        next_scan = scan_background_services()
+        pause -= time.monotonic() - finished
+    if pause > 0:
+        time.sleep(pause)
+    return next_scan
 
 
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
@@ -288,12 +292,18 @@ def wait_for_ui(device):
     started = wait_for_preflight(device, required)
     enable_reduce_motion(device)
     responsive = 1 if responsive_preferences(device, started, hosted) else 0
+    # Widgets can start after preflight. Scan only on prolonged readback
+    # stalls, never between two successful confirmations.
+    next_scan = time.monotonic() + 5 * MAX_LATENCY if hosted and os.environ.get("GITHUB_ACTIONS") == "true" else None
     while responsive < required:
         if hosted:
             # A fast read during recovery can still leave the next spawn
             # queued. Space both samples inside the existing boot deadline.
             # The pause is outside the measured round. Never repeat the write.
-            time.sleep(HOSTED_STAGE_LIMIT)
+            if responsive:
+                time.sleep(HOSTED_STAGE_LIMIT)
+            else:
+                next_scan = pause_between_probes(time.monotonic(), next_scan)
         started = time.monotonic()
         if responsive_appearance(device) and responsive_preferences(device, started, hosted):
             responsive += 1

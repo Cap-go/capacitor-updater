@@ -1011,7 +1011,7 @@ run_edge_case_once edge-direct-network-drop
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
         background = mock.Mock(return_value=False)
-        with mock.patch.dict(adjust.__globals__, background_extraction=background), mock.patch.object(
+        with mock.patch.dict(adjust.__globals__, request_background_scheduling=background), mock.patch.object(
             subprocess, 'check_output', return_value=snapshot
         ) as ps, mock.patch.object(
             os, 'setpriority'
@@ -1021,7 +1021,7 @@ run_edge_case_once edge-direct-network-drop
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
-            background.assert_called_once_with(14)
+            self.assertEqual(background.call_args_list, [mock.call(14), mock.call(20)])
             expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
@@ -1064,7 +1064,7 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0'), mock.patch.dict(
             wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=lambda _: events.write(),
             responsive_appearance=lambda _: events.ui(), responsive_preferences=lambda *_: events.read(),
-            time=mock.Mock(sleep=events.pause)
+            time=mock.Mock(sleep=events.pause, monotonic=lambda: 0)
         ):
             wait('device')
         self.assertEqual(events.mock_calls, [
@@ -1072,6 +1072,29 @@ run_edge_case_once edge-direct-network-drop
             mock.call.ui(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.read(), mock.call.pause(1),
             mock.call.ui(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.read(),
         ])
+
+    def test_stalled_readbacks_scan_without_rewriting_or_delaying_confirmation(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        write = mock.Mock()
+        scans = []
+        replies = iter([(0, False), (14, False), (15, False), (31, True), (33, True)])
+
+        def read(*_):
+            now, ready = next(replies)
+            clock.monotonic.return_value = now
+            return ready
+
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=write, time=clock,
+            responsive_appearance=lambda _: True, responsive_preferences=read,
+            deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
+        ):
+            wait('device')
+        write.assert_called_once_with('device')
+        self.assertEqual(scans, [15])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
 
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
         check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
