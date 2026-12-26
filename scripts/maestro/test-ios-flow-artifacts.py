@@ -972,13 +972,31 @@ run_edge_case_once edge-direct-network-drop
             events.append(next(samples))
             return events[-1]
 
-        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true'), mock.patch.dict(
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true', CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), mock.patch.dict(
             wait.__globals__, drain_boot_surge=lambda _: events.append('drain'), time=mock.Mock(sleep=lambda delay: events.append(f'pause {delay:g}')),
             ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
         ):
             wait('device')
         self.assertEqual(events, [True, False, 'drain', True, 'pause 2', False, True, 'pause 2', True, 'write'])
+
+    def test_engagement_priority_is_limited_to_hosted_simulator_children(self):
+        adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_engagement']
+        snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
+                    '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd')
+        with mock.patch.object(subprocess, 'check_output', return_value=snapshot) as ps, mock.patch.object(
+            os, 'setpriority'
+        ) as priority, mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
+            adjust()
+            ps.assert_not_called()
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            adjust()
+            priority.assert_called_once_with(os.PRIO_PROCESS, 4, 19)
+            priority.side_effect = ProcessLookupError()
+            adjust()
+            ps.side_effect = subprocess.TimeoutExpired('ps', 3)
+            adjust()
+            self.assertEqual(priority.call_count, 2)
 
     def test_boot_surge_ends_on_stable_load_or_first_window(self):
         drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']

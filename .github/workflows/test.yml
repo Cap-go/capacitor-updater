@@ -1029,6 +1029,7 @@ jobs:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
           CAPGO_MAESTRO_IOS_CHECK_UI: '1'
           CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       - name: Setup Maestro
@@ -1155,6 +1156,7 @@ jobs:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
           CAPGO_MAESTRO_IOS_CHECK_UI: '1'
           CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       - name: Setup Maestro
@@ -1334,6 +1336,7 @@ jobs:
           CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
           CAPGO_MAESTRO_IOS_CHECK_UI: '1'
           CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
       - name: Setup Maestro

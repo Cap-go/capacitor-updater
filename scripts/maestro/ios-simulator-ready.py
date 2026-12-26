@@ -129,8 +129,29 @@ def drain_boot_surge(started):
         print("[bootstrap] host load unavailable, using simulator probes")
 
 
+def deprioritize_simulator_engagement():
+    # The boot exclusion does not prevent every on-demand activation.
+    # Only disposable hosted jobs have a dedicated simulator. Never adjust
+    # the host copy of the service or require elevated privileges.
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
+        return
+    try:
+        snapshot = subprocess.check_output(
+            ["/bin/ps", "-A", "-o", "pid=,ppid=,ucomm="], text=True, timeout=MAX_LATENCY
+        )
+        rows = [line.split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
+        processes = {pid: (parent, name) for pid, parent, name in rows if pid.isdecimal() and pid != "0"}
+        for pid, (parent, name) in processes.items():
+            if name == "amsengagementd" and processes.get(parent, (None, None))[1] == "launchd_sim":
+                os.setpriority(os.PRIO_PROCESS, int(pid), 19)
+                print("[bootstrap] lowered simulator amsengagementd priority")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"[bootstrap] skipped engagement priority adjustment: {type(error).__name__}")
+
+
 def recover_preflight(device, surge_start, both_stalled):
     if surge_start is not None and os.environ.get("GITHUB_ACTIONS") == "true":
+        deprioritize_simulator_engagement()
         drain_boot_surge(surge_start)
     if both_stalled:
         # A timed-out spawn may still be queued inside CoreSimulator.
