@@ -4,7 +4,22 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-SIMULATOR_ID=$(xcrun simctl list devices available | awk -F '[()]' '/iPhone/{print $2; exit}')
+list_available_devices() (
+  # Avoid the Xcode first-launch shim on cold stripped-upgrade runners.
+  # Scope the discovery wrapper and its environment to this subshell.
+  if [[ "${GITHUB_ACTIONS:-}" == true && "${CAPGO_IOS_STRIPPED:-0}" == 1 && "$(command -v xcrun)" == /usr/bin/xcrun ]]; then
+    # shellcheck source=scripts/maestro/ios-maestro-env.sh
+    source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
+    trap 'rm -rf "$IOS_MAESTRO_BIN_DIR"' EXIT
+    "$IOS_MAESTRO_BIN_DIR/xcrun" simctl list devices available
+  else
+    xcrun simctl list devices available
+  fi
+)
+
+discovery_start="$SECONDS"
+SIMULATOR_ID=$(list_available_devices | awk -F '[()]' '/iPhone/ && !found {print $2; found=1}')
+echo "iOS simulator discovery took $((SECONDS - discovery_start))s"
 
 if [[ -z "${SIMULATOR_ID:-}" ]]; then
   echo "No available iPhone simulator found. Please install one via Xcode." >&2
