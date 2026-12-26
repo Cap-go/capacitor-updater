@@ -1,10 +1,15 @@
 appId: app.capgo.updater
 ---
-- stopApp
-- runScript: ios/edge-case-mark-launch.js
-- launchApp:
-    arguments:
-      isE2E: true
+- evalScript: '${output.beforeLaunchMs = typeof PRELAUNCH_MS === "undefined" ? 0 : Number(PRELAUNCH_MS)}'
+- runFlow:
+    when:
+      true: '${output.beforeLaunchMs == 0}'
+    commands:
+      - stopApp
+      - runScript: ios/edge-case-mark-launch.js
+      - launchApp:
+          arguments:
+            isE2E: true
 - runScript:
     file: ios/edge-case-wait-launch.js
     env:

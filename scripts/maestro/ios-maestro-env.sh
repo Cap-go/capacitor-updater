@@ -42,7 +42,7 @@ ios_maestro_path() {
 # Maestro also lists physical iPhones with `xcrun devicectl list devices` before it picks the
 # simulator. On hosted macOS runners each call took 15-60 s, and warming devicectl up first did
 # not help. These runs only target a simulator, so Maestro gets an xcrun that answers that one
-# query with no devices and forwards every other call to the real xcrun.
+# query with no devices. Simulator commands still target the real device selected by CI.
 IOS_MAESTRO_BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/capgo-ios-maestro-bin.XXXXXX")"
 write_ios_maestro_xcrun() {
   local bin_dir="$1"
@@ -52,6 +52,20 @@ write_ios_maestro_xcrun() {
 if [ "$#" -eq 5 ] && [ "$1" = devicectl ] && [ "$2" = --json-output ] && [ "$4" = list ] && [ "$5" = devices ]; then
   printf '{"result":{"devices":[]}}\n' >"$3"
   exit 0
+fi
+# Use the installed CoreSimulator tool for hosted discovery, boot and launch.
+# Fall through to Xcode if the backend or developer directory is unavailable.
+backend=/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${1:-}" = simctl ] && [ -x "$backend" ]; then
+  selected="${DEVELOPER_DIR:-}"
+  if [ -z "$selected" ]; then
+    selected=$(/usr/bin/xcode-select -p 2>/dev/null) || selected=
+  fi
+  if [ -n "$selected" ]; then
+    export DEVELOPER_DIR="$selected"
+    shift
+    exec "$backend" "$@"
+  fi
 fi
 exec /usr/bin/xcrun "$@"
 XCRUN

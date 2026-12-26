@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import vm from 'node:vm';
 
 const source = await readFile(new URL('../../example-app/src/main.js', import.meta.url), 'utf8');
@@ -90,7 +91,7 @@ console.log(
   'Smoke sequence checks passed (refresh failure cleanup, stale marker reset, action serialization, duplicate suppression).',
 );
 
-const bootstrapStart = source.indexOf('async function bootstrap()');
+const bootstrapStart = source.indexOf('async function notifyDuringBootstrap()');
 const bootstrapEnd = source.indexOf('\nbindActionButton(', bootstrapStart);
 const verifyStart = source.indexOf('async function verifyPersistedRuntimeConfig(');
 const verifyEnd = source.indexOf('\nasync function runGetLatestCheck()', verifyStart);
@@ -155,7 +156,7 @@ function bootHarness(overrides = {}) {
     },
     ...overrides,
   });
-  // Only the two fixed functions read from the checked-in example app are executed.
+  // Only the fixed functions read from the checked-in example app are executed.
   vm.runInContext(bootSource, context); // NOSONAR trusted repository code executed in this isolated test harness
   return context;
 }
@@ -184,3 +185,56 @@ await assert.rejects(iosBoot.bootstrap(), /server debug timed out/);
 assert.equal(iosBoot.bootResult, undefined);
 assert.equal(iosBoot.state.harnessReady, false);
 console.log('Boot checks passed (Android native fallback, native failure, iOS debug gate).');
+
+const listenerError = new Error('listener registration failed');
+const listenerFailure = bootHarness({
+  platform: 'ios',
+  scenarioId: 'on-launch',
+  buildLabel: 'on-launch-v1',
+  bootActionFromStorage: 'none',
+  attachListeners: async () => {
+    throw listenerError;
+  },
+});
+await listenerFailure.startBootstrap();
+assert.equal(listenerFailure.bootError, listenerError);
+assert.equal(listenerFailure.state.harnessReady, false);
+
+for (const [label, platform, skip, concurrent, notifyFirst] of [
+  ['on-launch-v1', 'ios', false, true, true],
+  ['on-launch-v1', 'ios', false, true],
+  ['on-launch-builtin', 'ios', false, false],
+  ['on-launch-v1', 'android', false, false],
+  ['on-launch-v1', 'ios', true, false],
+]) {
+  const events = [];
+  const listeners = Promise.withResolvers();
+  const notification = Promise.withResolvers();
+  const boot = bootHarness({
+    platform,
+    scenarioId: 'on-launch',
+    buildLabel: label,
+    bootActionFromStorage: 'none',
+    skipNotifyAppReady: skip,
+    renderState: () => events.push('render'),
+    attachListeners: () => {
+      events.push('listeners');
+      return listeners.promise;
+    },
+    performNotifyAppReady: () => {
+      events.push('notify');
+      return notification.promise;
+    },
+    addEvent: () => events.push('skip'),
+  });
+  const pending = boot.bootstrap();
+  assert.deepEqual(events, concurrent ? ['render', 'listeners', 'notify'] : ['render', 'listeners']);
+  const [first, second] = notifyFirst || skip ? [notification, listeners] : [listeners, notification];
+  first.resolve();
+  await nextTurn();
+  assert.equal(boot.state.harnessReady, false);
+  second.resolve();
+  await pending;
+  assert.equal(boot.state.harnessReady, true);
+  assert.deepEqual(events, ['render', 'listeners', skip ? 'skip' : 'notify', 'render']);
+}

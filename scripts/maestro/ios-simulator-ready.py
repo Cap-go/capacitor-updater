@@ -1,0 +1,362 @@
+"""Sample simulator readiness inside the bootstrap supervisor's boot deadline."""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+MAX_LATENCY = 3
+HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
+# First-boot calendar and widget work also competes with UI probes.
+# Match ps ucomm exactly, including its truncated extraction service name.
+BACKGROUND_SERVICES = frozenset((
+    # The engagement extension runs independently of amsengagementd.
+    "amsengagementd", "AMDEngagementExt", "diagnosticd", "mobileassetd",
+    "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
+    "NewsTag", "CalendarWidgetEx", "BatteriesAvocado", "SleepWidgetExten",
+))
+# First-boot wallpaper rendering can start well into XCTest installation.
+# Only target the observed providers, never PosterBoard or SpringBoard.
+POSTER_PROVIDERS = frozenset((
+    "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
+    "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
+    "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
+))
+REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
+INVALID_DEVICE = "expected one simulator UUID"
+XCRUN_SIMCTL = ("xcrun", "simctl")
+CORE_SIMCTL = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl"
+
+
+def probe_command():
+    # Xcode's simctl shim can
+    # run xcodebuild -runFirstLaunch on each invocation. Avoid repeating that
+    # work in parallel on hosted runners with the installed backend.
+    if os.environ.get("GITHUB_ACTIONS") != "true" or not os.access(CORE_SIMCTL, os.X_OK):
+        return XCRUN_SIMCTL
+    if not os.environ.get("DEVELOPER_DIR"):
+        try:
+            selected = subprocess.check_output(
+                ["/usr/bin/xcode-select", "-p"], text=True, timeout=MAX_LATENCY
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            return XCRUN_SIMCTL
+        if not selected:
+            return XCRUN_SIMCTL
+        os.environ["DEVELOPER_DIR"] = selected
+    print("[bootstrap] using installed CoreSimulator for readiness checks")
+    return (CORE_SIMCTL,)
+
+
+def sample(*args):
+    # A late response cannot count. Reap the stale client before sampling
+    # again, staying in the supervisor's process group for cancellation.
+    start = time.monotonic()
+    try:
+        result = subprocess.run(
+            [*SIMCTL, *args], check=True, stdout=subprocess.PIPE,
+            text=True, timeout=MAX_LATENCY,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"[bootstrap] {args[0]} probe exceeded {MAX_LATENCY}s")
+        return None
+    elapsed = time.monotonic() - start
+    print(f"[bootstrap] {args[0]} probe took {elapsed:.2f}s")
+    return result.stdout.strip() if elapsed < MAX_LATENCY else None
+
+
+def enable_reduce_motion(device):
+    try:
+        subprocess.run([*SIMCTL, "spawn", device, "defaults", "write",
+                        *REDUCE_MOTION, "-bool", "true"], check=True, timeout=MAX_LATENCY)
+    except subprocess.TimeoutExpired:
+        sys.exit("[bootstrap] Reduce Motion write timed out")
+
+
+def responsive_appearance(device):
+    appearance = sample("ui", device, "appearance")
+    if appearance is None:
+        return False
+    if appearance not in ("light", "dark"):
+        sys.exit(f"[bootstrap] invalid UI appearance: {appearance!r}")
+    return True
+
+
+def responsive_preferences(device, started, hosted):
+    read_started = time.monotonic()
+    read = sample("spawn", device, "defaults", "read", *REDUCE_MOTION)
+    if read is not None and read != "1":
+        sys.exit("[bootstrap] Reduce Motion readback did not confirm the write")
+    # Count the entire hosted round, including the first write.
+    finished = time.monotonic()
+    elapsed = finished - started
+    # A fast appearance query must not mask a slow simulator process spawn
+    # just before XCTest. Apply the same stage limit as hosted preflight.
+    if hosted and finished - read_started >= HOSTED_STAGE_LIMIT:
+        print("[bootstrap] slow preference readback, resetting streak")
+        return False
+    if hosted and elapsed >= MAX_LATENCY:
+        print(f"[bootstrap] readiness round took {elapsed:.2f}s, resetting streak")
+        return False
+    return read is not None
+
+
+def ready_to_write(device, started, worker):
+    # Only the two independent, read-only preflight probes overlap.
+    # Join both before mutating preferences and propagate either failure.
+    # Queue the slower preferences probe before querying the UI.
+    preferences = worker.submit(sample, "spawn", device, "defaults", "read", "-g")
+    ui_ready = responsive_appearance(device)
+    read = preferences.result()
+    if not ui_ready and read is None:
+        print("[bootstrap] both probes stalled, pausing before the next sample")
+        return None  # Both services stalled. Suppress further spawns until UI recovery.
+    # The first hosted round has three serial stages: paired probes,
+    # one write and its readback. Reserve two thirds for the latter two.
+    return ui_ready and read is not None and time.monotonic() - started < HOSTED_STAGE_LIMIT
+
+
+def load_spike(recent, baseline):
+    return recent > 2 * max(baseline, os.cpu_count() or 1)
+
+
+def drain_boot_surge(started, *, after_ui_recovery=False):
+    # A short run of fast simctl replies during first boot can precede
+    # another stall. Let the host's one-minute load stop climbing before
+    # probing again, for at most its first sampling window. Load alone
+    # never establishes readiness. The boot supervisor remains in force.
+    try:
+        previous, baseline, _ = os.getloadavg()
+        if after_ui_recovery and not load_spike(previous, baseline):
+            return
+        interval = 6  # Span a full five-second load update on macOS.
+        # The hosted 300s foreground wait leaves 60s outside the 240s
+        # boot supervisor. Charge excess selection time to idle time only.
+        selection = int(os.environ.get("CAPGO_IOS_SELECTION_SECONDS", "0"))
+        window = 60 - max(0, selection - 60)
+        while time.monotonic() - started < window - interval:
+            time.sleep(interval)
+            current, baseline, _ = os.getloadavg()
+            print(f"[bootstrap] host load after stall: {previous:.2f} -> {current:.2f}")
+            # A falling one-minute average can still be more than twice
+            # the five-minute average after both simulator services stall.
+            if current <= previous and not (after_ui_recovery and load_spike(current, baseline)):
+                break
+            previous = current
+    except OSError:
+        print("[bootstrap] host load unavailable, using simulator probes")
+
+
+def request_background_scheduling(pid):
+    # Nice alone leaves first-boot services competing for disk I/O.
+    # Darwin background scheduling also throttles I/O where supported.
+    try:
+        os.setpriority(os.PRIO_DARWIN_PROCESS, pid, os.PRIO_DARWIN_BG)
+    except (AttributeError, OSError):
+        return False
+    return True
+
+
+def lower_service_priority(pid, name):
+    try:
+        os.setpriority(os.PRIO_PROCESS, pid, 19)
+        if name in ("STExtractionServ", "CalendarWidgetEx", "diagnosticd"):
+            outcome = "requested" if request_background_scheduling(pid) else "skipped"
+            print(f"[bootstrap] {outcome} simulator {name} background scheduling")
+        print(f"[bootstrap] lowered simulator {name} priority")
+    except OSError as error:
+        print(f"[bootstrap] skipped {name} priority adjustment: {type(error).__name__}")
+
+
+def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES):
+    # Leave diagnostics running, but give UI and preference work priority.
+    # Only disposable hosted jobs have a dedicated simulator. Never adjust
+    # the host copy of the service or require elevated privileges.
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
+        return
+    try:
+        snapshot = subprocess.check_output(
+            ["/bin/ps", "-A", "-o", "pid=,ppid=,ucomm="], text=True, timeout=MAX_LATENCY
+        )
+        rows = [line.rstrip().split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
+        processes = {pid: (parent, name) for pid, parent, name in rows if pid.isdecimal() and pid != "0"}
+        for pid, (parent, name) in processes.items():
+            if name not in services or processes.get(parent, (None, None))[1] != "launchd_sim":
+                continue
+            lower_service_priority(int(pid), name)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"[bootstrap] skipped simulator process scan: {type(error).__name__}")
+
+
+def scan_background_services():
+    deprioritize_simulator_background_services()
+    return time.monotonic() + 5 * MAX_LATENCY
+
+
+def wait_for_ui_recovery(device, drain_until, next_scan):
+    # The host process scan does not submit work to CoreSimulator.
+    # Count it toward the quiet interval after both clients timed out.
+    remaining = drain_until - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
+    # A timed-out spawn may still be queued inside CoreSimulator.
+    # Probe only the UI while it is stalled. This sample never
+    # counts towards the required paired readiness streak.
+    while True:
+        started = time.monotonic()
+        # A slow UI reply cannot fit in a paired sample. Avoid adding
+        # another spawn to the queue until UI alone fits that budget.
+        responsive = responsive_appearance(device)
+        finished = time.monotonic()
+        if responsive and finished - started < HOSTED_STAGE_LIMIT:
+            return next_scan
+        next_scan = pause_between_probes(finished, next_scan)
+
+
+def pause_between_probes(finished, next_scan):
+    # Charge host-side scans to the existing quiet interval.
+    pause = HOSTED_STAGE_LIMIT
+    if next_scan is not None and finished >= next_scan:
+        next_scan = scan_background_services()
+        pause -= time.monotonic() - finished
+    if pause > 0:
+        time.sleep(pause)
+    return next_scan
+
+
+def recover_preflight(device, surge_start, both_stalled, next_scan=None):
+    drain_until = time.monotonic() + MAX_LATENCY if both_stalled else None
+    hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+    if hosted and not both_stalled and surge_start is not None:
+        # Partial stalls have no separate UI recovery gate.
+        drain_boot_surge(surge_start)
+    # Background services can start after UI recovery while probes are
+    # still slow. Space process snapshots by five probe budgets unless
+    # both services stall again. No extra sleep is needed.
+    if hosted and (both_stalled or surge_start is not None or
+                   (next_scan is not None and time.monotonic() >= next_scan)):
+        next_scan = scan_background_services()
+    if both_stalled:
+        next_scan = wait_for_ui_recovery(device, drain_until, next_scan)
+        # Charge UI recovery to the original window. Recheck both services
+        # after the surge, before allowing the one-shot write.
+        if hosted and surge_start is not None:
+            drain_boot_surge(surge_start, after_ui_recovery=True)
+    return next_scan
+
+
+def pace_recovery_sample(started, interval):
+    # Space sample starts while guaranteeing a quiet stage after each reply.
+    elapsed = time.monotonic() - started
+    time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
+
+
+def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
+    # Double stalls already pause and wait for UI recovery.
+    if required == 1 or ready is None:
+        return 0
+    slow_pairs += 1
+    if recovering:
+        # A slow pair already spaces out requests. Keep one quiet stage
+        # after it, but do not add a full probe budget to a near-timeout.
+        interval = min(slow_pairs * HOSTED_STAGE_LIMIT, MAX_LATENCY)
+        pace_recovery_sample(started, interval)
+    return slow_pairs
+
+
+def wait_for_preflight(device, required):
+    # Reuse one worker across samples. The single-probe path submits no work.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        return sample_preflight(device, required, worker)
+
+
+def sample_preflight(device, required, worker):
+    # A first fast response after a stall can be transient.
+    streak = 0
+    needs_confirmation = False
+    next_scan = None
+    recovering = False
+    slow_pairs = 0
+    # Only paired probes have a one-time boot surge window.
+    surge_start = time.monotonic() if required > 1 else None
+    while True:
+        started = time.monotonic()
+        ready = ready_to_write(device, started, worker) if required > 1 else responsive_appearance(device)
+        if not ready:
+            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started)
+            # Two fast pairs can be a brief lull after either a double
+            # timeout or repeated slow pairs. Confirm recovery before writing.
+            needs_confirmation = needs_confirmation or ready is None or slow_pairs >= 2
+            next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
+            surge_start = None
+            recovering = True
+            streak = 0
+            continue
+        slow_pairs = 0
+        streak += 1
+        if streak == required + int(needs_confirmation):
+            # Charge the final probe to the first write and readback round.
+            return started
+        if recovering:
+            # Back-to-back fast samples can fit in a brief lull after a stall.
+            # Keep two stage slots between starts, including probe time.
+            pace_recovery_sample(started, 2 * HOSTED_STAGE_LIMIT)
+
+
+def wait_for_ui(device):
+    hosted = os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0"
+    required = 2 if hosted else 1
+    started = wait_for_preflight(device, required)
+    enable_reduce_motion(device)
+    responsive = 1 if responsive_preferences(device, started, hosted) else 0
+    # Widgets can start after preflight. Scan only on prolonged readback
+    # stalls, never between two successful confirmations.
+    next_scan = time.monotonic() + 5 * MAX_LATENCY if hosted and os.environ.get("GITHUB_ACTIONS") == "true" else None
+    while responsive < required:
+        if hosted:
+            # A fast read during recovery can still leave the next spawn
+            # queued. Space both samples inside the existing boot deadline.
+            # The pause is outside the measured round. Never repeat the write.
+            if responsive:
+                time.sleep(HOSTED_STAGE_LIMIT)
+            else:
+                next_scan = pause_between_probes(time.monotonic(), next_scan)
+        started = time.monotonic()
+        if responsive_appearance(device) and responsive_preferences(device, started, hosted):
+            responsive += 1
+        else:
+            responsive = 0
+
+
+def scan_during_driver_startup():
+    # Widgets can first appear after the final boot probe. Use the same
+    # spacing as recovery scans, without blocking install or launch.
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+        time.sleep(5 * MAX_LATENCY)
+        deprioritize_simulator_background_services(BACKGROUND_SERVICES | POSTER_PROVIDERS)
+        # Catch late wallpaper bursts at the same cadence during slow
+        # installs. The supervisor stops this worker when the driver exits.
+        for _ in range(4):
+            time.sleep(5 * MAX_LATENCY)
+            deprioritize_simulator_background_services(POSTER_PROVIDERS)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--driver-scan"]:
+        scan_during_driver_startup()
+        sys.exit(0)
+    if len(sys.argv) != 2:
+        sys.exit(INVALID_DEVICE)
+    try:
+        device_id = uuid.UUID(sys.argv[1])
+    except ValueError:
+        sys.exit(INVALID_DEVICE)
+    # UUID accepts alternative spellings. Only admit the hyphenated simctl
+    # format and build both command paths from the parsed identifier.
+    device = str(device_id).upper()
+    if sys.argv[1].upper() != device:
+        sys.exit(INVALID_DEVICE)
+    SIMCTL = probe_command()
+    wait_for_ui(device)
