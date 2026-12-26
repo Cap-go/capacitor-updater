@@ -152,8 +152,6 @@ def deprioritize_simulator_engagement():
 def recover_preflight(device, surge_start, both_stalled):
     if surge_start is not None and os.environ.get("GITHUB_ACTIONS") == "true":
         drain_boot_surge(surge_start)
-        # On-demand services may not exist yet at the first missed probe.
-        deprioritize_simulator_engagement()
     if both_stalled:
         # A timed-out spawn may still be queued inside CoreSimulator.
         # Probe only the UI while it is stalled. This sample never
@@ -163,8 +161,12 @@ def recover_preflight(device, surge_start, both_stalled):
             # A slow UI reply cannot fit in a paired sample. Avoid adding
             # another spawn to the queue until UI alone fits that budget.
             if responsive_appearance(device) and time.monotonic() - started < HOSTED_STAGE_LIMIT:
-                return
+                break
             time.sleep(HOSTED_STAGE_LIMIT)
+    # On-demand services can start during the UI stall, including a later
+    # stall after the initial surge. Avoid scanning on every slow sample.
+    if (surge_start is not None or both_stalled) and os.environ.get("GITHUB_ACTIONS") == "true":
+        deprioritize_simulator_engagement()
 
 
 def wait_for_preflight(device, required):
@@ -176,6 +178,11 @@ def wait_for_preflight(device, required):
         started = time.monotonic()
         ready = ready_to_write(device, started) if required > 1 else responsive_appearance(device)
         if not ready:
+            # Slow pairs used to start two more clients immediately. Give
+            # CoreSimulator a quiet interval during sustained contention.
+            # Double stalls already pause and wait for UI recovery.
+            if recovering and required > 1 and ready is False:
+                time.sleep(HOSTED_STAGE_LIMIT)
             recover_preflight(device, first_probe if required > 1 and not recovering else None, ready is None)
             recovering = True
             streak = 0

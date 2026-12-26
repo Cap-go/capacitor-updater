@@ -979,7 +979,7 @@ run_edge_case_once edge-direct-network-drop
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
         ):
             wait('device')
-        self.assertEqual(events, [True, False, 'drain', 'priority', True, 'pause 2', False, True, 'pause 2', True, 'write', 'pause 1'])
+        self.assertEqual(events, [True, False, 'drain', 'priority', True, 'pause 2', False, 'pause 1', True, 'pause 2', True, 'write', 'pause 1'])
 
     def test_engagement_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_engagement']
@@ -1090,6 +1090,23 @@ run_edge_case_once edge-direct-network-drop
             mock.call.pair(), mock.call.pair(),
         ])
         self.assertEqual(pause.call_args_list, [mock.call(1), mock.call(1), mock.call(2)])
+
+    def test_late_engagement_service_checked_after_each_ui_recovery(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        events = mock.Mock()
+        events.pair.side_effect = [None, None, True, True]
+        events.ui.side_effect = [False, True, True]
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, ready_to_write=lambda *_: events.pair(), responsive_appearance=lambda _: events.ui(),
+            drain_boot_surge=lambda _: events.drain(), deprioritize_simulator_engagement=events.priority,
+            time=mock.Mock(sleep=events.pause, monotonic=lambda: 0),
+        ):
+            wait('device', 2)
+        self.assertEqual(events.mock_calls, [
+            mock.call.pair(), mock.call.drain(), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
+            mock.call.priority(), mock.call.pair(), mock.call.ui(), mock.call.priority(),
+            mock.call.pair(), mock.call.pause(2), mock.call.pair(),
+        ])
 
     def test_slow_ui_reply_does_not_resume_spawns_after_double_stall(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
