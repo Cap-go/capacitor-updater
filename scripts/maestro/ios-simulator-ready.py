@@ -17,6 +17,13 @@ BACKGROUND_SERVICES = frozenset((
     "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
     "NewsTag", "CalendarWidgetEx", "BatteriesAvocado", "SleepWidgetExten",
 ))
+# First-boot wallpaper rendering can start well into XCTest installation.
+# Only target the observed providers, never PosterBoard or SpringBoard.
+POSTER_PROVIDERS = frozenset((
+    "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
+    "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
+    "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
+))
 REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
 XCRUN_SIMCTL = ("xcrun", "simctl")
@@ -163,7 +170,7 @@ def lower_service_priority(pid, name):
         print(f"[bootstrap] skipped {name} priority adjustment: {type(error).__name__}")
 
 
-def deprioritize_simulator_background_services():
+def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES):
     # Leave diagnostics running, but give UI and preference work priority.
     # Only disposable hosted jobs have a dedicated simulator. Never adjust
     # the host copy of the service or require elevated privileges.
@@ -176,7 +183,7 @@ def deprioritize_simulator_background_services():
         rows = [line.rstrip().split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
         processes = {pid: (parent, name) for pid, parent, name in rows if pid.isdecimal() and pid != "0"}
         for pid, (parent, name) in processes.items():
-            if name not in BACKGROUND_SERVICES or processes.get(parent, (None, None))[1] != "launchd_sim":
+            if name not in services or processes.get(parent, (None, None))[1] != "launchd_sim":
                 continue
             lower_service_priority(int(pid), name)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -328,7 +335,12 @@ def scan_during_driver_startup():
     # spacing as recovery scans, without blocking install or launch.
     if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
         time.sleep(5 * MAX_LATENCY)
-        deprioritize_simulator_background_services()
+        deprioritize_simulator_background_services(BACKGROUND_SERVICES | POSTER_PROVIDERS)
+        # Catch late wallpaper bursts at the same cadence during slow
+        # installs. The supervisor stops this worker when the driver exits.
+        for _ in range(4):
+            time.sleep(5 * MAX_LATENCY)
+            deprioritize_simulator_background_services(POSTER_PROVIDERS)
 
 
 if __name__ == "__main__":

@@ -1034,7 +1034,7 @@ run_edge_case_once edge-direct-network-drop
             log.assert_any_call('[bootstrap] lowered simulator STExtractionServ priority')
             self.assertEqual(priority.call_args_list, expected)
 
-    def test_driver_scan_only_runs_once_on_hosted_runners(self):
+    def test_hosted_driver_followup_scans_only_target_wallpaper_providers(self):
         scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_during_driver_startup']
         events = mock.Mock()
         with mock.patch.dict(scan.__globals__, deprioritize_simulator_background_services=events.adjust), \
@@ -1044,7 +1044,22 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(events.mock_calls, [])
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             scan()
-            self.assertEqual(events.mock_calls, [mock.call.sleep(15), mock.call.adjust()])
+            posters = scan.__globals__['POSTER_PROVIDERS']
+            services = scan.__globals__['BACKGROUND_SERVICES']
+            self.assertEqual(events.mock_calls, [mock.call.sleep(15), mock.call.adjust(services | posters)]
+                             + [mock.call.sleep(15), mock.call.adjust(posters)] * 4)
+
+    def test_driver_scan_ignores_host_posters_and_simulator_ui(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 Unity2025Poster\n4 2 Unity2025Poster\n'
+                    '5 2 SpringBoard\n6 2 PosterBoard\n7 2 MercuryPosterExt\n8 2 OtherPoster\n9 2 diagnosticd')
+        lower = mock.Mock()
+        with mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
+                mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            adjust(module['POSTER_PROVIDERS'])
+            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt')])
 
     def test_background_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
