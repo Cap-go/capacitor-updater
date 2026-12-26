@@ -991,6 +991,7 @@ run_edge_case_once edge-direct-network-drop
             ps.assert_not_called()
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
+            ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             priority.assert_called_once_with(os.PRIO_PROCESS, 4, 19)
             priority.side_effect = ProcessLookupError()
             adjust()
