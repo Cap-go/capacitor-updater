@@ -211,12 +211,21 @@ def pause_between_probes(finished, next_scan):
     return next_scan
 
 
+def host_load_surging():
+    # A responsive UI can precede a slow XCTest install on a saturated Mac.
+    # Reserve the remaining surge window for a pronounced first-boot spike.
+    try:
+        recent, baseline, _ = os.getloadavg()
+    except OSError:
+        return False
+    return recent > 2 * max(baseline, os.cpu_count() or 1)
+
+
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     drain_until = time.monotonic() + MAX_LATENCY if both_stalled else None
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     if hosted and not both_stalled and surge_start is not None:
-        # Only partial stalls lack a UI recovery gate. Do not spend the
-        # first minute watching host load before checking a stalled UI.
+        # Partial stalls have no separate UI recovery gate.
         drain_boot_surge(surge_start)
     # Background services can start after UI recovery while probes are
     # still slow. Space process snapshots by five probe budgets unless
@@ -225,7 +234,11 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
                    (next_scan is not None and time.monotonic() >= next_scan)):
         next_scan = scan_background_services()
     if both_stalled:
-        return wait_for_ui_recovery(device, drain_until, next_scan)
+        next_scan = wait_for_ui_recovery(device, drain_until, next_scan)
+        # Charge UI recovery to the original window. Recheck both services
+        # after the surge, before allowing the one-shot write.
+        if hosted and surge_start is not None and host_load_surging():
+            drain_boot_surge(surge_start)
     return next_scan
 
 

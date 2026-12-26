@@ -1202,6 +1202,22 @@ run_edge_case_once edge-direct-network-drop
         with self.assertRaises(RuntimeError):
             workers[0].submit(lambda: None)  # Closed before the preference write.
 
+    def test_double_stall_surge_uses_original_window_after_ui_recovers(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
+        events = mock.Mock()
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            recover.__globals__, wait_for_ui_recovery=events.ui, scan_background_services=lambda: 18,
+            drain_boot_surge=events.drain, time=mock.Mock(monotonic=lambda: 3),
+        ), mock.patch.object(os, 'cpu_count', return_value=4), mock.patch.object(
+            os, 'getloadavg', side_effect=[(208, 83, 34), (8, 1, 1), (100, 83, 34), OSError()]
+        ):
+            for _ in range(4):
+                recover('device', 0, True)
+        self.assertEqual(events.mock_calls, [
+            mock.call.ui('device', 6, 18), mock.call.drain(0),
+            *[mock.call.ui('device', 6, 18)] * 3,
+        ])
+
     def test_double_stalls_gate_on_ui_without_serial_load_wait(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         events = mock.Mock()
@@ -1209,7 +1225,8 @@ run_edge_case_once edge-direct-network-drop
         events.ui.side_effect = [False, True, True]
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=lambda *_: events.pair(), responsive_appearance=lambda _: events.ui(),
-            drain_boot_surge=lambda _: events.drain(), deprioritize_simulator_background_services=events.priority,
+            host_load_surging=lambda: False, drain_boot_surge=lambda _: events.drain(),
+            deprioritize_simulator_background_services=events.priority,
             time=mock.Mock(sleep=events.pause, monotonic=lambda: 0),
         ):
             wait('device', 2)
@@ -1232,6 +1249,7 @@ run_edge_case_once edge-direct-network-drop
 
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=pair, responsive_appearance=lambda _: True, time=clock,
+            host_load_surging=lambda: False,
             deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
         ):
             wait('device', 2)
