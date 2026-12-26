@@ -17,9 +17,10 @@ BACKGROUND_SERVICES = frozenset((
     "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
     "NewsTag", "CalendarWidgetEx", "BatteriesAvocado", "SleepWidgetExten",
 ))
-# First-boot wallpaper rendering can start well into XCTest installation.
-# Only target the observed providers, never PosterBoard or SpringBoard.
-POSTER_PROVIDERS = frozenset((
+# Wallpaper and assistant services can start well into XCTest installation.
+# Match observed ucomm names only, never PosterBoard or SpringBoard.
+DRIVER_BACKGROUND_SERVICES = frozenset((
+    "assistantd", "assistant_servic",
     "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
     "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
     "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
@@ -335,12 +336,12 @@ def scan_during_driver_startup():
     # spacing as recovery scans, without blocking install or launch.
     if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
         time.sleep(5 * MAX_LATENCY)
-        deprioritize_simulator_background_services(BACKGROUND_SERVICES | POSTER_PROVIDERS)
-        # Catch late wallpaper bursts at the same cadence during slow
+        deprioritize_simulator_background_services(BACKGROUND_SERVICES | DRIVER_BACKGROUND_SERVICES)
+        # Catch late background bursts at the same cadence during slow
         # installs. The supervisor stops this worker when the driver exits.
         for _ in range(4):
             time.sleep(5 * MAX_LATENCY)
-            deprioritize_simulator_background_services(POSTER_PROVIDERS)
+            deprioritize_simulator_background_services(DRIVER_BACKGROUND_SERVICES)
 
 
 if __name__ == "__main__":
