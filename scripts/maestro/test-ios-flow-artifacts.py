@@ -1172,6 +1172,29 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(scans, [0, 15])
 
+    def test_hosted_scans_continue_during_ui_stalls_and_consume_pause(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        scans = []
+        replies = iter([(14, False), (15, False), (30, False), (31, False), (33, True)])
+
+        def ui(_):
+            now, ready = next(replies)
+            clock.monotonic.return_value = now
+            return ready
+
+        def scan():
+            scans.append(clock.monotonic())
+            clock.monotonic.return_value += {0: 0, 15: 0.5, 31: 2}[scans[-1]]
+
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+            recover.__globals__, time=clock, responsive_appearance=ui, deprioritize_simulator_background_services=scan,
+        ):
+            self.assertEqual(recover('device', None, True), 48)
+        self.assertEqual(scans, [0, 15, 31])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(3), mock.call(1), mock.call(0.5), mock.call(1)])
+
     def test_host_scan_counts_toward_simulator_quiet_interval(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
         for duration in (0, 1.25, 3, 3.5):

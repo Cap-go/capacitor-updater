@@ -173,7 +173,12 @@ def deprioritize_simulator_background_services():
         print(f"[bootstrap] skipped simulator process scan: {type(error).__name__}")
 
 
-def wait_for_ui_recovery(device, drain_until):
+def scan_background_services():
+    deprioritize_simulator_background_services()
+    return time.monotonic() + 5 * MAX_LATENCY
+
+
+def wait_for_ui_recovery(device, drain_until, next_scan):
     # The host process scan does not submit work to CoreSimulator.
     # Count it toward the quiet interval after both clients timed out.
     remaining = drain_until - time.monotonic()
@@ -186,9 +191,18 @@ def wait_for_ui_recovery(device, drain_until):
         started = time.monotonic()
         # A slow UI reply cannot fit in a paired sample. Avoid adding
         # another spawn to the queue until UI alone fits that budget.
-        if responsive_appearance(device) and time.monotonic() - started < HOSTED_STAGE_LIMIT:
-            break
-        time.sleep(HOSTED_STAGE_LIMIT)
+        responsive = responsive_appearance(device)
+        finished = time.monotonic()
+        if responsive and finished - started < HOSTED_STAGE_LIMIT:
+            return next_scan
+        # The first snapshot can itself time out. Keep the same cadence
+        # during long UI stalls without adding another sleep or spawn.
+        pause = HOSTED_STAGE_LIMIT
+        if next_scan is not None and finished >= next_scan:
+            next_scan = scan_background_services()
+            pause -= time.monotonic() - finished
+        if pause > 0:
+            time.sleep(pause)
 
 
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
@@ -203,10 +217,9 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     # both services stall again. No extra sleep is needed.
     if hosted and (both_stalled or surge_start is not None or
                    (next_scan is not None and time.monotonic() >= next_scan)):
-        deprioritize_simulator_background_services()
-        next_scan = time.monotonic() + 5 * MAX_LATENCY
+        next_scan = scan_background_services()
     if both_stalled:
-        wait_for_ui_recovery(device, drain_until)
+        return wait_for_ui_recovery(device, drain_until, next_scan)
     return next_scan
 
 
