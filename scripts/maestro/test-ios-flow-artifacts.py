@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import http.server
 import io
 import threading
@@ -1066,10 +1067,10 @@ run_edge_case_once edge-direct-network-drop
     def test_preflight_reserves_time_for_write_and_readback(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=lambda *_: 'ok',
-                             time=mock.Mock(monotonic=mock.Mock(return_value=10))):
-            self.assertFalse(ready('device', 8.61))
-            self.assertFalse(ready('device', 9))
-            self.assertTrue(ready('device', 9.09))
+                             time=mock.Mock(monotonic=mock.Mock(return_value=10))), ThreadPoolExecutor(max_workers=1) as worker:
+            self.assertFalse(ready('device', 8.61, worker))
+            self.assertFalse(ready('device', 9, worker))
+            self.assertTrue(ready('device', 9.09, worker))
 
     def test_disabled_motion_setting_fails_boot_after_one_write(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='wrong-readback')
@@ -1080,8 +1081,8 @@ run_edge_case_once edge-direct-network-drop
         for ui, prefs in ((False, None), (False, 'ok'), (True, None), (True, 'ok')):
             with self.subTest(ui=ui, prefs=prefs), mock.patch.dict(
                 ready.__globals__, responsive_appearance=mock.Mock(return_value=ui), sample=mock.Mock(return_value=prefs)
-            ), mock.patch.object(time, 'sleep') as pause:
-                result = ready('device', time.monotonic())
+            ), mock.patch.object(time, 'sleep') as pause, ThreadPoolExecutor(max_workers=1) as worker:
+                result = ready('device', time.monotonic(), worker)
                 if not ui and prefs is None:
                     self.assertIsNone(result)
                 else:
@@ -1114,6 +1115,10 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 2, 3, 3, 2, 1, 2, 2)])
         self.assertEqual(pairs.call_count, 10)
+        workers = [call.args[2] for call in pairs.call_args_list]
+        self.assertTrue(all(worker is workers[0] for worker in workers))
+        with self.assertRaises(RuntimeError):
+            workers[0].submit(lambda: None)  # Closed before the preference write.
 
     def test_double_stalls_gate_on_ui_without_serial_load_wait(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']

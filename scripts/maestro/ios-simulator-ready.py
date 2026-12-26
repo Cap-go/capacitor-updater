@@ -95,13 +95,13 @@ def responsive_preferences(device, started, hosted):
     return read is not None
 
 
-def ready_to_write(device, started):
+def ready_to_write(device, started, worker):
     # Only the two independent, read-only preflight probes overlap.
     # Join both before mutating preferences and propagate either failure.
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        appearance = worker.submit(responsive_appearance, device)
-        read = sample("spawn", device, "defaults", "read", "-g")
-        ui_ready = appearance.result()
+    # Queue the slower preferences probe before querying the UI.
+    preferences = worker.submit(sample, "spawn", device, "defaults", "read", "-g")
+    ui_ready = responsive_appearance(device)
+    read = preferences.result()
     if not ui_ready and read is None:
         print("[bootstrap] both probes stalled, pausing before the next sample")
         return None  # Both services stalled. Suppress further spawns until UI recovery.
@@ -209,6 +209,12 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs):
 
 
 def wait_for_preflight(device, required):
+    # Reuse one worker across samples. The single-probe path submits no work.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        return sample_preflight(device, required, worker)
+
+
+def sample_preflight(device, required, worker):
     # A first fast response after a stall can be transient.
     streak = 0
     double_stall_seen = False
@@ -219,7 +225,7 @@ def wait_for_preflight(device, required):
     surge_start = time.monotonic() if required > 1 else None
     while True:
         started = time.monotonic()
-        ready = ready_to_write(device, started) if required > 1 else responsive_appearance(device)
+        ready = ready_to_write(device, started, worker) if required > 1 else responsive_appearance(device)
         if not ready:
             slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs)
             # After both services time out, even two fast pairs can be a
