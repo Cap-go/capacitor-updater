@@ -15,7 +15,7 @@ BACKGROUND_SERVICES = frozenset((
     # The engagement extension runs independently of amsengagementd.
     "amsengagementd", "AMDEngagementExt", "diagnosticd", "mobileassetd",
     "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
-    "NewsTag", "CalendarWidgetEx", "BatteriesAvocado",
+    "NewsTag", "CalendarWidgetEx", "BatteriesAvocado", "SleepWidgetExten",
 ))
 REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
@@ -323,7 +323,18 @@ def wait_for_ui(device):
             responsive = 0
 
 
+def scan_during_driver_startup():
+    # Widgets can first appear after the final boot probe. Use the same
+    # spacing as recovery scans, without blocking install or launch.
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+        time.sleep(5 * MAX_LATENCY)
+        deprioritize_simulator_background_services()
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--driver-scan"]:
+        scan_during_driver_startup()
+        sys.exit(0)
     if len(sys.argv) != 2:
         sys.exit(INVALID_DEVICE)
     try:

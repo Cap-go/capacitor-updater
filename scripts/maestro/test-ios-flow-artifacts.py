@@ -1006,6 +1006,18 @@ run_edge_case_once edge-direct-network-drop
             log.assert_any_call('[bootstrap] lowered simulator STExtractionServ priority')
             self.assertEqual(priority.call_args_list, expected)
 
+    def test_driver_scan_only_runs_once_on_hosted_runners(self):
+        scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_during_driver_startup']
+        events = mock.Mock()
+        with mock.patch.dict(scan.__globals__, deprioritize_simulator_background_services=events.adjust), \
+                mock.patch.object(time, 'sleep', events.sleep), \
+                mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
+            scan()
+            self.assertEqual(events.mock_calls, [])
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            scan()
+            self.assertEqual(events.mock_calls, [mock.call.sleep(15), mock.call.adjust()])
+
     def test_background_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
@@ -1016,7 +1028,8 @@ run_edge_case_once edge-direct-network-drop
                     '19 3 NewsTag\n20 3 CalendarWidgetEx\n21 3 BatteriesAvocado\n'
                     '22 1 NewsTag\n23 1 CalendarWidgetEx\n24 1 BatteriesAvocado\n'
                     '25 3 SpringBoard\n26 3 PosterBoard\n27 3 chronod\n28 3 extensionkitserv\n'
-                    '29 3 AMDEngagementExt\n30 1 AMDEngagementExt\n31 3 AMDEngagementEx\n32 1 WeatherWidget')
+                    '29 3 AMDEngagementExt\n30 1 AMDEngagementExt\n31 3 AMDEngagementEx\n32 1 WeatherWidget\n'
+                    '33 3 SleepWidgetExten\n34 1 SleepWidgetExten\n35 3 SleepWidget')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1033,7 +1046,7 @@ run_edge_case_once edge-direct-network-drop
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Only the simulator diagnostic daemon (5), never the host one (8).
             self.assertEqual(background.call_args_list, [mock.call(5), mock.call(14), mock.call(20)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29)]
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)

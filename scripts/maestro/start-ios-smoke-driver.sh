@@ -54,6 +54,11 @@ if nc -z 127.0.0.1 "$port"; then
   exit 1
 fi
 
+# The startup supervisor reaps this one-shot scan with the launch group
+# if XCTest is ready early or the job is cancelled.
+if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${GITHUB_ACTIONS:-}" == true ]]; then
+  CAPGO_IOS_RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" python3 -u "$(dirname "$0")/ios-simulator-ready.py" --driver-scan &
+fi
 xcrun simctl install "$device" "$prepared/$runner.app"
 echo "Installed Maestro XCTest runner after ${SECONDS}s"
 wait_for_registration() {
