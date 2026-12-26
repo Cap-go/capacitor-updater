@@ -35,16 +35,13 @@ DRIVER_TIMEOUT_SECONDS="${CAPGO_MAESTRO_IOS_BOOTSTRAP_DRIVER_SECONDS:-300}"
 source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
 
 # Trim unrelated indexing for this simulator boot only. Keep WidgetKit,
-# Health and Fitness services available to stock extensions that still
+# Siri, Health and Fitness services available to stock extensions that still
 # launch on first boot even when their backing services are disabled.
 TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.photoanalysisd
   com.apple.mediaanalysisd
-  com.apple.suggestd
   com.apple.spotlightknowledged
   com.apple.spotlightknowledged.updater
-  com.apple.knowledgeconstructiond
-  com.apple.siriknowledged
   # The test app does not use device search, Tips or iCloud Mail.
   com.apple.searchd
   com.apple.corespotlightd
