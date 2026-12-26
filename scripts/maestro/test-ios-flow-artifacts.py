@@ -1284,6 +1284,15 @@ run_edge_case_once edge-direct-network-drop
     def test_hosted_preflight_overlaps_only_read_only_probes(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')
 
+    def test_fast_ui_cannot_authorize_write_after_preference_timeout(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        run = mock.Mock(side_effect=subprocess.TimeoutExpired('xcrun', 3))
+        with mock.patch.dict(ready.__globals__, SIMCTL=('xcrun', 'simctl'), responsive_appearance=lambda _: True), \
+                mock.patch.object(subprocess, 'run', run), ThreadPoolExecutor(max_workers=1) as worker:
+            self.assertIs(ready('device', time.monotonic(), worker), False)
+        run.assert_called_once_with(['xcrun', 'simctl', 'spawn', 'device', 'defaults', 'read', '-g'],
+                                    check=True, stdout=subprocess.PIPE, text=True, timeout=3)
+
     def test_fast_ui_waits_for_guest_preferences_before_write(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-preflight')
 
@@ -1337,7 +1346,9 @@ case "$BOOT_STATE:$2" in
   slow-preflight:spawn)
     if [ "$6" = -g ] && [ ! -f "$HOME/sampled" ]; then
       touch "$HOME/sampled"
-      sleep 3.1
+      # Miss the one-second paired gate without consuming the entire
+      # three-second probe budget inside the ten-second shell fixture.
+      sleep 1.25
     fi ;;
   slow-spawn:spawn)
     if [ "$5" = read ] && [ "$6" != -g ] && [ ! -f "$HOME/sampled" ]; then
