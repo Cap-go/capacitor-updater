@@ -1103,6 +1103,15 @@ run_edge_case_once edge-direct-network-drop
             mock.call(3), mock.call(1), mock.call(1), mock.call(2), mock.call(2), mock.call(1), mock.call(2), mock.call(2),
         ])
 
+    def test_slow_pairs_back_off_and_reset_after_fast_sample(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        pairs = mock.Mock(side_effect=[None, False, False, False, False, True, False, True, True, True])
+        clock = mock.Mock(monotonic=lambda: 0)
+        with mock.patch.dict(wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(), time=clock):
+            wait('device', 2)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 2, 3, 3, 2, 1, 2, 2)])
+        self.assertEqual(pairs.call_count, 10)
+
     def test_double_stalls_gate_on_ui_without_serial_load_wait(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         events = mock.Mock()

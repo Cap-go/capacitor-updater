@@ -197,23 +197,30 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     return next_scan
 
 
+def pace_slow_pairs(ready, required, recovering, slow_pairs):
+    # Double stalls already pause and wait for UI recovery.
+    if required == 1 or ready is None:
+        return 0
+    slow_pairs += 1
+    if recovering:
+        time.sleep(min(slow_pairs * HOSTED_STAGE_LIMIT, MAX_LATENCY))
+    return slow_pairs
+
+
 def wait_for_preflight(device, required):
     # A first fast response after a stall can be transient.
     streak = 0
     double_stall_seen = False
     next_scan = None
     recovering = False
+    slow_pairs = 0
     # Only paired probes have a one-time boot surge window.
     surge_start = time.monotonic() if required > 1 else None
     while True:
         started = time.monotonic()
         ready = ready_to_write(device, started) if required > 1 else responsive_appearance(device)
         if not ready:
-            # Slow pairs used to start two more clients immediately. Give
-            # CoreSimulator a quiet interval during sustained contention.
-            # Double stalls already pause and wait for UI recovery.
-            if recovering and required > 1 and ready is False:
-                time.sleep(HOSTED_STAGE_LIMIT)
+            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs)
             # After both services time out, even two fast pairs can be a
             # brief lull. Sample once more before the one-shot write.
             double_stall_seen = double_stall_seen or ready is None
@@ -222,6 +229,7 @@ def wait_for_preflight(device, required):
             recovering = True
             streak = 0
             continue
+        slow_pairs = 0
         streak += 1
         if streak == required + int(double_stall_seen):
             # Charge the final probe to the first write and readback round.
