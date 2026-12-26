@@ -1435,11 +1435,7 @@ extension CapacitorUpdaterPlugin {
 
     private func restorePreviewPreviousNextBundle() {
         let previousNextBundleId = UserDefaults.standard.string(forKey: self.previewPreviousNextBundleDefaultsKey)
-        self.nextBundleLock.lock()
-        if self.implementation.restoreNextBundleSnapshot(previousNextBundleId: previousNextBundleId) {
-            self.queuedBundleGeneration &+= 1
-        }
-        self.nextBundleLock.unlock()
+        self.restoreNextBundleSnapshotWithGeneration(previousNextBundleId: previousNextBundleId)
     }
 
     func showPreviewSessionNoticeIfNeeded() {

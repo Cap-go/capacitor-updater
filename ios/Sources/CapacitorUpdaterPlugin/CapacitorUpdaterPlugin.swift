@@ -7278,6 +7278,18 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #endif
 
+    func restoreNextBundleSnapshotWithGeneration(previousNextBundleId: String?) {
+        self.nextBundleLock.lock()
+        let outcome = self.implementation.restoreNextBundleSnapshotOutcome(previousNextBundleId: previousNextBundleId)
+        if outcome.changed {
+            self.queuedBundleGeneration &+= 1
+        }
+        self.nextBundleLock.unlock()
+        if let notifiedBundle = outcome.notifiedBundle {
+            self.implementation.notifyListeners("setNext", ["bundle": notifiedBundle.toJSON()])
+        }
+    }
+
     /// Restores the saved live bundle and channel state if an installed app upgrades
     /// from a preview-enabled build to a stripped build while a preview session was active.
     func cleanupLegacySessionIfNeeded() {
@@ -7292,12 +7304,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.restoreLegacyFallbackBundle(fallbackId: defaults.string(forKey: fallbackKey))
 
         let prevNextKey = "CapacitorUpdater.previewPreviousNextBundle"
-        let previousNextId = defaults.string(forKey: prevNextKey)
-        self.nextBundleLock.lock()
-        if self.implementation.restoreNextBundleSnapshot(previousNextBundleId: previousNextId) {
-            self.queuedBundleGeneration &+= 1
-        }
-        self.nextBundleLock.unlock()
+        self.restoreNextBundleSnapshotWithGeneration(previousNextBundleId: defaults.string(forKey: prevNextKey))
 
         let channelRestored = self.restoreLegacyChannelSnapshotIfNeeded(fallbackToDefaults: true)
         if !channelRestored,

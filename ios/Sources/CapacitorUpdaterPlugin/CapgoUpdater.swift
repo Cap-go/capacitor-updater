@@ -5903,67 +5903,68 @@ import UIKit
             && self.bundleExists(id: bundleId)
     }
 
-    /// Restores or clears the pre-preview `next` bundle atomically under `nextBundleLock`.
+    /// Restores or clears the pre-preview `next` bundle atomically under `deleteLock` and `nextBundleLock`.
     /// Discards preview-owned selections by returning the slot to the eligible pre-preview snapshot (or empty
     /// when there was none), never revives a bundle cleared by `reload()` for `VERSION_BELOW_NATIVE`,
     /// normalizes a restored non-current bundle back to `PENDING` for readiness protection, clears an
-    /// ineligible or below-floor snapshot, and emits `setNext` only when an eligible bundle changes the slot.
-    /// Returns true only when `NEXT_VERSION` was modified (cleared or restored).
-    @discardableResult
-    func restoreNextBundleSnapshot(previousNextBundleId: String?) -> Bool {
+    /// ineligible or below-floor snapshot, and returns the bundle to emit via `setNext` whenever an eligible
+    /// bundle changes the slot so callers can notify after releasing their own locks.
+    func restoreNextBundleSnapshotOutcome(previousNextBundleId: String?) -> (changed: Bool, notifiedBundle: BundleInfo?) {
         let normalizedSnapshot = previousNextBundleId.flatMap { $0.isEmpty ? nil : $0 }
-        let outcome: (changed: Bool, notifiedBundle: BundleInfo?) = {
-            deleteLock.lock()
-            defer { deleteLock.unlock() }
-            nextBundleLock.lock()
-            defer { nextBundleLock.unlock() }
-            let rawCurrent = UserDefaults.standard.string(forKey: self.NEXT_VERSION)
-            let currentNextId = rawCurrent.flatMap { $0.isEmpty ? nil : $0 }
-            let rawRejected = UserDefaults.standard.string(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
-            let rejectedNextId = rawRejected.flatMap { $0.isEmpty ? nil : $0 }
+        deleteLock.lock()
+        defer { deleteLock.unlock() }
+        nextBundleLock.lock()
+        defer { nextBundleLock.unlock() }
+        let rawCurrent = UserDefaults.standard.string(forKey: self.NEXT_VERSION)
+        let currentNextId = rawCurrent.flatMap { $0.isEmpty ? nil : $0 }
+        let rawRejected = UserDefaults.standard.string(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
+        let rejectedNextId = rawRejected.flatMap { $0.isEmpty ? nil : $0 }
 
-            let targetNextId: String?
-            if let normalizedSnapshot, normalizedSnapshot != rejectedNextId {
-                if self.isNextBundleEligibleLocked(bundleId: normalizedSnapshot) {
-                    targetNextId = normalizedSnapshot
-                } else {
-                    logger?.warn("Clearing ineligible or below-floor pre-preview next bundle: \(normalizedSnapshot)")
-                    targetNextId = nil
-                }
+        let targetNextId: String?
+        if let normalizedSnapshot, normalizedSnapshot != rejectedNextId {
+            if self.isNextBundleEligibleLocked(bundleId: normalizedSnapshot) {
+                targetNextId = normalizedSnapshot
             } else {
+                logger?.warn("Clearing ineligible or below-floor pre-preview next bundle: \(normalizedSnapshot)")
                 targetNextId = nil
             }
+        } else {
+            targetNextId = nil
+        }
 
+        if let targetNextId, targetNextId != BundleInfo.ID_BUILTIN {
             let currentBundle = self.getCurrentBundle()
-            let isCurrentSuccess = targetNextId != nil
-                && targetNextId == currentBundle.getId()
+            let isCurrentSuccess = targetNextId == currentBundle.getId()
                 && currentBundle.getStatus() == BundleStatus.SUCCESS.storedValue
-            if let targetNextId, targetNextId != BundleInfo.ID_BUILTIN, !isCurrentSuccess {
+            if !isCurrentSuccess {
                 let targetInfo = self.getBundleInfo(id: targetNextId)
                 if !targetInfo.isUnknown() && targetInfo.getStatus() != BundleStatus.PENDING.storedValue {
                     self.setBundleStatus(id: targetNextId, status: BundleStatus.PENDING)
                 }
             }
+        }
 
-            guard currentNextId != targetNextId else {
-                self.clearRejectedBelowFloorMarkerLocked()
-                return (false, nil)
-            }
-            if let targetNextId {
-                UserDefaults.standard.set(targetNextId, forKey: self.NEXT_VERSION)
-            } else {
-                UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
-            }
-            UserDefaults.standard.removeObject(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
-            UserDefaults.standard.synchronize()
-            let notifiedBundle: BundleInfo?
-            if let targetNextId, !isCurrentSuccess {
-                notifiedBundle = self.getBundleInfo(id: targetNextId)
-            } else {
-                notifiedBundle = nil
-            }
-            return (true, notifiedBundle)
-        }()
+        guard currentNextId != targetNextId else {
+            self.clearRejectedBelowFloorMarkerLocked()
+            return (false, nil)
+        }
+        if let targetNextId {
+            UserDefaults.standard.set(targetNextId, forKey: self.NEXT_VERSION)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        }
+        UserDefaults.standard.removeObject(forKey: self.REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID)
+        UserDefaults.standard.synchronize()
+        let notifiedBundle = targetNextId.map { self.getBundleInfo(id: $0) }
+        return (true, notifiedBundle)
+    }
+
+    /// Restores or clears the pre-preview `next` bundle and emits `setNext` outside `deleteLock` and `nextBundleLock`
+    /// when an eligible bundle changes the slot.
+    /// Returns true only when `NEXT_VERSION` was modified (cleared or restored).
+    @discardableResult
+    func restoreNextBundleSnapshot(previousNextBundleId: String?) -> Bool {
+        let outcome = self.restoreNextBundleSnapshotOutcome(previousNextBundleId: previousNextBundleId)
         if let notifiedBundle = outcome.notifiedBundle {
             self.notifyListeners("setNext", ["bundle": notifiedBundle.toJSON()])
         }

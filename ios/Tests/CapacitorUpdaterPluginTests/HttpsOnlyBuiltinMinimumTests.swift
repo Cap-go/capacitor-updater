@@ -878,7 +878,7 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertEqual(updater.getBundleInfo(id: fixture.validA.getId()).getStatus(), BundleStatus.PENDING.storedValue)
         XCTAssertTrue(setNextEvents.isEmpty)
 
-        // (c) Current running SUCCESS bundle is never demoted to PENDING and does not emit setNext.
+        // (c) Unchanged current running SUCCESS bundle is never demoted to PENDING and does not emit setNext.
         XCTAssertTrue(updater.set(id: fixture.validA.getId()))
         XCTAssertTrue(updater.saveBundleInfo(
             id: fixture.validA.getId(),
@@ -898,6 +898,33 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(updater.restoreNextBundleSnapshot(previousNextBundleId: belowFloorSnapshot))
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
         XCTAssertTrue(setNextEvents.isEmpty)
+
+        // (e) Restoring builtin over preview-queued validB emits setNext even while builtin is current SUCCESS.
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        UserDefaults.standard.set(BundleInfo.ID_BUILTIN, forKey: "nextVersion")
+        let builtinSnapshot = updater.captureNextBundleId()
+        XCTAssertEqual(builtinSnapshot, BundleInfo.ID_BUILTIN)
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
+        setNextEvents.removeAll()
+        XCTAssertTrue(updater.restoreNextBundleSnapshot(previousNextBundleId: builtinSnapshot))
+        XCTAssertTrue(updater.getNextBundle()?.isBuiltin() ?? false)
+        XCTAssertEqual(setNextEvents, [BundleInfo.ID_BUILTIN])
+
+        // (f) Restoring current running SUCCESS bundle over preview-queued validB keeps SUCCESS and emits setNext.
+        XCTAssertTrue(updater.set(id: fixture.validA.getId()))
+        XCTAssertTrue(updater.saveBundleInfo(
+            id: fixture.validA.getId(),
+            bundle: fixture.validA.setStatus(status: BundleStatus.SUCCESS.storedValue)
+        ))
+        UserDefaults.standard.set(fixture.validA.getId(), forKey: "nextVersion")
+        let currentSuccessSnapshot = updater.captureNextBundleId()
+        XCTAssertEqual(currentSuccessSnapshot, fixture.validA.getId())
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
+        setNextEvents.removeAll()
+        XCTAssertTrue(updater.restoreNextBundleSnapshot(previousNextBundleId: currentSuccessSnapshot))
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+        XCTAssertEqual(updater.getBundleInfo(id: fixture.validA.getId()).getStatus(), BundleStatus.SUCCESS.storedValue)
+        XCTAssertEqual(setNextEvents, [fixture.validA.getId()])
     }
 
     #if CAPGO_UPDATER_PREVIEW
@@ -1158,6 +1185,57 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
             XCTAssertTrue(plugin.setPreviewFromShakeMenu(id: previewBundle.getId()))
         }
     }
+
+    /// Preview exit must emit setNext when restoring builtin over a preview-queued bundle
+    /// and must release plugin.nextBundleLock before notifying listeners.
+    func testPreviewExitEmitsSetNextForRestoredBuiltinOutsideNextBundleLock() throws {
+        let fixture = try makeVersionFloorBundleFixture()
+        let updater = fixture.updater
+        _ = try isolatePreviewDefaultsAndSnapshot()
+
+        let plugin = ReloadTrackingPlugin()
+        install(updater, into: plugin)
+        plugin.allowPreview = true
+        plugin.allowResetTransitions = true
+
+        var setNextEvents: [String] = []
+        var lockAvailableStates: [Bool] = []
+        updater.notifyListeners = { event, data in
+            guard event == "setNext",
+                  let bundle = data["bundle"] as? [String: Any],
+                  let id = bundle["id"] as? String else {
+                return
+            }
+            let acquired = plugin.nextBundleLock.try()
+            if acquired {
+                plugin.nextBundleLock.unlock()
+            }
+            setNextEvents.append(id)
+            lockAvailableStates.append(acquired)
+        }
+
+        // (1) leavePreviewSessionFromShakeMenu restores builtin over preview-queued validB.
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: BundleInfo.ID_BUILTIN)
+        try assertNextSucceeds(plugin, id: fixture.validB.getId(), callbackId: "preview-builtin-next-b")
+        setNextEvents.removeAll()
+        lockAvailableStates.removeAll()
+        XCTAssertTrue(plugin.leavePreviewSessionFromShakeMenu())
+        XCTAssertTrue(updater.getNextBundle()?.isBuiltin() ?? false)
+        XCTAssertEqual(setNextEvents, [BundleInfo.ID_BUILTIN])
+        XCTAssertEqual(lockAvailableStates, [true])
+
+        // (2) clearPreviewSessionBecauseDisabled restores validA over preview-queued validB outside nextBundleLock.
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        beginPreviewForTest(plugin, updater: updater, queuedBundleId: fixture.validA.getId())
+        try assertNextSucceeds(plugin, id: fixture.validB.getId(), callbackId: "preview-disabled-next-b")
+        setNextEvents.removeAll()
+        lockAvailableStates.removeAll()
+        plugin.clearPreviewSessionBecauseDisabled()
+        XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+        XCTAssertEqual(setNextEvents, [fixture.validA.getId()])
+        XCTAssertEqual(lockAvailableStates, [true])
+    }
     #endif
 
     /// Upgrading from a preview-enabled build to a stripped build must discard a preview-queued bundle
@@ -1170,13 +1248,33 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         install(updater, into: plugin)
         let defaults = UserDefaults.standard
 
+        var setNextEvents: [String] = []
+        var lockAvailableStates: [Bool] = []
+        updater.notifyListeners = { event, data in
+            guard event == "setNext",
+                  let bundle = data["bundle"] as? [String: Any],
+                  let id = bundle["id"] as? String else {
+                return
+            }
+            let acquired = plugin.nextBundleLock.try()
+            if acquired {
+                plugin.nextBundleLock.unlock()
+            }
+            setNextEvents.append(id)
+            lockAvailableStates.append(acquired)
+        }
+
         // (1) Eligible saved live bundle validA replaces preview-queued validB and session keys are removed.
         defaults.set(true, forKey: "CapacitorUpdater.previewSession")
         defaults.set(BundleInfo.ID_BUILTIN, forKey: "previewFallbackVersion")
         defaults.set(fixture.validA.getId(), forKey: "CapacitorUpdater.previewPreviousNextBundle")
         XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
+        setNextEvents.removeAll()
+        lockAvailableStates.removeAll()
         plugin.cleanupLegacySessionIfNeeded()
         XCTAssertEqual(updater.getNextBundle()?.getId(), fixture.validA.getId())
+        XCTAssertEqual(setNextEvents, [fixture.validA.getId()])
+        XCTAssertEqual(lockAvailableStates, [true])
         XCTAssertFalse(defaults.bool(forKey: "CapacitorUpdater.previewSession"))
         XCTAssertNil(defaults.string(forKey: "CapacitorUpdater.previewPreviousNextBundle"))
 
@@ -1195,6 +1293,19 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
         plugin.cleanupLegacySessionIfNeeded()
         XCTAssertTrue(updater.getNextBundle()?.isUnknown() ?? true)
+
+        // (4) Saved builtin bundle replaces preview-queued validB, emits setNext, and notifies outside nextBundleLock.
+        XCTAssertTrue(updater.set(id: BundleInfo.ID_BUILTIN))
+        defaults.set(true, forKey: "CapacitorUpdater.previewSession")
+        defaults.set(BundleInfo.ID_BUILTIN, forKey: "previewFallbackVersion")
+        defaults.set(BundleInfo.ID_BUILTIN, forKey: "CapacitorUpdater.previewPreviousNextBundle")
+        XCTAssertTrue(updater.setNextBundle(next: fixture.validB.getId()))
+        setNextEvents.removeAll()
+        lockAvailableStates.removeAll()
+        plugin.cleanupLegacySessionIfNeeded()
+        XCTAssertTrue(updater.getNextBundle()?.isBuiltin() ?? false)
+        XCTAssertEqual(setNextEvents, [BundleInfo.ID_BUILTIN])
+        XCTAssertEqual(lockAvailableStates, [true])
     }
 
     /// Manual set reports its policy rejection without reloading or reporting duplicate telemetry.

@@ -8096,7 +8096,6 @@ public class CapgoUpdater {
     private boolean commitNextBundleSnapshotLocked(
         final String currentNextId,
         final String targetNextId,
-        final boolean isCurrentSuccess,
         final boolean needsPendingStatus,
         final BundleInfo pendingBundle,
         final BundleInfo[] bundleToNotifyOut
@@ -8134,7 +8133,7 @@ public class CapgoUpdater {
             }
             return false;
         }
-        if (queueChanged && targetNextId != null && !isCurrentSuccess) {
+        if (queueChanged && targetNextId != null) {
             bundleToNotifyOut[0] = pendingBundle;
         }
         return true;
@@ -8145,7 +8144,7 @@ public class CapgoUpdater {
      * Discards preview-owned selections by returning the slot to the eligible pre-preview snapshot (or empty
      * when there was none), never revives a bundle cleared by {@code reload()} for {@code VERSION_BELOW_NATIVE},
      * normalizes a restored non-current bundle back to {@code PENDING} for readiness protection, clears an
-     * ineligible or below-floor snapshot, and emits {@code setNext} only when an eligible bundle changes the slot.
+     * ineligible or below-floor snapshot, and emits {@code setNext} when an eligible bundle changes the slot.
      */
     boolean restoreNextBundleSnapshot(final String previousNextBundleId) {
         final String normalizedSnapshot = previousNextBundleId == null || previousNextBundleId.isEmpty() ? null : previousNextBundleId;
@@ -8160,27 +8159,18 @@ public class CapgoUpdater {
                 final String rejectedNextId = rawRejected == null || rawRejected.isEmpty() ? null : rawRejected;
 
                 if (normalizedSnapshot == null || normalizedSnapshot.equals(rejectedNextId)) {
-                    result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, false, null, bundleToNotifyOut);
+                    result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, null, bundleToNotifyOut);
                 } else if (BundleInfo.ID_BUILTIN.equals(normalizedSnapshot)) {
                     final BundleInfo builtin = this.getBundleInfo(BundleInfo.ID_BUILTIN);
-                    final boolean isCurrentSuccess =
-                        BundleInfo.ID_BUILTIN.equals(this.getCurrentBundleId()) && BundleStatus.SUCCESS == builtin.getStatus();
-                    result = this.commitNextBundleSnapshotLocked(
-                        currentNextId,
-                        BundleInfo.ID_BUILTIN,
-                        isCurrentSuccess,
-                        false,
-                        builtin,
-                        bundleToNotifyOut
-                    );
+                    result = this.commitNextBundleSnapshotLocked(currentNextId, BundleInfo.ID_BUILTIN, false, builtin, bundleToNotifyOut);
                 } else if (this.hasUnpublishedDownloadFinalizationLocked(normalizedSnapshot)) {
                     logger.warn("Clearing ineligible or below-floor pre-preview next bundle: " + normalizedSnapshot);
-                    result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, false, null, bundleToNotifyOut);
+                    result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, null, bundleToNotifyOut);
                 } else {
                     synchronized (bundleInfoLockFor(normalizedSnapshot)) {
                         if (!this.isNextBundleEligibleLocked(normalizedSnapshot)) {
                             logger.warn("Clearing ineligible or below-floor pre-preview next bundle: " + normalizedSnapshot);
-                            result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, false, null, bundleToNotifyOut);
+                            result = this.commitNextBundleSnapshotLocked(currentNextId, null, false, null, bundleToNotifyOut);
                         } else {
                             final BundleInfo info = this.getBundleInfo(normalizedSnapshot);
                             final boolean isCurrentSuccess =
@@ -8195,7 +8185,6 @@ public class CapgoUpdater {
                             result = this.commitNextBundleSnapshotLocked(
                                 currentNextId,
                                 normalizedSnapshot,
-                                isCurrentSuccess,
                                 needsPendingStatus,
                                 pendingBundle,
                                 bundleToNotifyOut

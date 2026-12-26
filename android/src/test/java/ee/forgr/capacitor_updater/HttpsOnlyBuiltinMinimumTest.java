@@ -1490,7 +1490,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals(BundleStatus.PENDING, updater.getBundleInfo(validA.getId()).getStatus());
         assertTrue("Unchanged queue slot must not emit setNext", updater.setNextEventIds.isEmpty());
 
-        // (c) Current running SUCCESS bundle must never be demoted to PENDING.
+        // (c) Unchanged current running SUCCESS bundle must never be demoted to PENDING or emit setNext.
         assertTrue(updater.set(validA));
         assertTrue(updater.saveBundleInfo(validA.getId(), validA.setStatus(BundleStatus.SUCCESS)));
         assertTrue(updater.prefs.edit().putString("nextVersion", validA.getId()).commit());
@@ -1500,7 +1500,7 @@ public class HttpsOnlyBuiltinMinimumTest {
         endPreview.invoke(plugin, false);
         assertEquals(validA.getId(), updater.getNextBundle().getId());
         assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo(validA.getId()).getStatus());
-        assertTrue("Current running SUCCESS bundle must not emit setNext", updater.setNextEventIds.isEmpty());
+        assertTrue("Unchanged current running SUCCESS bundle must not emit setNext", updater.setNextEventIds.isEmpty());
 
         // (d) Clearing an ineligible (below-floor) snapshot must not emit setNext.
         assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
@@ -1511,6 +1511,32 @@ public class HttpsOnlyBuiltinMinimumTest {
         endPreview.invoke(plugin, false);
         assertNull(updater.getNextBundle());
         assertTrue("Clearing ineligible snapshot must not emit setNext", updater.setNextEventIds.isEmpty());
+
+        // (e) Restoring builtin over preview-queued validB emits setNext even when builtin is current SUCCESS.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.prefs.edit().putString("nextVersion", BundleInfo.ID_BUILTIN).commit());
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertTrue(updater.setNextBundle(validB.getId()));
+        updater.setNextEventIds.clear();
+        endPreview.invoke(plugin, false);
+        assertNotNull(updater.getNextBundle());
+        assertTrue(updater.getNextBundle().isBuiltin());
+        assertEquals(List.of(BundleInfo.ID_BUILTIN), updater.setNextEventIds);
+
+        // (f) Restoring current running SUCCESS bundle over preview-queued validB keeps SUCCESS and emits setNext.
+        assertTrue(updater.set(validA));
+        assertTrue(updater.saveBundleInfo(validA.getId(), validA.setStatus(BundleStatus.SUCCESS)));
+        assertTrue(updater.prefs.edit().putString("nextVersion", validA.getId()).commit());
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertTrue(updater.setNextBundle(validB.getId()));
+        updater.setNextEventIds.clear();
+        endPreview.invoke(plugin, false);
+        assertNotNull(updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
+        assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo(validA.getId()).getStatus());
+        assertEquals(List.of(validA.getId()), updater.setNextEventIds);
     }
 
     /** Immediate reset rollback branches must not revive a rejected or below-floor bundle or clobber a newer queued bundle. */
