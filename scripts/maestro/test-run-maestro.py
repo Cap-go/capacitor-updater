@@ -2,12 +2,15 @@ import contextlib
 import os
 import pathlib
 import subprocess
+import runpy
 import shutil
 import signal
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+import zipfile
 
 RUNNER = pathlib.Path(__file__).with_name('run-maestro.py')
 
@@ -24,6 +27,43 @@ def wait_until(predicate):
 def process_running(pid):
     status = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True, check=False)
     return status.returncode == 0 and not status.stdout.lstrip().startswith('Z')
+
+
+class AndroidDriverTests(unittest.TestCase):
+    def test_driver_preinstall(self):
+        run = runpy.run_path(str(RUNNER))['run']
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            jar = root / '.maestro/lib/maestro-client.jar'
+            jar.parent.mkdir(parents=True)
+            with zipfile.ZipFile(jar, 'w') as archive:
+                for name in ('maestro-app.apk', 'maestro-server.apk'):
+                    archive.writestr(name, name)
+            cli = mock.Mock(return_value=0)
+            with mock.patch.dict(run.__globals__, ROOT=root, run_command=cli), \
+                    mock.patch.dict(os.environ, HOME=directory, CAPGO_PREINSTALL_ANDROID_DRIVER='1',
+                                    MAESTRO_DRIVER_STARTUP_TIMEOUT='300000'), \
+                    mock.patch.object(subprocess, 'run') as install, \
+                    mock.patch.object(time, 'monotonic', side_effect=[0, 1, 2, 4]):
+                self.assertEqual(run(600, 'manual-zip-no-persist', 'emulator-5554'), 0)
+                self.assertEqual(install.call_count, 2)
+                for call, name in zip(install.call_args_list, ('maestro-app.apk', 'maestro-server.apk')):
+                    self.assertEqual(call.args[0][:-1], ['adb', '-s', 'emulator-5554', 'install', '-r', '-t'])
+                    apk = pathlib.Path(call.args[0][-1])
+                    self.assertEqual(apk.name, name)
+                    self.assertFalse(apk.exists())
+                    self.assertEqual(call.kwargs, dict(check=True, timeout=30))
+                command, _, timeout, env = cli.call_args.args
+                self.assertIn('--no-reinstall-driver', command)
+                self.assertEqual(timeout, 596)
+                self.assertEqual(env['MAESTRO_DRIVER_STARTUP_TIMEOUT'], '296000')
+            with mock.patch.dict(run.__globals__, ROOT=root, run_command=cli), \
+                    mock.patch.dict(os.environ, HOME=directory, CAPGO_PREINSTALL_ANDROID_DRIVER='1',
+                                    MAESTRO_DRIVER_STARTUP_TIMEOUT='300000'), \
+                    mock.patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'adb')):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run(600, 'manual-zip', 'emulator-5554')
+                cli.assert_called_once()
 
 
 class MaestroTeardownTests(unittest.TestCase):

@@ -7,7 +7,9 @@ import selectors
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 import xml.etree.ElementTree as ET
 
 
@@ -33,6 +35,24 @@ FLOWS = {
 }
 
 
+def install_driver(device, deadline):
+    # Use platform-tools for the same two APKs that Maestro 2.4.0 would
+    # transfer over dadb before the first flow. The shell resets both first.
+    jar = Path.home() / '.maestro/lib/maestro-client.jar'
+    with zipfile.ZipFile(jar) as archive, tempfile.TemporaryDirectory() as directory:
+        for name in ('maestro-app.apk', 'maestro-server.apk'):
+            print(f'Installing {name} on {device}', flush=True)
+            apk = archive.extract(name, directory)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Android driver installation exhausted startup budget')
+            subprocess.run(
+                ['adb', '-s', device, 'install', '-r', '-t', apk],
+                check=True, timeout=min(30, remaining),
+            )
+    print('Maestro Android driver installed', flush=True)
+
+
 def run(timeout, scenario, device):
     if not 0 < timeout <= 600:
         raise ValueError('Maestro timeout must be between 0 and 600 seconds')
@@ -55,10 +75,22 @@ def run(timeout, scenario, device):
         os.remove(report)
     except FileNotFoundError:
         pass
-    return run_command(command, report, timeout)
+    env = os.environ.copy()
+    if env.get('CAPGO_PREINSTALL_ANDROID_DRIVER') == '1':
+        started = time.monotonic()
+        driver_budget = int(env['MAESTRO_DRIVER_STARTUP_TIMEOUT'])
+        install_driver(device, started + min(timeout, driver_budget / 1000))
+        elapsed = time.monotonic() - started
+        remaining_ms = driver_budget - int(elapsed * 1000)
+        timeout -= elapsed
+        if remaining_ms <= 0 or timeout <= 0:
+            raise TimeoutError('Android driver installation exhausted startup budget')
+        env['MAESTRO_DRIVER_STARTUP_TIMEOUT'] = str(remaining_ms)
+        command.append('--no-reinstall-driver')
+    return run_command(command, report, timeout, env)
 
 
-def run_command(command, report, timeout):
+def run_command(command, report, timeout, env):
     process = None
     termination_signal = 0
 
@@ -69,7 +101,7 @@ def run_command(command, report, timeout):
     # Record cancellation instead of raising during Popen or interrupting cleanup.
     previous_handler = signal.signal(signal.SIGTERM, request_termination)
     try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+        process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
             status = monitor_process(process, selector, report, timeout, lambda: termination_signal)

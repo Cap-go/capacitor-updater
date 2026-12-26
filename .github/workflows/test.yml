@@ -878,6 +878,7 @@ jobs:
     runs-on: ubuntu-latest
     name: Android example app Maestro smoke / ${{ matrix.scenario }}
     env:
+      CAPGO_PREINSTALL_ANDROID_DRIVER: "1"
       CAPGO_MAESTRO_SUCCESS_MARKER: ${{ github.workspace }}/maestro-android-smoke.pass
     strategy:
       fail-fast: false
