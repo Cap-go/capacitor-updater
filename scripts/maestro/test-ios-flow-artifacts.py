@@ -1080,7 +1080,7 @@ run_edge_case_once edge-direct-network-drop
     def test_double_stall_suspends_spawns_until_ui_recovery(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         probes = mock.Mock()
-        probes.pair.side_effect = [True, None, True, True]
+        probes.pair.side_effect = [True, None, True, True, False, True, True, True]
         probes.ui.side_effect = [False, False, True]
         with mock.patch.dict(wait.__globals__, ready_to_write=lambda *_: probes.pair(),
                              responsive_appearance=lambda _: probes.ui(), drain_boot_surge=lambda _: None), \
@@ -1088,14 +1088,17 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(probes.mock_calls, [
             mock.call.pair(), mock.call.pair(), mock.call.ui(), mock.call.ui(), mock.call.ui(),
-            mock.call.pair(), mock.call.pair(),
+            mock.call.pair(), mock.call.pair(), mock.call.pair(),
+            mock.call.pair(), mock.call.pair(), mock.call.pair(),
         ])
-        self.assertEqual(pause.call_args_list, [mock.call(1), mock.call(1), mock.call(2)])
+        self.assertEqual(pause.call_args_list, [
+            mock.call(1), mock.call(1), mock.call(2), mock.call(2), mock.call(1), mock.call(2), mock.call(2),
+        ])
 
     def test_double_stalls_gate_on_ui_without_serial_load_wait(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         events = mock.Mock()
-        events.pair.side_effect = [None, None, True, True]
+        events.pair.side_effect = [None, None, True, True, True]
         events.ui.side_effect = [False, True, True]
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=lambda *_: events.pair(), responsive_appearance=lambda _: events.ui(),
@@ -1106,14 +1109,14 @@ run_edge_case_once edge-direct-network-drop
         self.assertEqual(events.mock_calls, [
             mock.call.pair(), mock.call.priority(), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
             mock.call.pair(), mock.call.priority(), mock.call.ui(),
-            mock.call.pair(), mock.call.pause(2), mock.call.pair(),
+            mock.call.pair(), mock.call.pause(2), mock.call.pair(), mock.call.pause(2), mock.call.pair(),
         ])
 
     def test_late_engagement_activation_during_slow_pairs(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         clock = mock.Mock()
         scans = []
-        samples = iter([(0, None), (6, False), (14, False), (15, False), (17, True), (19, True)])
+        samples = iter([(0, None), (6, False), (14, False), (15, False), (17, True), (19, True), (21, True)])
 
         def pair(*_):
             now, ready = next(samples)

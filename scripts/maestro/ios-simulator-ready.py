@@ -179,6 +179,7 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
 def wait_for_preflight(device, required):
     # A first fast response after a stall can be transient.
     streak = 0
+    double_stall_seen = False
     next_scan = None
     recovering = False
     # Only paired probes have a one-time boot surge window.
@@ -192,13 +193,16 @@ def wait_for_preflight(device, required):
             # Double stalls already pause and wait for UI recovery.
             if recovering and required > 1 and ready is False:
                 time.sleep(HOSTED_STAGE_LIMIT)
+            # After both services time out, even two fast pairs can be a
+            # brief lull. Sample once more before the one-shot write.
+            double_stall_seen = double_stall_seen or ready is None
             next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
             surge_start = None
             recovering = True
             streak = 0
             continue
         streak += 1
-        if streak == required:
+        if streak == required + int(double_stall_seen):
             # Charge the final probe to the first write and readback round.
             return started
         if recovering:
