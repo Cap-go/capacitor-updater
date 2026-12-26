@@ -1,20 +1,44 @@
 appId: app.capgo.updater
 ---
-- launchApp
+- evalScript: '${output.beforeLaunchMs = Number(PRELAUNCH_MS)}'
+- runFlow:
+    when:
+      true: '${output.beforeLaunchMs == 0}'
+    commands:
+      - runScript: edge-case-mark-launch.js
+      - launchApp:
+          permissions: {}
+- runScript:
+    file: edge-case-wait-launch.js
+    env:
+      # A clean download and fresh launch can precede either valid UI state.
+      WAIT_STAGE: queued
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: on-launch
+      SUMMARY_BUDGET: '120000'
 # CI runs this scenario with the launch splash deadline disabled, so the first release installs directly.
 # If a deadline is configured and the download finishes after it, the bundle must stay queued and install on relaunch.
 - extendedWaitUntil:
     visible: '${APPLIED_PATTERN}|${QUEUED_PATTERN}'
-    timeout: 120000
+    timeout: '${output.remainingSummaryMs}'
 - runFlow:
     when:
       visible: '${QUEUED_PATTERN}'
     commands:
       - pressKey: Home
-      - launchApp
+      - runScript: edge-case-mark-launch.js
+      - launchApp:
+          permissions: {}
+      - runScript:
+          file: edge-case-wait-launch.js
+          env:
+            WAIT_STAGE: applied
+            HOST_SERVER_URL: '${HOST_SERVER_URL}'
+            SCENARIO_ID: on-launch
+            SUMMARY_BUDGET: '120000'
       - extendedWaitUntil:
           visible: '${APPLIED_PATTERN}'
-          timeout: 120000
+          timeout: '${output.remainingSummaryMs}'
 # Queuing alone is not success: installation, app readiness, and queue clearing are required.
 - assertVisible: '${APPLIED_PATTERN}'
 - assertVisible: '@capgo/capacitor-updater'
