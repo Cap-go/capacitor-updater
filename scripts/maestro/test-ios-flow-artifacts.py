@@ -1188,9 +1188,20 @@ run_edge_case_once edge-direct-network-drop
         for hosted, duration, expected in [(True, 1.28, False), (True, 1, False), (True, 0.85, True), (False, 1.28, True)]:
             clock = mock.Mock(monotonic=mock.Mock(side_effect=[0.25, 0.25 + duration]))
             with self.subTest(hosted=hosted, duration=duration), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'
+            ), mock.patch.dict(
                 check.__globals__, time=clock, sample=lambda *_: '1'
             ):
                 self.assertEqual(check('device', 0, hosted), expected)
+
+    def test_github_hosted_readback_requires_preflight_headroom(self):
+        check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
+        for duration, expected in [(0.96, False), (0.81, False), (0.5, False), (0.49, True)]:
+            clock = mock.Mock(monotonic=mock.Mock(side_effect=[0, duration]))
+            with self.subTest(duration=duration), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'
+            ), mock.patch.dict(check.__globals__, time=clock, sample=lambda *_: '1'):
+                self.assertEqual(check('device', 0, True), expected)
 
     def test_preflight_reserves_time_for_write_and_readback(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']

@@ -87,6 +87,14 @@ def responsive_appearance(device):
     return True
 
 
+def preference_stage_limit():
+    # Keep the same headroom before and after the one-shot write. A slower
+    # readback can signal a fresh stall just before XCTest starts.
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+        return HOSTED_STAGE_LIMIT / 2
+    return HOSTED_STAGE_LIMIT
+
+
 def responsive_preferences(device, started, hosted):
     read_started = time.monotonic()
     read = sample("spawn", device, "defaults", "read", *REDUCE_MOTION)
@@ -97,7 +105,7 @@ def responsive_preferences(device, started, hosted):
     elapsed = finished - started
     # A fast appearance query must not mask a slow simulator process spawn
     # just before XCTest. Apply the same stage limit as hosted preflight.
-    if hosted and finished - read_started >= HOSTED_STAGE_LIMIT:
+    if hosted and finished - read_started >= preference_stage_limit():
         print("[bootstrap] slow preference readback, resetting streak")
         return False
     if hosted and elapsed >= MAX_LATENCY:
@@ -118,12 +126,7 @@ def ready_to_write(device, started, worker):
         return None  # Both services stalled. Suppress further spawns until UI recovery.
     # The first hosted round has three serial stages: paired probes,
     # one write and its readback. Reserve two thirds for the latter two.
-    # Hosted responses near half a second have preceded a stalled write.
-    # Require headroom for first-boot contention before the one-shot mutation.
-    limit = HOSTED_STAGE_LIMIT
-    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
-        limit /= 2
-    return ui_ready and read is not None and time.monotonic() - started < limit
+    return ui_ready and read is not None and time.monotonic() - started < preference_stage_limit()
 
 
 def load_spike(recent, baseline):
