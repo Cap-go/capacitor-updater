@@ -184,3 +184,38 @@ await assert.rejects(iosBoot.bootstrap(), /server debug timed out/);
 assert.equal(iosBoot.bootResult, undefined);
 assert.equal(iosBoot.state.harnessReady, false);
 console.log('Boot checks passed (Android native fallback, native failure, iOS debug gate).');
+
+for (const [label, platform, skip, concurrent] of [
+  ['on-launch-v1', 'ios', false, true],
+  ['on-launch-builtin', 'ios', false, false],
+  ['on-launch-v1', 'android', false, false],
+  ['on-launch-v1', 'ios', true, false],
+]) {
+  const events = [];
+  let finishListeners;
+  const listeners = new Promise((resolve) => {
+    finishListeners = resolve;
+  });
+  const boot = bootHarness({
+    platform,
+    scenarioId: 'on-launch',
+    buildLabel: label,
+    bootActionFromStorage: 'none',
+    skipNotifyAppReady: skip,
+    renderState: () => events.push('render'),
+    attachListeners: () => {
+      events.push('listeners');
+      return listeners;
+    },
+    performNotifyAppReady: async () => events.push('notify'),
+    addEvent: () => events.push('skip'),
+  });
+  const pending = boot.bootstrap();
+  assert.deepEqual(events, concurrent ? ['render', 'listeners', 'notify'] : ['render', 'listeners']);
+  await Promise.resolve();
+  assert.equal(boot.state.harnessReady, false);
+  finishListeners();
+  await pending;
+  assert.equal(boot.state.harnessReady, true);
+  assert.deepEqual(events, ['render', 'listeners', skip ? 'skip' : 'notify', 'render']);
+}

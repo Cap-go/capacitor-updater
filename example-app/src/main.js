@@ -3542,16 +3542,30 @@ async function bootstrap() {
   renderActions();
   bindDemoActions();
   renderState();
-  await attachListeners();
 
-  if (!skipNotifyAppReady) {
+  async function notify() {
     try {
       await performNotifyAppReady();
     } catch (error) {
       console.error('notifyAppReady() bootstrap failed', error);
     }
+  }
+  // Once the downloaded page has rendered, let iOS acknowledge it without
+  // waiting for every diagnostic listener to round-trip through the bridge.
+  const directRelease =
+    isMaestroE2E &&
+    platform === 'ios' &&
+    ['always', 'legacy-true', 'at-install', 'on-launch'].includes(scenarioId) &&
+    buildLabel.startsWith(`${scenarioId}-v`);
+  if (directRelease && !skipNotifyAppReady) {
+    await Promise.all([attachListeners(), notify()]);
   } else {
-    addEvent('notifyAppReady skipped', { message: 'disabled by VITE_CAPGO_SKIP_NOTIFY_APP_READY' });
+    await attachListeners();
+    if (skipNotifyAppReady) {
+      addEvent('notifyAppReady skipped', { message: 'disabled by VITE_CAPGO_SKIP_NOTIFY_APP_READY' });
+    } else {
+      await notify();
+    }
   }
 
   await refreshState();
