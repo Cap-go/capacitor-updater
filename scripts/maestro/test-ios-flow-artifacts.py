@@ -1568,6 +1568,8 @@ export GITHUB_ACTIONS=true
 unset DEVELOPER_DIR
 tool="{self.root}/xcrun"
 "$tool" simctl list -j && exit 10 || test $? = 7
+"$tool" simctl boot UUID --disabledJob=com.apple.searchd && exit 10 || test $? = 7
+"$tool" simctl bootstatus UUID && exit 10 || test $? = 7
 DEVELOPER_DIR=/custom "$tool" simctl launch "two words" && exit 10 || test $? = 7
 SELECT_STATUS=1 "$tool" simctl list
 "$tool" other
@@ -1575,7 +1577,8 @@ rm "{self.root}/simctl"
 "$tool" simctl list -j
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), ['/selected:2:list:-j', '/custom:2:launch:two words',
+        self.assertEqual(result.stdout.splitlines(), ['/selected:2:list:-j', '/selected:3:boot:UUID',
+                                                     '/selected:2:bootstatus:UUID', '/custom:2:launch:two words',
                                                      'fallback simctl list', 'fallback other', 'fallback simctl list -j'])
 
     def test_maestro_xcrun_forwards_other_commands(self):

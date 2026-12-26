@@ -16,7 +16,7 @@ CORE_SIMCTL = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Vers
 
 
 def probe_command():
-    # The caller already ran bootstatus through Xcode. Its simctl shim can
+    # Xcode's simctl shim can
     # run xcodebuild -runFirstLaunch on each invocation. Avoid repeating that
     # work in parallel on hosted runners with the installed backend.
     if os.environ.get("GITHUB_ACTIONS") != "true" or not os.access(CORE_SIMCTL, os.X_OK):

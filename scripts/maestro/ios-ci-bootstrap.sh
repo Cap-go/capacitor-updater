@@ -134,6 +134,15 @@ run_bootstrap() {
   IOS_MAESTRO_BIN_DIR=""
   trap finish_bootstrap EXIT
 
+  # Hosted images already have CoreSimulator installed. Avoid Xcode's
+  # first-launch shim on the initial list, boot and bootstatus calls too.
+  # Preserve custom xcrun tools and keep the wrapper local to bootstrap.
+  if [[ "${GITHUB_ACTIONS:-}" == true && "$(command -v xcrun)" == /usr/bin/xcrun ]]; then
+    # shellcheck source=scripts/maestro/ios-maestro-env.sh
+    source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
+    export PATH="$IOS_MAESTRO_BIN_DIR:$PATH"
+  fi
+
   local selection_started="$SECONDS"
   stage_started "simulator select"
   simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
@@ -186,8 +195,10 @@ run_bootstrap() {
   fi
 
   stage_started "maestro driver"
-  # shellcheck source=scripts/maestro/ios-maestro-env.sh
-  source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
+  if [[ -z "$IOS_MAESTRO_BIN_DIR" ]]; then
+    # shellcheck source=scripts/maestro/ios-maestro-env.sh
+    source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
+  fi
   MAESTRO_CLI_NO_ANALYTICS=1 run_with_timeout "$DRIVER_TIMEOUT_SECONDS" \
     "${IOS_MAESTRO_ENV[@]}" "$MAESTRO_BIN_DIR/maestro" test \
     --config "$ROOT_DIR/.maestro/config.yaml" \

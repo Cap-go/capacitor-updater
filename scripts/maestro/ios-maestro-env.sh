@@ -53,8 +53,8 @@ if [ "$#" -eq 5 ] && [ "$1" = devicectl ] && [ "$2" = --json-output ] && [ "$4" 
   printf '{"result":{"devices":[]}}\n' >"$3"
   exit 0
 fi
-# Boot has already completed through Xcode. Like the readiness probes,
-# avoid repeating Xcode first-launch setup during discovery and relaunch.
+# Use the installed CoreSimulator tool for hosted discovery, boot and launch.
+# Fall through to Xcode if the backend or developer directory is unavailable.
 backend=/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl
 if [ "${GITHUB_ACTIONS:-}" = true ] && [ "${1:-}" = simctl ] && [ -x "$backend" ]; then
   selected="${DEVELOPER_DIR:-}"
