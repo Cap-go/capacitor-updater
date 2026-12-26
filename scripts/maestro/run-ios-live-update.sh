@@ -495,6 +495,11 @@ run_flow() {
   local flow_timeout
   if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
     flow_env+=("USE_XCODE_TEST_RUNNER=1")
+    # The cold WebView must acknowledge the direct update while the JVM
+    # starts. Yield CPU in the CLI only, leaving XCTest and the app alone.
+    if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "$label" == *-first-release ]]; then
+      flow_env+=(nice -n 10)
+    fi
   fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
     flow_timeout=$MAESTRO_TIMEOUT_SECONDS

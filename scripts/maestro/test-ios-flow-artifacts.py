@@ -604,10 +604,14 @@ launch_example_app() { echo "launch $1"; SECONDS=5; return "$launch_status"; }
 run_with_timeout() { echo "cli $*"; }
 run_flow on-launch-first-release fake-flow
 """)
-        result = self.run_shell('launch_status=0\n' + fixture)
+        result = self.run_shell('RUNNER_ENVIRONMENT=github-hosted\nlaunch_status=0\n' + fixture)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith('driver\nlaunch 8\n'), result.stdout)
         self.assertRegex(result.stdout, r'cli 5 .* -e PRELAUNCH_MS=[1-9][0-9]{12} ')
+        self.assertIn('USE_XCODE_TEST_RUNNER=1 nice -n 10 maestro test', result.stdout)
+        local = self.run_shell('RUNNER_ENVIRONMENT=self-hosted\nlaunch_status=0\n' + fixture)
+        self.assertEqual(local.returncode, 0, local.stderr)
+        self.assertIn('USE_XCODE_TEST_RUNNER=1 maestro test', local.stdout)
         result = self.run_shell('launch_status=42\n' + fixture)
         self.assertEqual(result.returncode, 42, result.stderr)
         self.assertNotIn('cli ', result.stdout)
