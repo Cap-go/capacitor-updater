@@ -129,8 +129,16 @@ def drain_boot_surge(started):
         print("[bootstrap] host load unavailable, using simulator probes")
 
 
-def deprioritize_simulator_engagement():
-    # The boot exclusion does not prevent every on-demand activation.
+def lower_service_priority(pid, name):
+    try:
+        os.setpriority(os.PRIO_PROCESS, pid, 19)
+        print(f"[bootstrap] lowered simulator {name} priority")
+    except OSError as error:
+        print(f"[bootstrap] skipped {name} priority adjustment: {type(error).__name__}")
+
+
+def deprioritize_simulator_background_services():
+    # Leave diagnostics running, but give UI and preference work priority.
     # Only disposable hosted jobs have a dedicated simulator. Never adjust
     # the host copy of the service or require elevated privileges.
     if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
@@ -142,11 +150,11 @@ def deprioritize_simulator_engagement():
         rows = [line.split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
         processes = {pid: (parent, name) for pid, parent, name in rows if pid.isdecimal() and pid != "0"}
         for pid, (parent, name) in processes.items():
-            if name == "amsengagementd" and processes.get(parent, (None, None))[1] == "launchd_sim":
-                os.setpriority(os.PRIO_PROCESS, int(pid), 19)
-                print("[bootstrap] lowered simulator amsengagementd priority")
+            if name not in ("amsengagementd", "diagnosticd") or processes.get(parent, (None, None))[1] != "launchd_sim":
+                continue
+            lower_service_priority(int(pid), name)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"[bootstrap] skipped engagement priority adjustment: {type(error).__name__}")
+        print(f"[bootstrap] skipped simulator process scan: {type(error).__name__}")
 
 
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
@@ -160,7 +168,7 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     # both services stall again. No extra sleep is needed.
     if hosted and (both_stalled or surge_start is not None or
                    (next_scan is not None and time.monotonic() >= next_scan)):
-        deprioritize_simulator_engagement()
+        deprioritize_simulator_background_services()
         next_scan = time.monotonic() + 5 * MAX_LATENCY
     if both_stalled:
         # A timed-out spawn may still be queued inside CoreSimulator.

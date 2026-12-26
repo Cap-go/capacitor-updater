@@ -975,17 +975,17 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true', CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), mock.patch.dict(
             wait.__globals__, drain_boot_surge=lambda _: events.append('drain'),
             time=mock.Mock(monotonic=lambda: 0, sleep=lambda delay: events.append(f'pause {delay:g}')),
-            deprioritize_simulator_engagement=lambda: events.append('priority'),
+            deprioritize_simulator_background_services=lambda: events.append('priority'),
             ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
         ):
             wait('device')
         self.assertEqual(events, [True, False, 'drain', 'priority', True, 'pause 2', False, 'pause 1', True, 'pause 2', True, 'write', 'pause 1'])
 
-    def test_engagement_priority_is_limited_to_hosted_simulator_children(self):
-        adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_engagement']
+    def test_background_priority_is_limited_to_hosted_simulator_children(self):
+        adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
-                    '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd')
+                    '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd\n8 1 diagnosticd')
         with mock.patch.object(subprocess, 'check_output', return_value=snapshot) as ps, mock.patch.object(
             os, 'setpriority'
         ) as priority, mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
@@ -994,9 +994,12 @@ run_edge_case_once edge-direct-network-drop
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
-            priority.assert_called_once_with(os.PRIO_PROCESS, 4, 19)
-            priority.side_effect = ProcessLookupError()
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5)]
+            self.assertEqual(priority.call_args_list, expected)
+            priority.reset_mock()
+            priority.side_effect = [ProcessLookupError(), None]
             adjust()
+            self.assertEqual(priority.call_args_list, expected)
             ps.side_effect = subprocess.TimeoutExpired('ps', 3)
             adjust()
             self.assertEqual(priority.call_count, 2)
@@ -1102,7 +1105,7 @@ run_edge_case_once edge-direct-network-drop
         events.ui.side_effect = [False, True, True]
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=lambda *_: events.pair(), responsive_appearance=lambda _: events.ui(),
-            drain_boot_surge=lambda _: events.drain(), deprioritize_simulator_engagement=events.priority,
+            drain_boot_surge=lambda _: events.drain(), deprioritize_simulator_background_services=events.priority,
             time=mock.Mock(sleep=events.pause, monotonic=lambda: 0),
         ):
             wait('device', 2)
@@ -1125,7 +1128,7 @@ run_edge_case_once edge-direct-network-drop
 
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=pair, responsive_appearance=lambda _: True, time=clock,
-            deprioritize_simulator_engagement=lambda: scans.append(clock.monotonic()),
+            deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
         ):
             wait('device', 2)
         self.assertEqual(scans, [0, 15])
@@ -1137,7 +1140,7 @@ run_edge_case_once edge-direct-network-drop
         ui = mock.Mock(return_value=True)
         adjust = mock.Mock()
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
-            recover.__globals__, responsive_appearance=ui, time=clock, deprioritize_simulator_engagement=adjust,
+            recover.__globals__, responsive_appearance=ui, time=clock, deprioritize_simulator_background_services=adjust,
         ):
             next_scan = recover('device', None, True)
         adjust.assert_called_once_with()
