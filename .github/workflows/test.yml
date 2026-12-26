@@ -1074,7 +1074,17 @@ jobs:
         run: |
           source scripts/maestro/ios-driver-timeout.sh
           # Just executable names and CPU usage, never process arguments.
-          run_with_timeout 5 ps -A -o %cpu=,ucomm= | LC_ALL=C sort -nr | sed -n '1,15p' || true
+          # Distinguish launchd_sim children from host services with the same name.
+          run_with_timeout 5 ps -A -o %cpu=,pid=,ppid=,ucomm= |
+            awk '{
+              cpu[$2]=$1; parent[$2]=$3; name[$2]=$4
+              if ($4 == "launchd_sim") simulator[$2]=1
+            } END {
+              for (pid in cpu) {
+                origin = (parent[pid] in simulator) ? "simulator" : (parent[pid] == 1 ? "host" : "unknown")
+                print cpu[pid], origin, name[pid]
+              }
+            }' | LC_ALL=C sort -nr | sed -n '1,15p' || true
       - name: Preserve smoke startup diagnostics
         if: failure() || cancelled()
         run: |

@@ -59,6 +59,8 @@ TRIMMED_SIMULATOR_DAEMONS=(
   com.apple.parsecd
   com.apple.tipsd
   com.apple.icloudmailagent
+  # Apple Media Services engagement is unrelated to updater flows.
+  com.apple.amsengagementd
 )
 
 boot_simulator() (
