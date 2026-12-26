@@ -224,6 +224,12 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     return next_scan
 
 
+def pace_recovery_sample(started, interval):
+    # Space sample starts while guaranteeing a quiet stage after each reply.
+    elapsed = time.monotonic() - started
+    time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
+
+
 def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
     # Double stalls already pause and wait for UI recovery.
     if required == 1 or ready is None:
@@ -233,8 +239,7 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
         # A slow pair already spaces out requests. Keep one quiet stage
         # after it, but do not add a full probe budget to a near-timeout.
         interval = min(slow_pairs * HOSTED_STAGE_LIMIT, MAX_LATENCY)
-        elapsed = time.monotonic() - started
-        time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
+        pace_recovery_sample(started, interval)
     return slow_pairs
 
 
@@ -273,9 +278,8 @@ def sample_preflight(device, required, worker):
             return started
         if recovering:
             # Back-to-back fast samples can fit in a brief lull after a stall.
-            # Leave two of the three stage slots idle, then sample again
-            # before the one-shot write. The boot supervisor bounds the pause.
-            time.sleep(2 * HOSTED_STAGE_LIMIT)
+            # Keep two stage slots between starts, including probe time.
+            pace_recovery_sample(started, 2 * HOSTED_STAGE_LIMIT)
 
 
 def wait_for_ui(device):

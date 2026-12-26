@@ -1125,6 +1125,30 @@ run_edge_case_once edge-direct-network-drop
             mock.call(3), mock.call(1), mock.call(1), mock.call(2), mock.call(2), mock.call(1), mock.call(2), mock.call(2),
         ])
 
+    def test_fast_recovery_pairs_keep_two_seconds_between_starts(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 10
+        starts = []
+        durations = iter([None, 0.75, 0.5, 0.25])
+
+        def pair(_, started, worker):
+            starts.append(started)
+            duration = next(durations)
+            if duration is None:
+                return None
+            clock.monotonic.return_value += duration
+            return True
+
+        def advance(delay):
+            clock.monotonic.return_value += delay
+
+        clock.sleep.side_effect = advance
+        with mock.patch.dict(wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), time=clock):
+            self.assertEqual(wait('device', 2), 14)
+        self.assertEqual(starts, [10, 10, 12, 14])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1.25), mock.call(1.5)])
+
     def test_slow_pairs_credit_probe_time_but_preserve_a_quiet_stage(self):
         pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
         clock = mock.Mock()
