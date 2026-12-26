@@ -1093,8 +1093,11 @@ jobs:
           cutoff = time.time() - 600
           for report in reports.glob("*.ips"):
               match = re.match(r"([A-Za-z0-9_.-]+)-[0-9]{4}-[0-9]{2}-[0-9]{2}-", report.name)
-              if match and report.stat().st_mtime >= cutoff:
-                  counts[match[1]] += 1
+              try:
+                  if match and report.stat().st_mtime >= cutoff:
+                      counts[match[1]] += 1
+              except OSError:
+                  continue
           print("Recent diagnostic reports by process:", counts.most_common(15))
           ' || true
       - name: Preserve smoke startup diagnostics
