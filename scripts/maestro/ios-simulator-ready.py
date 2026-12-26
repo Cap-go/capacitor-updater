@@ -173,7 +173,8 @@ def wait_for_preflight(device, required):
     # A first fast response after a stall can be transient.
     streak = 0
     recovering = False
-    first_probe = time.monotonic()
+    # Only paired probes have a one-time boot surge window.
+    surge_start = time.monotonic() if required > 1 else None
     while True:
         started = time.monotonic()
         ready = ready_to_write(device, started) if required > 1 else responsive_appearance(device)
@@ -183,7 +184,8 @@ def wait_for_preflight(device, required):
             # Double stalls already pause and wait for UI recovery.
             if recovering and required > 1 and ready is False:
                 time.sleep(HOSTED_STAGE_LIMIT)
-            recover_preflight(device, first_probe if required > 1 and not recovering else None, ready is None)
+            recover_preflight(device, surge_start, ready is None)
+            surge_start = None
             recovering = True
             streak = 0
             continue
