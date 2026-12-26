@@ -988,12 +988,17 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.object(os, 'PRIO_DARWIN_PROCESS', 4, create=True), mock.patch.object(
             os, 'PRIO_DARWIN_BG', 4096, create=True
         ), mock.patch.object(os, 'setpriority') as priority:
-            lower(14, 'STExtractionServ')
+            with mock.patch('builtins.print') as log:
+                lower(14, 'STExtractionServ')
+            log.assert_any_call('[bootstrap] requested simulator STExtractionServ background scheduling')
             expected = [mock.call(os.PRIO_PROCESS, 14, 19), mock.call(4, 14, 4096)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [None, PermissionError()]
-            lower(14, 'STExtractionServ')
+            with mock.patch('builtins.print') as log:
+                lower(14, 'STExtractionServ')
+            log.assert_any_call('[bootstrap] skipped simulator STExtractionServ background scheduling')
+            log.assert_any_call('[bootstrap] lowered simulator STExtractionServ priority')
             self.assertEqual(priority.call_args_list, expected)
 
     def test_background_priority_is_limited_to_hosted_simulator_children(self):
