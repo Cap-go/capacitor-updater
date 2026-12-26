@@ -111,13 +111,19 @@ def ready_to_write(device, started, worker):
     return ui_ready and read is not None and time.monotonic() - started < HOSTED_STAGE_LIMIT
 
 
-def drain_boot_surge(started):
+def load_spike(recent, baseline):
+    return recent > 2 * max(baseline, os.cpu_count() or 1)
+
+
+def drain_boot_surge(started, *, after_ui_recovery=False):
     # A short run of fast simctl replies during first boot can precede
     # another stall. Let the host's one-minute load stop climbing before
     # probing again, for at most its first sampling window. Load alone
     # never establishes readiness. The boot supervisor remains in force.
     try:
-        previous = os.getloadavg()[0]
+        previous, baseline, _ = os.getloadavg()
+        if after_ui_recovery and not load_spike(previous, baseline):
+            return
         interval = 6  # Span a full five-second load update on macOS.
         # The hosted 300s foreground wait leaves 60s outside the 240s
         # boot supervisor. Charge excess selection time to idle time only.
@@ -125,9 +131,11 @@ def drain_boot_surge(started):
         window = 60 - max(0, selection - 60)
         while time.monotonic() - started < window - interval:
             time.sleep(interval)
-            current = os.getloadavg()[0]
+            current, baseline, _ = os.getloadavg()
             print(f"[bootstrap] host load after stall: {previous:.2f} -> {current:.2f}")
-            if current <= previous:
+            # A falling one-minute average can still be more than twice
+            # the five-minute average after both simulator services stall.
+            if current <= previous and not (after_ui_recovery and load_spike(current, baseline)):
                 break
             previous = current
     except OSError:
@@ -211,16 +219,6 @@ def pause_between_probes(finished, next_scan):
     return next_scan
 
 
-def host_load_surging():
-    # A responsive UI can precede a slow XCTest install on a saturated Mac.
-    # Reserve the remaining surge window for a pronounced first-boot spike.
-    try:
-        recent, baseline, _ = os.getloadavg()
-    except OSError:
-        return False
-    return recent > 2 * max(baseline, os.cpu_count() or 1)
-
-
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     drain_until = time.monotonic() + MAX_LATENCY if both_stalled else None
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -237,8 +235,8 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
         next_scan = wait_for_ui_recovery(device, drain_until, next_scan)
         # Charge UI recovery to the original window. Recheck both services
         # after the surge, before allowing the one-shot write.
-        if hosted and surge_start is not None and host_load_surging():
-            drain_boot_surge(surge_start)
+        if hosted and surge_start is not None:
+            drain_boot_surge(surge_start, after_ui_recovery=True)
     return next_scan
 
 
