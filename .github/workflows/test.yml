@@ -288,7 +288,7 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 5
-    runs-on: macOS-latest
+    runs-on: macos-15
     steps:
       # Spotlight workers stayed busy with only / disabled. Include the separate
       # data and mounted runtime volumes before checkout on this disposable VM.
@@ -316,6 +316,7 @@ jobs:
       - name: Verify upgrade from a preview build to a stripped build
         env:
           CAPGO_IOS_STRIPPED: '1'
+          CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '18.5'
         run: |
           ./scripts/test-ios.sh COMPILER_INDEX_STORE_ENABLE=NO \
             -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupClearsRestoredPreviewSnapshot \
