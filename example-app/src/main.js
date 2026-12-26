@@ -3634,12 +3634,11 @@ async function bootstrap() {
   await attachMaestroDeepLinks();
 }
 
-async function startBootstrap() {
-  try {
-    await bootstrap();
-  } catch (error) {
+// Let module evaluation finish while the native bridge initializes.
+function startBootstrap() {
+  return bootstrap().catch((error) => {
     console.error('Example app bootstrap failed', error);
-  }
+  });
 }
 
 bindActionButton(elements.refreshButton, () => {
