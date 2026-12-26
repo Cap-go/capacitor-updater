@@ -1070,7 +1070,7 @@ run_edge_case_once edge-direct-network-drop
         self.run_bootstrap(prewarm=False, trim=True, boot_state='wrong-readback')
         self.assertEqual((self.root / 'calls').read_text().count('defaults write'), 1)
 
-    def test_preflight_pauses_only_when_both_services_stall(self):
+    def test_preflight_signals_only_double_stalls_for_recovery(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         for ui, prefs in ((False, None), (False, 'ok'), (True, None), (True, 'ok')):
             with self.subTest(ui=ui, prefs=prefs), mock.patch.dict(
@@ -1079,10 +1079,9 @@ run_edge_case_once edge-direct-network-drop
                 result = ready('device', time.monotonic())
                 if not ui and prefs is None:
                     self.assertIsNone(result)
-                    pause.assert_called_once_with(3)
                 else:
                     self.assertEqual(result, ui and prefs is not None)
-                    pause.assert_not_called()
+                pause.assert_not_called()
 
     def test_double_stall_suspends_spawns_until_ui_recovery(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
@@ -1090,7 +1089,7 @@ run_edge_case_once edge-direct-network-drop
         probes.pair.side_effect = [True, None, True, True, False, True, True, True]
         probes.ui.side_effect = [False, False, True]
         with mock.patch.dict(wait.__globals__, ready_to_write=lambda *_: probes.pair(),
-                             responsive_appearance=lambda _: probes.ui(), drain_boot_surge=lambda _: None), \
+                             responsive_appearance=lambda _: probes.ui(), drain_boot_surge=lambda _: None), mock.patch.object(time, 'monotonic', return_value=0), \
                 mock.patch.object(time, 'sleep') as pause:
             wait('device', 2)
         self.assertEqual(probes.mock_calls, [
@@ -1099,7 +1098,7 @@ run_edge_case_once edge-direct-network-drop
             mock.call.pair(), mock.call.pair(), mock.call.pair(),
         ])
         self.assertEqual(pause.call_args_list, [
-            mock.call(1), mock.call(1), mock.call(2), mock.call(2), mock.call(1), mock.call(2), mock.call(2),
+            mock.call(3), mock.call(1), mock.call(1), mock.call(2), mock.call(2), mock.call(1), mock.call(2), mock.call(2),
         ])
 
     def test_double_stalls_gate_on_ui_without_serial_load_wait(self):
@@ -1114,8 +1113,8 @@ run_edge_case_once edge-direct-network-drop
         ):
             wait('device', 2)
         self.assertEqual(events.mock_calls, [
-            mock.call.pair(), mock.call.priority(), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
-            mock.call.pair(), mock.call.priority(), mock.call.ui(),
+            mock.call.pair(), mock.call.priority(), mock.call.pause(3), mock.call.ui(), mock.call.pause(1), mock.call.ui(),
+            mock.call.pair(), mock.call.priority(), mock.call.pause(3), mock.call.ui(),
             mock.call.pair(), mock.call.pause(2), mock.call.pair(), mock.call.pause(2), mock.call.pair(),
         ])
 
@@ -1137,10 +1136,22 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(scans, [0, 15])
 
+    def test_host_scan_counts_toward_simulator_quiet_interval(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
+        for duration in (0, 1.25, 3, 3.5):
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            with self.subTest(duration=duration), mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
+                recover.__globals__, time=clock, responsive_appearance=lambda _: True,
+                deprioritize_simulator_background_services=lambda: setattr(clock.monotonic, 'return_value', duration),
+            ):
+                self.assertEqual(recover('device', None, True), duration + 15)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(3 - duration)] if duration < 3 else [])
+
     def test_slow_ui_reply_does_not_resume_spawns_after_double_stall(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
         clock = mock.Mock()
-        clock.monotonic.side_effect = [0, 0, 2.30, 4, 6.91, 8, 10.47, 12, 13, 14, 14.99]
+        clock.monotonic.side_effect = [0, 3, 3, 3, 5.30, 6, 8.91, 9, 11.47, 12, 13, 14, 14.99]
         ui = mock.Mock(return_value=True)
         adjust = mock.Mock()
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
@@ -1148,7 +1159,7 @@ run_edge_case_once edge-direct-network-drop
         ):
             next_scan = recover('device', None, True)
         adjust.assert_called_once_with()
-        self.assertEqual(next_scan, 15)
+        self.assertEqual(next_scan, 18)
         self.assertEqual(ui.call_count, 5)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
 

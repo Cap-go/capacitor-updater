@@ -98,10 +98,7 @@ def ready_to_write(device, started):
         read = sample("spawn", device, "defaults", "read", "-g")
         ui_ready = appearance.result()
     if not ui_ready and read is None:
-        # Killing both clients does not cancel queued work in CoreSimulator.
-        # Let it drain for one probe interval inside the same boot deadline.
         print("[bootstrap] both probes stalled, pausing before the next sample")
-        time.sleep(MAX_LATENCY)
         return None  # Both services stalled. Suppress further spawns until UI recovery.
     # The first hosted round has three serial stages: paired probes,
     # one write and its readback. Reserve two thirds for the latter two.
@@ -159,7 +156,26 @@ def deprioritize_simulator_background_services():
         print(f"[bootstrap] skipped simulator process scan: {type(error).__name__}")
 
 
+def wait_for_ui_recovery(device, drain_until):
+    # The host process scan does not submit work to CoreSimulator.
+    # Count it toward the quiet interval after both clients timed out.
+    remaining = drain_until - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
+    # A timed-out spawn may still be queued inside CoreSimulator.
+    # Probe only the UI while it is stalled. This sample never
+    # counts towards the required paired readiness streak.
+    while True:
+        started = time.monotonic()
+        # A slow UI reply cannot fit in a paired sample. Avoid adding
+        # another spawn to the queue until UI alone fits that budget.
+        if responsive_appearance(device) and time.monotonic() - started < HOSTED_STAGE_LIMIT:
+            break
+        time.sleep(HOSTED_STAGE_LIMIT)
+
+
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
+    drain_until = time.monotonic() + MAX_LATENCY if both_stalled else None
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
     if hosted and not both_stalled and surge_start is not None:
         # Only partial stalls lack a UI recovery gate. Do not spend the
@@ -173,16 +189,7 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
         deprioritize_simulator_background_services()
         next_scan = time.monotonic() + 5 * MAX_LATENCY
     if both_stalled:
-        # A timed-out spawn may still be queued inside CoreSimulator.
-        # Probe only the UI while it is stalled. This sample never
-        # counts towards the required paired readiness streak.
-        while True:
-            started = time.monotonic()
-            # A slow UI reply cannot fit in a paired sample. Avoid adding
-            # another spawn to the queue until UI alone fits that budget.
-            if responsive_appearance(device) and time.monotonic() - started < HOSTED_STAGE_LIMIT:
-                break
-            time.sleep(HOSTED_STAGE_LIMIT)
+        wait_for_ui_recovery(device, drain_until)
     return next_scan
 
 
