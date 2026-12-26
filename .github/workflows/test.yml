@@ -448,6 +448,7 @@ jobs:
       CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
       CAPGO_IOS_PARALLEL_TESTING: ${{ matrix.parallel_testing }}
     steps:
+      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
