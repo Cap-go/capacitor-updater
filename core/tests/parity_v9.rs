@@ -1222,3 +1222,54 @@ fn benchmark_ops_extract_zip_and_link_immutable_file() {
     assert_eq!(result["ok"], true);
     assert_eq!(std::fs::read(&linked).unwrap(), b"capgo-link");
 }
+
+#[test]
+fn headless_update_check_clears_stale_next_when_applied_as_current() {
+    let bundle = web_bundle("headless-clears-next");
+    let checksum = sha256_hex(&bundle);
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let bundle_clone = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => (200, vec![], bundle_clone.clone()),
+        "/stats" => FakeServer::json(200, json!({ "ok": true })),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let t = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t.install_bundle("older00001", "1.5.0", "pending");
+    t.call("bundleSetNext", json!({ "id": "older00001" }));
+    assert_eq!(t.call("bundleNext", json!({}))["id"], "older00001");
+
+    let res = t.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": format!("{}/stats", server.url),
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
+            "applyCurrent": true,
+        }),
+    );
+    assert_eq!(res["status"], "updated", "{res}");
+    assert_eq!(res["version"], "2.0.0");
+    assert_eq!(res["applied"], true);
+    assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "2.0.0");
+    assert!(
+        t.call("bundleNext", json!({})).is_null(),
+        "stale next bundle must be cleared after headless install applies a newer bundle"
+    );
+}

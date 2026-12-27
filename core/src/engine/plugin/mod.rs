@@ -355,6 +355,7 @@ pub struct PluginState {
     pub was_recently_installed_or_updated: bool,
     pub on_launch_direct_update_used: bool,
     pub auto_splashscreen_timed_out: bool,
+    pub background_splash_shown: bool,
     pub preview_session_enabled: bool,
     pub preview_alert_pending: bool,
     pub leaving_preview_for_link: bool,

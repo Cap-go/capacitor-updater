@@ -4412,3 +4412,126 @@ fn native_update_prompt_hook_fires_for_auto_and_manual_breaking_responses() {
     );
     assert_eq!(manual.events("breakingAvailable")[2]["version"], "6.1.0");
 }
+
+#[test]
+fn background_splash_skipped_when_scheduled_download_released_launch() {
+    let p = Plugin::load(json!({ "autoUpdate": "always", "autoSplashscreen": true }));
+    p.schedule_downloads();
+    p.backend.offer("2.0.0", web_bundle("v2"));
+    p.backend.latest.lock().unwrap()["url"] = json!("http://127.0.0.1:9/b.zip");
+    p.foreground();
+    let id = p.scheduled_job(1);
+    assert_eq!(p.run_job(&id)["result"], "retry");
+    p.wait_for_event("appReady", 1);
+
+    let shows_before =
+        p.t.host
+            .hooks_named("splash")
+            .iter()
+            .filter(|payload| payload["action"] == "show")
+            .count();
+
+    p.background();
+    let shows_after_bg =
+        p.t.host
+            .hooks_named("splash")
+            .iter()
+            .filter(|payload| payload["action"] == "show")
+            .count();
+    assert_eq!(
+        shows_after_bg, shows_before,
+        "background splash must be skipped once scheduled download released launch"
+    );
+
+    p.foreground();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !p
+        .t
+        .host
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, line)| line.contains("Download already in progress, skipping duplicate download request"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "foreground return did not observe running cycle: {:?}",
+            p.t.host.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let shows_after_fg =
+        p.t.host
+            .hooks_named("splash")
+            .iter()
+            .filter(|payload| payload["action"] == "show")
+            .count();
+    assert_eq!(
+        shows_after_fg, shows_before,
+        "foreground return must not show a splash when launch was already released"
+    );
+}
+
+#[test]
+fn foreground_hides_background_splash_when_update_url_is_unavailable() {
+    let p = Plugin::load(json!({
+        "autoUpdate": "always",
+        "autoSplashscreen": true,
+        "httpsOnly": true,
+    }));
+    p.background();
+    let splash_after_bg = p.t.host.hooks_named("splash");
+    assert_eq!(
+        splash_after_bg
+            .iter()
+            .filter(|payload| payload["action"] == "show")
+            .count(),
+        1,
+        "{splash_after_bg:?}"
+    );
+    assert_eq!(
+        splash_after_bg
+            .iter()
+            .filter(|payload| payload["action"] == "hide")
+            .count(),
+        0,
+        "{splash_after_bg:?}"
+    );
+
+    p.foreground();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p
+        .t
+        .host
+        .hooks_named("splash")
+        .iter()
+        .filter(|payload| payload["action"] == "hide")
+        .count()
+        < 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "foreground did not hide stale background splash: {:?}",
+            p.t.host.hooks_named("splash")
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let splash_after_fg = p.t.host.hooks_named("splash");
+    assert_eq!(
+        splash_after_fg
+            .iter()
+            .filter(|payload| payload["action"] == "show")
+            .count(),
+        1,
+        "{splash_after_fg:?}"
+    );
+    assert_eq!(
+        splash_after_fg
+            .iter()
+            .filter(|payload| payload["action"] == "hide")
+            .count(),
+        1,
+        "{splash_after_fg:?}"
+    );
+}

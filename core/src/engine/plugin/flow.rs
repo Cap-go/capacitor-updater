@@ -340,6 +340,24 @@ impl Engine {
             self.host.info("Auto update is disabled");
             self.send_ready_to_js(&current, "disabled");
         }
+        let hide_stale_background_splash = {
+            let mut state = self.plugin_state();
+            if !state.in_background && state.background_splash_shown {
+                state.background_splash_shown = false;
+                let holding = state.download_started_at.is_some()
+                    && !state.auto_splashscreen_timed_out
+                    && !state
+                        .cycle_download
+                        .as_ref()
+                        .is_some_and(|download| download.launch_released);
+                !holding
+            } else {
+                false
+            }
+        };
+        if hide_stale_background_splash {
+            self.hide_splashscreen();
+        }
         if !self.plugin_state().in_background {
             self.check_app_ready(self.app_ready_check_timeout());
         }
@@ -371,6 +389,15 @@ impl Engine {
                     )),
                     _ => {}
                 }
+                can_show = false;
+            }
+            if self.is_preview_state_active()
+                || self
+                    .plugin_state()
+                    .cycle_download
+                    .as_ref()
+                    .is_some_and(|download| download.launch_released)
+            {
                 can_show = false;
             }
             if can_show {
@@ -1784,9 +1811,13 @@ impl Engine {
             .and_then(|value| value.get("allowed").and_then(Value::as_bool))
             .unwrap_or(apply_current);
         let apply_now = can_apply_now && !self.has_delay_conditions();
+        let mut applied = false;
         if plugin_cfg.should_set_next_bundle() {
             if apply_now {
-                self.set_bundle(next.id());
+                if self.set_bundle(next.id()) {
+                    self.set_next_bundle(None);
+                    applied = true;
+                }
             } else {
                 self.set_next_bundle(Some(next.id()));
             }
@@ -1796,7 +1827,7 @@ impl Engine {
             "status": "updated",
             "version": latest_version,
             "bundleId": next.id(),
-            "applied": apply_now && plugin_cfg.should_set_next_bundle(),
+            "applied": applied,
         }))
     }
 
