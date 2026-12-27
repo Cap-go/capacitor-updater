@@ -21,6 +21,14 @@ pub(crate) fn ready_generation_script(generation: i64) -> String {
     format!("(function(){{window.__CAPGO_READY_GEN={generation}{READY_SCRIPT_TAIL}")
 }
 
+/// Result of reloading the WebView on the current bundle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReloadOutcome {
+    Reloaded,
+    HostRejected,
+    AppReadyNotReceived,
+}
+
 impl Engine {
     // ---- notifyAppReady signal ---------------------------------------------------------------
 
@@ -355,9 +363,9 @@ impl Engine {
         }
     }
 
-    /// Reloads the WebView on the current bundle. Hosts that wait for readiness
-    /// return `false` when `notifyAppReady` does not arrive in time.
-    pub(crate) fn reload_app(&self) -> bool {
+    /// Reloads the WebView on the current bundle, distinguishing host rejection
+    /// from a missing `notifyAppReady` confirmation after navigation started.
+    pub(crate) fn reload_app_outcome(&self) -> ReloadOutcome {
         let config = self.plugin_config();
         // A backgrounded page cannot confirm itself: do not wait (the next foreground checks it).
         if config.reload_waits_for_app_ready && !self.plugin_state().in_background {
@@ -365,21 +373,31 @@ impl Engine {
             self.clear_pending_ready_wait();
             let token = self.ready_token();
             if !self.apply_current_bundle() {
-                return false;
+                return ReloadOutcome::HostRejected;
             }
             let wait = self.app_ready_check_timeout();
             self.check_app_ready(wait);
             self.host.emit("appReloaded", &json!({}));
-            return self.wait_for_app_ready(token, wait);
+            return if self.wait_for_app_ready(token, wait) {
+                ReloadOutcome::Reloaded
+            } else {
+                ReloadOutcome::AppReadyNotReceived
+            };
         }
         self.arm_pending_ready_wait();
         if !self.apply_current_bundle() {
             self.clear_pending_ready_wait();
-            return false;
+            return ReloadOutcome::HostRejected;
         }
         self.check_app_ready(self.app_ready_check_timeout());
         self.host.emit("appReloaded", &json!({}));
-        true
+        ReloadOutcome::Reloaded
+    }
+
+    /// Reloads the WebView on the current bundle. Hosts that wait for readiness
+    /// return `false` when `notifyAppReady` does not arrive in time.
+    pub(crate) fn reload_app(&self) -> bool {
+        self.reload_app_outcome() == ReloadOutcome::Reloaded
     }
 
     /// Reload used by preview sessions: never waits for readiness.
@@ -614,13 +632,19 @@ impl Engine {
             return Err(super::Rejection::new(format!("Update failed, id {id} does not exist.")));
         };
         let is_preview = self.plugin_state().preview_session_enabled;
-        let reloaded = if is_preview {
-            self.reload_without_waiting()
+        let outcome = if is_preview {
+            if self.reload_without_waiting() {
+                ReloadOutcome::Reloaded
+            } else {
+                ReloadOutcome::HostRejected
+            }
         } else {
-            self.reload_app()
+            self.reload_app_outcome()
         };
-        if !reloaded {
-            self.restore_failed_set_activation(id, &attempt, "Set reload failed", !is_preview);
+        if outcome != ReloadOutcome::Reloaded {
+            if outcome == ReloadOutcome::HostRejected {
+                self.restore_failed_set_activation(id, &attempt, "Set reload failed", !is_preview);
+            }
             let message = if is_preview {
                 format!("Reload failed after setting preview bundle {id}")
             } else {

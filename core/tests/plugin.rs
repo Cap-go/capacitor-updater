@@ -7049,3 +7049,114 @@ fn stats_ownership_concurrent_ui_and_headless_shutdown_loses_zero_events() {
         );
     }
 }
+
+#[test]
+fn set_timeout_with_reload_waits_for_app_ready_marks_error_and_rolls_back() {
+    let p = Plugin::load_with(
+        json!({
+            "autoUpdate": false,
+            "appReadyTimeout": 250,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }),
+        json!({
+            "reloadWaitsForAppReady": true,
+            "pendingBundleMinAppReadyTimeoutMs": 250,
+        }),
+    );
+    let id = "cand000001";
+    p.t.install_bundle(id, "2.0.0", "pending");
+    let err = p.reject("set", json!({ "id": id }));
+    assert!(
+        err["message"].as_str().unwrap_or_default().contains("Reload failed"),
+        "{err}"
+    );
+    wait_until("rollback to builtin", || p.current()["id"] == "builtin");
+    wait_until("updateFailed event", || !p.events("updateFailed").is_empty());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(p.events("updateFailed").len(), 1);
+    let failed = p.resolve("list", json!({ "raw": true }))["bundles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == id)
+        .cloned()
+        .expect("bundle missing from list");
+    assert_eq!(failed["status"], "error", "{failed}");
+}
+
+#[test]
+fn set_backgrounded_during_reload_wait_keeps_new_bundle_current() {
+    let p = Plugin::load_with(
+        json!({
+            "autoUpdate": false,
+            "appReadyTimeout": 300,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }),
+        json!({
+            "reloadWaitsForAppReady": true,
+            "pendingBundleMinAppReadyTimeoutMs": 300,
+        }),
+    );
+    let id = "bgcand0001";
+    p.t.install_bundle(id, "2.0.0", "pending");
+    let engine = p.t.engine.clone();
+    let set_thread = std::thread::spawn(move || {
+        engine
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": id } }))
+            .unwrap()
+    });
+    wait_until("appReloaded emitted", || !p.events("appReloaded").is_empty());
+    p.background();
+    let res = set_thread.join().unwrap();
+    assert!(
+        res.get("reject").is_some(),
+        "set should reject when wait times out: {res}"
+    );
+    assert_eq!(p.current()["id"], id);
+    assert_eq!(p.current()["status"], "pending");
+    assert!(p.events("updateFailed").is_empty());
+}
+
+#[test]
+fn failed_set_preview_rearms_app_ready_check_for_unconfirmed_live_bundle() {
+    let p = Plugin::load_with(
+        json!({
+            "autoUpdate": false,
+            "allowPreview": true,
+            "appReadyTimeout": 300,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }),
+        json!({
+            "pendingBundleMinAppReadyTimeoutMs": 300,
+        }),
+    );
+    let prev_id = "prev000001";
+    let live_id = "live000001";
+    p.t.install_bundle(prev_id, "2.0.0-preview", "success");
+    p.t.install_bundle(live_id, "1.0.1", "pending");
+    p.resolve("startPreviewSession", json!({ "name": "Preview 1" }));
+    p.resolve("set", json!({ "id": prev_id }));
+    p.resolve("resetPreview", json!({}));
+    p.resolve("notifyAppReady", json!({ "loadGeneration": p.last_generation() }));
+
+    p.resolve("set", json!({ "id": live_id }));
+    assert_eq!(p.current()["id"], live_id);
+
+    p.t.host.reply_to_hook("applyBundle", json!({ "ok": false }));
+    let err = p.reject("setPreview", json!({ "id": prev_id }));
+    assert!(
+        err["message"].as_str().unwrap_or_default().contains("Reload failed"),
+        "{err}"
+    );
+    p.t.host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    assert_eq!(p.current()["id"], live_id);
+    wait_until("unconfirmed live bundle rolls back to builtin", || {
+        p.current()["id"] == "builtin"
+    });
+    wait_until("updateFailed emitted for live bundle", || {
+        !p.events("updateFailed").is_empty()
+    });
+}

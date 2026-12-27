@@ -847,7 +847,7 @@ impl Engine {
             return Err(Rejection::new(format!("Preview {id} cannot be applied")));
         };
         if !self.reload_without_waiting() {
-            self.restore_failed_set_activation(id, &attempt, "Preview reload failed", false);
+            self.restore_failed_set_activation(id, &attempt, "Preview reload failed", !was_preview_enabled);
             cleanup_unactivated_fallback();
             self.preview_loader(false, &format!("{reason}-reload-failed"));
             return Err(Rejection::new(format!("Reload failed after setting preview {id}")));
