@@ -1236,6 +1236,31 @@ run_edge_case_once edge-direct-network-drop
             ), mock.patch.dict(check.__globals__, time=clock, sample=lambda *_: '1'):
                 self.assertEqual(check('device', 0, True), expected)
 
+    def test_hosted_preflight_staggers_clients_inside_the_pair_budget(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        worker = mock.Mock()
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0.025
+        events = []
+
+        def head_start(futures, timeout):
+            self.assertEqual(futures, [worker.submit.return_value])
+            self.assertAlmostEqual(timeout, 0.075)
+            clock.monotonic.return_value += timeout
+            events.append('wait')
+
+        def ui(device):
+            events.append('ui')
+            clock.monotonic.return_value += 0.4
+            return True
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            ready.__globals__, wait=head_start, responsive_appearance=ui, time=clock
+        ):
+            self.assertFalse(ready('device', 0, worker))
+        self.assertEqual(events, ['wait', 'ui'])
+        worker.submit.return_value.result.assert_called_once_with()
+
     def test_preflight_reserves_time_for_write_and_readback(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=lambda *_: 'ok',
