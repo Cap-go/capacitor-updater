@@ -440,22 +440,56 @@ static char *current_version_name(cg_engine *engine) {
     return name;
 }
 
+static void clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id) {
+    cg_lock(&engine->plugin.next_bundle_lock);
+    bool unchanged = atomic_load(&engine->plugin.next_bundle_generation) == expected_gen;
+    cg_bundle_info queued;
+    bool matches = false;
+    if (cg_store_next_bundle(engine, &queued)) {
+        matches = strcmp(queued.id, installed_id) == 0;
+        cg_bundle_info_clear(&queued);
+    }
+    if (unchanged || matches) cg_store_set_next_bundle(engine, NULL);
+    cg_unlock(&engine->plugin.next_bundle_lock);
+}
+
+static void restore_reset_state_preserving_app_next(cg_engine *engine, const cg_reset_state *previous,
+                                                    uint64_t expected_gen) {
+    cg_lock(&engine->plugin.next_bundle_lock);
+    cg_reset_state restored = {
+        .current_bundle_path = previous->current_bundle_path ? cg_strdup(previous->current_bundle_path) : NULL,
+        .fallback_bundle_id = previous->fallback_bundle_id ? cg_strdup(previous->fallback_bundle_id) : NULL,
+        .next_bundle_id = previous->next_bundle_id ? cg_strdup(previous->next_bundle_id) : NULL,
+    };
+    if (atomic_load(&engine->plugin.next_bundle_generation) != expected_gen) {
+        cg_reset_state live;
+        cg_store_capture_reset_state(engine, &live);
+        cg_replace(&restored.next_bundle_id, live.next_bundle_id);
+        live.next_bundle_id = NULL;
+        cg_reset_state_clear(&live);
+    }
+    cg_store_restore_reset_state(engine, &restored);
+    cg_reset_state_clear(&restored);
+    cg_unlock(&engine->plugin.next_bundle_lock);
+}
+
 bool cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *bundle) {
     const char *step_version = cg_crash_guard_step_version(bundle);
     cg_crash_guard_begin_native_step(engine, CG_STEP_SET, step_version, bundle->id);
     cg_reset_state previous_state;
     cg_store_capture_reset_state(engine, &previous_state);
     char *previous_name = current_version_name(engine);
+    uint64_t reload_queue_gen = atomic_load(&engine->plugin.next_bundle_generation);
     bool ok = false;
     if (!cg_store_stage_pending_reload(engine, bundle)) {
-        cg_store_restore_reset_state(engine, &previous_state);
+        restore_reset_state_preserving_app_next(engine, &previous_state, reload_queue_gen);
         cg_error_log(&engine->host, "Direct update failed to stage downloaded bundle: %s", bundle->id);
     } else if (cg_ready_reload_app(engine)) {
         cg_store_finalize_pending_reload(engine, bundle, previous_name);
-        cg_store_set_next_bundle(engine, NULL);
+        clear_next_if_unchanged(engine, reload_queue_gen, bundle->id);
         ok = true;
     } else {
-        cg_store_restore_reset_state(engine, &previous_state);
+        restore_reset_state_preserving_app_next(engine, &previous_state, reload_queue_gen);
         cg_ready_restore_live_bundle(engine);
         cg_error_log(&engine->host, "Direct update reload failed after staging bundle: %s", bundle->id);
     }
@@ -535,6 +569,7 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
         cg_reset_state previous_state;
         cg_store_capture_reset_state(engine, &previous_state);
         char *previous_name = cg_strdup(cg_bundle_info_version_name(&current));
+        uint64_t reload_queue_gen = atomic_load(&engine->plugin.next_bundle_generation);
         cg_info(&engine->host, "Applying pending bundle before reload: %s", cg_bundle_info_version_name(&next));
         bool staged;
         if (cg_bundle_info_is_builtin(&next)) {
@@ -548,11 +583,11 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
             if (cg_bundle_info_is_builtin(&next)) cg_store_finalize_reset_transition(engine, previous_name, false);
             else cg_store_finalize_pending_reload(engine, &next, previous_name);
             cg_plugin_emit_set_event(engine, &next);
-            cg_store_set_next_bundle(engine, NULL);
+            clear_next_if_unchanged(engine, reload_queue_gen, next.id);
             cg_preview_show_preview_notice_if_needed(engine);
             ok = true;
         } else {
-            cg_store_restore_reset_state(engine, &previous_state);
+            restore_reset_state_preserving_app_next(engine, &previous_state, reload_queue_gen);
             cg_ready_restore_live_bundle(engine);
             cg_rejection_newf(rejection, "Reload failed after applying pending bundle: %s",
                               cg_bundle_info_version_name(&next));

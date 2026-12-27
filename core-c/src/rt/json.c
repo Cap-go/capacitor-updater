@@ -7,13 +7,31 @@
 #include "json.h"
 
 #include <errno.h>
+#include <locale.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 #include "str.h"
+
+/* Cached "C" numeric locale so JSON float parsing and printing never depend on process locale. */
+static pthread_once_t c_locale_once = PTHREAD_ONCE_INIT;
+static locale_t cached_c_locale = (locale_t)0;
+
+static void init_c_locale(void) {
+    cached_c_locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+}
+
+static locale_t json_c_locale(void) {
+    pthread_once(&c_locale_once, init_c_locale);
+    return cached_c_locale;
+}
 
 static cj *cj_new(cj_type type) {
     cj *value = cg_calloc(1, sizeof(cj));
@@ -425,10 +443,15 @@ static void print_float(cg_buf *out, double value) {
         return;
     }
     char sci[40];
+    locale_t c_loc = json_c_locale();
+    locale_t prev_loc = (locale_t)0;
+    if (c_loc != (locale_t)0) prev_loc = uselocale(c_loc);
     for (int precision = 0; precision <= 17; precision++) {
         snprintf(sci, sizeof sci, "%.*e", precision, value);
-        if (strtod(sci, NULL) == value) break;
+        double roundtrip = c_loc != (locale_t)0 ? strtod_l(sci, NULL, c_loc) : strtod(sci, NULL);
+        if (roundtrip == value) break;
     }
+    if (c_loc != (locale_t)0) uselocale(prev_loc);
     /* sci: [-]d[.ddd]e[+-]XX (cj_f64 stores non-finite values as null) */
     char digits[24] = {0};
     size_t n = 0;
@@ -731,7 +754,8 @@ static cj *parse_number(parser *p) {
         }
     }
     if (!value) {
-        double parsed = strtod(literal, NULL);
+        locale_t c_loc = json_c_locale();
+        double parsed = c_loc != (locale_t)0 ? strtod_l(literal, NULL, c_loc) : strtod(literal, NULL);
         if (!isfinite(parsed)) {
             free(literal);
             return fail(p, "number out of range");

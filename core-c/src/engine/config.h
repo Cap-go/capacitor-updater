@@ -26,6 +26,15 @@
 #include "rt/err.h"
 #include "rt/json.h"
 
+#define CG_DEFAULT_TIMEOUT_MS 20000ull
+#define CG_MAX_TIMEOUT_MS 600000ull
+#define CG_MAX_RESPONSE_TIMEOUT_S 600ull
+
+/* Clamps runtime timeout values to the 10-minute policy ceiling. */
+uint64_t cg_config_clamp_timeout_ms(uint64_t timeout_ms);
+/* Converts responseTimeout seconds into milliseconds, defaulting <= 0 and clamping > 600 s. */
+uint64_t cg_config_response_timeout_to_ms(int64_t response_timeout_s);
+
 /* Storage keys. Defaults are the keys every plugin version has used (Rust Keys). */
 typedef struct {
     char *server_path;                 /* "serverBasePath" */

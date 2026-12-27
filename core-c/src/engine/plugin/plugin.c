@@ -90,13 +90,17 @@ void cg_plugin_config_from_json(const cj *config, const cj *native, cg_strs *war
     out->direct_update_mode = cg_strdup(cg_policy_direct_update_mode_for_auto_update_mode(out->auto_update_mode));
 
     int64_t value = cg_plugin_object_i64(object, "appReadyTimeout", 10000);
-    out->app_ready_timeout_ms = (uint64_t)(value < 1000 ? 1000 : value);
+    if (value < 1000) value = 1000;
+    else if (value > (int64_t)CG_MAX_TIMEOUT_MS) value = (int64_t)CG_MAX_TIMEOUT_MS;
+    out->app_ready_timeout_ms = (uint64_t)value;
     out->auto_delete_failed = cg_plugin_object_bool(object, "autoDeleteFailed", true);
     out->auto_delete_previous = cg_plugin_object_bool(object, "autoDeletePrevious", true);
     out->reset_when_update = cg_plugin_object_bool(object, "resetWhenUpdate", true);
     out->auto_splashscreen = cg_plugin_object_bool(object, "autoSplashscreen", false);
     value = cg_plugin_object_i64(object, "autoSplashscreenTimeout", 10000);
-    out->auto_splashscreen_timeout_ms = (uint64_t)(value < 0 ? 0 : value);
+    if (value < 0) value = 0;
+    else if (value > (int64_t)CG_MAX_TIMEOUT_MS) value = (int64_t)CG_MAX_TIMEOUT_MS;
+    out->auto_splashscreen_timeout_ms = (uint64_t)value;
     value = cg_policy_normalized_period_check_delay_seconds(cg_plugin_object_i64(object, "periodCheckDelay", 0));
     out->period_check_delay_s = (uint64_t)(value < 0 ? 0 : value);
     out->allow_modify_url = cg_plugin_object_bool(object, "allowModifyUrl", false);
@@ -131,7 +135,7 @@ void cg_plugin_config_from_json(const cj *config, const cj *native, cg_strs *war
     out->reload_waits_for_app_ready = cj_get_bool(native, "reloadWaitsForAppReady", false);
     uint64_t min_timeout;
     out->pending_bundle_min_timeout_ms = cj_as_u64(cj_get(native, "pendingBundleMinAppReadyTimeoutMs"), &min_timeout)
-                                             ? min_timeout
+                                             ? cg_config_clamp_timeout_ms(min_timeout)
                                              : 0;
     out->track_unclean_exits = cj_get_bool(native, "trackUncleanExits", false);
 }

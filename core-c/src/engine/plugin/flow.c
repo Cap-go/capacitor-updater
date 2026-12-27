@@ -139,12 +139,7 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
            url_setting(engine, &config, object, CG_KEY_CHANNEL_URL, "channelUrl", CG_DEFAULT_CHANNEL_URL));
     cj_set(runtime, "publicKey", cj_str_own(text_or_empty(object, "publicKey")));
     int64_t response_timeout = cg_plugin_object_i64(object, "responseTimeout", 20);
-    uint64_t timeout_ms = 20000;
-    if (response_timeout > 0) {
-        uint64_t seconds = (uint64_t)response_timeout;
-        timeout_ms = seconds > UINT64_MAX / 1000 ? UINT64_MAX : seconds * 1000;
-    }
-    cj_set(runtime, "timeoutMs", cj_u64(timeout_ms));
+    cj_set(runtime, "timeoutMs", cj_u64(cg_config_response_timeout_to_ms(response_timeout)));
     cj_set(runtime, "allowHttpsToHttpRedirect",
            cj_bool(cg_plugin_object_bool(object, "allowHttpsToHttpRedirect", false)));
     cj_set(runtime, "httpsOnly", cj_bool(config.https_only));
@@ -450,51 +445,62 @@ void cg_flow_app_terminated(cg_engine *engine) {
     cg_stats_persist_stats(engine, true);
 }
 
-void cg_flow_install_next(cg_engine *engine) {
-    cg_lock(&engine->plugin.install_lock);
-    if (cg_plugin_block_for_preview(engine)) {
-        cg_unlock(&engine->plugin.install_lock);
-        return;
-    }
+static bool install_next_locked(cg_engine *engine) {
+    if (cg_plugin_block_for_preview(engine)) return false;
     if (cg_delay_has_delay_conditions(engine)) {
         cg_info(&engine->host, "Update delayed until delay conditions met");
-        cg_unlock(&engine->plugin.install_lock);
-        return;
+        return false;
     }
     cg_bundle_info current, next;
     current_bundle(engine, &current);
     if (!cg_store_next_bundle(engine, &next)) {
         cg_bundle_info_clear(&current);
-        cg_unlock(&engine->plugin.install_lock);
-        return;
+        return false;
     }
     if (cg_bundle_info_is_error(&next) || strcmp(next.id, current.id) == 0) {
         cg_bundle_info_clear(&next);
         cg_bundle_info_clear(&current);
-        cg_unlock(&engine->plugin.install_lock);
-        return;
+        return false;
     }
     cg_debug(&engine->host, "Next bundle is: %s", cg_bundle_info_version_name(&next));
     bool guarded = !cg_bundle_info_is_builtin(&next);
     if (guarded) cg_crash_guard_begin_native_step(engine, CG_STEP_SET, cg_crash_guard_step_version(&next), next.id);
+    bool installed = false;
     if (cg_store_set_bundle(engine, next.id) && cg_ready_reload_app(engine)) {
         cg_info(&engine->host, "Updated to bundle: %s", cg_bundle_info_version_name(&next));
         cg_plugin_emit_set_event(engine, &next);
-        cg_store_set_next_bundle(engine, NULL);
+        cg_lock(&engine->plugin.next_bundle_lock);
+        cg_bundle_info queued;
+        if (cg_store_next_bundle(engine, &queued)) {
+            if (strcmp(queued.id, next.id) == 0) cg_store_set_next_bundle(engine, NULL);
+            cg_bundle_info_clear(&queued);
+        }
+        cg_unlock(&engine->plugin.next_bundle_lock);
+        installed = true;
     } else {
         cg_error_log(&engine->host, "Update to bundle: %s Failed!", cg_bundle_info_version_name(&next));
     }
     if (guarded) cg_crash_guard_end_native_step(engine, cg_crash_guard_step_version(&next));
     cg_bundle_info_clear(&next);
     cg_bundle_info_clear(&current);
+    return installed;
+}
+
+void cg_flow_install_next(cg_engine *engine) {
+    cg_lock(&engine->plugin.install_lock);
+    (void)install_next_locked(engine);
     cg_unlock(&engine->plugin.install_lock);
 }
 
-static void install_if_already_backgrounded(cg_engine *engine) {
+static bool install_if_already_backgrounded(cg_engine *engine) {
+    cg_lock(&engine->plugin.install_lock);
     bool in_background = cg_plugin_lock_state(engine)->in_background;
     cg_plugin_unlock_state(engine);
+    bool installed = false;
     if (in_background && !cg_delay_has_delay_conditions(engine) && !cg_plugin_is_preview_state_active(engine))
-        cg_flow_install_next(engine);
+        installed = install_next_locked(engine);
+    cg_unlock(&engine->plugin.install_lock);
+    return installed;
 }
 
 /* ---------------------------------------------------------------- direct update decisions */
@@ -1022,6 +1028,35 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
     bool is_queued_next = has_existing && has_queued_next && strcmp(existing.id, queued_next.id) == 0;
     if (has_queued_next) cg_bundle_info_clear(&queued_next);
     bool existing_interrupted = has_existing && cg_store_is_interrupted_bundle(engine, existing.id);
+    if (!existing_reusable && cg_download_is_downloading(engine, latest_version) &&
+        !cg_scheduled_has_pending_job_for_version(engine, latest_version)) {
+        cg_info(host, "Download of %s is already running in-process, waiting for it", latest_version);
+        (void)cg_download_wait_for_in_process_version(engine, latest_version, CG_DOWNLOAD_STUCK_TIMEOUT_MS);
+        if (cg_plugin_block_for_preview(engine)) {
+            clear_update_cycle(engine);
+            goto done;
+        }
+        cg_bundle_info_clear(&current);
+        current_bundle(engine, &current);
+        cg_bundle_info refreshed;
+        bool has_refreshed = cg_store_get_bundle_info_by_name(engine, latest_version, &refreshed);
+        if (!has_refreshed)
+            has_refreshed = cg_store_find_registry_bundle_by_version_name(engine, latest_version, &refreshed);
+        bool refreshed_reusable = has_refreshed && cg_store_bundle_exists(engine, refreshed.id) &&
+                                  is_reusable(&refreshed) &&
+                                  !cg_store_is_integrity_blocked_version(engine, latest_version) &&
+                                  require_session_key_quiet(engine, session_key);
+        if (refreshed_reusable) {
+            cg_info(host, "Latest bundle %s was downloaded by an active in-process download", refreshed.id);
+            install_downloaded(engine, &refreshed, &current, latest_version, planned, cycle_queue_gen);
+        } else {
+            cg_cycle_end end = cg_flow_cycle_end("Active download did not produce a reusable bundle", latest_version,
+                                                 &current, false, planned);
+            cg_flow_end_update_cycle(engine, &end);
+        }
+        if (has_refreshed) cg_bundle_info_clear(&refreshed);
+        goto done;
+    }
     cg_bundle_info next;
     if (existing_reusable && require_session_key_quiet(engine, session_key)) {
         cg_info(host, "Latest bundle already exists and download is NOT required. %s", message_update);
@@ -1168,6 +1203,17 @@ static void update_to_builtin(cg_engine *engine, const cg_bundle_info *current, 
     cg_host *host = &engine->host;
     cg_info(host, "Latest version is builtin");
     if (direct_update_allowed_now(engine, planned)) {
+        if (cg_delay_has_delay_conditions(engine)) {
+            cg_info(host, "Update delayed until delay conditions met");
+            cg_bundle_info builtin;
+            cg_store_get_bundle_info(engine, CG_BUNDLE_ID_BUILTIN, &builtin);
+            (void)queue_next_preserving_app(engine, &builtin, cycle_queue_gen);
+            cg_bundle_info_clear(&builtin);
+            cg_cycle_end end = cg_flow_cycle_end("Update delayed until delay conditions met", CG_BUNDLE_ID_BUILTIN,
+                                                 current, false, planned);
+            cg_flow_end_update_cycle(engine, &end);
+            return;
+        }
         cg_info(host, "Direct update to builtin version");
         cg_ready_perform_reset(engine, false, false, false);
         cg_bundle_info after;
@@ -1185,10 +1231,15 @@ static void update_to_builtin(cg_engine *engine, const cg_bundle_info *current, 
         cg_bundle_info_clear(&builtin);
         if (outcome == QN_QUEUED) {
             cg_info(host, "Setting next bundle to builtin");
-            cg_cycle_end end = cg_flow_cycle_end("Next update will be to builtin version", CG_BUNDLE_ID_BUILTIN,
-                                                 current, false, planned);
+            bool installed_now = install_if_already_backgrounded(engine);
+            cg_bundle_info live;
+            if (installed_now) current_bundle(engine, &live);
+            else cg_bundle_info_copy(&live, current);
+            cg_cycle_end end =
+                cg_flow_cycle_end(installed_now ? "Updated to builtin version" : "Next update will be to builtin version",
+                                  CG_BUNDLE_ID_BUILTIN, &live, false, planned);
             cg_flow_end_update_cycle(engine, &end);
-            install_if_already_backgrounded(engine);
+            cg_bundle_info_clear(&live);
         } else if (outcome == QN_PRESERVED_APP_QUEUE) {
             cg_cycle_end end = cg_flow_cycle_end("update downloaded, preserving app next bundle", CG_BUNDLE_ID_BUILTIN,
                                                  current, false, planned);
@@ -1267,10 +1318,15 @@ static void install_downloaded(cg_engine *engine, const cg_bundle_info *next, co
         queue_next_outcome outcome = queue_next_preserving_app(engine, next, cycle_queue_gen);
         if (outcome == QN_QUEUED) {
             cg_plugin_emit_bundle_event(engine, "updateAvailable", next);
-            cg_cycle_end end = cg_flow_cycle_end("update downloaded, will install next background", latest_version,
-                                                 current, false, planned);
+            bool installed_now = install_if_already_backgrounded(engine);
+            cg_bundle_info live;
+            if (installed_now) current_bundle(engine, &live);
+            else cg_bundle_info_copy(&live, current);
+            cg_cycle_end end = cg_flow_cycle_end(
+                installed_now ? "update installed" : "update downloaded, will install next background", latest_version,
+                &live, false, planned);
             cg_flow_end_update_cycle(engine, &end);
-            install_if_already_backgrounded(engine);
+            cg_bundle_info_clear(&live);
         } else if (outcome == QN_PRESERVED_APP_QUEUE) {
             cg_plugin_emit_bundle_event(engine, "updateAvailable", next);
             cg_cycle_end end = cg_flow_cycle_end("update downloaded, preserving app next bundle", latest_version,
@@ -1413,12 +1469,7 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
     cj_set(runtime, "allowHttpsToHttpRedirect",
            cj_bool(cg_plugin_object_bool(object, "allowHttpsToHttpRedirect", false)));
     int64_t response_timeout = cg_plugin_object_i64(object, "responseTimeout", 20);
-    uint64_t timeout_ms = 20000;
-    if (response_timeout > 0) {
-        uint64_t seconds = (uint64_t)response_timeout;
-        timeout_ms = seconds > UINT64_MAX / 1000 ? UINT64_MAX : seconds * 1000;
-    }
-    cj_set(runtime, "timeoutMs", cj_u64(timeout_ms));
+    cj_set(runtime, "timeoutMs", cj_u64(cg_config_response_timeout_to_ms(response_timeout)));
     char *version_build = CG_CONFIG_DUP(engine, version_build);
     if (*plugin_cfg.native_version && !*version_build) cj_set(runtime, "versionBuild", cj_str(plugin_cfg.native_version));
     free(version_build);

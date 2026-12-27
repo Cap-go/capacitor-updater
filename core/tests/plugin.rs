@@ -1253,6 +1253,290 @@ fn download_completing_while_backgrounded_installs_without_second_background() {
     }
     assert_eq!(t.host.events_named("set")[0]["bundle"]["version"], "2.0.0");
     assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "2.0.0");
+    // R2: applyBundle must run before the "Finish Download Tasks" background task ends.
+    let hooks = t.host.hooks.lock().unwrap();
+    let apply_idx = hooks
+        .iter()
+        .position(|(name, _)| name == "applyBundle")
+        .expect("applyBundle hook missing");
+    let end_task_idx = hooks
+        .iter()
+        .position(|(name, payload)| {
+            name == "backgroundTask" && payload["name"] == "Finish Download Tasks" && payload["action"] == "end"
+        })
+        .expect("Finish Download Tasks end hook missing");
+    assert!(
+        apply_idx < end_task_idx,
+        "applyBundle ({apply_idx}) must run before Finish Download Tasks ends ({end_task_idx})"
+    );
+}
+
+#[test]
+fn explicit_next_during_reload_is_preserved_on_success_and_failure() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Weak;
+
+    struct ReloadNextHost {
+        inner: MemoryHost,
+        engine: Mutex<Option<Weak<AbiEngine>>>,
+        apply_ok: AtomicBool,
+        fire_next: AtomicBool,
+    }
+
+    impl Host for ReloadNextHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "cleartextPermitted" {
+                return Some(json!({ "permitted": true }));
+            }
+            if name == "applyBundle" {
+                if self.fire_next.swap(false, Ordering::SeqCst) {
+                    if let Some(engine) = self.engine.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+                        let _ = engine.call(
+                            "pluginMethod",
+                            &json!({ "name": "next", "args": { "id": "chosen0002" } }),
+                        );
+                    }
+                }
+                return Some(json!({ "ok": self.apply_ok.load(Ordering::SeqCst), "guard": false }));
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    // 1. reload() success and failure preserve explicit next() called during reload.
+    for ok in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(ReloadNextHost {
+            inner: MemoryHost::default(),
+            engine: Mutex::new(None),
+            apply_ok: AtomicBool::new(ok),
+            fire_next: AtomicBool::new(false),
+        });
+        let engine = AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "9.1.9",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "16",
+                "deviceId": "device-r3",
+                "builtinServerPath": "",
+                "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                "storageRoot": dir.path().to_string_lossy(),
+                "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": { "autoUpdate": false, "httpsOnly": false, "statsUrl": "" },
+                    "native": {
+                        "versionName": "1.0.0",
+                        "versionCode": "10",
+                        "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                    },
+                }),
+            )
+            .unwrap();
+        engine.wait_for_cleanup_for_tests();
+        for (id, ver) in [("queued0001", "1.5.0"), ("chosen0002", "1.6.0")] {
+            let bdir = dir.path().join("versions").join(id);
+            std::fs::create_dir_all(&bdir).unwrap();
+            std::fs::write(bdir.join("index.html"), b"<html>ok</html>").unwrap();
+            engine
+                .call(
+                    "bundleSave",
+                    &json!({
+                        "id": id,
+                        "bundle": {
+                            "id": id,
+                            "version": ver,
+                            "downloaded": "2026-01-01T00:00:00.000Z",
+                            "checksum": "",
+                            "status": "pending",
+                        }
+                    }),
+                )
+                .unwrap();
+        }
+        engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "next", "args": { "id": "queued0001" } }),
+            )
+            .unwrap();
+        host.fire_next.store(true, Ordering::SeqCst);
+        let res = engine
+            .call("pluginMethod", &json!({ "name": "reload", "args": {} }))
+            .unwrap();
+        assert_eq!(res.get("resolve").is_some(), ok, "reload ok={ok}: {res}");
+        assert_eq!(
+            engine.call("bundleNext", &json!({})).unwrap()["id"],
+            "chosen0002",
+            "reload ok={ok}"
+        );
+    }
+
+    // 2. Direct update (apply_downloaded_bundle) success and failure preserve explicit next() called during reload.
+    for ok in [true, false] {
+        let bundle = web_bundle("direct-r3");
+        let checksum = sha256(&bundle);
+        let url_holder = Arc::new(Mutex::new(String::new()));
+        let url_holder_clone = url_holder.clone();
+        let checksum_clone = checksum.clone();
+        let served = bundle.clone();
+        let server = FakeServer::start(move |req| match req.url.as_str() {
+            "/updates" => FakeServer::json(
+                200,
+                json!({
+                    "version": "2.0.0",
+                    "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                    "checksum": checksum_clone,
+                }),
+            ),
+            "/b.zip" => (200, vec![], served.clone()),
+            _ => (404, vec![], vec![]),
+        });
+        *url_holder.lock().unwrap() = server.url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(ReloadNextHost {
+            inner: MemoryHost::default(),
+            engine: Mutex::new(None),
+            apply_ok: AtomicBool::new(ok),
+            fire_next: AtomicBool::new(false),
+        });
+        let engine = AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "9.1.9",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "16",
+                "deviceId": "device-r3-direct",
+                "builtinServerPath": "",
+                "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                "storageRoot": dir.path().to_string_lossy(),
+                "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "autoUpdate": "always",
+                        "httpsOnly": false,
+                        "appReadyTimeout": 1000,
+                        "updateUrl": format!("{}/updates", server.url),
+                        "statsUrl": "",
+                    },
+                    "native": {
+                        "versionName": "1.0.0",
+                        "versionCode": "10",
+                        "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                    },
+                }),
+            )
+            .unwrap();
+        engine.wait_for_cleanup_for_tests();
+        let bdir = dir.path().join("versions").join("chosen0002");
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("index.html"), b"<html>ok</html>").unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": "chosen0002",
+                    "bundle": {
+                        "id": "chosen0002",
+                        "version": "1.6.0",
+                        "downloaded": "2026-01-01T00:00:00.000Z",
+                        "checksum": "",
+                        "status": "pending",
+                    }
+                }),
+            )
+            .unwrap();
+        engine
+            .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+            .unwrap();
+        host.fire_next.store(true, Ordering::SeqCst);
+        engine.call("appForeground", &json!({})).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut notified_after_reload = false;
+        while host.inner.events_named("appReady").is_empty() {
+            if ok && !notified_after_reload && !host.inner.events_named("appReloaded").is_empty() {
+                engine
+                    .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+                    .unwrap();
+                notified_after_reload = true;
+            }
+            assert!(Instant::now() < deadline, "direct update ok={ok} did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !host.fire_next.load(Ordering::SeqCst),
+            "direct update ok={ok} did not invoke applyBundle"
+        );
+        let expected_version = if ok { "2.0.0" } else { "1.0.0" };
+        assert_eq!(
+            engine.call("bundleCurrent", &json!({})).unwrap()["bundle"]["version"],
+            expected_version,
+            "direct update ok={ok}"
+        );
+        assert_eq!(
+            engine.call("bundleNext", &json!({})).unwrap()["id"],
+            "chosen0002",
+            "direct update ok={ok}"
+        );
+    }
+}
+
+#[test]
+fn direct_update_to_builtin_honors_delay_conditions() {
+    let p = Plugin::load(json!({ "autoUpdate": "always" }));
+    p.use_bundle("ota0000001", "2.0.0");
+    *p.backend.latest.lock().unwrap() = json!({ "version": "builtin" });
+    p.resolve("setMultiDelay", json!({ "delayConditions": [{ "kind": "kill" }] }));
+    p.foreground();
+    let ready = p.wait_for_event("appReady", 1);
+    assert_eq!(ready[0]["status"], "Update delayed until delay conditions met");
+    assert_eq!(ready[0]["bundle"]["id"], "ota0000001", "{ready:?}");
+    assert_eq!(p.current()["id"], "ota0000001");
+    assert_eq!(p.resolve("getNextBundle", json!({}))["id"], "builtin");
+
+    // Killing clears the kill delay, then backgrounding switches to builtin.
+    p.t.call("appTerminate", json!({}));
+    assert!(p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").is_none());
+    p.background();
+    assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["id"], "builtin");
+    assert_eq!(p.current()["id"], "builtin");
 }
 
 #[test]

@@ -59,8 +59,6 @@ struct cg_engine {
 
     /* stats.h */
     cg_stats_state stats;
-    /* Serializes cg_store_delete_bundle, finish_install, fail_download, and reset_epoch. */
-    cg_mutex delete_lock;
     /* Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving. */
     atomic_uint_fast64_t reset_epoch;
     /* Serializes version-floor rejection latching and incomplete-retry accounting. */
@@ -118,6 +116,17 @@ void cg_engine_config_abort(cg_engine *engine, cg_engine_config *config);
 /* Engine::configure: applies runtime settings (endpoints, ids, public key, preview session,
  * timeout), all or nothing; then updates the HTTP client (user agent, timeout, redirects). */
 bool cg_engine_configure(cg_engine *engine, const cj *value, cg_error *err);
+
+/* Effective storage root shared by engines operating on the same storage directory
+ * (`storage_root` when non-empty, else `bundle_root`). malloc'd, never NULL. */
+char *cg_engine_effective_storage_root(cg_engine *engine);
+
+/* Process-wide per-storage-root lock serializing delete, reset, finish_install, fail_download,
+ * and startup reconciliation across engines sharing the same storage root.
+ * Strict lock order: storage_lock -> in_process_lock. */
+typedef struct cg_storage_lock cg_storage_lock;
+cg_storage_lock *cg_engine_storage_lock(cg_engine *engine);
+void cg_engine_storage_unlock(cg_storage_lock *lock);
 
 /* User agent of the engine's HTTP client (malloc'd). */
 char *cg_engine_user_agent(cg_engine *engine);

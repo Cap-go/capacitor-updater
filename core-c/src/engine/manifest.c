@@ -698,11 +698,7 @@ bool cg_manifest_download_manifest(cg_engine *engine, const cg_download_request 
     cg_download_request copy = *request;
     cj *empty = copy.manifest ? NULL : cj_arr();
     if (empty) copy.manifest = empty;
-    cg_bundle_info record;
-    cg_download_start_record(engine, &copy, &record);
-    cg_download_progress(engine, record.id, 0);
-    bool ok = cg_download_run_download(engine, &copy, &record, out, err);
-    cg_bundle_info_clear(&record);
+    bool ok = cg_download_start_and_run_download(engine, &copy, out, err);
     cj_free(empty);
     return ok;
 }

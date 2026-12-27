@@ -102,7 +102,6 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     cg_mutex_init(&engine->config_write);
     engine->config = config;
     cg_stats_state_init(&engine->stats);
-    cg_mutex_init(&engine->delete_lock);
     atomic_init(&engine->reset_epoch, 0);
     cg_mutex_init(&engine->floor_lock);
     cg_mutex_init(&engine->retry_lock);
@@ -122,7 +121,6 @@ static void engine_drop(cg_engine *engine) {
     free(engine->last_version_floor_rejection);
     engine->last_version_floor_rejection = NULL;
     cg_mutex_destroy(&engine->floor_lock);
-    cg_mutex_destroy(&engine->delete_lock);
     cg_stats_state_destroy(&engine->stats);
     cg_config_release(engine->config);
     engine->config = NULL;
@@ -250,6 +248,66 @@ bool cg_engine_configure(cg_engine *engine, const cj *value, cg_error *err) {
 }
 
 char *cg_engine_user_agent(cg_engine *engine) { return cg_http_get_user_agent(engine->http); }
+
+/* ---------------------------------------------------------------- process-wide storage lock */
+
+struct cg_storage_lock {
+    char *root;
+    cg_mutex mutex;
+    size_t refs;
+    struct cg_storage_lock *next;
+};
+
+static cg_mutex storage_locks_table_lock = CG_MUTEX_INIT;
+static cg_storage_lock *storage_locks_head;
+
+char *cg_engine_effective_storage_root(cg_engine *engine) {
+    cg_engine_config *config = cg_engine_config_snapshot(engine);
+    char *root = *config->storage_root ? cg_strdup(config->storage_root) : cg_strdup(config->bundle_root);
+    cg_config_release(config);
+    return root;
+}
+
+cg_storage_lock *cg_engine_storage_lock(cg_engine *engine) {
+    char *root = cg_engine_effective_storage_root(engine);
+    cg_lock(&storage_locks_table_lock);
+    cg_storage_lock *entry = storage_locks_head;
+    while (entry && strcmp(entry->root, root) != 0) entry = entry->next;
+    if (entry) {
+        free(root);
+        entry->refs++;
+    } else {
+        entry = cg_calloc(1, sizeof(cg_storage_lock));
+        entry->root = root;
+        cg_mutex_init(&entry->mutex);
+        entry->refs = 1;
+        entry->next = storage_locks_head;
+        storage_locks_head = entry;
+    }
+    cg_unlock(&storage_locks_table_lock);
+    cg_lock(&entry->mutex);
+    return entry;
+}
+
+void cg_engine_storage_unlock(cg_storage_lock *lock) {
+    if (!lock) return;
+    cg_unlock(&lock->mutex);
+    bool destroy = false;
+    cg_lock(&storage_locks_table_lock);
+    lock->refs--;
+    if (lock->refs == 0) {
+        cg_storage_lock **slot = &storage_locks_head;
+        while (*slot && *slot != lock) slot = &(*slot)->next;
+        if (*slot == lock) *slot = lock->next;
+        destroy = true;
+    }
+    cg_unlock(&storage_locks_table_lock);
+    if (destroy) {
+        cg_mutex_destroy(&lock->mutex);
+        free(lock->root);
+        free(lock);
+    }
+}
 
 /* ---------------------------------------------------------------- threads */
 

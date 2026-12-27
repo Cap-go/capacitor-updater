@@ -120,7 +120,8 @@ void cg_store_reconcile_interrupted_downloads(cg_engine *engine);
 
 /* ---- delete */
 void cg_store_enqueue_pending_delete(cg_engine *engine, const char *id);
-/* Deletes a bundle folder under engine->delete_lock (held across host callbacks, as Rust). */
+/* Deletes a bundle folder under the process-wide per-storage-root lock (dropped across
+ * cancellation hooks/waits). */
 bool cg_store_delete_bundle(cg_engine *engine, const char *id, bool remove_info, bool cancel_active_download);
 /* Resumes deletes interrupted by a kill, one by one (75 ms apart). */
 void cg_store_drain_pending_deletes(cg_engine *engine);

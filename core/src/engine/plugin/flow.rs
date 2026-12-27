@@ -127,11 +127,7 @@ impl Engine {
         let response_timeout = super::object_i64(&object, "responseTimeout", 20);
         runtime.insert(
             "timeoutMs".into(),
-            json!(if response_timeout > 0 {
-                (response_timeout as u64).saturating_mul(1000)
-            } else {
-                20_000
-            }),
+            json!(crate::engine::config::response_timeout_to_ms(response_timeout)),
         );
         runtime.insert(
             "allowHttpsToHttpRedirect".into(),
@@ -413,19 +409,23 @@ impl Engine {
     /// Installs the bundle queued with `next` / `setNext` (at background or after completion while backgrounded).
     pub(crate) fn install_next(&self) {
         let _install_guard = self.plugin.install_lock.lock_or_recover();
+        let _ = self.install_next_locked();
+    }
+
+    fn install_next_locked(&self) -> bool {
         if self.block_for_preview() {
-            return;
+            return false;
         }
         if self.has_delay_conditions() {
             self.host.info("Update delayed until delay conditions met");
-            return;
+            return false;
         }
         let current = self.current_bundle();
         let Some(next) = self.next_bundle() else {
-            return;
+            return false;
         };
         if next.is_error() || next.id() == current.id() {
-            return;
+            return false;
         }
         self.host.debug(format!("Next bundle is: {}", next.version_name()));
         let _step = (!next.is_builtin()).then(|| {
@@ -438,17 +438,25 @@ impl Engine {
         if self.set_bundle(next.id()) && self.reload_app() {
             self.host.info(format!("Updated to bundle: {}", next.version_name()));
             self.emit_set_event(&next);
-            self.set_next_bundle(None);
+            let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+            if self.next_bundle().is_some_and(|queued| queued.id() == next.id()) {
+                self.set_next_bundle(None);
+            }
+            true
         } else {
             self.host
                 .error(format!("Update to bundle: {} Failed!", next.version_name()));
+            false
         }
     }
 
-    fn install_if_already_backgrounded(&self) {
-        if self.plugin_state().in_background && !self.has_delay_conditions() && !self.is_preview_state_active() {
-            self.install_next();
+    fn install_if_already_backgrounded(&self) -> bool {
+        let _install_guard = self.plugin.install_lock.lock_or_recover();
+        let in_background = self.plugin_state().in_background;
+        if !in_background || self.has_delay_conditions() || self.is_preview_state_active() {
+            return false;
         }
+        self.install_next_locked()
     }
 
     // ---- direct update decisions -------------------------------------------------------------
@@ -671,17 +679,30 @@ impl Engine {
                 continue;
             }
             let version = info.version_name().to_string();
-            if self.is_bundle_downloading(info.id()) || self.is_downloading(&version) {
-                continue;
-            }
-            self.host
-                .warn(format!("Reconciling interrupted download bundle: {}", info.id()));
-            self.mark_interrupted_download_bundle(info.id());
-            self.save_bundle_info(info.id(), Some(&info.with_status(crate::bundle::BundleStatus::Error)));
-            let reported_key = format!("{}{}", keys::INCOMPLETE_FAIL_REPORTED_PREFIX, info.id());
-            if !self.kv_flag(&reported_key).unwrap_or(false) {
+            let should_report = {
+                let storage_lock = self.storage_lock();
+                let _guard = storage_lock.lock_or_recover();
+                if self.is_bundle_downloading(info.id()) || self.is_downloading(&version) {
+                    continue;
+                }
+                let fresh = self.get_bundle_info(Some(info.id()));
+                if !fresh.is_downloading() {
+                    continue;
+                }
+                self.host
+                    .warn(format!("Reconciling interrupted download bundle: {}", info.id()));
+                self.mark_interrupted_download_bundle(info.id());
+                self.save_bundle_info(info.id(), Some(&fresh.with_status(crate::bundle::BundleStatus::Error)));
+                let reported_key = format!("{}{}", keys::INCOMPLETE_FAIL_REPORTED_PREFIX, info.id());
+                if !self.kv_flag(&reported_key).unwrap_or(false) {
+                    self.kv_write_flag(&reported_key, true);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_report {
                 self.send_stats("download_fail", Some(&version), None, None);
-                self.kv_write_flag(&reported_key, true);
             }
         }
     }
@@ -980,6 +1001,43 @@ impl Engine {
         let interrupted = existing
             .as_ref()
             .is_some_and(|b| self.is_interrupted_download_bundle(b.id()));
+        if reusable.is_none()
+            && self.is_downloading(&latest_version)
+            && !self.has_pending_job_for_version(&latest_version)
+        {
+            self.host.info(format!(
+                "Download of {latest_version} is already running in-process, waiting for it"
+            ));
+            self.wait_for_in_process_version_download(&latest_version, super::DOWNLOAD_STUCK_TIMEOUT);
+            if self.block_for_preview() {
+                self.clear_update_cycle();
+                return;
+            }
+            let current = self.current_bundle();
+            let refreshed = self
+                .get_bundle_info_by_name(&latest_version)
+                .or_else(|| self.find_registry_bundle_by_version_name(&latest_version));
+            let finished = refreshed.as_ref().filter(is_reusable).filter(|_| {
+                !self.is_integrity_blocked_version(&latest_version) && self.require_session_key_quiet(&session_key)
+            });
+            if let Some(bundle) = finished {
+                self.host.info(format!(
+                    "Latest bundle {} was downloaded by an active in-process download",
+                    bundle.id()
+                ));
+                self.install_downloaded(bundle, &current, &latest_version, planned, cycle_queue_gen);
+            } else {
+                let end = CycleEnd::new(
+                    "Active download did not produce a reusable bundle",
+                    &latest_version,
+                    &current,
+                    false,
+                    planned,
+                );
+                self.end_update_cycle(end);
+            }
+            return;
+        }
         let next = match (reusable, &existing) {
             (Some(bundle), _) if self.require_session_key_quiet(&session_key) => {
                 self.host.info(format!(
@@ -1178,6 +1236,20 @@ impl Engine {
     fn update_to_builtin(&self, current: &BundleInfo, planned: bool, cycle_queue_gen: u64) {
         self.host.info("Latest version is builtin");
         if self.direct_update_allowed_now(planned) {
+            if self.has_delay_conditions() {
+                self.host.info("Update delayed until delay conditions met");
+                let builtin = self.get_bundle_info(Some(ID_BUILTIN));
+                let _ = self.queue_next_preserving_app(&builtin, cycle_queue_gen);
+                let end = CycleEnd::new(
+                    "Update delayed until delay conditions met",
+                    ID_BUILTIN,
+                    current,
+                    false,
+                    planned,
+                );
+                self.end_update_cycle(end);
+                return;
+            }
             self.host.info("Direct update to builtin version");
             self.perform_reset(false, false, false);
             let after = self.current_bundle();
@@ -1192,15 +1264,14 @@ impl Engine {
             match self.queue_next_preserving_app(&builtin, cycle_queue_gen) {
                 QueueNextOutcome::Queued => {
                     self.host.info("Setting next bundle to builtin");
-                    let end = CycleEnd::new(
-                        "Next update will be to builtin version",
-                        ID_BUILTIN,
-                        current,
-                        false,
-                        planned,
-                    );
+                    let installed_now = self.install_if_already_backgrounded();
+                    let (message, live) = if installed_now {
+                        ("Updated to builtin version", self.current_bundle())
+                    } else {
+                        ("Next update will be to builtin version", current.clone())
+                    };
+                    let end = CycleEnd::new(message, ID_BUILTIN, &live, false, planned);
                     self.end_update_cycle(end);
-                    self.install_if_already_backgrounded();
                 }
                 QueueNextOutcome::PreservedAppQueue => {
                     let end = CycleEnd::new(
@@ -1324,15 +1395,14 @@ impl Engine {
             match self.queue_next_preserving_app(next, cycle_queue_gen) {
                 QueueNextOutcome::Queued => {
                     self.emit_bundle_event("updateAvailable", next);
-                    let end = CycleEnd::new(
-                        "update downloaded, will install next background",
-                        latest_version,
-                        current,
-                        false,
-                        planned,
-                    );
+                    let installed_now = self.install_if_already_backgrounded();
+                    let (message, live) = if installed_now {
+                        ("update installed", self.current_bundle())
+                    } else {
+                        ("update downloaded, will install next background", current.clone())
+                    };
+                    let end = CycleEnd::new(message, latest_version, &live, false, planned);
                     self.end_update_cycle(end);
-                    self.install_if_already_backgrounded();
                 }
                 QueueNextOutcome::PreservedAppQueue => {
                     self.emit_bundle_event("updateAvailable", next);
@@ -1498,11 +1568,7 @@ impl Engine {
         let response_timeout = super::object_i64(&object, "responseTimeout", 20);
         runtime.insert(
             "timeoutMs".into(),
-            json!(if response_timeout > 0 {
-                (response_timeout as u64).saturating_mul(1000)
-            } else {
-                20_000
-            }),
+            json!(crate::engine::config::response_timeout_to_ms(response_timeout)),
         );
         if !plugin_cfg.native_version.is_empty() && self.config().version_build.is_empty() {
             runtime.insert("versionBuild".into(), json!(plugin_cfg.native_version));

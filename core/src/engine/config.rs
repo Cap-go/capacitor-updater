@@ -7,6 +7,22 @@ use serde_json::{Map, Value};
 
 use crate::error::{CoreError, CoreResult};
 
+pub const DEFAULT_TIMEOUT_MS: u64 = 20_000;
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+pub const MAX_RESPONSE_TIMEOUT_S: u64 = 600;
+
+pub fn clamp_timeout_ms(timeout_ms: u64) -> u64 {
+    timeout_ms.min(MAX_TIMEOUT_MS)
+}
+
+pub fn response_timeout_to_ms(response_timeout_s: i64) -> u64 {
+    if response_timeout_s > 0 {
+        (response_timeout_s as u64).min(MAX_RESPONSE_TIMEOUT_S) * 1000
+    } else {
+        DEFAULT_TIMEOUT_MS
+    }
+}
+
 /// Storage keys. Defaults are the keys every plugin version has used, so
 /// existing installs keep their state.
 #[derive(Debug, Clone)]
@@ -102,7 +118,12 @@ impl EngineConfig {
         let path = |key: &str| PathBuf::from(text(object, key));
         let mut config = Self {
             platform: text(object, "platform"),
-            timeout_ms: object.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000),
+            timeout_ms: clamp_timeout_ms(
+                object
+                    .get("timeoutMs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_TIMEOUT_MS),
+            ),
             is_prod: flag(object, "isProd", true),
             https_only: true,
             builtin_minimum: true,
@@ -192,7 +213,7 @@ impl EngineConfig {
             self.encryption_compiled = value;
         }
         if let Some(value) = object.get("timeoutMs").and_then(Value::as_u64) {
-            self.timeout_ms = value;
+            self.timeout_ms = clamp_timeout_ms(value);
         }
         if let Some(public_key) = object.get("publicKey") {
             let public_key = public_key.as_str().unwrap_or_default();
@@ -214,5 +235,36 @@ impl EngineConfig {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn timeout_values_clamp_to_ten_minutes() {
+        assert_eq!(clamp_timeout_ms(900_000), MAX_TIMEOUT_MS);
+        assert_eq!(clamp_timeout_ms(600_000), MAX_TIMEOUT_MS);
+        assert_eq!(clamp_timeout_ms(45_000), 45_000);
+        assert_eq!(response_timeout_to_ms(900), MAX_TIMEOUT_MS);
+        assert_eq!(response_timeout_to_ms(600), MAX_TIMEOUT_MS);
+        assert_eq!(response_timeout_to_ms(30), 30_000);
+        assert_eq!(response_timeout_to_ms(0), DEFAULT_TIMEOUT_MS);
+        assert_eq!(response_timeout_to_ms(-5), DEFAULT_TIMEOUT_MS);
+
+        let mut cfg = EngineConfig::from_json(&json!({
+            "bundleRoot": "/tmp/bundles",
+            "timeoutMs": 900_000,
+        }))
+        .unwrap();
+        assert_eq!(cfg.timeout_ms, MAX_TIMEOUT_MS);
+
+        cfg.apply(&json!({ "timeoutMs": 120_000 })).unwrap();
+        assert_eq!(cfg.timeout_ms, 120_000);
+
+        cfg.apply(&json!({ "timeoutMs": 900_000 })).unwrap();
+        assert_eq!(cfg.timeout_ms, MAX_TIMEOUT_MS);
     }
 }

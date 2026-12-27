@@ -162,6 +162,7 @@ bool cg_download_is_downloading(cg_engine *engine, const char *version);
 bool cg_download_is_bundle_downloading(cg_engine *engine, const char *id);
 bool cg_download_has_active_in_process(cg_engine *engine);
 bool cg_download_has_other_in_process_for_version(cg_engine *engine, const char *version, const char *exclude_id);
+bool cg_download_wait_for_in_process_version(cg_engine *engine, const char *version, int64_t timeout_ms);
 bool cg_download_wait_for_in_process_bundle(cg_engine *engine, const char *id, int64_t timeout_ms);
 /* Refuses unencrypted delivery when a public key is configured (session_key_required). */
 bool cg_download_require_encryption_compiled(cg_engine *engine, cg_error *err);
@@ -169,8 +170,6 @@ bool cg_download_require_session_key(cg_engine *engine, const char *session_key,
                                      cg_error *err);
 bool cg_download_require_checksum(cg_engine *engine, const char *checksum, const char *version, cg_error *err);
 bool cg_download_check_disk_space(cg_engine *engine, uint64_t needed, const char *version, cg_error *err);
-/* A DOWNLOADING record for the request (its id or a new one), saved. *out initialized. */
-void cg_download_start_record(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out);
 /* Marks a download failed: ERROR record (only if still DOWNLOADING), `downloadFailed` event and `download_fail` stat. */
 void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, const cg_error *error,
                                bool emit_events);
@@ -181,10 +180,11 @@ bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record,
 /* Downloads, verifies and installs a zip bundle. Blocking. */
 bool cg_download_download_zip(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
                               cg_error *err);
-/* Transfers and installs a started download (`record` is DOWNLOADING): through the host's
- * job scheduler when it takes the job, else in-process. */
-bool cg_download_run_download(cg_engine *engine, const cg_download_request *request, const cg_bundle_info *record,
-                              cg_bundle_info *out, cg_error *err);
+/* Registers the in-process download token before writing the DOWNLOADING record so concurrent
+ * startup reconciliation never sees the record without its token, then runs scheduled or
+ * in-process transfer and unregisters on exit. */
+bool cg_download_start_and_run_download(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
+                                        cg_error *err);
 /* One transfer + install attempt of a started download (`resumable`: scheduled jobs). */
 bool cg_download_transfer_and_install(cg_engine *engine, const cg_download_request *request,
                                       const cg_bundle_info *record, const cg_cancel *cancel, bool resumable,

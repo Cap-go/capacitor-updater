@@ -225,15 +225,8 @@ __attribute__((constructor)) static void init_in_process_changed(void) {
     cg_cond_init(&in_process_changed);
 }
 
-static char *download_scope_root(cg_engine *engine) {
-    cg_engine_config *config = cg_engine_config_snapshot(engine);
-    char *root = *config->storage_root ? cg_strdup(config->storage_root) : cg_strdup(config->bundle_root);
-    cg_config_release(config);
-    return root;
-}
-
 void cg_download_register_existing_token(cg_engine *engine, const char *id, const char *version, cg_cancel *token) {
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     cg_lock(&in_process_lock);
     if (in_process_len == in_process_cap) {
         in_process_cap = in_process_cap ? in_process_cap * 2 : 4;
@@ -279,7 +272,7 @@ void cg_download_progress(cg_engine *engine, const char *id, int64_t percent) {
 }
 
 bool cg_download_cancel_download(cg_engine *engine, const char *version) {
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     bool matched = false;
     cg_lock(&in_process_lock);
     for (size_t i = 0; i < in_process_len; i++) {
@@ -295,7 +288,7 @@ bool cg_download_cancel_download(cg_engine *engine, const char *version) {
 }
 
 bool cg_download_cancel_bundle_tokens(cg_engine *engine, const char *id) {
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     bool matched = false;
     cg_lock(&in_process_lock);
     for (size_t i = 0; i < in_process_len; i++) {
@@ -311,7 +304,7 @@ bool cg_download_cancel_bundle_tokens(cg_engine *engine, const char *id) {
 }
 
 void cg_download_cancel_all_in_process(cg_engine *engine) {
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     cg_lock(&in_process_lock);
     for (size_t i = 0; i < in_process_len; i++) {
         if (strcmp(in_process_entries[i].storage_root, root) == 0)
@@ -322,7 +315,7 @@ void cg_download_cancel_all_in_process(cg_engine *engine) {
 }
 
 bool cg_download_is_downloading(cg_engine *engine, const char *version) {
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     bool active = false;
     cg_lock(&in_process_lock);
     for (size_t i = 0; i < in_process_len; i++) {
@@ -338,7 +331,7 @@ bool cg_download_is_downloading(cg_engine *engine, const char *version) {
 }
 
 bool cg_download_is_bundle_downloading(cg_engine *engine, const char *id) {
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     bool active = false;
     cg_lock(&in_process_lock);
     for (size_t i = 0; i < in_process_len; i++) {
@@ -354,7 +347,7 @@ bool cg_download_is_bundle_downloading(cg_engine *engine, const char *id) {
 }
 
 bool cg_download_has_active_in_process(cg_engine *engine) {
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     bool active = false;
     cg_lock(&in_process_lock);
     for (size_t i = 0; i < in_process_len; i++) {
@@ -369,7 +362,7 @@ bool cg_download_has_active_in_process(cg_engine *engine) {
 }
 
 bool cg_download_has_other_in_process_for_version(cg_engine *engine, const char *version, const char *exclude_id) {
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     bool active = false;
     cg_lock(&in_process_lock);
     for (size_t i = 0; i < in_process_len; i++) {
@@ -394,9 +387,38 @@ static bool has_bundle_locked(const char *root, const char *id) {
     return false;
 }
 
+static bool has_version_locked(const char *root, const char *version) {
+    for (size_t i = 0; i < in_process_len; i++) {
+        if (strcmp(in_process_entries[i].storage_root, root) == 0 &&
+            strcmp(in_process_entries[i].version, cg_or_empty(version)) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool cg_download_wait_for_in_process_version(cg_engine *engine, const char *version, int64_t timeout_ms) {
+    if (timeout_ms < 0) timeout_ms = 0;
+    char *root = cg_engine_effective_storage_root(engine);
+    int64_t now = cg_mono_ms();
+    int64_t deadline = timeout_ms > INT64_MAX - now ? INT64_MAX : now + timeout_ms;
+    cg_lock(&in_process_lock);
+    bool done = true;
+    while (has_version_locked(root, version)) {
+        int64_t cur = cg_mono_ms();
+        if (cur >= deadline) {
+            done = false;
+            break;
+        }
+        cg_cond_wait_ms(&in_process_changed, &in_process_lock, deadline - cur);
+    }
+    cg_unlock(&in_process_lock);
+    free(root);
+    return done;
+}
+
 bool cg_download_wait_for_in_process_bundle(cg_engine *engine, const char *id, int64_t timeout_ms) {
     if (timeout_ms < 0) timeout_ms = 0;
-    char *root = download_scope_root(engine);
+    char *root = cg_engine_effective_storage_root(engine);
     int64_t now = cg_mono_ms();
     int64_t deadline = timeout_ms > INT64_MAX - now ? INT64_MAX : now + timeout_ms;
     cg_lock(&in_process_lock);
@@ -487,17 +509,6 @@ static bool clear_failed_version(cg_engine *engine, const char *version, cg_erro
     return ok;
 }
 
-void cg_download_start_record(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out) {
-    char *id = request->id ? cg_strdup(request->id) : cg_store_random_id();
-    char *now = cg_bundle_iso8601_now();
-    cg_bundle_info_init(out, id, request->version, CG_BUNDLE_DOWNLOADING, now, "");
-    cg_bundle_info_set_link(out, request->link);
-    cg_bundle_info_set_comment(out, request->comment);
-    cg_store_save_bundle_info(engine, id, out);
-    free(now);
-    free(id);
-}
-
 void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, const cg_error *error,
                                bool emit_events) {
     cg_error_log(&engine->host, "Download failed: %s", cg_or_empty(error->message));
@@ -508,7 +519,7 @@ void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, 
          strcmp(error->code, "signature_fail") == 0)) {
         cg_store_mark_integrity_blocked_version(engine, cg_bundle_info_version_name(record));
     }
-    cg_lock(&engine->delete_lock);
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_bundle_info current;
     cg_store_get_bundle_info(engine, record->id, &current);
     bool still_downloading = cg_bundle_info_is_downloading(&current);
@@ -518,7 +529,7 @@ void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, 
         cg_store_save_bundle_info(engine, record->id, failed);
         cg_bundle_info_free(failed);
     }
-    cg_unlock(&engine->delete_lock);
+    cg_engine_storage_unlock(sl);
     cg_telemetry_forget_download_progress(engine, record->id);
     /* Callers that report failures themselves (plugin methods, the update cycle) send the event
      * and the stat once. */
@@ -534,7 +545,7 @@ void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, 
 bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record, const char *checksum,
                                 const cg_download_request *request, const cg_cancel *cancel,
                                 uint64_t start_reset_epoch, cg_bundle_info *out, cg_error *err) {
-    cg_lock(&engine->delete_lock);
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_bundle_info current;
     cg_store_get_bundle_info(engine, record->id, &current);
     bool still_downloading = cg_bundle_info_is_downloading(&current);
@@ -546,7 +557,7 @@ bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record,
         if (dir) cg_store_remove_path(dir, &ignored);
         cg_err_clear(&ignored);
         free(dir);
-        cg_unlock(&engine->delete_lock);
+        cg_engine_storage_unlock(sl);
         return cg_err_set(err, "download_stopped", "Download cancelled");
     }
     char *now = cg_bundle_iso8601_now();
@@ -560,7 +571,7 @@ bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record,
         cg_store_set_next_bundle(engine, record->id);
         queued_next = true;
     }
-    cg_unlock(&engine->delete_lock);
+    cg_engine_storage_unlock(sl);
     (void)queued_next;
     cg_download_progress(engine, record->id, 100);
     if (request->emit_events) {
@@ -606,27 +617,32 @@ bool cg_download_download_zip(cg_engine *engine, const cg_download_request *requ
     char *blocked = cg_host_before_download(&engine->host);
     if (blocked) return cg_err_set_own(err, "download_blocked", blocked);
     if (!clear_failed_version(engine, request->version, err)) return false;
-    cg_bundle_info record;
-    cg_download_start_record(engine, request, &record);
-    cg_download_progress(engine, record.id, 0);
-    bool ok = cg_download_run_download(engine, request, &record, out, err);
-    cg_bundle_info_clear(&record);
-    return ok;
+    return cg_download_start_and_run_download(engine, request, out, err);
 }
 
-bool cg_download_run_download(cg_engine *engine, const cg_download_request *request, const cg_bundle_info *record,
-                              cg_bundle_info *out, cg_error *err) {
+bool cg_download_start_and_run_download(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
+                                        cg_error *err) {
     uint64_t start_reset_epoch = atomic_load(&engine->reset_epoch);
-    cg_cancel *cancel = cg_download_register_token(engine, record->id, request->version);
+    char *id = request->id ? cg_strdup(request->id) : cg_store_random_id();
+    cg_cancel *cancel = cg_download_register_token(engine, id, request->version);
+    char *now = cg_bundle_iso8601_now();
+    cg_bundle_info record;
+    cg_bundle_info_init(&record, id, request->version, CG_BUNDLE_DOWNLOADING, now, "");
+    free(now);
+    free(id);
+    cg_bundle_info_set_link(&record, request->link);
+    cg_bundle_info_set_comment(&record, request->comment);
+    cg_store_save_bundle_info(engine, record.id, &record);
+    cg_download_progress(engine, record.id, 0);
     cg_scheduled scheduled;
     memset(&scheduled, 0, sizeof scheduled);
     bool ok;
-    if (!request->in_process && cg_scheduled_schedule_download(engine, request, record, cancel, &scheduled)) {
-        ok = cg_scheduled_scheduled_result(engine, request, record, &scheduled, out, err);
+    if (!request->in_process && cg_scheduled_schedule_download(engine, request, &record, cancel, &scheduled)) {
+        ok = cg_scheduled_scheduled_result(engine, request, &record, &scheduled, out, err);
     } else {
         cg_error local = CG_ERROR_INIT;
-        ok = cg_download_transfer_and_install(engine, request, record, cancel, false, start_reset_epoch, out, &local);
-        ok = cg_download_settle_download(engine, request, record, ok, out, &local);
+        ok = cg_download_transfer_and_install(engine, request, &record, cancel, false, start_reset_epoch, out, &local);
+        ok = cg_download_settle_download(engine, request, &record, ok, out, &local);
         if (!ok) {
             if (err) {
                 cg_err_move(err, &local);
@@ -635,6 +651,7 @@ bool cg_download_run_download(cg_engine *engine, const cg_download_request *requ
             }
         }
     }
+    cg_bundle_info_clear(&record);
     cg_download_unregister_token(cancel);
     cg_cancel_release(cancel);
     return ok;

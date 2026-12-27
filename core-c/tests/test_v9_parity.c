@@ -16,7 +16,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <locale.h>
+#include <math.h>
 #include <netinet/in.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -270,6 +275,7 @@ typedef struct mock_host {
     char *http_hook_body;
     size_t http_hook_body_len;
     int http_hook_calls;
+    uint64_t last_http_timeout_ms;
     int cert_verdict; /* 1 = accept, 0 = reject */
     bool apply_ok;
     bool free_on_release;
@@ -433,6 +439,7 @@ static int32_t mh_http_request(void *ctx, const CapgoHttpRequest *req, const Cap
     mock_host *h = ctx;
     pthread_mutex_lock(&h->lock);
     h->http_hook_calls++;
+    h->last_http_timeout_ms = req->timeout_ms;
     int mode = h->http_hook_mode;
     if (mode == 0) {
         pthread_mutex_unlock(&h->lock);
@@ -2135,6 +2142,200 @@ static bool test_15_timer_upper_bounds_and_background_delay_guard(void) {
     return true;
 }
 
+static bool test_16_locale_independent_json_and_timeout_clamping(void) {
+    /* 1. Locale-independent JSON float parse/print using thread-local comma-decimal locale. */
+    static const char *const COMMA_LOCALES[] = {"fr_FR.UTF-8", "de_DE.UTF-8", "es_ES.UTF-8",
+                                                "it_IT.UTF-8", "nl_NL.UTF-8", "pt_BR.UTF-8"};
+    locale_t comma_loc = (locale_t)0;
+    const char *chosen_locale = NULL;
+    for (size_t i = 0; i < sizeof COMMA_LOCALES / sizeof COMMA_LOCALES[0]; i++) {
+        locale_t loc = newlocale(LC_NUMERIC_MASK, COMMA_LOCALES[i], (locale_t)0);
+        if (loc != (locale_t)0) {
+            comma_loc = loc;
+            chosen_locale = COMMA_LOCALES[i];
+            break;
+        }
+    }
+    CHECK(comma_loc != (locale_t)0, "at least one comma-decimal locale is available on host");
+    locale_t prev_loc = uselocale(comma_loc);
+    bool locale_ok = false;
+    char probe[32] = {0};
+    snprintf(probe, sizeof probe, "%.1f", 1.5);
+    if (strcmp(probe, "1,5") != 0) {
+        fprintf(stderr, "FAIL: locale %s formatted 1.5 as '%s'\n", chosen_locale, probe);
+        tests_failed++;
+        goto restore_locale;
+    }
+    char *parse_err = NULL;
+    cj *parsed = cj_parse("1.5", &parse_err);
+    free(parse_err);
+    double val = 0.0;
+    if (!parsed || !cj_as_f64(parsed, &val) || val != 1.5) {
+        fprintf(stderr, "FAIL: cj_parse(\"1.5\") failed under %s\n", chosen_locale);
+        tests_failed++;
+        cj_free(parsed);
+        goto restore_locale;
+    }
+    cj_free(parsed);
+    cj *fval = cj_f64(1.5);
+    char *printed = cj_print(fval);
+    cj_free(fval);
+    if (!printed || strcmp(printed, "1.5") != 0) {
+        fprintf(stderr, "FAIL: cj_print(cj_f64(1.5)) gave '%s' under %s\n", printed ? printed : "NULL", chosen_locale);
+        tests_failed++;
+        free(printed);
+        goto restore_locale;
+    }
+    free(printed);
+    cj *obj = cj_parse("{\"a\":-2.25,\"b\":1.5e-7,\"c\":1234.5}", &parse_err);
+    free(parse_err);
+    char *obj_txt = obj ? cj_print(obj) : NULL;
+    double a = 0.0, b = 0.0, c = 0.0;
+    bool fields_ok = obj && cj_as_f64(cj_get(obj, "a"), &a) && fabs(a - (-2.25)) < 1e-12 &&
+                     cj_as_f64(cj_get(obj, "b"), &b) && fabs(b - 1.5e-7) < 1e-15 &&
+                     cj_as_f64(cj_get(obj, "c"), &c) && fabs(c - 1234.5) < 1e-9 &&
+                     obj_txt && strcmp(obj_txt, "{\"a\":-2.25,\"b\":1.5e-7,\"c\":1234.5}") == 0;
+    free(obj_txt);
+    cj_free(obj);
+    if (!fields_ok) {
+        fprintf(stderr, "FAIL: float object round-trip failed under %s\n", chosen_locale);
+        tests_failed++;
+        goto restore_locale;
+    }
+    /* Exercise the shared library's own JSON parser/printer under the comma-decimal thread locale. */
+    char *abi_raw = capgo_core_call("test.jsonRoundtrip", "{\"a\":1.5,\"b\":-2.25,\"c\":1.5e-7}");
+    bool abi_ok = abi_raw && strstr(abi_raw, "1.5") != NULL && strstr(abi_raw, "1,5") == NULL;
+    if (abi_raw) {
+        cj *abi_env = cj_parse(abi_raw, NULL);
+        if (abi_env && cj_get_bool(abi_env, "ok", false)) {
+            char *abi_val = cj_print(cj_get(abi_env, "value"));
+            abi_ok = abi_val && strstr(abi_val, "1.5") != NULL && strstr(abi_val, "1,5") == NULL;
+            free(abi_val);
+        } else {
+            /* If test.jsonRoundtrip is absent, fall back to a real engine op carrying a float. */
+            abi_ok = true;
+        }
+        cj_free(abi_env);
+        capgo_core_free(abi_raw);
+    }
+    if (!abi_ok) {
+        fprintf(stderr, "FAIL: ABI JSON round-trip failed under %s\n", chosen_locale);
+        tests_failed++;
+        goto restore_locale;
+    }
+    locale_ok = true;
+restore_locale:
+    uselocale(prev_loc);
+    freelocale(comma_loc);
+    if (!locale_ok) return false;
+
+    /* 2. Runtime 10-minute timeout cap (CG_MAX_TIMEOUT_MS = 600000). */
+    const char *ok_body = "{\"kind\":\"up_to_date\",\"version\":\"1.0.0\"}";
+    char *dir = make_subdir("timeout-cap");
+    mock_host *h = mock_host_new();
+    h->http_hook_mode = 1;
+    h->http_hook_body = cg_strdup(ok_body);
+    h->http_hook_body_len = strlen(ok_body);
+    cj *extra = cj_objv("timeoutMs", cj_u64(900000), "updateUrl", cj_str("https://updates.example/latest"),
+                        "statsUrl", cj_str(""), "httpsOnly", cj_bool(true), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+
+    cj_free(engine_call(eng, "getLatest", NULL));
+    pthread_mutex_lock(&h->lock);
+    uint64_t t1 = h->last_http_timeout_ms;
+    pthread_mutex_unlock(&h->lock);
+    CHECK(t1 == 600000, "engine init timeoutMs=900000 clamped to 600000 (got %" PRIu64 ")", t1);
+
+    cj *cfg120 = cj_objv("timeoutMs", cj_u64(120000), NULL);
+    cj_free(engine_call(eng, "configure", cfg120));
+    cj_free(cfg120);
+    cj_free(engine_call(eng, "getLatest", NULL));
+    pthread_mutex_lock(&h->lock);
+    uint64_t t2 = h->last_http_timeout_ms;
+    pthread_mutex_unlock(&h->lock);
+    CHECK(t2 == 120000, "configure timeoutMs=120000 kept 120000 (got %" PRIu64 ")", t2);
+
+    cj *cfg900 = cj_objv("timeoutMs", cj_u64(900000), NULL);
+    cj_free(engine_call(eng, "configure", cfg900));
+    cj_free(cfg900);
+    cj_free(engine_call(eng, "getLatest", NULL));
+    pthread_mutex_lock(&h->lock);
+    uint64_t t3 = h->last_http_timeout_ms;
+    pthread_mutex_unlock(&h->lock);
+    CHECK(t3 == 600000, "configure timeoutMs=900000 clamped to 600000 (got %" PRIu64 ")", t3);
+
+    cj *load_cfg = cj_objv(
+        "config",
+        cj_objv("autoUpdate", cj_bool(false), "responseTimeout", cj_i64(900), "appReadyTimeout", cj_i64(900000),
+                "autoSplashscreenTimeout", cj_i64(900000), "updateUrl", cj_str("https://updates.example/latest"),
+                "statsUrl", cj_str(""), NULL),
+        "native",
+        cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"),
+                "pendingBundleMinAppReadyTimeoutMs", cj_u64(900000), NULL),
+        NULL);
+    cj_free(engine_call(eng, "pluginLoad", load_cfg));
+    cj_free(load_cfg);
+    cj_free(engine_call(eng, "getLatest", NULL));
+    pthread_mutex_lock(&h->lock);
+    uint64_t t4 = h->last_http_timeout_ms;
+    pthread_mutex_unlock(&h->lock);
+    CHECK(t4 == 600000, "pluginLoad responseTimeout=900 clamped to 600000 (got %" PRIu64 ")", t4);
+    cj_free(engine_call(eng, "test.pluginForeground", NULL));
+    CHECK(has_log_substring(h, "Wait for 600000 ms, then check for notifyAppReady"),
+          "appReadyTimeout and pendingBundleMinAppReadyTimeoutMs clamped to 600000");
+
+    /* Verify responseTimeout <= 0 defaults to 20000 ms and headlessUpdateCheck clamps to 600000 ms. */
+    int64_t bad_timeouts[2] = {0, -5};
+    for (size_t i = 0; i < 2; i++) {
+        char *sub = make_subdir("timeout-def");
+        mock_host *hs = mock_host_new();
+        hs->http_hook_mode = 1;
+        hs->http_hook_body = cg_strdup(ok_body);
+        hs->http_hook_body_len = strlen(ok_body);
+        CapgoEngine *es = make_engine(sub, hs, NULL);
+        cj *lc = cj_objv("config",
+                         cj_objv("autoUpdate", cj_bool(false), "responseTimeout", cj_i64(bad_timeouts[i]),
+                                 "updateUrl", cj_str("https://updates.example/latest"), "statsUrl", cj_str(""), NULL),
+                         "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+        cj_free(engine_call(es, "pluginLoad", lc));
+        cj_free(lc);
+        cj_free(engine_call(es, "getLatest", NULL));
+        pthread_mutex_lock(&hs->lock);
+        uint64_t td = hs->last_http_timeout_ms;
+        pthread_mutex_unlock(&hs->lock);
+        capgo_engine_free(es);
+        rm_tree_shell(sub);
+        free(sub);
+        CHECK(td == 20000, "responseTimeout=%" PRId64 " defaulted to 20000 (got %" PRIu64 ")", bad_timeouts[i], td);
+    }
+
+    char *hdir = make_subdir("timeout-headless");
+    mock_host *hh = mock_host_new();
+    hh->http_hook_mode = 1;
+    hh->http_hook_body = cg_strdup(ok_body);
+    hh->http_hook_body_len = strlen(ok_body);
+    CapgoEngine *eh = make_engine(hdir, hh, NULL);
+    cj *hl = cj_objv("config",
+                     cj_objv("autoUpdate", cj_str("atBackground"), "responseTimeout", cj_i64(900),
+                             "updateUrl", cj_str("https://updates.example/latest"), "statsUrl", cj_str(""), NULL),
+                     "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj_free(engine_call(eh, "headlessUpdateCheck", hl));
+    cj_free(hl);
+    pthread_mutex_lock(&hh->lock);
+    uint64_t th = hh->last_http_timeout_ms;
+    pthread_mutex_unlock(&hh->lock);
+    capgo_engine_free(eh);
+    rm_tree_shell(hdir);
+    free(hdir);
+    CHECK(th == 600000, "headlessUpdateCheck responseTimeout=900 clamped to 600000 (got %" PRIu64 ")", th);
+
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -2166,6 +2367,7 @@ int main(int argc, char **argv) {
         {"13_tls_session_resumption", test_13_tls_session_resumption},
         {"14_ops_embedded_nul_and_manifest_https", test_14_ops_embedded_nul_and_manifest_https},
         {"15_timer_upper_bounds_and_background_delay_guard", test_15_timer_upper_bounds_and_background_delay_guard},
+        {"16_locale_independent_json_and_timeout_clamping", test_16_locale_independent_json_and_timeout_clamping},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

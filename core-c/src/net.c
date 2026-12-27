@@ -44,6 +44,7 @@
 #include "text.h"
 
 #define DEFAULT_TIMEOUT_MS 20000u
+#define MAX_TIMEOUT_MS 600000ull
 #define DOWNLOAD_MIN_TIMEOUT_MS 60000u
 /* ureq: read buffer of the connection, longest header line, most header fields. */
 #define CONN_BUFFER (16 * 1024)
@@ -456,7 +457,8 @@ cg_http *cg_http_new(const cg_host *host, const char *user_agent, uint64_t timeo
     http->host = host;
     cg_mutex_init(&http->lock);
     http->user_agent = cg_strdup(cg_or_empty(user_agent));
-    http->timeout_ms = timeout_ms ? timeout_ms : DEFAULT_TIMEOUT_MS;
+    http->timeout_ms = timeout_ms == 0 ? DEFAULT_TIMEOUT_MS
+                                       : (timeout_ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : timeout_ms);
     atomic_init(&http->allow_downgrade, false);
     atomic_init(&http->https_only, true);
     atomic_init(&http->http3, true);
@@ -498,6 +500,7 @@ char *cg_http_get_user_agent(cg_http *http) {
 
 void cg_http_set_timeout(cg_http *http, uint64_t timeout_ms) {
     if (timeout_ms == 0) timeout_ms = DEFAULT_TIMEOUT_MS;
+    else if (timeout_ms > MAX_TIMEOUT_MS) timeout_ms = MAX_TIMEOUT_MS;
     cg_lock(&http->lock);
     if (http->timeout_ms == timeout_ms) {
         cg_unlock(&http->lock);

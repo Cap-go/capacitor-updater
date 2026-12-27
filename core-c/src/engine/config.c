@@ -14,6 +14,17 @@
 #include "crypto/crypto.h"
 #include "crypto/rsa.h"
 
+uint64_t cg_config_clamp_timeout_ms(uint64_t timeout_ms) {
+    return timeout_ms > CG_MAX_TIMEOUT_MS ? CG_MAX_TIMEOUT_MS : timeout_ms;
+}
+
+uint64_t cg_config_response_timeout_to_ms(int64_t response_timeout_s) {
+    if (response_timeout_s <= 0) return CG_DEFAULT_TIMEOUT_MS;
+    uint64_t seconds = (uint64_t)response_timeout_s;
+    if (seconds > CG_MAX_RESPONSE_TIMEOUT_S) seconds = CG_MAX_RESPONSE_TIMEOUT_S;
+    return seconds * 1000ull;
+}
+
 /* object[key] as a string, "" otherwise (Rust `text`). */
 static char *text(const cj *object, const char *key) { return cg_strdup(cg_or_empty(cj_get_str(object, key))); }
 
@@ -117,7 +128,8 @@ cg_engine_config *cg_config_from_json(const cj *value, cg_error *err) {
     cg_engine_config *config = config_default();
     cg_replace(&config->platform, text(object, "platform"));
     uint64_t timeout;
-    config->timeout_ms = cj_as_u64(cj_get(object, "timeoutMs"), &timeout) ? timeout : 20000;
+    config->timeout_ms = cg_config_clamp_timeout_ms(
+        cj_as_u64(cj_get(object, "timeoutMs"), &timeout) ? timeout : CG_DEFAULT_TIMEOUT_MS);
     config->is_prod = cj_get_bool(object, "isProd", true);
     config->https_only = cj_get_bool(object, "httpsOnly", true);
     config->builtin_minimum = cj_get_bool(object, "builtinMinimum", true);
@@ -188,7 +200,7 @@ bool cg_config_apply(cg_engine_config *config, const cj *value, cg_error *err) {
     else if (cj_as_bool(cj_get(object, "systemHttp"), &flag)) config->http3 = flag;
     if (cj_as_bool(cj_get(object, "encryptionCompiled"), &flag)) config->encryption_compiled = flag;
     uint64_t timeout;
-    if (cj_as_u64(cj_get(object, "timeoutMs"), &timeout)) config->timeout_ms = timeout;
+    if (cj_as_u64(cj_get(object, "timeoutMs"), &timeout)) config->timeout_ms = cg_config_clamp_timeout_ms(timeout);
     if (cj_has(object, "publicKey")) {
         const char *public_key = cg_or_empty(cj_get_str(object, "publicKey"));
         if (!*public_key) {
