@@ -247,6 +247,9 @@ extension CapacitorUpdaterPlugin {
         if dropped || newValue <= 0.1 {
             kvoSawReloadStart = true
         } else if kvoSawReloadStart && isLoading && newValue > 0.1 {
+            // In KVO mode, if an outgoing page is still loading when load() starts, WebKit may
+            // briefly restore its progress while isLoading is true; acceptsHostReadyCall relies
+            // on pageOriginMs to reject stale calls in that window (matching main).
             awaitingReloadCommit = false
         }
     }
