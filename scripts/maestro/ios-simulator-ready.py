@@ -64,6 +64,19 @@ def probe_command():
     return (CORE_SIMCTL,)
 
 
+def probe_environment(command):
+    # Repeated simctl clients and guest defaults processes both feed
+    # diagnosticd. Scope the logging controls to read-only probes, leaving
+    # stderr, the preference write, XCTest and the app untouched.
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
+        return None
+    env = os.environ.copy()
+    env.setdefault("OS_ACTIVITY_MODE", "disable")
+    if command == "spawn":
+        env.setdefault("SIMCTL_CHILD_OS_ACTIVITY_MODE", "disable")
+    return env
+
+
 def sample(*args):
     # A late response cannot count. Reap the stale client before sampling
     # again, staying in the supervisor's process group for cancellation.
@@ -76,7 +89,7 @@ def sample(*args):
     try:
         result = subprocess.run(
             [*SIMCTL, *args], check=True, stdout=subprocess.PIPE,
-            text=not discard, timeout=MAX_LATENCY,
+            text=not discard, timeout=MAX_LATENCY, env=probe_environment(args[0]),
         )
     except subprocess.TimeoutExpired:
         print(f"[bootstrap] {args[0]} probe exceeded {MAX_LATENCY}s")

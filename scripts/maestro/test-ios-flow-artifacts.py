@@ -1572,6 +1572,28 @@ run_edge_case_once edge-direct-network-drop
     def test_hosted_preflight_overlaps_only_read_only_probes(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')
 
+    def test_probe_logging_controls_are_local_to_hosted_readers(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        sample = module['sample']
+        with mock.patch.dict(os.environ, {'PATH': '/bin'}, clear=True), mock.patch.dict(
+            sample.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'run', return_value=mock.Mock(stdout='light')) as run:
+            sample('ui', 'device', 'appearance')
+            self.assertIsNone(run.call_args.kwargs['env'])
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            original = os.environ.copy()
+            sample('ui', 'device', 'appearance')
+            self.assertEqual(run.call_args.kwargs['env'], {**original, 'OS_ACTIVITY_MODE': 'disable'})
+            sample('spawn', 'device', 'defaults', 'read', '-g')
+            self.assertEqual(run.call_args.kwargs['env'], {
+                **original, 'OS_ACTIVITY_MODE': 'disable', 'SIMCTL_CHILD_OS_ACTIVITY_MODE': 'disable'
+            })
+            module['enable_reduce_motion']('device')
+            self.assertNotIn('env', run.call_args.kwargs)
+            self.assertEqual(os.environ.copy(), original)
+            os.environ['OS_ACTIVITY_MODE'] = 'debug'
+            self.assertEqual(module['probe_environment']('ui')['OS_ACTIVITY_MODE'], 'debug')
+
     def test_global_probe_waits_for_eof_without_decoding_preferences(self):
         sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
         with mock.patch.dict(sample.__globals__, SIMCTL=('simctl',)), mock.patch.object(
@@ -1589,7 +1611,7 @@ run_edge_case_once edge-direct-network-drop
                 mock.patch.object(subprocess, 'run', run), ThreadPoolExecutor(max_workers=1) as worker:
             self.assertIs(ready('device', time.monotonic(), worker), False)
         run.assert_called_once_with(['xcrun', 'simctl', 'spawn', 'device', 'defaults', 'read', '-g'],
-                                    check=True, stdout=subprocess.PIPE, text=False, timeout=3)
+                                    check=True, stdout=subprocess.PIPE, text=False, timeout=3, env=mock.ANY)
 
     def test_fast_ui_waits_for_guest_preferences_before_write(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-preflight')
