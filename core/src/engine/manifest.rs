@@ -722,6 +722,11 @@ impl Engine {
                 return Ok(());
             }
         }
+        if self.config().https_only && !crate::policy::is_https_url(&task.download_url) {
+            let message = crate::policy::https_only_message(&task.download_url);
+            self.host.error(&message);
+            return Err(CoreError::new("https_only", message));
+        }
         let stat_name = format!("{}:{}", request.version, task.file_name);
         let file_fail = |message: String| {
             self.send_stats("download_manifest_file_fail", Some(&stat_name), None, None);

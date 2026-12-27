@@ -12,9 +12,9 @@ struct ManifestEntry {
 
     var dict: [String: Any] {
         var dict: [String: Any] = [:]
-        dict["file_name"] = fileName
-        dict["file_hash"] = fileHash
-        dict["download_url"] = downloadUrl
+        dict["file_name"] = file_name
+        dict["file_hash"] = file_hash
+        dict["download_url"] = download_url
         return dict
     }
 }
@@ -67,9 +67,9 @@ extension CapgoUpdater {
         let result = try engineCall("missingBundleFiles", ["manifest": manifest.map(\.dict), "sessionKey": sessionKey])
         return (result["missing"] as? [[String: Any]] ?? []).map {
             ManifestEntry(
-                fileName: $0["file_name"] as? String,
-                fileHash: $0["file_hash"] as? String,
-                downloadUrl: $0["download_url"] as? String
+                file_name: $0["file_name"] as? String,
+                file_hash: $0["file_hash"] as? String,
+                download_url: $0["download_url"] as? String
             )
         }
     }

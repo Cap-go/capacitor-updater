@@ -238,7 +238,7 @@ pub fn extract_zip(
             return Err(ExtractError::Cancelled);
         }
         let entry = archive.by_index(index).map_err(|error| failed(&error))?;
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|error| failed(&error))?.into_owned();
         let target = resolve_entry(destination, &name)?;
         if !entry.is_dir() && !entry.is_symlink() {
             // Checked in pass 1b, once every symlink exists.

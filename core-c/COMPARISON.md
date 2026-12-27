@@ -4,7 +4,7 @@ For the optimized C/Rust and Java/Swift comparison, including CPU, sampled memor
 
 ## v9.1.9 / Capacitor 9 Head-to-Head (December 2026)
 
-Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`727d5308b`).
+Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`ac2d97476`).
 
 No iOS Simulator or Android Emulator was booted for this pass (remote device host unreachable); all numbers below are host, cross-compile, static-analysis, JVM, and Xcode device-compile measurements.
 
@@ -24,7 +24,7 @@ Android `.so` libraries and iOS `.xcframework` static slices were built cleanly 
 | iOS fat simulator static `.a` (xcframework) | 18,726,760 | 5,321,503 | 3,247,808 | 1,272,862 | 5.77× / 4.18× smaller |
 | **iOS `arm64` minimal linked exe** (full C ABI, `-dead_strip`, stripped) | **2,994,904** | **1,447,809** | **811,928** | **382,869** | **3.69× / 3.78× smaller** |
 
-Notes: static `.a` sizes reflect the xcframework archive payload (npm tarball / download size), not final app executable size; the minimal linked iOS `arm64` executable row is the apples-to-apples linked footprint. Compared to October 2026, Rust shrank on Android (`arm64-v8a` 3,160 KB → 3,049 KB) and iOS (3,480 KB → 2,995 KB) via `opt-level = "z"`, system `zlib`, and `--icf=safe`, while C grew ~64 KB on Android `arm64-v8a` (911 KB → 975 KB) for v9.1.9 parity, host HTTP/3 transport, and TLS session resumption, and stayed flat on the minimal iOS executable (812 KB → 812 KB).
+Notes: static `.a` sizes reflect the xcframework archive payload (npm tarball / download size), not final app executable size; the minimal linked iOS `arm64` executable row is the apples-to-apples linked footprint. Compared to October 2026, Rust shrank on Android (`arm64-v8a` 3,160 KB → 3,049 KB) and iOS (3,480 KB → 2,995 KB) via `opt-level = "z"`, system `zlib`, and `--icf=safe`, while C grew ~64 KB on Android `arm64-v8a` (911 KB → 975 KB) for v9.1.9 parity, host HTTP/3 transport, and TLS session resumption, and stayed flat on the minimal iOS executable (812 KB → 812 KB). After Rust's upgrade to `zip 9.10.1` (`ac2d97476`), Rust's Android `arm64-v8a` `.so` is `3,067,992 B` stripped / `1,528,052 B` `gzip -9`, vs C's `974,656 B` / `476,250 B` (**3.15× / 3.21× smaller**).
 
 ### Clean Mobile Build Times & Code Size
 

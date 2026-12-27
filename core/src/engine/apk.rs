@@ -200,7 +200,7 @@ fn central_directory(file: &File, len: u64) -> io::Result<(u64, u64)> {
         size = u64_at(&record, 40);
         offset = u64_at(&record, 48);
     }
-    if size > MAX_CENTRAL_DIRECTORY || offset.checked_add(size).map_or(true, |end| end > len) {
+    if size > MAX_CENTRAL_DIRECTORY || offset.checked_add(size).is_none_or(|end| end > len) {
         return Err(invalid("central directory out of bounds"));
     }
     Ok((offset, size))
@@ -235,7 +235,11 @@ fn parse_central_directory(central: &[u8], prefix: &str) -> io::Result<HashMap<S
                 let id = u16_at(extra, 0);
                 let size = (u16_at(extra, 2) as usize).min(extra.len() - 4);
                 if id == 1 {
-                    let mut fields = extra[4..4 + size].chunks_exact(8).map(|chunk| u64_at(chunk, 0));
+                    let mut fields = extra[4..4 + size]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|chunk| u64_at(chunk, 0));
                     if uncompressed_size == u32::MAX as u64 {
                         uncompressed_size = fields.next().unwrap_or(uncompressed_size);
                     }
@@ -279,7 +283,7 @@ mod tests {
             writer.start_file(*name, options).unwrap();
             writer.write_all(content).unwrap();
         }
-        writer.set_comment("apk comment");
+        writer.set_comment("apk comment").unwrap();
         writer.finish().unwrap();
     }
 

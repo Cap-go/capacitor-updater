@@ -209,7 +209,13 @@ public class CapgoUpdater {
             if (id.isEmpty()) {
                 return null;
             }
-            CapgoDownloadWorker.enqueue(this.context, id, payload.optString("version", ""), isEmulator());
+            CapgoDownloadWorker.enqueue(
+                this.context,
+                id,
+                payload.optString("version", ""),
+                isEmulator(),
+                payload.optBoolean("replace", false)
+            );
             return new JSONObject().put("scheduled", true).toString();
         } catch (JSONException | RuntimeException e) {
             // WorkManager unavailable (not initialized, disabled): download in-process.
