@@ -342,6 +342,8 @@ static void cleanup_obsolete_versions(cg_engine *engine, bool reset_when_update,
 
 /* ---------------------------------------------------------------- lifecycle */
 
+static bool install_queued_bundle_on_foreground_if_needed(cg_engine *engine);
+
 void cg_flow_app_moved_to_foreground(cg_engine *engine) {
     cg_crash_guard_mark_native_steps_background(engine, false);
     cg_bundle_info current;
@@ -349,6 +351,7 @@ void cg_flow_app_moved_to_foreground(cg_engine *engine) {
     cg_stats_send_stats(engine, "app_moved_to_foreground", cg_bundle_info_version_name(&current), NULL, NULL);
     cg_delay_check_cancel_delay(engine, CG_DELAY_FOREGROUND);
     cg_delay_unset_background_timestamp(engine);
+    (void)install_queued_bundle_on_foreground_if_needed(engine);
     if (cg_plugin_is_auto_update_enabled(engine)) {
         if (cg_flow_is_update_cycle_running(engine))
             cg_info(&engine->host, "Download already in progress, skipping duplicate download request");
@@ -455,12 +458,14 @@ void cg_flow_app_terminated(cg_engine *engine) {
     cg_stats_persist_stats(engine, true);
 }
 
-static bool install_next_locked(cg_engine *engine) {
-    bool in_background = cg_plugin_lock_state(engine)->in_background;
-    cg_plugin_unlock_state(engine);
-    if (!in_background) {
-        cg_info(&engine->host, "App returned to foreground, skipping background install");
-        return false;
+static bool install_next_locked(cg_engine *engine, bool require_background) {
+    if (require_background) {
+        bool in_background = cg_plugin_lock_state(engine)->in_background;
+        cg_plugin_unlock_state(engine);
+        if (!in_background) {
+            cg_info(&engine->host, "App returned to foreground, skipping background install");
+            return false;
+        }
     }
     if (cg_plugin_block_for_preview(engine)) return false;
     if (cg_delay_has_delay_conditions(engine)) {
@@ -492,14 +497,16 @@ static bool install_next_locked(cg_engine *engine) {
         return false;
     }
     cg_debug(&engine->host, "Next bundle is: %s", cg_bundle_info_version_name(&next));
-    in_background = cg_plugin_lock_state(engine)->in_background;
-    cg_plugin_unlock_state(engine);
-    if (!in_background) {
-        cg_info(&engine->host, "App returned to foreground, skipping background install");
-        cg_reset_state_clear(&previous_state);
-        cg_bundle_info_clear(&next);
-        cg_bundle_info_clear(&current);
-        return false;
+    if (require_background) {
+        bool in_background = cg_plugin_lock_state(engine)->in_background;
+        cg_plugin_unlock_state(engine);
+        if (!in_background) {
+            cg_info(&engine->host, "App returned to foreground, skipping background install");
+            cg_reset_state_clear(&previous_state);
+            cg_bundle_info_clear(&next);
+            cg_bundle_info_clear(&current);
+            return false;
+        }
     }
     bool is_builtin = cg_bundle_info_is_builtin(&next);
     bool guarded = !is_builtin;
@@ -587,7 +594,7 @@ static bool install_next_locked(cg_engine *engine) {
 
 void cg_flow_install_next(cg_engine *engine) {
     cg_lock(&engine->plugin.install_lock);
-    (void)install_next_locked(engine);
+    (void)install_next_locked(engine, true);
     cg_unlock(&engine->plugin.install_lock);
 }
 
@@ -597,7 +604,26 @@ static bool install_if_already_backgrounded(cg_engine *engine) {
     cg_plugin_unlock_state(engine);
     bool installed = false;
     if (in_background && !cg_delay_has_delay_conditions(engine) && !cg_plugin_is_preview_state_active(engine))
-        installed = install_next_locked(engine);
+        installed = install_next_locked(engine, true);
+    cg_unlock(&engine->plugin.install_lock);
+    return installed;
+}
+
+static bool should_install_queued_bundle_on_foreground(cg_engine *engine) {
+    cg_plugin_state *state = cg_plugin_lock_state(engine);
+    const cg_plugin_config *config = &state->config;
+    bool allowed = cg_plugin_config_auto_update_enabled(config) &&
+                   strcmp(config->auto_update_mode, CG_AUTO_UPDATE_ONLY_DOWNLOAD) != 0 &&
+                   (strcmp(config->direct_update_mode, CG_AUTO_UPDATE_ALWAYS) == 0 ||
+                    strcmp(config->direct_update_mode, CG_AUTO_UPDATE_LAUNCH) == 0);
+    cg_plugin_unlock_state(engine);
+    return allowed;
+}
+
+static bool install_queued_bundle_on_foreground_if_needed(cg_engine *engine) {
+    if (!should_install_queued_bundle_on_foreground(engine)) return false;
+    cg_lock(&engine->plugin.install_lock);
+    bool installed = install_next_locked(engine, false);
     cg_unlock(&engine->plugin.install_lock);
     return installed;
 }
