@@ -379,6 +379,15 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
     return slow_pairs
 
 
+def isolated_read_pause(misses, elapsed):
+    # Allow two groups of three probes to catch a brief recovery in a
+    # short window. Sustained misses need the normal spacing even when
+    # individual reads finish in under a second.
+    if misses < 3 or (misses < 6 and elapsed < HOSTED_STAGE_LIMIT and short_probe_window()):
+        return HOSTED_STAGE_LIMIT
+    return max(HOSTED_STAGE_LIMIT, MAX_LATENCY - elapsed)
+
+
 def wait_for_preference_recovery(device, next_scan):
     # Avoid competing UI requests while guest process startup is slow.
     # This read is never credited toward the paired readiness streak.
@@ -392,12 +401,8 @@ def wait_for_preference_recovery(device, next_scan):
             return pause_between_probes(finished, next_scan)
         # Repeated global reads can keep the guest busy throughout recovery.
         # Count each read and scan toward the spacing between starts.
-        # In a short window, give subsecond misses the same quiet stage
-        # as slow pairs. Keep the full backoff for longer stalls.
         misses += 1
-        pause = HOSTED_STAGE_LIMIT
-        if misses >= 3 and (elapsed >= HOSTED_STAGE_LIMIT or not short_probe_window()):
-            pause = max(pause, MAX_LATENCY - elapsed)
+        pause = isolated_read_pause(misses, elapsed)
         next_scan = pause_between_probes(finished, next_scan, pause=pause)
 
 

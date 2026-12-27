@@ -1502,6 +1502,21 @@ run_edge_case_once edge-direct-network-drop
                 recover('device', None)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in pauses])
 
+    def test_short_window_restores_spacing_during_persistent_guest_stalls(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([0.625] * 5 + [0.875, 0.75, 0.375])
+
+        def read(*_):
+            clock.monotonic.return_value += next(durations)
+            return 'ok'
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='60', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(recover.__globals__, time=clock, sample=read):
+            recover('device', None)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 1, 1, 1, 2.125, 2.25, 1)])
+
     def test_isolated_reads_back_off_under_sustained_load_and_charge_scan_time(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         clock = mock.Mock()
