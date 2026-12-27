@@ -1037,13 +1037,20 @@ static void response_add_header(net_response *response, const char *line, size_t
         if (!is_field_char((uint8_t)*c)) header->valid = false;
 }
 
-static void response_free(net_response *response) {
-    conn_close(response->conn);
+static void response_clear_headers(net_response *response) {
     for (size_t i = 0; i < response->header_count; i++) {
         free(response->headers[i].name);
         free(response->headers[i].value);
     }
     free(response->headers);
+    response->headers = NULL;
+    response->header_count = 0;
+    response->header_cap = 0;
+}
+
+static void response_free(net_response *response) {
+    conn_close(response->conn);
+    response_clear_headers(response);
     memset(response, 0, sizeof *response);
 }
 
@@ -1083,41 +1090,56 @@ static const char *parse_status_line(const char *line, uint16_t *status, bool *h
  * error and *io the underlying io error, when there is one (retry decisions). */
 static bool read_head(net_conn *conn, const char *method, const char *url_text, net_response *response,
                       net_io_error *io, cg_net_error *err) {
+    enum { MAX_INTERIM_RESPONSES = 16 };
     cg_buf line = {0};
-    if (!read_line(conn, "the status line", &line, io)) {
-        io_transport_fail(err, url_text, io);
-        cg_buf_free(&line);
-        return false;
-    }
-    char *status_line = cg_utf8_lossy((const uint8_t *)line.data, line.len);
     bool http10 = false;
-    char scratch[64];
-    const char *bad = parse_status_line(status_line, &response->status, &http10, scratch, sizeof scratch);
-    free(status_line);
-    if (bad) {
-        transport_fail(err, UREQ_BAD_STATUS, url_text, bad, NULL);
-        cg_buf_free(&line);
-        return false;
-    }
-    while (response->header_count <= MAX_HEADER_COUNT) {
-        if (!read_line(conn, "a header", &line, io)) {
+    for (int interim = 0;; interim++) {
+        response_clear_headers(response);
+        if (!read_line(conn, "the status line", &line, io)) {
             io_transport_fail(err, url_text, io);
             cg_buf_free(&line);
             return false;
         }
-        if (line.len == 0) break;
-        response_add_header(response, line.data, line.len);
+        char *status_line = cg_utf8_lossy((const uint8_t *)line.data, line.len);
+        char scratch[64];
+        const char *bad = parse_status_line(status_line, &response->status, &http10, scratch, sizeof scratch);
+        free(status_line);
+        if (bad) {
+            transport_fail(err, UREQ_BAD_STATUS, url_text, bad, NULL);
+            cg_buf_free(&line);
+            return false;
+        }
+        while (response->header_count <= MAX_HEADER_COUNT) {
+            if (!read_line(conn, "a header", &line, io)) {
+                io_transport_fail(err, url_text, io);
+                cg_buf_free(&line);
+                return false;
+            }
+            if (line.len == 0) break;
+            response_add_header(response, line.data, line.len);
+        }
+        if (response->header_count > MAX_HEADER_COUNT) {
+            cg_buf_free(&line);
+            char message[64];
+            snprintf(message, sizeof message, "more than %d header fields in response", MAX_HEADER_COUNT);
+            return transport_fail(err, UREQ_BAD_HEADER, url_text, message, NULL);
+        }
+        if (response->status >= 100 && response->status < 200 && response->status != 101) {
+            response_clear_headers(response);
+            if (interim >= MAX_INTERIM_RESPONSES) {
+                cg_buf_free(&line);
+                return transport_fail(err, UREQ_BAD_STATUS, url_text, "too many informational responses", NULL);
+            }
+            continue;
+        }
+        break;
     }
     cg_buf_free(&line);
-    if (response->header_count > MAX_HEADER_COUNT) {
-        char message[64];
-        snprintf(message, sizeof message, "more than %d header fields in response", MAX_HEADER_COUNT);
-        return transport_fail(err, UREQ_BAD_HEADER, url_text, message, NULL);
-    }
     const char *connection = response_header(response, "connection");
     if (http10) response->keep_alive = connection && strcasecmp(connection, "keep-alive") == 0;
     else response->keep_alive = !(connection && strcasecmp(connection, "close") == 0);
-    bool no_body = strcasecmp(method, "HEAD") == 0 || response->status == 204 || response->status == 304;
+    bool no_body = strcasecmp(method, "HEAD") == 0 || (response->status >= 100 && response->status < 200) ||
+                   response->status == 204 || response->status == 304;
     const char *transfer_encoding = response_header(response, "transfer-encoding");
     uint64_t length;
     if (no_body) {

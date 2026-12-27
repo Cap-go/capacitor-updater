@@ -2347,6 +2347,163 @@ restore_locale:
     return true;
 }
 
+typedef struct {
+    int listen_fd;
+    const char *raw_reply;
+    size_t raw_reply_len;
+} raw_http_server;
+
+static void *raw_http_server_main(void *ctx) {
+    raw_http_server *srv = ctx;
+    int client = accept(srv->listen_fd, NULL, NULL);
+    if (client < 0) return NULL;
+    char req[4096];
+    size_t used = 0;
+    while (used < sizeof req - 1) {
+        ssize_t n = recv(client, req + used, sizeof req - 1 - used, 0);
+        if (n <= 0) break;
+        used += (size_t)n;
+        req[used] = '\0';
+        if (strstr(req, "\r\n\r\n")) break;
+    }
+    size_t sent = 0;
+    while (sent < srv->raw_reply_len) {
+        ssize_t n = send(client, srv->raw_reply + sent, srv->raw_reply_len - sent, 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+    close(client);
+    return NULL;
+}
+
+static bool start_raw_http_server(raw_http_server *srv, pthread_t *thread, uint16_t *port_out,
+                                  const char *raw_reply, size_t raw_reply_len) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(fd, 1) != 0) {
+        close(fd);
+        return false;
+    }
+    socklen_t alen = sizeof addr;
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        close(fd);
+        return false;
+    }
+    srv->listen_fd = fd;
+    srv->raw_reply = raw_reply;
+    srv->raw_reply_len = raw_reply_len;
+    *port_out = ntohs(addr.sin_port);
+    if (pthread_create(thread, NULL, raw_http_server_main, srv) != 0) {
+        close(fd);
+        srv->listen_fd = -1;
+        return false;
+    }
+    return true;
+}
+
+static bool test_17_http_1xx_early_hints(void) {
+    static const char REPLY[] =
+        "HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"version\":\"1\"}";
+    raw_http_server srv = {.listen_fd = -1};
+    pthread_t th;
+    uint16_t port = 0;
+    CHECK(start_raw_http_server(&srv, &th, &port, REPLY, strlen(REPLY)), "start 103 loopback server");
+
+    char *dir = make_subdir("http-1xx");
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    char *url = cg_fmt("http://127.0.0.1:%u/latest", (unsigned)port);
+    cj *req = cj_objv("url", cj_str(url), "useEngineHttp", cj_bool(true), "httpsOnly", cj_bool(false), "http3",
+                      cj_bool(false), NULL);
+    int64_t t0 = mono_ms();
+    cj *res = engine_call(eng, "test.http", req);
+    int64_t elapsed = mono_ms() - t0;
+    pthread_join(th, NULL);
+    close(srv.listen_fd);
+    cj_free(req);
+    free(url);
+
+    CHECK(cj_get_bool(res, "ok", false), "103+200 response succeeded");
+    CHECK(elapsed < 5000, "103+200 response did not time out (%" PRId64 " ms)", elapsed);
+    const cj *val = cj_get(res, "value");
+    int64_t status = 0;
+    cj_as_i64(cj_get(val, "status"), &status);
+    char *expected_hex = cg_text_hex_encode((const uint8_t *)"{\"version\":\"1\"}", 15);
+    bool body_ok = streq(cj_get_str(val, "bodyHex"), expected_hex);
+    free(expected_hex);
+    cj_free(res);
+    CHECK(status == 200, "expected status 200 after 103, got %" PRId64, status);
+    CHECK(body_ok, "expected exact body {\"version\":\"1\"} after 103");
+
+    /* Cap consecutive interim 1xx responses at 16 (send 17 consecutive 103 frames). */
+    cg_buf spam = {0};
+    for (int i = 0; i < 17; i++) cg_buf_puts(&spam, "HTTP/1.1 103 Early Hints\r\n\r\n");
+    raw_http_server srv2 = {.listen_fd = -1};
+    pthread_t th2;
+    uint16_t port2 = 0;
+    CHECK(start_raw_http_server(&srv2, &th2, &port2, spam.data, spam.len), "start 1xx cap server");
+    char *url2 = cg_fmt("http://127.0.0.1:%u/spam", (unsigned)port2);
+    cj *req2 = cj_objv("url", cj_str(url2), "useEngineHttp", cj_bool(true), "httpsOnly", cj_bool(false), "http3",
+                       cj_bool(false), NULL);
+    cj *res2 = engine_call(eng, "test.http", req2);
+    pthread_join(th2, NULL);
+    close(srv2.listen_fd);
+    cg_buf_free(&spam);
+    cj_free(req2);
+    free(url2);
+    char *err_text = cj_print(res2);
+    bool failed_ok = !cj_get_bool(res2, "ok", true);
+    bool has_msg = err_text && strstr(err_text, "too many informational responses") != NULL;
+    free(err_text);
+    cj_free(res2);
+    CHECK(failed_ok && has_msg, "17 consecutive 103 responses must fail with cap error");
+
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
+static bool test_18_json_embedded_nul_object_keys(void) {
+    static const char INPUT[] = "{\"version\":\"2.0.0\",\"version\\u0000ignored\":\"1.0.0\"}";
+    char *err = NULL;
+    cj *obj = cj_parse(INPUT, &err);
+    free(err);
+    CHECK(cj_is_obj(obj), "parsed object with embedded NUL key");
+    CHECK(cj_len(obj) == 2, "expected 2 distinct keys, got %zu", cj_len(obj));
+    CHECK(streq(cj_get_str(obj, "version"), "2.0.0"), "plain 'version' key preserved");
+    CHECK(!cj_key_has_nul(obj, 0), "key 0 has no embedded NUL");
+    CHECK(cj_key_has_nul(obj, 1), "key 1 has embedded NUL");
+    CHECK(cj_key_len_at(obj, 1) == strlen("version") + 1 + strlen("ignored"),
+          "key 1 length preserved (%zu)", cj_key_len_at(obj, 1));
+
+    char *printed = cj_print(obj);
+    bool print_ok = streq(printed, INPUT);
+    free(printed);
+    CHECK(print_ok, "cj_print preserved both keys");
+
+    cj *cloned = cj_clone(obj);
+    char *cloned_text = cj_print(cloned);
+    bool clone_eq = cj_eq(obj, cloned) && streq(cloned_text, INPUT);
+    free(cloned_text);
+    CHECK(clone_eq, "cj_clone and cj_eq preserved length-aware keys");
+
+    cj *other = cj_parse("{\"version\":\"2.0.0\",\"version\\u0000other\":\"1.0.0\"}", NULL);
+    bool not_eq = !cj_eq(obj, other);
+    cj_free(other);
+    cj_free(cloned);
+    cj_free(obj);
+    CHECK(not_eq, "cj_eq distinguishes keys differing after embedded NUL");
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -2379,6 +2536,8 @@ int main(int argc, char **argv) {
         {"14_ops_embedded_nul_and_manifest_https", test_14_ops_embedded_nul_and_manifest_https},
         {"15_timer_upper_bounds_and_background_delay_guard", test_15_timer_upper_bounds_and_background_delay_guard},
         {"16_locale_independent_json_and_timeout_clamping", test_16_locale_independent_json_and_timeout_clamping},
+        {"17_http_1xx_early_hints", test_17_http_1xx_early_hints},
+        {"18_json_embedded_nul_object_keys", test_18_json_embedded_nul_object_keys},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

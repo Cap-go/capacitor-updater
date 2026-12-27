@@ -35,6 +35,7 @@ typedef struct cj cj;
 
 typedef struct cj_member {
     char *key;
+    size_t key_len;
     cj *value;
 } cj_member;
 
@@ -112,6 +113,7 @@ cj *cj_get(const cj *object, const char *key);
 cj *cj_path(const cj *value, ...);
 /* Stores value (owned) under key, replacing an existing one. No-op (value freed) if not an object. */
 void cj_set(cj *object, const char *key, cj *value);
+void cj_setn(cj *object, const char *key, size_t key_len, cj *value);
 /* Removes and returns the value (caller owns), NULL when absent. */
 cj *cj_take(cj *object, const char *key);
 bool cj_remove(cj *object, const char *key);
@@ -127,6 +129,8 @@ bool cj_get_bool(const cj *object, const char *key, bool fallback);
 size_t cj_len(const cj *value);
 cj *cj_at(const cj *array, size_t index);
 const char *cj_key_at(const cj *object, size_t index);
+size_t cj_key_len_at(const cj *object, size_t index);
+bool cj_key_has_nul(const cj *object, size_t index);
 cj *cj_value_at(const cj *object, size_t index);
 void cj_push(cj *array, cj *value);
 /* Removes and returns element `index` (caller owns). */

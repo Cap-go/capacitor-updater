@@ -199,7 +199,11 @@ cj *cg_bundle_info_to_raw(const cg_bundle_info *info) {
  * (`{"SUCCESS":{}}`), anything else is read as a string (non-strings read as "" = pending);
  * unknown values are errors. */
 static cg_bundle_status status_of(const cj *status) {
-    if (cj_is_obj(status) && cj_len(status) == 1) return status_or(cj_key_at(status, 0), CG_BUNDLE_ERROR);
+    if (cj_is_obj(status) && cj_len(status) == 1) {
+        if (cj_key_has_nul(status, 0)) return CG_BUNDLE_ERROR;
+        return status_or(cj_key_at(status, 0), CG_BUNDLE_ERROR);
+    }
+    if (cj_str_has_nul(status)) return CG_BUNDLE_ERROR;
     return status_or(cj_as_str(status), CG_BUNDLE_ERROR);
 }
 

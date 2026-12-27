@@ -543,7 +543,7 @@ void cg_telemetry_report_previous_render_process_gone(cg_engine *engine) {
     for (size_t i = 0; i < cj_len(stored); i++) {
         const cj *value = cj_value_at(stored, i);
         char *text = cj_is_str(value) ? cg_strdup(cj_as_str(value)) : cj_print(value);
-        cj_set(metadata, cj_key_at(stored, i), cj_str_own(text));
+        cj_setn(metadata, cj_key_at(stored, i), cj_key_len_at(stored, i), cj_str_own(text));
     }
     cj_free(stored);
     cj_set(metadata, "reported_after_restart", cj_str("true"));

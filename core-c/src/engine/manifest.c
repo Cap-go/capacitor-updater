@@ -195,6 +195,7 @@ static builtin_hash_table *parse_builtin_table(const char *source, const char *j
     table->entries = cg_calloc(n, sizeof(builtin_hash_entry));
     size_t count = 0;
     for (size_t i = 0; i < n; i++) {
+        if (cj_key_has_nul(files, i)) continue;
         const char *key = cj_key_at(files, i);
         const cj *val = cj_value_at(files, i);
         const char *hash = NULL;

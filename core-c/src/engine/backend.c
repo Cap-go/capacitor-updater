@@ -243,11 +243,18 @@ static cj *json_request(cg_engine *engine, const char *url, const cj *body) {
         ret = cj_obj();
         for (size_t i = 0; i < cj_len(parsed); i++) {
             const char *key = cj_key_at(parsed, i);
+            size_t key_len = cj_key_len_at(parsed, i);
             const cj *value = cj_value_at(parsed, i);
-            if (strcmp(key, "error") == 0 || strcmp(key, "kind") == 0 || strcmp(key, "message") == 0 ||
-                strcmp(key, "version") == 0 || strcmp(key, "statusCode") == 0)
+            if ((key_len == 5 && memcmp(key, "error", 5) == 0) ||
+                (key_len == 4 && memcmp(key, "kind", 4) == 0) ||
+                (key_len == 7 && memcmp(key, "message", 7) == 0) ||
+                (key_len == 7 && memcmp(key, "version", 7) == 0) ||
+                (key_len == 10 && memcmp(key, "statusCode", 10) == 0))
                 continue;
-            cj_set(ret, strcmp(key, "session_key") == 0 ? "sessionKey" : key, cj_clone(value));
+            if (key_len == 11 && memcmp(key, "session_key", 11) == 0)
+                cj_set(ret, "sessionKey", cj_clone(value));
+            else
+                cj_setn(ret, key, key_len, cj_clone(value));
         }
         if (status == 429) {
             cg_remote_block block;
@@ -295,7 +302,11 @@ static cj *json_request(cg_engine *engine, const char *url, const cj *body) {
         cj_set(ret, "statusCode", cj_u64(status));
         for (size_t i = 0; i < cj_len(parsed); i++) {
             const char *key = cj_key_at(parsed, i);
-            cj_set(ret, strcmp(key, "session_key") == 0 ? "sessionKey" : key, cj_clone(cj_value_at(parsed, i)));
+            size_t key_len = cj_key_len_at(parsed, i);
+            if (key_len == 11 && memcmp(key, "session_key", 11) == 0)
+                cj_set(ret, "sessionKey", cj_clone(cj_value_at(parsed, i)));
+            else
+                cj_setn(ret, key, key_len, cj_clone(cj_value_at(parsed, i)));
         }
     }
     cg_remote_block_clear(&block);

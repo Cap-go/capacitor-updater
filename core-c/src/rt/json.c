@@ -161,7 +161,8 @@ cj *cj_clone(const cj *value) {
         object->v.o.items = cg_calloc(value->v.o.len ? value->v.o.len : 1, sizeof(cj_member));
         object->v.o.cap = value->v.o.len ? value->v.o.len : 1;
         for (size_t i = 0; i < value->v.o.len; i++) {
-            object->v.o.items[i].key = cg_strdup(value->v.o.items[i].key);
+            object->v.o.items[i].key = cg_strndup(value->v.o.items[i].key, value->v.o.items[i].key_len);
+            object->v.o.items[i].key_len = value->v.o.items[i].key_len;
             object->v.o.items[i].value = cj_clone(value->v.o.items[i].value);
         }
         object->v.o.len = value->v.o.len;
@@ -189,7 +190,9 @@ bool cj_eq(const cj *a, const cj *b) {
     case CJ_OBJECT:
         if (a->v.o.len != b->v.o.len) return false;
         for (size_t i = 0; i < a->v.o.len; i++) {
-            if (strcmp(a->v.o.items[i].key, b->v.o.items[i].key) != 0) return false;
+            size_t len = a->v.o.items[i].key_len;
+            if (len != b->v.o.items[i].key_len) return false;
+            if (len > 0 && memcmp(a->v.o.items[i].key, b->v.o.items[i].key, len) != 0) return false;
             if (!cj_eq(a->v.o.items[i].value, b->v.o.items[i].value)) return false;
         }
         return true;
@@ -252,12 +255,23 @@ bool cj_as_f64(const cj *value, double *out) {
     return true;
 }
 
+static int cmp_key(const char *a, size_t a_len, const char *b, size_t b_len) {
+    size_t min_len = a_len < b_len ? a_len : b_len;
+    if (min_len > 0) {
+        int cmp = memcmp(a, b, min_len);
+        if (cmp != 0) return cmp;
+    }
+    if (a_len < b_len) return -1;
+    if (a_len > b_len) return 1;
+    return 0;
+}
+
 /* Binary search: index of key, or the insertion point with *found = false. */
-static size_t find_key(const cj *object, const char *key, bool *found) {
+static size_t find_keyn(const cj *object, const char *key, size_t key_len, bool *found) {
     size_t lo = 0, hi = object->v.o.len;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        int cmp = strcmp(object->v.o.items[mid].key, key);
+        int cmp = cmp_key(object->v.o.items[mid].key, object->v.o.items[mid].key_len, key, key_len);
         if (cmp == 0) {
             *found = true;
             return mid;
@@ -272,7 +286,7 @@ static size_t find_key(const cj *object, const char *key, bool *found) {
 cj *cj_get(const cj *object, const char *key) {
     if (!cj_is_obj(object) || !key) return NULL;
     bool found;
-    size_t index = find_key(object, key, &found);
+    size_t index = find_keyn(object, key, strlen(key), &found);
     return found ? object->v.o.items[index].value : NULL;
 }
 
@@ -291,14 +305,14 @@ cj *cj_path(const cj *value, ...) {
 
 bool cj_has(const cj *object, const char *key) { return cj_get(object, key) != NULL; }
 
-void cj_set(cj *object, const char *key, cj *value) {
+void cj_setn(cj *object, const char *key, size_t key_len, cj *value) {
     if (!value) value = cj_null();
     if (!cj_is_obj(object) || !key) {
         cj_free(value);
         return;
     }
     bool found;
-    size_t index = find_key(object, key, &found);
+    size_t index = find_keyn(object, key, key_len, &found);
     if (found) {
         cj_free(object->v.o.items[index].value);
         object->v.o.items[index].value = value;
@@ -310,9 +324,18 @@ void cj_set(cj *object, const char *key, cj *value) {
     }
     memmove(&object->v.o.items[index + 1], &object->v.o.items[index],
             (object->v.o.len - index) * sizeof(cj_member));
-    object->v.o.items[index].key = cg_strdup(key);
+    object->v.o.items[index].key = cg_strndup(key, key_len);
+    object->v.o.items[index].key_len = key_len;
     object->v.o.items[index].value = value;
     object->v.o.len++;
+}
+
+void cj_set(cj *object, const char *key, cj *value) {
+    if (!key) {
+        cj_free(value);
+        return;
+    }
+    cj_setn(object, key, strlen(key), value);
 }
 
 cj *cj_entry(cj *object, const char *key, cj *value) {
@@ -321,7 +344,7 @@ cj *cj_entry(cj *object, const char *key, cj *value) {
         cj_free(value);
         return existing;
     }
-    if (!cj_is_obj(object)) {
+    if (!cj_is_obj(object) || !key) {
         cj_free(value);
         return NULL;
     }
@@ -333,7 +356,7 @@ cj *cj_entry(cj *object, const char *key, cj *value) {
 cj *cj_take(cj *object, const char *key) {
     if (!cj_is_obj(object) || !key) return NULL;
     bool found;
-    size_t index = find_key(object, key, &found);
+    size_t index = find_keyn(object, key, strlen(key), &found);
     if (!found) return NULL;
     cj *value = object->v.o.items[index].value;
     free(object->v.o.items[index].key);
@@ -374,6 +397,16 @@ cj *cj_at(const cj *array, size_t index) {
 const char *cj_key_at(const cj *object, size_t index) {
     if (!cj_is_obj(object) || index >= object->v.o.len) return NULL;
     return object->v.o.items[index].key;
+}
+
+size_t cj_key_len_at(const cj *object, size_t index) {
+    if (!cj_is_obj(object) || index >= object->v.o.len) return 0;
+    return object->v.o.items[index].key_len;
+}
+
+bool cj_key_has_nul(const cj *object, size_t index) {
+    if (!cj_is_obj(object) || index >= object->v.o.len) return false;
+    return memchr(object->v.o.items[index].key, 0, object->v.o.items[index].key_len) != NULL;
 }
 
 cj *cj_value_at(const cj *object, size_t index) {
@@ -511,7 +544,7 @@ static void print_value(cg_buf *out, const cj *value) {
         cg_buf_putc(out, '{');
         for (size_t i = 0; i < value->v.o.len; i++) {
             if (i) cg_buf_putc(out, ',');
-            print_string(out, value->v.o.items[i].key, strlen(value->v.o.items[i].key));
+            print_string(out, value->v.o.items[i].key, value->v.o.items[i].key_len);
             cg_buf_putc(out, ':');
             print_value(out, value->v.o.items[i].value);
         }
@@ -864,7 +897,7 @@ static cj *parse_object(parser *p) {
             cj_free(object);
             return NULL;
         }
-        cj_set(object, key, value); /* duplicate keys: last wins, like serde_json::Value */
+        cj_setn(object, key, key_len, value); /* duplicate keys: last wins, like serde_json::Value */
         free(key);
         skip_ws(p);
         if (p->pos >= p->len) {
