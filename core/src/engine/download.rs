@@ -558,7 +558,7 @@ impl Engine {
         cancel: &Cancel,
         start_reset_epoch: u64,
     ) -> CoreResult<BundleInfo> {
-        let installed = {
+        let (installed, next_outcome) = {
             let storage_lock = self.storage_lock();
             let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
             if cancel.is_cancelled()
@@ -580,11 +580,21 @@ impl Engine {
             installed.link = record.link.clone();
             installed.comment = record.comment.clone();
             self.save_bundle_info(record.id(), Some(&installed));
-            if request.set_next && !self.config().preview_session && !request.direct_update {
-                self.set_next_bundle(Some(record.id()));
-            }
-            installed
+            let next_outcome = if request.set_next && !self.config().preview_session && !request.direct_update {
+                Some(self.set_next_bundle_locked(record.id()))
+            } else {
+                None
+            };
+            (installed, next_outcome)
         };
+        if let Some(super::store::SetNextLocked::Updated {
+            bundle,
+            current_version,
+        }) = next_outcome
+        {
+            self.send_stats("set_next", Some(bundle.version_name()), Some(&current_version), None);
+            self.host.emit("setNext", &json!({ "bundle": bundle.to_js() }));
+        }
         self.progress(record.id(), 100);
         if request.emit_events {
             self.host
