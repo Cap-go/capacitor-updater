@@ -834,3 +834,48 @@ fn bundle_scoped_cancel_keeps_sibling_version_download() {
     assert_eq!(installed["status"], "pending");
     assert_eq!(installed["version"], "2.0.0");
 }
+
+#[test]
+fn concurrent_bundle_delete_during_scheduled_startup_never_resurrects_job_file() {
+    let server = FakeServer::start(|_| (429, vec![], vec![]));
+    for round in 0..25 {
+        let t = TestEngine::new(json!({ "statsUrl": "" }));
+        scheduling(&t);
+        t.host.reply_to_hook("cancelBundleDownload", json!({ "ok": true }));
+        let version = format!("2.0.{round}");
+        let caller = download_async(
+            &t.engine,
+            json!({
+                "url": format!("{}/b.zip", server.url),
+                "version": version,
+                "checksum": "abc",
+            }),
+        );
+        let id = scheduled_job(&t.host, 1);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let engine_run = t.engine.clone();
+        let id_run = id.clone();
+        let barrier_run = barrier.clone();
+        let runner = std::thread::spawn(move || {
+            barrier_run.wait();
+            engine_run
+                .call("runScheduledDownload", &json!({ "id": id_run }))
+                .unwrap()
+        });
+        let engine_del = t.engine.clone();
+        let id_del = id.clone();
+        let barrier_del = barrier.clone();
+        let deleter = std::thread::spawn(move || {
+            barrier_del.wait();
+            engine_del.call("bundleDelete", &json!({ "id": id_del })).unwrap()
+        });
+        let _ = runner.join().unwrap();
+        let del = deleter.join().unwrap();
+        let _ = caller.join().unwrap();
+        assert_eq!(del["deleted"], true, "round {round}: {del}");
+        assert!(
+            !job_file(t.root(), &id).exists(),
+            "round {round}: job file resurrected after concurrent bundleDelete"
+        );
+    }
+}

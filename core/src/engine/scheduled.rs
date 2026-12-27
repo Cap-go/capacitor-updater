@@ -170,7 +170,9 @@ impl Engine {
     }
 
     fn remove_job(&self, id: &str) {
-        let _ = fs::remove_file(self.job_path(id));
+        let path = self.job_path(id);
+        let _state = jobs();
+        let _ = fs::remove_file(&path);
     }
 
     /// Removes a job and its partial download files.
@@ -343,7 +345,8 @@ impl Engine {
             self.stats.participated_in_ownership.store(true, Ordering::SeqCst);
         }
         let start_reset_epoch = self.reset_epoch.load(Ordering::SeqCst);
-        let job = fs::read(self.job_path(id))
+        let job_file = self.job_path(id);
+        let job = fs::read(&job_file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         let request = job
@@ -378,6 +381,14 @@ impl Engine {
             publish(id, Scheduled::Settled(Err(error.clone())));
             return failure_reply(&error);
         }
+        let attempted_bytes = if !had_prior_attempt {
+            if let Some(object) = job.as_object_mut() {
+                object.insert("attempted".into(), json!(true));
+            }
+            serde_json::to_vec(&job).ok()
+        } else {
+            None
+        };
         let cancel = Cancel::default();
         {
             // Never let two overlapping attempts of the same job share `temp_{id}.tmp`.
@@ -417,16 +428,13 @@ impl Engine {
                     cancel: cancel.clone(),
                 },
             );
+            if let Some(bytes) = attempted_bytes.as_deref() {
+                if job_file.exists() {
+                    let _ = fsutil::write_atomically(&job_file, bytes);
+                }
+            }
         }
         self.register_existing_download_token(id, &request.version, &cancel);
-        if !had_prior_attempt && self.job_path(id).exists() {
-            if let Some(object) = job.as_object_mut() {
-                object.insert("attempted".into(), json!(true));
-            }
-            if let Ok(bytes) = serde_json::to_vec(&job) {
-                let _ = fsutil::write_atomically(&self.job_path(id), &bytes);
-            }
-        }
         let result = self.transfer_and_install(&request, &record, &cancel, true, start_reset_epoch);
         {
             let mut state = jobs();

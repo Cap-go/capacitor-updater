@@ -10617,6 +10617,108 @@ fn android_scheduled_retry_then_low_disk_space_clears_pre_request_refusal_and_hi
 }
 
 #[test]
+fn set_custom_id_empty_clears_persisted_id_even_when_persistence_disabled() {
+    let custom_id_key = "CapacitorUpdater.customId";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+    let seen_custom_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_custom_ids.clone();
+    let server = FakeServer::start(move |request| {
+        if request.url.starts_with("/updates") {
+            let cid = request.json()["custom_id"].as_str().unwrap_or_default().to_string();
+            seen_clone.lock().unwrap().push(cid);
+            FakeServer::json(
+                200,
+                json!({ "error": "no_new_version_available", "kind": "up_to_date" }),
+            )
+        } else {
+            FakeServer::json(200, json!({}))
+        }
+    });
+
+    let make_engine = || {
+        capgo_updater_core::engine::Engine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "8.0.0",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "14",
+                "deviceId": "device-custom-id",
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap()
+    };
+    let load_with_persist = |engine: &Arc<capgo_updater_core::engine::Engine>, persist: bool| {
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "autoUpdate": false,
+                        "persistCustomId": persist,
+                        "httpsOnly": false,
+                        "updateUrl": format!("{}/updates", server.url),
+                        "statsUrl": format!("{}/stats", server.url),
+                    },
+                    "native": {
+                        "versionName": "1.0.0",
+                        "versionCode": "10",
+                        "noBackupDir": root.join("nobackup").to_string_lossy(),
+                        "trackUncleanExits": false,
+                    },
+                }),
+            )
+            .unwrap();
+        engine.wait_for_cleanup_for_tests();
+    };
+
+    // 1. Save "user-42" with persistCustomId: true.
+    let e1 = make_engine();
+    load_with_persist(&e1, true);
+    e1.call(
+        "pluginMethod",
+        &json!({ "name": "setCustomId", "args": { "customId": "user-42" } }),
+    )
+    .unwrap();
+    assert_eq!(host.kv_get(custom_id_key, None).as_deref(), Some("user-42"));
+
+    // 2. Relaunch with persistCustomId: false; non-empty id does not overwrite persisted value.
+    let e2 = make_engine();
+    load_with_persist(&e2, false);
+    e2.call(
+        "pluginMethod",
+        &json!({ "name": "setCustomId", "args": { "customId": "ephemeral-99" } }),
+    )
+    .unwrap();
+    assert_eq!(host.kv_get(custom_id_key, None).as_deref(), Some("user-42"));
+
+    // 3. Clearing with "" removes persisted customId even though persistCustomId is false.
+    e2.call(
+        "pluginMethod",
+        &json!({ "name": "setCustomId", "args": { "customId": "" } }),
+    )
+    .unwrap();
+    assert_eq!(host.kv_get(custom_id_key, None), None);
+
+    // 4. Relaunch with persistCustomId: true and confirm "user-42" is not resurrected.
+    let e3 = make_engine();
+    load_with_persist(&e3, true);
+    assert_eq!(e3.config().custom_id, "");
+    e3.call("pluginMethod", &json!({ "name": "getLatest", "args": {} }))
+        .unwrap();
+    assert_eq!(seen_custom_ids.lock().unwrap().last().map(String::as_str), Some(""));
+}
+
+#[test]
 fn plain_reload_superseded_by_peer_does_not_arm_watchdog_for_peer() {
     use capgo_updater_core::host::{
         HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,

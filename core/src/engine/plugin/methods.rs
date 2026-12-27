@@ -346,8 +346,10 @@ impl Engine {
                     return Err(Rejection::new("setCustomId called without customId"));
                 };
                 self.configure(&json!({ "customId": custom_id }))?;
-                if self.plugin_config().persist_custom_id {
-                    self.kv_write(keys::CUSTOM_ID, (!custom_id.is_empty()).then_some(custom_id));
+                if custom_id.is_empty() {
+                    self.kv_write(keys::CUSTOM_ID, None);
+                } else if self.plugin_config().persist_custom_id {
+                    self.kv_write(keys::CUSTOM_ID, Some(custom_id));
                 }
                 Ok(Value::Null)
             }
