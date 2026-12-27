@@ -178,6 +178,7 @@ impl Engine {
         let native_build_changed = !stored_build.is_empty() && stored_build != native_build;
 
         self.prepare_default_channel(native_build_changed);
+        self.claim_stats_ownership();
         self.restore_pending_stats();
         // Before anything reads the current bundle: a bundle that crashed the app goes away.
         self.account_native_deaths(native.get("previousExits").and_then(Value::as_array).map(Vec::as_slice));
@@ -1869,7 +1870,7 @@ impl Engine {
             }
         }
         self.configure(&Value::Object(runtime))?;
-        self.restore_pending_stats();
+        self.restore_pending_stats_for_headless();
 
         if plugin_cfg.server_url_configured || !plugin_cfg.auto_update_enabled() {
             return Ok(json!({ "status": "skipped", "reason": "auto_update_disabled" }));

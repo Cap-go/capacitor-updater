@@ -57,7 +57,7 @@ pub struct Engine {
     /// Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving.
     pub(crate) reset_epoch: std::sync::atomic::AtomicU64,
     /// Leaf lock serializing `server_path` writes and `active_bundle_generation` bumps.
-    /// Strictly below `storage_lock`, `next_bundle_lock`, `install_lock`, and `plugin_state`.
+    /// Strictly below `storage_lock`, `next_bundle_lock`, `install_state`, and `plugin_state`.
     pub(crate) active_bundle_lock: Mutex<()>,
     /// Monotonically incremented whenever the active bundle path (`server_path`) changes.
     pub(crate) active_bundle_generation: std::sync::atomic::AtomicU64,
