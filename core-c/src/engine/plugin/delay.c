@@ -529,17 +529,25 @@ void cg_delay_check_cancel_delay(cg_engine *engine, cg_delay_source source) {
         bool keep;
         if (strcmp(condition->kind, "background") == 0) {
             if (source == CG_DELAY_FOREGROUND) {
-                int64_t delta = now - background_timestamp(engine);
-                if (delta < 0) delta = 0;
-                int64_t limit;
-                if (!parse_trimmed_i64(value, &limit)) {
+                char *trimmed = cg_trim(value);
+                int64_t limit = 0;
+                bool valid = !*trimmed || cg_parse_i64(trimmed, &limit);
+                free(trimmed);
+                if (!valid || limit < 0) {
                     cg_warn(host,
                             "Background condition (value: %s) had an invalid value at index %zu. We will likely "
                             "remove it.",
                             value, index);
-                    limit = 0;
+                    keep = false;
+                } else {
+                    int64_t bg_ts = background_timestamp(engine);
+                    if (bg_ts <= 0) {
+                        keep = true;
+                    } else {
+                        int64_t delta = now > bg_ts ? now - bg_ts : 0;
+                        keep = delta <= limit;
+                    }
                 }
-                keep = delta <= limit;
             } else {
                 keep = true;
             }

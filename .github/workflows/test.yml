@@ -192,6 +192,8 @@ jobs:
         run: |
           cmake -S core-c -B core-c/build -DCAPGO_TEST_SUPPORT=ON
           cmake --build core-c/build -j "$(nproc)"
+      - name: Run standalone C v9 parity and TLS resumption tests
+        run: ./core-c/build/capgo_c_v9_tests native-contract-tests
       - name: Test C core (the Rust core's suite, through the C ABI)
         working-directory: core
         run: CAPGO_CORE_LIB="$GITHUB_WORKSPACE/core-c/build/libcapgo_updater_core.so" cargo test --locked --features test-support
@@ -242,6 +244,7 @@ jobs:
           CC=clang cmake -S core-c -B core-c/build-ubsan -DCAPGO_TEST_SUPPORT=ON -DCMAKE_BUILD_TYPE=Debug \
             "-DCMAKE_C_FLAGS=-fsanitize=undefined -fsanitize-trap=undefined"
           cmake --build core-c/build-ubsan -j "$(nproc)"
+          ./core-c/build-ubsan/capgo_c_v9_tests native-contract-tests
           cd core
           CAPGO_CORE_LIB="$GITHUB_WORKSPACE/core-c/build-ubsan/libcapgo_updater_core.so" cargo test --locked --features test-support --tests
       - name: Test C core under Valgrind memcheck

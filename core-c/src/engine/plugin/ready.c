@@ -9,6 +9,7 @@
 
 #include "engine/plugin/ready.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -75,16 +76,19 @@ static bool take_pending_ready_wait(cg_engine *engine, uint64_t *token) {
 bool cg_ready_wait_for_app_ready(cg_engine *engine, uint64_t token, int64_t timeout_ms) {
     /* notifyAppReady comes through the host's method lane. */
     cg_release_method_lane();
+    if (timeout_ms < 0) timeout_ms = 0;
     cg_ready_signal *ready = &engine->plugin.ready;
     cg_lock(&ready->lock);
-    int64_t deadline = cg_mono_ms() + timeout_ms;
+    int64_t now = cg_mono_ms();
+    int64_t deadline = timeout_ms > INT64_MAX - now ? INT64_MAX : now + timeout_ms;
     bool timed_out = false;
     while (ready->signals <= token) {
-        int64_t left = deadline - cg_mono_ms();
-        if (left <= 0) {
+        int64_t current_ms = cg_mono_ms();
+        if (current_ms >= deadline) {
             timed_out = true;
             break;
         }
+        int64_t left = deadline - current_ms;
         cg_cond_wait_ms(&ready->changed, &ready->lock, left);
     }
     cg_unlock(&ready->lock);
@@ -151,7 +155,8 @@ void cg_ready_send_ready_to_js(cg_engine *engine, const cg_bundle_info *current,
     cg_bundle_info_copy(&emit->current, current);
     emit->message = cg_strdup(message);
     emit->token = token;
-    emit->timeout_ms = (int64_t)config.app_ready_timeout_ms;
+    emit->timeout_ms =
+        config.app_ready_timeout_ms > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)config.app_ready_timeout_ms;
     cg_plugin_config_clear(&config);
     cg_engine_spawn_weak(engine, "app-ready-timeout", ready_emit_main, emit, ready_emit_drop);
 }
@@ -168,7 +173,7 @@ int64_t cg_ready_app_ready_check_timeout(cg_engine *engine) {
         millis = config.pending_bundle_min_timeout_ms;
     cg_bundle_info_clear(&current);
     cg_plugin_config_clear(&config);
-    return (int64_t)millis;
+    return millis > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)millis;
 }
 
 typedef struct {
@@ -744,7 +749,7 @@ void cg_ready_show_splashscreen(cg_engine *engine) {
     if (timeout == 0) return;
     splash_timer *timer = cg_malloc(sizeof(splash_timer));
     timer->generation = generation;
-    timer->timeout_ms = (int64_t)timeout;
+    timer->timeout_ms = timeout > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)timeout;
     cg_engine_spawn_weak(engine, "app-ready-timeout", splash_timer_main, timer, free);
 }
 

@@ -271,6 +271,7 @@ typedef struct mock_host {
     size_t http_hook_body_len;
     int http_hook_calls;
     int cert_verdict; /* 1 = accept, 0 = reject */
+    bool apply_ok;
     bool free_on_release;
 } mock_host;
 
@@ -340,6 +341,11 @@ static char *mh_hook(void *ctx, const char *name, const char *payload_json) {
     cj *payload = payload_json ? cj_parse(payload_json, NULL) : cj_obj();
     pthread_mutex_lock(&h->lock);
     cj_push(h->hooks_seen, cj_str(name));
+    if (strcmp(name, "applyBundle") == 0 && h->apply_ok) {
+        pthread_mutex_unlock(&h->lock);
+        cj_free(payload);
+        return cg_strdup("{\"ok\":true,\"guard\":false}");
+    }
     if (strcmp(name, "cleartextPermitted") == 0) {
         pthread_mutex_unlock(&h->lock);
         cj_free(payload);
@@ -1854,6 +1860,281 @@ static bool test_13_tls_session_resumption(void) {
     return true;
 }
 
+static bool test_14_ops_embedded_nul_and_manifest_https(void) {
+    char *dir = make_subdir("ops-nul-manifest");
+    char *builtin = cg_fmt("%s/builtin", dir);
+    mkdir(builtin, 0700);
+    const char *html = "<html>v9-manifest-only</html>";
+    char *index_path = cg_fmt("%s/index.html", builtin);
+    CHECK(write_all_file(index_path, html, strlen(html)), "write builtin index.html");
+    free(index_path);
+    char *hash = sha256_of_bytes((const uint8_t *)html, strlen(html));
+
+    cj *extra = cj_objv("builtinDir", cj_str(builtin), "httpsOnly", cj_bool(true), NULL);
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+
+    /* Create a valid bundle and queue it as next. */
+    char *good_dir = cg_fmt("%s/versions/good000001", dir);
+    char *mkdir_cmd = cg_fmt("mkdir -p '%s'", good_dir);
+    int mrc = system(mkdir_cmd);
+    CHECK(mrc == 0, "mkdir good000001");
+    free(mkdir_cmd);
+    char *good_index = cg_fmt("%s/index.html", good_dir);
+    CHECK(write_all_file(good_index, "<html>good</html>", 17), "write good index.html");
+    free(good_index);
+    cj *save = cj_objv("id", cj_str("good000001"), "bundle",
+                       cj_objv("id", cj_str("good000001"), "version", cj_str("2.0.0"), "status", cj_str("pending"),
+                               "downloaded", cj_str("2026-01-01T00:00:00.000Z"), "checksum", cj_str("abc"), NULL),
+                       NULL);
+    cj *senv = engine_call(eng, "bundleSave", save);
+    CHECK(cj_get_bool(cj_get(senv, "value"), "saved", false), "saved good000001");
+    cj_free(senv);
+    cj_free(save);
+    cj_free(engine_call(eng, "bundleSetNext", cj_objv("id", cj_str("good000001"), NULL)));
+
+    /* Raw JSON strings with embedded \u0000 must fail strictly with invalid_input. */
+    static const struct {
+        const char *op;
+        const char *json;
+    } NUL_CASES[] = {
+        {"bundleGet", "{\"id\":\"good000001\\u0000evil\"}"},
+        {"bundleGetByName", "{\"version\":\"2.0.0\\u0000evil\"}"},
+        {"bundleSave", "{\"id\":\"good000001\\u0000evil\",\"bundle\":{\"id\":\"good000001\",\"version\":\"9.9.9\",\"status\":\"error\"}}"},
+        {"bundleSave", "{\"id\":\"other00001\",\"bundle\":{\"id\":\"good000001\\u0000evil\",\"version\":\"9.9.9\",\"status\":\"error\"}}"},
+        {"bundleDelete", "{\"id\":\"good000001\\u0000evil\"}"},
+        {"bundleSet", "{\"id\":\"good000001\\u0000evil\"}"},
+        {"bundleSetNext", "{\"id\":\"good000001\\u0000evil\"}"},
+        {"bundleSetSuccess", "{\"id\":\"good000001\\u0000evil\"}"},
+        {"previewMenuSet", "{\"id\":\"good000001\\u0000evil\"}"},
+        {"runScheduledDownload", "{\"id\":\"good000001\\u0000evil\"}"},
+        {"stopScheduledDownload", "{\"id\":\"good000001\\u0000evil\"}"},
+        {"populateDeltaCache", "{\"id\":\"good000001\\u0000evil\"}"},
+    };
+    for (size_t i = 0; i < sizeof NUL_CASES / sizeof NUL_CASES[0]; i++) {
+        char *raw = capgo_engine_call(eng, NUL_CASES[i].op, NUL_CASES[i].json);
+        cj *env = cj_parse(raw, NULL);
+        capgo_core_free(raw);
+        CHECK(!cj_get_bool(env, "ok", true), "%s rejected embedded NUL", NUL_CASES[i].op);
+        CHECK(streq(cj_get_str(cj_get(env, "error"), "code"), "invalid_input"), "%s returned invalid_input",
+              NUL_CASES[i].op);
+        cj_free(env);
+    }
+
+    /* good000001 remains untouched. */
+    cj *get_good = engine_call(eng, "bundleGet", cj_objv("id", cj_str("good000001"), NULL));
+    CHECK(streq(cj_get_str(cj_get(get_good, "value"), "status"), "pending"), "good000001 status intact");
+    CHECK(streq(cj_get_str(cj_get(get_good, "value"), "version"), "2.0.0"), "good000001 version intact");
+    cj_free(get_good);
+    cj *nxt = engine_call(eng, "bundleNext", NULL);
+    CHECK(streq(cj_get_str(cj_get(nxt, "value"), "id"), "good000001"), "next pointer intact");
+    cj_free(nxt);
+    struct stat st;
+    char *good_idx_chk = cg_fmt("%s/index.html", good_dir);
+    CHECK(stat(good_idx_chk, &st) == 0, "good000001 file intact");
+    free(good_idx_chk);
+
+    /* Intentional null and absent id still clear next. */
+    cj *clr1 = engine_call(eng, "bundleSetNext", cj_objv("id", cj_null(), NULL));
+    CHECK(cj_get_bool(cj_get(clr1, "value"), "set", false), "bundleSetNext(null) ok");
+    cj_free(clr1);
+    cj *n1 = engine_call(eng, "bundleNext", NULL);
+    CHECK(cj_is_null(cj_get(n1, "value")), "next cleared by null");
+    cj_free(n1);
+    cj_free(engine_call(eng, "bundleSetNext", cj_objv("id", cj_str("good000001"), NULL)));
+    cj *clr2 = engine_call(eng, "bundleSetNext", cj_obj());
+    CHECK(cj_get_bool(cj_get(clr2, "value"), "set", false), "bundleSetNext({}) ok");
+    cj_free(clr2);
+    cj *n2 = engine_call(eng, "bundleNext", NULL);
+    CHECK(cj_is_null(cj_get(n2, "value")), "next cleared by absent id");
+    cj_free(n2);
+
+    /* Manifest-only httpsOnly: true reuse (unused http:// URL & missing top-level URL) + cache miss rejection. */
+    cj *mf_reused = cj_arrv(cj_objv("file_name", cj_str("index.html"), "file_hash", cj_str(hash), "download_url",
+                                    cj_str("http://insecure.example/index.html"), NULL),
+                            CJ_END);
+    cj *dl_unused = engine_call(eng, "download",
+                                cj_objv("url", cj_str("http://insecure.example/unused.zip"), "version",
+                                        cj_str("4.1.0"), "manifest", cj_clone(mf_reused), NULL));
+    CHECK(cj_get_bool(dl_unused, "ok", false), "unused http:// url ignored for manifest reuse");
+    cj_free(dl_unused);
+
+    cj *miss_mf = cj_arrv(cj_objv("file_name", cj_str("missing.html"), "file_hash",
+                                  cj_str("0000000000000000000000000000000000000000000000000000000000000000"),
+                                  "download_url", cj_str("http://insecure.example/missing.html"), NULL),
+                          CJ_END);
+    cj *dl_miss = engine_call(eng, "download",
+                              cj_objv("version", cj_str("4.2.0"), "manifest", miss_mf, NULL));
+    CHECK(!cj_get_bool(dl_miss, "ok", true), "cache miss with insecure file URL rejected");
+    CHECK(streq(cj_get_str(cj_get(dl_miss, "error"), "code"), "https_only"), "error code is https_only");
+    cj_free(dl_miss);
+
+    /* Full foreground httpsOnly: true update cycle with manifest-only /updates JSON (no top-level url). */
+    cj *resp_obj = cj_objv("version", cj_str("4.3.0"), "manifest", mf_reused, NULL);
+    char *resp_json = cj_print(resp_obj);
+    cj_free(resp_obj);
+    pthread_mutex_lock(&h->lock);
+    h->http_hook_mode = 1;
+    h->http_hook_body = resp_json;
+    h->http_hook_body_len = strlen(resp_json);
+    h->http_hook_calls = 0;
+    pthread_mutex_unlock(&h->lock);
+    cj *load_cfg = cj_objv("config",
+                           cj_objv("autoUpdate", cj_str("atBackground"), "httpsOnly", cj_bool(true), "updateUrl",
+                                   cj_str("https://updates.example/latest"), "statsUrl", cj_str(""), NULL),
+                           "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj_free(engine_call(eng, "pluginLoad", load_cfg));
+    cj_free(load_cfg);
+    cj_free(engine_call(eng, "pluginMethod", cj_objv("name", cj_str("notifyAppReady"), "args", cj_obj(), NULL)));
+    cj_free(engine_call(eng, "pluginMethod", cj_objv("name", cj_str("triggerUpdateCheck"), "args", cj_obj(), NULL)));
+    bool queued_43 = false;
+    for (int i = 0; i < 150; i++) {
+        cj *nb = engine_call(eng, "bundleNext", NULL);
+        if (streq(cj_get_str(cj_get(nb, "value"), "version"), "4.3.0")) {
+            queued_43 = true;
+            cj_free(nb);
+            break;
+        }
+        cj_free(nb);
+        usleep(20000);
+    }
+    CHECK(queued_43, "manifest-only httpsOnly update cycle reused builtin and queued 4.3.0");
+    pthread_mutex_lock(&h->lock);
+    CHECK(h->http_hook_calls == 1, "only the update check hit network (calls=%d)", h->http_hook_calls);
+    pthread_mutex_unlock(&h->lock);
+
+    free(good_dir);
+    free(hash);
+    free(builtin);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
+static void *reset_thread_main(void *arg) {
+    CapgoEngine *eng = arg;
+    cj *res = engine_call(eng, "pluginMethod", cj_objv("name", cj_str("reset"), "args", cj_obj(), NULL));
+    bool ok = cj_get_bool(res, "ok", false) && cj_is_null(cj_get(cj_get(res, "value"), "reject"));
+    cj_free(res);
+    return ok ? (void *)1 : NULL;
+}
+
+static bool test_15_timer_upper_bounds_and_background_delay_guard(void) {
+    char *dir = make_subdir("timers-delay");
+    mock_host *h = mock_host_new();
+    h->apply_ok = true;
+    h->http_hook_mode = 1;
+    const char *up_to_date = "{\"kind\":\"up_to_date\",\"version\":\"1.0.0\"}";
+    h->http_hook_body = cg_strdup(up_to_date);
+    h->http_hook_body_len = strlen(up_to_date);
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+
+    /* INT64_MAX timer values must not overflow (UBSan) or spin the periodic check loop. */
+    cj *load_cfg = cj_objv(
+        "config",
+        cj_objv("autoUpdate", cj_str("atBackground"), "periodCheckDelay", cj_i64(INT64_MAX), "appReadyTimeout",
+                cj_i64(INT64_MAX), "autoSplashscreenTimeout", cj_i64(INT64_MAX), "httpsOnly", cj_bool(true),
+                "updateUrl", cj_str("https://updates.example/latest"), "statsUrl", cj_str(""), NULL),
+        "native",
+        cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), "reloadWaitsForAppReady", cj_bool(true),
+                NULL),
+        NULL);
+    cj_free(engine_call(eng, "pluginLoad", load_cfg));
+    cj_free(load_cfg);
+    usleep(150000);
+    pthread_mutex_lock(&h->lock);
+    CHECK(h->http_hook_calls == 0, "INT64_MAX periodCheckDelay did not spin (calls=%d)", h->http_hook_calls);
+    pthread_mutex_unlock(&h->lock);
+
+    /* reset with reloadWaitsForAppReady + appReadyTimeout=INT64_MAX waits until notifyAppReady without overflow. */
+    pthread_t reset_th;
+    CHECK(pthread_create(&reset_th, NULL, reset_thread_main, eng) == 0, "spawn reset thread");
+    bool saw_apply = false;
+    for (int i = 0; i < 150; i++) {
+        pthread_mutex_lock(&h->lock);
+        for (size_t k = 0; k < cj_len(h->hooks_seen); k++) {
+            if (streq(cj_as_str(cj_at(h->hooks_seen, k)), "applyBundle")) saw_apply = true;
+        }
+        pthread_mutex_unlock(&h->lock);
+        if (saw_apply) break;
+        usleep(10000);
+    }
+    CHECK(saw_apply, "reset called applyBundle");
+    cj_free(engine_call(eng, "pluginMethod", cj_objv("name", cj_str("notifyAppReady"), "args", cj_obj(), NULL)));
+    void *reset_ret = NULL;
+    pthread_join(reset_th, &reset_ret);
+    CHECK(reset_ret != NULL, "reset completed cleanly after notifyAppReady");
+
+    /* background delay missing timestamp -> kept. */
+    cj *bg_cond = cj_objv("delayConditions",
+                          cj_arrv(cj_objv("kind", cj_str("background"), "value", cj_str("5000"), NULL), CJ_END), NULL);
+    cj_free(engine_call(eng, "pluginMethod", cj_objv("name", cj_str("setMultiDelay"), "args", bg_cond, NULL)));
+    cj_free(bg_cond);
+    cj_free(engine_call(eng, "test.pluginForeground", NULL));
+    pthread_mutex_lock(&h->lock);
+    const char *stored = cj_get_str(h->kv, "DELAY_CONDITION_PREFERENCES_CAPGO");
+    CHECK(stored && strstr(stored, "5000") != NULL, "missing background timestamp kept condition");
+    pthread_mutex_unlock(&h->lock);
+
+    /* background delay after appTerminate (writes 0) -> kept. */
+    cj_free(engine_call(eng, "appTerminate", NULL));
+    cj_free(engine_call(eng, "test.pluginForeground", NULL));
+    pthread_mutex_lock(&h->lock);
+    stored = cj_get_str(h->kv, "DELAY_CONDITION_PREFERENCES_CAPGO");
+    CHECK(stored && strstr(stored, "5000") != NULL, "zero background timestamp kept condition");
+    pthread_mutex_unlock(&h->lock);
+
+    /* Positive past timestamp with empty value -> treated as 0 and removed. */
+    cj *empty_cond = cj_objv("delayConditions",
+                             cj_arrv(cj_objv("kind", cj_str("background"), "value", cj_str(""), NULL), CJ_END), NULL);
+    cj_free(engine_call(eng, "pluginMethod", cj_objv("name", cj_str("setMultiDelay"), "args", empty_cond, NULL)));
+    cj_free(empty_cond);
+    pthread_mutex_lock(&h->lock);
+    cj_set(h->kv, "BACKGROUND_TIMESTAMP_KEY_CAPGO", cj_str("1000"));
+    pthread_mutex_unlock(&h->lock);
+    cj_free(engine_call(eng, "test.pluginForeground", NULL));
+    pthread_mutex_lock(&h->lock);
+    CHECK(!cj_has(h->kv, "DELAY_CONDITION_PREFERENCES_CAPGO"), "empty value with past timestamp removed");
+    pthread_mutex_unlock(&h->lock);
+
+    /* Invalid ("abc") and negative ("-5") values are dropped even when timestamp is missing. */
+    cj *bad_cond = cj_objv(
+        "delayConditions",
+        cj_arrv(cj_objv("kind", cj_str("background"), "value", cj_str("abc"), NULL),
+                cj_objv("kind", cj_str("background"), "value", cj_str("-5"), NULL), CJ_END),
+        NULL);
+    cj_free(engine_call(eng, "pluginMethod", cj_objv("name", cj_str("setMultiDelay"), "args", bad_cond, NULL)));
+    cj_free(bad_cond);
+    pthread_mutex_lock(&h->lock);
+    cj_remove(h->kv, "BACKGROUND_TIMESTAMP_KEY_CAPGO");
+    pthread_mutex_unlock(&h->lock);
+    cj_free(engine_call(eng, "test.pluginForeground", NULL));
+    pthread_mutex_lock(&h->lock);
+    CHECK(!cj_has(h->kv, "DELAY_CONDITION_PREFERENCES_CAPGO"), "invalid/negative background values dropped");
+    pthread_mutex_unlock(&h->lock);
+
+    /* Positive past timestamp exceeding limit -> removed. */
+    cj *past_cond = cj_objv("delayConditions",
+                            cj_arrv(cj_objv("kind", cj_str("background"), "value", cj_str("5000"), NULL), CJ_END),
+                            NULL);
+    cj_free(engine_call(eng, "pluginMethod", cj_objv("name", cj_str("setMultiDelay"), "args", past_cond, NULL)));
+    cj_free(past_cond);
+    pthread_mutex_lock(&h->lock);
+    cj_set(h->kv, "BACKGROUND_TIMESTAMP_KEY_CAPGO", cj_str("1000"));
+    pthread_mutex_unlock(&h->lock);
+    cj_free(engine_call(eng, "test.pluginForeground", NULL));
+    pthread_mutex_lock(&h->lock);
+    CHECK(!cj_has(h->kv, "DELAY_CONDITION_PREFERENCES_CAPGO"), "expired background delay removed");
+    pthread_mutex_unlock(&h->lock);
+
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -1883,6 +2164,8 @@ int main(int argc, char **argv) {
         {"11_scheduled_inline_503_recovery", test_11_scheduled_inline_503_recovery},
         {"12_http3_hook_hybrid", test_12_http3_hook_hybrid},
         {"13_tls_session_resumption", test_13_tls_session_resumption},
+        {"14_ops_embedded_nul_and_manifest_https", test_14_ops_embedded_nul_and_manifest_https},
+        {"15_timer_upper_bounds_and_background_delay_guard", test_15_timer_upper_bounds_and_background_delay_guard},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;
@@ -1898,5 +2181,5 @@ int main(int argc, char **argv) {
     }
     rm_tree_shell(g_tmp_root);
     printf("\nSummary: %d/%d passed (%d assertions failed)\n", passed, tests_run, tests_failed);
-    return tests_failed == 0 ? 0 : 1;
+    return (tests_failed == 0 && passed == tests_run) ? 0 : 1;
 }

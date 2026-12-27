@@ -7,6 +7,7 @@
 #include "sync.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,8 +43,12 @@ void cg_cond_wait(cg_cond *cond, cg_mutex *mutex) { pthread_cond_wait(cond, mute
 void cg_cond_signal(cg_cond *cond) { pthread_cond_signal(cond); }
 void cg_cond_broadcast(cg_cond *cond) { pthread_cond_broadcast(cond); }
 
+/* Bound individual wait slices so INT64_MAX never trips EINVAL or 32-bit time_t overflow. */
+#define CG_MAX_WAIT_SLICE_MS 86400000LL
+
 bool cg_cond_wait_ms(cg_cond *cond, cg_mutex *mutex, int64_t timeout_ms) {
     if (timeout_ms < 0) timeout_ms = 0;
+    if (timeout_ms > CG_MAX_WAIT_SLICE_MS) timeout_ms = CG_MAX_WAIT_SLICE_MS;
     struct timespec ts;
 #ifdef CG_COND_RELATIVE
     ts.tv_sec = (time_t)(timeout_ms / 1000);
@@ -124,9 +129,12 @@ uint64_t cg_mono_ns(void) {
 int64_t cg_mono_ms(void) { return (int64_t)(cg_mono_ns() / 1000000ull); }
 
 void cg_sleep_ms(int64_t ms) {
-    if (ms <= 0) return;
-    struct timespec ts = {(time_t)(ms / 1000), (long)((ms % 1000) * 1000000)};
-    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+    while (ms > 0) {
+        int64_t slice = ms > CG_MAX_WAIT_SLICE_MS ? CG_MAX_WAIT_SLICE_MS : ms;
+        struct timespec ts = {(time_t)(slice / 1000), (long)((slice % 1000) * 1000000)};
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
+        }
+        ms -= slice;
     }
 }
 
@@ -167,11 +175,14 @@ void cg_event_wait(cg_event *event) {
 }
 
 bool cg_event_wait_ms(cg_event *event, int64_t timeout_ms) {
-    int64_t deadline = cg_mono_ms() + timeout_ms;
+    if (timeout_ms < 0) timeout_ms = 0;
+    int64_t now = cg_mono_ms();
+    int64_t deadline = timeout_ms > INT64_MAX - now ? INT64_MAX : now + timeout_ms;
     cg_lock(&event->mutex);
     while (!event->set) {
-        int64_t left = deadline - cg_mono_ms();
-        if (left <= 0) break;
+        int64_t current_ms = cg_mono_ms();
+        if (current_ms >= deadline) break;
+        int64_t left = deadline - current_ms;
         cg_cond_wait_ms(&event->cond, &event->mutex, left);
     }
     bool set = event->set;

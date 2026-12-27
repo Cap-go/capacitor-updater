@@ -663,10 +663,15 @@ static void emit_manifest_failure_summary(cg_engine *engine, const char *version
     cj_free(meta);
 }
 
-static bool require_manifest_https(cg_engine *engine, const cg_download_request *request, cg_error *err) {
+static bool require_manifest_https(cg_engine *engine, const cg_download_request *request, const cj *manifest,
+                                   cg_error *err) {
     if (!CG_CONFIG_FLAG(engine, https_only)) return true;
-    if (request->url && *request->url && !cg_policy_is_https_url(request->url)) {
-        char *message = cg_policy_https_only_message(request->url);
+    /* Non-empty manifests validate each file URL lazily right before network transfer so
+     * builtin, APK, and delta-cache reuse still succeeds without downloading. */
+    if (cj_is_arr(manifest) && cj_len(manifest) > 0) return true;
+    const char *url = cg_or_empty(request->url);
+    if (!cg_policy_is_https_url(url)) {
+        char *message = cg_policy_https_only_message(url);
         cg_host_log(&engine->host, CG_ERROR, message);
         return cg_err_set_own(err, "https_only", message);
     }
@@ -675,7 +680,7 @@ static bool require_manifest_https(cg_engine *engine, const cg_download_request 
 
 bool cg_manifest_download_manifest(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
                                    cg_error *err) {
-    if (!require_manifest_https(engine, request, err)) return false;
+    if (!require_manifest_https(engine, request, request->manifest, err)) return false;
     if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) return false;
     if (!cg_download_require_encryption_compiled(engine, err)) return false;
     if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
@@ -1329,7 +1334,7 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
                                       "prepare_or_schedule", err->code, err->code, 0);
         return false;
     }
-    if (!require_manifest_https(engine, request, err)) {
+    if (!require_manifest_https(engine, request, manifest, err)) {
         emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
                                       "prepare_or_schedule", err->code, err->code, 0);
         return false;

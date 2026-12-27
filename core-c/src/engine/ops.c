@@ -28,10 +28,19 @@
 #include "engine/stats.h"
 #include "engine/store.h"
 
-static const char *opt_str(const cj *input, const char *key) { return cj_get_str(input, key); }
+static bool opt_str_checked(const cj *input, const char *key, const char **out, cg_error *err) {
+    const cj *value = cj_get(input, key);
+    if (cj_str_has_nul(value)) {
+        cg_err_invalid_input(err, "`%s` must not contain NUL bytes", key);
+        return false;
+    }
+    *out = cj_as_str(value);
+    return true;
+}
 
 static const char *req_str(const cj *input, const char *key, cg_error *err) {
-    const char *value = opt_str(input, key);
+    const char *value = NULL;
+    if (!opt_str_checked(input, key, &value, err)) return NULL;
     if (!value) cg_err_invalid_input(err, "`%s` is required", key);
     return value;
 }
@@ -152,8 +161,10 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
 
     /* ---- store */
     if (IS("bundleGet")) {
+        const char *id = NULL;
+        if (!opt_str_checked(input, "id", &id, err)) return NULL;
         cg_bundle_info info;
-        cg_store_get_bundle_info(engine, opt_str(input, "id"), &info);
+        cg_store_get_bundle_info(engine, id, &info);
         return bundle(&info);
     }
     if (IS("bundleGetByName")) {
@@ -167,6 +178,10 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         if (!id) return NULL;
         const cj *raw = cj_get(input, "bundle");
         if (cj_is_null(raw)) return cj_objv("saved", cj_bool(cg_store_save_bundle_info(engine, id, NULL)), NULL);
+        if (cj_is_obj(raw) && cj_str_has_nul(cj_get(raw, "id"))) {
+            cg_err_invalid_input(err, "`bundle.id` must not contain NUL bytes");
+            return NULL;
+        }
         cg_bundle_info info;
         if (!cg_bundle_info_from_raw(raw, &info)) {
             cg_err_invalid_input(err, "invalid bundle");
@@ -208,8 +223,11 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         cg_bundle_info next;
         return cg_store_next_bundle(engine, &next) ? bundle(&next) : cj_null();
     }
-    if (IS("bundleSetNext"))
-        return cj_objv("set", cj_bool(cg_store_set_next_bundle(engine, opt_str(input, "id"))), NULL);
+    if (IS("bundleSetNext")) {
+        const char *id = NULL;
+        if (!opt_str_checked(input, "id", &id, err)) return NULL;
+        return cj_objv("set", cj_bool(cg_store_set_next_bundle(engine, id)), NULL);
+    }
     if (IS("bundleSetSuccess")) {
         cg_engine_weak *weak = cg_engine_downgrade(engine);
         cg_engine *strong = cg_engine_upgrade(weak);
@@ -228,8 +246,9 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         return cj_obj();
     }
     if (IS("bundleAutoReset")) {
-        cg_store_auto_reset(engine, cg_or_empty(opt_str(input, "nativeBuildVersion")),
-                            flag(input, "resetWhenNativeVersionChanged", true));
+        const char *native_build = NULL;
+        if (!opt_str_checked(input, "nativeBuildVersion", &native_build, err)) return NULL;
+        cg_store_auto_reset(engine, cg_or_empty(native_build), flag(input, "resetWhenNativeVersionChanged", true));
         return cj_obj();
     }
     if (IS("bundleCaptureResetState")) {
@@ -241,10 +260,15 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         return out;
     }
     if (IS("bundleRestoreResetState")) {
+        const char *current_path = NULL, *fallback_id = NULL, *next_id = NULL;
+        if (!opt_str_checked(input, "currentBundlePath", &current_path, err) ||
+            !opt_str_checked(input, "fallbackBundleId", &fallback_id, err) ||
+            !opt_str_checked(input, "nextBundleId", &next_id, err))
+            return NULL;
         cg_reset_state state = {
-            .current_bundle_path = (char *)cg_or_empty(opt_str(input, "currentBundlePath")),
-            .fallback_bundle_id = (char *)cg_or_empty(opt_str(input, "fallbackBundleId")),
-            .next_bundle_id = (char *)opt_str(input, "nextBundleId"),
+            .current_bundle_path = (char *)cg_or_empty(current_path),
+            .fallback_bundle_id = (char *)cg_or_empty(fallback_id),
+            .next_bundle_id = (char *)next_id,
         };
         cg_store_restore_reset_state(engine, &state);
         return cj_obj();
@@ -262,7 +286,13 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         cg_strs allowed = {0};
         if (cj_is_arr(ids)) {
             for (size_t i = 0; i < cj_len(ids); i++) {
-                const char *id = cj_as_str(cj_at(ids, i));
+                const cj *item = cj_at(ids, i);
+                if (cj_str_has_nul(item)) {
+                    cg_strs_free(&allowed);
+                    cg_err_invalid_input(err, "`allowedIds` must not contain NUL bytes");
+                    return NULL;
+                }
+                const char *id = cj_as_str(item);
                 if (id && !cg_strs_contains(&allowed, id)) cg_strs_push_copy(&allowed, id);
             }
         } else {
@@ -281,10 +311,13 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
     if (IS("statsSend")) {
         const cj *metadata = cj_get(input, "metadata");
         const char *action = req_str(input, "action", err);
-        if (!action) return NULL;
-        cg_stats_send_stats_with_callback(engine, action, opt_str(input, "versionName"),
-                                          opt_str(input, "oldVersionName"), cj_is_obj(metadata) ? metadata : NULL,
-                                          opt_str(input, "callbackId"));
+        const char *version_name = NULL, *old_version_name = NULL, *callback_id = NULL;
+        if (!action || !opt_str_checked(input, "versionName", &version_name, err) ||
+            !opt_str_checked(input, "oldVersionName", &old_version_name, err) ||
+            !opt_str_checked(input, "callbackId", &callback_id, err))
+            return NULL;
+        cg_stats_send_stats_with_callback(engine, action, version_name, old_version_name,
+                                          cj_is_obj(metadata) ? metadata : NULL, callback_id);
         return cj_obj();
     }
     if (IS("statsFlush")) {
@@ -306,30 +339,47 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
     }
 
     /* ---- backend */
-    if (IS("getLatest"))
-        return cg_backend_get_latest(engine, opt_str(input, "updateUrl"), opt_str(input, "channel"),
-                                     opt_str(input, "appId"));
+    if (IS("getLatest")) {
+        const char *update_url = NULL, *channel = NULL, *app_id = NULL;
+        if (!opt_str_checked(input, "updateUrl", &update_url, err) ||
+            !opt_str_checked(input, "channel", &channel, err) || !opt_str_checked(input, "appId", &app_id, err))
+            return NULL;
+        return cg_backend_get_latest(engine, update_url, channel, app_id);
+    }
     if (IS("setChannel")) {
         const char *channel = req_str(input, "channel", err);
-        if (!channel) return NULL;
-        return cg_backend_set_channel(engine, channel, opt_str(input, "persistKey"),
-                                      flag(input, "allowSetDefaultChannel", true),
-                                      cg_or_empty(opt_str(input, "configDefaultChannel")));
+        const char *persist_key = NULL, *config_default = NULL;
+        if (!channel || !opt_str_checked(input, "persistKey", &persist_key, err) ||
+            !opt_str_checked(input, "configDefaultChannel", &config_default, err))
+            return NULL;
+        return cg_backend_set_channel(engine, channel, persist_key, flag(input, "allowSetDefaultChannel", true),
+                                      cg_or_empty(config_default));
     }
-    if (IS("unsetChannel"))
-        return cg_backend_unset_channel(engine, opt_str(input, "persistKey"),
-                                        cg_or_empty(opt_str(input, "configDefaultChannel")),
+    if (IS("unsetChannel")) {
+        const char *persist_key = NULL, *config_default = NULL;
+        if (!opt_str_checked(input, "persistKey", &persist_key, err) ||
+            !opt_str_checked(input, "configDefaultChannel", &config_default, err))
+            return NULL;
+        return cg_backend_unset_channel(engine, persist_key, cg_or_empty(config_default),
                                         flag(input, "allowSetDefaultChannel", true));
-    if (IS("getChannel"))
-        return cg_backend_get_channel(engine, opt_str(input, "persistKey"),
-                                      cg_or_empty(opt_str(input, "configDefaultChannel")));
+    }
+    if (IS("getChannel")) {
+        const char *persist_key = NULL, *config_default = NULL;
+        if (!opt_str_checked(input, "persistKey", &persist_key, err) ||
+            !opt_str_checked(input, "configDefaultChannel", &config_default, err))
+            return NULL;
+        return cg_backend_get_channel(engine, persist_key, cg_or_empty(config_default));
+    }
     if (IS("listChannels")) return cg_backend_list_channels(engine);
     if (IS("bundleDownloadSize")) {
+        const char *update_url = NULL, *version = NULL;
+        if (!opt_str_checked(input, "updateUrl", &update_url, err) ||
+            !opt_str_checked(input, "version", &version, err))
+            return NULL;
         const cj *manifest = cj_get(input, "manifest");
         cj *entries = cj_is_arr(manifest) ? cj_clone(manifest) : cj_arr();
-        const char *update_url = opt_str(input, "updateUrl");
         char *url = update_url ? cg_strdup(update_url) : CG_CONFIG_DUP(engine, update_url);
-        cj *out = cg_backend_bundle_download_size(engine, url, opt_str(input, "version"), entries);
+        cj *out = cg_backend_bundle_download_size(engine, url, version, entries);
         free(url);
         cj_free(entries);
         return out;
@@ -354,9 +404,11 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         return out;
     }
     if (IS("missingBundleFiles")) {
+        const char *session_key = NULL;
+        if (!opt_str_checked(input, "sessionKey", &session_key, err)) return NULL;
         const cj *manifest = cj_get(input, "manifest");
         cj *entries = cj_is_arr(manifest) ? cj_clone(manifest) : cj_arr();
-        cj *out = cg_manifest_missing_bundle_files(engine, entries, cg_or_empty(opt_str(input, "sessionKey")));
+        cj *out = cg_manifest_missing_bundle_files(engine, entries, cg_or_empty(session_key));
         cj_free(entries);
         return out;
     }

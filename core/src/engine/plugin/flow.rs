@@ -1456,6 +1456,18 @@ impl Engine {
             self.flush_stats();
             return Ok(json!({ "status": "failed", "error": error.code, "message": error.message }));
         }
+        // A version that crashed the app natively twice in a row waits for another one.
+        self.forget_native_steps_except(&latest_version);
+        if self.native_step_failed(&latest_version) {
+            self.host.error(format!(
+                "Latest bundle {latest_version} crashed the app natively twice in a row: skipped until the server offers another version"
+            ));
+            return Ok(json!({
+                "status": "failed",
+                "error": "native_crash_blocked",
+                "message": "Latest version crashed the app natively. Aborting update."
+            }));
+        }
         let session_key = text(&response, "sessionKey").unwrap_or_default();
         let checksum = text(&response, "checksum").unwrap_or_default();
         if let Err(error) = self.require_encryption_compiled() {

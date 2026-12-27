@@ -8,6 +8,7 @@
  * (`CapgoEngineHost`) is adapted to CapgoHostCallbacks, so the engine sees one host interface. */
 
 #include <jni.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,24 +26,152 @@ static void clear_exception(JNIEnv *env) {
     }
 }
 
-/* Modified UTF-8 from Java -> malloc'd UTF-8 ("" for null). NULL with *err on failure. */
+/* Encodes UTF-16 code units from JNI to malloc'd standard UTF-8 (RFC 3629).
+ * Valid surrogate pairs become 4-byte UTF-8; lone surrogates become U+FFFD. */
+static char *utf16_to_utf8(const jchar *units, jsize len) {
+    if (len <= 0) return cg_strdup("");
+    size_t count = (size_t)len;
+    if (count > (SIZE_MAX - 1) / 3) return NULL;
+    size_t cap = count * 3 + 1; /* worst case: every unit emits 3 bytes (U+0800..U+FFFF or U+FFFD) */
+    char *out = cg_malloc(cap);
+    size_t pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t cp = units[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            if (i + 1 < count) {
+                uint32_t low = units[i + 1];
+                if (low >= 0xDC00u && low <= 0xDFFFu) {
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                    i++;
+                } else {
+                    cp = 0xFFFDu;
+                }
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
+        if (cp <= 0x7Fu) {
+            out[pos++] = (char)cp;
+        } else if (cp <= 0x7FFu) {
+            out[pos++] = (char)(0xC0u | (cp >> 6));
+            out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp <= 0xFFFFu) {
+            out[pos++] = (char)(0xE0u | (cp >> 12));
+            out[pos++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[pos++] = (char)(0xF0u | (cp >> 18));
+            out[pos++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[pos++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[pos] = '\0';
+    return out;
+}
+
+/* Decodes standard UTF-8 (RFC 3629) into a Java String via UTF-16 NewString.
+ * Invalid, overlong, surrogate, out-of-range, or truncated sequences become U+FFFD. */
+static jstring utf8_to_jstring(JNIEnv *env, const char *value) {
+    if (!value) return NULL;
+    size_t len = strlen(value);
+    if (len == 0) {
+        static const jchar empty = 0;
+        return (*env)->NewString(env, &empty, 0);
+    }
+    if (len > (size_t)INT32_MAX || len > SIZE_MAX / sizeof(jchar)) return NULL;
+    jchar *units = cg_malloc(len * sizeof(jchar)); /* UTF-16 code units never exceed UTF-8 byte count */
+    const uint8_t *bytes = (const uint8_t *)value;
+    size_t i = 0, pos = 0;
+    while (i < len) {
+        uint8_t b0 = bytes[i];
+        uint32_t cp = 0xFFFDu;
+        if (b0 < 0x80u) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < len) {
+            uint8_t b1 = bytes[i + 1];
+            if ((b1 & 0xC0u) == 0x80u) {
+                uint32_t cand = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+                if (cand >= 0x80u) {
+                    cp = cand;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < len) {
+            uint8_t b1 = bytes[i + 1];
+            uint8_t b2 = bytes[i + 2];
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                uint32_t cand =
+                    ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+                if (cand >= 0x800u && !(cand >= 0xD800u && cand <= 0xDFFFu)) {
+                    cp = cand;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < len) {
+            uint8_t b1 = bytes[i + 1];
+            uint8_t b2 = bytes[i + 2];
+            uint8_t b3 = bytes[i + 3];
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                uint32_t cand = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
+                                ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+                if (cand >= 0x10000u && cand <= 0x10FFFFu) {
+                    cp = cand;
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        if (cp <= 0xFFFFu) {
+            units[pos++] = (jchar)cp;
+        } else {
+            uint32_t adj = cp - 0x10000u;
+            units[pos++] = (jchar)(0xD800u + (adj >> 10));
+            units[pos++] = (jchar)(0xDC00u + (adj & 0x3FFu));
+        }
+    }
+    jstring result = (*env)->NewString(env, units, (jsize)pos);
+    free(units);
+    return result;
+}
+
+/* Java String -> malloc'd standard UTF-8 ("" for null). NULL with *err on failure. */
 static char *read_string(JNIEnv *env, jstring value, cg_error *err) {
     if (!value) return cg_strdup("");
-    const char *chars = (*env)->GetStringUTFChars(env, value, NULL);
+    jsize len = (*env)->GetStringLength(env, value);
+    if (len <= 0) return cg_strdup("");
+    const jchar *chars = (*env)->GetStringChars(env, value, NULL);
     if (!chars) {
         clear_exception(env);
         cg_err_invalid_input(err, "Invalid Java string: Java exception was thrown");
         return NULL;
     }
-    char *copy = cg_strdup(chars);
-    (*env)->ReleaseStringUTFChars(env, value, chars);
+    char *copy = utf16_to_utf8(chars, len);
+    (*env)->ReleaseStringChars(env, value, chars);
+    if (!copy) cg_err_invalid_input(err, "Invalid Java string: size overflow");
     return copy;
 }
 
 /* The result string for Java, or null when it cannot be made. */
 static jstring java_string(JNIEnv *env, char *output) {
     clear_exception(env);
-    jstring value = (*env)->NewStringUTF(env, output);
+    jstring value = output ? utf8_to_jstring(env, output) : NULL;
     free(output);
     if (!value) clear_exception(env);
     return value;
@@ -98,20 +227,23 @@ static bool leave(jni_host *h, env_scope *scope) {
     return ok;
 }
 
-static jstring jstr(JNIEnv *env, const char *value) { return value ? (*env)->NewStringUTF(env, value) : NULL; }
+static jstring jstr(JNIEnv *env, const char *value) { return utf8_to_jstring(env, value); }
 
 static jmethodID method(JNIEnv *env, jobject object, const char *name, const char *signature) {
     jclass cls = (*env)->GetObjectClass(env, object);
     return cls ? (*env)->GetMethodID(env, cls, name, signature) : NULL;
 }
 
-/* Copies a Java string result (NULL for null). */
+/* Copies a Java string result as standard UTF-8 (NULL for null). */
 static char *string_result(JNIEnv *env, jobject value) {
     if (!value || (*env)->ExceptionCheck(env)) return NULL;
-    const char *chars = (*env)->GetStringUTFChars(env, (jstring)value, NULL);
+    jstring str = (jstring)value;
+    jsize len = (*env)->GetStringLength(env, str);
+    if (len <= 0) return cg_strdup("");
+    const jchar *chars = (*env)->GetStringChars(env, str, NULL);
     if (!chars) return NULL;
-    char *copy = cg_strdup(chars);
-    (*env)->ReleaseStringUTFChars(env, (jstring)value, chars);
+    char *copy = utf16_to_utf8(chars, len);
+    (*env)->ReleaseStringChars(env, str, chars);
     return copy;
 }
 
