@@ -572,25 +572,34 @@ build_and_install_scenario() { exit 21; }
 run_core_assert() { run_flow "$1" fake-flow; }
 run_ios_driver_startup() { echo driver; SECONDS=2; }
 run_ios_cancellable() {
+  if [[ "$3" == env ]]; then
+    echo "check $*"
+    SECONDS=$((SECONDS + 2))
+    return 0
+  fi
   echo "install $*"
   SECONDS=$((SECONDS + TEST_END))
   if [[ "$TEST_END" == 4 ]]; then return 19; fi
   return 0
 }
-launch_example_app() { echo "launch $1"; SECONDS=6; }
+launch_example_app() { echo "launch $1"; SECONDS=$((SECONDS + 1)); }
 run_with_timeout() { echo "cli $1"; }
 run_scenario legacy-true
 """)
-        for elapsed, status in [(3, 0), (4, 19), (8, 124)]:
-            result = self.run_shell(fixture, ending=str(elapsed))
-            self.assertEqual(result.returncode, status, result.stderr)
-            self.assertIn(f'driver\nInstalling iOS app without pre-uninstall on clean simulator.\ninstall 8 startup xcrun simctl install fake-device {self.results}', result.stdout)
-            if status:
-                self.assertNotIn('launch ', result.stdout)
-                self.assertNotIn('cli ', result.stdout)
-            else:
-                self.assertIn('launch 5', result.stdout)
-                self.assertIn('cli 4', result.stdout)
+        for runner, launch_budget in [('self-hosted', 5), ('github-hosted', 3)]:
+            for elapsed, status in [(3, 0), (4, 19), (8, 124)]:
+                with self.subTest(runner=runner, elapsed=elapsed):
+                    result = self.run_shell(f'RUNNER_ENVIRONMENT={runner}\n' + fixture, ending=str(elapsed))
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(f'driver\nInstalling iOS app without pre-uninstall on clean simulator.\ninstall 8 startup xcrun simctl install fake-device {self.results}', result.stdout)
+                    if status:
+                        self.assertNotIn('check ', result.stdout)
+                        self.assertNotIn('launch ', result.stdout)
+                        self.assertNotIn('cli ', result.stdout)
+                    else:
+                        self.assertEqual(result.stdout.count('check 5 startup env '), int(runner == 'github-hosted'))
+                        self.assertIn(f'\nlaunch {launch_budget}\n', result.stdout)
+                        self.assertIn(f'cli {launch_budget - 1}', result.stdout)
 
     def test_post_install_check_is_charged_before_launch(self):
         fixture = FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow') + r"""
