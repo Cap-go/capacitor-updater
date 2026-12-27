@@ -14,15 +14,18 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 # Match ps ucomm exactly, including its truncated extraction service name.
 # Health indexing can start during boot or later during driver installation.
 HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
+# These stock extensions can start late in boot and relaunch during
+# driver installation. Match only their exact, truncated ps names.
+LATE_WIDGETS = frozenset(("HealthMentalHeal", "HealthMedication", "ShortcutsWidgetE"))
 # Nice alone left Health and asset work competing with preference reads.
-BACKGROUND_IO_SERVICES = HEALTH_SERVICES | frozenset((
+BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
     "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     # Calendar, wallpaper and watch assets can load before bootstatus returns.
     "MobileCal", "AegirPoster", "nanotimekitcompa",
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
-    "HealthBalanceWid", "HealthMentalHeal", "FitnessWidget", "com.apple.MapKit",
+    "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
@@ -32,7 +35,7 @@ BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
-DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | frozenset((
+DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
     "assistantd", "assistant_servic",
     "AegirPoster", "nanotimekitcompa", "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
     "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",

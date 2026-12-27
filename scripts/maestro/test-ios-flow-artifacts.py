@@ -1082,6 +1082,21 @@ run_edge_case_once edge-direct-network-drop
                 self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (5, 6)])
                 self.assertEqual(background.call_args_list, [mock.call(5), mock.call(6)])
 
+    def test_late_widgets_are_scoped_to_simulator_children_through_driver_startup(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 HealthMedication\n4 2 HealthMedication\n'
+                    '5 1 HealthMentalHeal\n6 2 HealthMentalHeal\n7 1 ShortcutsWidgetE\n8 2 ShortcutsWidgetE\n'
+                    '9 2 Health\n10 2 Shortcuts\n11 2 chronod\n12 2 HealthMedicationX')
+        for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=mock.Mock()) as scope, \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8)])
+                self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8)])
+
     def test_driver_scan_ignores_host_services_and_simulator_ui(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
