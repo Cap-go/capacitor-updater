@@ -1321,17 +1321,55 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
     }
     response->has_content_length = has_cl;
     response->content_length = cl_val;
-    const char *connection = response_header(response, "connection");
+    bool has_close = false;
+    bool has_keep_alive = false;
+    for (size_t i = 0; i < response->header_count; i++) {
+        if (strcasecmp(response->headers[i].name, "connection") != 0) continue;
+        const char *p = response->headers[i].value;
+        for (;;) {
+            const char *comma = strchr(p, ',');
+            const char *start = p;
+            const char *end = comma ? comma : p + strlen(p);
+            while (start < end && (*start == ' ' || *start == '\t')) start++;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            size_t tok_len = (size_t)(end - start);
+            if (tok_len == 5 && strncasecmp(start, "close", 5) == 0) has_close = true;
+            else if (tok_len == 10 && strncasecmp(start, "keep-alive", 10) == 0) has_keep_alive = true;
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
     if (response->status >= 100 && response->status < 200) response->keep_alive = false;
-    else if (http10) response->keep_alive = connection && strcasecmp(connection, "keep-alive") == 0;
-    else response->keep_alive = !(connection && strcasecmp(connection, "close") == 0);
+    else if (has_close) response->keep_alive = false;
+    else if (http10) response->keep_alive = has_keep_alive;
+    else response->keep_alive = true;
     bool no_body = strcasecmp(method, "HEAD") == 0 || (response->status >= 100 && response->status < 200) ||
                    response->status == 204 || response->status == 304;
-    const char *transfer_encoding = response_header(response, "transfer-encoding");
+    const char *last_te = NULL;
+    size_t last_te_len = 0;
+    for (size_t i = 0; i < response->header_count; i++) {
+        if (strcasecmp(response->headers[i].name, "transfer-encoding") != 0) continue;
+        const char *p = response->headers[i].value;
+        for (;;) {
+            const char *comma = strchr(p, ',');
+            const char *start = p;
+            const char *end = comma ? comma : p + strlen(p);
+            while (start < end && (*start == ' ' || *start == '\t')) start++;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            size_t tok_len = (size_t)(end - start);
+            if (tok_len > 0) {
+                last_te = start;
+                last_te_len = tok_len;
+            }
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
+    bool is_chunked = !http10 && last_te != NULL && last_te_len == 7 && strncasecmp(last_te, "chunked", 7) == 0;
     if (no_body) {
         response->body = BODY_LENGTH;
         response->remaining = 0;
-    } else if (!http10 && transfer_encoding && *transfer_encoding) {
+    } else if (is_chunked) {
         response->body = BODY_CHUNKED;
         response->has_content_length = false;
         response->content_length = 0;

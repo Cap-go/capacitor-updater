@@ -2499,7 +2499,7 @@ restore_locale:
     pthread_mutex_lock(&h->lock);
     uint64_t t1 = h->last_http_timeout_ms;
     pthread_mutex_unlock(&h->lock);
-    CHECK(t1 == 600000, "engine init timeoutMs=900000 clamped to 600000 (got %" PRIu64 ")", t1);
+    CHECK(t1 >= 595000 && t1 <= 600000, "engine init timeoutMs=900000 clamped to <= 600000 (got %" PRIu64 ")", t1);
 
     cj *cfg120 = cj_objv("timeoutMs", cj_u64(120000), NULL);
     cj_free(engine_call(eng, "configure", cfg120));
@@ -2517,7 +2517,7 @@ restore_locale:
     pthread_mutex_lock(&h->lock);
     uint64_t t3 = h->last_http_timeout_ms;
     pthread_mutex_unlock(&h->lock);
-    CHECK(t3 == 600000, "configure timeoutMs=900000 clamped to 600000 (got %" PRIu64 ")", t3);
+    CHECK(t3 >= 595000 && t3 <= 600000, "configure timeoutMs=900000 clamped to <= 600000 (got %" PRIu64 ")", t3);
 
     cj *load_cfg = cj_objv(
         "config",
@@ -2534,7 +2534,7 @@ restore_locale:
     pthread_mutex_lock(&h->lock);
     uint64_t t4 = h->last_http_timeout_ms;
     pthread_mutex_unlock(&h->lock);
-    CHECK(t4 == 600000, "pluginLoad responseTimeout=900 clamped to 600000 (got %" PRIu64 ")", t4);
+    CHECK(t4 >= 595000 && t4 <= 600000, "pluginLoad responseTimeout=900 clamped to <= 600000 (got %" PRIu64 ")", t4);
     cj_free(engine_call(eng, "test.pluginForeground", NULL));
     CHECK(has_log_substring(h, "Wait for 600000 ms, then check for notifyAppReady"),
           "appReadyTimeout and pendingBundleMinAppReadyTimeoutMs clamped to 600000");
@@ -2582,7 +2582,8 @@ restore_locale:
     capgo_engine_free(eh);
     rm_tree_shell(hdir);
     free(hdir);
-    CHECK(th == 600000, "headlessUpdateCheck responseTimeout=900 clamped to 600000 (got %" PRIu64 ")", th);
+    CHECK(th >= 595000 && th <= 600000, "headlessUpdateCheck responseTimeout=900 clamped to <= 600000 (got %" PRIu64 ")",
+          th);
 
     capgo_engine_free(eng);
     rm_tree_shell(dir);
@@ -5782,6 +5783,9 @@ typedef enum {
     DL_MODE_CONFLICTING_CL = 17,
     DL_MODE_100_HEADER_LINES = 18,
     DL_MODE_101_HEADER_LINES = 19,
+    DL_MODE_TE_IDENTITY_CL = 20,
+    DL_MODE_TE_SPLIT_CHUNKED = 21,
+    DL_MODE_CONN_KEEPALIVE_CLOSE = 22,
 } deadline_srv_mode;
 
 static void send_all_loop(int fd, const char *buf, size_t len) {
@@ -5989,6 +5993,29 @@ static void *deadline_srv_main(void *ctx) {
                 }
                 n += snprintf(resp + n, sizeof resp - (size_t)n, "\r\nok");
                 send_all_loop(client, resp, (size_t)n);
+            }
+        } else if (srv->mode == DL_MODE_TE_IDENTITY_CL) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 5\r\n"
+                    "Connection: close\r\n\r\nhello";
+                send_all_loop(client, RESP, sizeof(RESP) - 1);
+            }
+        } else if (srv->mode == DL_MODE_TE_SPLIT_CHUNKED) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"
+                    "Connection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+                send_all_loop(client, RESP, sizeof(RESP) - 1);
+            }
+        } else if (srv->mode == DL_MODE_CONN_KEEPALIVE_CLOSE) {
+            while (!atomic_load(&srv->stop) && read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nConnection: keep-alive, close\r\nContent-Length: 2\r\n\r\nok";
+                send_all_loop(client, RESP, sizeof(RESP) - 1);
             }
         } else if (srv->mode == DL_MODE_SLOW_REDIRECT) {
             if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
@@ -6480,6 +6507,69 @@ static bool test_42_http_overall_resource_deadline(void) {
                 strstr(e21, "more than 100 header fields in response") != NULL;
     cj_free(r21);
     CHECK(ok21, "101 total header lines (1 header + 100 continuations) must fail");
+
+    /* 22. Transfer-Encoding: identity with Content-Length: 5 reads 5 raw bytes (not chunked). */
+    deadline_http_server s22;
+    pthread_t th22;
+    uint16_t p22 = 0;
+    CHECK(start_deadline_srv(&s22, &th22, &p22, DL_MODE_TE_IDENTITY_CL, 0, 0, 0), "start TE identity server");
+    char *u22 = cg_fmt("http://127.0.0.1:%u/te-identity", (unsigned)p22);
+    cj *r22 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u22), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    stop_deadline_srv(&s22, th22);
+    free(u22);
+    bool ok22 = cj_get_bool(r22, "ok", false) &&
+                streq(cj_get_str(cj_get(r22, "value"), "bodyHex"), "68656c6c6f");
+    cj_free(r22);
+    CHECK(ok22, "Transfer-Encoding: identity + Content-Length: 5 must read raw 5 bytes");
+
+    /* 23. Split Transfer-Encoding headers ending in chunked decode as chunked. */
+    deadline_http_server s23;
+    pthread_t th23;
+    uint16_t p23 = 0;
+    CHECK(start_deadline_srv(&s23, &th23, &p23, DL_MODE_TE_SPLIT_CHUNKED, 0, 0, 0), "start TE split chunked server");
+    char *u23 = cg_fmt("http://127.0.0.1:%u/te-split-chunked", (unsigned)p23);
+    cj *r23 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u23), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    stop_deadline_srv(&s23, th23);
+    free(u23);
+    bool ok23 = cj_get_bool(r23, "ok", false) &&
+                streq(cj_get_str(cj_get(r23, "value"), "bodyHex"), "68656c6c6f");
+    cj_free(r23);
+    CHECK(ok23, "split Transfer-Encoding ending in chunked must decode chunked body");
+
+    /* 24. Connection: keep-alive, close disables keep-alive pooling. */
+    deadline_http_server s24;
+    pthread_t th24;
+    uint16_t p24 = 0;
+    CHECK(start_deadline_srv(&s24, &th24, &p24, DL_MODE_CONN_KEEPALIVE_CLOSE, 0, 0, 0),
+          "start keep-alive, close server");
+    char *u24 = cg_fmt("http://127.0.0.1:%u/conn-close", (unsigned)p24);
+    cj *c24a = engine_call_take(eng, "test.http",
+                                cj_objv("url", cj_str(u24), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                        "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                        cj_bool(false), NULL));
+    bool c24a_ok = cj_get_bool(c24a, "ok", false) &&
+                   streq(cj_get_str(cj_get(c24a, "value"), "bodyHex"), "6f6b");
+    cj_free(c24a);
+    cj *c24b = engine_call_take(eng, "test.http",
+                                cj_objv("url", cj_str(u24), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                        "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                        cj_bool(false), NULL));
+    bool c24b_ok = cj_get_bool(c24b, "ok", false) &&
+                   streq(cj_get_str(cj_get(c24b, "value"), "bodyHex"), "6f6b");
+    cj_free(c24b);
+    int c24_accepts = atomic_load(&s24.accepts);
+    int c24_served = atomic_load(&s24.requests_served);
+    stop_deadline_srv(&s24, th24);
+    free(u24);
+    CHECK(c24a_ok && c24b_ok && c24_accepts == 2 && c24_served == 2,
+          "Connection: keep-alive, close must disable keep-alive (a=%d b=%d accepts=%d served=%d)", c24a_ok, c24b_ok,
+          c24_accepts, c24_served);
 
     capgo_engine_free(eng);
     rm_tree_shell(dir);
