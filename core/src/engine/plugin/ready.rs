@@ -435,6 +435,12 @@ impl Engine {
             Some(restored_gen) => {
                 if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen {
                     self.restore_live_bundle();
+                    let in_background = self.plugin_state().in_background;
+                    if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen
+                        && !in_background
+                    {
+                        self.check_app_ready(self.app_ready_check_timeout());
+                    }
                 } else {
                     self.host.info(format!(
                         "{context}: skipping live bundle restore because a newer bundle activation superseded it"
@@ -464,11 +470,18 @@ impl Engine {
         let (previous_state, reload_queue_gen, before_active_gen) = self.capture_reset_state_with_generations();
         let previous_name = self.current_bundle().version_name().to_string();
         let Some(staged_active_gen) = self.stage_pending_reload_with_generation(bundle) else {
-            let _ = self.restore_reset_state_if_active_generation_matches(
+            if let Some(restored_gen) = self.restore_reset_state_if_active_generation_matches(
                 &previous_state,
                 reload_queue_gen,
                 before_active_gen,
-            );
+            ) {
+                let in_background = self.plugin_state().in_background;
+                if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen
+                    && !in_background
+                {
+                    self.check_app_ready(self.app_ready_check_timeout());
+                }
+            }
             self.host.error(format!(
                 "Direct update failed to stage downloaded bundle: {}",
                 bundle.id()

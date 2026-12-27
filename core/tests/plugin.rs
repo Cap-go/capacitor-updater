@@ -3822,6 +3822,21 @@ fn stale_check_app_ready_timer_skips_rollback_while_new_set_is_in_apply_bundle()
     }
     engine.call("bundleSet", &json!({ "id": "old0000001" })).unwrap();
     engine.call("appForeground", &json!({})).unwrap();
+    let armed_deadline = Instant::now() + Duration::from_secs(5);
+    while !host
+        .inner
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, msg)| msg.contains("Wait for 1000 ms, then check for notifyAppReady"))
+    {
+        assert!(
+            Instant::now() < armed_deadline,
+            "appForeground did not arm check_app_ready timer"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     // Start set(new0000002) and hold it inside applyBundle before set() re-arms check_app_ready.
     let set_engine = engine.clone();
@@ -3861,4 +3876,148 @@ fn stale_check_app_ready_timer_skips_rollback_while_new_set_is_in_apply_bundle()
         "success"
     );
     assert!(host.inner.events_named("updateFailed").is_empty());
+}
+
+#[test]
+fn restored_unconfirmed_bundle_rearms_check_app_ready_and_rolls_back() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+
+    struct FailNextApplyHost {
+        inner: MemoryHost,
+    }
+
+    impl Host for FailNextApplyHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" {
+                let path = payload["path"].as_str().unwrap_or_default();
+                let ok = !path.ends_with("nextfailed01");
+                return Some(json!({ "ok": ok, "guard": false }));
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(FailNextApplyHost {
+        inner: MemoryHost::default(),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-h1",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 1000,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    for (id, ver) in [("unconfirmed1", "1.5.0"), ("nextfailed01", "2.0.0")] {
+        let bdir = dir.path().join("versions").join(id);
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("index.html"), b"<html>ok</html>").unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": ver,
+                        "downloaded": "2026-01-01T00:00:00.000Z",
+                        "checksum": "",
+                        "status": "pending",
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    engine.call("bundleSet", &json!({ "id": "unconfirmed1" })).unwrap();
+    engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "next", "args": { "id": "nextfailed01" } }),
+        )
+        .unwrap();
+
+    let reload_res = engine
+        .call("pluginMethod", &json!({ "name": "reload", "args": {} }))
+        .unwrap();
+    assert!(
+        reload_res.get("reject").is_some(),
+        "expected reload rejection: {reload_res}"
+    );
+    assert_eq!(engine.call("bundleCurrent", &json!({})).unwrap()["id"], "unconfirmed1");
+
+    // Without calling notifyAppReady, the re-armed check_app_ready timer rolls unconfirmed1 back to builtin.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while engine.call("bundleCurrent", &json!({})).unwrap()["id"] != "builtin" {
+        assert!(
+            Instant::now() < deadline,
+            "restored unconfirmed1 bundle did not roll back: {:?}",
+            host.inner.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let failed = host.inner.events_named("updateFailed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["bundle"]["id"], "unconfirmed1");
+}
+
+#[test]
+fn background_splash_does_not_consume_at_install_direct_update() {
+    let p = Plugin::load(json!({ "autoUpdate": "atInstall", "autoSplashscreen": true }));
+    p.backend.offer("2.0.0", web_bundle("at-install-bg-splash"));
+    p.background();
+    assert!(
+        p.t.host
+            .hooks_named("splash")
+            .iter()
+            .any(|payload| payload["action"] == "show"),
+        "expected splash show hook on background: {:?}",
+        p.t.host.hooks_named("splash")
+    );
+    p.foreground();
+    assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["version"], "2.0.0");
+    assert_eq!(p.current()["version"], "2.0.0");
 }

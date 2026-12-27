@@ -364,7 +364,7 @@ impl Engine {
                 self.host.warn("autoSplashscreen is enabled but autoUpdate is disabled. Splashscreen will not be shown. Enable autoUpdate or disable autoSplashscreen.");
                 can_show = false;
             }
-            if !self.should_use_direct_update() {
+            if !self.can_plan_direct_update_without_consuming() {
                 match config.direct_update_mode.as_str() {
                     policy::DIRECT_UPDATE_DISABLED => self.host.warn("autoSplashscreen is enabled but directUpdate is not configured for immediate updates. Set directUpdate to 'always' or disable autoSplashscreen."),
                     mode @ (policy::AUTO_UPDATE_INSTALL | policy::AUTO_UPDATE_LAUNCH) => self.host.info(format!(
