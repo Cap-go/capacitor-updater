@@ -5,9 +5,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 select_test_simulator() (
-  # Avoid the Xcode first-launch shim on cold stripped-upgrade runners.
+  # Avoid the Xcode first-launch shim on cold stripped-upgrade and compiled shard runners.
   # Scope the discovery wrapper and its environment to this subshell.
-  if [[ "${GITHUB_ACTIONS:-}" == true && "${CAPGO_IOS_STRIPPED:-0}" == 1 && "$(command -v xcrun)" == /usr/bin/xcrun ]]; then
+  if [[ "${GITHUB_ACTIONS:-}" == true && ( "${CAPGO_IOS_STRIPPED:-0}" == 1 || -n "${CAPGO_IOS_XCTESTRUN:-}" ) &&
+        "$(command -v xcrun)" == /usr/bin/xcrun ]]; then
     # shellcheck source=scripts/maestro/ios-maestro-env.sh
     source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
     trap 'rm -rf "$IOS_MAESTRO_BIN_DIR"' EXIT

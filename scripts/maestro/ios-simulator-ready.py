@@ -16,7 +16,7 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
 # Nice alone left Health and asset work competing with preference reads.
 BACKGROUND_IO_SERVICES = HEALTH_SERVICES | frozenset((
-    "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd",
+    "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",

@@ -1113,7 +1113,8 @@ run_edge_case_once edge-direct-network-drop
                     '40 3 ScreenTimeWidget\n41 1 ScreenTimeWidget\n42 3 ScreenTime\n'
                     '43 3 GeneralMapsWidge\n44 1 GeneralMapsWidge\n45 3 HealthBalanceWid\n46 1 HealthBalanceWid\n'
                     '47 3 FitnessWidget\n48 1 FitnessWidget\n49 3 Fitness\n50 3 HealthBalance\n'
-                    '51 3 HealthMentalHeal\n52 1 HealthMentalHeal')
+                    '51 3 HealthMentalHeal\n52 1 HealthMentalHeal\n'
+                    '53 3 assetsd\n54 1 assetsd\n55 3 triald\n56 1 triald')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1129,8 +1130,8 @@ run_edge_case_once edge-direct-network-drop
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20, 36, 38, 40, 43, 45, 47, 51)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51)]
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20, 36, 38, 40, 43, 45, 47, 51, 53, 55)])
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
@@ -2080,6 +2081,29 @@ echo "$DEVELOPER_DIR"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ['/selected Xcode', '/custom'])
         self.assertEqual(result.stderr.splitlines(), ['3 /usr/bin/xcode-select -p'] * 2)
+
+    def test_compiled_shard_scopes_direct_discovery_to_simulator_selection(self):
+        scripts = self.root / 'scripts'
+        (scripts / 'maestro').mkdir(parents=True, exist_ok=True)
+        runner = scripts / 'test-ios.sh'
+        source = pathlib.Path(__file__).resolve().parents[1] / 'test-ios.sh'
+        runner.write_text(source.read_text().replace('/usr/bin/xcrun', str(self.root / 'xcrun')))
+        wrapper = self.root / 'wrapper'
+        wrapper.mkdir()
+        (scripts / 'maestro/ios-maestro-env.sh').write_text(f'IOS_MAESTRO_BIN_DIR="{wrapper}"\n')
+        for tool, command in [(self.root / 'xcrun', 'exit 9'),
+                              (wrapper / 'xcrun', 'echo "iPhone (mock-id) (Shutdown)"'),
+                              (self.root / 'xcodebuild', 'echo "$*"; command -v xcrun; exit 7')]:
+            tool.write_text('#!/bin/sh\n' + command + '\n')
+            tool.chmod(0o755)
+        env = dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin', GITHUB_ACTIONS='true',
+                   CAPGO_IOS_STRIPPED='0', CAPGO_IOS_TEST_ACTION='test-without-building',
+                   CAPGO_IOS_XCTESTRUN=str(runner))
+        result = subprocess.run(['bash', str(runner)], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertIn('-destination id=mock-id', result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-1], str(self.root / 'xcrun'))
+        self.assertFalse(wrapper.exists())
 
     def test_hosted_maestro_simctl_dispatch(self):
         backend = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['CORE_SIMCTL']
