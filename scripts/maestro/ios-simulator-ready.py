@@ -414,6 +414,18 @@ def sample_preflight(device, required, worker):
             pace_recovery_sample(started, 2 * HOSTED_STAGE_LIMIT)
 
 
+def confirm_readback(device, hosted):
+    started = time.monotonic()
+    if hosted and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+        # Give the slower guest spawn the quiet interval. A missed read
+        # invalidates the round without submitting more CoreSimulator work.
+        # Charge the trailing UI query to the same round as the read.
+        return (responsive_preferences(device, started, hosted)
+                and responsive_appearance(device)
+                and time.monotonic() - started < MAX_LATENCY)
+    return responsive_appearance(device) and responsive_preferences(device, started, hosted)
+
+
 def wait_for_ui(device):
     hosted = os.environ.get("CAPGO_MAESTRO_IOS_KEEP_DAEMONS") == "0"
     required = 2 if hosted else 1
@@ -432,8 +444,7 @@ def wait_for_ui(device):
                 time.sleep(HOSTED_STAGE_LIMIT)
             else:
                 next_scan = pause_between_probes(time.monotonic(), next_scan)
-        started = time.monotonic()
-        if responsive_appearance(device) and responsive_preferences(device, started, hosted):
+        if confirm_readback(device, hosted):
             responsive += 1
         else:
             responsive = 0

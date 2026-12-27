@@ -1210,6 +1210,33 @@ run_edge_case_once edge-direct-network-drop
             mock.call.ui(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.read(),
         ])
 
+    def test_hosted_readback_checks_guest_first_and_charges_ui_to_round(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        events = []
+        reads = iter([False, False, True, True, True, True, True])
+        appearances = iter([(0, True), (3, True), (0, False), (0, True), (0, True)])
+
+        def read(*_):
+            events.append('read')
+            return next(reads)
+
+        def appearance(_):
+            events.append('ui')
+            duration, ready = next(appearances)
+            clock.monotonic.return_value += duration
+            return ready
+
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                             GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=lambda _: events.append('write'),
+            time=clock, responsive_appearance=appearance, responsive_preferences=read,
+            deprioritize_simulator_background_services=mock.Mock(),
+        ):
+            wait('device')
+        self.assertEqual(events, ['write', 'read', 'read'] + ['read', 'ui'] * 5)
+
     def test_stalled_readbacks_scan_without_rewriting_or_delaying_confirmation(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
         clock = mock.Mock()
