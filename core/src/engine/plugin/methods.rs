@@ -178,7 +178,9 @@ impl Engine {
                 self.host
                     .error(format!("Failed to download from: {url} {}", error.message));
                 self.host.emit("downloadFailed", &json!({ "version": version }));
-                self.send_stats("download_fail", Some(version), None, None);
+                if !(self.is_ios() && error.code == "insufficient_disk_space") {
+                    self.send_stats("download_fail", Some(version), None, None);
+                }
                 Err(Rejection::new(format!(
                     "Failed to download from: {url} - {}",
                     error.message

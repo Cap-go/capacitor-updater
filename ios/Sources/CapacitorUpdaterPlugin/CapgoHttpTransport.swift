@@ -27,6 +27,7 @@ final class CapgoHttpTransport: NSObject, URLSessionDataDelegate {
     static let maxResourceTimeout: TimeInterval = 600
 
     private let lock = NSLock()
+    private var cachedSession: URLSession?
     private var exchanges: [Int: Exchange] = [:]
     private var _resourceTimeoutOverride: TimeInterval?
 
@@ -50,7 +51,12 @@ final class CapgoHttpTransport: NSObject, URLSessionDataDelegate {
     /// from what the backend sends). 32 connections per host keep the HTTP/1.1 fallback as
     /// parallel as the engine. No `waitsForConnectivity`: offline fails at once and the engine
     /// retries (or the Android-style job scheduler does).
-    private lazy var session: URLSession = {
+    private func activeSession() -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cachedSession {
+            return cachedSession
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -65,8 +71,18 @@ final class CapgoHttpTransport: NSObject, URLSessionDataDelegate {
         queue.name = "app.capgo.updater.http"
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .utility
-        return URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
-    }()
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+        cachedSession = session
+        return session
+    }
+
+    internal func invalidate() {
+        lock.lock()
+        let session = cachedSession
+        cachedSession = nil
+        lock.unlock()
+        session?.invalidateAndCancel()
+    }
 
     typealias Callback = @convention(c) (
         UnsafeMutableRawPointer?,
@@ -96,7 +112,7 @@ final class CapgoHttpTransport: NSObject, URLSessionDataDelegate {
             return (CAPGO_HTTP_FAILED, ["error": "invalid_url", "message": "Invalid URL: \(urlText)"])
         }
         let exchange = Exchange()
-        let task = session.dataTask(with: urlRequest)
+        let task = activeSession().dataTask(with: urlRequest)
         exchange.task = task
         lock.lock()
         exchanges[task.taskIdentifier] = exchange

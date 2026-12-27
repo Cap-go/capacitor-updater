@@ -91,6 +91,8 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Maximum number of entries accepted in a single archive.
+pub(crate) const MAX_ZIP_ENTRY_COUNT: usize = 50_000;
 /// Maximum total uncompressed size accepted across all entries in a single archive (1 GiB).
 pub(crate) const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 /// Read buffer around the archive: large sequential reads for inflate.
@@ -152,6 +154,12 @@ fn check_declared_entries(file: &mut File) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("archive declares {entries} entries, more than its size can hold"),
+        ));
+    }
+    if entries > MAX_ZIP_ENTRY_COUNT as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Archive entry count ({entries}) exceeds maximum allowed ({MAX_ZIP_ENTRY_COUNT})"),
         ));
     }
     Ok(())
@@ -273,6 +281,11 @@ pub(crate) fn extract_zip_with_budget(
     };
     let mut archive = open_archive(zip_path)?;
     let total = archive.len();
+    if total > MAX_ZIP_ENTRY_COUNT {
+        return Err(ExtractError::Failed(format!(
+            "Archive entry count ({total}) exceeds maximum allowed ({MAX_ZIP_ENTRY_COUNT})"
+        )));
+    }
     let mut total_uncompressed: u64 = 0;
     for index in 0..total {
         if cancelled() {

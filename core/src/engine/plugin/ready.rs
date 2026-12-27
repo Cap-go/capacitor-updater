@@ -295,7 +295,7 @@ impl Engine {
             self.host
                 .info("Active bundle changed before rollback reset, skipping stale perform_reset");
         } else {
-            self.perform_reset(true, false, true);
+            self.perform_reset_for_tokens(true, false, true, expected_active);
         }
         {
             let mut state = self.plugin_state();
@@ -405,7 +405,8 @@ impl Engine {
     /// Reloads the WebView on the current bundle, distinguishing host rejection,
     /// missing `notifyAppReady` confirmation, and superseding activations.
     pub(crate) fn reload_app_outcome_for(&self, expected_active: Option<(u64, u64)>) -> ReloadOutcome {
-        let is_superseded = || expected_active.is_some_and(|expected| self.current_activation_tokens() != expected);
+        let expected_active = expected_active.unwrap_or_else(|| self.current_activation_tokens());
+        let is_superseded = || self.current_activation_tokens() != expected_active;
         if is_superseded() {
             return ReloadOutcome::Superseded;
         }
@@ -426,7 +427,7 @@ impl Engine {
                 return ReloadOutcome::Superseded;
             }
             let wait = self.app_ready_check_timeout();
-            self.check_app_ready_for_tokens(wait, expected_active);
+            self.check_app_ready_for_tokens(wait, Some(expected_active));
             if is_superseded() {
                 return ReloadOutcome::Superseded;
             }
@@ -451,7 +452,7 @@ impl Engine {
         if is_superseded() {
             return ReloadOutcome::Superseded;
         }
-        self.check_app_ready_for_tokens(self.app_ready_check_timeout(), expected_active);
+        self.check_app_ready_for_tokens(self.app_ready_check_timeout(), Some(expected_active));
         if is_superseded() {
             return ReloadOutcome::Superseded;
         }
@@ -479,7 +480,8 @@ impl Engine {
 
     /// Reload used by preview sessions: never waits for readiness.
     pub(crate) fn reload_without_waiting_for(&self, expected_active: Option<(u64, u64)>) -> ReloadOutcome {
-        let is_superseded = || expected_active.is_some_and(|expected| self.current_activation_tokens() != expected);
+        let expected_active = expected_active.unwrap_or_else(|| self.current_activation_tokens());
+        let is_superseded = || self.current_activation_tokens() != expected_active;
         if is_superseded() {
             return ReloadOutcome::Superseded;
         }
@@ -493,7 +495,7 @@ impl Engine {
         if is_superseded() {
             return ReloadOutcome::Superseded;
         }
-        self.check_app_ready_for_tokens(self.app_ready_check_timeout(), expected_active);
+        self.check_app_ready_for_tokens(self.app_ready_check_timeout(), Some(expected_active));
         if is_superseded() {
             return ReloadOutcome::Superseded;
         }
@@ -903,6 +905,24 @@ impl Engine {
 
     /// Reset to the pending bundle, the last successful bundle, or builtin.
     pub(crate) fn perform_reset(&self, to_last_successful: bool, use_pending_bundle: bool, internal: bool) -> bool {
+        self.perform_reset_for_tokens(to_last_successful, use_pending_bundle, internal, None)
+    }
+
+    pub(crate) fn perform_reset_for_tokens(
+        &self,
+        to_last_successful: bool,
+        use_pending_bundle: bool,
+        internal: bool,
+        expected_active: Option<(u64, u64)>,
+    ) -> bool {
+        use crate::engine::store::ResetStageOutcome;
+        let is_superseded =
+            |tokens: Option<(u64, u64)>| tokens.is_some_and(|expected| self.current_activation_tokens() != expected);
+        if is_superseded(expected_active) {
+            self.host
+                .info("Reset superseded by a newer bundle activation before starting");
+            return false;
+        }
         let fallback = self.fallback_bundle();
         let (pending, initial_queue_gen) = {
             let storage_coord = self.storage_coord();
@@ -930,8 +950,14 @@ impl Engine {
             let initial_next_id = pending.id().to_string();
             self.host
                 .info(format!("Resetting to pending bundle: {}", pending.version_name()));
-            let Some(staged) = self.stage_reset_to_bundle_atomic(pending.id(), false) else {
-                return false;
+            let staged = match self.stage_reset_to_bundle_atomic_if(pending.id(), false, expected_active) {
+                ResetStageOutcome::Staged(staged) => staged,
+                ResetStageOutcome::Superseded => {
+                    self.host
+                        .info("Reset to pending bundle superseded by a newer bundle activation");
+                    return false;
+                }
+                ResetStageOutcome::Failed => return false,
             };
             let outcome = self.reload_app_outcome_for(Some(staged.active_tokens));
             match outcome {
@@ -972,11 +998,12 @@ impl Engine {
             }
         }
 
+        let mut builtin_expected_active = expected_active;
         if to_last_successful && !fallback.is_builtin() {
             if self.can_set(&fallback) && self.require_version_not_below_builtin(fallback.version_name()).is_ok() {
                 self.host.info(format!("Resetting to: {}", fallback.version_name()));
-                match self.stage_reset_to_bundle_atomic(fallback.id(), true) {
-                    Some(staged) => {
+                match self.stage_reset_to_bundle_atomic_if(fallback.id(), true, expected_active) {
+                    ResetStageOutcome::Staged(staged) => {
                         let outcome = self.reload_app_outcome_for(Some(staged.active_tokens));
                         if outcome == ReloadOutcome::Superseded
                             || self.current_activation_tokens() != staged.active_tokens
@@ -1002,10 +1029,16 @@ impl Engine {
                             }
                             return false;
                         }
+                        builtin_expected_active = Some(staged.active_tokens);
                         self.host
                             .warn("Fallback reload failed during internal reset, resetting to builtin instead");
                     }
-                    None => {
+                    ResetStageOutcome::Superseded => {
+                        self.host
+                            .info("Reset to fallback bundle superseded by a newer bundle activation");
+                        return false;
+                    }
+                    ResetStageOutcome::Failed => {
                         if !internal {
                             return false;
                         }
@@ -1020,8 +1053,17 @@ impl Engine {
             }
         }
 
-        let staged = self.prepare_reset_transition_atomic();
+        if is_superseded(builtin_expected_active) {
+            self.host
+                .info("Reset to builtin superseded by a newer bundle activation");
+            return false;
+        }
         self.host.info("Resetting to builtin version");
+        let Some(staged) = self.prepare_reset_transition_atomic_if(builtin_expected_active) else {
+            self.host
+                .info("Reset to builtin superseded by a newer bundle activation");
+            return false;
+        };
         match self.reload_app_outcome_for(Some(staged.active_tokens)) {
             ReloadOutcome::Reloaded => {
                 if self.current_activation_tokens() != staged.active_tokens {

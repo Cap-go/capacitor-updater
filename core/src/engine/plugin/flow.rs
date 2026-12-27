@@ -772,6 +772,21 @@ impl Engine {
         next
     }
 
+    pub(crate) fn decrement_incomplete_download_retry_count(&self, version: &str) -> i64 {
+        let key = format!(
+            "{}{}",
+            keys::INCOMPLETE_RETRY_COUNT_PREFIX,
+            self.retry_scoped_version(version)
+        );
+        let next = (self.incomplete_download_retry_count(version) - 1).max(0);
+        if next == 0 {
+            self.kv_write(&key, None);
+        } else {
+            self.kv_write(&key, Some(&next.to_string()));
+        }
+        next
+    }
+
     pub(crate) fn mark_integrity_blocked_version(&self, version: &str) {
         if version.is_empty() {
             return;
@@ -1300,7 +1315,8 @@ impl Engine {
                 let is_retry = existing.as_ref().is_some_and(|b| {
                     b.is_error() || b.is_downloading() || b.is_deleted() || b.is_deleting() || !bundle_on_disk
                 });
-                if is_retry {
+                let incremented_retry = is_retry;
+                if incremented_retry {
                     self.increment_incomplete_download_retry_count(&latest_version);
                 }
                 self.consume_on_launch_direct_update(planned);
@@ -1382,7 +1398,12 @@ impl Engine {
                         let current = self.current_bundle();
                         let mut end = CycleEnd::new(message, &latest_version, &current, true, planned);
                         end.stat_version = Some(&latest_version);
-                        if matches!(error.code, "https_only" | "version_below_native") {
+                        if self.is_ios() && error.code == "insufficient_disk_space" {
+                            if incremented_retry {
+                                self.decrement_incomplete_download_retry_count(&latest_version);
+                            }
+                            end.send_stats = false;
+                        } else if matches!(error.code, "https_only" | "version_below_native") {
                             end.send_stats = false;
                         }
                         self.end_update_cycle(end);
@@ -2012,7 +2033,8 @@ impl Engine {
                     "message": "Incomplete download retry limit reached or bundle is blocked"
                 }));
             }
-            if existing.is_some() {
+            let incremented_retry = existing.is_some();
+            if incremented_retry {
                 self.increment_incomplete_download_retry_count(&latest_version);
                 if let Some(bundle) = &existing {
                     self.clear_next_bundle_if_matches(bundle.id());
@@ -2039,7 +2061,13 @@ impl Engine {
             match result {
                 Ok(bundle) => bundle,
                 Err(error) => {
-                    self.send_stats("download_fail", Some(&latest_version), None, None);
+                    if self.is_ios() && error.code == "insufficient_disk_space" {
+                        if incremented_retry {
+                            self.decrement_incomplete_download_retry_count(&latest_version);
+                        }
+                    } else {
+                        self.send_stats("download_fail", Some(&latest_version), None, None);
+                    }
                     self.flush_stats();
                     return Ok(json!({
                         "status": "failed",

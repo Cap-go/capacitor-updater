@@ -67,6 +67,8 @@ pub struct Engine {
     pub(crate) downloads_detached: std::sync::atomic::AtomicBool,
     /// Last `version_below_native` rejection message reported (latched per engine instance).
     pub(crate) last_version_floor_rejection: Mutex<Option<String>>,
+    #[cfg(test)]
+    pub(crate) free_space_override: Mutex<Option<u64>>,
     weak: Weak<Engine>,
 }
 
@@ -156,6 +158,29 @@ impl Engine {
         )
     }
 
+    pub(crate) fn is_ios(&self) -> bool {
+        self.config().platform.eq_ignore_ascii_case("ios")
+    }
+
+    pub(crate) fn free_space_override_for_tests(&self) -> Option<u64> {
+        #[cfg(test)]
+        {
+            *self
+                .free_space_override
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn available_space_for(&self, path: &std::path::Path) -> Option<u64> {
+        self.free_space_override_for_tests()
+            .or_else(|| fsutil::available_space(path))
+    }
+
     pub fn new(host: Arc<dyn Host>, config: &Value) -> CoreResult<Arc<Self>> {
         let config = EngineConfig::from_json(config)?;
         let user_agent = crate::http::user_agent(
@@ -180,6 +205,8 @@ impl Engine {
             plugin: plugin::Plugin::default(),
             downloads_detached: Default::default(),
             last_version_floor_rejection: Mutex::new(None),
+            #[cfg(test)]
+            free_space_override: Mutex::new(None),
             weak: weak.clone(),
         });
         engine.http.set_allow_https_to_http_redirect(allow_downgrade);

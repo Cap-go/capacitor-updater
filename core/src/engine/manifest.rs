@@ -194,6 +194,15 @@ fn basename(path: &str) -> &str {
 
 /// Brotli decode with the Capgo CLI "stored" wrapper shortcuts. Returns the SHA-256 of the output.
 fn decode_brotli(source: &Path, target: &Path, expected: &str) -> io::Result<Option<String>> {
+    decode_brotli_with_limit(source, target, expected, fsutil::MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES)
+}
+
+fn decode_brotli_with_limit(
+    source: &Path,
+    target: &Path,
+    expected: &str,
+    max_bytes: u64,
+) -> io::Result<Option<String>> {
     let bytes_len = fs::metadata(source)?.len();
     let mut head = [0u8; 3];
     let mut tail = [0u8; 1];
@@ -208,19 +217,26 @@ fn decode_brotli(source: &Path, target: &Path, expected: &str) -> io::Result<Opt
         (has_head, tail[0])
     };
     if bytes_len == 0 || (bytes_len == 3 && has_head && head == [0x1b, 0x00, 0x06]) {
-        return fsutil::write_verified(&mut io::empty(), target, Some(expected));
+        return fsutil::write_verified_limited(&mut io::empty(), target, Some(expected), max_bytes);
     }
     if bytes_len > 3 && last == 0x03 && has_head && (head == [0x1b, 0x00, 0x06] || head == [0x0b, 0x02, 0x80]) {
+        let payload_len = bytes_len - 4;
+        if payload_len > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("File size exceeds maximum allowed ({max_bytes} bytes)"),
+            ));
+        }
         use std::io::Seek;
         let mut file = File::open(source)?;
         file.seek(io::SeekFrom::Start(3))?;
-        let mut limited = file.take(bytes_len - 4);
-        return fsutil::write_verified(&mut limited, target, Some(expected));
+        let mut limited = file.take(payload_len);
+        return fsutil::write_verified_limited(&mut limited, target, Some(expected), max_bytes);
     }
     let file = File::open(source)?;
     let mut decoder =
         brotli_decompressor::Decompressor::new(io::BufReader::new(file), crate::crypto::checksum::IO_BUFFER_BYTES);
-    fsutil::write_verified(&mut decoder, target, Some(expected))
+    fsutil::write_verified_limited(&mut decoder, target, Some(expected), max_bytes)
 }
 
 /// AES key of an encrypted manifest download: one RSA operation, done the
@@ -295,7 +311,7 @@ impl Engine {
         path.is_some_and(|path| {
             let size = fs::metadata(path)
                 .ok()
-                .filter(|metadata| metadata.is_file())
+                .filter(|metadata| metadata.is_file() && metadata.len() <= fsutil::MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES)
                 .map(|metadata| metadata.len() as i64);
             paths::is_reusable_cache_file(Some(hash), size)
         })
@@ -524,7 +540,9 @@ impl Engine {
             Ok(tasks) => tasks,
             Err(error) => {
                 let meta = summary.lock_or_recover().finish(0, &error, started);
-                self.send_stats("download_manifest_file_fail", Some(&request.version), None, Some(&meta));
+                if !(self.is_ios() && error.code == "insufficient_disk_space") {
+                    self.send_stats("download_manifest_file_fail", Some(&request.version), None, Some(&meta));
+                }
                 return Err(error);
             }
         };
@@ -600,7 +618,9 @@ impl Engine {
             let meta = summary
                 .lock_or_recover()
                 .finish(completed.load(Ordering::SeqCst), &error, started);
-            self.send_stats("download_manifest_file_fail", Some(&request.version), None, Some(&meta));
+            if !(self.is_ios() && error.code == "insufficient_disk_space") {
+                self.send_stats("download_manifest_file_fail", Some(&request.version), None, Some(&meta));
+            }
             return Err(error);
         }
         self.send_stats(
@@ -867,8 +887,18 @@ impl Engine {
             Some(session) => {
                 let input = File::open(&partial).map_err(|error| decrypt_failed(&error))?;
                 let mut reader = crypto::aes_cbc::CbcDecryptReader::new(input, &session.key, &session.iv);
-                match fsutil::write_verified(&mut reader, &task.target, Some(&task.hash)) {
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(decrypt_failed(&error)),
+                match fsutil::write_verified_limited(
+                    &mut reader,
+                    &task.target,
+                    Some(&task.hash),
+                    fsutil::MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
+                ) {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::InvalidData
+                            && !error.to_string().contains("exceeds maximum allowed") =>
+                    {
+                        return Err(decrypt_failed(&error))
+                    }
                     other => other,
                 }
             }
@@ -876,11 +906,28 @@ impl Engine {
             // Plain file hashed while downloading: move it in place, no second pass.
             None => match &streamed_hash {
                 Some(hash) if hash.eq_ignore_ascii_case(&task.hash) => {
-                    fs::rename(&partial, &task.target).map(|()| Some(hash.clone()))
+                    let size = fs::metadata(&partial).map(|metadata| metadata.len());
+                    match size {
+                        Ok(len) if len > fsutil::MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "File size exceeds maximum allowed ({} bytes)",
+                                fsutil::MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES
+                            ),
+                        )),
+                        Ok(_) => fs::rename(&partial, &task.target).map(|()| Some(hash.clone())),
+                        Err(error) => Err(error),
+                    }
                 }
                 Some(_) => Ok(None),
-                None => File::open(&partial)
-                    .and_then(|mut file| fsutil::write_verified(&mut file, &task.target, Some(&task.hash))),
+                None => File::open(&partial).and_then(|mut file| {
+                    fsutil::write_verified_limited(
+                        &mut file,
+                        &task.target,
+                        Some(&task.hash),
+                        fsutil::MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
+                    )
+                }),
             },
         };
         if let Some(work) = &work {
@@ -907,6 +954,9 @@ impl Engine {
                         "brotli_fail",
                         format!("Brotli process failed for {}: {error}", task.file_name),
                     ));
+                }
+                if error.kind() == io::ErrorKind::InvalidData {
+                    let _ = fs::remove_file(&partial);
                 }
                 // Destination I/O error: the downloaded payload stays resumable (like the
                 // previous Android plugin, which dropped it only on checksum, decrypt or brotli failures).
@@ -1064,5 +1114,47 @@ mod token_tests {
         assert!(!table.contains_key("bad-hash.js"));
         assert!(!table.contains_key("bad-size.js"));
         assert!(parse_builtin_hashes(b"{not valid json").is_empty());
+    }
+
+    #[test]
+    fn brotli_decode_enforces_uncompressed_limit() {
+        use super::decode_brotli_with_limit;
+        use std::io::Write;
+
+        assert_eq!(super::fsutil::MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES, 512 * 1024 * 1024);
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload = vec![b'z'; 2048];
+        let hash = crate::crypto::checksum::sha256_hex(&payload);
+
+        // Stored-wrapper shortcut format: [0x1b, 0x00, 0x06] + payload + [0x03].
+        let stored_path = dir.path().join("stored.br");
+        let mut stored = vec![0x1b, 0x00, 0x06];
+        stored.extend_from_slice(&payload);
+        stored.push(0x03);
+        std::fs::write(&stored_path, stored).unwrap();
+        let stored_target = dir.path().join("stored.out");
+        let err = decode_brotli_with_limit(&stored_path, &stored_target, &hash, 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!stored_target.exists());
+
+        // Real compressed Brotli stream.
+        let compressed_path = dir.path().join("compressed.br");
+        let mut compressed = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 5, 22);
+            writer.write_all(&payload).unwrap();
+        }
+        std::fs::write(&compressed_path, compressed).unwrap();
+        let compressed_target = dir.path().join("compressed.out");
+        let err = decode_brotli_with_limit(&compressed_path, &compressed_target, &hash, 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!compressed_target.exists());
+
+        let actual = decode_brotli_with_limit(&compressed_path, &compressed_target, &hash, 2048)
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual, hash);
+        assert_eq!(std::fs::read(&compressed_target).unwrap(), payload);
     }
 }
