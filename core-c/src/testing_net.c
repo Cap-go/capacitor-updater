@@ -167,6 +167,19 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
         return true;
     }
     if (body_size > (int64_t)CG_NET_MAX_API_BODY_BYTES) body_size = (int64_t)CG_NET_MAX_API_BODY_BYTES;
+    cg_net_header *req_hdrs = NULL;
+    size_t req_hdr_count = 0;
+    const cj *hdrs_obj = cj_get(input, "headers");
+    if (cj_is_obj(hdrs_obj) && hdrs_obj->v.o.len > 0) {
+        req_hdrs = cg_calloc(hdrs_obj->v.o.len, sizeof *req_hdrs);
+        for (size_t i = 0; i < hdrs_obj->v.o.len; i++) {
+            const char *val = cj_as_str(hdrs_obj->v.o.items[i].value);
+            if (!val) continue;
+            req_hdrs[req_hdr_count].name = hdrs_obj->v.o.items[i].key;
+            req_hdrs[req_hdr_count].value = val;
+            req_hdr_count++;
+        }
+    }
     cg_net_response response;
     bool ok = false;
     if (!cj_is_null(json)) {
@@ -174,11 +187,12 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
     } else if (has_body_size && body_size > 0) {
         uint8_t *raw_body = cg_malloc((size_t)body_size);
         memset(raw_body, 'a', (size_t)body_size);
-        ok = cg_http_send(client, method, url, NULL, 0, raw_body, (size_t)body_size, &response, &net);
+        ok = cg_http_send(client, method, url, req_hdrs, req_hdr_count, raw_body, (size_t)body_size, &response, &net);
         free(raw_body);
     } else {
-        ok = cg_http_send(client, method, url, NULL, 0, NULL, 0, &response, &net);
+        ok = cg_http_send(client, method, url, req_hdrs, req_hdr_count, NULL, 0, &response, &net);
     }
+    free(req_hdrs);
     size_t resumed = cg_http_tls_resumed_count(client);
     size_t entries = cg_http_tls_cache_entries(client);
     if (owns_client) cg_http_free(client);

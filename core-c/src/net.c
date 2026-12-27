@@ -411,10 +411,6 @@ struct cg_http {
     atomic_bool https_only;
     atomic_bool http3;
     net_tls_cache *tls_cache;
-    /* HTTP proxy from the environment (ureq try_proxy_from_env), read when the agents are built. */
-    char *env_proxy_host; /* NULL: none */
-    uint16_t env_proxy_port;
-    char *env_proxy_auth; /* "user:password" or NULL */
     cleartext_entry *cleartext;
     size_t cleartext_len, cleartext_cap;
     /* Host proxies already announced in the log (Rust: proxied agents cache). */
@@ -434,66 +430,219 @@ static void conn_close(net_conn *conn) {
     free(conn);
 }
 
-/* Proxy::new for an environment value; false when unusable (or not an HTTP proxy). */
-static bool parse_env_proxy(const char *value, char **host, uint16_t *port, char **auth) {
-    char *proxy = cg_strdup(value);
-    size_t len = strlen(proxy);
-    while (len > 0 && proxy[len - 1] == '/') proxy[--len] = 0;
-    char *rest = proxy;
-    char *scheme_end = strstr(proxy, "://");
-    if (scheme_end) {
-        *scheme_end = 0;
-        /* socks proxies need ureq's socks-proxy feature, which the Rust build does not have. */
-        if (strcmp(proxy, "http") != 0) {
-            free(proxy);
-            return false;
+static void strip_brackets_slice(const char *s, size_t len, const char **out_start, size_t *out_len) {
+    if (len >= 2 && s[0] == '[' && s[len - 1] == ']') {
+        *out_start = s + 1;
+        *out_len = len - 2;
+    } else {
+        *out_start = s;
+        *out_len = len;
+    }
+}
+
+static bool is_ascii_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+/* Matches core/src/net_http1.rs::host_matches_no_proxy. */
+static bool host_matches_no_proxy(const char *host, const char *no_proxy) {
+    if (!host || !no_proxy) return false;
+    const char *host_start = NULL;
+    size_t host_len = 0;
+    strip_brackets_slice(host, strlen(host), &host_start, &host_len);
+    if (host_len == 0) return false;
+    const char *p = no_proxy;
+    for (;;) {
+        const char *comma = strchr(p, ',');
+        const char *start = p;
+        const char *end = comma ? comma : p + strlen(p);
+        while (start < end && is_ascii_ws(*start)) start++;
+        while (end > start && is_ascii_ws(end[-1])) end--;
+        size_t entry_len = (size_t)(end - start);
+        if (entry_len == 1 && start[0] == '*') return true;
+        if (entry_len > 0) {
+            const char *pat = start;
+            size_t pat_len = entry_len;
+            if (start[0] == '[') {
+                size_t rpos = 0;
+                while (rpos < entry_len && start[rpos] != ']') rpos++;
+                if (rpos < entry_len) {
+                    pat_len = rpos;
+                    while (pat_len > 0 && pat[0] == '[') {
+                        pat++;
+                        pat_len--;
+                    }
+                }
+            } else {
+                size_t cpos = 0;
+                while (cpos < entry_len && start[cpos] != ':') cpos++;
+                pat_len = cpos;
+            }
+            while (pat_len > 0 && pat[0] == '.') {
+                pat++;
+                pat_len--;
+            }
+            if (pat_len > 0 && pat_len <= host_len) {
+                if (host_len == pat_len && strncasecmp(host_start, pat, pat_len) == 0) return true;
+                if (host_len > pat_len) {
+                    size_t dot_idx = host_len - pat_len - 1;
+                    if (dot_idx < host_len && host_start[dot_idx] == '.' &&
+                        strncasecmp(host_start + dot_idx + 1, pat, pat_len) == 0) {
+                        return true;
+                    }
+                }
+            }
         }
-        rest = scheme_end + 3;
+        if (!comma) break;
+        p = comma + 1;
     }
-    char *credentials = NULL;
-    char *at = strrchr(rest, '@');
-    if (at) {
-        *at = 0;
-        credentials = rest;
-        rest = at + 1;
-        if (!strchr(credentials, ':')) {
-            free(proxy);
-            return false;
+    return false;
+}
+
+static int hex_nibble(uint8_t byte) {
+    if (byte >= '0' && byte <= '9') return byte - '0';
+    if (byte >= 'a' && byte <= 'f') return byte - 'a' + 10;
+    if (byte >= 'A' && byte <= 'F') return byte - 'A' + 10;
+    return -1;
+}
+
+/* Percent-decodes credential fields; rejects %00 so embedded NUL cannot truncate auth. */
+static bool percent_decode_no_nul(const char *input, char **out) {
+    cg_buf buf = {0};
+    size_t len = strlen(input);
+    for (size_t i = 0; i < len;) {
+        if (input[i] == '%' && i + 2 < len) {
+            int hi = hex_nibble((uint8_t)input[i + 1]);
+            int lo = hex_nibble((uint8_t)input[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                uint8_t decoded = (uint8_t)((hi << 4) | lo);
+                if (decoded == 0) {
+                    cg_buf_free(&buf);
+                    return false;
+                }
+                cg_buf_putc(&buf, (char)decoded);
+                i += 3;
+                continue;
+            }
         }
+        cg_buf_putc(&buf, input[i]);
+        i++;
     }
-    char *colon = strchr(rest, ':');
-    unsigned long parsed_port = 80;
-    if (colon) {
-        *colon = 0;
-        char *port_text = colon + 1;
-        char *next = strchr(port_text, ':');
-        if (next) *next = 0;
-        uint64_t number;
-        if (cg_parse_u64(port_text, &number) && number <= UINT32_MAX) parsed_port = (unsigned long)number;
-    }
-    if (parsed_port > 65535) {
-        free(proxy);
-        return false;
-    }
-    *host = cg_strdup(rest);
-    *port = (uint16_t)parsed_port;
-    *auth = credentials ? cg_strdup(credentials) : NULL;
-    free(proxy);
+    *out = buf.data ? cg_buf_take(&buf) : cg_strdup("");
     return true;
 }
 
-/* Caller holds the lock. */
-static void load_env_proxy(cg_http *http) {
-    free(http->env_proxy_host);
-    free(http->env_proxy_auth);
-    http->env_proxy_host = http->env_proxy_auth = NULL;
-    static const char *const names[] = {"ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY",
-                                        "http_proxy"};
-    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
-        const char *value = getenv(names[i]);
-        if (value && parse_env_proxy(value, &http->env_proxy_host, &http->env_proxy_port, &http->env_proxy_auth))
-            return;
+/* Matches core/src/net_http1.rs::parse_env_proxy_value (HTTP proxies only). */
+static bool parse_env_proxy(const char *raw, char **host, uint16_t *port, char **auth) {
+    *host = NULL;
+    *port = 0;
+    *auth = NULL;
+    if (!raw) return false;
+    char *trimmed = cg_trim(raw);
+    size_t len = strlen(trimmed);
+    while (len > 0 && trimmed[len - 1] == '/') trimmed[--len] = '\0';
+    if (len == 0) {
+        free(trimmed);
+        return false;
     }
+    char *candidate = strstr(trimmed, "://") ? trimmed : cg_fmt("http://%s", trimmed);
+    if (candidate != trimmed) free(trimmed);
+    cg_url proxy_url = {0};
+    cg_url_error parse_err = cg_url_parse(candidate, NULL, &proxy_url);
+    free(candidate);
+    if (parse_err != CG_URL_OK) {
+        cg_url_clear(&proxy_url);
+        return false;
+    }
+    if (!cg_url_scheme_is(&proxy_url, "http")) {
+        cg_url_clear(&proxy_url);
+        return false;
+    }
+    char *raw_host = cg_url_host_str(&proxy_url);
+    if (!raw_host) {
+        cg_url_clear(&proxy_url);
+        return false;
+    }
+    const char *hs = NULL;
+    size_t hl = 0;
+    strip_brackets_slice(raw_host, strlen(raw_host), &hs, &hl);
+    while (hl > 0 && is_ascii_ws(*hs)) {
+        hs++;
+        hl--;
+    }
+    while (hl > 0 && is_ascii_ws(hs[hl - 1])) hl--;
+    if (hl == 0) {
+        free(raw_host);
+        cg_url_clear(&proxy_url);
+        return false;
+    }
+    int parsed_port = cg_url_port_or_default(&proxy_url);
+    if (parsed_port < 0 || parsed_port > 65535) parsed_port = 80;
+    char *raw_user = cg_url_username(&proxy_url);
+    char *raw_pass = cg_url_password(&proxy_url);
+    char *decoded_auth = NULL;
+    if ((raw_user && *raw_user != '\0') || raw_pass != NULL) {
+        char *dec_user = NULL;
+        char *dec_pass = NULL;
+        bool ok = percent_decode_no_nul(raw_user ? raw_user : "", &dec_user) &&
+                  percent_decode_no_nul(raw_pass ? raw_pass : "", &dec_pass);
+        if (ok) decoded_auth = cg_fmt("%s:%s", dec_user, dec_pass);
+        free(dec_user);
+        free(dec_pass);
+        if (!ok) {
+            free(raw_user);
+            free(raw_pass);
+            free(raw_host);
+            cg_url_clear(&proxy_url);
+            return false;
+        }
+    }
+    free(raw_user);
+    free(raw_pass);
+    *host = cg_strndup(hs, hl);
+    *port = (uint16_t)parsed_port;
+    *auth = decoded_auth;
+    free(raw_host);
+    cg_url_clear(&proxy_url);
+    return true;
+}
+
+/* Matches core/src/net_http1.rs::env_proxy_for_url. */
+static bool env_proxy_for_url(const char *url_text, char **host, uint16_t *port, char **auth) {
+    *host = NULL;
+    *port = 0;
+    *auth = NULL;
+    if (!url_text) return false;
+    cg_url url = {0};
+    if (cg_url_parse(url_text, NULL, &url) != CG_URL_OK) {
+        cg_url_clear(&url);
+        return false;
+    }
+    char *url_host = cg_url_host_str(&url);
+    bool is_https = cg_url_scheme_is(&url, "https");
+    cg_url_clear(&url);
+    if (!url_host || *url_host == '\0') {
+        free(url_host);
+        return false;
+    }
+    const char *no_proxy = getenv("NO_PROXY");
+    if (!no_proxy) no_proxy = getenv("no_proxy");
+    if (no_proxy && *no_proxy != '\0' && host_matches_no_proxy(url_host, no_proxy)) {
+        free(url_host);
+        return false;
+    }
+    free(url_host);
+    static const char *const https_vars[] = {"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"};
+    static const char *const http_vars[] = {"HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"};
+    const char *const *vars = is_https ? https_vars : http_vars;
+    for (size_t i = 0; i < 4; i++) {
+        const char *val = getenv(vars[i]);
+        if (!val) continue;
+        const char *p = val;
+        while (*p && is_ascii_ws(*p)) p++;
+        if (*p != '\0') return parse_env_proxy(val, host, port, auth);
+    }
+    return false;
 }
 
 /* Caller holds the lock; returns the closed connections' list for closing outside of it. */
@@ -522,7 +671,6 @@ cg_http *cg_http_new(const cg_host *host, const char *user_agent, uint64_t timeo
     atomic_init(&http->https_only, true);
     atomic_init(&http->http3, true);
     http->tls_cache = net_tls_cache_new();
-    load_env_proxy(http);
     return http;
 }
 
@@ -533,8 +681,6 @@ void cg_http_free(cg_http *http) {
     close_all(idle, count);
     net_tls_cache_free(http->tls_cache);
     free(http->user_agent);
-    free(http->env_proxy_host);
-    free(http->env_proxy_auth);
     for (size_t i = 0; i < http->cleartext_len; i++) free(http->cleartext[i].host);
     free(http->cleartext);
     cg_strs_free(&http->proxies_seen);
@@ -565,9 +711,8 @@ void cg_http_set_timeout(cg_http *http, uint64_t timeout_ms) {
         cg_unlock(&http->lock);
         return;
     }
-    /* Rust rebuilds its agents: new pools, proxy from the environment read again. */
+    /* Rust rebuilds its agents: new pools and cleared TLS session cache. */
     http->timeout_ms = timeout_ms;
-    load_env_proxy(http);
     cg_strs_free(&http->proxies_seen);
     net_tls_cache_clear(http->tls_cache);
     size_t count;
@@ -733,6 +878,10 @@ static void route_for(cg_http *http, bool download, const char *url, net_route *
     route->download = download;
     cg_http_proxy proxy = {0};
     bool found = cg_host_proxy_for_url(http->host, url, &proxy);
+    char *env_host = NULL;
+    uint16_t env_port = 0;
+    char *env_auth = NULL;
+    bool has_env_proxy = !found && env_proxy_for_url(url, &env_host, &env_port, &env_auth);
     cg_lock(&http->lock);
     route->timeout_ms = http->timeout_ms;
     if (download && route->timeout_ms < DOWNLOAD_MIN_TIMEOUT_MS) route->timeout_ms = DOWNLOAD_MIN_TIMEOUT_MS;
@@ -749,11 +898,11 @@ static void route_for(cg_http *http, bool download, const char *url, net_route *
         } else {
             free(key);
         }
-    } else if (http->env_proxy_host) {
+    } else if (has_env_proxy) {
         route->proxy = true;
-        route->proxy_host = cg_strdup(http->env_proxy_host);
-        route->proxy_port = http->env_proxy_port;
-        route->proxy_auth = cg_strdup(http->env_proxy_auth);
+        route->proxy_host = env_host;
+        route->proxy_port = env_port;
+        route->proxy_auth = env_auth;
     }
     cg_unlock(&http->lock);
     if (announce) cg_debug(http->host, "Using system HTTP proxy %s:%u", route->proxy_host, route->proxy_port);
@@ -953,7 +1102,7 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
                       "\r\nProxy-Connection: Keep-Alive\r\n",
                       hostname, port, hostname, port);
         if (route->proxy_auth) {
-            cg_buf_puts(&connect_request, "Proxy-Authorization: basic ");
+            cg_buf_puts(&connect_request, "Proxy-Authorization: Basic ");
             base64_put(&connect_request, route->proxy_auth);
             cg_buf_puts(&connect_request, "\r\n");
         }
@@ -971,7 +1120,7 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
         net_conn tunnel = {
             .fd = fd, .buf = cg_malloc(CONN_BUFFER), .idle_timeout_ms = route->timeout_ms, .deadline_ms = deadline_ms};
         net_response response = {0};
-        bool ok = read_head(&tunnel, "GET", url_text, &response, &io, err);
+        bool ok = read_head(&tunnel, "CONNECT", url_text, &response, &io, err);
         free(tunnel.buf);
         net_io_clear(&io);
         uint16_t status = response.status;
@@ -1238,6 +1387,7 @@ static const char *parse_status_line(const char *line, uint16_t *status, bool *h
 static bool read_head(net_conn *conn, const char *method, const char *url_text, net_response *response,
                       net_io_error *io, cg_net_error *err) {
     enum { MAX_INTERIM_RESPONSES = 16 };
+    bool is_connect = strcasecmp(method, "CONNECT") == 0;
     cg_buf line = {0};
     bool http10 = false;
     for (int interim = 0;; interim++) {
@@ -1279,7 +1429,7 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
                 }
                 continue;
             }
-            bool is_framing = is_framing_header_line(line.data, line.len);
+            bool is_framing = !is_connect && is_framing_header_line(line.data, line.len);
             last_was_framing = is_framing;
             const char *bad_hdr = response_add_header(response, line.data, line.len, is_framing);
             if (bad_hdr) {
@@ -1298,6 +1448,15 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
         break;
     }
     cg_buf_free(&line);
+    if (is_connect) {
+        /* RFC 9110 section 9.3.6: a 2xx CONNECT reply transitions to a tunnel, ignoring body framing. */
+        response->has_content_length = false;
+        response->content_length = 0;
+        response->keep_alive = false;
+        response->body = BODY_LENGTH;
+        response->remaining = 0;
+        return true;
+    }
     bool has_cl = false;
     uint64_t cl_val = 0;
     for (size_t i = 0; i < response->header_count; i++) {
@@ -1796,6 +1955,13 @@ static bool request_once(cg_http *http, const net_route *route, const char *meth
         cg_url_clear(&url);
         headers_free(&headers);
         return false;
+    }
+    if (route->proxy && !https && route->proxy_auth && !headers_has(&headers, "proxy-authorization")) {
+        cg_buf value = {0};
+        cg_buf_puts(&value, "Basic ");
+        base64_put(&value, route->proxy_auth);
+        headers_push(&headers, "Proxy-Authorization", value.data);
+        cg_buf_free(&value);
     }
     char *hostname = cg_url_host_str(&url);
     uint16_t port = (uint16_t)cg_url_port_or_default(&url);

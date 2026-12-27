@@ -6578,6 +6578,313 @@ static bool test_42_http_overall_resource_deadline(void) {
 }
 
 typedef struct {
+    int listen_fd;
+    const char *raw_reply;
+    size_t raw_reply_len;
+    bool expect_tls_hello;
+    atomic_bool stop;
+    atomic_bool saw_tls_hello;
+    atomic_int accepts;
+    pthread_mutex_t mu;
+    char last_req[4096];
+} proxy_test_server;
+
+static void *proxy_test_srv_main(void *ctx) {
+    proxy_test_server *srv = ctx;
+    while (!atomic_load(&srv->stop)) {
+        struct pollfd pfd = {.fd = srv->listen_fd, .events = POLLIN};
+        int pr = poll(&pfd, 1, 50);
+        if (pr <= 0) continue;
+        int client = accept(srv->listen_fd, NULL, NULL);
+        if (client < 0) continue;
+        atomic_fetch_add(&srv->accepts, 1);
+        char req[4096];
+        memset(req, 0, sizeof req);
+        if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+            pthread_mutex_lock(&srv->mu);
+            snprintf(srv->last_req, sizeof srv->last_req, "%s", req);
+            pthread_mutex_unlock(&srv->mu);
+            if (srv->raw_reply && srv->raw_reply_len > 0) {
+                send_all_loop(client, srv->raw_reply, srv->raw_reply_len);
+            }
+            if (srv->expect_tls_hello) {
+                struct pollfd tpfd = {.fd = client, .events = POLLIN};
+                if (poll(&tpfd, 1, 1000) > 0) {
+                    uint8_t hello[16];
+                    ssize_t n = recv(client, hello, sizeof hello, 0);
+                    if (n >= 2 && hello[0] == 0x16 && hello[1] == 0x03) {
+                        atomic_store(&srv->saw_tls_hello, true);
+                    }
+                }
+            }
+        }
+        close(client);
+    }
+    return NULL;
+}
+
+static int open_loopback_listener(uint16_t *port_out) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t alen = sizeof addr;
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        close(fd);
+        return -1;
+    }
+    *port_out = ntohs(addr.sin_port);
+    return fd;
+}
+
+static bool start_proxy_test_srv(proxy_test_server *srv, pthread_t *th, uint16_t *port, const char *raw_reply,
+                                 size_t raw_reply_len, bool expect_tls_hello) {
+    memset(srv, 0, sizeof *srv);
+    srv->listen_fd = open_loopback_listener(port);
+    if (srv->listen_fd < 0) return false;
+    srv->raw_reply = raw_reply;
+    srv->raw_reply_len = raw_reply_len;
+    srv->expect_tls_hello = expect_tls_hello;
+    atomic_init(&srv->stop, false);
+    atomic_init(&srv->saw_tls_hello, false);
+    atomic_init(&srv->accepts, 0);
+    pthread_mutex_init(&srv->mu, NULL);
+    if (pthread_create(th, NULL, proxy_test_srv_main, srv) != 0) {
+        pthread_mutex_destroy(&srv->mu);
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+        return false;
+    }
+    return true;
+}
+
+static void stop_proxy_test_srv(proxy_test_server *srv, pthread_t th) {
+    atomic_store(&srv->stop, true);
+    pthread_join(th, NULL);
+    if (srv->listen_fd >= 0) close(srv->listen_fd);
+    pthread_mutex_destroy(&srv->mu);
+}
+
+static void clear_proxy_env(void) {
+    static const char *const vars[] = {"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+                                       "ALL_PROXY",  "all_proxy",  "NO_PROXY",    "no_proxy"};
+    for (size_t i = 0; i < sizeof vars / sizeof vars[0]; i++) unsetenv(vars[i]);
+}
+
+static bool test_45_connect_framing_and_env_proxy(void) {
+    static const char *const env_vars[] = {"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+                                           "ALL_PROXY",  "all_proxy",  "NO_PROXY",    "no_proxy"};
+    char *saved[sizeof env_vars / sizeof env_vars[0]] = {0};
+    for (size_t i = 0; i < sizeof env_vars / sizeof env_vars[0]; i++) {
+        const char *val = getenv(env_vars[i]);
+        if (val) saved[i] = cg_strdup(val);
+    }
+    clear_proxy_env();
+
+    bool ok = false;
+    char *dir = make_subdir("proxy-env-connect");
+    mock_host *h = mock_host_new();
+    cj *extra = cj_objv("httpsOnly", cj_bool(false), "statsUrl", cj_str(""), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+
+    /* 1. CONNECT 200 replies with empty/non-numeric/conflicting/spaced Content-Length proceed to TLS. */
+    static const char *const connect_replies[] = {
+        "HTTP/1.1 200 Connection Established\r\nContent-Length: \r\n\r\n",
+        "HTTP/1.1 200 Connection Established\r\nContent-Length: abc\r\n\r\n",
+        "HTTP/1.1 200 Connection Established\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n",
+        "HTTP/1.1 200 Connection Established\r\nContent-Length : 5\r\n\r\n",
+    };
+    for (size_t i = 0; i < sizeof connect_replies / sizeof connect_replies[0]; i++) {
+        proxy_test_server ps;
+        pthread_t th;
+        uint16_t port = 0;
+        if (!start_proxy_test_srv(&ps, &th, &port, connect_replies[i], strlen(connect_replies[i]), true)) {
+            fprintf(stderr, "FAIL: start CONNECT proxy server %zu\n", i);
+            tests_failed++;
+            goto cleanup;
+        }
+        clear_proxy_env();
+        char *px = cg_fmt("http://proxyuser:proxypass@127.0.0.1:%u", (unsigned)port);
+        setenv("HTTPS_PROXY", px, 1);
+        free(px);
+        cj *res = engine_call_take(eng, "test.http",
+                                   cj_objv("url", cj_str("https://connect.example.test/ping"), "useEngineHttp",
+                                           cj_bool(true), "timeoutMs", cj_u64(1500), "httpsOnly", cj_bool(false),
+                                           "http3", cj_bool(false), NULL));
+        const char *msg = cj_get_str(cj_get(res, "error"), "message");
+        bool bad_hdr = msg != NULL && (strstr(msg, "Content-Length") != NULL ||
+                                       strstr(msg, "framing header") != NULL);
+        cj_free(res);
+        bool saw_tls = atomic_load(&ps.saw_tls_hello);
+        pthread_mutex_lock(&ps.mu);
+        bool saw_auth = strstr(ps.last_req, "Proxy-Authorization: Basic cHJveHl1c2VyOnByb3h5cGFzcw==\r\n") != NULL;
+        pthread_mutex_unlock(&ps.mu);
+        stop_proxy_test_srv(&ps, th);
+        if (!saw_tls || !saw_auth || bad_hdr) {
+            fprintf(stderr, "FAIL: CONNECT case %zu (saw_tls=%d saw_auth=%d bad_hdr=%d)\n", i, saw_tls, saw_auth,
+                    bad_hdr);
+            tests_failed++;
+            goto cleanup;
+        }
+    }
+
+    /* 2. Distinct HTTP_PROXY / HTTPS_PROXY, NO_PROXY bypass, NO_PROXY="" precedence, and %00 rejection. */
+    static const char ok_http[] = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhttp";
+    static const char ok_direct[] = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect";
+    static const char connect_ok[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
+    proxy_test_server http_px, https_px, direct_srv;
+    pthread_t th_http, th_https, th_direct;
+    uint16_t p_http = 0, p_https = 0, p_direct = 0;
+    bool s_http = start_proxy_test_srv(&http_px, &th_http, &p_http, ok_http, sizeof(ok_http) - 1, false);
+    bool s_https = start_proxy_test_srv(&https_px, &th_https, &p_https, connect_ok, sizeof(connect_ok) - 1, true);
+    bool s_direct = start_proxy_test_srv(&direct_srv, &th_direct, &p_direct, ok_direct, sizeof(ok_direct) - 1, false);
+    if (!s_http || !s_https || !s_direct) {
+        if (s_http) stop_proxy_test_srv(&http_px, th_http);
+        if (s_https) stop_proxy_test_srv(&https_px, th_https);
+        if (s_direct) stop_proxy_test_srv(&direct_srv, th_direct);
+        fprintf(stderr, "FAIL: start routing test servers\n");
+        tests_failed++;
+        goto cleanup;
+    }
+
+    clear_proxy_env();
+    char *u_hpx = cg_fmt("http://127.0.0.1:%u", (unsigned)p_http);
+    char *u_spx = cg_fmt("http://127.0.0.1:%u", (unsigned)p_https);
+    setenv("HTTP_PROXY", u_hpx, 1);
+    setenv("HTTPS_PROXY", u_spx, 1);
+    free(u_hpx);
+    free(u_spx);
+
+    cj *rh = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str("http://example.test/from-http"), "useEngineHttp", cj_bool(true),
+                                      "timeoutMs", cj_u64(1500), "httpsOnly", cj_bool(false), "http3", cj_bool(false),
+                                      NULL));
+    bool rh_ok = cj_get_bool(rh, "ok", false) &&
+                 streq(cj_get_str(cj_get(rh, "value"), "bodyHex"), "68747470");
+    cj_free(rh);
+
+    cj_free(engine_call_take(eng, "test.http",
+                             cj_objv("url", cj_str("https://example.test/from-https"), "useEngineHttp", cj_bool(true),
+                                     "timeoutMs", cj_u64(1500), "httpsOnly", cj_bool(false), "http3", cj_bool(false),
+                                     NULL)));
+    bool scheme_ok = rh_ok && atomic_load(&http_px.accepts) == 1 && atomic_load(&https_px.accepts) == 1 &&
+                     atomic_load(&https_px.saw_tls_hello);
+
+    /* NO_PROXY bypasses HTTP_PROXY for matching host. */
+    char *direct_url = cg_fmt("http://127.0.0.1:%u/direct", (unsigned)p_direct);
+    setenv("NO_PROXY", "127.0.0.1, .bypass.test", 1);
+    cj *rd = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(direct_url), "useEngineHttp", cj_bool(true), "timeoutMs",
+                                      cj_u64(1500), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
+    bool bypass_ok = cj_get_bool(rd, "ok", false) &&
+                     streq(cj_get_str(cj_get(rd, "value"), "bodyHex"), "646972656374") &&
+                     atomic_load(&direct_srv.accepts) == 1 && atomic_load(&http_px.accepts) == 1;
+    cj_free(rd);
+
+    /* NO_PROXY="" takes precedence over no_proxy="127.0.0.1" so request still uses HTTP_PROXY. */
+    setenv("NO_PROXY", "", 1);
+    setenv("no_proxy", "127.0.0.1", 1);
+    cj *rn = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(direct_url), "useEngineHttp", cj_bool(true), "timeoutMs",
+                                      cj_u64(1500), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
+    bool noproxy_prec_ok = cj_get_bool(rn, "ok", false) &&
+                           streq(cj_get_str(cj_get(rn, "value"), "bodyHex"), "68747470") &&
+                           atomic_load(&http_px.accepts) == 2 && atomic_load(&direct_srv.accepts) == 1;
+    cj_free(rn);
+
+    /* %00 in proxy credentials is rejected so request bypasses the proxy. */
+    clear_proxy_env();
+    char *bad_px = cg_fmt("http://user:bad%%00pass@127.0.0.1:%u", (unsigned)p_http);
+    setenv("HTTP_PROXY", bad_px, 1);
+    free(bad_px);
+    cj *rb = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(direct_url), "useEngineHttp", cj_bool(true), "timeoutMs",
+                                      cj_u64(1500), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
+    bool nul_reject_ok = cj_get_bool(rb, "ok", false) &&
+                         streq(cj_get_str(cj_get(rb, "value"), "bodyHex"), "646972656374") &&
+                         atomic_load(&direct_srv.accepts) == 2 && atomic_load(&http_px.accepts) == 2;
+    cj_free(rb);
+    free(direct_url);
+    stop_proxy_test_srv(&http_px, th_http);
+    stop_proxy_test_srv(&https_px, th_https);
+    stop_proxy_test_srv(&direct_srv, th_direct);
+    if (!scheme_ok || !bypass_ok || !noproxy_prec_ok || !nul_reject_ok) {
+        fprintf(stderr, "FAIL: env proxy routing (scheme=%d bypass=%d prec=%d nul=%d)\n", scheme_ok, bypass_ok,
+                noproxy_prec_ok, nul_reject_ok);
+        tests_failed++;
+        goto cleanup;
+    }
+
+    /* 3. Plain HTTP via authenticated HTTP_PROXY sends decoded Basic auth and preserves explicit header. */
+    proxy_test_server auth_px;
+    pthread_t th_auth;
+    uint16_t p_auth = 0;
+    if (!start_proxy_test_srv(&auth_px, &th_auth, &p_auth, ok_http, sizeof(ok_http) - 1, false)) {
+        fprintf(stderr, "FAIL: start auth proxy server\n");
+        tests_failed++;
+        goto cleanup;
+    }
+    clear_proxy_env();
+    char *auth_px_url = cg_fmt("http://user:p%%40ss@127.0.0.1:%u", (unsigned)p_auth);
+    setenv("HTTP_PROXY", auth_px_url, 1);
+    free(auth_px_url);
+
+    cj *ra1 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str("http://auth.example.test/plain"), "useEngineHttp", cj_bool(true),
+                                       "timeoutMs", cj_u64(1500), "httpsOnly", cj_bool(false), "http3", cj_bool(false),
+                                       NULL));
+    bool ra1_ok = cj_get_bool(ra1, "ok", false);
+    cj_free(ra1);
+    pthread_mutex_lock(&auth_px.mu);
+    bool saw_decoded = strstr(auth_px.last_req, "Proxy-Authorization: Basic dXNlcjpwQHNz\r\n") != NULL;
+    pthread_mutex_unlock(&auth_px.mu);
+
+    cj *ra2 = engine_call_take(
+        eng, "test.http",
+        cj_objv("url", cj_str("http://auth.example.test/explicit"), "useEngineHttp", cj_bool(true), "timeoutMs",
+                cj_u64(1500), "httpsOnly", cj_bool(false), "http3", cj_bool(false), "headers",
+                cj_objv("Proxy-Authorization", cj_str("Basic Y3VzdG9tOmF1dGg="), NULL), NULL));
+    bool ra2_ok = cj_get_bool(ra2, "ok", false);
+    cj_free(ra2);
+    pthread_mutex_lock(&auth_px.mu);
+    bool saw_explicit = strstr(auth_px.last_req, "Proxy-Authorization: Basic Y3VzdG9tOmF1dGg=\r\n") != NULL &&
+                        strstr(auth_px.last_req, "dXNlcjpwQHNz") == NULL;
+    pthread_mutex_unlock(&auth_px.mu);
+    stop_proxy_test_srv(&auth_px, th_auth);
+    if (!ra1_ok || !saw_decoded || !ra2_ok || !saw_explicit) {
+        fprintf(stderr, "FAIL: plain HTTP proxy auth (a1=%d dec=%d a2=%d exp=%d)\n", ra1_ok, saw_decoded, ra2_ok,
+                saw_explicit);
+        tests_failed++;
+        goto cleanup;
+    }
+
+    ok = true;
+
+cleanup:
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    for (size_t i = 0; i < sizeof env_vars / sizeof env_vars[0]; i++) {
+        if (saved[i]) {
+            setenv(env_vars[i], saved[i], 1);
+            free(saved[i]);
+        } else {
+            unsetenv(env_vars[i]);
+        }
+    }
+    return ok;
+}
+
+typedef struct {
     CapgoEngine *eng_charge;
     CapgoEngine *eng_refund;
     const char *version;
@@ -6921,6 +7228,7 @@ int main(int argc, char **argv) {
          test_42_plain_reload_watchdog_reset_and_bg_install_races},
         {"43_http_overall_resource_deadline", test_42_http_overall_resource_deadline},
         {"44_atomic_retry_charge_flag", test_44_atomic_retry_charge_flag},
+        {"45_connect_framing_and_env_proxy", test_45_connect_framing_and_env_proxy},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;
