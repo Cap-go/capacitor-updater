@@ -2113,11 +2113,18 @@ echo "$DEVELOPER_DIR"
         runner = scripts / 'test-ios.sh'
         source = pathlib.Path(__file__).resolve().parents[1] / 'test-ios.sh'
         runner.write_text(source.read_text().replace('/usr/bin/xcrun', str(self.root / 'xcrun')))
+        selector = pathlib.Path(__file__).with_name('select-ios-simulator.sh')
+        (scripts / 'maestro/select-ios-simulator.sh').write_text(selector.read_text())
+        devices = '''-- iOS 26.2 --
+    iPhone 17 Pro (AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA) (Shutdown)
+    iPhone 16e (BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB) (Shutdown)
+-- iOS 26.3 --
+    iPhone SE (3rd generation) (CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC) (Shutdown)'''
         wrapper = self.root / 'wrapper'
         wrapper.mkdir()
         (scripts / 'maestro/ios-maestro-env.sh').write_text(f'IOS_MAESTRO_BIN_DIR="{wrapper}"\n')
         for tool, command in [(self.root / 'xcrun', 'exit 9'),
-                              (wrapper / 'xcrun', 'echo "iPhone (mock-id) (Shutdown)"'),
+                              (wrapper / 'xcrun', f'echo "{devices}"'),
                               (self.root / 'xcodebuild', 'echo "$*"; command -v xcrun; exit 7')]:
             tool.write_text('#!/bin/sh\n' + command + '\n')
             tool.chmod(0o755)
@@ -2126,7 +2133,7 @@ echo "$DEVELOPER_DIR"
                    CAPGO_IOS_XCTESTRUN=str(runner))
         result = subprocess.run(['bash', str(runner)], env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 7, result.stderr)
-        self.assertIn('-destination id=mock-id', result.stdout)
+        self.assertIn('-destination id=BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB', result.stdout)
         self.assertEqual(result.stdout.splitlines()[-1], str(self.root / 'xcrun'))
         self.assertFalse(wrapper.exists())
 
