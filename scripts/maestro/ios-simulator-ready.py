@@ -181,6 +181,13 @@ def load_spike(recent, baseline):
     return recent > 2 * max(baseline, os.cpu_count() or 1)
 
 
+def selection_overrun():
+    # The 300s foreground wait has 60s beyond the 240s boot budget.
+    # Selection overlaps asset setup, so its excess is a conservative
+    # estimate for pacing only. Both real deadlines stay independent.
+    return max(0, int(os.environ.get("CAPGO_IOS_SELECTION_SECONDS", "0")) - 60)
+
+
 def drain_boot_surge(started, *, after_ui_recovery=False):
     # A short run of fast simctl replies during first boot can precede
     # another stall. Let the host's one-minute load stop climbing before
@@ -191,13 +198,10 @@ def drain_boot_surge(started, *, after_ui_recovery=False):
         if after_ui_recovery and not load_spike(previous, baseline):
             return
         interval = 6  # Span a full five-second load update on macOS.
-        # The hosted 300s foreground wait leaves 60s outside the 240s
-        # boot supervisor. Charge excess selection time to idle time only.
-        selection = int(os.environ.get("CAPGO_IOS_SELECTION_SECONDS", "0"))
         # A 168 s boot left 72 s, and the first readback still missed
         # confirmation. Reserve 90 s for probes and readbacks by cutting
         # only optional idle time. Unbudgeted callers keep the full window.
-        window = 60 - max(0, selection - 60)
+        window = 60 - selection_overrun()
         remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
         if remaining is not None:
             window = min(window, int(remaining) - PROBE_RESERVE_SECONDS)
@@ -313,7 +317,7 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
 
 def short_probe_window():
     remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
-    return remaining is not None and int(remaining) < PROBE_RESERVE_SECONDS
+    return remaining is not None and int(remaining) - selection_overrun() < PROBE_RESERVE_SECONDS
 
 
 def pace_recovery_sample(started, interval, *, slow_pairs=0):

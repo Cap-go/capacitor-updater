@@ -1400,7 +1400,9 @@ run_edge_case_once edge-direct-network-drop
 
     def test_short_boot_window_limits_only_subsecond_isolated_backoff(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
-        for remaining, pause in [('70', 1.25), ('90', 2.25)]:
+        # A slow selection can leave less foreground time than the boot supervisor reports.
+        for remaining, selection, pause in [('70', '0', 1.25), ('90', '60', 2.25),
+                                             ('92', '62', 2.25), ('92', '83', 1.25)]:
             clock = mock.Mock()
             clock.monotonic.return_value = 0
             durations = iter([0.75, 0.75, 0.75, 1, 0.5, 0.375])
@@ -1409,8 +1411,9 @@ run_edge_case_once edge-direct-network-drop
                 clock.monotonic.return_value += next(durations)
                 return 'ok'
 
-            with self.subTest(remaining=remaining), mock.patch.dict(
-                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining
+            with self.subTest(remaining=remaining, selection=selection), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining,
+                CAPGO_IOS_SELECTION_SECONDS=selection
             ), mock.patch.dict(recover.__globals__, time=clock, sample=read):
                 recover('device', None)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, pause, 2, pause + 0.25, 1)])
