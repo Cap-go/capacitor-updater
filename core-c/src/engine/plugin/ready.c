@@ -389,6 +389,7 @@ void cg_ready_disarm_ready_guard(cg_engine *engine, int64_t generation) {
 }
 
 bool cg_ready_accepts_ready_call(cg_engine *engine, const int64_t *reported) {
+    if (reported && *reported == 0) return false;
     cg_plugin_state *state = cg_plugin_lock_state(engine);
     bool accepts = !state->ready_guard_armed || (reported && *reported == state->ready_generation);
     cg_plugin_unlock_state(engine);
