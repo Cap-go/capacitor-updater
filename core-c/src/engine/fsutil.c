@@ -60,7 +60,7 @@ int cg_fsutil_open(const char *path, int flags, mode_t mode) {
     int fd;
     do {
         fd = open(path, flags | O_CLOEXEC, mode);
-    } while (fd < 0 && errno == EINTR);
+    } while (fd < 0 && cg_errno_get() == EINTR);
     return fd;
 }
 
@@ -69,7 +69,7 @@ ssize_t cg_fsutil_pread_full(int fd, void *buf, size_t len, uint64_t offset) {
     while (done < len) {
         ssize_t n = pread(fd, (uint8_t *)buf + done, len - done, (off_t)(offset + done));
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (cg_errno_get() == EINTR) continue;
             return -1;
         }
         if (n == 0) break;
@@ -83,7 +83,7 @@ bool cg_fsutil_write_all(int fd, const void *buf, size_t len) {
     while (len) {
         ssize_t n = write(fd, p, len);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (cg_errno_get() == EINTR) continue;
             return false;
         }
         p += n;
@@ -123,8 +123,8 @@ static ptrdiff_t fd_reader_read(cg_reader *self, uint8_t *buf, size_t len, cg_er
     while (true) {
         ssize_t n = read(reader->fd, buf, len);
         if (n < 0) {
-            if (errno == EINTR) continue;
-            cg_fsutil_os_error(err, errno);
+            if (cg_errno_get() == EINTR) continue;
+            cg_fsutil_os_error(err, cg_errno_get());
             return -1;
         }
         reader->remaining -= (uint64_t)n;
@@ -151,7 +151,7 @@ cg_reader *cg_fsutil_fd_reader(int fd, bool owns_fd, uint64_t limit) {
 cg_reader *cg_fsutil_file_reader(const char *path, cg_error *err) {
     int fd = cg_fsutil_open(path, O_RDONLY, 0);
     if (fd < 0) {
-        cg_fsutil_os_error(err, errno);
+        cg_fsutil_os_error(err, cg_errno_get());
         return NULL;
     }
     return cg_fsutil_fd_reader(fd, true, UINT64_MAX);
@@ -181,8 +181,8 @@ static ptrdiff_t range_reader_read(cg_reader *self, uint8_t *buf, size_t len, cg
     while (true) {
         ssize_t n = pread(reader->fd, buf, len, (off_t)reader->position);
         if (n < 0) {
-            if (errno == EINTR) continue;
-            cg_fsutil_os_error(err, errno);
+            if (cg_errno_get() == EINTR) continue;
+            cg_fsutil_os_error(err, cg_errno_get());
             return -1;
         }
         if (n == 0) {
@@ -302,10 +302,10 @@ char *cg_fsutil_canonicalize(const char *path) {
 bool cg_fsutil_create_dir_all(const char *path) {
     if (!path[0]) return true;
     if (mkdir(path, 0777) == 0) return true;
-    if (errno != ENOENT) {
-        int saved = errno;
+    if (cg_errno_get() != ENOENT) {
+        int saved = cg_errno_get();
         if (cg_fsutil_is_dir(path)) return true;
-        errno = saved;
+        cg_errno_set(saved);
         return false;
     }
     /* Walk up to the deepest existing ancestor, then create downwards (no recursion). */
@@ -323,15 +323,15 @@ bool cg_fsutil_create_dir_all(const char *path) {
         cg_buf_put(&cuts, &cut, sizeof cut);
         char saved = work[cut];
         work[cut] = 0;
-        if (mkdir(work, 0777) == 0 || (errno != ENOENT && cg_fsutil_is_dir(work))) {
+        if (mkdir(work, 0777) == 0 || (cg_errno_get() != ENOENT && cg_fsutil_is_dir(work))) {
             work[cut] = saved;
             cuts.len -= sizeof cut;
             break;
         }
-        int failure = errno;
+        int failure = cg_errno_get();
         work[cut] = saved;
         if (failure != ENOENT) {
-            errno = failure;
+            cg_errno_set(failure);
             ok = false;
             break;
         }
@@ -348,38 +348,38 @@ bool cg_fsutil_create_dir_all(const char *path) {
         work[cut] = saved;
     }
     if (ok && mkdir(path, 0777) != 0) {
-        int saved = errno;
+        int saved = cg_errno_get();
         if (!cg_fsutil_is_dir(path)) {
-            errno = saved;
+            cg_errno_set(saved);
             ok = false;
         }
     }
-    int saved = errno;
+    int saved = cg_errno_get();
     cg_buf_free(&cuts);
     free(work);
-    errno = saved;
+    cg_errno_set(saved);
     return ok;
 }
 
 bool cg_fsutil_create_dir_all_err(const char *path, cg_error *err) {
-    return cg_fsutil_create_dir_all(path) || cg_fsutil_os_error(err, errno);
+    return cg_fsutil_create_dir_all(path) || cg_fsutil_os_error(err, cg_errno_get());
 }
 
 char **cg_fsutil_read_dir(const char *path, size_t *len, cg_error *err) {
     DIR *dir = opendir(path);
     if (!dir) {
-        cg_fsutil_os_error(err, errno);
+        cg_fsutil_os_error(err, cg_errno_get());
         return NULL;
     }
     cg_strs names = {0};
     struct dirent *entry;
-    errno = 0;
+    cg_errno_set(0);
     while ((entry = readdir(dir))) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
         cg_strs_push_copy(&names, entry->d_name);
-        errno = 0;
+        cg_errno_set(0);
     }
-    int failure = errno;
+    int failure = cg_errno_get();
     closedir(dir);
     if (failure) {
         cg_strs_free(&names);
@@ -412,7 +412,7 @@ static bool remove_dir_iteratively(const char *root, cg_error *err) {
         item current = pending[--count];
         if (current.emptied) {
             if (rmdir(current.dir) != 0) {
-                ok = cg_fsutil_os_error(err, errno);
+                ok = cg_fsutil_os_error(err, cg_errno_get());
             }
             free(current.dir);
             if (!ok) break;
@@ -422,18 +422,18 @@ static bool remove_dir_iteratively(const char *root, cg_error *err) {
         pending[count++] = (item){current.dir, true};
         DIR *dir = opendir(current.dir);
         if (!dir) {
-            ok = cg_fsutil_os_error(err, errno);
+            ok = cg_fsutil_os_error(err, cg_errno_get());
             break;
         }
         struct dirent *entry;
-        errno = 0;
+        cg_errno_set(0);
         while ((entry = readdir(dir))) {
             if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
             char *path = cg_fsutil_join(current.dir, entry->d_name);
             struct stat st;
             /* lstat: a link to a folder is removed, not walked. */
             if (lstat(path, &st) != 0) {
-                ok = cg_fsutil_os_error(err, errno);
+                ok = cg_fsutil_os_error(err, cg_errno_get());
                 free(path);
                 break;
             }
@@ -442,15 +442,15 @@ static bool remove_dir_iteratively(const char *root, cg_error *err) {
                 pending[count++] = (item){path, false};
             } else {
                 if (unlink(path) != 0) {
-                    ok = cg_fsutil_os_error(err, errno);
+                    ok = cg_fsutil_os_error(err, cg_errno_get());
                     free(path);
                     break;
                 }
                 free(path);
             }
-            errno = 0;
+            cg_errno_set(0);
         }
-        if (ok && errno) ok = cg_fsutil_os_error(err, errno);
+        if (ok && cg_errno_get()) ok = cg_fsutil_os_error(err, cg_errno_get());
         closedir(dir);
         if (!ok) break;
     }
@@ -461,17 +461,17 @@ static bool remove_dir_iteratively(const char *root, cg_error *err) {
 
 bool cg_fsutil_remove_path(const char *path, cg_error *err) {
     struct stat st;
-    if (lstat(path, &st) != 0) return errno == ENOENT ? true : cg_fsutil_os_error(err, errno);
+    if (lstat(path, &st) != 0) return cg_errno_get() == ENOENT ? true : cg_fsutil_os_error(err, cg_errno_get());
     if (S_ISDIR(st.st_mode)) return remove_dir_iteratively(path, err);
-    return unlink(path) == 0 || cg_fsutil_os_error(err, errno);
+    return unlink(path) == 0 || cg_fsutil_os_error(err, cg_errno_get());
 }
 
 bool cg_fsutil_copy_file(const char *source, const char *destination, cg_error *err) {
     int in = cg_fsutil_open(source, O_RDONLY, 0);
-    if (in < 0) return cg_fsutil_os_error(err, errno);
+    if (in < 0) return cg_fsutil_os_error(err, cg_errno_get());
     struct stat st;
     if (fstat(in, &st) != 0) {
-        int failure = errno;
+        int failure = cg_errno_get();
         close(in);
         return cg_fsutil_os_error(err, failure);
     }
@@ -488,31 +488,31 @@ bool cg_fsutil_copy_file(const char *source, const char *destination, cg_error *
 #endif
     int out = cg_fsutil_open(destination, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 07777);
     if (out < 0) {
-        int failure = errno;
+        int failure = cg_errno_get();
         close(in);
         return cg_fsutil_os_error(err, failure);
     }
     bool ok = true;
 #if defined(__APPLE__)
-    if (fcopyfile(in, out, NULL, COPYFILE_DATA) != 0) ok = cg_fsutil_os_error(err, errno);
+    if (fcopyfile(in, out, NULL, COPYFILE_DATA) != 0) ok = cg_fsutil_os_error(err, cg_errno_get());
 #else
     size_t cap = CG_IO_BUFFER_BYTES;
     uint8_t *buffer = cg_malloc(cap);
     while (ok) {
         ssize_t n = read(in, buffer, cap);
         if (n < 0) {
-            if (errno == EINTR) continue;
-            ok = cg_fsutil_os_error(err, errno);
+            if (cg_errno_get() == EINTR) continue;
+            ok = cg_fsutil_os_error(err, cg_errno_get());
             break;
         }
         if (n == 0) break;
-        if (!cg_fsutil_write_all(out, buffer, (size_t)n)) ok = cg_fsutil_os_error(err, errno);
+        if (!cg_fsutil_write_all(out, buffer, (size_t)n)) ok = cg_fsutil_os_error(err, cg_errno_get());
     }
     free(buffer);
 #endif
-    if (ok && fchmod(out, st.st_mode & 07777) != 0) ok = cg_fsutil_os_error(err, errno);
+    if (ok && fchmod(out, st.st_mode & 07777) != 0) ok = cg_fsutil_os_error(err, cg_errno_get());
     close(in);
-    if (close(out) != 0 && ok) ok = cg_fsutil_os_error(err, errno);
+    if (close(out) != 0 && ok) ok = cg_fsutil_os_error(err, cg_errno_get());
     return ok;
 }
 
@@ -536,7 +536,7 @@ static void random_bytes(uint8_t *out, size_t len) {
     while (len) {
         ssize_t n = getrandom(out, len, 0);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (cg_errno_get() == EINTR) continue;
             abort(); /* Rust: "system RNG available" */
         }
         out += n;
@@ -603,7 +603,7 @@ bool cg_fsutil_copy_atomically(const char *source, const char *destination, cg_e
     char *temp = cg_fsutil_unique_temp(parent, "capgo-", ".tmp");
     free(parent);
     bool ok = cg_fsutil_copy_file(source, temp, err);
-    if (ok && rename(temp, destination) != 0) ok = cg_fsutil_os_error(err, errno);
+    if (ok && rename(temp, destination) != 0) ok = cg_fsutil_os_error(err, cg_errno_get());
     if (!ok) unlink(temp);
     free(temp);
     return ok;
@@ -634,12 +634,12 @@ bool cg_fsutil_write_atomically(const char *destination, const void *data, size_
     bool ok = true;
     int fd = cg_fsutil_open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) {
-        ok = cg_fsutil_os_error(err, errno);
+        ok = cg_fsutil_os_error(err, cg_errno_get());
     } else {
-        if (!cg_fsutil_write_all(fd, data, len)) ok = cg_fsutil_os_error(err, errno);
-        if (close(fd) != 0 && ok) ok = cg_fsutil_os_error(err, errno);
+        if (!cg_fsutil_write_all(fd, data, len)) ok = cg_fsutil_os_error(err, cg_errno_get());
+        if (close(fd) != 0 && ok) ok = cg_fsutil_os_error(err, cg_errno_get());
     }
-    if (ok && rename(temp, destination) != 0) ok = cg_fsutil_os_error(err, errno);
+    if (ok && rename(temp, destination) != 0) ok = cg_fsutil_os_error(err, cg_errno_get());
     if (!ok) unlink(temp);
     free(temp);
     return ok;
@@ -662,7 +662,7 @@ bool cg_fsutil_write_verified(cg_reader *reader, const char *destination, const 
     bool ok = true;
     int fd = cg_fsutil_open(temp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) {
-        ok = cg_fsutil_os_error(err, errno);
+        ok = cg_fsutil_os_error(err, cg_errno_get());
     } else {
         mbedtls_sha256_context context;
         mbedtls_sha256_init(&context);
@@ -677,16 +677,16 @@ bool cg_fsutil_write_verified(cg_reader *reader, const char *destination, const 
             if (n == 0) break;
             mbedtls_sha256_update(&context, buffer, (size_t)n);
             if (!cg_fsutil_write_all(fd, buffer, (size_t)n)) {
-                ok = cg_fsutil_os_error(err, errno);
+                ok = cg_fsutil_os_error(err, cg_errno_get());
                 break;
             }
         }
         free(buffer);
-        if (close(fd) != 0 && ok) ok = cg_fsutil_os_error(err, errno);
+        if (close(fd) != 0 && ok) ok = cg_fsutil_os_error(err, cg_errno_get());
         char *actual = sha256_finish_hex(&context);
         if (ok && (!expected || cg_eq_nocase(expected, actual))) {
             if (rename(temp, destination) != 0) {
-                ok = cg_fsutil_os_error(err, errno);
+                ok = cg_fsutil_os_error(err, cg_errno_get());
             } else {
                 *hash = actual;
                 actual = NULL;
@@ -934,7 +934,7 @@ cg_block_writer *cg_block_writer_new(int fd, const cg_stream_sink *sink) {
 
 static bool flush_block(cg_block_writer *writer, cg_error *err) {
     if (!writer->len) return true;
-    if (!cg_fsutil_write_all(writer->fd, writer->block, writer->len)) return cg_fsutil_os_error(err, errno);
+    if (!cg_fsutil_write_all(writer->fd, writer->block, writer->len)) return cg_fsutil_os_error(err, cg_errno_get());
     if (writer->sink) {
         uint8_t *block = writer->block;
         size_t len = writer->len;

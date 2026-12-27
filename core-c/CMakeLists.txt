@@ -165,6 +165,7 @@ endif()
 if(CAPGO_TEST_SUPPORT AND NOT CAPGO_FUZZ AND NOT CMAKE_CROSSCOMPILING)
   add_executable(capgo_c_v9_tests
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v9_parity.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/rt/err.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/rt/json.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/rt/str.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/text.c)

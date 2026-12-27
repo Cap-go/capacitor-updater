@@ -8,9 +8,28 @@
 #ifndef CG_ERR_H
 #define CG_ERR_H
 
+#include <errno.h>
 #include <stdbool.h>
 
 #include "str.h"
+
+/* On macOS arm64, `errno` lives in `struct _pthread` outside thread stack bounds; when a
+ * detached worker writes `errno` and exits, TSan may not clear that shadow cell before
+ * macOS recycles the `struct _pthread` for a new thread, causing a false-positive race.
+ * Route `errno` reads/writes through out-of-line `no_sanitize("thread")` helpers under
+ * Apple Clang TSan only so all real shared memory stays fully TSan-instrumented. */
+#if defined(__APPLE__) && defined(__clang__) && defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define CG_TSAN_APPLE_ERRNO 1
+#endif
+#endif
+#ifdef CG_TSAN_APPLE_ERRNO
+int cg_errno_get(void);
+void cg_errno_set(int errnum);
+#else
+#define cg_errno_get() (errno)
+#define cg_errno_set(errnum) ((void)(errno = (errnum)))
+#endif
 
 typedef struct {
     const char *code; /* NULL: no error */

@@ -663,37 +663,19 @@ static void emit_manifest_failure_summary(cg_engine *engine, const char *version
     cj_free(meta);
 }
 
-static bool require_manifest_https(cg_engine *engine, const cg_download_request *request, const cj *manifest,
-                                   const char **first_file_out, cg_error *err) {
+static bool require_manifest_https(cg_engine *engine, const cg_download_request *request, cg_error *err) {
     if (!CG_CONFIG_FLAG(engine, https_only)) return true;
     if (request->url && *request->url && !cg_policy_is_https_url(request->url)) {
         char *message = cg_policy_https_only_message(request->url);
         cg_host_log(&engine->host, CG_ERROR, message);
         return cg_err_set_own(err, "https_only", message);
     }
-    size_t n = cj_is_arr(manifest) ? cj_len(manifest) : 0;
-    for (size_t i = 0; i < n; i++) {
-        const cj *entry = cj_at(manifest, i);
-        const cj *url_val = entry_value(entry, "download_url");
-        if (!url_val || url_val->v.s.len == 0) continue;
-        char *url = url_text(url_val);
-        bool ok = cg_policy_is_https_url(url);
-        if (!ok) {
-            const cj *fn = entry_value(entry, "file_name");
-            if (first_file_out && fn && fn->v.s.len > 0) *first_file_out = cj_as_str(fn);
-            char *message = cg_policy_https_only_message(url);
-            cg_host_log(&engine->host, CG_ERROR, message);
-            free(url);
-            return cg_err_set_own(err, "https_only", message);
-        }
-        free(url);
-    }
     return true;
 }
 
 bool cg_manifest_download_manifest(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
                                    cg_error *err) {
-    if (!require_manifest_https(engine, request, request->manifest, NULL, err)) return false;
+    if (!require_manifest_https(engine, request, err)) return false;
     if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) return false;
     if (!cg_download_require_encryption_compiled(engine, err)) return false;
     if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
@@ -1138,6 +1120,12 @@ static bool download_manifest_file_once(pool *p, const task *t, cg_error *err) {
         ok = true;
         goto done;
     }
+    if (CG_CONFIG_FLAG(engine, https_only) && !cg_policy_is_https_url(t->download_url)) {
+        char *message = cg_policy_https_only_message(t->download_url);
+        cg_host_log(&engine->host, CG_ERROR, message);
+        cg_err_set_own(err, "https_only", message);
+        goto done;
+    }
     file_transfer transfer = {.cancel = p->cancel, .partial = partial, .fd = -1};
     struct stat st;
     transfer.existing = stat(partial, &st) == 0 ? (uint64_t)st.st_size : 0;
@@ -1341,10 +1329,9 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
                                       "prepare_or_schedule", err->code, err->code, 0);
         return false;
     }
-    const char *bad_file = NULL;
-    if (!require_manifest_https(engine, request, manifest, &bad_file, err)) {
-        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, bad_file ? 1 : 0, 0,
-                                      bad_file, "prepare_or_schedule", err->code, err->code, 0);
+    if (!require_manifest_https(engine, request, err)) {
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
+                                      "prepare_or_schedule", err->code, err->code, 0);
         return false;
     }
     uint64_t needed = (uint64_t)entries * PER_FILE_ESTIMATE;

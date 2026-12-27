@@ -9,6 +9,7 @@
 #include "engine/store.h"
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -760,7 +761,7 @@ bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bo
         cg_unlock(&engine->retry_lock);
         return false;
     }
-    char *next_text = cg_fmt("%lld", (long long)(count + 1));
+    char *next_text = cg_fmt("%" PRId64, count + 1);
     cg_host_kv_set(&engine->host, count_key, next_text);
     cg_host_kv_set(&engine->host, res_key, NULL);
     free(next_text);
@@ -777,7 +778,7 @@ void cg_store_refund_incomplete_retry(cg_engine *engine, const char *version) {
     char *count_raw = kv(engine, count_key);
     int64_t count = 0;
     if (count_raw && cg_parse_i64(count_raw, &count) && count > 1) {
-        char *next_text = cg_fmt("%lld", (long long)(count - 1));
+        char *next_text = cg_fmt("%" PRId64, count - 1);
         cg_host_kv_set(&engine->host, count_key, next_text);
         free(next_text);
     } else {

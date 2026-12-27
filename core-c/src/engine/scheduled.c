@@ -292,12 +292,13 @@ static void discard_job(cg_engine *engine, const char *id) {
 
 /* Registers the caller of job `id` and asks the host to run it (idempotent for a job it
  * already has). false: the host does not schedule downloads. */
-static bool hand_to_scheduler(cg_engine *engine, const char *id, const char *version) {
+static bool hand_to_scheduler(cg_engine *engine, const char *id, const char *version, bool replace) {
     cg_lock(&jobs_lock);
     insert_waiter(id, version);
     cg_unlock(&jobs_lock);
-    cj *reply = cg_plugin_hook(engine, CG_HOOK_SCHEDULE_DOWNLOAD,
-                               cj_objv("id", cj_str(id), "version", cj_str(version), NULL));
+    cj *reply = cg_plugin_hook(
+        engine, CG_HOOK_SCHEDULE_DOWNLOAD,
+        cj_objv("id", cj_str(id), "version", cj_str(version), "replace", cj_bool(replace), NULL));
     bool scheduled = false;
     if (reply) cj_as_bool(cj_get(reply, "scheduled"), &scheduled);
     cj_free(reply);
@@ -378,7 +379,7 @@ bool cg_scheduled_schedule_download(cg_engine *engine, const cg_download_request
         free(id);
         return false;
     }
-    if (!hand_to_scheduler(engine, id, request->version)) {
+    if (!hand_to_scheduler(engine, id, request->version, false)) {
         remove_job(engine, id);
         free(id);
         return false;
@@ -423,8 +424,9 @@ int cg_scheduled_adopt_scheduled_download(cg_engine *engine, const char *version
     const char *id = cg_bundle_info_id(&record);
     cg_lock(&jobs_lock);
     bool waiting = *find_waiter(id) != NULL;
+    bool running_here = *find_running(id) != NULL;
     cg_unlock(&jobs_lock);
-    if (waiting || !hand_to_scheduler(engine, id, request.version)) {
+    if (waiting || !hand_to_scheduler(engine, id, request.version, !running_here)) {
         cg_bundle_info_clear(&record);
         cg_download_request_clear(&request);
         return -1;

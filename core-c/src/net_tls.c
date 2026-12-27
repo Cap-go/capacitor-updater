@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#include "mbedtls/ecp.h"
 #include "mbedtls/error.h"
 #include "mbedtls/oid.h"
 #include "mbedtls/psa_util.h"
@@ -252,6 +253,9 @@ static void tls_init(void) {
     mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(&tls_conf,
                                                              MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
     mbedtls_ssl_conf_tls13_key_exchange_modes(&tls_conf, MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL_ALL);
+    /* Mbed TLS 3.6.5 lazily fills ecp_supported_grp_id[] with an unlocked static init_done flag
+     * (ecp.c:405); pre-warm it under pthread_once to avoid a first-handshake thread race. */
+    (void)mbedtls_ecp_grp_id_list();
     tls_ready = true;
 }
 

@@ -4,6 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#include "err.h"
 #include "str.h"
 
 #include <ctype.h>
@@ -260,10 +261,10 @@ bool cg_parse_i64(const char *value, int64_t *out) {
     if (!*p) return false;
     for (const char *q = p; *q; q++)
         if (*q < '0' || *q > '9') return false;
-    errno = 0;
+    cg_errno_set(0);
     char *end;
     long long parsed = strtoll(value[0] == '+' ? value + 1 : value, &end, 10);
-    if (errno || *end) return false;
+    if (cg_errno_get() || *end) return false;
     if (out) *out = parsed;
     return true;
 }
@@ -275,10 +276,10 @@ bool cg_parse_u64(const char *value, uint64_t *out) {
     if (!*p) return false;
     for (const char *q = p; *q; q++)
         if (*q < '0' || *q > '9') return false;
-    errno = 0;
+    cg_errno_set(0);
     char *end;
     unsigned long long parsed = strtoull(p, &end, 10);
-    if (errno || *end) return false;
+    if (cg_errno_get() || *end) return false;
     if (out) *out = parsed;
     return true;
 }

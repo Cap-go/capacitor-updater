@@ -229,7 +229,7 @@ for (const [name, relative] of [
   ['absolute', '/etc/passwd'],
   ['tilde', '~/x'],
   ['backslash', 'a\\b'],
-  ['nul', 'a\u0000b'],
+  ['nul-byte', 'a\u0000b'],
   ['double-slash', 'a//b/'],
   ['dot', '.'],
 ]) {

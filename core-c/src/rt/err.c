@@ -9,6 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef CG_TSAN_APPLE_ERRNO
+__attribute__((no_sanitize("thread"), noinline)) int cg_errno_get(void) { return errno; }
+__attribute__((no_sanitize("thread"), noinline)) void cg_errno_set(int errnum) { errno = errnum; }
+#endif
+
 #ifdef __clang_analyzer__
 /* The definitions below (see the header). */
 #undef cg_err_set

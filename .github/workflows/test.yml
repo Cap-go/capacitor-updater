@@ -314,6 +314,8 @@ jobs:
         with:
           path: core-c/.deps
           key: core-c-deps-${{ hashFiles('core-c/CMakeLists.txt') }}
+      - name: Build C core (iOS simulator)
+        run: ./scripts/build-core.sh ios
       - name: Run iOS native tests against the C core
         run: bun run native:test:ios
 
