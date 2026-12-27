@@ -147,8 +147,20 @@ bool cg_store_delete_bundle(cg_engine *engine, const char *id, bool remove_info,
 void cg_store_drain_pending_deletes(cg_engine *engine);
 
 /* ---- set / reset */
+typedef struct {
+    cg_reset_state previous_state;
+    uint64_t next_generation;
+    uint64_t active_generation;
+    char *target_id;
+    bool had_previous_status;
+    cg_bundle_status previous_status;
+    bool is_builtin;
+} cg_set_bundle_attempt;
+
+void cg_set_bundle_attempt_clear(cg_set_bundle_attempt *attempt);
 bool cg_store_set_bundle(cg_engine *engine, const char *id);
 bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint64_t *gen_out);
+bool cg_store_set_bundle_for_reload(cg_engine *engine, const char *id, cg_set_bundle_attempt *out);
 bool cg_store_can_set(cg_engine *engine, const cg_bundle_info *bundle);
 bool cg_store_stage_pending_reload(cg_engine *engine, const cg_bundle_info *bundle);
 bool cg_store_stage_pending_reload_with_generation(cg_engine *engine, const cg_bundle_info *bundle, uint64_t *gen_out);

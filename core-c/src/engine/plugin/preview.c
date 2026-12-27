@@ -595,6 +595,13 @@ static void clear_preview_session_preferences(cg_engine *engine) {
     }
 }
 
+static void cleanup_unactivated_preview_fallback(cg_engine *engine, bool was_preview_enabled) {
+    if (!was_preview_enabled && !preview_enabled(engine)) {
+        cg_channel_restore_preview_previous_default_channel(engine);
+        clear_preview_session_preferences(engine);
+    }
+}
+
 static void end_preview_session(cg_engine *engine, bool keep_preview_guard) {
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
@@ -854,16 +861,34 @@ static bool refresh_preview_from_payload(cg_engine *engine, const char *url, boo
         cg_bundle_info_clear(&current);
         return false;
     }
-    if (!cg_store_set_bundle(engine, cg_bundle_info_id(&next))) {
+    cg_set_bundle_attempt attempt = {0};
+    if (!cg_store_set_bundle_for_reload(engine, cg_bundle_info_id(&next), &attempt)) {
         cg_bundle_info_clear(&next);
         cg_bundle_info_clear(&current);
         return cg_err_set(err, "set_failed", "Downloaded preview bundle cannot be applied");
     }
+    if (!cg_ready_reload_without_waiting(engine)) {
+        (void)cg_ready_restore_failed_set_activation(engine, &attempt, "Refresh preview reload failed");
+        cg_set_bundle_attempt_clear(&attempt);
+        cg_bundle_info_clear(&next);
+        cg_bundle_info_clear(&current);
+        *reloaded = false;
+        return true;
+    }
+    if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation) {
+        cg_info(&engine->host, "Refresh preview reload superseded by a newer bundle activation");
+        cg_set_bundle_attempt_clear(&attempt);
+        cg_bundle_info_clear(&next);
+        cg_bundle_info_clear(&current);
+        *reloaded = false;
+        return true;
+    }
+    cg_set_bundle_attempt_clear(&attempt);
     cj_free(cg_preview_record_preview_bundle(engine, &next, cg_bundle_info_id(&current)));
     cg_plugin_emit_set_event(engine, &next);
     cg_bundle_info_clear(&next);
     cg_bundle_info_clear(&current);
-    *reloaded = cg_ready_reload_without_waiting(engine);
+    *reloaded = true;
     return true;
 }
 
@@ -1111,6 +1136,7 @@ bool cg_preview_set_preview(cg_engine *engine, const char *id, const char *reaso
     }
     cg_plugin_preview_loader(engine, true, reason);
     char *step = NULL;
+    bool was_preview_enabled = preview_enabled(engine);
     if (!prepare_preview_fallback_if_needed(engine)) {
         step = cg_fmt("%s-fallback-failed", reason);
         cg_plugin_preview_loader(engine, false, step);
@@ -1119,28 +1145,48 @@ bool cg_preview_set_preview(cg_engine *engine, const char *id, const char *reaso
         cg_rejection_new(rejection, "Could not save current bundle as preview fallback");
         return false;
     }
-    if (!cg_store_set_bundle(engine, id)) {
+    cg_set_bundle_attempt attempt = {0};
+    if (!cg_store_set_bundle_for_reload(engine, id, &attempt)) {
+        cleanup_unactivated_preview_fallback(engine, was_preview_enabled);
         step = cg_fmt("%s-failed", reason);
         cg_plugin_preview_loader(engine, false, step);
         free(step);
+        cg_set_bundle_attempt_clear(&attempt);
         cj_free(preview);
         cg_rejection_newf(rejection, "Preview %s cannot be applied", id);
         return false;
     }
     cg_bundle_info bundle;
     cg_store_get_bundle_info(engine, id, &bundle);
+    if (!cg_ready_reload_without_waiting(engine)) {
+        (void)cg_ready_restore_failed_set_activation(engine, &attempt, "Set preview reload failed");
+        cleanup_unactivated_preview_fallback(engine, was_preview_enabled);
+        step = cg_fmt("%s-reload-failed", reason);
+        cg_plugin_preview_loader(engine, false, step);
+        free(step);
+        cg_set_bundle_attempt_clear(&attempt);
+        cg_bundle_info_clear(&bundle);
+        cj_free(preview);
+        cg_rejection_newf(rejection, "Reload failed after setting preview %s", id);
+        return false;
+    }
+    if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation) {
+        cleanup_unactivated_preview_fallback(engine, was_preview_enabled);
+        step = cg_fmt("%s-superseded", reason);
+        cg_plugin_preview_loader(engine, false, step);
+        free(step);
+        cg_info(&engine->host, "Set preview reload superseded by a newer bundle activation");
+        cg_set_bundle_attempt_clear(&attempt);
+        cg_bundle_info_clear(&bundle);
+        cj_free(preview);
+        cg_rejection_new(rejection, "Reload superseded by a newer bundle activation");
+        return false;
+    }
+    cg_set_bundle_attempt_clear(&attempt);
     update_current_preview_metadata_from(engine, preview);
     cj_free(preview);
     activate_preview_session_state(engine);
     cj_free(cg_preview_record_preview_bundle(engine, &bundle, NULL));
-    if (!cg_ready_reload_without_waiting(engine)) {
-        step = cg_fmt("%s-reload-failed", reason);
-        cg_plugin_preview_loader(engine, false, step);
-        free(step);
-        cg_bundle_info_clear(&bundle);
-        cg_rejection_newf(rejection, "Reload failed after setting preview %s", id);
-        return false;
-    }
     cg_plugin_emit_set_event(engine, &bundle);
     cg_bundle_info_clear(&bundle);
     cg_preview_show_preview_notice_if_needed(engine);
@@ -1242,23 +1288,37 @@ static cj *preview_update(cg_engine *engine, const char *id, const cj *preview, 
         was_active = strcmp(current_id, id) == 0;
         free(current_id);
     }
-    if (was_active && !cg_store_set_bundle(engine, cg_bundle_info_id(&next))) {
-        cg_bundle_info_clear(&next);
-        free(version);
-        cg_err_set(err, "set_failed", "Downloaded preview bundle cannot be applied");
-        return NULL;
-    }
-    cj *saved = cg_preview_record_preview_bundle(engine, &next, id);
+    cj *saved = NULL;
     if (was_active) {
+        cg_set_bundle_attempt attempt = {0};
+        if (!cg_store_set_bundle_for_reload(engine, cg_bundle_info_id(&next), &attempt)) {
+            cg_bundle_info_clear(&next);
+            free(version);
+            cg_err_set(err, "set_failed", "Downloaded preview bundle cannot be applied");
+            return NULL;
+        }
         if (!cg_ready_reload_without_waiting(engine)) {
-            cj_free(saved);
+            (void)cg_ready_restore_failed_set_activation(engine, &attempt, "Preview update reload failed");
+            cg_set_bundle_attempt_clear(&attempt);
             cg_bundle_info_clear(&next);
             free(version);
             cg_err_set(err, "reload_failed", "Reload failed after updating preview");
             return NULL;
         }
+        if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation) {
+            cg_info(&engine->host, "Preview update reload superseded by a newer bundle activation");
+            cg_set_bundle_attempt_clear(&attempt);
+            cg_bundle_info_clear(&next);
+            free(version);
+            cg_err_set(err, "reload_superseded", "Reload superseded by a newer bundle activation");
+            return NULL;
+        }
+        cg_set_bundle_attempt_clear(&attempt);
+        saved = cg_preview_record_preview_bundle(engine, &next, id);
         cg_plugin_emit_set_event(engine, &next);
         cg_preview_show_preview_notice_if_needed(engine);
+    } else {
+        saved = cg_preview_record_preview_bundle(engine, &next, id);
     }
     cj *result = cj_objv("preview", saved, "latestVersion", cj_str_own(version), "upToDate", cj_bool(false),
                          "updated", cj_bool(true), "bundle", cg_bundle_info_to_js(&next), NULL);

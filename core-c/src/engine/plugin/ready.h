@@ -45,6 +45,8 @@ void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, 
                                       const char *previous_next_id);
 bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *previous, uint64_t expected_next_gen,
                                      uint64_t expected_active_gen, const char *context);
+bool cg_ready_restore_failed_set_activation(cg_engine *engine, const cg_set_bundle_attempt *attempt,
+                                            const char *context);
 /* Result<BundleInfo, Rejection>: true with *out initialized, false with *rejection set. */
 bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *out, cg_rejection *rejection);
 /* Result<(), Rejection>: false with *rejection set. */

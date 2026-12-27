@@ -1071,14 +1071,49 @@ static void set_failed(cg_engine *engine, const char *id, const cg_bundle_info *
     cg_stats_send_stats(engine, "set_fail", cg_bundle_info_version_name(bundle), NULL, NULL);
 }
 
+void cg_set_bundle_attempt_clear(cg_set_bundle_attempt *attempt) {
+    if (!attempt) return;
+    cg_reset_state_clear(&attempt->previous_state);
+    free(attempt->target_id);
+    memset(attempt, 0, sizeof *attempt);
+}
+
 static uint64_t reset_with_generation(cg_engine *engine, bool internal);
 
-bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint64_t *gen_out) {
+static bool set_bundle_impl(cg_engine *engine, const char *id, uint64_t *gen_out, cg_set_bundle_attempt *attempt_out) {
+    if (attempt_out) memset(attempt_out, 0, sizeof *attempt_out);
     cg_bundle_info bundle;
     cg_store_get_bundle_info(engine, id, &bundle);
     if (cg_bundle_info_is_builtin(&bundle)) {
         cg_bundle_info_clear(&bundle);
-        uint64_t generation = reset_with_generation(engine, false);
+        if (!attempt_out) {
+            uint64_t generation = reset_with_generation(engine, false);
+            if (gen_out) *gen_out = generation;
+            return true;
+        }
+        cg_debug(&engine->host, "reset: false");
+        char *path = builtin_path(engine);
+        cg_lock(&engine->plugin.next_bundle_lock);
+        cg_storage_lock *sl = cg_engine_storage_lock(engine);
+        cg_store_capture_reset_state(engine, &attempt_out->previous_state);
+        attempt_out->next_generation = atomic_load(&engine->plugin.next_bundle_generation);
+        cg_bundle_info current;
+        cg_store_current_bundle(engine, &current);
+        char *previous_name = cg_strdup(cg_bundle_info_version_name(&current));
+        cg_bundle_info_clear(&current);
+        atomic_fetch_add(&engine->reset_epoch, 1);
+        uint64_t generation = set_current_bundle_path(engine, path);
+        set_fallback_bundle(engine, NULL);
+        KV_PUT_KEY(engine, keys.next, NULL);
+        cg_engine_storage_unlock(sl);
+        cg_unlock(&engine->plugin.next_bundle_lock);
+        free(path);
+        cg_store_finalize_reset_transition(engine, previous_name, false);
+        free(previous_name);
+        attempt_out->active_generation = generation;
+        attempt_out->target_id = cg_strdup(CG_BUNDLE_ID_BUILTIN);
+        attempt_out->is_builtin = true;
+        attempt_out->had_previous_status = false;
         if (gen_out) *gen_out = generation;
         return true;
     }
@@ -1094,6 +1129,7 @@ bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint
     }
     cg_bundle_info_clear(&bundle);
     cg_info(&engine->host, "Setting next active bundle: %s", id);
+    if (attempt_out) cg_lock(&engine->plugin.next_bundle_lock);
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_bundle_info live;
     cg_store_get_bundle_info(engine, id, &live);
@@ -1109,16 +1145,26 @@ bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint
                                                       &report_floor_stat)) {
             cg_err_clear(&floor_err);
             cg_engine_storage_unlock(sl);
+            if (attempt_out) cg_unlock(&engine->plugin.next_bundle_lock);
             if (report_floor_stat)
                 cg_stats_send_stats(engine, "version_below_native", cg_bundle_info_version_name(&live), NULL, NULL);
             cg_bundle_info_clear(&live);
             free(dir);
             return false;
         }
+        if (attempt_out) {
+            cg_store_capture_reset_state(engine, &attempt_out->previous_state);
+            attempt_out->next_generation = atomic_load(&engine->plugin.next_bundle_generation);
+            attempt_out->had_previous_status = !cg_bundle_info_is_unknown(&live);
+            attempt_out->previous_status = cg_bundle_info_status(&live);
+            attempt_out->target_id = cg_strdup(id);
+            attempt_out->is_builtin = false;
+        }
         cg_store_current_bundle(engine, &previous);
         has_previous = true;
         uint64_t generation = set_current_bundle_path(engine, dir);
         if (gen_out) *gen_out = generation;
+        if (attempt_out) attempt_out->active_generation = generation;
         cg_store_set_bundle_status(engine, id, CG_BUNDLE_PENDING);
         cg_bundle_info queued;
         if (cg_store_next_bundle(engine, &queued)) {
@@ -1134,6 +1180,7 @@ bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint
         send_set_fail = true;
     }
     cg_engine_storage_unlock(sl);
+    if (attempt_out) cg_unlock(&engine->plugin.next_bundle_lock);
     if (set) {
         cg_stats_send_stats(engine, "set", cg_bundle_info_version_name(&live),
                             cg_bundle_info_version_name(&previous), NULL);
@@ -1144,6 +1191,14 @@ bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint
     cg_bundle_info_clear(&live);
     free(dir);
     return set;
+}
+
+bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint64_t *gen_out) {
+    return set_bundle_impl(engine, id, gen_out, NULL);
+}
+
+bool cg_store_set_bundle_for_reload(cg_engine *engine, const char *id, cg_set_bundle_attempt *out) {
+    return set_bundle_impl(engine, id, NULL, out);
 }
 
 bool cg_store_set_bundle(cg_engine *engine, const char *id) {

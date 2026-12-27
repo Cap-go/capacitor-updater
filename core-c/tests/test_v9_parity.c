@@ -3356,6 +3356,275 @@ static bool test_27_shared_stats_dir_ownership_and_handover(void) {
     return true;
 }
 
+static bool host_has_event(mock_host *h, const char *name) {
+    bool found = false;
+    pthread_mutex_lock(&h->lock);
+    for (size_t i = 0; i < cj_len(h->events); i++) {
+        if (streq(cj_get_str(cj_at(h->events, i), "event"), name)) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
+    return found;
+}
+
+static bool test_28_set_and_preview_reload_failure_rollback(void) {
+    char *dir = make_subdir("preview-rollback");
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    seed_saved_bundle(eng, dir, "live000001", "2.0.0", "success");
+    seed_saved_bundle(eng, dir, "prev000001", "3.0.0", "success");
+    seed_saved_bundle(eng, dir, "next000001", "2.1.0", "pending");
+
+    cj *set_live = cj_objv("id", cj_str("live000001"), NULL);
+    cj_free(engine_call(eng, "bundleSet", set_live));
+    cj_free(engine_call(eng, "bundleSetSuccess", set_live));
+    cj_free(set_live);
+    cj *set_next = cj_objv("id", cj_str("next000001"), NULL);
+    cj_free(engine_call(eng, "bundleSetNext", set_next));
+    cj_free(set_next);
+
+    cj *pl = cj_objv("config",
+                     cj_objv("allowPreview", cj_bool(true), "defaultChannel", cj_str("prod"), "autoUpdate",
+                             cj_bool(false), "statsUrl", cj_str(""), NULL),
+                     "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj_free(engine_call(eng, "pluginLoad", pl));
+    cj_free(pl);
+    cj_free(engine_call(eng, "test.waitForCleanup", NULL));
+
+    mh_kv_set(h, "CapacitorUpdater.previewSessions",
+              "{\"prev000001\":{\"name\":\"PR 1\",\"payloadUrl\":\"https://example.com/preview.json\","
+              "\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\","
+              "\"lastUsedAt\":\"2026-01-01T00:00:00.000Z\"}}");
+
+    pthread_mutex_lock(&h->lock);
+    h->apply_ok = false;
+    cj_free(h->events);
+    h->events = cj_arr();
+    pthread_mutex_unlock(&h->lock);
+
+    /* (a) Failed reload on `set` restores live bundle, previous status, and queued next. */
+    cj *set_req = cj_objv("name", cj_str("set"), "args", cj_objv("id", cj_str("prev000001"), NULL), NULL);
+    cj *set_res = engine_call(eng, "pluginMethod", set_req);
+    cj_free(set_req);
+    bool set_rejected =
+        cj_get_bool(set_res, "ok", false) && !cj_is_null(cj_get(cj_get(set_res, "value"), "reject"));
+    cj_free(set_res);
+    cj *cur1 = engine_call(eng, "bundleCurrent", NULL);
+    cj *prev1 = engine_call(eng, "bundleGet", cj_objv("id", cj_str("prev000001"), NULL));
+    cj *nxt1 = engine_call(eng, "bundleNext", NULL);
+    bool set_rollback_ok = set_rejected && streq(cj_get_str(cj_get(cur1, "value"), "id"), "live000001") &&
+                           streq(cj_get_str(cj_get(prev1, "value"), "status"), "success") &&
+                           streq(cj_get_str(cj_get(nxt1, "value"), "id"), "next000001") &&
+                           !host_has_event(h, "set");
+    cj_free(cur1);
+    cj_free(prev1);
+    cj_free(nxt1);
+
+    /* (b) Failed reload on `setPreview` also cleans up unactivated preview fallback preferences. */
+    pthread_mutex_lock(&h->lock);
+    cj_free(h->events);
+    h->events = cj_arr();
+    pthread_mutex_unlock(&h->lock);
+
+    cj *sp_req = cj_objv("name", cj_str("setPreview"), "args", cj_objv("id", cj_str("prev000001"), NULL), NULL);
+    cj *sp_res = engine_call(eng, "pluginMethod", sp_req);
+    bool sp_rejected = cj_get_bool(sp_res, "ok", false) && !cj_is_null(cj_get(cj_get(sp_res, "value"), "reject"));
+    cj_free(sp_res);
+    cj *cur2 = engine_call(eng, "bundleCurrent", NULL);
+    cj *prev2 = engine_call(eng, "bundleGet", cj_objv("id", cj_str("prev000001"), NULL));
+    cj *nxt2 = engine_call(eng, "bundleNext", NULL);
+    cj *lp2 = engine_call(eng, "pluginMethod", cj_objv("name", cj_str("listPreviews"), "args", cj_obj(), NULL));
+    const cj *lp2_val = cj_get(cj_get(lp2, "value"), "value");
+    pthread_mutex_lock(&h->lock);
+    const char *ps2 = cj_get_str(h->kv, "CapacitorUpdater.previewSession");
+    bool prefs_clean = !streq(ps2, "true") && !cj_has(h->kv, "CapacitorUpdater.previewPreviousDefaultChannel") &&
+                       !cj_has(h->kv, "CapacitorUpdater.previewPreviousDefaultChannelWasSet");
+    pthread_mutex_unlock(&h->lock);
+    bool live_cleared = !cj_has(lp2_val, "liveBundle") || cj_is_null(cj_get(lp2_val, "liveBundle"));
+    bool sp_rollback_ok = sp_rejected && streq(cj_get_str(cj_get(cur2, "value"), "id"), "live000001") &&
+                          streq(cj_get_str(cj_get(prev2, "value"), "status"), "success") &&
+                          streq(cj_get_str(cj_get(nxt2, "value"), "id"), "next000001") && prefs_clean &&
+                          live_cleared && !host_has_event(h, "set");
+    cj_free(cur2);
+    cj_free(prev2);
+    cj_free(nxt2);
+    cj_free(lp2);
+
+    /* (c) Succeeding reload activates preview session cleanly. */
+    pthread_mutex_lock(&h->lock);
+    h->apply_ok = true;
+    pthread_mutex_unlock(&h->lock);
+    cj *sp_ok_res = engine_call(eng, "pluginMethod", sp_req);
+    cj_free(sp_req);
+    bool sp_succeeded =
+        cj_get_bool(sp_ok_res, "ok", false) && cj_is_null(cj_get(cj_get(sp_ok_res, "value"), "reject"));
+    cj_free(sp_ok_res);
+    cj *cur3 = engine_call(eng, "bundleCurrent", NULL);
+    pthread_mutex_lock(&h->lock);
+    bool ps_active = streq(cj_get_str(h->kv, "CapacitorUpdater.previewSession"), "true");
+    pthread_mutex_unlock(&h->lock);
+    bool sp_final_ok = sp_succeeded && streq(cj_get_str(cj_get(cur3, "value"), "id"), "prev000001") && ps_active &&
+                       host_has_event(h, "set");
+    cj_free(cur3);
+
+    cj_free(engine_call(eng, "test.waitForCleanup", NULL));
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    CHECK(set_rollback_ok, "failed set reload must restore bundle, status, next, and emit no set event");
+    CHECK(sp_rollback_ok, "failed setPreview reload must roll back bundle, status, next, and fallback prefs");
+    CHECK(sp_final_ok, "subsequent succeeding setPreview reload must activate preview session");
+    return true;
+}
+
+typedef struct {
+    CapgoEngine *eng;
+    pthread_mutex_t *lock;
+    pthread_cond_t *cond;
+    int *ready;
+    bool *go;
+} shutdown_race_ctx;
+
+static void *shutdown_race_main(void *arg) {
+    shutdown_race_ctx *ctx = arg;
+    pthread_mutex_lock(ctx->lock);
+    (*ctx->ready)++;
+    pthread_cond_broadcast(ctx->cond);
+    while (!*ctx->go) pthread_cond_wait(ctx->cond, ctx->lock);
+    pthread_mutex_unlock(ctx->lock);
+    cj_free(engine_call(ctx->eng, "statsShutdown", NULL));
+    return NULL;
+}
+
+static bool file_has_all_actions(const char *path, const char *const *expected, size_t expected_len) {
+    cj *arr = load_json_file(path);
+    if (!cj_is_arr(arr) || cj_len(arr) != expected_len) {
+        cj_free(arr);
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < expected_len; i++) {
+        bool found = false;
+        for (size_t j = 0; j < cj_len(arr); j++) {
+            if (streq(cj_get_str(cj_at(arr, j), "action"), expected[i])) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            ok = false;
+            break;
+        }
+    }
+    cj_free(arr);
+    return ok;
+}
+
+static bool test_29_concurrent_stats_shutdown_handover_and_scheduled_stats(void) {
+    cj *extra = cj_objv("statsUrl", cj_str("http://127.0.0.1:9/stats"), "httpsOnly", cj_bool(false), NULL);
+    static const char *const EXP_RACE[] = {"app_launch_start", "E_ui", "E_bg"};
+    for (int iter = 0; iter < 25; iter++) {
+        char *dir = make_subdir("stats-race");
+        char *path = cg_fmt("%s/capgo_pending_stats.json", dir);
+        mock_host *h_ui = mock_host_new();
+        mock_host *h_bg = mock_host_new();
+        CapgoEngine *ui = make_engine(dir, h_ui, extra);
+        CapgoEngine *bg = make_engine(dir, h_bg, extra);
+        run_plugin_load_stats(ui);
+        cj_free(engine_call(ui, "test.waitForCleanup", NULL));
+        run_headless_disabled(bg);
+        send_stat_action(ui, "E_ui");
+        send_stat_action(bg, "E_bg");
+
+        pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+        int ready = 0;
+        bool go = false;
+        shutdown_race_ctx c_ui = {ui, &lock, &cond, &ready, &go};
+        shutdown_race_ctx c_bg = {bg, &lock, &cond, &ready, &go};
+        pthread_t t_ui, t_bg;
+        bool s1 = pthread_create(&t_ui, NULL, shutdown_race_main, &c_ui) == 0;
+        bool s2 = pthread_create(&t_bg, NULL, shutdown_race_main, &c_bg) == 0;
+        pthread_mutex_lock(&lock);
+        while (ready < 2) pthread_cond_wait(&cond, &lock);
+        go = true;
+        pthread_cond_broadcast(&cond);
+        pthread_mutex_unlock(&lock);
+        if (s1) pthread_join(t_ui, NULL);
+        if (s2) pthread_join(t_bg, NULL);
+        pthread_cond_destroy(&cond);
+        pthread_mutex_destroy(&lock);
+        capgo_engine_free(ui);
+        capgo_engine_free(bg);
+
+        bool iter_ok = s1 && s2 && file_has_all_actions(path, EXP_RACE, 3);
+        rm_tree_shell(dir);
+        free(dir);
+        free(path);
+        if (!iter_ok) {
+            cj_free(extra);
+            CHECK(false, "concurrent statsShutdown race dropped events on iteration %d", iter);
+        }
+    }
+
+    /* Subtest B: scheduled download worker restores stats ownership inside `if (!loaded)`. */
+    char *dir = make_subdir("stats-sched");
+    char *path = cg_fmt("%s/capgo_pending_stats.json", dir);
+    char *jobs_dir = cg_fmt("%s/capgo_download_jobs", dir);
+    mkdir(jobs_dir, 0700);
+    mock_host *h_ui = mock_host_new();
+    CapgoEngine *ui = make_engine(dir, h_ui, extra);
+    run_plugin_load_stats(ui);
+    cj_free(engine_call(ui, "test.waitForCleanup", NULL));
+    send_stat_action(ui, "E_ui");
+    cj_free(engine_call(ui, "statsPersist", NULL));
+
+    char *job_file = cg_fmt("%s/sched00001.json", jobs_dir);
+    cj *job = cj_objv(
+        "request",
+        cj_objv("id", cj_str("sched00001"), "url", cj_str("https://example.com/bundle.zip"), "version", cj_str("9.9.9"),
+                NULL),
+        "settings",
+        cj_objv("platform", cj_str("android"), "appId", cj_str("app.capgo.test"), "versionBuild", cj_str("1.0.0"),
+                "deviceId", cj_str("dev-1"), "timeoutMs", cj_u64(5000), "storageRoot", cj_str(dir), "bundleRoot",
+                cj_str_own(cg_fmt("%s/versions", dir)), "cacheDir", cj_str_own(cg_fmt("%s/cache", dir)), "statsDir",
+                cj_str(dir), "statsUrl", cj_str("http://127.0.0.1:9/stats"), "httpsOnly", cj_bool(false), NULL),
+        NULL);
+    char *job_text = cj_print(job);
+    cj_free(job);
+    bool wrote_job = write_all_file(job_file, job_text, strlen(job_text));
+    free(job_text);
+    free(job_file);
+    free(jobs_dir);
+
+    mock_host *h_wk = mock_host_new();
+    CapgoEngine *worker = make_engine(dir, h_wk, extra);
+    cj *run_in = cj_objv("id", cj_str("sched00001"), NULL);
+    cj *run_res = engine_call(worker, "runScheduledDownload", run_in);
+    cj_free(run_in);
+    bool obsolete = cj_get_bool(run_res, "ok", false) &&
+                    streq(cj_get_str(cj_get(run_res, "value"), "result"), "failure") &&
+                    streq(cj_get_str(cj_get(cj_get(run_res, "value"), "error"), "code"), "download_obsolete");
+    cj_free(run_res);
+    capgo_engine_free(worker);
+
+    static const char *const EXP_SCHED[] = {"app_launch_start", "E_ui"};
+    bool kept_after_worker = file_actions_equal(path, EXP_SCHED, 2);
+    cj_free(engine_call(ui, "statsShutdown", NULL));
+    capgo_engine_free(ui);
+    bool kept_after_ui = file_actions_equal(path, EXP_SCHED, 2);
+    rm_tree_shell(dir);
+    free(dir);
+    free(path);
+    cj_free(extra);
+    CHECK(wrote_job && obsolete, "scheduled worker must configure engine and return download_obsolete");
+    CHECK(kept_after_worker && kept_after_ui,
+          "scheduled download worker must participate in stats ownership and preserve UI pending stats");
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -3400,6 +3669,9 @@ int main(int argc, char **argv) {
         {"25_crash_guard_embedded_nul_id_no_alias", test_25_crash_guard_embedded_nul_id_no_alias},
         {"26_embedded_nul_version_not_builtin", test_26_embedded_nul_version_not_builtin},
         {"27_shared_stats_dir_ownership_and_handover", test_27_shared_stats_dir_ownership_and_handover},
+        {"28_set_and_preview_reload_failure_rollback", test_28_set_and_preview_reload_failure_rollback},
+        {"29_concurrent_stats_shutdown_handover_and_scheduled_stats",
+         test_29_concurrent_stats_shutdown_handover_and_scheduled_stats},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

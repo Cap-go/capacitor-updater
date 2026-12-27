@@ -19,6 +19,7 @@
 #include "engine/manifest.h"
 #include "engine/plugin/flow.h"
 #include "engine/plugin/plugin.h"
+#include "engine/stats.h"
 #include "engine/store.h"
 
 void cg_scheduled_clear(cg_scheduled *scheduled) {
@@ -534,6 +535,7 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
             return reply;
         }
         cg_err_clear(&error);
+        cg_stats_restore_pending_stats_for_headless(engine);
     }
     cj_free(job);
     cg_bundle_info record;
