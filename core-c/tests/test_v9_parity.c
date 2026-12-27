@@ -3973,19 +3973,20 @@ static bool test_33_preview_update_nul_version_and_reload_ready_timeout(void) {
     bool nb_rejected = !cj_is_null(cj_get(cj_get(nb_res, "value"), "reject"));
     cj_free(nb_res);
     bool nb_watchdog_fired = false;
+    bool nb_status_error = false;
     for (int i = 0; i < 100; i++) {
         if (host_has_event(h2, "updateFailed")) {
             nb_watchdog_fired = true;
-            break;
+            cj *cand_poll_in = cj_objv("id", cj_str("cand000002"), NULL);
+            cj *cand_poll = engine_call(eng2, "bundleGet", cand_poll_in);
+            cj_free(cand_poll_in);
+            nb_status_error = streq(cj_get_str(cj_get(cand_poll, "value"), "status"), "error");
+            cj_free(cand_poll);
+            if (nb_status_error) break;
         }
         usleep(10000);
     }
     int nb_applies = atomic_load(&h2->apply_bundle_calls);
-    cj *cand_get_in = cj_objv("id", cj_str("cand000002"), NULL);
-    cj *cand_after = engine_call(eng2, "bundleGet", cand_get_in);
-    cj_free(cand_get_in);
-    bool nb_status_error = streq(cj_get_str(cj_get(cand_after, "value"), "status"), "error");
-    cj_free(cand_after);
     bool nb_no_set_event = !host_has_event(h2, "set");
     capgo_engine_free(eng2);
     rm_tree_shell(dir2);
@@ -4034,6 +4035,113 @@ static bool test_33_preview_update_nul_version_and_reload_ready_timeout(void) {
     CHECK(bi_rejected && bi_applies == 2 && bi_restored,
           "builtin set timeout must restore live bundle immediately (rejected=%d applies=%d restored=%d)", bi_rejected,
           bi_applies, bi_restored);
+    return true;
+}
+
+static bool test_34_watchdog_fallback_preservation_and_success_reload_restore(void) {
+    /* Subcase A (PRRT_kwDOGRP_2c7JXa48): reset(usePendingBundle: true) preserves fallback for watchdog rollback. */
+    char *dir_a = make_subdir("watchdog-fb-a");
+    mock_host *ha = mock_host_new();
+    ha->apply_ok = true;
+    CapgoEngine *eng_a = make_engine(dir_a, ha, NULL);
+    seed_saved_bundle(eng_a, dir_a, "fb00000001", "1.0.1", "success");
+    seed_saved_bundle(eng_a, dir_a, "pend000002", "2.0.0", "pending");
+    cj *set_fb = cj_objv("id", cj_str("fb00000001"), NULL);
+    cj_free(engine_call(eng_a, "bundleSet", set_fb));
+    cj_free(engine_call(eng_a, "bundleSetSuccess", set_fb));
+    cj_free(set_fb);
+    cj *pl_a = cj_objv("config",
+                       cj_objv("autoUpdate", cj_bool(false), "appReadyTimeout", cj_u64(150), "autoDeleteFailed",
+                               cj_bool(false), "statsUrl", cj_str(""), NULL),
+                       "native",
+                       cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), "reloadWaitsForAppReady",
+                               cj_bool(true), "pendingBundleMinAppReadyTimeoutMs", cj_u64(150), NULL),
+                       NULL);
+    cj_free(engine_call(eng_a, "pluginLoad", pl_a));
+    cj_free(pl_a);
+    cj_free(engine_call(eng_a, "test.waitForCleanup", NULL));
+
+    cj *next_in = cj_objv("name", cj_str("next"), "args", cj_objv("id", cj_str("pend000002"), NULL), NULL);
+    cj_free(engine_call(eng_a, "pluginMethod", next_in));
+    cj_free(next_in);
+
+    cj *reset_in = cj_objv("name", cj_str("reset"), "args", cj_objv("usePendingBundle", cj_bool(true), NULL), NULL);
+    cj *reset_res = engine_call(eng_a, "pluginMethod", reset_in);
+    cj_free(reset_in);
+    bool a_rejected = !cj_is_null(cj_get(cj_get(reset_res, "value"), "reject"));
+    cj_free(reset_res);
+
+    bool a_rolled_back = false;
+    for (int i = 0; i < 250; i++) {
+        if (host_has_event(ha, "updateFailed")) {
+            cj *cur = engine_call(eng_a, "bundleCurrent", NULL);
+            bool back_to_fb = streq(cj_get_str(cj_get(cur, "value"), "id"), "fb00000001");
+            cj_free(cur);
+            if (back_to_fb) {
+                a_rolled_back = true;
+                break;
+            }
+        }
+        usleep(10000);
+    }
+    cj *cur_a = engine_call(eng_a, "bundleCurrent", NULL);
+    bool a_cur_fb = streq(cj_get_str(cj_get(cur_a, "value"), "id"), "fb00000001");
+    cj_free(cur_a);
+    cj *next_after = engine_call(eng_a, "bundleNext", NULL);
+    bool a_next_null = cj_is_null(cj_get(next_after, "value"));
+    cj_free(next_after);
+    cj *pend_get_in = cj_objv("id", cj_str("pend000002"), NULL);
+    cj *pend_after = engine_call(eng_a, "bundleGet", pend_get_in);
+    cj_free(pend_get_in);
+    bool a_pend_error = streq(cj_get_str(cj_get(pend_after, "value"), "status"), "error");
+    cj_free(pend_after);
+    capgo_engine_free(eng_a);
+    rm_tree_shell(dir_a);
+    free(dir_a);
+
+    /* Subcase B (PRRT_kwDOGRP_2c7JXa45): reload timeout on a CG_BUNDLE_SUCCESS bundle restores previous live bundle. */
+    char *dir_b = make_subdir("watchdog-fb-b");
+    mock_host *hb = mock_host_new();
+    hb->apply_ok = true;
+    CapgoEngine *eng_b = make_engine(dir_b, hb, NULL);
+    seed_saved_bundle(eng_b, dir_b, "live000001", "1.0.1", "success");
+    seed_saved_bundle(eng_b, dir_b, "succ000002", "2.0.0", "success");
+    cj *set_live = cj_objv("id", cj_str("live000001"), NULL);
+    cj_free(engine_call(eng_b, "bundleSet", set_live));
+    cj_free(engine_call(eng_b, "bundleSetSuccess", set_live));
+    cj_free(set_live);
+    cj *pl_b = cj_objv("config",
+                       cj_objv("autoUpdate", cj_bool(false), "appReadyTimeout", cj_u64(150), "statsUrl", cj_str(""),
+                               NULL),
+                       "native",
+                       cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), "reloadWaitsForAppReady",
+                               cj_bool(true), "pendingBundleMinAppReadyTimeoutMs", cj_u64(150), NULL),
+                       NULL);
+    cj_free(engine_call(eng_b, "pluginLoad", pl_b));
+    cj_free(pl_b);
+    cj_free(engine_call(eng_b, "test.waitForCleanup", NULL));
+
+    /* Set nextVersion directly so succ000002 retains status "success". */
+    mh_kv_set(hb, "nextVersion", "succ000002");
+    cj *reload_in = cj_objv("name", cj_str("reload"), "args", cj_obj(), NULL);
+    cj *reload_res = engine_call(eng_b, "pluginMethod", reload_in);
+    cj_free(reload_in);
+    bool b_rejected = !cj_is_null(cj_get(cj_get(reload_res, "value"), "reject"));
+    cj_free(reload_res);
+    cj *cur_b = engine_call(eng_b, "bundleCurrent", NULL);
+    bool b_restored = streq(cj_get_str(cj_get(cur_b, "value"), "id"), "live000001");
+    cj_free(cur_b);
+    bool b_no_update_failed = !host_has_event(hb, "updateFailed");
+    capgo_engine_free(eng_b);
+    rm_tree_shell(dir_b);
+    free(dir_b);
+
+    CHECK(a_rejected && a_rolled_back && a_cur_fb && a_next_null && a_pend_error,
+          "reset(usePendingBundle) timeout must roll back to fallback (rejected=%d rolled=%d cur_fb=%d next_null=%d pend_err=%d)",
+          a_rejected, a_rolled_back, a_cur_fb, a_next_null, a_pend_error);
+    CHECK(b_rejected && b_restored && b_no_update_failed,
+          "reload timeout on success bundle must restore live bundle without updateFailed (rejected=%d restored=%d no_fail=%d)",
+          b_rejected, b_restored, b_no_update_failed);
     return true;
 }
 
@@ -4090,6 +4198,8 @@ int main(int argc, char **argv) {
          test_32_stats_stopped_claimant_early_worker_and_atomic_claim},
         {"33_preview_update_nul_version_and_reload_ready_timeout",
          test_33_preview_update_nul_version_and_reload_ready_timeout},
+        {"34_watchdog_fallback_preservation_and_success_reload_restore",
+         test_34_watchdog_fallback_preservation_and_success_reload_restore},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

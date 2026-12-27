@@ -1563,6 +1563,16 @@ void cg_store_prepare_reset_state_for_transition(cg_engine *engine) {
     (void)cg_store_prepare_reset_state_for_transition_with_generation(engine, NULL);
 }
 
+void cg_store_preserve_fallback_for_watchdog(cg_engine *engine, const cg_reset_state *previous_state) {
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    const char *fallback =
+        (previous_state && previous_state->fallback_bundle_id && *previous_state->fallback_bundle_id)
+            ? previous_state->fallback_bundle_id
+            : CG_BUNDLE_ID_BUILTIN;
+    KV_PUT_KEY(engine, keys.fallback, fallback);
+    cg_engine_storage_unlock(sl);
+}
+
 void cg_store_finalize_reset_transition(cg_engine *engine, const char *previous_bundle_name, bool internal) {
     cg_download_cancel_all_in_process(engine);
     cg_host_cancel_all_downloads(&engine->host);
