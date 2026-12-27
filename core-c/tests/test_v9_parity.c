@@ -5776,7 +5776,22 @@ typedef enum {
     DL_MODE_CHUNK_TRAILERS_KEEPALIVE = 11,
     DL_MODE_FOLDED_FRAMING_HEADER = 12,
     DL_MODE_FOLDED_NON_FRAMING_HEADER = 13,
+    DL_MODE_SPACE_BEFORE_COLON_CL = 14,
+    DL_MODE_BAD_UTF8_CL = 15,
+    DL_MODE_BAD_UTF8_TE = 16,
+    DL_MODE_CONFLICTING_CL = 17,
+    DL_MODE_100_HEADER_LINES = 18,
+    DL_MODE_101_HEADER_LINES = 19,
 } deadline_srv_mode;
+
+static void send_all_loop(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, buf + off, len - off, 0);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+}
 
 typedef struct {
     int listen_fd;
@@ -5934,6 +5949,46 @@ static void *deadline_srv_main(void *ctx) {
                 static const char RESP[] =
                     "HTTP/1.1 200 OK\r\nX-Note: hello\r\n world\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 (void)send(client, RESP, strlen(RESP), 0);
+            }
+        } else if (srv->mode == DL_MODE_SPACE_BEFORE_COLON_CL) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nContent-Length : 5\r\nConnection: close\r\n\r\nhello";
+                send_all_loop(client, RESP, sizeof(RESP) - 1);
+            }
+        } else if (srv->mode == DL_MODE_BAD_UTF8_CL) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\xe3\r\nConnection: close\r\n\r\nhello";
+                send_all_loop(client, RESP, sizeof(RESP) - 1);
+            }
+        } else if (srv->mode == DL_MODE_BAD_UTF8_TE) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\xe3\r\nConnection: close\r\n\r\n";
+                send_all_loop(client, RESP, sizeof(RESP) - 1);
+            }
+        } else if (srv->mode == DL_MODE_CONFLICTING_CL) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello";
+                send_all_loop(client, RESP, sizeof(RESP) - 1);
+            }
+        } else if (srv->mode == DL_MODE_100_HEADER_LINES || srv->mode == DL_MODE_101_HEADER_LINES) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                char resp[1024];
+                int n = snprintf(resp, sizeof resp, "HTTP/1.1 200 OK\r\nX-Test: a\r\n");
+                int cont = srv->mode == DL_MODE_100_HEADER_LINES ? 99 : 100;
+                for (int i = 0; i < cont; i++) {
+                    n += snprintf(resp + n, sizeof resp - (size_t)n, " b\r\n");
+                }
+                n += snprintf(resp + n, sizeof resp - (size_t)n, "\r\nok");
+                send_all_loop(client, resp, (size_t)n);
             }
         } else if (srv->mode == DL_MODE_SLOW_REDIRECT) {
             if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
@@ -6237,7 +6292,7 @@ static bool test_42_http_overall_resource_deadline(void) {
     cj_free(r9);
     CHECK(ok9, "oversized chunk-size line must fail with chunk decoding error");
 
-    /* 10. Blocked 4 MiB POST upload fails promptly at overall deadline (< 1000 ms). */
+    /* 10. Blocked 4 MiB POST upload fails promptly at overall deadline (< 700 ms vs >= 800 ms double wait). */
     deadline_http_server s10;
     pthread_t th10;
     uint16_t p10 = 0;
@@ -6247,17 +6302,17 @@ static bool test_42_http_overall_resource_deadline(void) {
     t0 = mono_ms();
     cj *r10 = engine_call_take(eng, "test.http",
                                cj_objv("url", cj_str(u10), "method", cj_str("POST"), "bodySize",
-                                       cj_u64(4u * 1024u * 1024u), "timeoutMs", cj_u64(5000), "resourceTimeoutMs",
-                                       cj_u64(250), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
+                                       cj_u64(4u * 1024u * 1024u), "timeoutMs", cj_u64(2000), "resourceTimeoutMs",
+                                       cj_u64(400), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
     int64_t e10 = mono_ms() - t0;
     stop_deadline_srv(&s10, th10);
     free(u10);
     char *r10_txt = cj_print(r10);
     bool ok10 = !cj_get_bool(r10, "ok", true) && r10_txt && strstr(r10_txt, "timeout") != NULL &&
-                strstr(r10_txt, "Request exceeded overall resource timeout") != NULL && e10 < 1000;
+                strstr(r10_txt, "Request exceeded overall resource timeout") != NULL && e10 < 700;
     free(r10_txt);
     cj_free(r10);
-    CHECK(ok10, "blocked 4 MiB upload must hit overall deadline < 1000 ms (elapsed=%" PRId64 " ms)", e10);
+    CHECK(ok10, "blocked 4 MiB upload must hit overall deadline < 700 ms (elapsed=%" PRId64 " ms)", e10);
 
     /* 11. Truncated chunk mid-body must fail. */
     deadline_http_server s11;
@@ -6287,9 +6342,12 @@ static bool test_42_http_overall_resource_deadline(void) {
                                        cj_u64(5000), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
     stop_deadline_srv(&s12, th12);
     free(u12);
-    bool ok12 = !cj_get_bool(r12, "ok", true);
+    const cj *err12 = cj_get(r12, "error");
+    const char *e12 = cj_get_str(err12, "message");
+    bool ok12 = !cj_get_bool(r12, "ok", true) && streq(cj_get_str(err12, "code"), "network") && e12 != NULL &&
+                strstr(e12, "unexpected EOF in chunked trailers") != NULL;
     cj_free(r12);
-    CHECK(ok12, "chunked response missing terminating blank line must fail");
+    CHECK(ok12, "chunked response missing terminating blank line must fail with unexpected EOF in chunked trailers");
 
     /* 13. Chunked trailers (0\\r\\nX-Test: ok\\r\\n\\r\\n) succeed and allow keep-alive reuse. */
     deadline_http_server s13;
@@ -6356,6 +6414,73 @@ static bool test_42_http_overall_resource_deadline(void) {
     cj_free(r15);
     CHECK(ok15, "folded non-framing header must succeed");
 
+    /* 16-19. Malformed framing header names/values and conflicting duplicate Content-Length must be rejected. */
+    const struct {
+        deadline_srv_mode mode;
+        const char *path;
+        const char *expect_msg;
+        const char *label;
+    } bad_framing[] = {
+        {DL_MODE_SPACE_BEFORE_COLON_CL, "/space-cl", "invalid HTTP framing header name", "space before colon CL"},
+        {DL_MODE_BAD_UTF8_CL, "/bad-utf8-cl", "invalid HTTP framing header value", "invalid UTF-8 CL"},
+        {DL_MODE_BAD_UTF8_TE, "/bad-utf8-te", "invalid HTTP framing header value", "invalid UTF-8 TE"},
+        {DL_MODE_CONFLICTING_CL, "/conflict-cl", "conflicting Content-Length headers", "conflicting duplicate CL"},
+    };
+    for (size_t i = 0; i < sizeof(bad_framing) / sizeof(bad_framing[0]); i++) {
+        deadline_http_server sf;
+        pthread_t thf;
+        uint16_t pf = 0;
+        CHECK(start_deadline_srv(&sf, &thf, &pf, bad_framing[i].mode, 0, 0, 0), "start %s server",
+              bad_framing[i].label);
+        char *uf = cg_fmt("http://127.0.0.1:%u%s", (unsigned)pf, bad_framing[i].path);
+        cj *rf = engine_call_take(eng, "test.http",
+                                  cj_objv("url", cj_str(uf), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                          "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                          cj_bool(false), NULL));
+        stop_deadline_srv(&sf, thf);
+        free(uf);
+        const cj *ef = cj_get(rf, "error");
+        const char *mf = cj_get_str(ef, "message");
+        bool okf = !cj_get_bool(rf, "ok", true) && streq(cj_get_str(ef, "code"), "network") && mf != NULL &&
+                   strstr(mf, bad_framing[i].expect_msg) != NULL;
+        cj_free(rf);
+        CHECK(okf, "%s must fail with %s", bad_framing[i].label, bad_framing[i].expect_msg);
+    }
+
+    /* 20. 100 total header lines (1 header + 99 continuation lines) succeeds. */
+    deadline_http_server s20;
+    pthread_t th20;
+    uint16_t p20 = 0;
+    CHECK(start_deadline_srv(&s20, &th20, &p20, DL_MODE_100_HEADER_LINES, 0, 0, 0), "start 100-header-line server");
+    char *u20 = cg_fmt("http://127.0.0.1:%u/hdr100", (unsigned)p20);
+    cj *r20 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u20), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    stop_deadline_srv(&s20, th20);
+    free(u20);
+    bool ok20 = cj_get_bool(r20, "ok", false) && streq(cj_get_str(cj_get(r20, "value"), "bodyHex"), "6f6b");
+    cj_free(r20);
+    CHECK(ok20, "100 total header lines (1 header + 99 continuations) must succeed");
+
+    /* 21. 101 total header lines (1 header + 100 continuation lines) fails. */
+    deadline_http_server s21;
+    pthread_t th21;
+    uint16_t p21 = 0;
+    CHECK(start_deadline_srv(&s21, &th21, &p21, DL_MODE_101_HEADER_LINES, 0, 0, 0), "start 101-header-line server");
+    char *u21 = cg_fmt("http://127.0.0.1:%u/hdr101", (unsigned)p21);
+    cj *r21 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u21), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    stop_deadline_srv(&s21, th21);
+    free(u21);
+    const char *e21 = cj_get_str(cj_get(r21, "error"), "message");
+    bool ok21 = !cj_get_bool(r21, "ok", true) && e21 != NULL &&
+                strstr(e21, "more than 100 header fields in response") != NULL;
+    cj_free(r21);
+    CHECK(ok21, "101 total header lines (1 header + 100 continuations) must fail");
+
     capgo_engine_free(eng);
     rm_tree_shell(dir);
     free(dir);
@@ -6412,17 +6537,24 @@ typedef struct {
     pthread_cond_t cv;
     int arrived;
     int target;
+    bool aborted;
 } sync_start_barrier;
 
-static void sync_barrier_wait(sync_start_barrier *b) {
+static bool sync_barrier_wait(sync_start_barrier *b) {
     pthread_mutex_lock(&b->mu);
+    if (b->aborted) {
+        pthread_mutex_unlock(&b->mu);
+        return false;
+    }
     b->arrived++;
     if (b->arrived >= b->target) {
         pthread_cond_broadcast(&b->cv);
     } else {
-        while (b->arrived < b->target) pthread_cond_wait(&b->cv, &b->mu);
+        while (b->arrived < b->target && !b->aborted) pthread_cond_wait(&b->cv, &b->mu);
     }
+    bool ok = !b->aborted;
     pthread_mutex_unlock(&b->mu);
+    return ok;
 }
 
 typedef struct {
@@ -6435,7 +6567,10 @@ typedef struct {
 
 static void *retry_charge_sync_main(void *ctx) {
     retry_sync_args *a = ctx;
-    sync_barrier_wait(a->barrier);
+    if (!sync_barrier_wait(a->barrier)) {
+        a->ok = false;
+        return NULL;
+    }
     cj *res = engine_call_take(a->eng, "test.chargeIncompleteRetry",
                                cj_objv("version", cj_str(a->version), "admittedRetry", cj_bool(true), NULL));
     const cj *val = cj_get(res, "value");
@@ -6449,7 +6584,10 @@ static void *retry_charge_sync_main(void *ctx) {
 
 static void *retry_refund_sync_main(void *ctx) {
     retry_sync_args *a = ctx;
-    sync_barrier_wait(a->barrier);
+    if (!sync_barrier_wait(a->barrier)) {
+        a->ok = false;
+        return NULL;
+    }
     cj *res = engine_call_take(a->eng, "test.refundIncompleteRetry", cj_objv("version", cj_str(a->version), NULL));
     a->ok = cj_get_bool(res, "ok", false);
     cj_free(res);
@@ -6516,10 +6654,11 @@ static bool test_44_atomic_retry_charge_flag(void) {
     retry_race_args rb = {
         .eng_charge = eb, .eng_refund = ea, .version = "4.0.1", .iterations = 200, .mode_non_retry = true};
     pthread_t ta, tb;
-    CHECK(pthread_create(&ta, NULL, retry_race_main, &ra) == 0, "spawn retry charge/refund thread");
-    CHECK(pthread_create(&tb, NULL, retry_race_main, &rb) == 0, "spawn non-retry observer thread");
-    pthread_join(ta, NULL);
-    pthread_join(tb, NULL);
+    int ra_rc = pthread_create(&ta, NULL, retry_race_main, &ra);
+    int rb_rc = pthread_create(&tb, NULL, retry_race_main, &rb);
+    if (ra_rc == 0) pthread_join(ta, NULL);
+    if (rb_rc == 0) pthread_join(tb, NULL);
+    CHECK(ra_rc == 0 && rb_rc == 0, "spawn retry race threads (ra=%d rb=%d)", ra_rc, rb_rc);
     char *after_401 = mh_kv_get(h, "capgo_incomplete_retry_count_4.0.1");
     bool race_ok = ra.ok && rb.ok && ra.charged_count == 200 && after_401 == NULL;
     free(after_401);
@@ -6532,11 +6671,22 @@ static bool test_44_atomic_retry_charge_flag(void) {
     bool sync_ok = true;
     for (int round = 0; round < 50; round++) {
         sync_start_barrier barrier = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .arrived = 0,
-                                      .target = 2};
+                                      .target = 2, .aborted = false};
         retry_sync_args sa = {.eng = ea, .version = "4.0.3", .barrier = &barrier};
         retry_sync_args sb = {.eng = eb, .version = "4.0.3", .barrier = &barrier};
-        pthread_create(&ta, NULL, retry_charge_sync_main, &sa);
-        pthread_create(&tb, NULL, retry_refund_sync_main, &sb);
+        int r1 = pthread_create(&ta, NULL, retry_charge_sync_main, &sa);
+        int r2 = pthread_create(&tb, NULL, retry_refund_sync_main, &sb);
+        if (r1 != 0 || r2 != 0) {
+            pthread_mutex_lock(&barrier.mu);
+            barrier.aborted = true;
+            pthread_cond_broadcast(&barrier.cv);
+            pthread_mutex_unlock(&barrier.mu);
+            if (r1 == 0) pthread_join(ta, NULL);
+            if (r2 == 0) pthread_join(tb, NULL);
+            pthread_cond_destroy(&barrier.cv);
+            pthread_mutex_destroy(&barrier.mu);
+            CHECK(r1 == 0 && r2 == 0, "spawn sync retry threads (r1=%d r2=%d)", r1, r2);
+        }
         pthread_join(ta, NULL);
         pthread_join(tb, NULL);
         pthread_cond_destroy(&barrier.cv);

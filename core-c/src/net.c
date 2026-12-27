@@ -856,6 +856,8 @@ typedef struct {
     size_t header_count, header_cap;
     body_type body;
     uint64_t remaining;  /* BODY_LENGTH */
+    bool has_content_length;
+    uint64_t content_length;
     bool chunk_open;     /* BODY_CHUNKED: inside a chunk */
     uint64_t chunk_left; /* BODY_CHUNKED */
     bool finished;
@@ -1042,11 +1044,13 @@ static int conn_byte(net_conn *conn, net_io_error *io) {
 }
 
 /* ureq read_next_line: a header line without its line end. */
-static bool read_line(net_conn *conn, const char *context, cg_buf *line, net_io_error *io) {
+static bool read_line_ex(net_conn *conn, const char *context, cg_buf *line, net_io_error *io, bool *eof_out) {
+    if (eof_out) *eof_out = false;
     line->len = 0;
     if (line->data) line->data[0] = 0;
     size_t total = 0;
     bool newline = false;
+    bool hit_eof = false;
     while (!newline && total < MAX_HEADER_SIZE + 1) {
         if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
             return net_io_set(io, NET_IO_TIMED_OUT, "Network Error: Error encountered in %s: %s", context,
@@ -1060,7 +1064,10 @@ static bool read_line(net_conn *conn, const char *context, cg_buf *line, net_io_
                 free(inner);
                 return false;
             }
-            if (read == 0) break;
+            if (read == 0) {
+                hit_eof = true;
+                break;
+            }
             conn->pos = 0;
             conn->len = (size_t)read;
         }
@@ -1077,10 +1084,14 @@ static bool read_line(net_conn *conn, const char *context, cg_buf *line, net_io_
         conn->pos += n;
         total += n;
     }
-    if (total == 0) return net_io_set(io, NET_IO_CONNECTION_ABORTED, "Unexpected EOF");
+    if (total == 0) {
+        if (eof_out) *eof_out = hit_eof;
+        return net_io_set(io, NET_IO_CONNECTION_ABORTED, "Unexpected EOF");
+    }
     if (total > MAX_HEADER_SIZE)
         return net_io_set(io, NET_IO_OTHER, "header field longer than %d bytes", MAX_HEADER_SIZE);
     if (!newline) {
+        if (eof_out) *eof_out = hit_eof;
         cg_buf text = {0};
         cg_buf_puts(&text, "Header field didn't end with \\n: [");
         for (size_t i = 0; i < line->len; i++) cg_buf_printf(&text, "%s%u", i ? ", " : "", (uint8_t)line->data[i]);
@@ -1093,6 +1104,10 @@ static bool read_line(net_conn *conn, const char *context, cg_buf *line, net_io_
     if (line->len > 0 && line->data[line->len - 1] == '\r') line->len--;
     line->data[line->len] = 0;
     return true;
+}
+
+static bool read_line(net_conn *conn, const char *context, cg_buf *line, net_io_error *io) {
+    return read_line_ex(conn, context, line, io, NULL);
 }
 
 static bool is_tchar(uint8_t c) {
@@ -1122,27 +1137,51 @@ static bool is_framing_header_line(const char *line, size_t len) {
            (name_len == 17 && strncasecmp(start, "Transfer-Encoding", 17) == 0);
 }
 
-static void response_add_header(net_response *response, const char *line, size_t len) {
-    size_t index = 0;
-    while (index < len && line[index] != ':') {
-        if (!is_tchar((uint8_t)line[index])) return; /* ureq skips invalid header lines */
-        index++;
+static bool parse_strict_u64(const char *s, size_t len, uint64_t *out) {
+    const char *start = s;
+    const char *end = s + len;
+    while (start < end && (*start == ' ' || *start == '\t')) start++;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (start == end) return false;
+    uint64_t val = 0;
+    for (const char *p = start; p < end; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (val > (UINT64_MAX - digit) / 10) return false;
+        val = val * 10 + digit;
     }
-    if (index == len) return;
+    *out = val;
+    return true;
+}
+
+static const char *response_add_header(net_response *response, const char *line, size_t len, bool is_framing) {
+    const char *colon = memchr(line, ':', len);
+    if (!colon) return NULL;
+    size_t index = (size_t)(colon - line);
+    bool name_ok = index > 0;
+    for (size_t i = 0; name_ok && i < index; i++) {
+        if (!is_tchar((uint8_t)line[i])) name_ok = false;
+    }
+    if (!name_ok) return is_framing ? "invalid HTTP framing header name" : NULL;
+    const char *vstart = colon + 1;
+    const char *vend = line + len;
+    while (vstart < vend && (*vstart == ' ' || *vstart == '\t')) vstart++;
+    while (vend > vstart && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+    size_t vlen = (size_t)(vend - vstart);
+    bool valid = cg_utf8_valid(vstart, vlen) && memchr(vstart, 0, vlen) == NULL;
+    for (size_t i = 0; valid && i < vlen; i++) {
+        if (!is_field_char((uint8_t)vstart[i])) valid = false;
+    }
+    if (!valid) return is_framing ? "invalid HTTP framing header value" : NULL;
     if (response->header_count == response->header_cap) {
         response->header_cap = response->header_cap ? response->header_cap * 2 : 16;
         response->headers = cg_realloc(response->headers, response->header_cap * sizeof *response->headers);
     }
     raw_header *header = &response->headers[response->header_count++];
     header->name = cg_strndup(line, index);
-    const char *raw = line + index + 1;
-    size_t raw_len = len - index - 1;
-    char *copy = cg_strndup(raw, raw_len);
-    header->value = cg_trim(copy);
-    free(copy);
-    header->valid = cg_utf8_valid(raw, raw_len) && memchr(raw, 0, raw_len) == NULL;
-    for (const char *c = header->value; header->valid && *c; c++)
-        if (!is_field_char((uint8_t)*c)) header->valid = false;
+    header->value = cg_strndup(vstart, vlen);
+    header->valid = true;
+    return NULL;
 }
 
 static void response_clear_headers(net_response *response) {
@@ -1218,13 +1257,21 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
             return false;
         }
         bool last_was_framing = false;
-        while (response->header_count <= MAX_HEADER_COUNT) {
+        size_t header_lines = 0;
+        for (;;) {
             if (!read_line(conn, "a header", &line, io)) {
                 io_transport_fail(err, url_text, io);
                 cg_buf_free(&line);
                 return false;
             }
             if (line.len == 0) break;
+            header_lines++;
+            if (header_lines > MAX_HEADER_COUNT) {
+                cg_buf_free(&line);
+                char message[64];
+                snprintf(message, sizeof message, "more than %d header fields in response", MAX_HEADER_COUNT);
+                return transport_fail(err, UREQ_BAD_HEADER, url_text, message, NULL);
+            }
             if (line.data[0] == ' ' || line.data[0] == '\t') {
                 if (last_was_framing) {
                     cg_buf_free(&line);
@@ -1232,14 +1279,13 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
                 }
                 continue;
             }
-            last_was_framing = is_framing_header_line(line.data, line.len);
-            response_add_header(response, line.data, line.len);
-        }
-        if (response->header_count > MAX_HEADER_COUNT) {
-            cg_buf_free(&line);
-            char message[64];
-            snprintf(message, sizeof message, "more than %d header fields in response", MAX_HEADER_COUNT);
-            return transport_fail(err, UREQ_BAD_HEADER, url_text, message, NULL);
+            bool is_framing = is_framing_header_line(line.data, line.len);
+            last_was_framing = is_framing;
+            const char *bad_hdr = response_add_header(response, line.data, line.len, is_framing);
+            if (bad_hdr) {
+                cg_buf_free(&line);
+                return transport_fail(err, UREQ_BAD_HEADER, url_text, bad_hdr, NULL);
+            }
         }
         if (response->status >= 100 && response->status < 200 && response->status != 101) {
             response_clear_headers(response);
@@ -1252,6 +1298,29 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
         break;
     }
     cg_buf_free(&line);
+    bool has_cl = false;
+    uint64_t cl_val = 0;
+    for (size_t i = 0; i < response->header_count; i++) {
+        if (strcasecmp(response->headers[i].name, "content-length") != 0) continue;
+        const char *p = response->headers[i].value;
+        for (;;) {
+            const char *comma = strchr(p, ',');
+            size_t part_len = comma ? (size_t)(comma - p) : strlen(p);
+            uint64_t parsed = 0;
+            if (!parse_strict_u64(p, part_len, &parsed)) {
+                return transport_fail(err, UREQ_BAD_HEADER, url_text, "invalid Content-Length header", NULL);
+            }
+            if (has_cl && parsed != cl_val) {
+                return transport_fail(err, UREQ_BAD_HEADER, url_text, "conflicting Content-Length headers", NULL);
+            }
+            has_cl = true;
+            cl_val = parsed;
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
+    response->has_content_length = has_cl;
+    response->content_length = cl_val;
     const char *connection = response_header(response, "connection");
     if (response->status >= 100 && response->status < 200) response->keep_alive = false;
     else if (http10) response->keep_alive = connection && strcasecmp(connection, "keep-alive") == 0;
@@ -1259,17 +1328,19 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
     bool no_body = strcasecmp(method, "HEAD") == 0 || (response->status >= 100 && response->status < 200) ||
                    response->status == 204 || response->status == 304;
     const char *transfer_encoding = response_header(response, "transfer-encoding");
-    uint64_t length;
     if (no_body) {
         response->body = BODY_LENGTH;
         response->remaining = 0;
     } else if (!http10 && transfer_encoding && *transfer_encoding) {
         response->body = BODY_CHUNKED;
-    } else if (cg_parse_u64(response_header(response, "content-length"), &length)) {
+        response->has_content_length = false;
+        response->content_length = 0;
+    } else if (has_cl) {
         response->body = BODY_LENGTH;
-        response->remaining = length;
+        response->remaining = cl_val;
     } else {
         response->body = BODY_CLOSE;
+        response->keep_alive = false;
     }
     return true;
 }
@@ -1389,11 +1460,13 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
                     net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
                     return -1;
                 }
-                if (!read_line(conn, "chunk trailers", &trailer, io)) {
+                bool trailer_eof = false;
+                if (!read_line_ex(conn, "chunk trailers", &trailer, io, &trailer_eof)) {
                     cg_buf_free(&trailer);
                     response->finished = true;
                     conn_close(response->conn);
                     response->conn = NULL;
+                    if (trailer_eof) net_io_set(io, NET_IO_UNEXPECTED_EOF, "unexpected EOF in chunked trailers");
                     return -1;
                 }
                 if (trailer.len == 0) break;
@@ -2467,12 +2540,8 @@ bool cg_http_download_to(cg_http *http, const char *url, const cg_net_header *he
     cg_net_stream_head head = {0};
     head.status = response.status;
     headers_of(&response, &head.headers);
-    const char *length = response_header(&response, "Content-Length");
-    if (length) {
-        char *trimmed = cg_trim(length);
-        head.has_content_length = cg_parse_u64(trimmed, &head.content_length);
-        free(trimmed);
-    }
+    head.has_content_length = response.has_content_length;
+    head.content_length = response.content_length;
     head.protocol = cg_strdup(OWN_PROTOCOL);
     if (deadline_expired(deadline_ms, err)) {
         response_free(&response);
