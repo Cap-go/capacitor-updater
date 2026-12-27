@@ -156,7 +156,13 @@ impl Plugin {
     fn use_bundle(&self, id: &str, version: &str) {
         self.t.install_bundle(id, version, "success");
         self.t.call("bundleSet", json!({ "id": id }));
-        self.resolve("notifyAppReady", json!({ "loadGeneration": self.last_generation() }));
+        let generation = self.last_generation();
+        let args = if generation == 0 {
+            json!({})
+        } else {
+            json!({ "loadGeneration": generation })
+        };
+        self.resolve("notifyAppReady", args);
     }
 
     fn last_generation(&self) -> i64 {
@@ -1756,6 +1762,23 @@ fn notify_app_ready_confirms_and_ignores_stale_pages() {
     assert_eq!(p.current()["status"], "success");
     std::thread::sleep(Duration::from_millis(1200));
     assert!(p.events("updateFailed").is_empty());
+}
+
+#[test]
+fn notify_app_ready_rejects_stale_generation_zero_even_after_disarm() {
+    let p = Plugin::load(json!({ "autoUpdate": false }));
+    let id = "gen0test01";
+    p.t.install_bundle(id, "2.0.0", "pending");
+    p.resolve("set", json!({ "id": id }));
+    let generation = p.last_generation();
+    assert!(generation >= 1);
+    p.t.call("readyGuardDisarm", json!({ "generation": generation }));
+    // Outgoing pages stamped with generation 0 remain rejected even after disarm.
+    p.resolve("notifyAppReady", json!({ "loadGeneration": 0 }));
+    assert_eq!(p.current()["status"], "pending");
+    // Untagged readiness from the new page is accepted once the guard is disarmed.
+    p.resolve("notifyAppReady", json!({}));
+    assert_eq!(p.current()["status"], "success");
 }
 
 #[test]

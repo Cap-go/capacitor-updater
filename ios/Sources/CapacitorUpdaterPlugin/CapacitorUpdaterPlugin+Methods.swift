@@ -121,21 +121,25 @@ extension CapacitorUpdaterPlugin {
     }
 
     @objc func notifyAppReady(_ call: CAPPluginCall) {
-        if !acceptsHostReadyCall(call) {
-            logger.info("Ignoring notifyAppReady from a page that is no longer current")
-            if case .resolved(let value) = runEngineMethod("current", [:]),
-               let current = value as? [String: Any],
-               let bundle = current["bundle"] as? [String: Any] {
-                call.resolve(["bundle": bundle])
-            } else {
-                call.resolve()
+        methodLanes.submit("notifyAppReady") { [weak self] in
+            guard let self else {
+                call.reject("Plugin unavailable")
+                return
             }
-            return
-        }
-        var args = (call.options as? [String: Any]) ?? [:]
-        args["hostValidated"] = true
-        dispatchEngineMethod("notifyAppReady", args) { outcome in
-            switch outcome {
+            if !self.acceptsHostReadyCall(call) {
+                self.logger.info("Ignoring notifyAppReady from a page that is no longer current")
+                if case .resolved(let value) = self.runEngineMethod("current", [:]),
+                   let current = value as? [String: Any],
+                   let bundle = current["bundle"] as? [String: Any] {
+                    call.resolve(["bundle": bundle])
+                } else {
+                    call.resolve()
+                }
+                return
+            }
+            var args = (call.options as? [String: Any]) ?? [:]
+            args["hostValidated"] = true
+            switch self.runEngineMethod("notifyAppReady", args) {
             case .resolved(let value):
                 if let value = value as? [String: Any] {
                     call.resolve(value)

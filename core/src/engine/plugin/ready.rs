@@ -303,7 +303,11 @@ impl Engine {
     }
 
     /// `notifyAppReady` from a page loaded before the last reload is ignored.
+    /// Generation `0` is reserved for stamped outgoing pages and is always rejected.
     pub(crate) fn accepts_ready_call(&self, reported: Option<i64>) -> bool {
+        if reported == Some(0) {
+            return false;
+        }
         let state = self.plugin_state();
         if !state.ready_guard_armed {
             return true;

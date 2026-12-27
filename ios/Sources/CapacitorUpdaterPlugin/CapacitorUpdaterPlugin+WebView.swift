@@ -156,7 +156,7 @@ extension CapacitorUpdaterPlugin {
         observedWebView = nil
     }
 
-    private func markReloadStarted() {
+    func markReloadStarted() {
         readyStateLock.lock()
         awaitingReloadCommit = true
         reloadStartedAtWallMs = Date().timeIntervalSince1970 * 1000.0
@@ -176,6 +176,24 @@ extension CapacitorUpdaterPlugin {
         readyStateLock.unlock()
     }
 
+    static func isPageOriginBeforeReload(
+        pageOriginMs: Double,
+        reloadStartedAtWallMs: Double,
+        reloadStartedAtMonoMs: Double,
+        nowWallMs: Double,
+        nowMonoMs: Double
+    ) -> Bool {
+        if reloadStartedAtWallMs <= 0 {
+            return false
+        }
+        let elapsedWall = nowWallMs - reloadStartedAtWallMs
+        let elapsedMono = nowMonoMs - reloadStartedAtMonoMs
+        if abs(elapsedWall - elapsedMono) > 1000.0 {
+            return false
+        }
+        return pageOriginMs < reloadStartedAtWallMs - 10.0
+    }
+
     /// Rejects `notifyAppReady` from a page loaded before the latest reload commit (using
     /// `pageToken` / `pageOriginMs` and commit tracking instead of injected scripts).
     func acceptsHostReadyCall(_ call: CAPPluginCall) -> Bool {
@@ -184,12 +202,23 @@ extension CapacitorUpdaterPlugin {
         if awaitingReloadCommit {
             return false
         }
-        if let token = call.getString("pageToken"), !token.isEmpty {
-            if stalePageTokens.contains(token) {
-                return false
-            }
-            if let pageOriginMs = call.getDouble("pageOriginMs"), reloadStartedAtWallMs > 0, pageOriginMs < reloadStartedAtWallMs - 10 {
-                stalePageTokens.insert(token)
+        let token = call.getString("pageToken")
+        if let token, !token.isEmpty, stalePageTokens.contains(token) {
+            return false
+        }
+        if let pageOriginMs = call.getDouble("pageOriginMs") {
+            let nowWallMs = Date().timeIntervalSince1970 * 1000.0
+            let nowMonoMs = ProcessInfo.processInfo.systemUptime * 1000.0
+            if Self.isPageOriginBeforeReload(
+                pageOriginMs: pageOriginMs,
+                reloadStartedAtWallMs: reloadStartedAtWallMs,
+                reloadStartedAtMonoMs: reloadStartedAtMonoMs,
+                nowWallMs: nowWallMs,
+                nowMonoMs: nowMonoMs
+            ) {
+                if let token, !token.isEmpty {
+                    stalePageTokens.insert(token)
+                }
                 return false
             }
         }
