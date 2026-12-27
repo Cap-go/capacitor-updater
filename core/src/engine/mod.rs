@@ -57,10 +57,12 @@ pub struct Engine {
     /// Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving.
     pub(crate) reset_epoch: std::sync::atomic::AtomicU64,
     /// Leaf lock serializing `server_path` writes and `active_bundle_generation` bumps.
-    /// Strictly below `storage_lock`, `next_bundle_lock`, `install_state`, and `plugin_state`.
+    /// Strictly below `storage_coord.lock`, `next_bundle_lock`, `install_state`, and `plugin_state`.
     pub(crate) active_bundle_lock: Mutex<()>,
     /// Monotonically incremented whenever the active bundle path (`server_path`) changes.
     pub(crate) active_bundle_generation: std::sync::atomic::AtomicU64,
+    /// Cached per-storage-root coordinator so it stays alive while this engine lives.
+    storage_coord_cache: Mutex<Option<(std::path::PathBuf, Arc<StorageRootCoord>)>>,
     pub(crate) plugin: plugin::Plugin,
     /// Set when the host releases the engine: callers waiting for a scheduled download return.
     pub(crate) downloads_detached: std::sync::atomic::AtomicBool,
@@ -69,9 +71,37 @@ pub struct Engine {
     weak: Weak<Engine>,
 }
 
-type StorageLocksMap = std::collections::HashMap<std::path::PathBuf, Weak<Mutex<()>>>;
+static NEXT_STORAGE_ACTIVATION_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-static STORAGE_LOCKS: std::sync::OnceLock<Mutex<StorageLocksMap>> = std::sync::OnceLock::new();
+pub(crate) struct StorageRootCoord {
+    pub(crate) lock: Mutex<()>,
+    pub(crate) activation_rev: std::sync::atomic::AtomicU64,
+}
+
+impl StorageRootCoord {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(()),
+            activation_rev: std::sync::atomic::AtomicU64::new(
+                NEXT_STORAGE_ACTIVATION_REV.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            ),
+        }
+    }
+
+    pub(crate) fn current_rev(&self) -> u64 {
+        self.activation_rev.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_activation_rev(&self) -> u64 {
+        let next = NEXT_STORAGE_ACTIVATION_REV.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.activation_rev.store(next, std::sync::atomic::Ordering::SeqCst);
+        next
+    }
+}
+
+type StorageCoordsMap = std::collections::HashMap<std::path::PathBuf, Weak<StorageRootCoord>>;
+
+static STORAGE_COORDS: std::sync::OnceLock<Mutex<StorageCoordsMap>> = std::sync::OnceLock::new();
 
 impl Engine {
     /// Scope key shared by engines operating on the same app storage directory.
@@ -84,19 +114,47 @@ impl Engine {
         }
     }
 
-    /// Process-wide per-storage-root lock serializing delete, reset, finish_install, fail_download,
-    /// and startup reconciliation across engines sharing the same storage root.
-    pub(crate) fn storage_lock(&self) -> Arc<Mutex<()>> {
+    /// Process-wide per-storage-root coordinator (lock + shared activation revision)
+    /// serializing delete, reset, finish_install, fail_download, activation, and startup
+    /// reconciliation across engines sharing the same storage root.
+    pub(crate) fn storage_coord(&self) -> Arc<StorageRootCoord> {
         let root = self.effective_storage_root();
-        let table = STORAGE_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-        let mut guard = table.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(lock) = guard.get(&root).and_then(Weak::upgrade) {
-            return lock;
+        {
+            let cache = self
+                .storage_coord_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some((cached_root, coord)) = cache.as_ref() {
+                if *cached_root == root {
+                    return coord.clone();
+                }
+            }
         }
-        guard.retain(|_, lock| lock.strong_count() > 0);
-        let lock = Arc::new(Mutex::new(()));
-        guard.insert(root, Arc::downgrade(&lock));
-        lock
+        let table = STORAGE_COORDS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let coord = {
+            let mut guard = table.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(coord) = guard.get(&root).and_then(Weak::upgrade) {
+                coord
+            } else {
+                guard.retain(|_, coord| coord.strong_count() > 0);
+                let coord = Arc::new(StorageRootCoord::new());
+                guard.insert(root.clone(), Arc::downgrade(&coord));
+                coord
+            }
+        };
+        let mut cache = self
+            .storage_coord_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *cache = Some((root, coord.clone()));
+        coord
+    }
+
+    pub(crate) fn current_activation_tokens(&self) -> (u64, u64) {
+        (
+            self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst),
+            self.storage_coord().current_rev(),
+        )
     }
 
     pub fn new(host: Arc<dyn Host>, config: &Value) -> CoreResult<Arc<Self>> {
@@ -119,6 +177,7 @@ impl Engine {
             reset_epoch: std::sync::atomic::AtomicU64::new(0),
             active_bundle_lock: Mutex::new(()),
             active_bundle_generation: std::sync::atomic::AtomicU64::new(0),
+            storage_coord_cache: Mutex::new(None),
             plugin: plugin::Plugin::default(),
             downloads_detached: Default::default(),
             last_version_floor_rejection: Mutex::new(None),

@@ -230,8 +230,8 @@ impl Engine {
                 self.host.info(format!("Setting next active id {id}"));
                 let outcome = {
                     let _guard = self.plugin.next_bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
-                    let storage_lock = self.storage_lock();
-                    let _storage_guard = storage_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let storage_coord = self.storage_coord();
+                    let _storage_guard = storage_coord.lock.lock().unwrap_or_else(|p| p.into_inner());
                     let outcome = self.set_next_bundle_locked(id);
                     if !matches!(outcome, crate::engine::store::SetNextLocked::Rejected) {
                         self.plugin

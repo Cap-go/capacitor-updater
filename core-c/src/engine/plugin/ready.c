@@ -492,7 +492,7 @@ void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, 
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     bool gen_unchanged = atomic_load(&engine->plugin.next_bundle_generation) == expected_gen;
     cg_bundle_info queued;
-    bool has_queued = cg_store_next_bundle(engine, &queued);
+    bool has_queued = cg_store_next_bundle_locked(engine, &queued);
     bool still_points_at_installed = has_queued && strcmp(queued.id, installed_id) == 0;
     bool live_next_matches_previous =
         has_queued ? (previous_next_id != NULL && *previous_next_id && strcmp(queued.id, previous_next_id) == 0)
@@ -617,7 +617,7 @@ bool cg_ready_restore_failed_set_activation(cg_engine *engine, const cg_set_bund
     if (!attempt->is_builtin && attempt->had_previous_status && attempt->previous_status != CG_BUNDLE_PENDING &&
         attempt->target_id && *attempt->target_id) {
         cg_bundle_info target;
-        cg_store_get_bundle_info(engine, attempt->target_id, &target);
+        cg_store_get_bundle_info_locked(engine, attempt->target_id, &target);
         if (cg_bundle_info_status(&target) == CG_BUNDLE_PENDING) {
             cg_store_set_bundle_status_locked(engine, attempt->target_id, attempt->previous_status);
         }
@@ -646,12 +646,14 @@ bool cg_ready_restore_failed_set_activation(cg_engine *engine, const cg_set_bund
 static void capture_reset_state_with_generations(cg_engine *engine, cg_reset_state *out, uint64_t *next_gen_out,
                                                  uint64_t *active_gen_out, uint64_t *storage_rev_out) {
     cg_lock(&engine->plugin.next_bundle_lock);
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_lock(&engine->active_bundle_lock);
     if (next_gen_out) *next_gen_out = atomic_load(&engine->plugin.next_bundle_generation);
     if (active_gen_out) *active_gen_out = atomic_load(&engine->active_bundle_generation);
-    if (storage_rev_out) *storage_rev_out = cg_engine_storage_activation_rev(engine);
+    if (storage_rev_out) *storage_rev_out = cg_storage_lock_activation_rev(sl);
     cg_store_capture_reset_state(engine, out);
     cg_unlock(&engine->active_bundle_lock);
+    cg_engine_storage_unlock(sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
 }
 
@@ -692,7 +694,13 @@ cg_direct_apply_outcome cg_ready_apply_downloaded_bundle(cg_engine *engine, cons
                 result = CG_DIRECT_APPLY_OK;
             }
         } else if (outcome == CG_RELOAD_APP_READY_NOT_RECEIVED) {
-            cg_warn(&engine->host, "Direct update reload did not receive notifyAppReady for bundle: %s", bundle->id);
+            if (!activation_matches(engine, staged_active_gen, staged_storage_rev)) {
+                cg_info(&engine->host, "Direct update reload superseded by a newer bundle activation; skipping restore");
+            } else {
+                (void)cg_store_clear_next_bundle_if_matches(engine, bundle->id);
+                cg_error_log(&engine->host, "Direct update reload did not confirm in time after staging bundle: %s",
+                             bundle->id);
+            }
             result = CG_DIRECT_APPLY_WATCHDOG;
         } else {
             (void)cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
@@ -768,17 +776,19 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
     cg_reset_state previous_state = {0};
     cg_store_current_bundle(engine, &current);
     cg_lock(&engine->plugin.next_bundle_lock);
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     uint64_t reload_queue_gen = atomic_load(&engine->plugin.next_bundle_generation);
     uint64_t pre_stage_active_gen = 0;
     uint64_t pre_stage_storage_rev = 0;
-    bool has_next = cg_store_next_bundle(engine, &next);
+    bool has_next = cg_store_next_bundle_locked(engine, &next);
     if (has_next) {
         cg_lock(&engine->active_bundle_lock);
         pre_stage_active_gen = atomic_load(&engine->active_bundle_generation);
-        pre_stage_storage_rev = cg_engine_storage_activation_rev(engine);
+        pre_stage_storage_rev = cg_storage_lock_activation_rev(sl);
         cg_store_capture_reset_state(engine, &previous_state);
         cg_unlock(&engine->active_bundle_lock);
     }
+    cg_engine_storage_unlock(sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
     if (has_next && !cg_plugin_is_preview_state_active(engine) && !cg_bundle_info_is_error(&next) &&
         strcmp(next.id, current.id) != 0) {
@@ -866,11 +876,13 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
     cg_store_fallback_bundle(engine, &fallback);
     cg_reset_state previous_state;
     cg_lock(&engine->plugin.next_bundle_lock);
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     uint64_t reload_queue_gen = atomic_load(&engine->plugin.next_bundle_generation);
-    bool has_pending = cg_store_next_bundle(engine, &pending);
+    bool has_pending = cg_store_next_bundle_locked(engine, &pending);
     cg_lock(&engine->active_bundle_lock);
     cg_store_capture_reset_state(engine, &previous_state);
     cg_unlock(&engine->active_bundle_lock);
+    cg_engine_storage_unlock(sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
     char *previous_name = current_version_name(engine);
     bool result = false;

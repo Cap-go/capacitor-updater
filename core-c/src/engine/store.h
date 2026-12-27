@@ -71,6 +71,8 @@ bool cg_store_remove_path(const char *path, cg_error *err);
 bool cg_store_has_stored_bundle_info(cg_engine *engine, const char *id);
 /* get_bundle_info(Option<&str>): id NULL means "unknown". Always initializes *out. */
 void cg_store_get_bundle_info(cg_engine *engine, const char *id, cg_bundle_info *out);
+/* Caller holds storage_lock (and optionally active_bundle_lock): reads without calling host.log. */
+void cg_store_get_bundle_info_locked(cg_engine *engine, const char *id, cg_bundle_info *out);
 /* save_bundle_info: info NULL removes the record. */
 bool cg_store_save_bundle_info(cg_engine *engine, const char *id, const cg_bundle_info *info);
 /* Caller holds storage_lock (and optionally active_bundle_lock): saves without calling host.log. */
@@ -85,18 +87,24 @@ bool cg_store_get_bundle_info_by_name(cg_engine *engine, const char *version, cg
 /* malloc'd, NULL with *err (invalid id). */
 char *cg_store_bundle_directory(cg_engine *engine, const char *id, cg_error *err);
 bool cg_store_bundle_exists(cg_engine *engine, const char *id);
+/* Caller holds storage_lock (and optionally active_bundle_lock): checks existence without calling host.log. */
+bool cg_store_bundle_exists_locked(cg_engine *engine, const char *id);
 
 /* ---- current / fallback / next */
 char *cg_store_current_bundle_path(cg_engine *engine);
 bool cg_store_is_using_builtin(cg_engine *engine);
 char *cg_store_current_bundle_id(cg_engine *engine);
 void cg_store_current_bundle(cg_engine *engine, cg_bundle_info *out);
+/* Caller holds storage_lock (and optionally active_bundle_lock): reads without calling host.log. */
+void cg_store_current_bundle_locked(cg_engine *engine, cg_bundle_info *out);
 /* leave_failed_current_bundle: the current bundle `failed_id` crashed the app (crash-loop
  * breaker, at plugin load): the current bundle goes back to the last successful one, else
  * builtin. No reload. */
 void cg_store_leave_failed_current_bundle(cg_engine *engine, const char *failed_id);
 void cg_store_fallback_bundle(cg_engine *engine, cg_bundle_info *out);
 bool cg_store_next_bundle(cg_engine *engine, cg_bundle_info *out);
+/* Caller holds storage_lock (and optionally next_bundle_lock): reads without calling host.log. */
+bool cg_store_next_bundle_locked(cg_engine *engine, cg_bundle_info *out);
 bool cg_store_preview_fallback_bundle(cg_engine *engine, cg_bundle_info *out);
 /* fallback NULL clears it. */
 bool cg_store_set_preview_fallback_bundle(cg_engine *engine, const char *fallback);

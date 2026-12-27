@@ -166,6 +166,10 @@ static void get_bundle_info_quiet(cg_engine *engine, const char *id, cg_bundle_i
     free(key);
 }
 
+void cg_store_get_bundle_info_locked(cg_engine *engine, const char *id, cg_bundle_info *out) {
+    get_bundle_info_quiet(engine, id, out);
+}
+
 static bool save_bundle_info_quiet(cg_engine *engine, const char *id, const cg_bundle_info *info) {
     if (info && (cg_bundle_info_is_builtin(info) || cg_bundle_info_is_unknown(info))) return false;
     char *key = info_key(engine, id);
@@ -419,11 +423,15 @@ static bool bundle_exists_quiet(cg_engine *engine, const char *id) {
     return exists;
 }
 
+bool cg_store_bundle_exists_locked(cg_engine *engine, const char *id) { return bundle_exists_quiet(engine, id); }
+
 static void current_bundle_quiet(cg_engine *engine, cg_bundle_info *out) {
     char *id = cg_store_current_bundle_id(engine);
     get_bundle_info_quiet(engine, id, out);
     free(id);
 }
+
+void cg_store_current_bundle_locked(cg_engine *engine, cg_bundle_info *out) { current_bundle_quiet(engine, out); }
 
 static bool next_bundle_quiet(cg_engine *engine, cg_bundle_info *out) {
     char *key = CG_CONFIG_DUP(engine, keys.next);
@@ -434,6 +442,8 @@ static bool next_bundle_quiet(cg_engine *engine, cg_bundle_info *out) {
     free(id);
     return true;
 }
+
+bool cg_store_next_bundle_locked(cg_engine *engine, cg_bundle_info *out) { return next_bundle_quiet(engine, out); }
 
 /* Writes keys.server_path and bumps both active_bundle_generation and storage_coord->activation_rev
  * while storage_lock and active_bundle_lock are held. Must not invoke host callbacks or logs under lock. */

@@ -538,12 +538,12 @@ void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, 
     }
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_bundle_info current;
-    cg_store_get_bundle_info(engine, record->id, &current);
+    cg_store_get_bundle_info_locked(engine, record->id, &current);
     bool still_downloading = cg_bundle_info_is_downloading(&current);
     cg_bundle_info_clear(&current);
     if (still_downloading) {
         cg_bundle_info *failed = cg_bundle_info_with_status(record, CG_BUNDLE_ERROR);
-        cg_store_save_bundle_info(engine, record->id, failed);
+        cg_store_save_bundle_info_locked(engine, record->id, failed);
         cg_bundle_info_free(failed);
     }
     cg_engine_storage_unlock(sl);
@@ -565,7 +565,7 @@ bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record,
     cg_set_next_outcome next_outcome = {0};
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_bundle_info current;
-    cg_store_get_bundle_info(engine, record->id, &current);
+    cg_store_get_bundle_info_locked(engine, record->id, &current);
     bool still_downloading = cg_bundle_info_is_downloading(&current);
     cg_bundle_info_clear(&current);
     if (cg_cancel_is_cancelled(cancel) || atomic_load(&engine->reset_epoch) != start_reset_epoch ||

@@ -343,6 +343,9 @@ impl Engine {
     /// `runScheduledDownload {id}`: one attempt of scheduled job `id`.
     /// Answers `{result: "success" | "retry" | "failure", bundle?, error?}`.
     pub fn run_scheduled_download(&self, id: &str) -> Value {
+        if !self.plugin_state().loaded {
+            self.stats.participated_in_ownership.store(true, Ordering::SeqCst);
+        }
         let start_reset_epoch = self.reset_epoch.load(Ordering::SeqCst);
         let job = fs::read(self.job_path(id))
             .ok()

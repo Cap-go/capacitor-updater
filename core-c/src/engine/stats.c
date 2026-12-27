@@ -432,6 +432,7 @@ void cg_stats_flush_stats(cg_engine *engine) {
         cg_lock(&stats->in_flight_lock);
         cg_queued_events_clear(&stats->in_flight);
         cg_unlock(&stats->in_flight_lock);
+        atomic_store(&stats->restored_or_owned, true);
         cg_stats_persist_stats(engine, false);
         return;
     }
@@ -488,6 +489,7 @@ void cg_stats_flush_stats(cg_engine *engine) {
             cg_lock(&stats->in_flight_lock);
             cg_queued_events_clear(&stats->in_flight);
             cg_unlock(&stats->in_flight_lock);
+            atomic_store(&stats->restored_or_owned, true);
             cg_stats_persist_stats(engine, false);
             cg_host_log(&engine->host, CG_INFO, "Stats batch sent successfully");
             cg_debug(&engine->host, "Sent %zu events", events.len);
@@ -514,6 +516,7 @@ void cg_stats_flush_stats(cg_engine *engine) {
             cg_lock(&stats->in_flight_lock);
             cg_queued_events_clear(&stats->in_flight);
             cg_unlock(&stats->in_flight_lock);
+            atomic_store(&stats->restored_or_owned, true);
             cg_stats_persist_stats(engine, false);
             cg_error_log(&engine->host,
                          "Dropping stats batch after permanent error destination=%s status=%u elapsedMs=%lld",
@@ -988,7 +991,7 @@ void cg_stats_shutdown_stats(cg_engine *engine) {
         trim_json_array_to_newest(&unsent);
         cj_free(coord->handover);
         coord->handover = NULL;
-        (void)write_events_atomically(file, unsent, &write_error);
+        if (write_events_atomically(file, unsent, &write_error)) atomic_store(&stats->restored_or_owned, true);
         old_owner_weak = coord->owner;
         coord->owner = NULL;
         coord->owner_id = 0;
@@ -1017,7 +1020,10 @@ void cg_stats_shutdown_stats(cg_engine *engine) {
             append_json_objects(merged, handed);
             append_json_objects(merged, unsent);
             trim_json_array_to_newest(&merged);
-            if (write_events_atomically(file, merged, &write_error) && backup_to_unlink) unlink(backup_to_unlink);
+            if (write_events_atomically(file, merged, &write_error)) {
+                atomic_store(&stats->restored_or_owned, true);
+                if (backup_to_unlink) unlink(backup_to_unlink);
+            }
             free(backup_to_unlink);
             cj_free(merged);
         }
@@ -1029,7 +1035,7 @@ void cg_stats_shutdown_stats(cg_engine *engine) {
         trim_json_array_to_newest(&unsent);
         cj_free(coord->handover);
         coord->handover = NULL;
-        (void)write_events_atomically(file, unsent, &write_error);
+        if (write_events_atomically(file, unsent, &write_error)) atomic_store(&stats->restored_or_owned, true);
         cj_free(unsent);
         unsent = NULL;
     }
