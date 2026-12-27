@@ -26,6 +26,18 @@ use crate::host::{Host, HttpProxy, HttpTransportEvent, HttpTransportOutcome, Htt
 /// Largest non-download response body accepted (JSON API responses).
 const MAX_API_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+/// Maximum total wall-clock duration allowed for any single HTTP request/transfer (10 min).
+pub(crate) const MAX_RESOURCE_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn remaining_until(deadline: std::time::Instant) -> Result<Duration, NetError> {
+    match deadline.checked_duration_since(std::time::Instant::now()) {
+        Some(remaining) if !remaining.is_zero() => Ok(remaining),
+        _ => Err(NetError {
+            kind: NetErrorKind::Timeout,
+            message: "Request exceeded overall resource timeout".into(),
+        }),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetErrorKind {
@@ -115,6 +127,7 @@ pub struct Http {
     tls: Arc<ClientConfig>,
     user_agent: RwLock<String>,
     timeout: RwLock<Duration>,
+    resource_timeout_ms: std::sync::atomic::AtomicU64,
     allow_https_to_http_redirect: std::sync::atomic::AtomicBool,
     https_only: std::sync::atomic::AtomicBool,
     host: Arc<dyn Host>,
@@ -259,6 +272,7 @@ impl Http {
             tls,
             user_agent: RwLock::new(user_agent),
             timeout: RwLock::new(timeout),
+            resource_timeout_ms: std::sync::atomic::AtomicU64::new(0),
             allow_https_to_http_redirect: std::sync::atomic::AtomicBool::new(false),
             https_only: std::sync::atomic::AtomicBool::new(true),
             host,
@@ -288,6 +302,24 @@ impl Http {
         } else {
             timeout
         }
+    }
+
+    fn resource_timeout(&self) -> Duration {
+        match self.resource_timeout_ms.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => MAX_RESOURCE_TIMEOUT,
+            ms => Duration::from_millis(ms.min(crate::engine::config::MAX_TIMEOUT_MS)),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_resource_timeout_for_tests(&self, timeout: Option<Duration>) {
+        let ms = match timeout {
+            None => 0,
+            Some(duration) => u64::try_from(duration.as_millis())
+                .unwrap_or(crate::engine::config::MAX_TIMEOUT_MS)
+                .clamp(1, crate::engine::config::MAX_TIMEOUT_MS),
+        };
+        self.resource_timeout_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Logs the protocol the host transport negotiated with a host when it changes.
@@ -328,6 +360,7 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
         body_path: Option<&std::path::Path>,
+        remaining: Duration,
         on_event: &mut dyn FnMut(Stream<'_>) -> Result<(), NetError>,
     ) -> Result<HostHop, NetError> {
         if !self.system_http.load(std::sync::atomic::Ordering::SeqCst) || !host_transport_url(url) {
@@ -348,7 +381,7 @@ impl Http {
             url,
             headers: &request_headers,
             body,
-            timeout: self.timeout_for(download),
+            timeout: self.timeout_for(download).min(remaining),
             body_path,
         };
         let mut head: Option<StreamHead> = None;
@@ -544,6 +577,7 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
         body_path: Option<&std::path::Path>,
+        deadline: std::time::Instant,
         on_event: &mut dyn FnMut(Stream<'_>) -> Result<(), NetError>,
     ) -> Result<Exchange, NetError> {
         crate::host::release_method_lane();
@@ -551,6 +585,7 @@ impl Http {
         let mut method = method.to_string();
         let mut body = body;
         for _ in 0..=MAX_REDIRECTS {
+            let remaining = remaining_until(deadline)?;
             if self.https_only.load(std::sync::atomic::Ordering::SeqCst) && !crate::policy::is_https_url(&current) {
                 return Err(NetError {
                     kind: NetErrorKind::InsecureRedirect,
@@ -559,7 +594,9 @@ impl Http {
             }
             self.check_cleartext(&current)?;
             let hop = if use_host {
-                self.host_hop(download, &method, &current, headers, body, body_path, on_event)?
+                self.host_hop(
+                    download, &method, &current, headers, body, body_path, remaining, on_event,
+                )?
             } else {
                 HostHop::Unavailable
             };
@@ -567,11 +604,19 @@ impl Http {
                 HostHop::Final(head) => return Ok(Exchange::Host(head)),
                 HostHop::Redirect(status, location) => (status, location),
                 HostHop::Unavailable => {
-                    let request = self.prepare(self.agent_for(download, &current), &method, &current, headers);
+                    let mut request = self.prepare(self.agent_for(download, &current), &method, &current, headers);
+                    let idle = self.timeout_for(download);
+                    // In ureq 2.12.1, `request.timeout(d)` overwrites SO_RCVTIMEO/SO_SNDTIMEO
+                    // with `d` rather than min(idle, d). Only apply it when `remaining <= idle`
+                    // so silent-stall idle timeouts stay intact when `remaining > idle`.
+                    if remaining <= idle {
+                        request = request.timeout(remaining);
+                    }
                     let response = Self::finish(match body {
                         Some(body) => request.send_bytes(body),
                         None => request.call(),
                     })?;
+                    remaining_until(deadline)?;
                     let status = response.status();
                     if !(300..400).contains(&status) || status == 304 {
                         return Ok(Exchange::Own(response));
@@ -644,12 +689,14 @@ impl Http {
         body: Option<&[u8]>,
     ) -> Result<Response, NetError> {
         // Transparent gzip, as OkHttp and URLSession did for API calls.
+        let deadline = std::time::Instant::now() + self.resource_timeout();
         let headers = with_accept_encoding(headers, "gzip");
         // Host transport: the decoded body arrives in chunks; the cap ends it (like `Read::take`).
         let mut head: Option<StreamHead> = None;
         let mut buffer = Vec::new();
         let capped = std::cell::Cell::new(false);
-        let exchange = self.exchange(false, true, method, url, &headers, body, None, &mut |event| {
+        let exchange = self.exchange(false, true, method, url, &headers, body, None, deadline, &mut |event| {
+            remaining_until(deadline)?;
             match event {
                 Stream::Head(stream_head) => head = Some(stream_head.clone()),
                 Stream::Chunk(chunk) => {
@@ -685,12 +732,24 @@ impl Http {
             kind: classify_io(&error),
             message: error.to_string(),
         };
+        let mut reader = response.into_reader();
         let mut buffer = Vec::new();
-        response
-            .into_reader()
-            .take(MAX_API_BODY_BYTES)
-            .read_to_end(&mut buffer)
-            .map_err(read_error)?;
+        let mut chunk = [0u8; 16 * 1024];
+        let max_bytes = MAX_API_BODY_BYTES as usize;
+        while buffer.len() < max_bytes {
+            remaining_until(deadline)?;
+            let limit = chunk.len().min(max_bytes - buffer.len());
+            let read = match reader.read(&mut chunk[..limit]) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(read_error(error)),
+            };
+            if read == 0 {
+                break;
+            }
+            remaining_until(deadline)?;
+            buffer.extend_from_slice(&chunk[..read]);
+        }
         if gzip {
             // The decoded size is capped too (gzip bomb).
             let mut decoded = Vec::new();
@@ -764,10 +823,27 @@ impl Http {
         handler: &mut dyn FnMut(Stream<'_>) -> Result<(), NetError>,
     ) -> Result<StreamHead, NetError> {
         // Bundle files are stored byte for byte (checksums, Range resume): no content coding.
+        let deadline = std::time::Instant::now() + self.resource_timeout();
         let headers = with_accept_encoding(headers, "identity");
-        let response = match self.exchange(true, use_host, "GET", url, &headers, None, body_path, handler)? {
-            Exchange::Host(head) => return Ok(head),
-            Exchange::Own(response) => response,
+        let response = {
+            let mut guarded_handler = |event: Stream<'_>| -> Result<(), NetError> {
+                remaining_until(deadline)?;
+                handler(event)
+            };
+            match self.exchange(
+                true,
+                use_host,
+                "GET",
+                url,
+                &headers,
+                None,
+                body_path,
+                deadline,
+                &mut guarded_handler,
+            )? {
+                Exchange::Host(head) => return Ok(head),
+                Exchange::Own(response) => response,
+            }
         };
         let head = StreamHead {
             status: response.status(),
@@ -778,17 +854,26 @@ impl Http {
             body_in_file: false,
             protocol: Some(OWN_PROTOCOL.into()),
         };
+        remaining_until(deadline)?;
         handler(Stream::Head(&head))?;
         let mut reader = response.into_reader();
         let mut buffer = vec![0u8; crate::crypto::checksum::IO_BUFFER_BYTES];
         loop {
-            let read = reader.read(&mut buffer).map_err(|error| NetError {
-                kind: classify_io(&error),
-                message: error.to_string(),
-            })?;
+            remaining_until(deadline)?;
+            let read = match reader.read(&mut buffer) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(NetError {
+                        kind: classify_io(&error),
+                        message: error.to_string(),
+                    })
+                }
+            };
             if read == 0 {
                 break;
             }
+            remaining_until(deadline)?;
             handler(Stream::Chunk(&buffer[..read]))?;
         }
         Ok(head)
@@ -1127,5 +1212,211 @@ mod tests {
                 .recv_timeout(Duration::from_secs(30))
                 .expect("set_timeout and agent_for deadlocked");
         }
+    }
+
+    struct AllowHttpHost;
+
+    impl Host for AllowHttpHost {
+        fn log(&self, _level: crate::host::LogLevel, _message: &str) {}
+        fn kv_get(&self, _key: &str, default: Option<&str>) -> Option<String> {
+            default.map(str::to_string)
+        }
+        fn kv_set(&self, _key: &str, _value: Option<&str>) {}
+        fn kv_keys(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn emit(&self, _event: &str, _payload: &Value) {}
+        fn hook(&self, _name: &str, _payload: &Value) -> Option<Value> {
+            None
+        }
+        fn cleartext_permitted(&self, _host: &str) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    fn loopback_http(idle: Option<Duration>, resource: Duration) -> Http {
+        let http = Http::new(
+            Arc::new(AllowHttpHost),
+            "test".into(),
+            idle.unwrap_or(Duration::from_secs(20)),
+        );
+        http.set_https_only(false);
+        http.set_system_http(false);
+        http.set_resource_timeout_for_tests(Some(resource));
+        http
+    }
+
+    fn start_loopback_server(
+        handler: impl Fn(std::net::TcpStream, &str, &Arc<std::sync::atomic::AtomicBool>) + Send + 'static,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::net::SocketAddr,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_thread.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let path = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                handler(stream, &path, &stop_thread);
+            }
+        });
+        (format!("http://{addr}"), stop, addr, handle)
+    }
+
+    fn stop_loopback_server(
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        addr: std::net::SocketAddr,
+        handle: std::thread::JoinHandle<()>,
+    ) {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn trickle_download_stops_at_overall_resource_timeout() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n");
+            let chunk = [b'a'; 1024];
+            while !stop.load(Ordering::SeqCst) {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let http = loopback_http(None, Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        let err = http
+            .download(&format!("{base_url}/b.zip"), &[], &mut |_| Ok(()))
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn trickle_send_with_idle_below_overall_stops_at_overall_resource_timeout() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n");
+            let chunk = [b'b'; 256];
+            while !stop.load(Ordering::SeqCst) {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let http = loopback_http(Some(Duration::from_millis(150)), Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        let err = http.get(&format!("{base_url}/api")).unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn trickle_api_send_stops_at_overall_resource_timeout() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n");
+            let chunk = [b'c'; 1024];
+            while !stop.load(Ordering::SeqCst) {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let http = loopback_http(None, Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        let err = http.get(&format!("{base_url}/api")).unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn overall_resource_timeout_preserves_shorter_idle_timeout() {
+        use std::sync::atomic::Ordering;
+
+        let (base_url, stop, addr, handle) = start_loopback_server(|stream, _path, stop| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(stream);
+        });
+        let http = loopback_http(Some(Duration::from_millis(150)), Duration::from_secs(5));
+        let started = std::time::Instant::now();
+        let err = http.get(&format!("{base_url}/silent")).unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn redirect_chain_stops_at_overall_resource_timeout_before_next_hop() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hop2_hits = Arc::new(AtomicUsize::new(0));
+        let hop2_hits_thread = hop2_hits.clone();
+        let (base_url, stop, addr, handle) = start_loopback_server(move |mut stream, path, _stop| {
+            if path == "/hop1" {
+                std::thread::sleep(Duration::from_millis(350));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if path == "/hop2" {
+                hop2_hits_thread.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        let http = loopback_http(Some(Duration::from_secs(5)), Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let err = http.get(&format!("{base_url}/hop1")).unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+        assert_eq!(hop2_hits.load(Ordering::SeqCst), 0);
     }
 }
