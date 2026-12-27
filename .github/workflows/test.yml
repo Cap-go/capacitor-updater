@@ -290,8 +290,8 @@ jobs:
     timeout-minutes: 5
     runs-on: macos-15
     steps:
-      # Spotlight workers stayed busy with only / disabled. Include the separate
-      # data and mounted runtime volumes before checkout on this disposable VM.
+      # Include the data volume holding the checkout and simulator devices.
+      # Scanning all mounts can stall in mdutil before CoreSimulator starts.
       - &ios_host_indexing
         name: Pause Spotlight indexing on the disposable Mac
         if: runner.environment == 'github-hosted'
@@ -300,7 +300,7 @@ jobs:
           import subprocess
 
           try:
-              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-a', '-i', 'off'], timeout=5, check=True)
+              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-i', 'off', '/', '/System/Volumes/Data'], timeout=5, check=True)
           except (OSError, subprocess.SubprocessError) as error:
               print(f'::warning::Could not pause Spotlight indexing: {error}')
           PYTHON
