@@ -350,12 +350,13 @@ impl Engine {
             .as_ref()
             .and_then(|job| job.get("request"))
             .and_then(|request| DownloadRequest::from_json(request).ok());
-        let (Some(job), Some(request)) = (job, request) else {
+        let (Some(mut job), Some(request)) = (job, request) else {
             // Cancelled (or never written): nothing to run.
             let error = CoreError::new("download_obsolete", "Scheduled download no longer exists");
             publish(id, Scheduled::Settled(Err(error.clone())));
             return failure_reply(&error);
         };
+        let had_prior_attempt = job.get("attempted").and_then(Value::as_bool).unwrap_or(false);
         if !self.plugin_state().loaded {
             // Engine created for the job alone (no plugin in this process yet).
             if let Err(error) = self.configure(job.get("settings").unwrap_or(&Value::Null)) {
@@ -418,6 +419,14 @@ impl Engine {
             );
         }
         self.register_existing_download_token(id, &request.version, &cancel);
+        if !had_prior_attempt && self.job_path(id).exists() {
+            if let Some(object) = job.as_object_mut() {
+                object.insert("attempted".into(), json!(true));
+            }
+            if let Ok(bytes) = serde_json::to_vec(&job) {
+                let _ = fsutil::write_atomically(&self.job_path(id), &bytes);
+            }
+        }
         let result = self.transfer_and_install(&request, &record, &cancel, true, start_reset_epoch);
         {
             let mut state = jobs();
@@ -457,7 +466,10 @@ impl Engine {
                 count_retry(id);
                 json!({ "result": "retry", "error": { "code": error.code, "message": error.message } })
             }
-            Err(error) => {
+            Err(mut error) => {
+                if had_prior_attempt {
+                    error.pre_request_refusal = false;
+                }
                 let reply = failure_reply(&error);
                 let settled = self.settle_download(&request, &record, Err(error));
                 self.discard_job(id);
