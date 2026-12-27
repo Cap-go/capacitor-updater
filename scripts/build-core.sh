@@ -84,7 +84,8 @@ build_android() {
   rm -rf "$out"
   (
     cd "$CORE_DIR"
-    export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--icf=safe"
+    # Android linker and target flags live in core/.cargo/config.toml so RUSTFLAGS
+    # does not shadow [target.*].rustflags (such as aes_armv8 and max-page-size).
     cargo ndk \
       "${ndk_args[@]}" \
       --platform "$ANDROID_MIN_SDK" \
