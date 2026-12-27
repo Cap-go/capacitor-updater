@@ -528,10 +528,30 @@ static bool install_next_locked(cg_engine *engine) {
     }
     bool installed = false;
     if (!staged) {
+        if (!is_builtin) {
+            bool missing = false;
+            char *failed_version = NULL;
+            cg_storage_lock *sl = cg_engine_storage_lock(engine);
+            cg_bundle_info live;
+            cg_store_get_bundle_info(engine, next.id, &live);
+            if (!cg_store_bundle_exists(engine, next.id)) {
+                missing = true;
+                failed_version = cg_strdup(cg_bundle_info_version_name(&live));
+                if (!cg_bundle_info_is_deleting(&live) && !cg_bundle_info_is_deleted(&live)) {
+                    cg_store_set_bundle_status(engine, next.id, CG_BUNDLE_ERROR);
+                }
+            }
+            cg_bundle_info_clear(&live);
+            cg_engine_storage_unlock(sl);
+            if (missing) {
+                cg_stats_send_stats(engine, "set_fail", failed_version, NULL, NULL);
+            }
+            free(failed_version);
+        }
         cg_error_log(&engine->host, "Update to bundle: %s Failed!", cg_bundle_info_version_name(&next));
     } else if (cg_ready_reload_app(engine)) {
         if (atomic_load(&engine->active_bundle_generation) != staged_active_gen) {
-            cg_info(&engine->host, "Background install superseded by a newer bundle activation");
+            cg_info(&engine->host, "Background install reload superseded by a newer bundle activation");
         } else {
             cg_info(&engine->host, "Updated to bundle: %s", cg_bundle_info_version_name(&next));
             if (is_builtin)
@@ -539,13 +559,13 @@ static bool install_next_locked(cg_engine *engine) {
             else
                 cg_store_finalize_pending_reload(engine, &next, cg_bundle_info_version_name(&current));
             cg_plugin_emit_set_event(engine, &next);
-            cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, next.id);
+            cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, next.id, previous_state.next_bundle_id);
             installed = true;
         }
     } else {
         cg_error_log(&engine->host, "Update to bundle: %s Failed!", cg_bundle_info_version_name(&next));
         bool restored = cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
-                                                        "Background install failed");
+                                                        "Background install reload failed");
         if (restored && !is_builtin && have_previous_status) {
             cg_storage_lock *sl = cg_engine_storage_lock(engine);
             cg_bundle_info live;

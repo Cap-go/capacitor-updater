@@ -470,16 +470,20 @@ static char *current_version_name(cg_engine *engine) {
     return name;
 }
 
-void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id) {
+void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id,
+                                      const char *previous_next_id) {
     cg_lock(&engine->plugin.next_bundle_lock);
-    bool unchanged = atomic_load(&engine->plugin.next_bundle_generation) == expected_gen;
+    bool gen_unchanged = atomic_load(&engine->plugin.next_bundle_generation) == expected_gen;
     cg_bundle_info queued;
-    bool matches = false;
-    if (cg_store_next_bundle(engine, &queued)) {
-        matches = strcmp(queued.id, installed_id) == 0;
-        cg_bundle_info_clear(&queued);
+    bool has_queued = cg_store_next_bundle(engine, &queued);
+    bool still_points_at_installed = has_queued && strcmp(queued.id, installed_id) == 0;
+    bool live_next_matches_previous =
+        has_queued ? (previous_next_id != NULL && *previous_next_id && strcmp(queued.id, previous_next_id) == 0)
+                   : (previous_next_id == NULL || !*previous_next_id);
+    if (has_queued) cg_bundle_info_clear(&queued);
+    if (still_points_at_installed || (gen_unchanged && live_next_matches_previous)) {
+        cg_store_set_next_bundle(engine, NULL);
     }
-    if (unchanged || matches) cg_store_set_next_bundle(engine, NULL);
     cg_unlock(&engine->plugin.next_bundle_lock);
 }
 
@@ -500,13 +504,16 @@ static bool restore_reset_state_if_active_generation_matches(cg_engine *engine, 
         .fallback_bundle_id = previous->fallback_bundle_id ? cg_strdup(previous->fallback_bundle_id) : NULL,
         .next_bundle_id = previous->next_bundle_id ? cg_strdup(previous->next_bundle_id) : NULL,
     };
-    if (atomic_load(&engine->plugin.next_bundle_generation) != expected_next_gen) {
-        cg_reset_state live;
-        cg_store_capture_reset_state(engine, &live);
+    cg_reset_state live;
+    cg_store_capture_reset_state(engine, &live);
+    bool gen_changed = atomic_load(&engine->plugin.next_bundle_generation) != expected_next_gen;
+    bool live_next_changed = live.next_bundle_id != NULL && *live.next_bundle_id &&
+                             (!previous->next_bundle_id || strcmp(previous->next_bundle_id, live.next_bundle_id) != 0);
+    if (gen_changed || live_next_changed) {
         cg_replace(&restored.next_bundle_id, live.next_bundle_id);
         live.next_bundle_id = NULL;
-        cg_reset_state_clear(&live);
     }
+    cg_reset_state_clear(&live);
     uint64_t restored_gen = cg_store_restore_reset_state_locked(engine, &restored);
     cg_reset_state_clear(&restored);
     cg_unlock(&engine->active_bundle_lock);
@@ -575,7 +582,7 @@ bool cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *b
             cg_info(&engine->host, "Direct update reload superseded by a newer bundle activation");
         } else {
             cg_store_finalize_pending_reload(engine, bundle, previous_name);
-            cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, bundle->id);
+            cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, bundle->id, previous_state.next_bundle_id);
             ok = true;
         }
     } else {
@@ -692,7 +699,7 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
                 if (cg_bundle_info_is_builtin(&next)) cg_store_finalize_reset_transition(engine, previous_name, false);
                 else cg_store_finalize_pending_reload(engine, &next, previous_name);
                 cg_plugin_emit_set_event(engine, &next);
-                cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, next.id);
+                cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, next.id, previous_state.next_bundle_id);
                 cg_preview_show_preview_notice_if_needed(engine);
                 ok = true;
             }
@@ -764,7 +771,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                 }
                 cg_store_finalize_reset_transition(engine, previous_name, internal);
                 cg_plugin_emit_set_event(engine, &pending);
-                cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, pending.id);
+                cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, pending.id, previous_state.next_bundle_id);
                 result = true;
             } else {
                 /* PR #986: do not overwrite a concurrent watchdog rollback with the pre-reload state. */

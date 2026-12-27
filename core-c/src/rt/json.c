@@ -659,6 +659,11 @@ static char *parse_string(parser *p, size_t *out_len) {
         }
         unsigned char c = (unsigned char)p->text[p->pos];
         if (c == '"') {
+            if (!cg_utf8_valid(p->text + start, p->pos - start)) {
+                cg_buf_free(&out);
+                fail(p, "invalid unicode code point");
+                return NULL;
+            }
             cg_buf_put(&out, p->text + start, p->pos - start);
             p->pos++;
             break;
@@ -671,6 +676,11 @@ static char *parse_string(parser *p, size_t *out_len) {
         if (c != '\\') {
             p->pos++;
             continue;
+        }
+        if (!cg_utf8_valid(p->text + start, p->pos - start)) {
+            cg_buf_free(&out);
+            fail(p, "invalid unicode code point");
+            return NULL;
         }
         cg_buf_put(&out, p->text + start, p->pos - start);
         p->pos++;

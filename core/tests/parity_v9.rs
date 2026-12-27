@@ -1881,3 +1881,62 @@ fn headless_update_check_clears_stale_next_when_applied_as_current() {
         "stale next bundle must be cleared after headless install applies a newer bundle"
     );
 }
+
+#[test]
+fn startup_version_floor_preserves_compatible_next_and_downloads_and_clears_rejected_next() {
+    // Case A: distinct compatible `next` bundle and unrelated downloads are preserved.
+    let t = TestEngine::new(json!({ "versionBuild": "2.0.0", "builtinMinimum": false }));
+    t.install_bundle("stale00001", "1.0.0", "success");
+    t.install_bundle("compat0001", "2.1.0", "pending");
+    assert_eq!(t.call("bundleSet", json!({ "id": "stale00001" }))["set"], true);
+    assert_eq!(t.call("bundleSetNext", json!({ "id": "compat0001" }))["set"], true);
+    let loaded = load_plugin(
+        &t,
+        json!({ "autoUpdate": false, "resetWhenUpdate": false }),
+        json!({ "versionName": "2.0.0", "versionCode": "20" }),
+    );
+    assert_eq!(loaded["isBuiltin"], true);
+    assert_eq!(t.call("bundleCurrent", json!({}))["id"], "builtin");
+    assert_eq!(t.call("bundleNext", json!({}))["id"], "compat0001");
+    assert!(
+        t.host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, m)| m.contains("Stored startup bundle is below the native version. Falling back to builtin.")),
+        "startup version floor did not run: {:?}",
+        t.host.logs.lock().unwrap()
+    );
+    assert!(
+        t.host.hooks_named("cancelAllDownloads").is_empty(),
+        "startup version floor must not cancel unrelated downloads"
+    );
+
+    // Case B: `next` pointing at the rejected startup bundle is cleared.
+    let t2 = TestEngine::new(json!({ "versionBuild": "2.0.0", "builtinMinimum": false }));
+    t2.install_bundle("stale00002", "1.0.0", "pending");
+    assert_eq!(t2.call("bundleSet", json!({ "id": "stale00002" }))["set"], true);
+    assert_eq!(t2.call("bundleSetNext", json!({ "id": "stale00002" }))["set"], true);
+    let loaded2 = load_plugin(
+        &t2,
+        json!({ "autoUpdate": false, "resetWhenUpdate": false }),
+        json!({ "versionName": "2.0.0", "versionCode": "20" }),
+    );
+    assert_eq!(loaded2["isBuiltin"], true);
+    assert!(t2.call("bundleNext", json!({})).is_null());
+    assert!(
+        t2.host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, m)| m.contains("Stored startup bundle is below the native version. Falling back to builtin.")),
+        "startup version floor did not run: {:?}",
+        t2.host.logs.lock().unwrap()
+    );
+    assert!(
+        t2.host.hooks_named("cancelAllDownloads").is_empty(),
+        "startup version floor must not cancel unrelated downloads"
+    );
+}

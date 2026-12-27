@@ -368,6 +368,12 @@ impl Host for MemoryHost {
         self.hook_replies.lock_or_recover().get(name).cloned()
     }
 
+    fn cancel_all_downloads(&self) {
+        self.hooks
+            .lock_or_recover()
+            .push(("cancelAllDownloads".to_string(), serde_json::json!({})));
+    }
+
     fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
         self.certificate_requests.lock_or_recover().push((
             chain.iter().map(|cert| cert.to_vec()).collect(),

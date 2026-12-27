@@ -2506,6 +2506,43 @@ static bool test_18_json_embedded_nul_object_keys(void) {
     return true;
 }
 
+static bool test_19_json_rejects_invalid_utf8(void) {
+    static const struct {
+        const char *label;
+        const char *bytes;
+        size_t len;
+    } BAD[] = {
+        {"invalid byte in value", "{\"version\":\"\xff\"}", 15},
+        {"invalid byte in key", "{\"\xff\":\"1\"}", 9},
+        {"lone UTF-8 surrogate", "{\"version\":\"\xed\xa0\x80\"}", 17},
+        {"overlong UTF-8", "{\"version\":\"\xc0\xaf\"}", 16},
+        {"truncated 2-byte UTF-8", "{\"version\":\"\xc2\"}", 15},
+        {"invalid UTF-8 before escape", "{\"version\":\"\xff\\n\"}", 17},
+    };
+    for (size_t i = 0; i < sizeof BAD / sizeof BAD[0]; i++) {
+        char *err = NULL;
+        cj *parsed = cj_parsen(BAD[i].bytes, BAD[i].len, &err);
+        bool rejected = parsed == NULL && err && strstr(err, "invalid unicode code point") != NULL;
+        cj_free(parsed);
+        free(err);
+        CHECK(rejected, "cj_parsen must reject %s", BAD[i].label);
+    }
+
+    static const char VALID[] = "{\"caf\xc3\xa9\":\"\xf0\x9f\x9a\x80\",\"msg\":\"caf\xc3\xa9\"}";
+    char *err = NULL;
+    cj *ok = cj_parsen(VALID, sizeof VALID - 1, &err);
+    free(err);
+    CHECK(cj_is_obj(ok), "valid multibyte UTF-8 JSON parsed");
+    CHECK(streq(cj_get_str(ok, "caf\xc3\xa9"), "\xf0\x9f\x9a\x80"), "valid multibyte key/value preserved");
+    CHECK(streq(cj_get_str(ok, "msg"), "caf\xc3\xa9"), "valid multibyte string value preserved");
+    char *printed = cj_print(ok);
+    bool rt_ok = streq(printed, VALID);
+    free(printed);
+    cj_free(ok);
+    CHECK(rt_ok, "valid multibyte UTF-8 round-trips through cj_print");
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -2540,6 +2577,7 @@ int main(int argc, char **argv) {
         {"16_locale_independent_json_and_timeout_clamping", test_16_locale_independent_json_and_timeout_clamping},
         {"17_http_1xx_early_hints", test_17_http_1xx_early_hints},
         {"18_json_embedded_nul_object_keys", test_18_json_embedded_nul_object_keys},
+        {"19_json_rejects_invalid_utf8", test_19_json_rejects_invalid_utf8},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

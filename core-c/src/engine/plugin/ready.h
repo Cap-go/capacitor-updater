@@ -41,7 +41,8 @@ void cg_ready_restore_live_bundle(cg_engine *engine);
 bool cg_ready_reload_app(cg_engine *engine);
 bool cg_ready_reload_without_waiting(cg_engine *engine);
 bool cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *bundle);
-void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id);
+void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id,
+                                      const char *previous_next_id);
 bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *previous, uint64_t expected_next_gen,
                                      uint64_t expected_active_gen, const char *context);
 /* Result<BundleInfo, Rejection>: true with *out initialized, false with *rejection set. */
