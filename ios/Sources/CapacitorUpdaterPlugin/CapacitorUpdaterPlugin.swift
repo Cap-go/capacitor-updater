@@ -131,6 +131,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     var kvoIsLoadingObservation: NSKeyValueObservation?
     let readyStateLock = NSLock()
     var awaitingReloadCommit = false
+    var pendingReloadNavigation: AnyObject?
+    var acceptNextCommitAfterTermination = false
+    var readyNavigationTracked = false
     var reloadStartedAtWallMs: Double = 0
     var reloadStartedAtMonoMs: Double = 0
     var stalePageTokens = Set<String>()

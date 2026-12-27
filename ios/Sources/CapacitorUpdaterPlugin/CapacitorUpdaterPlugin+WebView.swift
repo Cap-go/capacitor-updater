@@ -113,41 +113,53 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
-    func installNavigationTrackingIfNeeded(webView: WKWebView?) {
-        guard let webView else { return }
+    enum NavigationTrackingMode {
+        case none
+        case delegate
+        case kvo
+    }
+
+    func installNavigationTrackingIfNeeded(webView: WKWebView?) -> NavigationTrackingMode {
+        guard let webView else { return .none }
         if let proxy = navigationCommitProxy, webView.navigationDelegate === proxy {
             invalidateNavigationKvoObservers()
-            return
+            return .delegate
         }
-        if let handler = webView.navigationDelegate as? WebViewDelegationHandler {
+        if let handler = webView.navigationDelegate as? WebViewDelegationHandler,
+           type(of: handler) == WebViewDelegationHandler.self {
             invalidateNavigationKvoObservers()
             let proxy = CapgoNavigationCommitProxy(
                 target: handler,
-                onDidCommit: { [weak self] _ in
-                    self?.markNavigationCommitted()
+                onDidCommit: { [weak self] navigation in
+                    self?.markNavigationCommitted(navigation)
                 },
-                onDidFail: { [weak self] _ in
-                    self?.markNavigationFailed()
+                onDidFail: { [weak self] navigation in
+                    self?.markNavigationFailed(navigation)
                 },
                 onDidTerminate: { [weak self] in
                     guard let self else { return }
+                    self.markWebContentProcessDidTerminate()
                     self.webViewStatsReporter?.reportWebViewContentProcessTerminated(using: self)
                 }
             )
             navigationCommitProxy = proxy
             webView.navigationDelegate = proxy
-            return
+            return .delegate
         }
         if observedWebView !== webView || kvoIsLoadingObservation == nil {
             invalidateNavigationKvoObservers()
             observedWebView = webView
             kvoIsLoadingObservation = webView.observe(\.isLoading, options: [.old, .new]) { [weak self] view, change in
                 guard let self else { return }
-                if change.oldValue == true && change.newValue == false && !view.isLoading {
-                    self.markNavigationCommitted()
+                if change.oldValue == true,
+                   change.newValue == false,
+                   !view.isLoading,
+                   view.estimatedProgress >= 1.0 {
+                    self.markKvoNavigationCommitted()
                 }
             }
         }
+        return .kvo
     }
 
     func invalidateNavigationKvoObservers() {
@@ -156,23 +168,64 @@ extension CapacitorUpdaterPlugin {
         observedWebView = nil
     }
 
-    func markReloadStarted() {
+    func markReloadStarted(trackingMode: NavigationTrackingMode = .delegate) {
         readyStateLock.lock()
-        awaitingReloadCommit = true
+        awaitingReloadCommit = (trackingMode != .none)
+        readyNavigationTracked = (trackingMode == .delegate)
+        pendingReloadNavigation = nil
+        acceptNextCommitAfterTermination = false
         reloadStartedAtWallMs = Date().timeIntervalSince1970 * 1000.0
         reloadStartedAtMonoMs = ProcessInfo.processInfo.systemUptime * 1000.0
         readyStateLock.unlock()
     }
 
-    private func markNavigationCommitted() {
+    func recordPendingReloadNavigation(_ navigation: AnyObject?) {
         readyStateLock.lock()
-        awaitingReloadCommit = false
+        pendingReloadNavigation = navigation
         readyStateLock.unlock()
     }
 
-    private func markNavigationFailed() {
+    func markWebContentProcessDidTerminate() {
         readyStateLock.lock()
-        awaitingReloadCommit = false
+        if awaitingReloadCommit && readyNavigationTracked {
+            pendingReloadNavigation = nil
+            acceptNextCommitAfterTermination = true
+        }
+        readyStateLock.unlock()
+    }
+
+    func markNavigationCommitted(_ navigation: AnyObject?) {
+        readyStateLock.lock()
+        if awaitingReloadCommit && readyNavigationTracked {
+            if acceptNextCommitAfterTermination {
+                acceptNextCommitAfterTermination = false
+                pendingReloadNavigation = nil
+                awaitingReloadCommit = false
+            } else if let expectedNav = pendingReloadNavigation,
+                      let navigation,
+                      navigation === expectedNav {
+                pendingReloadNavigation = nil
+                awaitingReloadCommit = false
+            }
+        }
+        readyStateLock.unlock()
+    }
+
+    func markKvoNavigationCommitted() {
+        readyStateLock.lock()
+        if awaitingReloadCommit && !readyNavigationTracked {
+            awaitingReloadCommit = false
+        }
+        readyStateLock.unlock()
+    }
+
+    func markNavigationFailed(_ navigation: AnyObject?) {
+        readyStateLock.lock()
+        if let expectedNav = pendingReloadNavigation,
+           let navigation,
+           navigation === expectedNav {
+            pendingReloadNavigation = nil
+        }
         readyStateLock.unlock()
     }
 
@@ -225,6 +278,11 @@ extension CapacitorUpdaterPlugin {
         return true
     }
 
+    private func reloadServerBasePathAtomically(path: String, capBridge: CAPBridgeProtocol) -> WKNavigation? {
+        capBridge.setServerBasePath(path)
+        return capBridge.webView?.load(URLRequest(url: capBridge.config.serverURL))
+    }
+
     /// `applyBundle` hook: starts navigation tracking and points the WebView at the bundle.
     func applyBundle(_ payload: [String: Any]) -> [String: Any] {
         guard let viewController = self.bridge?.viewController as? CAPBridgeViewController else {
@@ -235,9 +293,10 @@ extension CapacitorUpdaterPlugin {
             logger.error("Cannot get capBridge")
             return ["ok": false]
         }
-        installNavigationTrackingIfNeeded(webView: viewController.webView)
-        markReloadStarted()
+        let trackingMode = installNavigationTrackingIfNeeded(webView: viewController.webView)
+        markReloadStarted(trackingMode: trackingMode)
         let dest = bundleFolder(path: payload["path"] as? String ?? "", isBuiltin: payload["isBuiltin"] as? Bool ?? false)
+        let pendingNavigation: WKNavigation?
         if keepUrlPathAfterReload {
             if let currentURL = viewController.webView?.url {
                 capBridge.setServerBasePath(dest.path)
@@ -246,18 +305,19 @@ extension CapacitorUpdaterPlugin {
                 urlComponents?.query = currentURL.query
                 urlComponents?.fragment = currentURL.fragment
                 if let finalUrl = urlComponents?.url {
-                    _ = viewController.webView?.load(URLRequest(url: finalUrl))
+                    pendingNavigation = viewController.webView?.load(URLRequest(url: finalUrl))
                 } else {
                     logger.error("Unable to build final URL when keeping path after reload; falling back to base path")
-                    viewController.setServerBasePath(path: dest.path)
+                    pendingNavigation = reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
                 }
             } else {
                 logger.error("vc.webView?.url is null? Falling back to base path reload.")
-                viewController.setServerBasePath(path: dest.path)
+                pendingNavigation = reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
             }
         } else {
-            viewController.setServerBasePath(path: dest.path)
+            pendingNavigation = reloadServerBasePathAtomically(path: dest.path, capBridge: capBridge)
         }
+        recordPendingReloadNavigation(pendingNavigation)
         return ["ok": true, "guard": false]
     }
 

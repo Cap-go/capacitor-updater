@@ -353,3 +353,65 @@ class EngineMethodLanesTests: XCTestCase {
         XCTAssertEqual(confirmed["status"] as? String, "success")
     }
 }
+
+extension EngineMethodLanesTests {
+    private func bareReadyCall(id: String) throws -> CAPPluginCall {
+        try XCTUnwrap(
+            CAPPluginCall(
+                callbackId: id,
+                methodName: "notifyAppReady",
+                options: [:],
+                success: { _, _ in },
+                error: { _ in }
+            )
+        )
+    }
+
+    func testFailedReplacementNavigationKeepsReadinessBlocked() throws {
+        let nav1 = NSObject()
+        let call = try bareReadyCall(id: "failed-nav")
+        plugin.markReloadStarted(trackingMode: .delegate)
+        plugin.recordPendingReloadNavigation(nav1)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.markNavigationFailed(nav1)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+    }
+
+    func testStaleNavigationFailureOrCommitDoesNotUnblockNewerReload() throws {
+        let nav1 = NSObject()
+        let nav2 = NSObject()
+        let call = try bareReadyCall(id: "stale-nav")
+
+        plugin.markReloadStarted(trackingMode: .delegate)
+        plugin.recordPendingReloadNavigation(nav1)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.markReloadStarted(trackingMode: .delegate)
+        plugin.recordPendingReloadNavigation(nav2)
+        plugin.markNavigationFailed(nav1)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.markNavigationCommitted(nav1)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.markNavigationCommitted(nav2)
+        XCTAssertTrue(plugin.acceptsHostReadyCall(call))
+    }
+
+    func testWebContentProcessTerminationAllowsRecoveryCommitToUnblock() throws {
+        let nav1 = NSObject()
+        let recoveryNav = NSObject()
+        let call = try bareReadyCall(id: "terminated-nav")
+
+        plugin.markReloadStarted(trackingMode: .delegate)
+        plugin.recordPendingReloadNavigation(nav1)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.markWebContentProcessDidTerminate()
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.markNavigationCommitted(recoveryNav)
+        XCTAssertTrue(plugin.acceptsHostReadyCall(call))
+    }
+}
