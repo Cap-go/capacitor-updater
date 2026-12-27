@@ -10464,6 +10464,12 @@ fn android_pre_request_low_disk_space_emits_stats_refunds_retries_and_recovers()
         fg_list[0]["id"], "errfg00001",
         "unexpected foreground bundle left behind: {fg_bundles}"
     );
+    let fg_retry_key = format!("capgo_incomplete_retry_count_{fg_version}");
+    assert_eq!(
+        p.t.kv(&fg_retry_key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+        0,
+        "foreground pre-request disk-space refusals must refund retries"
+    );
     let fg_stats = p.stats_actions();
     assert!(
         fg_stats
@@ -10503,28 +10509,28 @@ fn android_pre_request_low_disk_space_emits_stats_refunds_retries_and_recovers()
     let hl_t = TestEngine::new(json!({ "platform": "android", "builtinServerPath": "public" }));
     let hl_backend = Backend::start();
     hl_backend.offer(hl_version, web_bundle("android-hl-disk-space"));
-    hl_t.call(
-        "bundleSave",
-        json!({
-            "id": "errhl00001",
-            "bundle": {
-                "id": "errhl00001",
-                "version": hl_version,
-                "downloaded": "2024-01-01T00:00:00.000Z",
-                "checksum": "abc",
-                "status": "error",
-            }
-        }),
-    );
     hl_t.engine.set_free_space_override_for_tests(Some(100));
-
     let hl_config = json!({
         "autoUpdate": "atBackground",
         "httpsOnly": false,
         "updateUrl": format!("{}/updates", hl_backend.server.url),
         "statsUrl": format!("{}/stats", hl_backend.server.url),
     });
+    let hl_retry_key = format!("capgo_incomplete_retry_count_{hl_version}");
     for attempt in 1..=5 {
+        hl_t.call(
+            "bundleSave",
+            json!({
+                "id": format!("errhl0000{attempt}"),
+                "bundle": {
+                    "id": format!("errhl0000{attempt}"),
+                    "version": hl_version,
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "error",
+                }
+            }),
+        );
         let res = hl_t.call(
             "headlessUpdateCheck",
             json!({
@@ -10534,17 +10540,21 @@ fn android_pre_request_low_disk_space_emits_stats_refunds_retries_and_recovers()
         );
         assert_eq!(res["status"], "failed", "attempt {attempt}: {res}");
         assert_eq!(res["error"], "insufficient_disk_space", "attempt {attempt}: {res}");
+        assert_eq!(
+            hl_t.kv(&hl_retry_key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+            0,
+            "attempt {attempt}: headless pre-request disk-space refusal must refund retry"
+        );
+        let hl_bundles = hl_t.call("bundleList", json!({ "raw": true }));
+        assert!(
+            hl_bundles
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|bundle| bundle["status"] != "error"),
+            "attempt {attempt}: unexpected headless error bundle left behind: {hl_bundles}"
+        );
     }
-
-    let hl_bundles = hl_t.call("bundleList", json!({ "raw": true }));
-    assert!(
-        hl_bundles
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|bundle| bundle["status"] != "error"),
-        "unexpected headless error bundle left behind: {hl_bundles}"
-    );
     let hl_stats_deadline = Instant::now() + Duration::from_secs(5);
     while hl_t.engine.pending_stats_count() > 0 && Instant::now() < hl_stats_deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -10573,6 +10583,326 @@ fn android_pre_request_low_disk_space_emits_stats_refunds_retries_and_recovers()
     );
     assert_eq!(ok["status"], "updated", "{ok}");
     assert_eq!(ok["version"], hl_version, "{ok}");
+}
+
+#[test]
+fn android_post_request_content_length_disk_space_keeps_retry_charge_and_hits_limit() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let version = "2.0.0-android-post-req-disk-space";
+    let bundle = web_bundle("android-post-req-disk-space");
+    let checksum = sha256(&bundle);
+    let zip_requests = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let server_thread = {
+        let zip_requests = zip_requests.clone();
+        let stop = stop.clone();
+        let base_url = base_url.clone();
+        let checksum = checksum.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(header_end) = header_end else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or_default()
+                    .to_string();
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() - header_end < content_len {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if path.starts_with("/updates") {
+                    let json_body = serde_json::to_vec(&json!({
+                        "version": version,
+                        "url": format!("{base_url}/b.zip"),
+                        "checksum": checksum,
+                    }))
+                    .unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        json_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&json_body);
+                } else if path.starts_with("/stats") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                } else if path.starts_with("/b.zip") {
+                    zip_requests.fetch_add(1, Ordering::SeqCst);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500000000\r\nConnection: close\r\n\r\n");
+                } else {
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        })
+    };
+
+    let t = TestEngine::new(json!({ "platform": "android", "builtinServerPath": "public" }));
+    // Above MIN_FREE_BYTES * 2 (100 MiB) so pre-request check passes, below 500 MB * 2 so
+    // transfer_zip refuses after reading Content-Length headers.
+    t.engine.set_free_space_override_for_tests(Some(200 * 1024 * 1024));
+    let retry_key = format!("capgo_incomplete_retry_count_{version}");
+    let config = json!({
+        "autoUpdate": "atBackground",
+        "httpsOnly": false,
+        "updateUrl": format!("{base_url}/updates"),
+        "statsUrl": format!("{base_url}/stats"),
+    });
+
+    for attempt in 1..=4usize {
+        let res = t.call(
+            "headlessUpdateCheck",
+            json!({
+                "config": config,
+                "applyCurrent": false,
+            }),
+        );
+        assert_eq!(res["status"], "failed", "attempt {attempt}: {res}");
+        assert_eq!(res["error"], "insufficient_disk_space", "attempt {attempt}: {res}");
+        assert_eq!(
+            zip_requests.load(Ordering::SeqCst),
+            attempt,
+            "attempt {attempt}: expected HTTP request to /b.zip"
+        );
+        let bundles = t.call("bundleList", json!({ "raw": true }));
+        assert!(
+            bundles
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|bundle| bundle["version"] == version && bundle["status"] == "error"),
+            "attempt {attempt}: expected error bundle record for {version}: {bundles}"
+        );
+        assert_eq!(
+            t.kv(&retry_key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+            (attempt - 1) as i64,
+            "attempt {attempt}: expected retry count to remain charged"
+        );
+    }
+
+    let blocked = t.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": config,
+            "applyCurrent": false,
+        }),
+    );
+    assert_eq!(blocked["status"], "failed", "{blocked}");
+    assert_eq!(blocked["error"], "retry_limit_reached", "{blocked}");
+    assert_eq!(
+        zip_requests.load(Ordering::SeqCst),
+        4,
+        "retry-limited check must not send a 5th request"
+    );
+    assert_eq!(t.kv(&retry_key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0), 3);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(addr);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn android_scheduled_retry_then_low_disk_space_clears_pre_request_refusal_and_hits_limit() {
+    let version = "2.0.0-android-sched-disk-space";
+    let bundle = web_bundle("android-sched-disk-space");
+    let checksum = sha256(&bundle);
+    let server_url_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let server = {
+        let server_url_slot = server_url_slot.clone();
+        let checksum = checksum.clone();
+        FakeServer::start(move |request| {
+            let path = request.url.split('?').next().unwrap_or_default().to_string();
+            match path.as_str() {
+                "/updates" => FakeServer::json(
+                    200,
+                    json!({
+                        "version": version,
+                        "url": format!("{}/b.zip", server_url_slot.lock().unwrap()),
+                        "checksum": checksum,
+                    }),
+                ),
+                "/b.zip" => (503, vec![], vec![]),
+                "/stats" => FakeServer::json(200, json!({})),
+                _ => (404, vec![], vec![]),
+            }
+        })
+    };
+    *server_url_slot.lock().unwrap() = server.url.clone();
+
+    let t = TestEngine::new(json!({ "platform": "android", "builtinServerPath": "public" }));
+    t.host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    t.host.reply_to_hook("scheduleDownload", json!({ "scheduled": true }));
+    t.call(
+        "pluginLoad",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": format!("{}/stats", server.url),
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": t.root().join("nobackup").to_string_lossy(),
+                "pendingBundleMinAppReadyTimeoutMs": 0,
+            },
+        }),
+    );
+    t.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t.engine.wait_for_cleanup_for_tests();
+
+    let retry_key = format!("capgo_incomplete_retry_count_{version}");
+    for cycle in 1..=4usize {
+        t.engine.set_free_space_override_for_tests(None);
+        let queue_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = t.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }))["resolve"]
+                ["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if status == "queued" {
+                break;
+            }
+            assert_eq!(status, "already_running", "cycle {cycle}: unexpected status {status}");
+            assert!(
+                Instant::now() < queue_deadline,
+                "cycle {cycle}: previous update cycle did not clear"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let hook_deadline = Instant::now() + Duration::from_secs(8);
+        let job_id = loop {
+            let hooks = t.host.hooks_named("scheduleDownload");
+            if hooks.len() >= cycle {
+                break hooks[cycle - 1]["id"].as_str().unwrap().to_string();
+            }
+            assert!(
+                Instant::now() < hook_deadline,
+                "cycle {cycle}: no scheduleDownload hook"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let run1 = t.call("runScheduledDownload", json!({ "id": job_id }));
+        assert_eq!(run1["result"], "retry", "cycle {cycle}: {run1}");
+        let job_path = t.root().join("capgo_download_jobs").join(format!("{job_id}.json"));
+        let job_json: Value = serde_json::from_slice(&std::fs::read(&job_path).unwrap()).unwrap();
+        assert_eq!(
+            job_json["attempted"], true,
+            "cycle {cycle}: expected attempted=true persisted in {job_json}"
+        );
+
+        t.engine.set_free_space_override_for_tests(Some(100));
+        let run2 = t.call("runScheduledDownload", json!({ "id": job_id }));
+        assert_eq!(run2["result"], "failure", "cycle {cycle}: {run2}");
+        assert_eq!(
+            run2["error"]["code"], "insufficient_disk_space",
+            "cycle {cycle}: {run2}"
+        );
+
+        let event_deadline = Instant::now() + Duration::from_secs(8);
+        while t.host.events_named("downloadFailed").len() < cycle {
+            assert!(
+                Instant::now() < event_deadline,
+                "cycle {cycle}: timed out waiting for downloadFailed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let bundles = t.call("bundleList", json!({ "raw": true }));
+        assert!(
+            bundles
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|bundle| bundle["id"] == job_id && bundle["status"] == "error"),
+            "cycle {cycle}: expected job {job_id} marked error: {bundles}"
+        );
+        assert_eq!(
+            t.kv(&retry_key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0),
+            (cycle - 1) as i64,
+            "cycle {cycle}: expected retry count to remain charged"
+        );
+    }
+
+    t.engine.set_free_space_override_for_tests(None);
+    let queue_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = t.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }))["resolve"]["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if status == "queued" {
+            break;
+        }
+        assert_eq!(status, "already_running", "cycle 5: unexpected status {status}");
+        assert!(
+            Instant::now() < queue_deadline,
+            "cycle 5: previous update cycle did not clear"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let event_deadline = Instant::now() + Duration::from_secs(8);
+    while t.host.events_named("downloadFailed").len() < 5 {
+        assert!(
+            Instant::now() < event_deadline,
+            "cycle 5: timed out waiting for downloadFailed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        t.host.hooks_named("scheduleDownload").len(),
+        4,
+        "retry-limited cycle must not schedule a 5th job"
+    );
+    assert_eq!(t.kv(&retry_key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0), 3);
 }
 
 #[test]
