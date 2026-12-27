@@ -27,7 +27,8 @@ WALLPAPER_EXTENSIONS = frozenset((
 ))
 # Nice alone left Health and asset work competing with preference reads.
 BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
-    "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
+    # iOS 18.5 can still start searchd despite the boot exclusion.
+    "searchd", "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     # Calendar, wallpaper and watch assets can load before bootstatus returns.
@@ -514,7 +515,10 @@ def wait_for_boot(device):
     # First-boot services compete with SpringBoard well before bootstatus
     # returns. Scan while the same child runs under the outer boot deadline.
     hosted = os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted"
-    with subprocess.Popen([*XCRUN_SIMCTL, "bootstatus", device], stdout=subprocess.DEVNULL) as child:
+    # Preserve migration and service progress in the hosted bootstrap log
+    # even when the supervisor expires before readiness sampling starts.
+    output = None if hosted else subprocess.DEVNULL
+    with subprocess.Popen([*XCRUN_SIMCTL, "bootstatus", device], stdout=output) as child:
         while True:
             try:
                 return child.wait(timeout=5 * MAX_LATENCY if hosted else None)
