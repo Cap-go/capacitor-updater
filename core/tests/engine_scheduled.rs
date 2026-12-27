@@ -572,3 +572,159 @@ fn hosts_that_do_not_schedule_download_in_process() {
         .read_dir()
         .is_ok_and(|mut dir| dir.next().is_some()));
 }
+
+#[test]
+fn schedule_download_emits_replace_false() {
+    let bundle = web_bundle("replace-false");
+    let served = bundle.clone();
+    let server = FakeServer::start(move |_| (200, vec![], served.clone()));
+    let t = TestEngine::new(json!({}));
+    scheduling(&t);
+    let caller = download_async(
+        &t.engine,
+        json!({ "url": format!("{}/b.zip", server.url), "version": "2.0.0", "checksum": sha256(&bundle) }),
+    );
+    let id = scheduled_job(&t.host, 1);
+    let hook = &t.host.hooks_named("scheduleDownload")[0];
+    assert_eq!(hook["id"], id.as_str());
+    assert_eq!(hook["replace"], false, "{hook}");
+    assert_eq!(run_job(&t.engine, &id)["result"], "success");
+    caller.join().unwrap().unwrap();
+}
+
+#[test]
+fn adopt_scheduled_download_sets_replace_only_when_not_running_here() {
+    let bundle = web_bundle("adopt-replace");
+    let checksum = sha256(&bundle);
+    let served = bundle.clone();
+    let served_checksum = checksum.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": "http://placeholder/b.zip",
+                "checksum": served_checksum,
+            }),
+        ),
+        "/b.zip" => (200, vec![], served.clone()),
+        _ => (404, vec![], vec![]),
+    });
+
+    // Helper: create a fresh engine with plugin loaded sharing storage & host.
+    let load_on_new_engine = |host: Arc<MemoryHost>, root: &std::path::Path, update_url: &str| {
+        let engine = Engine::new(
+            host,
+            &json!({
+                "platform": "android",
+                "appId": "app.capgo.test",
+                "pluginVersion": "9.0.0",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "14",
+                "deviceId": "device-1",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "autoUpdate": "atBackground",
+                        "httpsOnly": false,
+                        "updateUrl": update_url,
+                        "statsUrl": "",
+                        "appReadyTimeout": 1000,
+                    },
+                    "native": {
+                        "versionName": "1.0.0",
+                        "versionCode": "10",
+                        "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    },
+                }),
+            )
+            .unwrap();
+        engine.wait_for_cleanup_for_tests();
+        engine
+    };
+
+    // Case 1: orphaned job NOT running in-process -> adopt emits "replace": true.
+    let t1 = TestEngine::new(json!({ "statsUrl": "" }));
+    scheduling(&t1);
+    let caller1 = download_async(
+        &t1.engine,
+        json!({ "url": format!("{}/b.zip", server.url), "version": "2.0.0", "checksum": checksum }),
+    );
+    let id1 = scheduled_job(&t1.host, 1);
+    assert_eq!(t1.host.hooks_named("scheduleDownload")[0]["replace"], false);
+    t1.call("detachScheduledDownloads", json!({}));
+    assert_eq!(caller1.join().unwrap().unwrap_err().code, "download_detached");
+
+    let cold1 = load_on_new_engine(t1.host.clone(), t1.root(), &format!("{}/updates", server.url));
+    cold1
+        .call("pluginMethod", &json!({ "name": "triggerUpdateCheck", "args": {} }))
+        .unwrap();
+    let adopted_id1 = scheduled_job(&t1.host, 2);
+    assert_eq!(adopted_id1, id1);
+    let hook1 = &t1.host.hooks_named("scheduleDownload")[1];
+    assert_eq!(hook1["replace"], true, "{hook1}");
+    assert_eq!(run_job(&cold1, &id1)["result"], "success");
+
+    // Case 2: job IS actively running in-process -> adopt emits "replace": false.
+    let (started_tx2, started_rx2) = std::sync::mpsc::channel();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel::<()>();
+    let release_rx2 = Arc::new(Mutex::new(Some(release_rx2)));
+    let started_tx2 = Arc::new(Mutex::new(Some(started_tx2)));
+    let served2 = bundle.clone();
+    let checksum2 = checksum.clone();
+    let server2 = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": "http://placeholder/b.zip",
+                "checksum": checksum2,
+            }),
+        ),
+        "/b.zip" => {
+            if let Some(tx) = started_tx2.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx2.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            (200, vec![], served2.clone())
+        }
+        _ => (404, vec![], vec![]),
+    });
+    let t2 = TestEngine::new(json!({ "statsUrl": "" }));
+    scheduling(&t2);
+    let caller2 = download_async(
+        &t2.engine,
+        json!({ "url": format!("{}/b.zip", server2.url), "version": "2.0.0", "checksum": checksum }),
+    );
+    let id2 = scheduled_job(&t2.host, 1);
+    t2.call("detachScheduledDownloads", json!({}));
+    assert_eq!(caller2.join().unwrap().unwrap_err().code, "download_detached");
+
+    let worker_engine = t2.engine.clone();
+    let worker_id = id2.clone();
+    let worker = std::thread::spawn(move || run_job(&worker_engine, &worker_id));
+    started_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let cold2 = load_on_new_engine(t2.host.clone(), t2.root(), &format!("{}/updates", server2.url));
+    cold2
+        .call("pluginMethod", &json!({ "name": "triggerUpdateCheck", "args": {} }))
+        .unwrap();
+    let adopted_id2 = scheduled_job(&t2.host, 2);
+    assert_eq!(adopted_id2, id2);
+    let hook2 = &t2.host.hooks_named("scheduleDownload")[1];
+    assert_eq!(hook2["replace"], false, "{hook2}");
+
+    let _ = release_tx2.send(());
+    assert_eq!(worker.join().unwrap()["result"], "success");
+}

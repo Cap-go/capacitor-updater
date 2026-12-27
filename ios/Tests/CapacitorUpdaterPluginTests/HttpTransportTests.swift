@@ -10,9 +10,10 @@ final class HttpTransportTests: XCTestCase {
     private var server: LocalHttpServer!
     /// Fresh bytes per run: the engine's delta cache would serve a file it saw before.
     private let unique = Data((0..<100_000).map { _ in UInt8.random(in: 0...255) })
+    private lazy var bundleZip = Self.storedZip(name: "index.html", data: unique)
 
     override func setUpWithError() throws {
-        let unique = unique
+        let bundleZip = bundleZip
         server = try LocalHttpServer { request, connection in
             switch request.path {
             case "/hello":
@@ -22,8 +23,8 @@ final class HttpTransportTests: XCTestCase {
             case "/file":
                 let body = Data(repeating: 0x61, count: 100_000)
                 connection.respond("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\n\r\n", body: body)
-            case "/unique":
-                connection.respond("HTTP/1.1 200 OK\r\nContent-Length: \(unique.count)\r\n\r\n", body: unique)
+            case "/bundle.zip":
+                connection.respond("HTTP/1.1 200 OK\r\nContent-Length: \(bundleZip.count)\r\n\r\n", body: bundleZip)
             case "/big":
                 let body = Data(repeating: 0x62, count: 20 * 1024 * 1024)
                 connection.respond("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\n\r\n", body: body)
@@ -122,27 +123,97 @@ final class HttpTransportTests: XCTestCase {
         XCTAssertEqual(invalid.reply["error"] as? String, "invalid_url")
     }
 
-    /// The engine sends a manifest file through the transport into its partial file.
+    /// The engine sends single-stream ZIP downloads through the transport (URLSession).
     func testEngineDownloadsGoThroughTheTransport() throws {
-        let content = unique
+        let content = bundleZip
         var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
         content.withUnsafeBytes { _ = CC_SHA256($0.baseAddress, CC_LONG(content.count), &digest) }
         let hash = digest.map { String(format: "%02x", $0) }.joined()
         let updater = StatsRecordingCapgoUpdater()
         defer { updater.shutdown() }
+        try updater.engineCall("configure", ["httpsOnly": false])
         let version = "transport-\(UUID().uuidString.prefix(8))"
-        let installed = try updater.downloadManifest(
-            manifest: [ManifestEntry(file_name: "a.bin", file_hash: hash, download_url: url("/unique"))],
-            version: version,
-            sessionKey: ""
-        )
+        let bundleURL = try XCTUnwrap(URL(string: url("/bundle.zip")))
+        let installed = try updater.download(url: bundleURL, version: version, sessionKey: "", checksum: hash)
         let id = try XCTUnwrap(installed["id"] as? String)
         defer { updater.deleteBundle(id: id) }
         XCTAssertEqual(installed["status"] as? String, "pending")
-        XCTAssertEqual(server.requests.map(\.path), ["/unique"])
+        XCTAssertEqual(server.requests.map(\.path), ["/bundle.zip"])
         XCTAssertEqual(server.requests.first?.header("accept-encoding"), "identity")
         // URLSession adds Accept-Language; the engine's own client never does.
         XCTAssertNotNil(server.requests.first?.header("accept-language"), "\(server.requests.first?.headers ?? [:])")
+    }
+
+    private static func storedZip(name: String, data: Data) -> Data {
+        func appendLE16(_ target: inout Data, _ value: UInt16) {
+            target.append(UInt8(value & 0xff))
+            target.append(UInt8((value >> 8) & 0xff))
+        }
+        func appendLE32(_ target: inout Data, _ value: UInt32) {
+            target.append(UInt8(value & 0xff))
+            target.append(UInt8((value >> 8) & 0xff))
+            target.append(UInt8((value >> 16) & 0xff))
+            target.append(UInt8((value >> 24) & 0xff))
+        }
+        func crc32(_ bytes: Data) -> UInt32 {
+            var crc: UInt32 = 0xffff_ffff
+            for byte in bytes {
+                crc ^= UInt32(byte)
+                for _ in 0..<8 {
+                    crc = (crc & 1) == 1 ? (0xedb8_8320 ^ (crc >> 1)) : (crc >> 1)
+                }
+            }
+            return crc ^ 0xffff_ffff
+        }
+        let nameBytes = Data(name.utf8)
+        let crc = crc32(data)
+        let size = UInt32(data.count)
+        var out = Data()
+        appendLE32(&out, 0x0403_4b50)
+        appendLE16(&out, 20)
+        appendLE16(&out, 0x0800)
+        appendLE16(&out, 0)
+        appendLE16(&out, 0)
+        appendLE16(&out, 0)
+        appendLE32(&out, crc)
+        appendLE32(&out, size)
+        appendLE32(&out, size)
+        appendLE16(&out, UInt16(nameBytes.count))
+        appendLE16(&out, 0)
+        out.append(nameBytes)
+        out.append(data)
+
+        let centralOffset = UInt32(out.count)
+        var central = Data()
+        appendLE32(&central, 0x0201_4b50)
+        appendLE16(&central, 0x031e)
+        appendLE16(&central, 20)
+        appendLE16(&central, 0x0800)
+        appendLE16(&central, 0)
+        appendLE16(&central, 0)
+        appendLE16(&central, 0)
+        appendLE32(&central, crc)
+        appendLE32(&central, size)
+        appendLE32(&central, size)
+        appendLE16(&central, UInt16(nameBytes.count))
+        appendLE16(&central, 0)
+        appendLE16(&central, 0)
+        appendLE16(&central, 0)
+        appendLE16(&central, 0)
+        appendLE32(&central, 0o100644 << 16)
+        appendLE32(&central, 0)
+        central.append(nameBytes)
+
+        out.append(central)
+        appendLE32(&out, 0x0605_4b50)
+        appendLE16(&out, 0)
+        appendLE16(&out, 0)
+        appendLE16(&out, 1)
+        appendLE16(&out, 1)
+        appendLE32(&out, UInt32(central.count))
+        appendLE32(&out, centralOffset)
+        appendLE16(&out, 0)
+        return out
     }
 }
 

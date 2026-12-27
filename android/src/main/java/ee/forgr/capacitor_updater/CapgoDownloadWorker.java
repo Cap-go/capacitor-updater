@@ -81,11 +81,29 @@ public final class CapgoDownloadWorker extends Worker {
     }
 
     static void enqueue(final Context context, final String id, final String version, final boolean isEmulator) {
-        WorkManager.getInstance(context.getApplicationContext()).enqueueUniqueWork(
-            uniqueWorkName(id),
-            ExistingWorkPolicy.KEEP,
-            request(id, version, isEmulator)
-        );
+        enqueue(context, id, version, isEmulator, false);
+    }
+
+    static void enqueue(final Context context, final String id, final String version, final boolean isEmulator, final boolean replace) {
+        final WorkManager workManager = WorkManager.getInstance(context.getApplicationContext());
+        final String workName = uniqueWorkName(id);
+        ExistingWorkPolicy policy = replace ? ExistingWorkPolicy.REPLACE : ExistingWorkPolicy.KEEP;
+        if (replace && Looper.myLooper() != Looper.getMainLooper()) {
+            try {
+                final List<WorkInfo> infos = workManager.getWorkInfosForUniqueWork(workName).get(2, TimeUnit.SECONDS);
+                for (final WorkInfo info : infos) {
+                    if (info.getState() == WorkInfo.State.RUNNING) {
+                        policy = ExistingWorkPolicy.KEEP;
+                        break;
+                    }
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (final Exception ignored) {
+                // Fall back to REPLACE so an orphaned ENQUEUED job does not stay stuck in backoff.
+            }
+        }
+        workManager.enqueueUniqueWork(workName, policy, request(id, version, isEmulator));
     }
 
     /**

@@ -61,15 +61,16 @@ impl CbcDecryptor {
         let mut prev = u128::from_ne_bytes(self.previous);
         for chunk in ciphertext.chunks(BATCH_BLOCKS * BLOCK) {
             let count = chunk.len() / BLOCK;
-            for (slot, raw) in batch[..count].iter_mut().zip(chunk.chunks_exact(BLOCK)) {
+            for (slot, raw) in batch[..count].iter_mut().zip(chunk.as_chunks::<BLOCK>().0) {
                 slot.copy_from_slice(raw);
             }
             self.cipher.decrypt_blocks(&mut batch[..count]);
-            for (index, (decrypted, cipher_chunk)) in batch[..count].iter().zip(chunk.chunks_exact(BLOCK)).enumerate() {
+            for (index, (decrypted, cipher_chunk)) in
+                batch[..count].iter().zip(chunk.as_chunks::<BLOCK>().0).enumerate()
+            {
                 let plain_arr: [u8; BLOCK] = (*decrypted).into();
-                let cipher_arr: [u8; BLOCK] = cipher_chunk.try_into().expect("full block");
                 let xored = (u128::from_ne_bytes(plain_arr) ^ prev).to_ne_bytes();
-                prev = u128::from_ne_bytes(cipher_arr);
+                prev = u128::from_ne_bytes(*cipher_chunk);
                 let offset = index * BLOCK;
                 plain_batch[offset..offset + BLOCK].copy_from_slice(&xored);
             }

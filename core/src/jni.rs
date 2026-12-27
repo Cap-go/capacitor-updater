@@ -412,7 +412,7 @@ pub extern "system" fn Java_ee_forgr_capacitor_1updater_CapgoCoreNative_httpData
     ) else {
         return 1;
     };
-    if address.is_null() || offset.checked_add(length).map_or(true, |end| end > capacity) {
+    if address.is_null() || offset.checked_add(length).is_none_or(|end| end > capacity) {
         return 1;
     }
     catch_unwind(AssertUnwindSafe(|| unsafe {

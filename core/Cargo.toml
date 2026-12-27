@@ -2,7 +2,7 @@
 name = "capgo-updater-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.89"
 license = "MPL-2.0"
 description = "Platform-neutral core of the Capgo live updater: update policy, path guards, bundle crypto and checksums."
 repository = "https://github.com/Cap-go/capacitor-updater"
@@ -38,7 +38,7 @@ idna_adapter = "=1.0.0"
 # No "tls" feature: it compiles in the webpki-roots CA table, which this client never uses;
 # TLS goes through our own rustls config (net.rs RustlsConnector) with platform verification.
 ureq = { version = "2.12", default-features = false }
-zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 # System zlib (-lz on iOS/Android/macOS/Linux) with LIBZ_SYS_STATIC=0 avoids vendoring C zlib or zlib-rs.
 flate2 = { version = "1", default-features = false, features = ["zlib"] }
 
@@ -51,7 +51,7 @@ rand = "0.8"
 rsa = "0.9"
 tempfile = "3"
 tiny_http = "0.12"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 
 [profile.release]
 codegen-units = 1

@@ -76,26 +76,42 @@ pub fn send(
         }
     }
     let agent = builder.build();
-    let mut call = agent.request(request.method, request.url);
-    for (name, value) in request.headers {
-        call = call.set(name, value);
-    }
-    let result = match request.body {
-        Some(body) => call.send_bytes(body),
-        None => call.call(),
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut call = agent.request(request.method, request.url);
+        for (name, value) in request.headers {
+            call = call.set(name, value);
+        }
+        let outcome = match request.body {
+            Some(body) => call.send_bytes(body),
+            None => call.call(),
+        };
+        outcome.map_err(Box::new)
+    })) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "ureq panicked".to_string());
+            return failed("network", message);
+        }
     };
     let response = match result {
-        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(ureq::Error::Transport(transport)) => {
-            let message = transport.to_string();
-            let lower = message.to_ascii_lowercase();
-            let kind = match transport.kind() {
-                ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => "invalid_url",
-                _ if lower.contains("timed out") || lower.contains("timeout") => "timeout",
-                _ => "network",
-            };
-            return failed(kind, message);
-        }
+        Ok(response) => response,
+        Err(error) => match *error {
+            ureq::Error::Status(_, response) => response,
+            ureq::Error::Transport(transport) => {
+                let message = transport.to_string();
+                let lower = message.to_ascii_lowercase();
+                let kind = match transport.kind() {
+                    ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => "invalid_url",
+                    _ if lower.contains("timed out") || lower.contains("timeout") => "timeout",
+                    _ => "network",
+                };
+                return failed(kind, message);
+            }
+        },
     };
     let mut headers = Vec::new();
     let mut names = response.headers_names();

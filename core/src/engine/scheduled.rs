@@ -199,7 +199,7 @@ impl Engine {
         {
             return None;
         }
-        if !self.hand_to_scheduler(&id, &request.version) {
+        if !self.hand_to_scheduler(&id, &request.version, false) {
             self.remove_job(&id);
             return None;
         }
@@ -210,9 +210,10 @@ impl Engine {
         Some(self.await_scheduled(&id, &request.version, cancel))
     }
 
-    /// Registers the caller of job `id` and asks the host to run it (idempotent for a job
-    /// it already has). `false`: the host does not schedule downloads.
-    fn hand_to_scheduler(&self, id: &str, version: &str) -> bool {
+    /// Registers the caller of job `id` and asks the host to run it (`replace` tells the
+    /// scheduler to replace an orphaned queued job unless one is already running).
+    /// `false`: the host does not schedule downloads.
+    fn hand_to_scheduler(&self, id: &str, version: &str, replace: bool) -> bool {
         jobs().waiters.insert(
             id.to_string(),
             Waiter {
@@ -222,7 +223,10 @@ impl Engine {
             },
         );
         let scheduled = self
-            .hook(hooks::SCHEDULE_DOWNLOAD, json!({ "id": id, "version": version }))
+            .hook(
+                hooks::SCHEDULE_DOWNLOAD,
+                json!({ "id": id, "version": version, "replace": replace }),
+            )
             .and_then(|reply| reply.get("scheduled").and_then(Value::as_bool))
             .unwrap_or(false);
         if !scheduled {
@@ -245,7 +249,11 @@ impl Engine {
             (record.is_downloading() && record.version_name() == version).then_some((record, request))
         })?;
         let id = record.id();
-        if jobs().waiters.contains_key(id) || !self.hand_to_scheduler(id, &request.version) {
+        let (already_waiting, running_here) = {
+            let state = jobs();
+            (state.waiters.contains_key(id), state.running.contains_key(id))
+        };
+        if already_waiting || !self.hand_to_scheduler(id, &request.version, !running_here) {
             return None;
         }
         self.host.info(format!(

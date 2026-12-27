@@ -237,24 +237,15 @@ impl Engine {
         if !self.config().https_only {
             return Ok(());
         }
-        match manifest.filter(|entries| !entries.is_empty()) {
-            Some(entries) => {
-                for entry in entries {
-                    let download_url = entry.get("download_url").and_then(Value::as_str).unwrap_or_default();
-                    if !crate::policy::is_https_url(download_url) {
-                        let message = crate::policy::https_only_message(download_url);
-                        self.host.error(&message);
-                        return Err(CoreError::new("https_only", message));
-                    }
-                }
-            }
-            None => {
-                if !crate::policy::is_https_url(url) {
-                    let message = crate::policy::https_only_message(url);
-                    self.host.error(&message);
-                    return Err(CoreError::new("https_only", message));
-                }
-            }
+        // Manifest entries are checked lazily right before network transfer so
+        // builtin, APK, and delta-cache reuse still succeeds without downloading.
+        if manifest.is_some_and(|entries| !entries.is_empty()) {
+            return Ok(());
+        }
+        if !crate::policy::is_https_url(url) {
+            let message = crate::policy::https_only_message(url);
+            self.host.error(&message);
+            return Err(CoreError::new("https_only", message));
         }
         Ok(())
     }

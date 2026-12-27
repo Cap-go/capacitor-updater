@@ -236,6 +236,57 @@ fn https_only_defaults_true_across_urls_previews_and_downloads() {
 }
 
 #[test]
+fn https_only_allows_builtin_reused_manifest_entry_and_rejects_uncached_http() {
+    let base = TestEngine::new(json!({}));
+    let builtin = base.root().join("public");
+    std::fs::create_dir_all(&builtin).unwrap();
+    let builtin_content = b"<html>builtin-reused</html>";
+    std::fs::write(builtin.join("index.html"), builtin_content).unwrap();
+
+    let server = FakeServer::start(|_| (200, vec![], b"should-not-fetch".to_vec()));
+    let t = TestEngine::new(json!({
+        "httpsOnly": true,
+        "builtinDir": builtin.to_string_lossy(),
+        "storageRoot": base.root().to_string_lossy(),
+    }));
+
+    // (a) Builtin-reused manifest entry with invalid http:// URL succeeds under httpsOnly.
+    let reused = t.call(
+        "download",
+        json!({
+            "version": "2.1.0",
+            "manifest": [{
+                "file_name": "index.html",
+                "file_hash": sha256_hex(builtin_content),
+                "download_url": "http://[",
+            }],
+        }),
+    );
+    assert_eq!(reused["status"], "pending");
+    assert!(server.requests().is_empty());
+
+    // (b) Uncached manifest entry with http:// URL fails with code == "https_only" and makes 0 requests.
+    let uncached_bytes = b"<html>not-in-builtin</html>";
+    let err = t
+        .engine
+        .call(
+            "download",
+            &json!({
+                "version": "2.2.0",
+                "manifest": [{
+                    "file_name": "missing.html",
+                    "file_hash": sha256_hex(uncached_bytes),
+                    "download_url": format!("{}/missing.html", server.url),
+                }],
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "https_only", "{err:?}");
+    assert!(err.message.contains("httpsOnly is enabled"), "{err:?}");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
 fn encryption_compiled_false_fails_closed_when_public_key_set() {
     let pem = test_rsa_public_key_pem();
     let t = TestEngine::new(json!({

@@ -437,7 +437,7 @@ public class EngineHostTest {
         assertNotNull("held by the engine while it is open", listener[0].get());
         owned.close();
         // GC is never guaranteed by one request: ask again (normally the first attempt clears it),
-        // a bounded number of times so a collector that never runs costs at most 40 x 16 MiB.
+        // a bounded number of times so a collector that never runs costs at most 40 x 4 MiB.
         for (int attempt = 0; attempt < 40 && listener[0].get() != null; attempt++) {
             collectGarbage();
         }
@@ -489,7 +489,7 @@ public class EngineHostTest {
 
     private static void collectGarbage() throws InterruptedException {
         // Short-lived garbage makes the collector run even when an explicit request is ignored.
-        byte[][] pressure = new byte[16][];
+        byte[][] pressure = new byte[4][];
         for (int index = 0; index < pressure.length; index++) {
             pressure[index] = new byte[1024 * 1024];
         }
