@@ -875,7 +875,8 @@ static bool refresh_preview_from_payload(cg_engine *engine, const char *url, boo
         *reloaded = false;
         return true;
     }
-    if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation) {
+    if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation ||
+        cg_engine_storage_activation_rev(engine) != attempt.storage_activation_rev) {
         cg_info(&engine->host, "Refresh preview reload superseded by a newer bundle activation");
         cg_set_bundle_attempt_clear(&attempt);
         cg_bundle_info_clear(&next);
@@ -1162,7 +1163,8 @@ bool cg_preview_set_preview(cg_engine *engine, const char *id, const char *reaso
     cg_bundle_info bundle;
     cg_store_get_bundle_info(engine, id, &bundle);
     if (!cg_ready_reload_without_waiting(engine)) {
-        (void)cg_ready_restore_failed_set_activation(engine, &attempt, "Set preview reload failed", false);
+        (void)cg_ready_restore_failed_set_activation(engine, &attempt, "Set preview reload failed",
+                                                     !was_preview_enabled);
         cleanup_unactivated_preview_fallback(engine, was_preview_enabled);
         step = cg_fmt("%s-reload-failed", reason);
         cg_plugin_preview_loader(engine, false, step);
@@ -1173,7 +1175,8 @@ bool cg_preview_set_preview(cg_engine *engine, const char *id, const char *reaso
         cg_rejection_newf(rejection, "Reload failed after setting preview %s", id);
         return false;
     }
-    if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation) {
+    if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation ||
+        cg_engine_storage_activation_rev(engine) != attempt.storage_activation_rev) {
         cleanup_unactivated_preview_fallback(engine, was_preview_enabled);
         step = cg_fmt("%s-superseded", reason);
         cg_plugin_preview_loader(engine, false, step);
@@ -1259,6 +1262,11 @@ static cj *preview_update(cg_engine *engine, const char *id, const cj *preview, 
                           cg_error *err) {
     cj *payload = cg_backend_fetch_json(engine, payload_url, err);
     if (!payload) return NULL;
+    if (cj_str_has_nul(cj_get(payload, "version"))) {
+        cj_free(payload);
+        cg_err_set(err, "invalid_payload", "Preview payload has an invalid version");
+        return NULL;
+    }
     char *version = cg_trim(cg_or_empty(cj_get_str(payload, "version")));
     if (!*version) {
         free(version);
@@ -1309,7 +1317,8 @@ static cj *preview_update(cg_engine *engine, const char *id, const cj *preview, 
             cg_err_set(err, "reload_failed", "Reload failed after updating preview");
             return NULL;
         }
-        if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation) {
+        if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation ||
+            cg_engine_storage_activation_rev(engine) != attempt.storage_activation_rev) {
             cg_info(&engine->host, "Preview update reload superseded by a newer bundle activation");
             cg_set_bundle_attempt_clear(&attempt);
             cg_bundle_info_clear(&next);

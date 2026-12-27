@@ -583,19 +583,12 @@ bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record,
     free(now);
     cg_bundle_info_set_link(out, record->link);
     cg_bundle_info_set_comment(out, record->comment);
-    cg_store_save_bundle_info(engine, record->id, out);
+    cg_store_save_bundle_info_locked(engine, record->id, out);
     if (request->set_next && !CG_CONFIG_FLAG(engine, preview_session) && !request->direct_update) {
         cg_store_set_next_bundle_locked(engine, record->id, &next_outcome);
     }
     cg_engine_storage_unlock(sl);
-    if (next_outcome.updated) {
-        cg_stats_send_stats(engine, "set_next", cg_bundle_info_version_name(&next_outcome.bundle),
-                            next_outcome.current_version, NULL);
-        cj *payload = cj_objv("bundle", cg_bundle_info_to_js(&next_outcome.bundle), NULL);
-        cg_host_emit(&engine->host, "setNext", payload);
-        cj_free(payload);
-    }
-    cg_set_next_outcome_clear(&next_outcome);
+    (void)cg_store_finish_set_next_bundle(engine, &next_outcome);
     cg_download_progress(engine, record->id, 100);
     if (request->emit_events) {
         cj *payload = cj_objv("bundle", cg_bundle_info_to_js(out), NULL);

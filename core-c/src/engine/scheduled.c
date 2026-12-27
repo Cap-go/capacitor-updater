@@ -498,6 +498,10 @@ bool cg_scheduled_scheduled_result(cg_engine *engine, const cg_download_request 
 cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
     static const cj null_value = {.type = CJ_NULL};
     uint64_t start_reset_epoch = atomic_load(&engine->reset_epoch);
+    cg_plugin_state *state = cg_plugin_lock_state(engine);
+    bool loaded = state->loaded;
+    cg_plugin_unlock_state(engine);
+    if (!loaded) atomic_store(&engine->stats.participated_in_ownership, true);
     cj *job = read_job(engine, id);
     const cj *raw = cj_is_obj(job) ? cj_get(job, "request") : NULL;
     cg_download_request request;
@@ -517,9 +521,6 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
         cg_err_clear(&error);
         return reply;
     }
-    cg_plugin_state *state = cg_plugin_lock_state(engine);
-    bool loaded = state->loaded;
-    cg_plugin_unlock_state(engine);
     if (!loaded) {
         /* Engine created for the job alone (no plugin in this process yet). */
         const cj *settings = cj_is_obj(job) ? cj_get(job, "settings") : NULL;

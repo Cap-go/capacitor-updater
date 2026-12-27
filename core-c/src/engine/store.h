@@ -73,7 +73,11 @@ bool cg_store_has_stored_bundle_info(cg_engine *engine, const char *id);
 void cg_store_get_bundle_info(cg_engine *engine, const char *id, cg_bundle_info *out);
 /* save_bundle_info: info NULL removes the record. */
 bool cg_store_save_bundle_info(cg_engine *engine, const char *id, const cg_bundle_info *info);
+/* Caller holds storage_lock (and optionally active_bundle_lock): saves without calling host.log. */
+bool cg_store_save_bundle_info_locked(cg_engine *engine, const char *id, const cg_bundle_info *info);
 void cg_store_set_bundle_status(cg_engine *engine, const char *id, cg_bundle_status status);
+/* Caller holds storage_lock (and optionally active_bundle_lock): updates status without calling host.log. */
+void cg_store_set_bundle_status_locked(cg_engine *engine, const char *id, cg_bundle_status status);
 /* Bundles on disk (raw false) or every stored record (raw true), sorted by id. *out is
  * initialized (zeroed first). */
 void cg_store_list(cg_engine *engine, bool raw, cg_bundle_list *out);
@@ -102,6 +106,7 @@ bool cg_store_set_preview_fallback_bundle(cg_engine *engine, const char *fallbac
 typedef struct {
     bool ok;
     bool updated;
+    bool skipped_current_success;
     cg_bundle_info bundle;
     char *current_version;
 } cg_set_next_outcome;
@@ -151,6 +156,7 @@ typedef struct {
     cg_reset_state previous_state;
     uint64_t next_generation;
     uint64_t active_generation;
+    uint64_t storage_activation_rev;
     char *target_id;
     bool had_previous_status;
     cg_bundle_status previous_status;
@@ -159,22 +165,27 @@ typedef struct {
 
 void cg_set_bundle_attempt_clear(cg_set_bundle_attempt *attempt);
 bool cg_store_set_bundle(cg_engine *engine, const char *id);
-bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint64_t *gen_out);
+bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint64_t *gen_out,
+                                         uint64_t *storage_rev_out);
 bool cg_store_set_bundle_for_reload(cg_engine *engine, const char *id, bool clear_next_if_current,
                                     cg_set_bundle_attempt *out);
 bool cg_store_can_set(cg_engine *engine, const cg_bundle_info *bundle);
 bool cg_store_stage_pending_reload(cg_engine *engine, const cg_bundle_info *bundle);
-bool cg_store_stage_pending_reload_with_generation(cg_engine *engine, const cg_bundle_info *bundle, uint64_t *gen_out);
+bool cg_store_stage_pending_reload_with_generation(cg_engine *engine, const cg_bundle_info *bundle, uint64_t *gen_out,
+                                                   uint64_t *storage_rev_out);
 bool cg_store_stage_preview_fallback_reload(cg_engine *engine, const cg_bundle_info *bundle);
 void cg_store_finalize_pending_reload(cg_engine *engine, const cg_bundle_info *bundle,
                                       const char *previous_bundle_name);
 /* *out initialized. */
 void cg_store_capture_reset_state(cg_engine *engine, cg_reset_state *out);
 void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state);
-/* Caller holds storage_lock and engine->active_bundle_lock. Returns the bumped active_bundle_generation. */
-uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, const cg_reset_state *state);
+/* Caller holds storage_lock and engine->active_bundle_lock. Returns the bumped active_bundle_generation.
+ * Must not call host.log; any fallback warning is returned via *warn_out (caller frees & logs after unlock). */
+struct cg_storage_lock;
+uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, struct cg_storage_lock *sl, const cg_reset_state *state,
+                                             uint64_t *storage_rev_out, char **warn_out);
 void cg_store_prepare_reset_state_for_transition(cg_engine *engine);
-uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine);
+uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine, uint64_t *storage_rev_out);
 void cg_store_finalize_reset_transition(cg_engine *engine, const char *previous_bundle_name, bool internal);
 void cg_store_reset(cg_engine *engine, bool internal);
 /* Resets to builtin when the current bundle is gone, foreign, or the native app changed. */

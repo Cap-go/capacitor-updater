@@ -61,6 +61,8 @@ struct cg_engine {
     cg_stats_state stats;
     /* Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving. */
     atomic_uint_fast64_t reset_epoch;
+    /* Process-wide per-storage-root coordinator ref (protected by config_lock for swaps/reads). */
+    struct cg_storage_lock *storage_coord;
     /* Leaf lock protecting server_path / reset-state KV writes and active_bundle_generation.
      * Strictly below storage_lock, next_bundle_lock, install_lock, and plugin.state_lock. */
     cg_mutex active_bundle_lock;
@@ -131,6 +133,9 @@ char *cg_engine_effective_storage_root(cg_engine *engine);
 typedef struct cg_storage_lock cg_storage_lock;
 cg_storage_lock *cg_engine_storage_lock(cg_engine *engine);
 void cg_engine_storage_unlock(cg_storage_lock *lock);
+uint64_t cg_engine_storage_activation_rev(cg_engine *engine);
+uint64_t cg_storage_lock_activation_rev(const cg_storage_lock *lock);
+uint64_t cg_storage_lock_bump_activation_rev(cg_storage_lock *lock);
 
 /* User agent of the engine's HTTP client (malloc'd). */
 char *cg_engine_user_agent(cg_engine *engine);

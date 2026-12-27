@@ -48,6 +48,8 @@ void cg_stats_state_init(cg_stats_state *state) {
     state->in_flight = (cg_queued_events){0};
     state->owner_id = (uint64_t)atomic_fetch_add(&next_stats_owner_id, 1) + 1;
     atomic_init(&state->participated_in_ownership, false);
+    atomic_init(&state->restored_or_owned, false);
+    atomic_init(&state->shutdown_done, false);
     atomic_init(&state->flush_in_flight, false);
     atomic_init(&state->stopped, false);
     atomic_init(&state->timer_started, false);
@@ -728,22 +730,29 @@ void cg_stats_adopt_pending_stats(cg_engine *engine, cj *events) {
     }
 }
 
-void cg_stats_claim_ownership(cg_engine *engine) {
+void cg_stats_claim_ownership_and_restore(cg_engine *engine) {
     cg_stats_state *stats = &engine->stats;
     atomic_store(&stats->participated_in_ownership, true);
-    cg_stats_dir_coord *coord = coord_lock(engine, NULL);
+    char *file = NULL;
+    cg_stats_dir_coord *coord = coord_lock(engine, &file);
     if (!coord) return;
+    if (atomic_load(&stats->stopped)) {
+        coord_unlock_and_release(coord);
+        free(file);
+        return;
+    }
     cg_engine *prev_owner = NULL;
     cg_engine_weak *old_weak = NULL;
     cg_engine_weak *stale_weak = NULL;
     cj *adopted = NULL;
-    size_t added = 0;
+    const char *err_msg = NULL;
+    char *backup_to_unlink = NULL;
+    size_t restored = 0;
+    size_t added_from_handover = 0;
     if (coord->owner_id != stats->owner_id) {
         prev_owner = coord_live_owner_locked(coord, &stale_weak);
-        if (prev_owner) old_weak = coord->owner;
-        coord->owner_id = stats->owner_id;
-        coord->owner = cg_engine_downgrade(engine);
         if (prev_owner) {
+            old_weak = coord->owner;
             adopted = cj_arr();
             cg_stats_state *pstats = &prev_owner->stats;
             cg_lock(&pstats->queue_lock);
@@ -763,44 +772,73 @@ void cg_stats_claim_ownership(cg_engine *engine) {
             pstats->queue = kept;
             cg_unlock(&pstats->queue_lock);
         }
+        coord->owner_id = stats->owner_id;
+        coord->owner = cg_engine_downgrade(engine);
     }
-    if ((adopted && cj_len(adopted) > 0) || (coord->handover && cj_len(coord->handover) > 0)) {
+    atomic_store(&stats->restored_or_owned, true);
+    cj *disk_events = NULL;
+    if (!coord->restored_from_disk) {
+        disk_events = read_pending_stats_file(file, true, &err_msg, &backup_to_unlink);
+        if (!err_msg) coord->restored_from_disk = true;
+    }
+    cj *handed = coord->handover;
+    coord->handover = NULL;
+    if ((disk_events && cj_len(disk_events) > 0) || (adopted && cj_len(adopted) > 0) ||
+        (handed && cj_len(handed) > 0)) {
         cg_lock(&stats->queue_lock);
-        if (!atomic_load(&stats->stopped)) {
-            if (adopted) {
-                for (size_t i = 0; i < cj_len(adopted); i++) {
-                    const cj *item = cj_at(adopted, i);
-                    if (!cj_is_obj(item)) continue;
-                    events_push(&stats->queue, cj_clone(item), NULL);
-                    added++;
-                }
+        if (disk_events) {
+            for (size_t i = 0; i < cj_len(disk_events); i++) {
+                const cj *item = cj_at(disk_events, i);
+                if (!cj_is_obj(item)) continue;
+                events_push(&stats->queue, cj_clone(item), NULL);
+                restored++;
             }
-            if (coord->handover) {
-                for (size_t i = 0; i < cj_len(coord->handover); i++) {
-                    const cj *item = cj_at(coord->handover, i);
-                    if (!cj_is_obj(item)) continue;
-                    events_push(&stats->queue, cj_clone(item), NULL);
-                    added++;
-                }
-                cj_free(coord->handover);
-                coord->handover = NULL;
-            }
-            if (stats->queue.len > CG_MAX_PENDING_STATS)
-                events_drop_front(&stats->queue, stats->queue.len - CG_MAX_PENDING_STATS);
         }
+        if (adopted) {
+            for (size_t i = 0; i < cj_len(adopted); i++) {
+                const cj *item = cj_at(adopted, i);
+                if (!cj_is_obj(item)) continue;
+                events_push(&stats->queue, cj_clone(item), NULL);
+                added_from_handover++;
+            }
+        }
+        if (handed) {
+            for (size_t i = 0; i < cj_len(handed); i++) {
+                const cj *item = cj_at(handed, i);
+                if (!cj_is_obj(item)) continue;
+                events_push(&stats->queue, cj_clone(item), NULL);
+                added_from_handover++;
+            }
+        }
+        if (stats->queue.len > CG_MAX_PENDING_STATS)
+            events_drop_front(&stats->queue, stats->queue.len - CG_MAX_PENDING_STATS);
         cg_unlock(&stats->queue_lock);
     }
+    cj_free(disk_events);
     cj_free(adopted);
+    cj_free(handed);
     coord_unlock_and_release(coord);
     cg_engine_weak_release(old_weak);
     cg_engine_weak_release(stale_weak);
     cg_engine_release(prev_owner);
-    if (added > 0) {
-        atomic_store(&stats->unsaved, true);
-        ensure_stats_timer(engine);
-        cg_stats_persist_stats(engine, false);
+    free(file);
+    if (backup_to_unlink) {
+        unlink(backup_to_unlink);
+        free(backup_to_unlink);
+    }
+    if (added_from_handover > 0) atomic_store(&stats->unsaved, true);
+    if (err_msg) {
+        cg_host_log(&engine->host, CG_ERROR, err_msg);
+    } else if (restored > 0) {
+        cg_info(&engine->host, "Restored %zu pending stats events", restored);
+    }
+    if (!atomic_load(&stats->stopped)) {
+        if (restored > 0 || added_from_handover > 0) ensure_stats_timer(engine);
+        if (added_from_handover > 0) cg_stats_persist_stats(engine, false);
     }
 }
+
+void cg_stats_claim_ownership(cg_engine *engine) { cg_stats_claim_ownership_and_restore(engine); }
 
 void cg_stats_persist_stats(cg_engine *engine, bool force) {
     cg_stats_state *stats = &engine->stats;
@@ -810,24 +848,35 @@ void cg_stats_persist_stats(cg_engine *engine, bool force) {
     cg_engine *live_owner = NULL;
     bool participated = atomic_load(&stats->participated_in_ownership);
     bool skip = (atomic_load(&stats->stopped) && !force);
-    if (!skip && coord->owner_id != 0 && coord->owner_id != stats->owner_id) {
+    bool is_owner = coord->owner_id == stats->owner_id;
+    bool standalone = false;
+    if (!skip && coord->owner_id != 0 && !is_owner) {
         /* Do not clear coord->owner_id if upgrade fails while owner is inside shutdown_stats. */
         live_owner = cg_engine_upgrade(coord->owner);
         skip = live_owner != NULL || participated;
-    } else if (!skip && coord->owner_id == 0 && participated) {
-        skip = true;
+        standalone = !skip;
+    } else if (!skip && coord->owner_id == 0) {
+        skip = participated;
+        standalone = !skip;
     }
     char *write_error = NULL;
     if (!skip) {
-        if (coord->owner_id == stats->owner_id) (void)drain_coord_handover_to_queue_locked(engine, coord);
-        atomic_store(&stats->unsaved, false);
+        if (is_owner) (void)drain_coord_handover_to_queue_locked(engine, coord);
         cj *snapshot = snapshot_engine_unsent(engine);
-        if (coord->owner_id == stats->owner_id && coord->handover && cj_len(coord->handover) > 0) {
+        if (is_owner && coord->handover && cj_len(coord->handover) > 0) {
             append_json_objects(snapshot, coord->handover);
             trim_json_array_to_newest(&snapshot);
         }
-        if (!write_events_atomically(file, snapshot, &write_error)) atomic_store(&stats->unsaved, true);
-        cj_free(snapshot);
+        /* Never overwrite existing pending stats with [] from an engine that never restored/owned the file. */
+        if (standalone && cj_len(snapshot) == 0 && !atomic_load(&stats->restored_or_owned) &&
+            cg_fsutil_exists(file)) {
+            cj_free(snapshot);
+        } else {
+            atomic_store(&stats->unsaved, false);
+            if (!write_events_atomically(file, snapshot, &write_error)) atomic_store(&stats->unsaved, true);
+            else if (standalone) atomic_store(&stats->restored_or_owned, true);
+            cj_free(snapshot);
+        }
     }
     coord_unlock_and_release(coord);
     cg_engine_release(live_owner);
@@ -845,6 +894,11 @@ static void restore_pending_stats_impl(cg_engine *engine, bool for_headless) {
     char *file = NULL;
     cg_stats_dir_coord *coord = coord_lock(engine, &file);
     if (!coord) return;
+    if (atomic_load(&stats->stopped)) {
+        coord_unlock_and_release(coord);
+        free(file);
+        return;
+    }
     cg_engine *live_owner = NULL;
     cg_engine_weak *old_weak = NULL;
     cg_engine_weak *stale_weak = NULL;
@@ -863,6 +917,7 @@ static void restore_pending_stats_impl(cg_engine *engine, bool for_headless) {
         coord->owner = cg_engine_downgrade(engine);
     }
     bool is_owner = coord->owner_id == stats->owner_id;
+    if (is_owner || !for_headless) atomic_store(&stats->restored_or_owned, true);
     bool skip_read = is_owner && coord->restored_from_disk;
     const char *err_msg = NULL;
     char *backup_to_unlink = NULL;
@@ -898,9 +953,9 @@ static void restore_pending_stats_impl(cg_engine *engine, bool for_headless) {
         cg_host_log(&engine->host, CG_ERROR, err_msg);
     } else if (restored > 0 || handed > 0) {
         if (restored > 0) cg_info(&engine->host, "Restored %zu pending stats events", restored);
-        ensure_stats_timer(engine);
+        if (!atomic_load(&stats->stopped)) ensure_stats_timer(engine);
     }
-    if (handed > 0) cg_stats_persist_stats(engine, false);
+    if (handed > 0 && !atomic_load(&stats->stopped)) cg_stats_persist_stats(engine, false);
 }
 
 void cg_stats_restore_pending_stats(cg_engine *engine) { restore_pending_stats_impl(engine, false); }
@@ -909,12 +964,19 @@ void cg_stats_restore_pending_stats_for_headless(cg_engine *engine) { restore_pe
 
 void cg_stats_shutdown_stats(cg_engine *engine) {
     cg_stats_state *stats = &engine->stats;
-    if (atomic_exchange(&stats->stopped, true)) return;
-    cj *unsent = drain_engine_unsent(engine);
+    atomic_store(&stats->stopped, true);
     char *file = NULL;
     cg_stats_dir_coord *coord = coord_lock(engine, &file);
     if (!coord) {
+        cj_free(drain_engine_unsent(engine));
+        return;
+    }
+    bool already_shutdown = atomic_exchange(&stats->shutdown_done, true);
+    cj *unsent = drain_engine_unsent(engine);
+    if (already_shutdown && coord->owner_id != stats->owner_id && cj_len(unsent) == 0) {
+        coord_unlock_and_release(coord);
         cj_free(unsent);
+        free(file);
         return;
     }
     cg_engine *handover_owner = NULL;
@@ -943,7 +1005,7 @@ void cg_stats_shutdown_stats(cg_engine *engine) {
         handover_owner = cg_engine_upgrade(coord->owner);
         cj_free(unsent);
         unsent = NULL;
-    } else if (atomic_load(&stats->participated_in_ownership)) {
+    } else if (atomic_load(&stats->participated_in_ownership) || !atomic_load(&stats->restored_or_owned)) {
         cj *handed = coord->handover;
         coord->handover = NULL;
         if (cj_len(unsent) > 0 || (handed && cj_len(handed) > 0)) {

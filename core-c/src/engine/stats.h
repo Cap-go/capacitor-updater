@@ -69,6 +69,8 @@ typedef struct {
     cg_queued_events in_flight;
     uint64_t owner_id;
     atomic_bool participated_in_ownership;
+    atomic_bool restored_or_owned;
+    atomic_bool shutdown_done;
     atomic_bool flush_in_flight;
     atomic_bool stopped;
     atomic_bool timer_started;
@@ -150,8 +152,10 @@ size_t cg_stats_pending_stats_count(cg_engine *engine);
 void cg_stats_flush_stats(cg_engine *engine);
 /* Writes in-flight + queued events (newest 200) so a kill does not lose them. */
 void cg_stats_persist_stats(cg_engine *engine, bool force);
-/* Claims shared stats_dir ownership for the UI plugin engine, adopting any un-callbacked queued
- * events from a live previous owner without double-restoring from disk. */
+/* Atomically claims shared stats_dir ownership for the UI plugin engine, adopts any un-callbacked
+ * queued events from a live previous owner, drains handover, and restores disk at most once. */
+void cg_stats_claim_ownership_and_restore(cg_engine *engine);
+/* Claims shared stats_dir ownership for the UI plugin engine (alias of claim_ownership_and_restore). */
 void cg_stats_claim_ownership(cg_engine *engine);
 /* Restores events persisted by a previous launch. */
 void cg_stats_restore_pending_stats(cg_engine *engine);

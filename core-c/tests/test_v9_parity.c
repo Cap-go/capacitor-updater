@@ -290,6 +290,16 @@ typedef struct mock_host {
     const char *reenter_fg_next_id;
     atomic_bool reenter_next_done;
     atomic_bool reenter_fg_done;
+    CapgoEngine *peer_activate_engine;
+    const char *peer_activate_id;
+    const char *peer_trigger_suffix;
+    CapgoEngine *reenter_log_engine;
+    const char *reenter_log_next_id;
+    atomic_bool reenter_log_done;
+    CapgoEngine *reenter_switch_engine;
+    const char *reenter_switch_next_id;
+    atomic_bool reenter_switch_done;
+    atomic_int apply_bundle_calls;
 } mock_host;
 
 static mock_host *mock_host_new(void) {
@@ -307,9 +317,27 @@ static mock_host *mock_host_new(void) {
 
 static void mh_log(void *ctx, int level, const char *msg) {
     mock_host *h = ctx;
+    CapgoEngine *re_eng = NULL;
+    const char *re_id = NULL;
     pthread_mutex_lock(&h->lock);
     cj_push(h->logs, cj_objv("level", cj_i64(level), "message", cj_str(msg), NULL));
+    if (h->reenter_log_engine && h->reenter_log_next_id) {
+        re_eng = h->reenter_log_engine;
+        re_id = h->reenter_log_next_id;
+        h->reenter_log_engine = NULL;
+        h->reenter_log_next_id = NULL;
+    }
     pthread_mutex_unlock(&h->lock);
+    if (re_eng && re_id) {
+        cj *sn = cj_objv("id", cj_str(re_id), NULL);
+        cj_free(engine_call(re_eng, "bundleSetNext", sn));
+        cj_free(engine_call(re_eng, "bundleGet", sn));
+        cj_free(sn);
+        cj *del = cj_objv("id", cj_str("nope000009"), NULL);
+        cj_free(engine_call(re_eng, "bundleDelete", del));
+        cj_free(del);
+        atomic_store(&h->reenter_log_done, true);
+    }
 }
 
 static char *mh_kv_get(void *ctx, const char *key) {
@@ -376,7 +404,50 @@ static char *mh_hook(void *ctx, const char *name, const char *payload_json) {
     cj *payload = payload_json ? cj_parse(payload_json, NULL) : cj_obj();
     pthread_mutex_lock(&h->lock);
     cj_push(h->hooks_seen, cj_str(name));
-    if (strcmp(name, "applyBundle") == 0 && h->apply_ok) {
+    if (strcmp(name, "willSwitchBundle") == 0) {
+        CapgoEngine *re_eng = h->reenter_switch_engine;
+        const char *re_id = h->reenter_switch_next_id;
+        if (re_eng) {
+            h->reenter_switch_engine = NULL;
+            h->reenter_switch_next_id = NULL;
+        }
+        pthread_mutex_unlock(&h->lock);
+        cj_free(payload);
+        if (re_eng && re_id) {
+            cj *sn = cj_objv("id", cj_str(re_id), NULL);
+            cj_free(engine_call(re_eng, "bundleSetNext", sn));
+            cj_free(engine_call(re_eng, "bundleGet", sn));
+            cj_free(sn);
+            cj *del = cj_objv("id", cj_str("nope000009"), NULL);
+            cj_free(engine_call(re_eng, "bundleDelete", del));
+            cj_free(del);
+            atomic_store(&h->reenter_switch_done, true);
+        }
+        return NULL;
+    }
+    if (strcmp(name, "applyBundle") == 0) {
+        atomic_fetch_add(&h->apply_bundle_calls, 1);
+        const char *path = cj_get_str(payload, "path");
+        bool match_peer = h->peer_activate_engine && h->peer_activate_id &&
+                          (!h->peer_trigger_suffix || (path && strstr(path, h->peer_trigger_suffix) != NULL));
+        CapgoEngine *peer_eng = match_peer ? h->peer_activate_engine : NULL;
+        const char *peer_id = match_peer ? h->peer_activate_id : NULL;
+        if (match_peer) {
+            h->peer_activate_engine = NULL;
+            h->peer_activate_id = NULL;
+            h->peer_trigger_suffix = NULL;
+        }
+        bool apply_ok = h->apply_ok;
+        if (!apply_ok) {
+            pthread_mutex_unlock(&h->lock);
+            cj_free(payload);
+            if (peer_eng && peer_id) {
+                cj *ps = cj_objv("id", cj_str(peer_id), NULL);
+                cj_free(engine_call(peer_eng, "bundleSet", ps));
+                cj_free(ps);
+            }
+            return cg_strdup("{\"ok\":false}");
+        }
         CapgoEngine *re_eng = h->reenter_fg_engine;
         const char *re_id = h->reenter_fg_next_id;
         if (re_eng) {
@@ -385,6 +456,11 @@ static char *mh_hook(void *ctx, const char *name, const char *payload_json) {
         }
         pthread_mutex_unlock(&h->lock);
         cj_free(payload);
+        if (peer_eng && peer_id) {
+            cj *ps = cj_objv("id", cj_str(peer_id), NULL);
+            cj_free(engine_call(peer_eng, "bundleSet", ps));
+            cj_free(ps);
+        }
         if (re_eng && re_id) {
             cj *pm = cj_objv("name", cj_str("next"), "args", cj_objv("id", cj_str(re_id), NULL), NULL);
             cj_free(engine_call(re_eng, "pluginMethod", pm));
@@ -2984,11 +3060,12 @@ static bool test_23_shared_storage_conditional_next_clear(void) {
 
         peer_next_ctx pctx = {.peer = e2, .next_id = "bndB000002"};
         pthread_t th;
-        pthread_create(&th, NULL, peer_set_next_main, &pctx);
+        bool started = pthread_create(&th, NULL, peer_set_next_main, &pctx) == 0;
         cj *pm = cj_objv("name", cj_str("getNextBundle"), "args", cj_obj(), NULL);
         cj_free(engine_call(e1, "pluginMethod", pm));
         cj_free(pm);
-        pthread_join(th, NULL);
+        if (started) pthread_join(th, NULL);
+        else race_ok = false;
 
         pthread_mutex_lock(&h->lock);
         h->slow_kv_key = NULL;
@@ -3412,7 +3489,9 @@ static bool test_28_set_and_preview_reload_failure_rollback(void) {
         cj_get_bool(set_res, "ok", false) && !cj_is_null(cj_get(cj_get(set_res, "value"), "reject"));
     cj_free(set_res);
     cj *cur1 = engine_call(eng, "bundleCurrent", NULL);
-    cj *prev1 = engine_call(eng, "bundleGet", cj_objv("id", cj_str("prev000001"), NULL));
+    cj *get_prev1_in = cj_objv("id", cj_str("prev000001"), NULL);
+    cj *prev1 = engine_call(eng, "bundleGet", get_prev1_in);
+    cj_free(get_prev1_in);
     cj *nxt1 = engine_call(eng, "bundleNext", NULL);
     bool set_rollback_ok = set_rejected && streq(cj_get_str(cj_get(cur1, "value"), "id"), "live000001") &&
                            streq(cj_get_str(cj_get(prev1, "value"), "status"), "success") &&
@@ -3433,9 +3512,13 @@ static bool test_28_set_and_preview_reload_failure_rollback(void) {
     bool sp_rejected = cj_get_bool(sp_res, "ok", false) && !cj_is_null(cj_get(cj_get(sp_res, "value"), "reject"));
     cj_free(sp_res);
     cj *cur2 = engine_call(eng, "bundleCurrent", NULL);
-    cj *prev2 = engine_call(eng, "bundleGet", cj_objv("id", cj_str("prev000001"), NULL));
+    cj *get_prev2_in = cj_objv("id", cj_str("prev000001"), NULL);
+    cj *prev2 = engine_call(eng, "bundleGet", get_prev2_in);
+    cj_free(get_prev2_in);
     cj *nxt2 = engine_call(eng, "bundleNext", NULL);
-    cj *lp2 = engine_call(eng, "pluginMethod", cj_objv("name", cj_str("listPreviews"), "args", cj_obj(), NULL));
+    cj *lp2_in = cj_objv("name", cj_str("listPreviews"), "args", cj_obj(), NULL);
+    cj *lp2 = engine_call(eng, "pluginMethod", lp2_in);
+    cj_free(lp2_in);
     const cj *lp2_val = cj_get(cj_get(lp2, "value"), "value");
     pthread_mutex_lock(&h->lock);
     const char *ps2 = cj_get_str(h->kv, "CapacitorUpdater.previewSession");
@@ -3547,8 +3630,9 @@ static bool test_29_concurrent_stats_shutdown_handover_and_scheduled_stats(void)
         pthread_t t_ui, t_bg;
         bool s1 = pthread_create(&t_ui, NULL, shutdown_race_main, &c_ui) == 0;
         bool s2 = pthread_create(&t_bg, NULL, shutdown_race_main, &c_bg) == 0;
+        int expected_ready = (s1 ? 1 : 0) + (s2 ? 1 : 0);
         pthread_mutex_lock(&lock);
-        while (ready < 2) pthread_cond_wait(&cond, &lock);
+        while (ready < expected_ready) pthread_cond_wait(&cond, &lock);
         go = true;
         pthread_cond_broadcast(&cond);
         pthread_mutex_unlock(&lock);
@@ -3625,6 +3709,334 @@ static bool test_29_concurrent_stats_shutdown_handover_and_scheduled_stats(void)
     return true;
 }
 
+static bool test_30_peer_activation_prevents_stale_restore(void) {
+    for (int apply_ok = 0; apply_ok <= 1; apply_ok++) {
+        char *dir = make_subdir(apply_ok ? "peer-act-ok" : "peer-act-fail");
+        mock_host *h = mock_host_new();
+        h->free_on_release = false;
+        h->apply_ok = true;
+        CapgoEngine *e1 = make_engine(dir, h, NULL);
+        CapgoEngine *e2 = make_engine(dir, h, NULL);
+        seed_saved_bundle(e1, dir, "live000001", "1.0.1", "success");
+        seed_saved_bundle(e1, dir, "cand000002", "2.0.0", "success");
+        seed_saved_bundle(e1, dir, "peer000003", "3.0.0", "success");
+        cj *set_live = cj_objv("id", cj_str("live000001"), NULL);
+        cj_free(engine_call(e1, "bundleSet", set_live));
+        cj_free(engine_call(e1, "bundleSetSuccess", set_live));
+        cj_free(set_live);
+        cj *pl = cj_objv("config", cj_objv("autoUpdate", cj_bool(false), "statsUrl", cj_str(""), NULL),
+                         "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+        cj_free(engine_call(e1, "pluginLoad", pl));
+        cj_free(pl);
+        cj_free(engine_call(e1, "test.waitForCleanup", NULL));
+
+        pthread_mutex_lock(&h->lock);
+        cj_free(h->events);
+        h->events = cj_arr();
+        h->apply_ok = (apply_ok != 0);
+        h->peer_activate_engine = e2;
+        h->peer_activate_id = "peer000003";
+        h->peer_trigger_suffix = "cand000002";
+        pthread_mutex_unlock(&h->lock);
+
+        cj *req = cj_objv("name", cj_str("set"), "args", cj_objv("id", cj_str("cand000002"), NULL), NULL);
+        cj *res = engine_call(e1, "pluginMethod", req);
+        cj_free(req);
+        cj_free(res);
+        cj *cur = engine_call(e1, "bundleCurrent", NULL);
+        bool kept_peer = streq(cj_get_str(cj_get(cur, "value"), "id"), "peer000003");
+        bool emitted_set = host_has_event(h, "set");
+        cj_free(cur);
+
+        capgo_engine_free(e1);
+        capgo_engine_free(e2);
+        h->free_on_release = true;
+        mh_release(h);
+        rm_tree_shell(dir);
+        free(dir);
+        CHECK(kept_peer, "apply_ok=%d: peer activation 'peer000003' must not be overwritten", apply_ok);
+        CHECK(!emitted_set, "apply_ok=%d: superseded set('cand000002') must not emit set event", apply_ok);
+    }
+    return true;
+}
+
+static bool test_31_log_and_will_switch_reentry_no_deadlock(void) {
+    char *dir = make_subdir("log-switch-reentry");
+    mock_host *h = mock_host_new();
+    h->apply_ok = true;
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    seed_saved_bundle(eng, dir, "reA0000001", "2.0.0", "pending");
+    seed_saved_bundle(eng, dir, "reB0000002", "2.1.0", "pending");
+
+    pthread_mutex_lock(&h->lock);
+    h->reenter_log_engine = eng;
+    h->reenter_log_next_id = "reB0000002";
+    h->reenter_switch_engine = eng;
+    h->reenter_switch_next_id = "reB0000002";
+    pthread_mutex_unlock(&h->lock);
+
+    cj *set_a = cj_objv("id", cj_str("reA0000001"), NULL);
+    cj_free(engine_call(eng, "bundleSet", set_a));
+    cj_free(engine_call(eng, "bundleSetNext", set_a));
+    cj_free(set_a);
+
+    bool log_ran = atomic_load(&h->reenter_log_done);
+    bool sw_ran = atomic_load(&h->reenter_switch_done);
+
+    /* Also exercise log/willSwitchBundle re-entry during pluginLoad version-floor reset & delete. */
+    cj *pl = cj_objv("config",
+                     cj_objv("autoUpdate", cj_bool(false), "builtinMinimum", cj_bool(true), "statsUrl", cj_str(""),
+                             NULL),
+                     "native", cj_objv("versionName", cj_str("9.0.0"), "versionCode", cj_str("90"), NULL), NULL);
+    cj_free(engine_call(eng, "pluginLoad", pl));
+    cj_free(pl);
+    cj_free(engine_call(eng, "test.waitForCleanup", NULL));
+    cj *del = cj_objv("id", cj_str("reB0000002"), NULL);
+    cj_free(engine_call(eng, "bundleDelete", del));
+    cj_free(del);
+
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    CHECK(log_ran && sw_ran, "log and willSwitchBundle re-entry hooks must run without deadlock");
+    return true;
+}
+
+static bool test_32_stats_stopped_claimant_early_worker_and_atomic_claim(void) {
+    cj *extra = cj_objv("statsUrl", cj_str("http://127.0.0.1:9/stats"), "httpsOnly", cj_bool(false), NULL);
+
+    /* (a) Stopped claimant must not steal ownership or drain live bg owner. */
+    char *d1 = make_subdir("stats-stopped-claim");
+    char *p1 = cg_fmt("%s/capgo_pending_stats.json", d1);
+    mock_host *h_bg = mock_host_new();
+    mock_host *h_ui = mock_host_new();
+    CapgoEngine *bg = make_engine(d1, h_bg, extra);
+    CapgoEngine *ui = make_engine(d1, h_ui, extra);
+    run_headless_disabled(bg);
+    send_stat_action(bg, "E_bg");
+    cj_free(engine_call(ui, "statsShutdown", NULL));
+    run_plugin_load_stats(ui);
+    cj_free(engine_call(ui, "test.waitForCleanup", NULL));
+    bool bg_kept = pending_count(bg) == 1;
+    capgo_engine_free(ui);
+    cj_free(engine_call(bg, "statsShutdown", NULL));
+    capgo_engine_free(bg);
+    static const char *const EXP_BG[] = {"E_bg"};
+    bool bg_disk_ok = file_actions_equal(p1, EXP_BG, 1);
+    rm_tree_shell(d1);
+    free(d1);
+    free(p1);
+
+    /* (b) Early-exit workers (missing job, rejected config, bare drop) never clobber existing disk stats. */
+    char *d2 = make_subdir("stats-early-worker");
+    char *p2 = cg_fmt("%s/capgo_pending_stats.json", d2);
+    char *jdir = cg_fmt("%s/capgo_download_jobs", d2);
+    mkdir(jdir, 0700);
+    const char *seed = "[{\"action\":\"E_seed\",\"version_name\":\"1.0.0\"}]";
+    CHECK(write_all_file(p2, seed, strlen(seed)), "seed E_seed");
+    mock_host *h_miss = mock_host_new();
+    CapgoEngine *w_miss = make_engine(d2, h_miss, extra);
+    cj *miss_in = cj_objv("id", cj_str("missing001"), NULL);
+    cj_free(engine_call(w_miss, "runScheduledDownload", miss_in));
+    cj_free(miss_in);
+    capgo_engine_free(w_miss);
+
+    char *bad_job = cg_fmt("%s/badcfg0001.json", jdir);
+    const char *bad_json =
+        "{\"request\":{\"id\":\"badcfg0001\",\"url\":\"https://example.com/b.zip\",\"version\":\"2.0.0\"},"
+        "\"settings\":{\"publicKey\":\"not-a-valid-key\"}}";
+    CHECK(write_all_file(bad_job, bad_json, strlen(bad_json)), "write badcfg job");
+    free(bad_job);
+    mock_host *h_bad = mock_host_new();
+    CapgoEngine *w_bad = make_engine(d2, h_bad, extra);
+    cj *bad_in = cj_objv("id", cj_str("badcfg0001"), NULL);
+    cj_free(engine_call(w_bad, "runScheduledDownload", bad_in));
+    cj_free(bad_in);
+    capgo_engine_free(w_bad);
+
+    mock_host *h_bare = mock_host_new();
+    CapgoEngine *w_bare = make_engine(d2, h_bare, extra);
+    capgo_engine_free(w_bare);
+    static const char *const EXP_SEED[] = {"E_seed"};
+    bool early_ok = file_actions_equal(p2, EXP_SEED, 1);
+    free(jdir);
+    rm_tree_shell(d2);
+    free(d2);
+    free(p2);
+
+    /* (c) Atomic claim+restore adopts seeded disk E_disk + live bg's E_bg once without duplication. */
+    char *d3 = make_subdir("stats-atomic-claim");
+    char *p3 = cg_fmt("%s/capgo_pending_stats.json", d3);
+    const char *seed3 = "[{\"action\":\"E_disk\",\"version_name\":\"1.0.0\"}]";
+    CHECK(write_all_file(p3, seed3, strlen(seed3)), "seed E_disk");
+    mock_host *h_bg3 = mock_host_new();
+    mock_host *h_ui3 = mock_host_new();
+    CapgoEngine *bg3 = make_engine(d3, h_bg3, extra);
+    run_headless_disabled(bg3);
+    send_stat_action(bg3, "E_bg");
+    CapgoEngine *ui3 = make_engine(d3, h_ui3, extra);
+    run_plugin_load_stats(ui3);
+    cj_free(engine_call(ui3, "test.waitForCleanup", NULL));
+    bool bg3_drained = pending_count(bg3) == 0;
+    bool ui3_count = pending_count(ui3) == 3;
+    capgo_engine_free(bg3);
+    cj_free(engine_call(ui3, "statsShutdown", NULL));
+    capgo_engine_free(ui3);
+    static const char *const EXP_ATOMIC[] = {"E_disk", "E_bg", "app_launch_start"};
+    bool atomic_ok = bg3_drained && ui3_count && file_actions_equal(p3, EXP_ATOMIC, 3);
+    rm_tree_shell(d3);
+    free(d3);
+    free(p3);
+    cj_free(extra);
+
+    CHECK(bg_kept && bg_disk_ok, "stopped claimant must preserve live bg owner and E_bg");
+    CHECK(early_ok, "missing-job, rejected-config, and bare workers must preserve existing disk stats");
+    CHECK(atomic_ok, "atomic claim+restore must adopt E_disk and E_bg once with zero duplication");
+    return true;
+}
+
+static bool test_33_preview_update_nul_version_and_reload_ready_timeout(void) {
+    /* (a) checkPreviewUpdate & updatePreview reject embedded-NUL version before trim/compare. */
+    mock_server *srv = server_start();
+    static const char NUL_REPLY[] = "{\"version\":\"3.0.0\\u0000evil\",\"url\":\"https://example.com/p.zip\"}";
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", NUL_REPLY);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", NUL_REPLY);
+    char *purl = cg_fmt("http://127.0.0.1:%u/preview.json", (unsigned)srv->port);
+
+    char *dir = make_subdir("preview-nul-ver");
+    mock_host *h = mock_host_new();
+    h->apply_ok = true;
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    seed_saved_bundle(eng, dir, "prev000001", "3.0.0", "success");
+    cj *pl = cj_objv("config",
+                     cj_objv("allowPreview", cj_bool(true), "autoUpdate", cj_bool(false), "httpsOnly",
+                             cj_bool(false), "statsUrl", cj_str(""), NULL),
+                     "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj_free(engine_call(eng, "pluginLoad", pl));
+    cj_free(pl);
+    cj_free(engine_call(eng, "test.waitForCleanup", NULL));
+    char *sessions = cg_fmt(
+        "{\"prev000001\":{\"name\":\"PR\",\"payloadUrl\":\"%s\","
+        "\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\","
+        "\"lastUsedAt\":\"2026-01-01T00:00:00.000Z\"}}",
+        purl);
+    mh_kv_set(h, "CapacitorUpdater.previewSessions", sessions);
+    free(sessions);
+
+    cj *chk_in = cj_objv("name", cj_str("checkPreviewUpdate"), "args", cj_objv("id", cj_str("prev000001"), NULL), NULL);
+    cj *chk_res = engine_call(eng, "pluginMethod", chk_in);
+    cj_free(chk_in);
+    const char *chk_msg = cj_get_str(cj_get(cj_get(chk_res, "value"), "reject"), "message");
+    bool chk_ok = chk_msg && strstr(chk_msg, "Preview payload has an invalid version") != NULL;
+    cj_free(chk_res);
+
+    cj *upd_in = cj_objv("name", cj_str("updatePreview"), "args", cj_objv("id", cj_str("prev000001"), NULL), NULL);
+    cj *upd_res = engine_call(eng, "pluginMethod", upd_in);
+    cj_free(upd_in);
+    const char *upd_msg = cj_get_str(cj_get(cj_get(upd_res, "value"), "reject"), "message");
+    bool upd_ok = upd_msg && strstr(upd_msg, "Preview payload has an invalid version") != NULL;
+    cj_free(upd_res);
+
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    free(purl);
+    server_stop(srv);
+
+    /* (b) reloadWaitsForAppReady timeout: non-builtin set skips immediate restore (1 applyBundle),
+     * while builtin set restores live bundle immediately (2 applyBundle calls). */
+    char *dir2 = make_subdir("reload-ready-timeout");
+    mock_host *h2 = mock_host_new();
+    h2->apply_ok = true;
+    CapgoEngine *eng2 = make_engine(dir2, h2, NULL);
+    seed_saved_bundle(eng2, dir2, "live000001", "1.0.1", "success");
+    seed_saved_bundle(eng2, dir2, "cand000002", "2.0.0", "success");
+    cj *set_live = cj_objv("id", cj_str("live000001"), NULL);
+    cj_free(engine_call(eng2, "bundleSet", set_live));
+    cj_free(engine_call(eng2, "bundleSetSuccess", set_live));
+    cj_free(set_live);
+    cj *pl2 = cj_objv("config",
+                      cj_objv("autoUpdate", cj_bool(false), "appReadyTimeout", cj_u64(150), "statsUrl", cj_str(""),
+                              NULL),
+                      "native",
+                      cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), "reloadWaitsForAppReady",
+                              cj_bool(true), "pendingBundleMinAppReadyTimeoutMs", cj_u64(150), NULL),
+                      NULL);
+    cj_free(engine_call(eng2, "pluginLoad", pl2));
+    cj_free(pl2);
+    cj_free(engine_call(eng2, "test.waitForCleanup", NULL));
+
+    atomic_store(&h2->apply_bundle_calls, 0);
+    cj *nb_in = cj_objv("name", cj_str("set"), "args", cj_objv("id", cj_str("cand000002"), NULL), NULL);
+    cj *nb_res = engine_call(eng2, "pluginMethod", nb_in);
+    cj_free(nb_in);
+    bool nb_rejected = !cj_is_null(cj_get(cj_get(nb_res, "value"), "reject"));
+    cj_free(nb_res);
+    bool nb_watchdog_fired = false;
+    for (int i = 0; i < 100; i++) {
+        if (host_has_event(h2, "updateFailed")) {
+            nb_watchdog_fired = true;
+            break;
+        }
+        usleep(10000);
+    }
+    int nb_applies = atomic_load(&h2->apply_bundle_calls);
+    cj *cand_get_in = cj_objv("id", cj_str("cand000002"), NULL);
+    cj *cand_after = engine_call(eng2, "bundleGet", cand_get_in);
+    cj_free(cand_get_in);
+    bool nb_status_error = streq(cj_get_str(cj_get(cand_after, "value"), "status"), "error");
+    cj_free(cand_after);
+    bool nb_no_set_event = !host_has_event(h2, "set");
+    capgo_engine_free(eng2);
+    rm_tree_shell(dir2);
+    free(dir2);
+
+    /* Use a fresh engine so cand000002's 150 ms watchdog rollback cannot race into the builtin case. */
+    char *dir3 = make_subdir("reload-ready-timeout-builtin");
+    mock_host *h3 = mock_host_new();
+    h3->apply_ok = true;
+    CapgoEngine *eng3 = make_engine(dir3, h3, NULL);
+    seed_saved_bundle(eng3, dir3, "live000001", "1.0.1", "success");
+    cj *set_live2 = cj_objv("id", cj_str("live000001"), NULL);
+    cj_free(engine_call(eng3, "bundleSet", set_live2));
+    cj_free(engine_call(eng3, "bundleSetSuccess", set_live2));
+    cj_free(set_live2);
+    cj *pl3 = cj_objv("config",
+                      cj_objv("autoUpdate", cj_bool(false), "appReadyTimeout", cj_u64(150), "statsUrl", cj_str(""),
+                              NULL),
+                      "native",
+                      cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), "reloadWaitsForAppReady",
+                              cj_bool(true), "pendingBundleMinAppReadyTimeoutMs", cj_u64(150), NULL),
+                      NULL);
+    cj_free(engine_call(eng3, "pluginLoad", pl3));
+    cj_free(pl3);
+    cj_free(engine_call(eng3, "test.waitForCleanup", NULL));
+
+    atomic_store(&h3->apply_bundle_calls, 0);
+    cj *bi_in = cj_objv("name", cj_str("set"), "args", cj_objv("id", cj_str("builtin"), NULL), NULL);
+    cj *bi_res = engine_call(eng3, "pluginMethod", bi_in);
+    cj_free(bi_in);
+    bool bi_rejected = !cj_is_null(cj_get(cj_get(bi_res, "value"), "reject"));
+    cj_free(bi_res);
+    int bi_applies = atomic_load(&h3->apply_bundle_calls);
+    cj *cur_after_bi = engine_call(eng3, "bundleCurrent", NULL);
+    bool bi_restored = streq(cj_get_str(cj_get(cur_after_bi, "value"), "id"), "live000001");
+    cj_free(cur_after_bi);
+
+    capgo_engine_free(eng3);
+    rm_tree_shell(dir3);
+    free(dir3);
+
+    CHECK(chk_ok && upd_ok, "checkPreviewUpdate and updatePreview must reject embedded-NUL version");
+    CHECK(nb_rejected && nb_watchdog_fired && nb_status_error && nb_no_set_event && nb_applies <= 2,
+          "non-builtin set timeout must defer to watchdog without immediate restore (rejected=%d watchdog=%d err=%d set=%d applies=%d)",
+          nb_rejected, nb_watchdog_fired, nb_status_error, !nb_no_set_event, nb_applies);
+    CHECK(bi_rejected && bi_applies == 2 && bi_restored,
+          "builtin set timeout must restore live bundle immediately (rejected=%d applies=%d restored=%d)", bi_rejected,
+          bi_applies, bi_restored);
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -3672,6 +4084,12 @@ int main(int argc, char **argv) {
         {"28_set_and_preview_reload_failure_rollback", test_28_set_and_preview_reload_failure_rollback},
         {"29_concurrent_stats_shutdown_handover_and_scheduled_stats",
          test_29_concurrent_stats_shutdown_handover_and_scheduled_stats},
+        {"30_peer_activation_prevents_stale_restore", test_30_peer_activation_prevents_stale_restore},
+        {"31_log_and_will_switch_reentry_no_deadlock", test_31_log_and_will_switch_reentry_no_deadlock},
+        {"32_stats_stopped_claimant_early_worker_and_atomic_claim",
+         test_32_stats_stopped_claimant_early_worker_and_atomic_claim},
+        {"33_preview_update_nul_version_and_reload_ready_timeout",
+         test_33_preview_update_nul_version_and_reload_ready_timeout},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

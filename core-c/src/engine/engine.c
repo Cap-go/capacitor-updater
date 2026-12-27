@@ -68,6 +68,13 @@ static void reserve_descriptors(void *arg) {
 static atomic_bool descriptors_reserved;
 #endif
 
+static cg_storage_lock *storage_coord_acquire(const char *root);
+static void storage_coord_release(cg_storage_lock *lock);
+
+static const char *effective_root_from_config(const cg_engine_config *config) {
+    return *config->storage_root ? config->storage_root : config->bundle_root;
+}
+
 cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *callbacks, cg_error *err) {
     size_t start, len;
     cg_trim_range(config_json, &start, &len);
@@ -101,6 +108,7 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     cg_mutex_init(&engine->config_lock);
     cg_mutex_init(&engine->config_write);
     engine->config = config;
+    engine->storage_coord = storage_coord_acquire(effective_root_from_config(config));
     cg_stats_state_init(&engine->stats);
     atomic_init(&engine->reset_epoch, 0);
     cg_mutex_init(&engine->active_bundle_lock);
@@ -124,6 +132,8 @@ static void engine_drop(cg_engine *engine) {
     engine->last_version_floor_rejection = NULL;
     cg_mutex_destroy(&engine->floor_lock);
     cg_mutex_destroy(&engine->active_bundle_lock);
+    storage_coord_release(engine->storage_coord);
+    engine->storage_coord = NULL;
     cg_stats_state_destroy(&engine->stats);
     cg_config_release(engine->config);
     engine->config = NULL;
@@ -213,12 +223,16 @@ cg_engine_config *cg_engine_config_begin(cg_engine *engine) {
 }
 
 void cg_engine_config_commit(cg_engine *engine, cg_engine_config *config) {
+    cg_storage_lock *new_coord = storage_coord_acquire(effective_root_from_config(config));
     cg_lock(&engine->config_lock);
     cg_engine_config *old = engine->config;
+    cg_storage_lock *old_coord = engine->storage_coord;
     engine->config = config;
+    engine->storage_coord = new_coord;
     cg_unlock(&engine->config_lock);
     cg_unlock(&engine->config_write);
     /* Snapshots taken earlier keep the old values. */
+    storage_coord_release(old_coord);
     cg_config_release(old);
 }
 
@@ -258,43 +272,35 @@ struct cg_storage_lock {
     char *root;
     cg_mutex mutex;
     size_t refs;
+    atomic_uint_fast64_t activation_rev;
     struct cg_storage_lock *next;
 };
 
 static cg_mutex storage_locks_table_lock = CG_MUTEX_INIT;
 static cg_storage_lock *storage_locks_head;
 
-char *cg_engine_effective_storage_root(cg_engine *engine) {
-    cg_engine_config *config = cg_engine_config_snapshot(engine);
-    char *root = *config->storage_root ? cg_strdup(config->storage_root) : cg_strdup(config->bundle_root);
-    cg_config_release(config);
-    return root;
-}
-
-cg_storage_lock *cg_engine_storage_lock(cg_engine *engine) {
-    char *root = cg_engine_effective_storage_root(engine);
+static cg_storage_lock *storage_coord_acquire(const char *root) {
+    const char *key = root ? root : "";
     cg_lock(&storage_locks_table_lock);
     cg_storage_lock *entry = storage_locks_head;
-    while (entry && strcmp(entry->root, root) != 0) entry = entry->next;
+    while (entry && strcmp(entry->root, key) != 0) entry = entry->next;
     if (entry) {
-        free(root);
         entry->refs++;
     } else {
         entry = cg_calloc(1, sizeof(cg_storage_lock));
-        entry->root = root;
+        entry->root = cg_strdup(key);
         cg_mutex_init(&entry->mutex);
         entry->refs = 1;
+        atomic_init(&entry->activation_rev, 0);
         entry->next = storage_locks_head;
         storage_locks_head = entry;
     }
     cg_unlock(&storage_locks_table_lock);
-    cg_lock(&entry->mutex);
     return entry;
 }
 
-void cg_engine_storage_unlock(cg_storage_lock *lock) {
+static void storage_coord_release(cg_storage_lock *lock) {
     if (!lock) return;
-    cg_unlock(&lock->mutex);
     bool destroy = false;
     cg_lock(&storage_locks_table_lock);
     lock->refs--;
@@ -310,6 +316,43 @@ void cg_engine_storage_unlock(cg_storage_lock *lock) {
         free(lock->root);
         free(lock);
     }
+}
+
+char *cg_engine_effective_storage_root(cg_engine *engine) {
+    cg_engine_config *config = cg_engine_config_snapshot(engine);
+    char *root = cg_strdup(effective_root_from_config(config));
+    cg_config_release(config);
+    return root;
+}
+
+cg_storage_lock *cg_engine_storage_lock(cg_engine *engine) {
+    char *root = cg_engine_effective_storage_root(engine);
+    cg_storage_lock *entry = storage_coord_acquire(root);
+    free(root);
+    cg_lock(&entry->mutex);
+    return entry;
+}
+
+void cg_engine_storage_unlock(cg_storage_lock *lock) {
+    if (!lock) return;
+    cg_unlock(&lock->mutex);
+    storage_coord_release(lock);
+}
+
+uint64_t cg_engine_storage_activation_rev(cg_engine *engine) {
+    cg_lock(&engine->config_lock);
+    cg_storage_lock *coord = engine->storage_coord;
+    uint64_t rev = coord ? (uint64_t)atomic_load(&coord->activation_rev) : 0;
+    cg_unlock(&engine->config_lock);
+    return rev;
+}
+
+uint64_t cg_storage_lock_activation_rev(const cg_storage_lock *lock) {
+    return lock ? (uint64_t)atomic_load(&lock->activation_rev) : 0;
+}
+
+uint64_t cg_storage_lock_bump_activation_rev(cg_storage_lock *lock) {
+    return lock ? (uint64_t)atomic_fetch_add(&lock->activation_rev, 1) + 1 : 0;
 }
 
 /* ---------------------------------------------------------------- threads */
