@@ -373,6 +373,68 @@ fn host_matches_no_proxy(host: &str, no_proxy: &str) -> bool {
     false
 }
 
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn parse_env_proxy_value(raw: &str) -> Option<ResolvedProxy> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let proxy_url = url::Url::parse(&candidate).ok()?;
+    if !proxy_url.scheme().eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let proxy_host = strip_brackets(proxy_url.host_str()?).trim().to_string();
+    if proxy_host.is_empty() {
+        return None;
+    }
+    let port = proxy_url.port_or_known_default().unwrap_or(80);
+    let auth = if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
+        Some(format!(
+            "{}:{}",
+            percent_decode(proxy_url.username()),
+            percent_decode(proxy_url.password().unwrap_or(""))
+        ))
+    } else {
+        None
+    };
+    Some(ResolvedProxy {
+        host: proxy_host,
+        port,
+        auth,
+    })
+}
+
 /// Resolves an HTTP proxy from standard environment variables (HTTP scheme only).
 pub(crate) fn env_proxy_for_url(parsed: &url::Url) -> Option<ResolvedProxy> {
     let host = parsed.host_str()?;
@@ -391,29 +453,7 @@ pub(crate) fn env_proxy_for_url(parsed: &url::Url) -> Option<ResolvedProxy> {
     let raw = vars
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))?;
-    let proxy_url = url::Url::parse(raw.trim()).ok()?;
-    if !proxy_url.scheme().eq_ignore_ascii_case("http") {
-        return None;
-    }
-    let proxy_host = strip_brackets(proxy_url.host_str()?).trim().to_string();
-    if proxy_host.is_empty() {
-        return None;
-    }
-    let port = proxy_url.port().unwrap_or(8080);
-    let auth = if !proxy_url.username().is_empty() || proxy_url.password().is_some() {
-        Some(format!(
-            "{}:{}",
-            proxy_url.username(),
-            proxy_url.password().unwrap_or("")
-        ))
-    } else {
-        None
-    };
-    Some(ResolvedProxy {
-        host: proxy_host,
-        port,
-        auth,
-    })
+    parse_env_proxy_value(&raw)
 }
 
 fn is_tchar(byte: u8) -> bool {
@@ -688,8 +728,26 @@ fn parse_status_line(line: &[u8]) -> io::Result<(bool, u16)> {
     Ok((is_http10, status))
 }
 
+fn trim_ows(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(start, |idx| idx + 1);
+    &bytes[start..end]
+}
+
+fn is_framing_header(raw_name: &[u8]) -> bool {
+    let trimmed = trim_ows(raw_name);
+    trimmed.eq_ignore_ascii_case(b"content-length") || trimmed.eq_ignore_ascii_case(b"transfer-encoding")
+}
+
 fn parse_headers(reader: &mut BufReader<HttpStream>, deadline: Instant) -> io::Result<Vec<(String, String)>> {
     let mut headers = Vec::new();
+    let mut line_count = 0usize;
     loop {
         let Some(raw) = read_header_line(reader, deadline, MAX_HEADER_LINE_BYTES)? else {
             return Err(io::Error::new(
@@ -700,22 +758,41 @@ fn parse_headers(reader: &mut BufReader<HttpStream>, deadline: Instant) -> io::R
         if raw.is_empty() {
             return Ok(headers);
         }
-        if headers.len() >= MAX_HEADER_COUNT {
+        line_count += 1;
+        if line_count > MAX_HEADER_COUNT {
             return Err(io::Error::new(ErrorKind::InvalidData, "Too many HTTP response headers"));
         }
-        let text = std::str::from_utf8(&raw)
-            .map_err(|_| io::Error::new(ErrorKind::InvalidData, "Non-UTF-8 HTTP header line"))?;
-        let Some((name, value)) = text.split_once(':') else {
-            return Err(io::Error::new(ErrorKind::InvalidData, "Malformed HTTP response header"));
+        let Some(colon) = raw.iter().position(|&b| b == b':') else {
+            // Folded continuation or header without ':': skip while still counting toward the cap.
+            continue;
         };
-        let name = name.to_ascii_lowercase();
-        if name.is_empty() || !name.bytes().all(is_tchar) {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "Invalid HTTP response header name",
-            ));
+        let raw_name = &raw[..colon];
+        let raw_value = &raw[colon + 1..];
+        if raw_name.is_empty() || !raw_name.iter().copied().all(is_tchar) {
+            if is_framing_header(raw_name) {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "Invalid HTTP framing header name",
+                ));
+            }
+            continue;
         }
-        headers.push((name, value.trim_matches([' ', '\t']).to_string()));
+        let name = String::from_utf8_lossy(raw_name).to_ascii_lowercase();
+        let trimmed_value = trim_ows(raw_value);
+        let value_ok = trimmed_value.iter().copied().all(is_header_value_byte);
+        let value = match (value_ok, std::str::from_utf8(trimmed_value)) {
+            (true, Ok(value)) => value,
+            _ => {
+                if name == "content-length" || name == "transfer-encoding" {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Invalid HTTP framing header value",
+                    ));
+                }
+                continue;
+            }
+        };
+        headers.push((name, value.to_string()));
     }
 }
 
@@ -1305,4 +1382,54 @@ fn open_fresh_reader(
         HttpStream::Plain(tcp)
     };
     Ok(BufReader::with_capacity(READ_BUF_BYTES, stream))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_env_proxy_value_handles_default_ports_bare_hosts_auth_and_schemes() {
+        assert_eq!(
+            parse_env_proxy_value("http://127.0.0.1:80"),
+            Some(ResolvedProxy {
+                host: "127.0.0.1".into(),
+                port: 80,
+                auth: None,
+            })
+        );
+        assert_eq!(
+            parse_env_proxy_value("http://proxy.local"),
+            Some(ResolvedProxy {
+                host: "proxy.local".into(),
+                port: 80,
+                auth: None,
+            })
+        );
+        assert_eq!(
+            parse_env_proxy_value("127.0.0.1:3128"),
+            Some(ResolvedProxy {
+                host: "127.0.0.1".into(),
+                port: 3128,
+                auth: None,
+            })
+        );
+        assert_eq!(
+            parse_env_proxy_value("user:pass@proxy.local:3128"),
+            Some(ResolvedProxy {
+                host: "proxy.local".into(),
+                port: 3128,
+                auth: Some("user:pass".into()),
+            })
+        );
+        assert_eq!(
+            parse_env_proxy_value("http://u:p%40ss@proxy.local:8080"),
+            Some(ResolvedProxy {
+                host: "proxy.local".into(),
+                port: 8080,
+                auth: Some("u:p@ss".into()),
+            })
+        );
+        assert_eq!(parse_env_proxy_value("socks5://127.0.0.1:1080"), None);
+    }
 }
