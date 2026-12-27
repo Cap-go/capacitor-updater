@@ -1176,21 +1176,60 @@ void cg_store_capture_reset_state(cg_engine *engine, cg_reset_state *out) {
 }
 
 uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, const cg_reset_state *state) {
-    char *path = trimmed_empty(cg_or_empty(state->current_bundle_path)) ? builtin_path(engine)
-                                                                        : cg_strdup(state->current_bundle_path);
+    char *builtin = builtin_path(engine);
+    const char *raw_path = cg_or_empty(state->current_bundle_path);
+    char *path = NULL;
+    if (trimmed_empty(raw_path) || strcmp(raw_path, builtin) == 0 || strcmp(raw_path, "public") == 0) {
+        path = cg_strdup(builtin);
+    } else {
+        size_t len = strlen(raw_path);
+        while (len > 0 && raw_path[len - 1] == '/') len--;
+        const char *start = raw_path;
+        for (size_t i = len; i > 0; i--) {
+            if (raw_path[i - 1] == '/') {
+                start = raw_path + i;
+                break;
+            }
+        }
+        size_t id_len = (size_t)((raw_path + len) - start);
+        char *candidate_id = id_len > 0 ? cg_strndup(start, id_len) : NULL;
+        if (candidate_id && strcmp(candidate_id, CG_BUNDLE_ID_BUILTIN) != 0 &&
+            cg_store_bundle_exists(engine, candidate_id)) {
+            path = cg_strdup(raw_path);
+        } else {
+            cg_warn(&engine->host,
+                    "Previous bundle '%s' no longer exists during reset restore; falling back to builtin",
+                    candidate_id ? candidate_id : raw_path);
+            path = cg_strdup(builtin);
+        }
+        free(candidate_id);
+    }
     KV_PUT_KEY(engine, keys.server_path, path);
     free(path);
-    const char *fallback = cg_or_empty(state->fallback_bundle_id);
-    KV_PUT_KEY(engine, keys.fallback, *fallback ? fallback : CG_BUNDLE_ID_BUILTIN);
-    const char *next = state->next_bundle_id && *state->next_bundle_id ? state->next_bundle_id : NULL;
+    free(builtin);
+    const char *raw_fallback = cg_or_empty(state->fallback_bundle_id);
+    const char *fallback = CG_BUNDLE_ID_BUILTIN;
+    if (*raw_fallback && strcmp(raw_fallback, CG_BUNDLE_ID_BUILTIN) != 0 &&
+        cg_store_bundle_exists(engine, raw_fallback)) {
+        fallback = raw_fallback;
+    }
+    KV_PUT_KEY(engine, keys.fallback, fallback);
+    const char *raw_next = state->next_bundle_id;
+    const char *next = NULL;
+    if (raw_next && *raw_next &&
+        (strcmp(raw_next, CG_BUNDLE_ID_BUILTIN) == 0 || cg_store_bundle_exists(engine, raw_next))) {
+        next = raw_next;
+    }
     KV_PUT_KEY(engine, keys.next, next);
     return atomic_fetch_add(&engine->active_bundle_generation, 1) + 1;
 }
 
 void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state) {
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_lock(&engine->active_bundle_lock);
     (void)cg_store_restore_reset_state_locked(engine, state);
     cg_unlock(&engine->active_bundle_lock);
+    cg_engine_storage_unlock(sl);
 }
 
 uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine) {

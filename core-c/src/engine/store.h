@@ -152,7 +152,7 @@ void cg_store_finalize_pending_reload(cg_engine *engine, const cg_bundle_info *b
 /* *out initialized. */
 void cg_store_capture_reset_state(cg_engine *engine, cg_reset_state *out);
 void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state);
-/* Caller holds engine->active_bundle_lock. Returns the bumped active_bundle_generation. */
+/* Caller holds storage_lock and engine->active_bundle_lock. Returns the bumped active_bundle_generation. */
 uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, const cg_reset_state *state);
 void cg_store_prepare_reset_state_for_transition(cg_engine *engine);
 uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine);

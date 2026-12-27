@@ -487,9 +487,11 @@ static bool restore_reset_state_if_active_generation_matches(cg_engine *engine, 
                                                              uint64_t expected_next_gen, uint64_t expected_active_gen,
                                                              uint64_t *restored_gen_out) {
     cg_lock(&engine->plugin.next_bundle_lock);
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_lock(&engine->active_bundle_lock);
     if (atomic_load(&engine->active_bundle_generation) != expected_active_gen) {
         cg_unlock(&engine->active_bundle_lock);
+        cg_engine_storage_unlock(sl);
         cg_unlock(&engine->plugin.next_bundle_lock);
         return false;
     }
@@ -508,6 +510,7 @@ static bool restore_reset_state_if_active_generation_matches(cg_engine *engine, 
     uint64_t restored_gen = cg_store_restore_reset_state_locked(engine, &restored);
     cg_reset_state_clear(&restored);
     cg_unlock(&engine->active_bundle_lock);
+    cg_engine_storage_unlock(sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
     if (restored_gen_out) *restored_gen_out = restored_gen;
     return true;
@@ -948,7 +951,12 @@ void cg_ready_arm_splashscreen_timeout_if_needed(cg_engine *engine) {
     {
         cg_plugin_state *state = cg_plugin_lock_state(engine);
         timeout = state->config.auto_splashscreen_timeout_ms;
-        if (timeout == 0 || state->splash_timer_active || state->in_background || state->auto_splashscreen_timed_out) {
+        if (timeout == 0 || state->splash_timer_active || state->auto_splashscreen_timed_out) {
+            cg_plugin_unlock_state(engine);
+            return;
+        }
+        if (state->in_background) {
+            state->background_splash_shown = true;
             cg_plugin_unlock_state(engine);
             return;
         }
@@ -971,7 +979,7 @@ void cg_ready_show_splashscreen(cg_engine *engine) {
     {
         cg_plugin_state *state = cg_plugin_lock_state(engine);
         state->auto_splashscreen_timed_out = false;
-        state->background_splash_shown = false;
+        state->background_splash_shown = state->in_background;
         state->splash_timer_active = false;
         atomic_fetch_add(&engine->plugin.splash_timer, 1);
         cg_plugin_unlock_state(engine);
