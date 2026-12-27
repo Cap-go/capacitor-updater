@@ -310,8 +310,8 @@ static void check_revert_for_generation(cg_engine *engine, bool has_expected_gen
             cg_bundle_info latest;
             cg_store_current_bundle_locked(engine, &latest);
             cg_bundle_status latest_status = cg_bundle_info_status(&latest);
-            bool confirmed =
-                strcmp(latest.id, current.id) != 0 || latest_status == CG_BUNDLE_SUCCESS || latest_status == CG_BUNDLE_ERROR;
+            bool confirmed = strcmp(latest.id, current.id) != 0 || latest_status == CG_BUNDLE_SUCCESS ||
+                             (latest_status == CG_BUNDLE_ERROR && cg_bundle_info_status(&current) != CG_BUNDLE_ERROR);
             cg_bundle_info_clear(&latest);
             if (confirmed) {
                 skip = true;
@@ -476,27 +476,32 @@ cg_reload_outcome cg_ready_reload_app_outcome_for(cg_engine *engine, bool has_ex
             return CG_RELOAD_SUPERSEDED;
         int64_t wait = cg_ready_app_ready_check_timeout(engine);
         cg_ready_check_app_ready_for_tokens(engine, wait, has_expected, expected_active_gen, expected_storage_rev);
-        emit_app_reloaded(engine);
-        bool ready = cg_ready_wait_for_app_ready(engine, token, wait);
         if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev))
             return CG_RELOAD_SUPERSEDED;
-        return ready ? CG_RELOAD_OK : CG_RELOAD_APP_READY_NOT_RECEIVED;
+        emit_app_reloaded(engine);
+        bool ready = cg_ready_wait_for_app_ready(engine, token, wait);
+        if (!ready) return CG_RELOAD_APP_READY_NOT_RECEIVED;
+        return active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev)
+                   ? CG_RELOAD_SUPERSEDED
+                   : CG_RELOAD_OK;
     }
     cg_ready_arm_pending_ready_wait(engine);
     if (!cg_ready_apply_current_bundle(engine)) {
+        if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev))
+            return CG_RELOAD_SUPERSEDED;
         cg_ready_clear_pending_ready_wait(engine);
-        return active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev)
-                   ? CG_RELOAD_SUPERSEDED
-                   : CG_RELOAD_HOST_REJECTED;
+        return CG_RELOAD_HOST_REJECTED;
     }
-    if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev)) {
-        cg_ready_clear_pending_ready_wait(engine);
+    if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev))
         return CG_RELOAD_SUPERSEDED;
-    }
     cg_ready_check_app_ready_for_tokens(engine, cg_ready_app_ready_check_timeout(engine), has_expected,
                                         expected_active_gen, expected_storage_rev);
+    if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev))
+        return CG_RELOAD_SUPERSEDED;
     emit_app_reloaded(engine);
-    return CG_RELOAD_OK;
+    return active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev)
+               ? CG_RELOAD_SUPERSEDED
+               : CG_RELOAD_OK;
 }
 
 cg_reload_outcome cg_ready_reload_app_outcome(cg_engine *engine) {
@@ -519,8 +524,12 @@ cg_reload_outcome cg_ready_reload_without_waiting_for(cg_engine *engine, bool ha
         return CG_RELOAD_SUPERSEDED;
     cg_ready_check_app_ready_for_tokens(engine, cg_ready_app_ready_check_timeout(engine), has_expected,
                                         expected_active_gen, expected_storage_rev);
+    if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev))
+        return CG_RELOAD_SUPERSEDED;
     emit_app_reloaded(engine);
-    return CG_RELOAD_OK;
+    return active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev)
+               ? CG_RELOAD_SUPERSEDED
+               : CG_RELOAD_OK;
 }
 
 bool cg_ready_reload_without_waiting(cg_engine *engine) {
@@ -548,7 +557,9 @@ void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, 
 
 static bool restore_reset_state_if_active_generation_matches(cg_engine *engine, const cg_reset_state *previous,
                                                              uint64_t expected_next_gen, uint64_t expected_active_gen,
-                                                             uint64_t expected_storage_rev, uint64_t *restored_gen_out,
+                                                             uint64_t expected_storage_rev,
+                                                             const char *restore_target_id, bool has_restore_status,
+                                                             cg_bundle_status restore_status, uint64_t *restored_gen_out,
                                                              uint64_t *restored_storage_rev_out) {
     cg_lock(&engine->plugin.next_bundle_lock);
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
@@ -581,6 +592,15 @@ static bool restore_reset_state_if_active_generation_matches(cg_engine *engine, 
         cg_store_restore_reset_state_locked(engine, sl, &restored, &restored_storage_rev, &warn_msg);
     cg_reset_state_clear(&restored);
     cg_unlock(&engine->active_bundle_lock);
+    if (restore_target_id && *restore_target_id && has_restore_status && restore_status != CG_BUNDLE_PENDING) {
+        cg_bundle_info target;
+        cg_store_get_bundle_info_locked(engine, restore_target_id, &target);
+        if (!cg_bundle_info_is_deleting(&target) && !cg_bundle_info_is_deleted(&target) &&
+            cg_bundle_info_status(&target) == CG_BUNDLE_PENDING) {
+            cg_store_set_bundle_status_locked(engine, restore_target_id, restore_status);
+        }
+        cg_bundle_info_clear(&target);
+    }
     cg_engine_storage_unlock(sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
     if (warn_msg) {
@@ -592,14 +612,16 @@ static bool restore_reset_state_if_active_generation_matches(cg_engine *engine, 
     return true;
 }
 
-bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *previous, uint64_t expected_next_gen,
-                                     uint64_t expected_active_gen, uint64_t expected_storage_rev,
-                                     const char *context) {
+bool cg_ready_restore_if_still_owner_with_status(cg_engine *engine, const cg_reset_state *previous,
+                                                 uint64_t expected_next_gen, uint64_t expected_active_gen,
+                                                 uint64_t expected_storage_rev, const char *restore_target_id,
+                                                 bool has_restore_status, cg_bundle_status restore_status,
+                                                 const char *context) {
     uint64_t restored_gen = 0;
     uint64_t restored_storage_rev = 0;
     if (restore_reset_state_if_active_generation_matches(engine, previous, expected_next_gen, expected_active_gen,
-                                                         expected_storage_rev, &restored_gen,
-                                                         &restored_storage_rev)) {
+                                                         expected_storage_rev, restore_target_id, has_restore_status,
+                                                         restore_status, &restored_gen, &restored_storage_rev)) {
         if (activation_matches(engine, restored_gen, restored_storage_rev)) {
             cg_ready_restore_live_bundle(engine);
             bool in_background = cg_plugin_lock_state(engine)->in_background;
@@ -616,6 +638,13 @@ bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *pr
     }
     cg_info(&engine->host, "%s: skipping restore because a newer bundle activation superseded it", context);
     return false;
+}
+
+bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *previous, uint64_t expected_next_gen,
+                                     uint64_t expected_active_gen, uint64_t expected_storage_rev,
+                                     const char *context) {
+    return cg_ready_restore_if_still_owner_with_status(engine, previous, expected_next_gen, expected_active_gen,
+                                                       expected_storage_rev, NULL, false, CG_BUNDLE_PENDING, context);
 }
 
 bool cg_ready_restore_failed_set_activation(cg_engine *engine, const cg_set_bundle_attempt *attempt,
@@ -699,20 +728,6 @@ static bool should_restore_after_reload_failure(cg_engine *engine, cg_reload_out
     return should_restore;
 }
 
-static void restore_pending_status_if_unchanged(cg_engine *engine, const char *id, bool had_previous_status,
-                                                cg_bundle_status previous_status) {
-    if (!had_previous_status || previous_status == CG_BUNDLE_PENDING || !id || !*id) return;
-    cg_storage_lock *sl = cg_engine_storage_lock(engine);
-    cg_bundle_info target;
-    cg_store_get_bundle_info_locked(engine, id, &target);
-    if (!cg_bundle_info_is_deleting(&target) && !cg_bundle_info_is_deleted(&target) &&
-        cg_bundle_info_status(&target) == CG_BUNDLE_PENDING) {
-        cg_store_set_bundle_status_locked(engine, id, previous_status);
-    }
-    cg_bundle_info_clear(&target);
-    cg_engine_storage_unlock(sl);
-}
-
 cg_direct_apply_outcome cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *bundle) {
     const char *step_version = cg_crash_guard_step_version(bundle);
     cg_crash_guard_begin_native_step(engine, CG_STEP_SET, step_version, bundle->id);
@@ -732,16 +747,15 @@ cg_direct_apply_outcome cg_ready_apply_downloaded_bundle(cg_engine *engine, cons
             cg_ready_clear_next_if_unchanged(engine, staged.queue_generation, bundle->id,
                                              staged.previous_state.next_bundle_id);
             result = CG_DIRECT_APPLY_OK;
+        } else if (outcome == CG_RELOAD_APP_READY_NOT_RECEIVED &&
+                   !activation_matches(engine, staged.active_gen, staged.storage_rev)) {
+            cg_info(&engine->host, "Direct update reload superseded by a newer bundle activation; skipping restore");
+            result = CG_DIRECT_APPLY_SUPERSEDED;
         } else if (!should_restore_after_reload_failure(engine, outcome, bundle)) {
-            if (!activation_matches(engine, staged.active_gen, staged.storage_rev)) {
-                cg_info(&engine->host, "Direct update reload superseded by a newer bundle activation; skipping restore");
-                result = CG_DIRECT_APPLY_SUPERSEDED;
-            } else {
-                (void)cg_store_clear_next_bundle_if_matches(engine, bundle->id);
-                cg_error_log(&engine->host, "Direct update reload did not confirm in time after staging bundle: %s",
-                             bundle->id);
-                result = CG_DIRECT_APPLY_WATCHDOG;
-            }
+            (void)cg_store_clear_next_bundle_if_matches(engine, bundle->id);
+            cg_error_log(&engine->host, "Direct update reload did not confirm in time after staging bundle: %s",
+                         bundle->id);
+            result = CG_DIRECT_APPLY_WATCHDOG;
         } else {
             (void)cg_ready_restore_if_still_owner(engine, &staged.previous_state, staged.queue_generation,
                                                   staged.active_gen, staged.storage_rev,
@@ -854,8 +868,7 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
         cg_staged_transition staged = {0};
         bool staged_ok;
         if (is_builtin) {
-            cg_store_prepare_reset_transition_atomic(engine, &staged);
-            staged_ok = true;
+            staged_ok = cg_store_stage_reset_to_bundle_atomic(engine, CG_BUNDLE_ID_BUILTIN, false, &staged);
         } else {
             staged_ok = cg_store_stage_pending_reload_atomic(engine, &next, false, &staged);
         }
@@ -938,13 +951,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
             cg_info(host, "Resetting to pending bundle: %s", cg_bundle_info_version_name(&pending));
             bool is_builtin = cg_bundle_info_is_builtin(&pending);
             cg_staged_transition staged = {0};
-            bool has_staged;
-            if (is_builtin) {
-                cg_store_prepare_reset_transition_atomic(engine, &staged);
-                has_staged = true;
-            } else {
-                has_staged = cg_store_stage_reset_to_bundle_atomic(engine, pending.id, &staged);
-            }
+            bool has_staged = cg_store_stage_reset_to_bundle_atomic(engine, pending.id, false, &staged);
             if (has_staged) {
                 cg_reload_outcome outcome =
                     cg_ready_reload_app_outcome_for(engine, true, staged.active_gen, staged.storage_rev);
@@ -969,18 +976,12 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                         cg_bundle_info_clear(&latest);
                     }
                     if (should_restore_after_reload_failure(engine, outcome, &pending) && !watchdog_handled) {
-                        bool restored = cg_ready_restore_if_still_owner(
+                        (void)cg_ready_restore_if_still_owner_with_status(
                             engine, &staged.previous_state, staged.queue_generation, staged.active_gen,
-                            staged.storage_rev, "Reset to pending bundle failed");
-                        if (restored && !is_builtin) {
-                            restore_pending_status_if_unchanged(engine, pending.id, staged.had_previous_status,
-                                                                staged.previous_status);
-                        }
+                            staged.storage_rev, !is_builtin ? pending.id : NULL,
+                            !is_builtin && staged.had_previous_status, staged.previous_status,
+                            "Reset to pending bundle failed");
                     } else {
-                        if (activation_matches(engine, staged.active_gen, staged.storage_rev)) {
-                            cg_store_preserve_fallback_for_watchdog(engine, &staged.previous_state,
-                                                                    cg_bundle_info_id(&pending));
-                        }
                         cg_ready_clear_next_if_unchanged(engine, initial_queue_gen, pending.id, initial_next_id);
                     }
                     result = false;
@@ -1000,7 +1001,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
         if (allowed) {
             cg_info(host, "Resetting to: %s", cg_bundle_info_version_name(&fallback));
             cg_staged_transition staged = {0};
-            bool has_staged = cg_store_stage_reset_to_bundle_atomic(engine, fallback.id, &staged);
+            bool has_staged = cg_store_stage_reset_to_bundle_atomic(engine, fallback.id, true, &staged);
             if (has_staged) {
                 cg_reload_outcome outcome =
                     cg_ready_reload_app_outcome_for(engine, true, staged.active_gen, staged.storage_rev);
@@ -1020,16 +1021,10 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                 }
                 if (!internal) {
                     if (should_restore_after_reload_failure(engine, outcome, &fallback)) {
-                        bool restored = cg_ready_restore_if_still_owner(
+                        (void)cg_ready_restore_if_still_owner_with_status(
                             engine, &staged.previous_state, staged.queue_generation, staged.active_gen,
-                            staged.storage_rev, "Reset to fallback bundle failed");
-                        if (restored) {
-                            restore_pending_status_if_unchanged(engine, fallback.id, staged.had_previous_status,
-                                                                staged.previous_status);
-                        }
-                    } else if (activation_matches(engine, staged.active_gen, staged.storage_rev)) {
-                        cg_store_preserve_fallback_for_watchdog(engine, &staged.previous_state,
-                                                                cg_bundle_info_id(&fallback));
+                            staged.storage_rev, fallback.id, staged.had_previous_status, staged.previous_status,
+                            "Reset to fallback bundle failed");
                     }
                     cg_staged_transition_clear(&staged);
                     goto done;
@@ -1083,11 +1078,28 @@ cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generat
     bool auto_delete_previous = config.auto_delete_previous;
     cg_plugin_config_clear(&config);
     cg_set_success_plan success_plan = {0};
+    bool eligible = false;
     {
         cg_lock(&engine->plugin.confirmation);
-        cg_store_set_success_quiet_plan(engine, current.id, auto_delete_previous, &success_plan);
-        cg_store_clear_incomplete_download_retry_state(engine, current.id, cg_bundle_info_version_name(&current));
+        cg_bundle_info latest;
+        cg_store_current_bundle_locked(engine, &latest);
+        eligible = strcmp(latest.id, current.id) == 0 &&
+                   (cg_bundle_info_is_builtin(&latest) || !cg_bundle_info_is_error(&latest));
+        cg_bundle_info_clear(&latest);
+        if (eligible) {
+            cg_store_set_success_quiet_plan(engine, current.id, auto_delete_previous, &success_plan);
+            cg_store_clear_incomplete_download_retry_state(engine, current.id, cg_bundle_info_version_name(&current));
+        }
         cg_unlock(&engine->plugin.confirmation);
+    }
+    if (!eligible) {
+        cg_info(&engine->host, "Ignoring notifyAppReady because bundle %s is no longer eligible for confirmation",
+                current.id);
+        cg_bundle_info_clear(&current);
+        cg_store_current_bundle(engine, &current);
+        cj *out = cj_objv("bundle", cg_bundle_info_to_js(&current), NULL);
+        cg_bundle_info_clear(&current);
+        return out;
     }
     cg_store_finish_set_success(engine, &success_plan);
     cg_telemetry_report_app_launch_ready(engine, &current);

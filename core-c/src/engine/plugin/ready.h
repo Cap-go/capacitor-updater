@@ -66,6 +66,11 @@ bool cg_ready_reload_without_waiting(cg_engine *engine);
 cg_direct_apply_outcome cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *bundle);
 void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id,
                                       const char *previous_next_id);
+bool cg_ready_restore_if_still_owner_with_status(cg_engine *engine, const cg_reset_state *previous,
+                                                 uint64_t expected_next_gen, uint64_t expected_active_gen,
+                                                 uint64_t expected_storage_rev, const char *restore_target_id,
+                                                 bool has_restore_status, cg_bundle_status restore_status,
+                                                 const char *context);
 bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *previous, uint64_t expected_next_gen,
                                      uint64_t expected_active_gen, uint64_t expected_storage_rev,
                                      const char *context);

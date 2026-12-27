@@ -4522,10 +4522,14 @@ static bool test_38_notify_app_ready_and_rollback_log_reentry(void) {
     cj_free(engine_call(eb, "test.pluginForeground", NULL));
     bool b_reentered = false;
     bool b_failed_ev = false;
+    bool b_rolled_builtin = false;
     for (int i = 0; i < 200; i++) {
         b_reentered = atomic_load(&hb->reenter_ready_done);
         b_failed_ev = host_has_event(hb, "updateFailed");
-        if (b_reentered && b_failed_ev) break;
+        cj *cur_b = engine_call(eb, "bundleCurrent", NULL);
+        b_rolled_builtin = streq(cj_get_str(cj_get(cur_b, "value"), "id"), "builtin");
+        cj_free(cur_b);
+        if (b_reentered && b_failed_ev && b_rolled_builtin) break;
         usleep(10000);
     }
     usleep(200000);
@@ -4535,8 +4539,9 @@ static bool test_38_notify_app_ready_and_rollback_log_reentry(void) {
 
     CHECK(a_reentered && a_success,
           "re-entrant notifyAppReady during notifyAppReady must not deadlock (re=%d ok=%d)", a_reentered, a_success);
-    CHECK(b_reentered && b_failed_ev,
-          "re-entrant notifyAppReady during rollback must not deadlock (re=%d fail=%d)", b_reentered, b_failed_ev);
+    CHECK(b_reentered && b_failed_ev && b_rolled_builtin,
+          "re-entrant notifyAppReady during rollback must not deadlock and must roll back to builtin (re=%d fail=%d builtin=%d)",
+          b_reentered, b_failed_ev, b_rolled_builtin);
     return true;
 }
 

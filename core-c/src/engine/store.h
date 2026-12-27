@@ -211,7 +211,8 @@ uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, struct cg_storag
 void cg_store_prepare_reset_state_for_transition(cg_engine *engine);
 uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine, uint64_t *storage_rev_out);
 void cg_store_prepare_reset_transition_atomic(cg_engine *engine, cg_staged_transition *out);
-bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target_id, cg_staged_transition *out);
+bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target_id, bool clear_all_next,
+                                           cg_staged_transition *out);
 /* Restores keys.fallback from previous_state (or builtin when empty or equal to activating_id)
  * under storage_lock without host callbacks, so a watchdog rollback still sees the previous fallback. */
 void cg_store_preserve_fallback_for_watchdog(cg_engine *engine, const cg_reset_state *previous_state,

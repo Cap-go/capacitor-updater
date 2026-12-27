@@ -672,7 +672,7 @@ static bool resolve_preview_fallback(cg_engine *engine, const char *reason, cg_b
     return false;
 }
 
-static bool reset_to_preview_fallback(cg_engine *engine) {
+static bool reset_to_preview_fallback(cg_engine *engine, uint64_t *active_gen_out, uint64_t *storage_rev_out) {
     cg_bundle_info fallback;
     if (!resolve_preview_fallback(engine, "leave preview", &fallback)) return false;
     cg_info(&engine->host, "Resetting to preview fallback bundle: %s", cg_bundle_info_version_name(&fallback));
@@ -688,8 +688,14 @@ static bool reset_to_preview_fallback(cg_engine *engine) {
             cg_info(&engine->host, "Leave preview reload superseded by a newer bundle activation");
         } else {
             cg_store_finalize_reset_transition(engine, staged.previous_name, false);
-            cg_plugin_emit_set_event(engine, &fallback);
-            ok = true;
+            if (!tokens_match(engine, staged.active_gen, staged.storage_rev)) {
+                cg_info(&engine->host, "Leave preview reload superseded by a newer bundle activation");
+            } else {
+                cg_plugin_emit_set_event(engine, &fallback);
+                if (active_gen_out) *active_gen_out = staged.active_gen;
+                if (storage_rev_out) *storage_rev_out = staged.storage_rev;
+                ok = true;
+            }
         }
     }
     cg_staged_transition_clear(&staged);
@@ -700,8 +706,14 @@ static bool reset_to_preview_fallback(cg_engine *engine) {
 /* `resetPreview()` and the shake menu "leave preview" action. */
 bool cg_preview_leave_preview_session(cg_engine *engine) {
     cg_plugin_preview_loader(engine, true, "leave-preview-session");
-    if (!reset_to_preview_fallback(engine)) {
+    uint64_t active_gen = 0;
+    uint64_t storage_rev = 0;
+    if (!reset_to_preview_fallback(engine, &active_gen, &storage_rev)) {
         cg_plugin_preview_loader(engine, false, "leave-preview-session-failed");
+        return false;
+    }
+    if (!tokens_match(engine, active_gen, storage_rev)) {
+        cg_plugin_preview_loader(engine, false, "leave-preview-session-superseded");
         return false;
     }
     end_preview_session(engine, true);

@@ -515,8 +515,7 @@ static bool install_next_once(cg_engine *engine, bool require_background, char *
     cg_staged_transition staged = {0};
     bool staged_ok;
     if (is_builtin) {
-        cg_store_prepare_reset_transition_atomic(engine, &staged);
-        staged_ok = true;
+        staged_ok = cg_store_stage_reset_to_bundle_atomic(engine, CG_BUNDLE_ID_BUILTIN, false, &staged);
     } else {
         staged_ok = cg_store_stage_pending_reload_atomic(engine, &next, true, &staged);
     }
@@ -562,20 +561,10 @@ static bool install_next_once(cg_engine *engine, bool require_background, char *
             installed = true;
         } else {
             cg_error_log(&engine->host, "Update to bundle: %s Failed!", cg_bundle_info_version_name(&next));
-            bool restored = cg_ready_restore_if_still_owner(engine, &staged.previous_state, staged.queue_generation,
-                                                            staged.active_gen, staged.storage_rev,
-                                                            "Background install reload failed");
-            if (restored && !is_builtin && staged.had_previous_status) {
-                cg_storage_lock *sl = cg_engine_storage_lock(engine);
-                cg_bundle_info live;
-                cg_store_get_bundle_info_locked(engine, next.id, &live);
-                if (!cg_bundle_info_is_deleting(&live) && !cg_bundle_info_is_deleted(&live) &&
-                    !cg_bundle_info_is_error(&live)) {
-                    cg_store_set_bundle_status_locked(engine, next.id, staged.previous_status);
-                }
-                cg_bundle_info_clear(&live);
-                cg_engine_storage_unlock(sl);
-            }
+            (void)cg_ready_restore_if_still_owner_with_status(
+                engine, &staged.previous_state, staged.queue_generation, staged.active_gen, staged.storage_rev,
+                !is_builtin ? next.id : NULL, !is_builtin && staged.had_previous_status, staged.previous_status,
+                "Background install reload failed");
         }
     }
     if (guarded) cg_crash_guard_end_native_step(engine, cg_crash_guard_step_version(&next));

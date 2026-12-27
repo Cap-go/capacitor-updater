@@ -578,23 +578,15 @@ impl Engine {
             self.host.info("Update delayed until delay conditions met");
             return InstallAttempt::NoWork;
         }
-        let (current, next, previous_state, reload_queue_gen, _before_active) = {
+        let (current, next, initial_queue_gen) = {
             let storage_coord = self.storage_coord();
             let _guard = self.plugin.next_bundle_lock.lock_or_recover();
             let _storage_guard = storage_coord.lock.lock_or_recover();
-            let _active_guard = self.active_bundle_lock.lock_or_recover();
             let next_gen = self
                 .plugin
                 .next_bundle_generation
                 .load(std::sync::atomic::Ordering::SeqCst);
-            let active_gen = self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst);
-            (
-                self.current_bundle_quiet(),
-                self.next_bundle_quiet(),
-                self.capture_reset_state(),
-                next_gen,
-                (active_gen, storage_coord.current_rev()),
-            )
+            (self.current_bundle_quiet(), self.next_bundle_quiet(), next_gen)
         };
         let Some(next) = next else {
             return InstallAttempt::NoWork;
@@ -615,23 +607,13 @@ impl Engine {
                 next.id(),
             )
         });
-        let previous_name = current.version_name().to_string();
-        let previous_next_status = next.status();
-        let staged_active = if next.is_builtin() {
-            Some(self.prepare_reset_state_for_transition_with_generation())
+        let initial_next_id = next.id().to_string();
+        let staged = if next.is_builtin() {
+            self.stage_reset_to_bundle_atomic(ID_BUILTIN, false)
         } else {
-            let staged = self.stage_pending_reload_with_generation(&next);
-            if staged.is_some() {
-                let storage_coord = self.storage_coord();
-                let _guard = storage_coord.lock.lock_or_recover();
-                let live = self.get_bundle_info_quiet(Some(next.id()));
-                if !live.is_deleting() && !live.is_deleted() {
-                    self.set_bundle_status_quiet(next.id(), crate::bundle::BundleStatus::Pending);
-                }
-            }
-            staged
+            self.stage_pending_reload_atomic(&next, true)
         };
-        let Some(staged_active) = staged_active else {
+        let Some(staged) = staged else {
             if !next.is_builtin() {
                 let failed_version = {
                     let storage_coord = self.storage_coord();
@@ -654,44 +636,50 @@ impl Engine {
                 .error(format!("Update to bundle: {} Failed!", next.version_name()));
             return InstallAttempt::Failed {
                 id: next.id().to_string(),
-                next_gen: reload_queue_gen,
+                next_gen: initial_queue_gen,
             };
         };
-        if self.reload_app() {
-            if self.current_activation_tokens() != staged_active {
+        let outcome = self.reload_app_outcome_for(Some(staged.active_tokens));
+        match outcome {
+            super::ready::ReloadOutcome::Reloaded => {
+                if self.current_activation_tokens() != staged.active_tokens {
+                    self.host
+                        .info("Background install reload superseded by a newer bundle activation");
+                    return InstallAttempt::NoWork;
+                }
+                if next.is_builtin() {
+                    self.finalize_reset_transition(&staged.previous_name, false);
+                } else {
+                    self.finalize_pending_reload(&next, &staged.previous_name);
+                }
+                self.host.info(format!("Updated to bundle: {}", next.version_name()));
+                self.emit_set_event(&next);
+                self.clear_next_if_unchanged(initial_queue_gen, next.id(), Some(initial_next_id.as_str()));
+                InstallAttempt::Installed
+            }
+            super::ready::ReloadOutcome::Superseded => {
                 self.host
                     .info("Background install reload superseded by a newer bundle activation");
-                return InstallAttempt::NoWork;
+                InstallAttempt::NoWork
             }
-            if next.is_builtin() {
-                self.finalize_reset_transition(&previous_name, false);
-            } else {
-                self.finalize_pending_reload(&next, &previous_name);
-            }
-            self.host.info(format!("Updated to bundle: {}", next.version_name()));
-            self.emit_set_event(&next);
-            self.clear_next_if_unchanged(reload_queue_gen, next.id(), previous_state.next_bundle_id.as_deref());
-            InstallAttempt::Installed
-        } else {
-            let restored = self.restore_if_still_owner(
-                &previous_state,
-                reload_queue_gen,
-                staged_active,
-                "Background install reload failed",
-            );
-            if restored && !next.is_builtin() {
-                let storage_coord = self.storage_coord();
-                let _guard = storage_coord.lock.lock_or_recover();
-                let live = self.get_bundle_info_quiet(Some(next.id()));
-                if !live.is_deleting() && !live.is_deleted() && !live.is_error() {
-                    self.set_bundle_status_quiet(next.id(), previous_next_status);
+            super::ready::ReloadOutcome::HostRejected | super::ready::ReloadOutcome::AppReadyNotReceived => {
+                if self.should_restore_after_reload_failure(outcome, &next) {
+                    self.restore_if_still_owner_with_status(
+                        &staged.previous_state,
+                        staged.queue_generation,
+                        staged.active_tokens,
+                        (!next.is_builtin()).then_some((next.id(), staged.previous_target_status)),
+                        "Background install reload failed",
+                    );
+                } else {
+                    self.clear_next_if_unchanged(initial_queue_gen, next.id(), Some(initial_next_id.as_str()));
                 }
-            }
-            self.host
-                .error(format!("Update to bundle: {} Failed!", next.version_name()));
-            InstallAttempt::Failed {
-                id: next.id().to_string(),
-                next_gen: reload_queue_gen,
+                self.host
+                    .error(format!("Update to bundle: {} Failed!", next.version_name()));
+                InstallAttempt::Failed {
+                    id: next.id().to_string(),
+                    next_gen: initial_queue_gen,
+                }
             }
         }
     }
@@ -1612,6 +1600,17 @@ impl Engine {
                 super::ready::DirectApplyOutcome::Applied => {
                     self.emit_set_event(next);
                     let end = CycleEnd::new("update installed", latest_version, next, false, planned);
+                    self.end_update_cycle(end);
+                }
+                super::ready::DirectApplyOutcome::Superseded => {
+                    let live = self.current_bundle();
+                    let end = CycleEnd::new(
+                        "Direct update reload superseded by a newer bundle activation",
+                        latest_version,
+                        &live,
+                        false,
+                        planned,
+                    );
                     self.end_update_cycle(end);
                 }
                 super::ready::DirectApplyOutcome::DeferredToWatchdog => {

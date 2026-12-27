@@ -1627,7 +1627,7 @@ void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state
     }
 }
 
-void cg_store_prepare_reset_transition_atomic(cg_engine *engine, cg_staged_transition *out) {
+static void prepare_reset_transition_atomic_inner(cg_engine *engine, bool clear_all_next, cg_staged_transition *out) {
     if (out) memset(out, 0, sizeof *out);
     char *path = builtin_path(engine);
     cg_lock(&engine->plugin.next_bundle_lock);
@@ -1642,13 +1642,25 @@ void cg_store_prepare_reset_transition_atomic(cg_engine *engine, cg_staged_trans
         out->storage_rev = storage_rev;
     }
     set_fallback_bundle(engine, NULL);
-    KV_PUT_KEY(engine, keys.next, NULL);
+    if (clear_all_next) {
+        KV_PUT_KEY(engine, keys.next, NULL);
+    } else {
+        cg_bundle_info queued;
+        if (next_bundle_quiet(engine, &queued)) {
+            if (strcmp(cg_bundle_info_id(&queued), CG_BUNDLE_ID_BUILTIN) == 0) KV_PUT_KEY(engine, keys.next, NULL);
+            cg_bundle_info_clear(&queued);
+        }
+    }
     cg_unlock(&engine->active_bundle_lock);
     cg_engine_storage_unlock(sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
     cg_host_will_switch_bundle(&engine->host, path);
     cg_info(&engine->host, "Current bundle set to: %s", *path ? path : CG_BUNDLE_ID_BUILTIN);
     free(path);
+}
+
+void cg_store_prepare_reset_transition_atomic(cg_engine *engine, cg_staged_transition *out) {
+    prepare_reset_transition_atomic_inner(engine, true, out);
 }
 
 uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine, uint64_t *storage_rev_out) {
@@ -1664,9 +1676,14 @@ void cg_store_prepare_reset_state_for_transition(cg_engine *engine) {
     (void)cg_store_prepare_reset_state_for_transition_with_generation(engine, NULL);
 }
 
-bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target_id, cg_staged_transition *out) {
+bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target_id, bool clear_all_next,
+                                           cg_staged_transition *out) {
     if (out) memset(out, 0, sizeof *out);
-    if (!target_id || !*target_id || strcmp(target_id, CG_BUNDLE_ID_BUILTIN) == 0) return false;
+    if (!target_id || !*target_id) return false;
+    if (strcmp(target_id, CG_BUNDLE_ID_BUILTIN) == 0) {
+        prepare_reset_transition_atomic_inner(engine, clear_all_next, out);
+        return true;
+    }
     cg_error err = CG_ERROR_INIT;
     char *dir = cg_store_bundle_directory(engine, target_id, &err);
     if (!dir) {
@@ -1716,7 +1733,15 @@ bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target
                 out->storage_rev = storage_rev;
             }
             cg_store_set_bundle_status_locked(engine, target_id, CG_BUNDLE_PENDING);
-            KV_PUT_KEY(engine, keys.next, NULL);
+            if (clear_all_next) {
+                KV_PUT_KEY(engine, keys.next, NULL);
+            } else {
+                cg_bundle_info queued;
+                if (next_bundle_quiet(engine, &queued)) {
+                    if (strcmp(cg_bundle_info_id(&queued), target_id) == 0) KV_PUT_KEY(engine, keys.next, NULL);
+                    cg_bundle_info_clear(&queued);
+                }
+            }
             preserve_fallback_for_watchdog_locked(engine, out ? &out->previous_state : &local_prev, target_id);
             if (!out) cg_reset_state_clear(&local_prev);
             ok = true;

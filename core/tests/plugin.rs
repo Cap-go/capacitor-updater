@@ -5329,11 +5329,12 @@ fn background_install_next_failure_restores_state_and_status_unless_superseded()
     wait_install_next_end(&p3);
     assert_eq!(p3.t.call("bundleCurrent", json!({}))["id"], "SUPERSED04");
     assert!(
-        p3.t.host.logs.lock().unwrap().iter().any(|(_, line)| {
-            line.contains(
-                "Background install reload failed: skipping restore because a newer bundle activation superseded it",
-            )
-        }),
+        p3.t.host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, line)| { line.contains("Background install reload superseded by a newer bundle activation") }),
         "missing superseded restore log: {:?}",
         p3.t.host.logs.lock().unwrap()
     );
@@ -8604,4 +8605,1068 @@ fn reset_use_pending_bundle_timeout_during_preview_restores_previous_preview() {
     assert!(!err.is_null(), "{err}");
     assert_eq!(p.current()["id"], prev_id);
     assert_eq!(p.t.call("previewSessionActive", json!({}))["active"], true);
+}
+
+#[test]
+fn preview_fallback_below_native_version_falls_back_to_builtin() {
+    let seed_bundle = |root: &std::path::Path, engine: &AbiEngine, id: &str, version: &str| {
+        let dir = root.join("versions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), format!("<html>{version}</html>")).unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": version,
+                        "downloaded": "2024-01-01T00:00:00.000Z",
+                        "checksum": "abc",
+                        "status": "success",
+                    },
+                }),
+            )
+            .unwrap();
+    };
+    let make_engine = |host: &Arc<capgo_updater_core::host::MemoryHost>,
+                       root: &std::path::Path,
+                       version_build: &str,
+                       version_code: &str,
+                       device_id: &str| {
+        AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "8.0.0",
+                "versionBuild": version_build,
+                "versionCode": version_code,
+                "versionOs": "14",
+                "deviceId": device_id,
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap()
+    };
+    let load_engine = |engine: &AbiEngine,
+                       root: &std::path::Path,
+                       backend_url: &str,
+                       version_build: &str,
+                       version_code: &str,
+                       allow_preview: bool| {
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "autoUpdate": false,
+                        "allowPreview": allow_preview,
+                        "resetWhenUpdate": false,
+                        "builtinMinimum": true,
+                        "autoDeleteFailed": false,
+                        "httpsOnly": false,
+                        "updateUrl": format!("{backend_url}/updates"),
+                        "statsUrl": format!("{backend_url}/stats"),
+                    },
+                    "native": {
+                        "versionName": version_build,
+                        "versionCode": version_code,
+                        "noBackupDir": root.join("nobackup").to_string_lossy(),
+                        "trackUncleanExits": false,
+                    },
+                }),
+            )
+            .unwrap();
+        engine.wait_for_cleanup_for_tests();
+    };
+    let backend = Backend::start();
+    let live_id = "live000001";
+    let prev_id = "prev000001";
+
+    // Subcase A: native upgrade with allowPreview: false ends preview and falls back to builtin.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+        host.reply_to_hook("applyBundle", json!({ "ok": true }));
+        host.reply_to_hook("previewNotice", json!({ "shown": true }));
+
+        let engine1 = make_engine(&host, root, "1.0.0", "10", "device-preview-fb-a");
+        seed_bundle(root, &engine1, live_id, "1.2.0");
+        seed_bundle(root, &engine1, prev_id, "3.0.0");
+        load_engine(&engine1, root, &backend.server.url, "1.0.0", "10", true);
+        engine1
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": live_id } }))
+            .unwrap();
+        let gen = host
+            .hooks_named("applyBundle")
+            .last()
+            .and_then(|payload| payload["readyGeneration"].as_i64())
+            .expect("applyBundle readyGeneration");
+        engine1
+            .call(
+                "pluginMethod",
+                &json!({ "name": "notifyAppReady", "args": { "loadGeneration": gen } }),
+            )
+            .unwrap();
+        engine1
+            .call("pluginMethod", &json!({ "name": "startPreviewSession", "args": {} }))
+            .unwrap();
+        engine1
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": prev_id } }))
+            .unwrap();
+        assert_eq!(
+            engine1.call("previewSessionActive", &json!({})).unwrap()["active"],
+            true
+        );
+        drop(engine1);
+
+        let engine2 = make_engine(&host, root, "2.0.0", "20", "device-preview-fb-a");
+        load_engine(&engine2, root, &backend.server.url, "2.0.0", "20", false);
+        assert_eq!(
+            engine2.call("previewSessionActive", &json!({})).unwrap()["active"],
+            false
+        );
+        assert_eq!(
+            engine2.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+            "builtin"
+        );
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|(_, msg)| {
+                msg.contains("Preview fallback bundle is below the native version for preview disabled.")
+            }),
+            "expected below-native fallback warning log: {logs:?}"
+        );
+    }
+
+    // Subcase B: resetPreview() falls back to builtin when saved fallback is below native version.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+        host.reply_to_hook("applyBundle", json!({ "ok": true }));
+        host.reply_to_hook("previewNotice", json!({ "shown": true }));
+
+        let engine = make_engine(&host, root, "1.0.0", "10", "device-preview-fb-b");
+        seed_bundle(root, &engine, live_id, "1.2.0");
+        seed_bundle(root, &engine, prev_id, "3.0.0");
+        load_engine(&engine, root, &backend.server.url, "1.0.0", "10", true);
+        engine
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": live_id } }))
+            .unwrap();
+        let gen = host
+            .hooks_named("applyBundle")
+            .last()
+            .and_then(|payload| payload["readyGeneration"].as_i64())
+            .expect("applyBundle readyGeneration");
+        engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "notifyAppReady", "args": { "loadGeneration": gen } }),
+            )
+            .unwrap();
+        engine
+            .call("pluginMethod", &json!({ "name": "startPreviewSession", "args": {} }))
+            .unwrap();
+        engine
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": prev_id } }))
+            .unwrap();
+        assert_eq!(engine.call("previewSessionActive", &json!({})).unwrap()["active"], true);
+
+        engine.call("configure", &json!({ "versionBuild": "2.0.0" })).unwrap();
+        let reset = engine
+            .call("pluginMethod", &json!({ "name": "resetPreview", "args": {} }))
+            .unwrap();
+        assert!(reset.get("reject").is_none() || reset["reject"].is_null(), "{reset}");
+        assert_eq!(
+            engine.call("previewSessionActive", &json!({})).unwrap()["active"],
+            false
+        );
+        assert_eq!(
+            engine.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+            "builtin"
+        );
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|(_, msg)| {
+                msg.contains("Preview fallback bundle is below the native version for leave preview.")
+            }),
+            "expected below-native fallback warning log: {logs:?}"
+        );
+    }
+}
+
+#[test]
+fn superseded_set_reload_does_not_arm_watchdog_for_peer_bundle() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,
+    };
+
+    struct BlockingApplyHost {
+        inner: Arc<MemoryHost>,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Host for BlockingApplyHost {
+        fn log(&self, level: capgo_updater_core::host::LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" && payload["path"].as_str().unwrap_or_default().ends_with("cand000001") {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    return Some(json!({ "ok": true }));
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let inner = Arc::new(MemoryHost::default());
+    inner.reply_to_hook("applyBundle", json!({ "ok": true }));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let host_a = Arc::new(BlockingApplyHost {
+        inner: inner.clone(),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+    let make_config = || {
+        json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "8.0.0",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "14",
+            "deviceId": "device-superseded-watchdog",
+            "builtinServerPath": "",
+            "bundleRoot": root.join("versions").to_string_lossy(),
+            "storageRoot": root.to_string_lossy(),
+            "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+            "httpsOnly": false,
+        })
+    };
+    let engine_a = AbiEngine::new(host_a, &make_config()).unwrap();
+    let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
+    for (id, version, status) in [("cand000001", "2.0.0", "pending"), ("peer000002", "3.0.0", "pending")] {
+        let bundle_dir = root.join("versions").join(id);
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+        engine_a
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": version,
+                        "downloaded": "2024-01-01T00:00:00.000Z",
+                        "checksum": "abc",
+                        "status": status,
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    let backend = Backend::start();
+    engine_a
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 250,
+                    "resetWhenUpdate": false,
+                    "autoDeleteFailed": false,
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", backend.server.url),
+                    "statsUrl": format!("{}/stats", backend.server.url),
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "reloadWaitsForAppReady": false,
+                    "pendingBundleMinAppReadyTimeoutMs": 250,
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    engine_a.wait_for_cleanup_for_tests();
+
+    let worker_a = engine_a.clone();
+    let set_thread = std::thread::spawn(move || {
+        worker_a
+            .call(
+                "pluginMethod",
+                &json!({ "name": "set", "args": { "id": "cand000001" } }),
+            )
+            .unwrap()
+    });
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        engine_b.call("bundleSet", &json!({ "id": "peer000002" })).unwrap()["set"],
+        true
+    );
+    let _ = release_tx.send(());
+
+    let res = set_thread.join().unwrap();
+    assert!(
+        res["reject"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("superseded"),
+        "expected superseded rejection, got {res}"
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        engine_a.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+        "peer000002"
+    );
+    assert_eq!(
+        engine_b.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+        "peer000002"
+    );
+    assert!(
+        inner.events_named("updateFailed").is_empty(),
+        "unexpected updateFailed: {:?}",
+        inner.events_named("updateFailed")
+    );
+    assert!(
+        inner.events_named("appReloaded").is_empty(),
+        "unexpected appReloaded: {:?}",
+        inner.events_named("appReloaded")
+    );
+}
+
+#[test]
+fn preview_exit_superseded_by_peer_does_not_restore_or_emit_set() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,
+    };
+
+    struct BlockingPreviewExitHost {
+        inner: Arc<MemoryHost>,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        reload_ok: bool,
+    }
+
+    impl Host for BlockingPreviewExitHost {
+        fn log(&self, level: capgo_updater_core::host::LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" && payload["path"].as_str().unwrap_or_default().ends_with("live000001") {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    return Some(json!({ "ok": self.reload_ok }));
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    for reload_ok in [false, true] {
+        for via_deeplink in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let inner = Arc::new(MemoryHost::default());
+            inner.reply_to_hook("applyBundle", json!({ "ok": true }));
+            inner.reply_to_hook("previewNotice", json!({ "shown": true }));
+            let host_a = Arc::new(BlockingPreviewExitHost {
+                inner: inner.clone(),
+                entered_tx: Mutex::new(None),
+                release_rx: Mutex::new(None),
+                reload_ok,
+            });
+            let make_config = || {
+                json!({
+                    "platform": "ios",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "8.0.0",
+                    "versionBuild": "1.0.0",
+                    "versionCode": "10",
+                    "versionOs": "14",
+                    "deviceId": "device-preview-exit-superseded",
+                    "builtinServerPath": "",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                    "httpsOnly": false,
+                })
+            };
+            let engine_a = AbiEngine::new(host_a.clone(), &make_config()).unwrap();
+            let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
+            for (id, version) in [
+                ("live000001", "1.0.1"),
+                ("prev000001", "2.0.0-preview"),
+                ("peer000002", "3.0.0"),
+            ] {
+                let bundle_dir = root.join("versions").join(id);
+                std::fs::create_dir_all(&bundle_dir).unwrap();
+                std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+                engine_a
+                    .call(
+                        "bundleSave",
+                        &json!({
+                            "id": id,
+                            "bundle": {
+                                "id": id,
+                                "version": version,
+                                "downloaded": "2024-01-01T00:00:00.000Z",
+                                "checksum": "abc",
+                                "status": "success",
+                            }
+                        }),
+                    )
+                    .unwrap();
+            }
+            let backend = Backend::start();
+            engine_a
+                .call(
+                    "pluginLoad",
+                    &json!({
+                        "config": {
+                            "autoUpdate": false,
+                            "allowPreview": true,
+                            "resetWhenUpdate": false,
+                            "autoDeleteFailed": false,
+                            "httpsOnly": false,
+                            "updateUrl": format!("{}/updates", backend.server.url),
+                            "statsUrl": format!("{}/stats", backend.server.url),
+                        },
+                        "native": {
+                            "versionName": "1.0.0",
+                            "versionCode": "10",
+                            "noBackupDir": root.join("nobackup").to_string_lossy(),
+                            "trackUncleanExits": false,
+                        },
+                    }),
+                )
+                .unwrap();
+            engine_a.wait_for_cleanup_for_tests();
+            engine_a
+                .call(
+                    "pluginMethod",
+                    &json!({ "name": "set", "args": { "id": "live000001" } }),
+                )
+                .unwrap();
+            let gen = inner
+                .hooks_named("applyBundle")
+                .last()
+                .and_then(|payload| payload["readyGeneration"].as_i64())
+                .expect("applyBundle readyGeneration");
+            engine_a
+                .call(
+                    "pluginMethod",
+                    &json!({ "name": "notifyAppReady", "args": { "loadGeneration": gen } }),
+                )
+                .unwrap();
+            engine_a
+                .call("pluginMethod", &json!({ "name": "startPreviewSession", "args": {} }))
+                .unwrap();
+            engine_a
+                .call(
+                    "pluginMethod",
+                    &json!({ "name": "set", "args": { "id": "prev000001" } }),
+                )
+                .unwrap();
+            let set_events_before = inner.events_named("set").len();
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *host_a.entered_tx.lock().unwrap() = Some(entered_tx);
+            *host_a.release_rx.lock().unwrap() = Some(release_rx);
+
+            let reset_thread = if via_deeplink {
+                let res = engine_a
+                    .call("openUrl", &json!({ "url": "capgo://preview/channel" }))
+                    .unwrap();
+                assert_eq!(res["leavingPreview"], true, "{res}");
+                None
+            } else {
+                let worker_a = engine_a.clone();
+                Some(std::thread::spawn(move || {
+                    worker_a
+                        .call("pluginMethod", &json!({ "name": "resetPreview", "args": {} }))
+                        .unwrap()
+                }))
+            };
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                engine_b.call("bundleSet", &json!({ "id": "peer000002" })).unwrap()["set"],
+                true
+            );
+            let _ = release_tx.send(());
+
+            if let Some(handle) = reset_thread {
+                let res = handle.join().unwrap();
+                assert!(
+                    res.get("reject").is_some(),
+                    "reload_ok={reload_ok}: superseded resetPreview must reject, got {res}"
+                );
+            } else {
+                wait_until("incoming preview deeplink reports superseded", || {
+                    inner.logs.lock().unwrap().iter().any(|(_, msg)| {
+                        msg.contains("Incoming preview deeplink reload superseded by a newer bundle activation")
+                    })
+                });
+            }
+            assert_eq!(
+                engine_a.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+                "peer000002",
+                "reload_ok={reload_ok}, via_deeplink={via_deeplink}"
+            );
+            assert_eq!(
+                engine_b.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+                "peer000002",
+                "reload_ok={reload_ok}, via_deeplink={via_deeplink}"
+            );
+            assert_eq!(
+                engine_a.call("previewSessionActive", &json!({})).unwrap()["active"],
+                true,
+                "reload_ok={reload_ok}, via_deeplink={via_deeplink}"
+            );
+            assert_eq!(
+                inner.events_named("set").len(),
+                set_events_before,
+                "reload_ok={reload_ok}, via_deeplink={via_deeplink}: unexpected set events {:?}",
+                inner.events_named("set")
+            );
+        }
+    }
+}
+
+#[test]
+fn reload_with_pending_preserves_peer_activated_before_staging_when_apply_rejects() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,
+    };
+
+    struct PreStagePeerHost {
+        inner: Arc<MemoryHost>,
+        peer: Mutex<Option<Arc<AbiEngine>>>,
+        peer_activated: std::sync::atomic::AtomicBool,
+    }
+
+    impl Host for PreStagePeerHost {
+        fn log(&self, level: capgo_updater_core::host::LogLevel, message: &str) {
+            self.inner.log(level, message);
+            if message.contains("Applying pending bundle before reload")
+                && !self.peer_activated.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(peer) = self.peer.lock().unwrap().clone() {
+                    assert_eq!(
+                        peer.call("bundleSet", &json!({ "id": "peer000003" })).unwrap()["set"],
+                        true
+                    );
+                }
+            }
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" && payload["path"].as_str().unwrap_or_default().ends_with("next000002") {
+                return Some(json!({ "ok": false }));
+            }
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let inner = Arc::new(MemoryHost::default());
+    inner.reply_to_hook("applyBundle", json!({ "ok": true }));
+    let host_a = Arc::new(PreStagePeerHost {
+        inner: inner.clone(),
+        peer: Mutex::new(None),
+        peer_activated: std::sync::atomic::AtomicBool::new(false),
+    });
+    let make_config = || {
+        json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "8.0.0",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "14",
+            "deviceId": "device-prestage-peer",
+            "builtinServerPath": "",
+            "bundleRoot": root.join("versions").to_string_lossy(),
+            "storageRoot": root.to_string_lossy(),
+            "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+            "httpsOnly": false,
+        })
+    };
+    let engine_a = AbiEngine::new(host_a.clone(), &make_config()).unwrap();
+    let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
+    *host_a.peer.lock().unwrap() = Some(engine_b.clone());
+    for (id, version) in [
+        ("live000001", "1.0.1"),
+        ("next000002", "2.0.0"),
+        ("peer000003", "3.0.0"),
+    ] {
+        let bundle_dir = root.join("versions").join(id);
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+        engine_a
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": version,
+                        "downloaded": "2024-01-01T00:00:00.000Z",
+                        "checksum": "abc",
+                        "status": "success",
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    let backend = Backend::start();
+    engine_a
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "resetWhenUpdate": false,
+                    "autoDeleteFailed": false,
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", backend.server.url),
+                    "statsUrl": format!("{}/stats", backend.server.url),
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    engine_a.wait_for_cleanup_for_tests();
+    engine_a
+        .call(
+            "pluginMethod",
+            &json!({ "name": "set", "args": { "id": "live000001" } }),
+        )
+        .unwrap();
+    let gen = inner
+        .hooks_named("applyBundle")
+        .last()
+        .and_then(|payload| payload["readyGeneration"].as_i64())
+        .expect("applyBundle readyGeneration");
+    engine_a
+        .call(
+            "pluginMethod",
+            &json!({ "name": "notifyAppReady", "args": { "loadGeneration": gen } }),
+        )
+        .unwrap();
+    engine_a
+        .call(
+            "pluginMethod",
+            &json!({ "name": "next", "args": { "id": "next000002" } }),
+        )
+        .unwrap();
+
+    let res = engine_a
+        .call("pluginMethod", &json!({ "name": "reload", "args": {} }))
+        .unwrap();
+    assert!(res.get("reject").is_some(), "expected reload rejection, got {res}");
+    assert!(
+        host_a.peer_activated.load(std::sync::atomic::Ordering::SeqCst),
+        "expected peer activation before staging"
+    );
+    assert_eq!(
+        engine_a.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+        "peer000003"
+    );
+    assert_eq!(
+        engine_b.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+        "peer000003"
+    );
+}
+
+#[test]
+fn reentrant_notify_app_ready_from_host_log_and_update_failed_does_not_deadlock() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,
+    };
+
+    struct ReentrantReadyHost {
+        inner: Arc<MemoryHost>,
+        engine: Mutex<Option<std::sync::Weak<AbiEngine>>>,
+        success_log_reentered: std::sync::atomic::AtomicBool,
+        rollback_log_reentered: std::sync::atomic::AtomicBool,
+        update_failed_reentered: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReentrantReadyHost {
+        fn call_ready(&self) {
+            if let Some(engine) = self.engine.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
+                let res = engine
+                    .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+                    .unwrap();
+                assert!(
+                    res.get("resolve").is_some(),
+                    "re-entrant notifyAppReady rejected: {res}"
+                );
+            }
+        }
+    }
+
+    impl Host for ReentrantReadyHost {
+        fn log(&self, level: capgo_updater_core::host::LogLevel, message: &str) {
+            self.inner.log(level, message);
+            if message.contains("Version successfully loaded")
+                && !self
+                    .success_log_reentered
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.call_ready();
+            }
+            if message.contains("Did you forget to call 'notifyAppReady()'")
+                && !self
+                    .rollback_log_reentered
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.call_ready();
+            }
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+            if event == "updateFailed"
+                && !self
+                    .update_failed_reentered
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.call_ready();
+            }
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    let make_harness = |device_id: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let inner = Arc::new(MemoryHost::default());
+        inner.reply_to_hook("applyBundle", json!({ "ok": true, "guard": false }));
+        let host = Arc::new(ReentrantReadyHost {
+            inner: inner.clone(),
+            engine: Mutex::new(None),
+            success_log_reentered: std::sync::atomic::AtomicBool::new(false),
+            rollback_log_reentered: std::sync::atomic::AtomicBool::new(false),
+            update_failed_reentered: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "8.0.0",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "14",
+                "deviceId": device_id,
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap();
+        *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
+        let bundle_dir = root.join("versions").join("cand000001");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": "cand000001",
+                    "bundle": {
+                        "id": "cand000001",
+                        "version": "2.0.0",
+                        "downloaded": "2024-01-01T00:00:00.000Z",
+                        "checksum": "abc",
+                        "status": "pending",
+                    }
+                }),
+            )
+            .unwrap();
+        let backend = Backend::start();
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "autoUpdate": false,
+                        "appReadyTimeout": 200,
+                        "resetWhenUpdate": false,
+                        "autoDeleteFailed": false,
+                        "httpsOnly": false,
+                        "updateUrl": format!("{}/updates", backend.server.url),
+                        "statsUrl": format!("{}/stats", backend.server.url),
+                    },
+                    "native": {
+                        "versionName": "1.0.0",
+                        "versionCode": "10",
+                        "reloadWaitsForAppReady": false,
+                        "pendingBundleMinAppReadyTimeoutMs": 200,
+                        "noBackupDir": root.join("nobackup").to_string_lossy(),
+                        "trackUncleanExits": false,
+                    },
+                }),
+            )
+            .unwrap();
+        engine.wait_for_cleanup_for_tests();
+        (dir, backend, host, engine)
+    };
+
+    // Subcase A: re-entrant notifyAppReady inside "Version successfully loaded" log.
+    {
+        let (_dir, _backend, host, engine) = make_harness("device-reentrant-ready-a");
+        engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "set", "args": { "id": "cand000001" } }),
+            )
+            .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = engine.clone();
+        std::thread::spawn(move || {
+            let res = worker
+                .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+                .unwrap();
+            let _ = done_tx.send(res);
+        });
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("notifyAppReady deadlocked on confirmation lock");
+        assert!(res.get("resolve").is_some(), "{res}");
+        assert!(host.success_log_reentered.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            engine.call("bundleCurrent", &json!({})).unwrap()["bundle"]["status"],
+            "success"
+        );
+    }
+
+    // Subcase B: re-entrant notifyAppReady inside rollback log and updateFailed event.
+    {
+        let (_dir, _backend, host, engine) = make_harness("device-reentrant-ready-b");
+        engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "set", "args": { "id": "cand000001" } }),
+            )
+            .unwrap();
+        wait_until("rollback log and updateFailed re-entered without deadlock", || {
+            host.rollback_log_reentered.load(std::sync::atomic::Ordering::SeqCst)
+                && host.update_failed_reentered.load(std::sync::atomic::Ordering::SeqCst)
+                && engine.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"] == "builtin"
+        });
+    }
 }
