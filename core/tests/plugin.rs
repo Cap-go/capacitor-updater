@@ -9384,3 +9384,498 @@ fn reentrant_notify_app_ready_from_host_log_and_update_failed_does_not_deadlock(
         });
     }
 }
+
+#[test]
+fn rollback_reloading_same_confirmed_bundle_accepts_notify_app_ready() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,
+    };
+
+    struct SameBundleRollbackHost {
+        inner: Arc<MemoryHost>,
+        engine: Mutex<Option<std::sync::Weak<capgo_updater_core::engine::Engine>>>,
+        apply_count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Host for SameBundleRollbackHost {
+        fn log(&self, level: capgo_updater_core::host::LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" && payload["path"].as_str().unwrap_or_default().ends_with("same000001") {
+                let count = self.apply_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if count == 1 || count == 3 {
+                    let generation = payload["readyGeneration"].as_i64();
+                    if let Some(engine) = self.engine.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
+                        std::thread::spawn(move || {
+                            let _ = engine.call(
+                                "pluginMethod",
+                                &json!({
+                                    "name": "notifyAppReady",
+                                    "args": { "loadGeneration": generation },
+                                }),
+                            );
+                        });
+                    }
+                }
+                return Some(json!({ "ok": true }));
+            }
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let inner = Arc::new(MemoryHost::default());
+    let host = Arc::new(SameBundleRollbackHost {
+        inner,
+        engine: Mutex::new(None),
+        apply_count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "android",
+            "appId": "app.capgo.test",
+            "pluginVersion": "8.0.0",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "14",
+            "deviceId": "device-same-bundle-rollback",
+            "builtinServerPath": "public",
+            "bundleRoot": root.join("versions").to_string_lossy(),
+            "storageRoot": root.to_string_lossy(),
+            "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+            "httpsOnly": false,
+        }),
+    )
+    .unwrap();
+    *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
+
+    let bundle_dir = root.join("versions").join("same000001");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+    std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+    engine
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "same000001",
+                "bundle": {
+                    "id": "same000001",
+                    "version": "2.0.0",
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "pending",
+                }
+            }),
+        )
+        .unwrap();
+
+    let backend = Backend::start();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 250,
+                    "resetWhenUpdate": false,
+                    "autoDeleteFailed": false,
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", backend.server.url),
+                    "statsUrl": format!("{}/stats", backend.server.url),
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "reloadWaitsForAppReady": true,
+                    "pendingBundleMinAppReadyTimeoutMs": 250,
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+
+    let first = engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "set", "args": { "id": "same000001" } }),
+        )
+        .unwrap();
+    assert!(first.get("resolve").is_some(), "{first}");
+    let current = engine.call("bundleCurrent", &json!({})).unwrap();
+    assert_eq!(current["bundle"]["id"], "same000001");
+    assert_eq!(current["bundle"]["status"], "success");
+
+    let second = engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "set", "args": { "id": "same000001" } }),
+        )
+        .unwrap();
+    let second_msg = second["reject"]["message"].as_str().unwrap_or_default();
+    assert!(
+        second_msg.contains("Reload failed") || second_msg.contains("superseded"),
+        "{second}"
+    );
+
+    wait_until("watchdog reloads same bundle and notifyAppReady confirms it", || {
+        let current = engine.call("bundleCurrent", &json!({})).unwrap();
+        host.apply_count.load(std::sync::atomic::Ordering::SeqCst) >= 3
+            && current["bundle"]["id"] == "same000001"
+            && current["bundle"]["status"] == "success"
+    });
+    std::thread::sleep(Duration::from_millis(350));
+    let final_current = engine.call("bundleCurrent", &json!({})).unwrap();
+    assert_eq!(final_current["bundle"]["id"], "same000001");
+    assert_eq!(final_current["bundle"]["status"], "success");
+    assert_eq!(host.apply_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[test]
+fn persisted_active_error_bundle_rolls_back_on_next_launch() {
+    use capgo_updater_core::host::MemoryHost;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let host = Arc::new(MemoryHost::default());
+    host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    let make_config = || {
+        json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "8.0.0",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "14",
+            "deviceId": "device-persisted-error",
+            "builtinServerPath": "",
+            "bundleRoot": root.join("versions").to_string_lossy(),
+            "storageRoot": root.to_string_lossy(),
+            "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+            "httpsOnly": false,
+        })
+    };
+
+    let engine1 = capgo_updater_core::engine::Engine::new(host.clone(), &make_config()).unwrap();
+    let bundle_dir = root.join("versions").join("err0000001");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+    std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+    engine1
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "err0000001",
+                "bundle": {
+                    "id": "err0000001",
+                    "version": "2.0.0",
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "pending",
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        engine1.call("bundleSet", &json!({ "id": "err0000001" })).unwrap()["set"],
+        true
+    );
+    engine1
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "err0000001",
+                "bundle": {
+                    "id": "err0000001",
+                    "version": "2.0.0",
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "error",
+                }
+            }),
+        )
+        .unwrap();
+    drop(engine1);
+
+    let engine2 = capgo_updater_core::engine::Engine::new(host.clone(), &make_config()).unwrap();
+    let backend = Backend::start();
+    engine2
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 200,
+                    "resetWhenUpdate": false,
+                    "autoDeleteFailed": false,
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", backend.server.url),
+                    "statsUrl": format!("{}/stats", backend.server.url),
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "reloadWaitsForAppReady": false,
+                    "pendingBundleMinAppReadyTimeoutMs": 200,
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    engine2.call("appForeground", &json!({})).unwrap();
+
+    wait_until("persisted active error bundle rolls back to builtin", || {
+        engine2.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"] == "builtin"
+            && !host.events_named("updateFailed").is_empty()
+    });
+}
+
+#[test]
+fn superseded_non_waiting_reload_preserves_newer_pending_ready_wait() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,
+    };
+
+    struct BlockingFirstApplyHost {
+        inner: Arc<MemoryHost>,
+        entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        reload_ok: bool,
+    }
+
+    impl Host for BlockingFirstApplyHost {
+        fn log(&self, level: capgo_updater_core::host::LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" && payload["path"].as_str().unwrap_or_default().ends_with("bund000001") {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    return Some(json!({ "ok": self.reload_ok }));
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    for reload_ok in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let inner = Arc::new(MemoryHost::default());
+        inner.reply_to_hook("applyBundle", json!({ "ok": true }));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let host = Arc::new(BlockingFirstApplyHost {
+            inner: inner.clone(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            reload_ok,
+        });
+        let engine = capgo_updater_core::engine::Engine::new(
+            host,
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "8.0.0",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "14",
+                "deviceId": "device-preserve-pending-ready-wait",
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap();
+        for (id, version) in [("bund000001", "2.0.0"), ("bund000002", "3.0.0")] {
+            let bundle_dir = root.join("versions").join(id);
+            std::fs::create_dir_all(&bundle_dir).unwrap();
+            std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+            engine
+                .call(
+                    "bundleSave",
+                    &json!({
+                        "id": id,
+                        "bundle": {
+                            "id": id,
+                            "version": version,
+                            "downloaded": "2024-01-01T00:00:00.000Z",
+                            "checksum": "abc",
+                            "status": "pending",
+                        }
+                    }),
+                )
+                .unwrap();
+        }
+        let backend = Backend::start();
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "autoUpdate": false,
+                        "appReadyTimeout": 600,
+                        "resetWhenUpdate": false,
+                        "autoDeleteFailed": false,
+                        "httpsOnly": false,
+                        "updateUrl": format!("{}/updates", backend.server.url),
+                        "statsUrl": format!("{}/stats", backend.server.url),
+                    },
+                    "native": {
+                        "versionName": "1.0.0",
+                        "versionCode": "10",
+                        "reloadWaitsForAppReady": false,
+                        "pendingBundleMinAppReadyTimeoutMs": 600,
+                        "noBackupDir": root.join("nobackup").to_string_lossy(),
+                        "trackUncleanExits": false,
+                    },
+                }),
+            )
+            .unwrap();
+
+        let worker = engine.clone();
+        let set_a = std::thread::spawn(move || {
+            worker
+                .call(
+                    "pluginMethod",
+                    &json!({ "name": "set", "args": { "id": "bund000001" } }),
+                )
+                .unwrap()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let set_b = engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "set", "args": { "id": "bund000002" } }),
+            )
+            .unwrap();
+        assert!(set_b.get("resolve").is_some(), "reload_ok={reload_ok}: {set_b}");
+        let _ = release_tx.send(());
+
+        let res_a = set_a.join().unwrap();
+        assert!(
+            res_a["reject"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("superseded"),
+            "reload_ok={reload_ok}: expected superseded rejection, got {res_a}"
+        );
+
+        let started = Instant::now();
+        engine.call("appForeground", &json!({})).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            inner.events_named("appReady").is_empty(),
+            "reload_ok={reload_ok}: appReady fired early: {:?}",
+            inner.events_named("appReady")
+        );
+        wait_until("appReady fires after B timeout", || {
+            inner.events_named("appReady").len() == 1
+        });
+        assert!(
+            started.elapsed() >= Duration::from_millis(450),
+            "reload_ok={reload_ok}: appReady fired too early ({:?})",
+            started.elapsed()
+        );
+    }
+}
