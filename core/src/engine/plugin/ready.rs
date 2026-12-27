@@ -520,6 +520,14 @@ impl Engine {
         )
     }
 
+    fn should_restore_after_reload_failure(&self, outcome: ReloadOutcome, attempted: &BundleInfo) -> bool {
+        if outcome != ReloadOutcome::AppReadyNotReceived || attempted.is_builtin() {
+            return true;
+        }
+        let live = self.get_bundle_info(Some(attempted.id()));
+        live.is_builtin() || live.status() == BundleStatus::Success
+    }
+
     /// Stages `bundle`, reloads, finalizes (or restores on host rejection / leaves to watchdog on timeout).
     pub(crate) fn apply_downloaded_bundle(&self, bundle: &BundleInfo) -> DirectApplyOutcome {
         let _step = self.begin_native_step(STEP_SET, step_version(bundle), bundle.id());
@@ -540,43 +548,40 @@ impl Engine {
             ));
             return DirectApplyOutcome::HostRejected;
         };
-        match self.reload_app_outcome() {
-            ReloadOutcome::Reloaded => {
-                if self.current_activation_tokens() != staged_active {
-                    self.host
-                        .info("Direct update reload superseded by a newer bundle activation");
-                    return DirectApplyOutcome::HostRejected;
-                }
-                self.finalize_pending_reload(bundle, &previous_name);
-                self.clear_next_if_unchanged(reload_queue_gen, bundle.id(), previous_state.next_bundle_id.as_deref());
-                DirectApplyOutcome::Applied
+        let outcome = self.reload_app_outcome();
+        if outcome == ReloadOutcome::Reloaded {
+            if self.current_activation_tokens() != staged_active {
+                self.host
+                    .info("Direct update reload superseded by a newer bundle activation");
+                return DirectApplyOutcome::HostRejected;
             }
-            ReloadOutcome::HostRejected => {
-                self.restore_if_still_owner(
-                    &previous_state,
-                    reload_queue_gen,
-                    staged_active,
-                    "Direct update reload failed",
-                );
+            self.finalize_pending_reload(bundle, &previous_name);
+            self.clear_next_if_unchanged(reload_queue_gen, bundle.id(), previous_state.next_bundle_id.as_deref());
+            DirectApplyOutcome::Applied
+        } else if self.should_restore_after_reload_failure(outcome, bundle) {
+            self.restore_if_still_owner(
+                &previous_state,
+                reload_queue_gen,
+                staged_active,
+                "Direct update reload failed",
+            );
+            self.host.error(format!(
+                "Direct update reload failed after staging bundle: {}",
+                bundle.id()
+            ));
+            DirectApplyOutcome::HostRejected
+        } else {
+            if self.current_activation_tokens() != staged_active {
+                self.host
+                    .info("Direct update reload superseded by a newer bundle activation; skipping restore");
+            } else {
+                self.clear_next_bundle_if_matches(bundle.id());
                 self.host.error(format!(
-                    "Direct update reload failed after staging bundle: {}",
+                    "Direct update reload did not confirm in time after staging bundle: {}",
                     bundle.id()
                 ));
-                DirectApplyOutcome::HostRejected
             }
-            ReloadOutcome::AppReadyNotReceived => {
-                if self.current_activation_tokens() != staged_active {
-                    self.host
-                        .info("Direct update reload superseded by a newer bundle activation; skipping restore");
-                } else {
-                    self.clear_next_bundle_if_matches(bundle.id());
-                    self.host.error(format!(
-                        "Direct update reload did not confirm in time after staging bundle: {}",
-                        bundle.id()
-                    ));
-                }
-                DirectApplyOutcome::DeferredToWatchdog
-            }
+            DirectApplyOutcome::DeferredToWatchdog
         }
     }
 
@@ -675,7 +680,7 @@ impl Engine {
             self.reload_app_outcome()
         };
         if outcome != ReloadOutcome::Reloaded {
-            if outcome == ReloadOutcome::HostRejected || candidate.is_builtin() {
+            if self.should_restore_after_reload_failure(outcome, &candidate) {
                 self.restore_failed_set_activation(id, &attempt, "Set reload failed", !is_preview);
             }
             let message = if is_preview {
@@ -746,56 +751,37 @@ impl Engine {
                     next.version_name()
                 )));
             };
-            match self.reload_app_outcome() {
-                ReloadOutcome::Reloaded => {
-                    if self.current_activation_tokens() != staged_active {
-                        self.host
-                            .info("Pending bundle reload superseded by a newer bundle activation");
-                        return Err(super::Rejection::new("Reload superseded by a newer bundle activation"));
-                    }
-                    if next.is_builtin() {
-                        self.finalize_reset_transition(&previous_name, false);
-                    } else {
-                        self.finalize_pending_reload(&next, &previous_name);
-                    }
-                    self.emit_set_event(&next);
-                    self.clear_next_if_unchanged(reload_queue_gen, next.id(), previous_state.next_bundle_id.as_deref());
-                    self.show_preview_notice_if_needed();
-                    return Ok(());
+            let outcome = self.reload_app_outcome();
+            if outcome == ReloadOutcome::Reloaded {
+                if self.current_activation_tokens() != staged_active {
+                    self.host
+                        .info("Pending bundle reload superseded by a newer bundle activation");
+                    return Err(super::Rejection::new("Reload superseded by a newer bundle activation"));
                 }
-                ReloadOutcome::HostRejected => {
-                    self.restore_if_still_owner(
-                        &previous_state,
-                        reload_queue_gen,
-                        staged_active,
-                        "Pending bundle reload failed",
-                    );
-                    return Err(super::Rejection::new(format!(
-                        "Reload failed after applying pending bundle: {}",
-                        next.version_name()
-                    )));
+                if next.is_builtin() {
+                    self.finalize_reset_transition(&previous_name, false);
+                } else {
+                    self.finalize_pending_reload(&next, &previous_name);
                 }
-                ReloadOutcome::AppReadyNotReceived => {
-                    if next.is_builtin() {
-                        self.restore_if_still_owner(
-                            &previous_state,
-                            reload_queue_gen,
-                            staged_active,
-                            "Pending builtin reload failed",
-                        );
-                    } else {
-                        self.clear_next_if_unchanged(
-                            reload_queue_gen,
-                            next.id(),
-                            previous_state.next_bundle_id.as_deref(),
-                        );
-                    }
-                    return Err(super::Rejection::new(format!(
-                        "Reload failed after applying pending bundle: {}",
-                        next.version_name()
-                    )));
-                }
+                self.emit_set_event(&next);
+                self.clear_next_if_unchanged(reload_queue_gen, next.id(), previous_state.next_bundle_id.as_deref());
+                self.show_preview_notice_if_needed();
+                return Ok(());
             }
+            if self.should_restore_after_reload_failure(outcome, &next) {
+                self.restore_if_still_owner(
+                    &previous_state,
+                    reload_queue_gen,
+                    staged_active,
+                    "Pending bundle reload failed",
+                );
+            } else {
+                self.clear_next_if_unchanged(reload_queue_gen, next.id(), previous_state.next_bundle_id.as_deref());
+            }
+            return Err(super::Rejection::new(format!(
+                "Reload failed after applying pending bundle: {}",
+                next.version_name()
+            )));
         }
         if self.reload_app() {
             self.show_preview_notice_if_needed();
@@ -836,10 +822,15 @@ impl Engine {
             let staged_active = if pending.is_builtin() {
                 Some(reset_active)
             } else {
-                self.set_bundle_with_generation(pending.id())
+                let staged = self.set_bundle_with_generation(pending.id());
+                if staged.is_some() {
+                    self.preserve_fallback_for_watchdog(&previous_state);
+                }
+                staged
             };
-            if let Some(staged_active) = staged_active {
-                if self.reload_app() {
+            let outcome = if let Some(staged_active) = staged_active {
+                let outcome = self.reload_app_outcome();
+                if outcome == ReloadOutcome::Reloaded {
                     if self.current_activation_tokens() != staged_active {
                         self.host
                             .info("Reset to pending bundle superseded by a newer bundle activation");
@@ -854,17 +845,27 @@ impl Engine {
                     );
                     return true;
                 }
-            }
+                Some(outcome)
+            } else {
+                None
+            };
             // PR #986: do not overwrite a concurrent watchdog rollback with the pre-reload state.
             let watchdog_handled = self.plugin_state().rolling_back_bundle_id.is_some()
                 || (!pending.is_builtin() && self.get_bundle_info(Some(pending.id())).status() == BundleStatus::Error);
-            if !watchdog_handled {
+            if staged_active.is_none()
+                || (outcome.is_none_or(|o| self.should_restore_after_reload_failure(o, &pending)) && !watchdog_handled)
+            {
                 self.restore_if_still_owner(
                     &previous_state,
                     reload_queue_gen,
                     staged_active.unwrap_or(reset_active),
                     "Reset to pending bundle failed",
                 );
+            } else {
+                if staged_active.is_some_and(|tok| self.current_activation_tokens() == tok) {
+                    self.preserve_fallback_for_watchdog(&previous_state);
+                }
+                self.clear_next_if_unchanged(reload_queue_gen, pending.id(), previous_state.next_bundle_id.as_deref());
             }
             return false;
         }
@@ -874,30 +875,39 @@ impl Engine {
                 let reset_active = self.prepare_reset_state_for_transition_with_generation();
                 self.host.info(format!("Resetting to: {}", fallback.version_name()));
                 let staged_active = self.set_bundle_with_generation(fallback.id());
-                if let Some(staged_active) = staged_active {
-                    let reloaded = self.reload_app();
+                let reload_outcome = if let Some(staged_active) = staged_active {
+                    self.preserve_fallback_for_watchdog(&previous_state);
+                    let outcome = self.reload_app_outcome();
                     if self.current_activation_tokens() != staged_active {
                         self.host
                             .info("Reset to fallback bundle superseded by a newer bundle activation");
                         return false;
                     }
-                    if reloaded {
+                    if outcome == ReloadOutcome::Reloaded {
                         self.finalize_reset_transition(&previous_name, internal);
                         self.emit_set_event(&fallback);
                         return true;
                     }
-                } else if self.current_activation_tokens() != reset_active {
-                    self.host
-                        .info("Reset to fallback bundle superseded by a newer bundle activation");
-                    return false;
-                }
+                    Some(outcome)
+                } else {
+                    if self.current_activation_tokens() != reset_active {
+                        self.host
+                            .info("Reset to fallback bundle superseded by a newer bundle activation");
+                        return false;
+                    }
+                    None
+                };
                 if !internal {
-                    self.restore_if_still_owner(
-                        &previous_state,
-                        reload_queue_gen,
-                        staged_active.unwrap_or(reset_active),
-                        "Reset to fallback bundle failed",
-                    );
+                    if staged_active.is_none()
+                        || reload_outcome.is_none_or(|o| self.should_restore_after_reload_failure(o, &fallback))
+                    {
+                        self.restore_if_still_owner(
+                            &previous_state,
+                            reload_queue_gen,
+                            staged_active.unwrap_or(reset_active),
+                            "Reset to fallback bundle failed",
+                        );
+                    }
                     return false;
                 }
                 self.host

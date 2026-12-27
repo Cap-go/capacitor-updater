@@ -1103,6 +1103,17 @@ impl Engine {
         }
     }
 
+    pub(crate) fn preserve_fallback_for_watchdog(&self, state: &ResetState) {
+        let fallback = if state.fallback_bundle_id.is_empty() {
+            ID_BUILTIN
+        } else {
+            state.fallback_bundle_id.as_str()
+        };
+        let storage_coord = self.storage_coord();
+        let _storage_guard = storage_coord.lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.kv_put(&self.config().keys.fallback, Some(fallback));
+    }
+
     pub(crate) fn enforce_startup_version_floor(&self) -> bool {
         let builtin_path = self.builtin_path();
         let storage_coord = self.storage_coord();
