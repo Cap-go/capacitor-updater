@@ -185,16 +185,8 @@ impl Engine {
         self.restore_preview_state_at_load();
         self.plugin_state().was_recently_installed_or_updated = stored_build.is_empty() || stored_build != native_build;
         self.auto_reset(&native_build, config.reset_when_update);
-        if !self.is_preview_state_active() && !self.is_using_builtin() {
-            let startup_bundle = self.current_bundle();
-            if self
-                .require_version_not_below_builtin(startup_bundle.version_name())
-                .is_err()
-            {
-                self.host
-                    .info("Stored startup bundle is below the native version. Falling back to builtin.");
-                self.reset(true);
-            }
+        if !self.is_preview_state_active() {
+            self.enforce_startup_version_floor();
         }
         if native_build_changed {
             self.clear_preview_session_for_native_build_change();
@@ -466,8 +458,22 @@ impl Engine {
             self.host.info("Update delayed until delay conditions met");
             return false;
         }
-        let current = self.current_bundle();
-        let Some(next) = self.next_bundle() else {
+        let (current, next, previous_state, reload_queue_gen, _before_active_gen) = {
+            let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+            let next_gen = self
+                .plugin
+                .next_bundle_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let active_gen = self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst);
+            (
+                self.current_bundle(),
+                self.next_bundle(),
+                self.capture_reset_state(),
+                next_gen,
+                active_gen,
+            )
+        };
+        let Some(next) = next else {
             return false;
         };
         if next.is_error() || next.id() == current.id() {
@@ -479,15 +485,57 @@ impl Engine {
                 .info("App returned to foreground, skipping background install");
             return false;
         }
-        if self.set_bundle(next.id()) && self.reload_app() {
+        let previous_name = current.version_name().to_string();
+        let previous_next_status = next.status();
+        let staged_active_gen = if next.is_builtin() {
+            Some(self.prepare_reset_state_for_transition_with_generation())
+        } else {
+            let staged = self.stage_pending_reload_with_generation(&next);
+            if staged.is_some() {
+                let storage_lock = self.storage_lock();
+                let _guard = storage_lock.lock_or_recover();
+                let live = self.get_bundle_info(Some(next.id()));
+                if !live.is_deleting() && !live.is_deleted() {
+                    self.set_bundle_status(next.id(), crate::bundle::BundleStatus::Pending);
+                }
+            }
+            staged
+        };
+        let Some(staged_active_gen) = staged_active_gen else {
+            self.host
+                .error(format!("Update to bundle: {} Failed!", next.version_name()));
+            return false;
+        };
+        if self.reload_app() {
+            if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
+                self.host
+                    .info("Background install reload superseded by a newer bundle activation");
+                return false;
+            }
+            if next.is_builtin() {
+                self.finalize_reset_transition(&previous_name, false);
+            } else {
+                self.finalize_pending_reload(&next, &previous_name);
+            }
             self.host.info(format!("Updated to bundle: {}", next.version_name()));
             self.emit_set_event(&next);
-            let _guard = self.plugin.next_bundle_lock.lock_or_recover();
-            if self.next_bundle().is_some_and(|queued| queued.id() == next.id()) {
-                self.set_next_bundle(None);
-            }
+            self.clear_next_if_unchanged(reload_queue_gen, next.id());
             true
         } else {
+            let restored = self.restore_if_still_owner(
+                &previous_state,
+                reload_queue_gen,
+                staged_active_gen,
+                "Background install reload failed",
+            );
+            if restored && !next.is_builtin() {
+                let storage_lock = self.storage_lock();
+                let _guard = storage_lock.lock_or_recover();
+                let live = self.get_bundle_info(Some(next.id()));
+                if !live.is_deleting() && !live.is_deleted() && !live.is_error() {
+                    self.set_bundle_status(next.id(), previous_next_status);
+                }
+            }
             self.host
                 .error(format!("Update to bundle: {} Failed!", next.version_name()));
             false

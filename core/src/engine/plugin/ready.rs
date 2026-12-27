@@ -388,7 +388,7 @@ impl Engine {
         true
     }
 
-    fn clear_next_if_unchanged(&self, expected_gen: u64, installed_id: &str) {
+    pub(crate) fn clear_next_if_unchanged(&self, expected_gen: u64, installed_id: &str) {
         let _guard = self.plugin.next_bundle_lock.lock_or_recover();
         let unchanged = self
             .plugin
@@ -426,13 +426,13 @@ impl Engine {
         Some(self.restore_reset_state_locked(&restored))
     }
 
-    fn restore_if_still_owner(
+    pub(crate) fn restore_if_still_owner(
         &self,
         previous: &crate::engine::store::ResetState,
         expected_next_gen: u64,
         expected_active_gen: u64,
         context: &str,
-    ) {
+    ) -> bool {
         match self.restore_reset_state_if_active_generation_matches(previous, expected_next_gen, expected_active_gen) {
             Some(restored_gen) => {
                 if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen {
@@ -448,11 +448,13 @@ impl Engine {
                         "{context}: skipping live bundle restore because a newer bundle activation superseded it"
                     ));
                 }
+                true
             }
             None => {
                 self.host.info(format!(
                     "{context}: skipping restore because a newer bundle activation superseded it"
                 ));
+                false
             }
         }
     }

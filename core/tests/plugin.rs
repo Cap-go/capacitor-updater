@@ -4925,3 +4925,113 @@ fn failed_reload_restore_falls_back_to_builtin_when_previous_bundle_deleted() {
         host.inner.logs.lock().unwrap()
     );
 }
+
+#[test]
+fn background_install_next_failure_restores_state_and_status_unless_superseded() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let wait_install_next_end = |p: &Plugin| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !p
+            .t
+            .host
+            .hooks_named("backgroundTask")
+            .iter()
+            .any(|h| h["name"] == "CapgoInstallNext" && h["action"] == "end")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "CapgoInstallNext did not finish: {:?}",
+                p.t.host.logs.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let seed_success_next = |p: &Plugin, id: &str, ver: &str| {
+        p.t.install_bundle(id, ver, "pending");
+        p.resolve("next", json!({ "id": id }));
+        p.t.call(
+            "bundleSave",
+            json!({
+                "id": id,
+                "bundle": {
+                    "id": id,
+                    "version": ver,
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "success",
+                }
+            }),
+        );
+    };
+
+    // Case 1: plain failure restores current, next, and prior status.
+    let p1 = Plugin::load(json!({ "autoUpdate": false }));
+    p1.use_bundle("PREVBUND01", "1.5.0");
+    seed_success_next(&p1, "NEXTBUND02", "2.0.0");
+    p1.t.host.reply_to_hook("applyBundle", json!({ "ok": false }));
+    p1.background();
+    wait_install_next_end(&p1);
+    assert_eq!(p1.t.call("bundleCurrent", json!({}))["id"], "PREVBUND01");
+    assert_eq!(p1.t.call("bundleNext", json!({}))["id"], "NEXTBUND02");
+    assert_eq!(
+        p1.t.call("bundleGet", json!({ "id": "NEXTBUND02" }))["status"],
+        "success"
+    );
+    assert!(p1.events("set").is_empty());
+
+    // Case 2: concurrent app next() during failed reload is preserved while prior status is restored.
+    let p2 = Plugin::load(json!({ "autoUpdate": false }));
+    p2.use_bundle("PREVBUND01", "1.5.0");
+    seed_success_next(&p2, "NEXTBUND02", "2.0.0");
+    p2.t.install_bundle("APPQUEUE03", "2.1.0", "pending");
+    p2.t.host.reply_to_hook("applyBundle", json!({ "ok": false }));
+    let weak2 = Arc::downgrade(&p2.t.engine);
+    let fired2 = Arc::new(AtomicBool::new(false));
+    *p2.t.host.on_log.lock().unwrap() = Some(Arc::new(move |msg: &str| {
+        if msg.contains("Reloading:") && msg.ends_with("NEXTBUND02") && !fired2.swap(true, Ordering::SeqCst) {
+            if let Some(engine) = weak2.upgrade() {
+                let _ = engine.call(
+                    "pluginMethod",
+                    &json!({ "name": "next", "args": { "id": "APPQUEUE03" } }),
+                );
+            }
+        }
+    }));
+    p2.background();
+    wait_install_next_end(&p2);
+    assert_eq!(p2.t.call("bundleCurrent", json!({}))["id"], "PREVBUND01");
+    assert_eq!(p2.t.call("bundleNext", json!({}))["id"], "APPQUEUE03");
+    assert_eq!(
+        p2.t.call("bundleGet", json!({ "id": "NEXTBUND02" }))["status"],
+        "success"
+    );
+
+    // Case 3: concurrent set() during failed reload supersedes restore.
+    let p3 = Plugin::load(json!({ "autoUpdate": false }));
+    p3.use_bundle("PREVBUND01", "1.5.0");
+    seed_success_next(&p3, "NEXTBUND02", "2.0.0");
+    p3.t.install_bundle("SUPERSED04", "3.0.0", "success");
+    p3.t.host.reply_to_hook("applyBundle", json!({ "ok": false }));
+    let weak3 = Arc::downgrade(&p3.t.engine);
+    let fired3 = Arc::new(AtomicBool::new(false));
+    *p3.t.host.on_log.lock().unwrap() = Some(Arc::new(move |msg: &str| {
+        if msg.contains("Reloading:") && msg.ends_with("NEXTBUND02") && !fired3.swap(true, Ordering::SeqCst) {
+            if let Some(engine) = weak3.upgrade() {
+                let _ = engine.call("bundleSet", &json!({ "id": "SUPERSED04" }));
+            }
+        }
+    }));
+    p3.background();
+    wait_install_next_end(&p3);
+    assert_eq!(p3.t.call("bundleCurrent", json!({}))["id"], "SUPERSED04");
+    assert!(
+        p3.t.host.logs.lock().unwrap().iter().any(|(_, line)| {
+            line.contains(
+                "Background install reload failed: skipping restore because a newer bundle activation superseded it",
+            )
+        }),
+        "missing superseded restore log: {:?}",
+        p3.t.host.logs.lock().unwrap()
+    );
+}

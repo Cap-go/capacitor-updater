@@ -714,6 +714,29 @@ impl Engine {
         let _ = self.restore_reset_state_locked(state);
     }
 
+    pub(crate) fn enforce_startup_version_floor(&self) -> bool {
+        let stat = {
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let current = self.current_bundle();
+            if current.is_builtin() || self.require_version_not_below_builtin(current.version_name()).is_ok() {
+                return false;
+            }
+            self.host
+                .info("Stored startup bundle is below the native version. Falling back to builtin.");
+            if self.next_bundle().is_some_and(|next| next.id() == current.id()) {
+                self.kv_put(&self.config().keys.next, None);
+            }
+            let _ = self.set_current_bundle_path(&self.builtin_path());
+            self.set_fallback_bundle(None);
+            let rejected_version = current.version_name().to_string();
+            let builtin_version = self.current_bundle().version_name().to_string();
+            (builtin_version, rejected_version)
+        };
+        self.send_stats("reset", Some(&stat.0), Some(&stat.1), None);
+        true
+    }
+
     pub fn prepare_reset_state_for_transition(&self) {
         let _ = self.prepare_reset_state_for_transition_with_generation();
     }
