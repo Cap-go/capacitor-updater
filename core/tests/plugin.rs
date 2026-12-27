@@ -8142,3 +8142,184 @@ fn reset_use_pending_bundle_timeout_rolls_back_to_confirmed_live_bundle() {
         .expect("pending bundle missing from list");
     assert_eq!(failed["status"], "error", "{failed}");
 }
+
+#[test]
+fn native_upgrade_clears_obsolete_preview_and_enforces_version_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+    host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    host.reply_to_hook("previewNotice", json!({ "shown": true }));
+    let backend = Backend::start();
+
+    let make_engine = |version_build: &str, version_code: &str| {
+        capgo_updater_core::engine::Engine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "8.0.0",
+                "versionBuild": version_build,
+                "versionCode": version_code,
+                "versionOs": "14",
+                "deviceId": "device-preview-floor",
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap()
+    };
+
+    let engine1 = make_engine("1.0.0", "10");
+    engine1
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "allowPreview": true,
+                    "resetWhenUpdate": false,
+                    "builtinMinimum": true,
+                    "autoDeleteFailed": false,
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", backend.server.url),
+                    "statsUrl": format!("{}/stats", backend.server.url),
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    let prev_id = "prev000001";
+    let prev_dir = root.join("versions").join(prev_id);
+    std::fs::create_dir_all(&prev_dir).unwrap();
+    std::fs::write(prev_dir.join("index.html"), "<html>preview</html>").unwrap();
+    engine1
+        .call(
+            "bundleSave",
+            &json!({
+                "id": prev_id,
+                "bundle": {
+                    "id": prev_id,
+                    "version": "1.5.0",
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "success",
+                },
+            }),
+        )
+        .unwrap();
+    engine1
+        .call("pluginMethod", &json!({ "name": "startPreviewSession", "args": {} }))
+        .unwrap();
+    engine1
+        .call("pluginMethod", &json!({ "name": "set", "args": { "id": prev_id } }))
+        .unwrap();
+    assert_eq!(
+        engine1.call("previewSessionActive", &json!({})).unwrap()["active"],
+        true
+    );
+    drop(engine1);
+
+    let engine2 = make_engine("2.0.0", "20");
+    engine2
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "allowPreview": true,
+                    "resetWhenUpdate": false,
+                    "builtinMinimum": true,
+                    "autoDeleteFailed": false,
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", backend.server.url),
+                    "statsUrl": format!("{}/stats", backend.server.url),
+                },
+                "native": {
+                    "versionName": "2.0.0",
+                    "versionCode": "20",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        engine2.call("previewSessionActive", &json!({})).unwrap()["active"],
+        false
+    );
+    assert_eq!(
+        engine2.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+        "builtin"
+    );
+}
+
+#[test]
+fn ios_double_rollback_from_failing_fallback_settles_on_builtin_without_loop() {
+    let p = Plugin::load_with(
+        json!({
+            "autoUpdate": false,
+            "appReadyTimeout": 200,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }),
+        json!({
+            "reloadWaitsForAppReady": false,
+            "pendingBundleMinAppReadyTimeoutMs": 200,
+        }),
+    );
+    let fb_id = "fb00000001";
+    let bad_id = "bad0000002";
+    p.t.install_bundle(fb_id, "1.0.1", "success");
+    p.resolve("set", json!({ "id": fb_id }));
+    p.resolve("notifyAppReady", json!({ "loadGeneration": p.last_generation() }));
+    assert_eq!(p.current()["id"], fb_id);
+
+    p.t.install_bundle(bad_id, "2.0.0", "pending");
+    p.resolve("set", json!({ "id": bad_id }));
+
+    wait_until("double rollback settles on builtin", || p.current()["id"] == "builtin");
+    let apply_count = p.t.host.hooks_named("applyBundle").len();
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(p.current()["id"], "builtin");
+    assert_eq!(p.t.host.hooks_named("applyBundle").len(), apply_count);
+}
+
+#[test]
+fn reset_use_pending_bundle_timeout_during_preview_restores_previous_preview() {
+    let p = Plugin::load_with(
+        json!({
+            "autoUpdate": false,
+            "allowPreview": true,
+            "appReadyTimeout": 250,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }),
+        json!({
+            "reloadWaitsForAppReady": true,
+            "pendingBundleMinAppReadyTimeoutMs": 250,
+        }),
+    );
+    let prev_id = "prev000001";
+    let pend_id = "pend000002";
+    p.t.install_bundle(prev_id, "2.0.0-preview", "success");
+    p.resolve("startPreviewSession", json!({ "name": "Preview 1" }));
+    p.resolve("set", json!({ "id": prev_id }));
+    assert_eq!(p.current()["id"], prev_id);
+    assert_eq!(p.t.call("previewSessionActive", json!({}))["active"], true);
+
+    p.t.install_bundle(pend_id, "3.0.0", "pending");
+    p.resolve("next", json!({ "id": pend_id }));
+    let err = p.reject("reset", json!({ "usePendingBundle": true }));
+    assert!(!err.is_null(), "{err}");
+    assert_eq!(p.current()["id"], prev_id);
+    assert_eq!(p.t.call("previewSessionActive", json!({}))["active"], true);
+}

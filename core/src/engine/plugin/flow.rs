@@ -191,14 +191,14 @@ impl Engine {
         self.restore_preview_state_at_load();
         self.plugin_state().was_recently_installed_or_updated = stored_build.is_empty() || stored_build != native_build;
         self.auto_reset(&native_build, config.reset_when_update);
-        if !self.is_preview_state_active() {
-            self.enforce_startup_version_floor();
-        }
         if native_build_changed {
             self.clear_preview_session_for_native_build_change();
         }
         if let Some(url) = native.get("launchUrl").and_then(Value::as_str) {
             self.leave_preview_for_launch_url(url);
+        }
+        if !self.is_preview_state_active() {
+            self.enforce_startup_version_floor();
         }
         // After the startup reset: the stat names the bundle this launch really loads
         // (builtin after a native build reset), not the one stored before it.
