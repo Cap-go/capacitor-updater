@@ -1,6 +1,7 @@
 """Sample simulator readiness inside the bootstrap supervisor's boot deadline."""
 
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import os
 import subprocess
 import sys
@@ -69,6 +70,32 @@ def probe_command():
     return (CORE_SIMCTL,)
 
 
+def inherited_descriptor(fd):
+    try:
+        return fd > 2 and os.get_inheritable(fd)
+    except OSError as error:
+        # The directory handle itself closes when listdir returns.
+        return error.errno != errno.EBADF
+
+
+def probe_launch_options(command):
+    # On macOS, close_fds=False lets Python use posix_spawn for the absolute
+    # simctl path instead of forking a threaded interpreter on every sample.
+    # Check before starting workers. This standalone helper subsequently
+    # opens only non-inheritable Python pipes and files.
+    if command != (CORE_SIMCTL,) or os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
+        return {}
+    try:
+        if any(inherited_descriptor(int(entry)) for entry in os.listdir("/dev/fd")):
+            return {}
+    except (OSError, ValueError):
+        return {}
+    return {"close_fds": False}
+
+
+PROBE_LAUNCH_OPTIONS = {}
+
+
 def probe_environment(command):
     # Repeated simctl clients and guest defaults processes both feed
     # diagnosticd. Scope the logging controls to read-only probes, leaving
@@ -106,6 +133,7 @@ def sample(*args):
         result = subprocess.run(
             [*SIMCTL, *args], check=True, stdout=subprocess.PIPE,
             text=not discard, timeout=MAX_LATENCY, env=probe_environment(args[0]),
+            **PROBE_LAUNCH_OPTIONS,
         )
     except subprocess.TimeoutExpired:
         print(f"[bootstrap] {args[0]} probe exceeded {MAX_LATENCY}s")
@@ -517,6 +545,7 @@ if __name__ == "__main__":
     if boot:
         sys.exit(wait_for_boot(device))
     SIMCTL = probe_command()
+    PROBE_LAUNCH_OPTIONS = probe_launch_options(SIMCTL)
     if before_launch:
         wait_before_launch(device)
     else:

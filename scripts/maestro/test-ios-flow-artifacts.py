@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import http.server
 import io
 import threading
@@ -1754,6 +1755,26 @@ run_edge_case_once edge-direct-network-drop
 
     def test_hosted_preflight_overlaps_only_read_only_probes(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')
+
+    def test_fast_probe_launch_requires_hosted_backend_and_no_inherited_descriptors(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        options = module['probe_launch_options']
+        command = (module['CORE_SIMCTL'],)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), \
+                mock.patch.object(os, 'listdir', return_value=['0', '1', '2', '3', '4']) as listing, \
+                mock.patch.object(os, 'get_inheritable') as inherited:
+            self.assertEqual(options(command), {})
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            self.assertEqual(options(module['XCRUN_SIMCTL']), {})
+            listing.assert_not_called()
+            inherited.side_effect = [OSError(errno.EBADF, 'closed'), True]
+            self.assertEqual(options(command), {})
+            inherited.side_effect = OSError(errno.EPERM, 'denied')
+            self.assertEqual(options(command), {})
+            inherited.side_effect = [False, OSError(errno.EBADF, 'closed')]
+            self.assertEqual(options(command), {'close_fds': False})
+            listing.side_effect = OSError()
+            self.assertEqual(options(command), {})
 
     def test_probe_logging_controls_are_local_to_hosted_readers(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
