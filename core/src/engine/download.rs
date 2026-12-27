@@ -426,14 +426,21 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn require_version_not_below_builtin(&self, version: &str) -> CoreResult<()> {
-        let config = self.config();
-        if !config.builtin_minimum {
+    /// Checks `builtinMinimum` without sending stats (safe while holding `storage_lock`).
+    /// Returns `report_stats == true` when the caller must emit `"version_below_native"` after releasing locks.
+    pub(crate) fn check_version_not_below_builtin_no_stats(&self, version: &str) -> Result<(), (CoreError, bool)> {
+        let (builtin_minimum, native_version, stats_available) = {
+            let config = self.config();
+            (
+                config.builtin_minimum,
+                config.version_build.clone(),
+                !config.preview_session && !config.stats_url.is_empty(),
+            )
+        };
+        if !builtin_minimum {
             *self.last_version_floor_rejection.lock_or_recover() = None;
             return Ok(());
         }
-        let native_version = config.version_build.clone();
-        drop(config);
         match crate::policy::compare_core_version_strings(version, &native_version) {
             None => {
                 *self.last_version_floor_rejection.lock_or_recover() = None;
@@ -446,20 +453,30 @@ impl Engine {
                 let message =
                     format!("Bundle version {version} is below native version {native_version} (builtinMinimum)");
                 self.host.error(&message);
-                let latched = self.last_version_floor_rejection.lock_or_recover();
-                if latched.as_deref() != Some(message.as_str()) {
-                    let stats_available = !self.config().preview_session && !self.config().stats_url.is_empty();
-                    drop(latched);
-                    if stats_available {
-                        self.send_stats("version_below_native", Some(version), None, None);
-                        *self.last_version_floor_rejection.lock_or_recover() = Some(message.clone());
-                    }
-                }
-                Err(CoreError::new("version_below_native", message))
+                let mut latched = self.last_version_floor_rejection.lock_or_recover();
+                let report_stats = if latched.as_deref() != Some(message.as_str()) && stats_available {
+                    *latched = Some(message.clone());
+                    true
+                } else {
+                    false
+                };
+                Err((CoreError::new("version_below_native", message), report_stats))
             }
             Some(_) => {
                 *self.last_version_floor_rejection.lock_or_recover() = None;
                 Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn require_version_not_below_builtin(&self, version: &str) -> CoreResult<()> {
+        match self.check_version_not_below_builtin_no_stats(version) {
+            Ok(()) => Ok(()),
+            Err((error, report_stats)) => {
+                if report_stats {
+                    self.send_stats("version_below_native", Some(version), None, None);
+                }
+                Err(error)
             }
         }
     }

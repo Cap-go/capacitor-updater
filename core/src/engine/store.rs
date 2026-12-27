@@ -356,17 +356,21 @@ impl Engine {
         self.kv_put(&key, None);
     }
 
-    pub fn set_next_bundle(&self, next: Option<&str>) -> bool {
-        let key = self.config().keys.next.clone();
-        let Some(next) = next else {
-            self.kv_put(&key, None);
+    /// Clears `keys.next` only if it still points at `expected_id`, serialized under `storage_lock`.
+    pub(crate) fn clear_next_bundle_if_matches(&self, expected_id: &str) -> bool {
+        if expected_id.is_empty() {
+            return false;
+        }
+        let storage_lock = self.storage_lock();
+        let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        if self.next_bundle().is_some_and(|queued| queued.id() == expected_id) {
+            self.clear_next_bundle_locked();
             return true;
-        };
-        let outcome = {
-            let storage_lock = self.storage_lock();
-            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
-            self.set_next_bundle_locked(next)
-        };
+        }
+        false
+    }
+
+    pub(crate) fn finish_set_next_bundle(&self, outcome: SetNextLocked) -> bool {
         match outcome {
             SetNextLocked::Rejected => false,
             SetNextLocked::AlreadyCurrent => true,
@@ -379,6 +383,20 @@ impl Engine {
                 true
             }
         }
+    }
+
+    pub fn set_next_bundle(&self, next: Option<&str>) -> bool {
+        let key = self.config().keys.next.clone();
+        let Some(next) = next else {
+            self.kv_put(&key, None);
+            return true;
+        };
+        let outcome = {
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            self.set_next_bundle_locked(next)
+        };
+        self.finish_set_next_bundle(outcome)
     }
 
     // ---- delete ------------------------------------------------------------------------
@@ -568,7 +586,10 @@ impl Engine {
                 version: String,
                 previous: String,
             },
-            BelowFloor,
+            BelowFloor {
+                version: String,
+                report_stats: bool,
+            },
             Failed {
                 version: String,
             },
@@ -578,20 +599,24 @@ impl Engine {
             let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
             let live = self.get_bundle_info(Some(id));
             if !live.is_deleting() && !live.is_deleted() && self.bundle_exists(id) {
-                if self.require_version_not_below_builtin(live.version_name()).is_err() {
-                    SetOutcome::BelowFloor
-                } else {
-                    let previous = self.current_bundle().version_name().to_string();
-                    let generation = self.set_current_bundle_path(&dir.to_string_lossy());
-                    self.set_bundle_status(id, BundleStatus::Pending);
-                    // PR #948: clear `next` once this bundle is activated by set().
-                    if self.next_bundle().is_some_and(|next| next.id() == id) {
-                        self.kv_put(&self.config().keys.next, None);
-                    }
-                    SetOutcome::Activated {
-                        generation,
+                match self.check_version_not_below_builtin_no_stats(live.version_name()) {
+                    Err((_, report_stats)) => SetOutcome::BelowFloor {
                         version: live.version_name().to_string(),
-                        previous,
+                        report_stats,
+                    },
+                    Ok(()) => {
+                        let previous = self.current_bundle().version_name().to_string();
+                        let generation = self.set_current_bundle_path(&dir.to_string_lossy());
+                        self.set_bundle_status(id, BundleStatus::Pending);
+                        // PR #948: clear `next` once this bundle is activated by set().
+                        if self.next_bundle().is_some_and(|next| next.id() == id) {
+                            self.kv_put(&self.config().keys.next, None);
+                        }
+                        SetOutcome::Activated {
+                            generation,
+                            version: live.version_name().to_string(),
+                            previous,
+                        }
                     }
                 }
             } else {
@@ -612,7 +637,12 @@ impl Engine {
                 self.send_stats("set", Some(&version), Some(&previous), None);
                 Some(generation)
             }
-            SetOutcome::BelowFloor => None,
+            SetOutcome::BelowFloor { version, report_stats } => {
+                if report_stats {
+                    self.send_stats("version_below_native", Some(&version), None, None);
+                }
+                None
+            }
             SetOutcome::Failed { version } => {
                 self.send_stats("set_fail", Some(&version), None, None);
                 None
@@ -633,16 +663,34 @@ impl Engine {
             return None;
         }
         let dir = self.bundle_directory(bundle.id()).ok()?;
-        let storage_lock = self.storage_lock();
-        let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        let live = self.get_bundle_info(Some(bundle.id()));
-        if live.is_deleting() || live.is_deleted() || !self.bundle_exists(bundle.id()) {
-            return None;
+        enum StageOutcome {
+            Staged(u64),
+            Rejected,
+            BelowFloor(bool),
         }
-        if self.require_version_not_below_builtin(bundle.version_name()).is_err() {
-            return None;
+        let outcome = {
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let live = self.get_bundle_info(Some(bundle.id()));
+            if live.is_deleting() || live.is_deleted() || !self.bundle_exists(bundle.id()) {
+                StageOutcome::Rejected
+            } else if let Err((_, report_stats)) = self.check_version_not_below_builtin_no_stats(bundle.version_name())
+            {
+                StageOutcome::BelowFloor(report_stats)
+            } else {
+                StageOutcome::Staged(self.set_current_bundle_path(&dir.to_string_lossy()))
+            }
+        };
+        match outcome {
+            StageOutcome::Staged(generation) => Some(generation),
+            StageOutcome::Rejected => None,
+            StageOutcome::BelowFloor(report_stats) => {
+                if report_stats {
+                    self.send_stats("version_below_native", Some(bundle.version_name()), None, None);
+                }
+                None
+            }
         }
-        Some(self.set_current_bundle_path(&dir.to_string_lossy()))
     }
 
     pub fn stage_preview_fallback_reload(&self, bundle: &BundleInfo) -> bool {
@@ -725,9 +773,13 @@ impl Engine {
             let storage_lock = self.storage_lock();
             let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
             let current = self.current_bundle();
-            if current.is_builtin() || self.require_version_not_below_builtin(current.version_name()).is_ok() {
+            if current.is_builtin() {
                 return false;
             }
+            let report_floor_stat = match self.check_version_not_below_builtin_no_stats(current.version_name()) {
+                Ok(()) => return false,
+                Err((_, report_stats)) => report_stats,
+            };
             self.host
                 .info("Stored startup bundle is below the native version. Falling back to builtin.");
             if self.next_bundle().is_some_and(|next| next.id() == current.id()) {
@@ -737,8 +789,11 @@ impl Engine {
             self.set_fallback_bundle(None);
             let rejected_version = current.version_name().to_string();
             let builtin_version = self.current_bundle().version_name().to_string();
-            (builtin_version, rejected_version)
+            (builtin_version, rejected_version, report_floor_stat)
         };
+        if stat.2 {
+            self.send_stats("version_below_native", Some(&stat.1), None, None);
+        }
         self.send_stats("reset", Some(&stat.0), Some(&stat.1), None);
         true
     }

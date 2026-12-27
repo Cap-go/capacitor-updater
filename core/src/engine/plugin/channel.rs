@@ -304,7 +304,7 @@ impl Engine {
         let snapshot = self.channel_snapshot();
         let previous = match snapshot {
             ChannelSnapshot::Snapshot(channel) => Some(channel),
-            ChannelSnapshot::Invalidated => Some(None),
+            ChannelSnapshot::Invalidated => None,
             ChannelSnapshot::Unreadable => {
                 self.host
                     .warn("Default channel preview restore will retry on next launch");

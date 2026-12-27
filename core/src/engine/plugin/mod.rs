@@ -419,6 +419,13 @@ struct CleanupGate {
 }
 
 #[derive(Default)]
+struct InstallReservation {
+    active: bool,
+    retry_background: bool,
+    retry_foreground: bool,
+}
+
+#[derive(Default)]
 pub struct Plugin {
     state: Mutex<PluginState>,
     ready: ReadySignal,
@@ -429,8 +436,8 @@ pub struct Plugin {
     periodic_started: AtomicBool,
     /// Serializes starting the update cycle.
     cycle: Mutex<()>,
-    /// Serializes `install_next()` across background transitions and download completions.
-    install_lock: Mutex<()>,
+    /// Leaf reservation serializing `install_next()` without holding a mutex across hooks or reloads.
+    install_state: Mutex<InstallReservation>,
     /// Serializes JS `next()` and update-cycle auto-queueing so explicit `next()` wins.
     next_bundle_lock: Mutex<()>,
     next_bundle_generation: AtomicU64,
