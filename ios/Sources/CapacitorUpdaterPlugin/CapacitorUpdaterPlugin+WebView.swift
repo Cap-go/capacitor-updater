@@ -146,17 +146,27 @@ extension CapacitorUpdaterPlugin {
             webView.navigationDelegate = proxy
             return .delegate
         }
-        if observedWebView !== webView || kvoIsLoadingObservation == nil {
+        if observedWebView !== webView || kvoIsLoadingObservation == nil || kvoEstimatedProgressObservation == nil {
             invalidateNavigationKvoObservers()
             observedWebView = webView
             kvoIsLoadingObservation = webView.observe(\.isLoading, options: [.old, .new]) { [weak self] view, change in
                 guard let self else { return }
-                if change.oldValue == true,
-                   change.newValue == false,
-                   !view.isLoading,
-                   view.estimatedProgress >= 1.0 {
-                    self.markKvoNavigationCommitted()
-                }
+                self.handleKvoIsLoadingChange(
+                    oldValue: change.oldValue,
+                    newValue: change.newValue,
+                    estimatedProgress: view.estimatedProgress
+                )
+            }
+            kvoEstimatedProgressObservation = webView.observe(
+                \.estimatedProgress,
+                options: [.old, .new]
+            ) { [weak self] view, change in
+                guard let self else { return }
+                self.handleKvoEstimatedProgressChange(
+                    oldValue: change.oldValue,
+                    newValue: change.newValue,
+                    isLoading: view.isLoading
+                )
             }
         }
         return .kvo
@@ -165,6 +175,8 @@ extension CapacitorUpdaterPlugin {
     func invalidateNavigationKvoObservers() {
         kvoIsLoadingObservation?.invalidate()
         kvoIsLoadingObservation = nil
+        kvoEstimatedProgressObservation?.invalidate()
+        kvoEstimatedProgressObservation = nil
         observedWebView = nil
     }
 
@@ -174,6 +186,7 @@ extension CapacitorUpdaterPlugin {
         readyNavigationTracked = (trackingMode == .delegate)
         pendingReloadNavigation = nil
         acceptNextCommitAfterTermination = false
+        kvoSawReloadStart = false
         reloadStartedAtWallMs = Date().timeIntervalSince1970 * 1000.0
         reloadStartedAtMonoMs = ProcessInfo.processInfo.systemUptime * 1000.0
         readyStateLock.unlock()
@@ -211,12 +224,31 @@ extension CapacitorUpdaterPlugin {
         readyStateLock.unlock()
     }
 
-    func markKvoNavigationCommitted() {
+    func handleKvoIsLoadingChange(oldValue: Bool?, newValue: Bool?, estimatedProgress: Double) {
         readyStateLock.lock()
-        if awaitingReloadCommit && !readyNavigationTracked {
+        defer { readyStateLock.unlock() }
+        guard awaitingReloadCommit && !readyNavigationTracked else { return }
+        if newValue == true {
+            kvoSawReloadStart = true
+        } else if oldValue == true && newValue == false {
+            if estimatedProgress >= 1.0 {
+                awaitingReloadCommit = false
+            } else {
+                kvoSawReloadStart = false
+            }
+        }
+    }
+
+    func handleKvoEstimatedProgressChange(oldValue: Double?, newValue: Double?, isLoading: Bool) {
+        readyStateLock.lock()
+        defer { readyStateLock.unlock() }
+        guard awaitingReloadCommit && !readyNavigationTracked, let newValue else { return }
+        let dropped = oldValue.map { newValue < $0 } ?? false
+        if dropped || newValue <= 0.1 {
+            kvoSawReloadStart = true
+        } else if kvoSawReloadStart && isLoading && newValue > 0.1 {
             awaitingReloadCommit = false
         }
-        readyStateLock.unlock()
     }
 
     func markNavigationFailed(_ navigation: AnyObject?) {

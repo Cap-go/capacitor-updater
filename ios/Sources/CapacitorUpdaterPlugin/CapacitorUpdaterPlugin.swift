@@ -129,11 +129,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     var navigationCommitProxy: CapgoNavigationCommitProxy?
     weak var observedWebView: WKWebView?
     var kvoIsLoadingObservation: NSKeyValueObservation?
+    var kvoEstimatedProgressObservation: NSKeyValueObservation?
     let readyStateLock = NSLock()
     var awaitingReloadCommit = false
     var pendingReloadNavigation: AnyObject?
     var acceptNextCommitAfterTermination = false
     var readyNavigationTracked = false
+    var kvoSawReloadStart = false
     var reloadStartedAtWallMs: Double = 0
     var reloadStartedAtMonoMs: Double = 0
     var stalePageTokens = Set<String>()
@@ -173,7 +175,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.setJSLogHandler(nil)
         }
         self.webViewStatsReporter = WebViewStatsReporter()
-        installNavigationTrackingIfNeeded(webView: self.bridge?.webView)
+        _ = installNavigationTrackingIfNeeded(webView: self.bridge?.webView)
         #if targetEnvironment(simulator)
         logger.info("::::: SIMULATOR :::::")
         logger.info("Application directory: \(NSHomeDirectory())")
