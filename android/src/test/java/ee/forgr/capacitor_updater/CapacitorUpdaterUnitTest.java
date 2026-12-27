@@ -25,6 +25,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -230,6 +232,7 @@ public class CapacitorUpdaterUnitTest {
     @Test
     public void applyBundleWithoutDocumentStartScriptPreservesStalePageProtectionAcrossPageStart() throws Exception {
         final File root = Files.createTempDirectory("capgo-ready-fallback").toFile();
+        RecordingPlugin plugin = null;
         CapgoEngine engine = null;
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
@@ -244,12 +247,13 @@ public class CapacitorUpdaterUnitTest {
             looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
             looperMock.when(Looper::myLooper).thenReturn(mainLooper);
 
-            final RecordingPlugin plugin = new RecordingPlugin() {
+            final RecordingPlugin testPlugin = new RecordingPlugin() {
                 @Override
                 boolean installReadyGenerationScript(final android.webkit.WebView webView, final String script) {
                     return false;
                 }
             };
+            plugin = testPlugin;
             final Bridge bridge = mock(Bridge.class);
             final android.webkit.WebView webView = mock(android.webkit.WebView.class);
             final WebViewLocalServer localServer = mock(WebViewLocalServer.class);
@@ -321,7 +325,7 @@ public class CapacitorUpdaterUnitTest {
 
                 @Override
                 String hook(final String name, final String payloadJson) {
-                    return plugin.handleHook(name, payloadJson);
+                    return testPlugin.handleHook(name, payloadJson);
                 }
             };
 
@@ -420,6 +424,9 @@ public class CapacitorUpdaterUnitTest {
             while (!bridgeQueue.isEmpty()) {
                 bridgeQueue.removeFirst().run();
             }
+            final CountDownLatch disarmed = new CountDownLatch(1);
+            plugin.methodLanes.submit("fence", disarmed::countDown, disarmed::countDown);
+            assertTrue(disarmed.await(5, TimeUnit.SECONDS));
             assertEquals("pending", engine.call("bundleGet", CapgoCore.input("id", "bundle0001")).getString("status"));
 
             // After disarm: gen-0 stays rejected, while untagged readiness from the new page succeeds.
@@ -428,6 +435,249 @@ public class CapacitorUpdaterUnitTest {
             engine.call("pluginMethod", CapgoCore.input("name", "notifyAppReady", "args", new JSONObject()));
             assertEquals("success", engine.call("bundleGet", CapgoCore.input("id", "bundle0001")).getString("status"));
         } finally {
+            if (plugin != null) {
+                plugin.methodLanes.shutdown();
+            }
+            if (engine != null) {
+                engine.close();
+            }
+            deleteRecursively(root);
+        }
+    }
+
+    private static PluginCall notifyReadyCall(final CountDownLatch done) {
+        final PluginCall call = mock(PluginCall.class);
+        when(call.getMethodName()).thenReturn("notifyAppReady");
+        when(call.getData()).thenReturn(new JSObject());
+        doAnswer((invocation) -> {
+            done.countDown();
+            return null;
+        })
+            .when(call)
+            .resolve();
+        doAnswer((invocation) -> {
+            done.countDown();
+            return null;
+        })
+            .when(call)
+            .resolve(any(JSObject.class));
+        doAnswer((invocation) -> {
+            done.countDown();
+            return null;
+        })
+            .when(call)
+            .reject(anyString());
+        doAnswer((invocation) -> {
+            done.countDown();
+            return null;
+        })
+            .when(call)
+            .reject(anyString(), any(), any(), any());
+        return call;
+    }
+
+    @Test
+    public void applyBundleWithoutDocumentStartScriptQueuesDisarmBehindBusyMethodLane() throws Exception {
+        final File root = Files.createTempDirectory("capgo-ready-busy-lane").toFile();
+        final CountDownLatch laneEntered = new CountDownLatch(1);
+        final CountDownLatch releaseLane = new CountDownLatch(1);
+        RecordingPlugin plugin = null;
+        CapgoEngine engine = null;
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class, (handler, context) ->
+                when(handler.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                    ((Runnable) invocation.getArgument(0)).run();
+                    return true;
+                })
+            )
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+
+            final RecordingPlugin testPlugin = new RecordingPlugin() {
+                @Override
+                boolean installReadyGenerationScript(final android.webkit.WebView webView, final String script) {
+                    return false;
+                }
+            };
+            plugin = testPlugin;
+            final Bridge bridge = mock(Bridge.class);
+            final android.webkit.WebView webView = mock(android.webkit.WebView.class);
+            final WebViewLocalServer localServer = mock(WebViewLocalServer.class);
+            final List<Runnable> posted = new ArrayList<>();
+            final Deque<Runnable> bridgeQueue = new ArrayDeque<>();
+            final List<WebViewListener> listeners = new ArrayList<>();
+
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((invocation) -> {
+                listeners.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .addWebViewListener(any(WebViewListener.class));
+            doAnswer((invocation) -> {
+                bridgeQueue.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                posted.add(invocation.getArgument(0));
+                return true;
+            });
+
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Map<String, String> store = new ConcurrentHashMap<>();
+            final CapgoEngineHost host = new CapgoEngineHost() {
+                @Override
+                void log(final int level, final String message) {}
+
+                @Override
+                String kvGet(final String key, final String defaultValue) {
+                    return store.getOrDefault(key, defaultValue);
+                }
+
+                @Override
+                boolean kvContains(final String key) {
+                    return store.containsKey(key);
+                }
+
+                @Override
+                void kvSet(final String key, final String value) {
+                    if (value == null) {
+                        store.remove(key);
+                    } else {
+                        store.put(key, value);
+                    }
+                }
+
+                @Override
+                String kvKeysJson() {
+                    return new JSONArray(store.keySet()).toString();
+                }
+
+                @Override
+                void emit(final String event, final String payloadJson) {}
+
+                @Override
+                String hook(final String name, final String payloadJson) {
+                    return testPlugin.handleHook(name, payloadJson);
+                }
+            };
+
+            final File bundleDir = new File(root, "versions/bundle0002");
+            assertTrue(bundleDir.mkdirs());
+            Files.writeString(new File(bundleDir, "index.html").toPath(), "<html>v2</html>");
+            engine = new CapgoEngine(
+                CapgoCore.input(
+                    "platform",
+                    "android",
+                    "appId",
+                    "app.capgo.busy.lane",
+                    "pluginVersion",
+                    CapacitorUpdaterPlugin.PLUGIN_VERSION,
+                    "versionBuild",
+                    "1.0.0",
+                    "versionCode",
+                    "10",
+                    "versionOs",
+                    "14",
+                    "deviceId",
+                    "device-busy-lane",
+                    "bundleRoot",
+                    new File(root, "versions").getAbsolutePath(),
+                    "storageRoot",
+                    root.getAbsolutePath()
+                ),
+                host
+            );
+            plugin.setEngineForTesting(engine);
+
+            engine.call(
+                "bundleSave",
+                CapgoCore.input(
+                    "id",
+                    "bundle0002",
+                    "bundle",
+                    CapgoCore.input("id", "bundle0002", "version", "2.0.0", "downloaded", "2024-01-01T00:00:00.000Z", "status", "pending")
+                )
+            );
+            engine.call(
+                "pluginLoad",
+                CapgoCore.input(
+                    "config",
+                    CapgoCore.input("autoUpdate", false, "appReadyTimeout", 5000, "httpsOnly", false, "statsUrl", ""),
+                    "native",
+                    CapgoCore.input(
+                        "versionName",
+                        "1.0.0",
+                        "versionCode",
+                        "10",
+                        "noBackupDir",
+                        new File(root, "nobackup").getAbsolutePath(),
+                        "reloadWaitsForAppReady",
+                        false,
+                        "pendingBundleMinAppReadyTimeoutMs",
+                        0
+                    )
+                )
+            );
+            plugin.installPageTransitionListener();
+            final WebViewListener pageListener = listeners.get(0);
+
+            engine.call("pluginMethod", CapgoCore.input("name", "notifyAppReady", "args", new JSONObject()));
+            posted.clear();
+            engine.call("pluginMethod", CapgoCore.input("name", "set", "args", CapgoCore.input("id", "bundle0002")));
+            assertEquals(1, posted.size());
+            posted.remove(0).run();
+
+            // Hold methodLanes busy so outgoing notifyAppReady and disarm both queue in FIFO order behind it.
+            plugin.methodLanes.submit(
+                "hold",
+                () -> {
+                    laneEntered.countDown();
+                    try {
+                        releaseLane.await(5, TimeUnit.SECONDS);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                },
+                () -> {}
+            );
+            assertTrue(laneEntered.await(5, TimeUnit.SECONDS));
+
+            final CountDownLatch outgoingDone = new CountDownLatch(1);
+            final PluginCall outgoingCall = notifyReadyCall(outgoingDone);
+            bridgeQueue.add(() -> testPlugin.notifyAppReady(outgoingCall));
+            pageListener.onPageStarted(webView);
+            while (!bridgeQueue.isEmpty()) {
+                bridgeQueue.removeFirst().run();
+            }
+            assertEquals(1, outgoingDone.getCount());
+
+            releaseLane.countDown();
+            assertTrue(outgoingDone.await(5, TimeUnit.SECONDS));
+            final CountDownLatch disarmed = new CountDownLatch(1);
+            plugin.methodLanes.submit("fence", disarmed::countDown, disarmed::countDown);
+            assertTrue(disarmed.await(5, TimeUnit.SECONDS));
+            assertEquals("pending", engine.call("bundleGet", CapgoCore.input("id", "bundle0002")).getString("status"));
+
+            // A subsequent untagged notifyAppReady submitted after onPageStarted runs after disarm and succeeds.
+            final CountDownLatch newPageDone = new CountDownLatch(1);
+            plugin.notifyAppReady(notifyReadyCall(newPageDone));
+            assertTrue(newPageDone.await(5, TimeUnit.SECONDS));
+            assertEquals("success", engine.call("bundleGet", CapgoCore.input("id", "bundle0002")).getString("status"));
+        } finally {
+            releaseLane.countDown();
+            if (plugin != null) {
+                plugin.methodLanes.shutdown();
+            }
             if (engine != null) {
                 engine.close();
             }

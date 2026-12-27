@@ -116,7 +116,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private boolean jsLoggingEnabled = true;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     /** JavaScript engine methods run in call order; network / reload methods are detached from the lane. */
-    private final EngineMethodLanes methodLanes = new EngineMethodLanes();
+    final EngineMethodLanes methodLanes = new EngineMethodLanes();
     private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
     private WebViewListener pageTransitionListener;
     private volatile boolean pageTransitionListenerInstalled = false;
@@ -884,10 +884,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                     );
                                 }
                             };
+                            final Runnable enqueueDisarm = () -> {
+                                try {
+                                    CapacitorUpdaterPlugin.this.methodLanes.submit("readyGuardDisarm", disarm, () -> {});
+                                } catch (final RuntimeException ignored) {}
+                            };
                             if (currentBridge != null) {
-                                currentBridge.execute(disarm);
+                                currentBridge.execute(enqueueDisarm);
                             } else {
-                                disarm.run();
+                                enqueueDisarm.run();
                             }
                         }
                     }
