@@ -645,7 +645,9 @@ bool cg_ready_restore_failed_set_activation(cg_engine *engine, const cg_set_bund
 
 static bool should_restore_after_reload_failure(cg_engine *engine, cg_reload_outcome outcome,
                                                 const cg_bundle_info *attempted) {
-    if (outcome != CG_RELOAD_APP_READY_NOT_RECEIVED || cg_bundle_info_is_builtin(attempted)) return true;
+    if (outcome != CG_RELOAD_APP_READY_NOT_RECEIVED || cg_bundle_info_is_builtin(attempted) ||
+        cg_plugin_is_preview_state_active(engine))
+        return true;
     cg_bundle_info live;
     cg_store_get_bundle_info(engine, attempted->id, &live);
     bool should_restore = cg_bundle_info_is_builtin(&live) || cg_bundle_info_status(&live) == CG_BUNDLE_SUCCESS;
@@ -922,7 +924,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                                                                                 &staged_storage_rev);
             if (has_staged) {
                 if (!is_builtin && activation_matches(engine, staged_active_gen, staged_storage_rev)) {
-                    cg_store_preserve_fallback_for_watchdog(engine, &previous_state);
+                    cg_store_preserve_fallback_for_watchdog(engine, &previous_state, cg_bundle_info_id(&pending));
                 }
                 cg_reload_outcome outcome = cg_ready_reload_app_outcome(engine);
                 if (outcome == CG_RELOAD_OK) {
@@ -953,7 +955,8 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                                                               "Reset to pending bundle failed");
                     } else {
                         if (activation_matches(engine, staged_active_gen, staged_storage_rev)) {
-                            cg_store_preserve_fallback_for_watchdog(engine, &previous_state);
+                            cg_store_preserve_fallback_for_watchdog(engine, &previous_state,
+                                                                    cg_bundle_info_id(&pending));
                         }
                         cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, pending.id,
                                                          previous_state.next_bundle_id);
@@ -987,7 +990,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
             cg_reload_outcome outcome = CG_RELOAD_HOST_REJECTED;
             if (has_staged) {
                 if (activation_matches(engine, staged_active_gen, staged_storage_rev)) {
-                    cg_store_preserve_fallback_for_watchdog(engine, &previous_state);
+                    cg_store_preserve_fallback_for_watchdog(engine, &previous_state, cg_bundle_info_id(&fallback));
                 }
                 outcome = cg_ready_reload_app_outcome(engine);
                 has_outcome = true;
@@ -1014,7 +1017,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                                                           has_staged ? staged_storage_rev : reset_storage_rev,
                                                           "Reset to fallback bundle failed");
                 } else if (activation_matches(engine, staged_active_gen, staged_storage_rev)) {
-                    cg_store_preserve_fallback_for_watchdog(engine, &previous_state);
+                    cg_store_preserve_fallback_for_watchdog(engine, &previous_state, cg_bundle_info_id(&fallback));
                 }
                 goto done;
             }

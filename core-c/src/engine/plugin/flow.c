@@ -213,10 +213,10 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
         !*stored_build || strcmp(stored_build, native_build) != 0;
     cg_plugin_unlock_state(engine);
     cg_store_auto_reset(engine, native_build, config.reset_when_update);
-    if (!cg_plugin_is_preview_state_active(engine)) (void)cg_store_enforce_startup_version_floor(engine);
     if (native_build_changed) cg_preview_clear_preview_session_for_native_build_change(engine);
     const char *launch_url = cj_as_str(cj_get(native, "launchUrl"));
     if (launch_url) cg_preview_leave_preview_for_launch_url(engine, launch_url);
+    if (!cg_plugin_is_preview_state_active(engine)) (void)cg_store_enforce_startup_version_floor(engine);
     /* After the startup reset: the stat names the bundle this launch really loads (builtin
      * after a native build reset), not the one stored before it. */
     cg_telemetry_report_app_launch_start(engine);

@@ -1563,12 +1563,14 @@ void cg_store_prepare_reset_state_for_transition(cg_engine *engine) {
     (void)cg_store_prepare_reset_state_for_transition_with_generation(engine, NULL);
 }
 
-void cg_store_preserve_fallback_for_watchdog(cg_engine *engine, const cg_reset_state *previous_state) {
+void cg_store_preserve_fallback_for_watchdog(cg_engine *engine, const cg_reset_state *previous_state,
+                                             const char *activating_id) {
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
-    const char *fallback =
-        (previous_state && previous_state->fallback_bundle_id && *previous_state->fallback_bundle_id)
-            ? previous_state->fallback_bundle_id
-            : CG_BUNDLE_ID_BUILTIN;
+    const char *fallback = (!previous_state || !previous_state->fallback_bundle_id ||
+                            !*previous_state->fallback_bundle_id ||
+                            (activating_id && strcmp(previous_state->fallback_bundle_id, activating_id) == 0))
+                               ? CG_BUNDLE_ID_BUILTIN
+                               : previous_state->fallback_bundle_id;
     KV_PUT_KEY(engine, keys.fallback, fallback);
     cg_engine_storage_unlock(sl);
 }

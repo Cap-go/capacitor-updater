@@ -194,9 +194,10 @@ uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, struct cg_storag
                                              uint64_t *storage_rev_out, char **warn_out);
 void cg_store_prepare_reset_state_for_transition(cg_engine *engine);
 uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine, uint64_t *storage_rev_out);
-/* Restores keys.fallback from previous_state (or builtin when empty) under storage_lock
- * without host callbacks, so a watchdog rollback still sees the previous fallback bundle. */
-void cg_store_preserve_fallback_for_watchdog(cg_engine *engine, const cg_reset_state *previous_state);
+/* Restores keys.fallback from previous_state (or builtin when empty or equal to activating_id)
+ * under storage_lock without host callbacks, so a watchdog rollback still sees the previous fallback. */
+void cg_store_preserve_fallback_for_watchdog(cg_engine *engine, const cg_reset_state *previous_state,
+                                             const char *activating_id);
 void cg_store_finalize_reset_transition(cg_engine *engine, const char *previous_bundle_name, bool internal);
 void cg_store_reset(cg_engine *engine, bool internal);
 /* Resets to builtin when the current bundle is gone, foreign, or the native app changed. */
