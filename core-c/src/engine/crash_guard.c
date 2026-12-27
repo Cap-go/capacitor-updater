@@ -128,6 +128,7 @@ static records load(cg_engine *engine) {
     free(stored);
     if (cj_is_obj(map)) {
         for (size_t i = 0; i < cj_len(map); i++) {
+            if (cj_key_has_nul(map, i)) continue;
             const cj *value = cj_value_at(map, i);
             if (!cj_is_obj(value)) continue;
             step_record *record = records_push(&list, cj_key_at(map, i));

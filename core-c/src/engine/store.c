@@ -472,6 +472,8 @@ void cg_store_set_next_bundle_locked(cg_engine *engine, const char *next, cg_set
     out->updated = true;
 }
 
+void cg_store_clear_next_bundle_locked(cg_engine *engine) { KV_PUT_KEY(engine, keys.next, NULL); }
+
 bool cg_store_set_next_bundle(cg_engine *engine, const char *next) {
     if (!next) {
         KV_PUT_KEY(engine, keys.next, NULL);

@@ -1136,7 +1136,8 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
     }
     cg_buf_free(&line);
     const char *connection = response_header(response, "connection");
-    if (http10) response->keep_alive = connection && strcasecmp(connection, "keep-alive") == 0;
+    if (response->status >= 100 && response->status < 200) response->keep_alive = false;
+    else if (http10) response->keep_alive = connection && strcasecmp(connection, "keep-alive") == 0;
     else response->keep_alive = !(connection && strcasecmp(connection, "close") == 0);
     bool no_body = strcasecmp(method, "HEAD") == 0 || (response->status >= 100 && response->status < 200) ||
                    response->status == 204 || response->status == 304;

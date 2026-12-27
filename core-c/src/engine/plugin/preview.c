@@ -357,13 +357,22 @@ cj *cg_preview_list_preview_infos(cg_engine *engine, bool cleanup) {
     cg_strs available = available_bundle_ids(engine);
     char *current_id = current_bundle_id(engine);
     cj *infos = cj_arr();
-    cg_strs stale = {0};
+    cj *cleaned = cj_obj();
+    bool dirty = false;
     for (size_t i = 0; i < cj_len(map); i++) {
+        if (cj_key_has_nul(map, i)) {
+            dirty = true;
+            continue;
+        }
         const char *id = cj_key_at(map, i);
         const cj *metadata = cj_value_at(map, i);
         cj *info = cj_is_obj(metadata) ? preview_info(engine, id, metadata, &available, current_id) : NULL;
-        if (info) cj_push(infos, info);
-        else cg_strs_push_copy(&stale, id);
+        if (info) {
+            cj_push(infos, info);
+            cj_setn(cleaned, id, cj_key_len_at(map, i), cj_clone(metadata));
+        } else {
+            dirty = true;
+        }
     }
     /* Stable sort, most recent first (Rust sort_by on lastUsedAt descending). */
     size_t count = cj_len(infos);
@@ -377,11 +386,8 @@ cj *cg_preview_list_preview_infos(cg_engine *engine, bool cleanup) {
         }
         items[j] = item;
     }
-    if (cleanup && stale.len > 0) {
-        for (size_t i = 0; i < stale.len; i++) cj_remove(map, stale.items[i]);
-        save_previews(engine, map);
-    }
-    cg_strs_free(&stale);
+    if (cleanup && dirty) save_previews(engine, cleaned);
+    cj_free(cleaned);
     free(current_id);
     cg_strs_free(&available);
     cj_free(map);

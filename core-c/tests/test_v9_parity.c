@@ -2543,6 +2543,336 @@ static bool test_19_json_rejects_invalid_utf8(void) {
     return true;
 }
 
+typedef struct {
+    int listen_fd;
+    atomic_int accept_count;
+} upgrade_101_server;
+
+static void set_recv_timeout_ms(int fd, int ms) {
+    struct timeval tv = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+}
+
+static size_t drain_http_head(int fd, char *buf, size_t cap) {
+    size_t used = 0;
+    while (used + 1 < cap) {
+        ssize_t n = recv(fd, buf + used, cap - 1 - used, 0);
+        if (n <= 0) break;
+        used += (size_t)n;
+        buf[used] = '\0';
+        if (strstr(buf, "\r\n\r\n")) break;
+    }
+    return used;
+}
+
+static void send_all(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+}
+
+static void *upgrade_101_server_main(void *ctx) {
+    upgrade_101_server *srv = ctx;
+    set_recv_timeout_ms(srv->listen_fd, 2000);
+    int c1 = accept(srv->listen_fd, NULL, NULL);
+    if (c1 < 0) return NULL;
+    atomic_fetch_add(&srv->accept_count, 1);
+    set_recv_timeout_ms(c1, 2000);
+    char req[4096];
+    (void)drain_http_head(c1, req, sizeof req);
+    static const char REPLY_101[] =
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+    send_all(c1, REPLY_101, sizeof REPLY_101 - 1);
+    /* Wait for client EOF; if the client mistakenly reuses the 101 socket, answer immediately so the test fails fast. */
+    ssize_t extra = recv(c1, req, sizeof req - 1, 0);
+    if (extra > 0) {
+        static const char REUSED[] = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nreused";
+        send_all(c1, REUSED, sizeof REUSED - 1);
+    }
+    close(c1);
+
+    int c2 = accept(srv->listen_fd, NULL, NULL);
+    if (c2 < 0) return NULL;
+    atomic_fetch_add(&srv->accept_count, 1);
+    set_recv_timeout_ms(c2, 2000);
+    (void)drain_http_head(c2, req, sizeof req);
+    static const char REPLY_200[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    send_all(c2, REPLY_200, sizeof REPLY_200 - 1);
+    close(c2);
+    return NULL;
+}
+
+static bool test_20_http_101_no_keep_alive(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "create 101 server socket");
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    bool bound = bind(fd, (struct sockaddr *)&addr, sizeof addr) == 0 && listen(fd, 4) == 0;
+    socklen_t alen = sizeof addr;
+    bool got_addr = bound && getsockname(fd, (struct sockaddr *)&addr, &alen) == 0;
+    if (!got_addr) {
+        close(fd);
+        CHECK(false, "bind/listen 101 loopback server");
+    }
+    uint16_t port = ntohs(addr.sin_port);
+    upgrade_101_server srv = {.listen_fd = fd};
+    pthread_t th;
+    if (pthread_create(&th, NULL, upgrade_101_server_main, &srv) != 0) {
+        close(fd);
+        CHECK(false, "spawn 101 loopback server");
+    }
+
+    char *dir = make_subdir("http-101");
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    char *url1 = cg_fmt("http://127.0.0.1:%u/upgrade", (unsigned)port);
+    char *url2 = cg_fmt("http://127.0.0.1:%u/next", (unsigned)port);
+    cj *req1 = cj_objv("url", cj_str(url1), "useEngineHttp", cj_bool(true), "httpsOnly", cj_bool(false), "http3",
+                       cj_bool(false), NULL);
+    cj *req2 = cj_objv("url", cj_str(url2), "useEngineHttp", cj_bool(true), "httpsOnly", cj_bool(false), "http3",
+                       cj_bool(false), NULL);
+
+    cj *res1 = engine_call(eng, "test.http", req1);
+    cj *res2 = engine_call(eng, "test.http", req2);
+    pthread_join(th, NULL);
+    close(fd);
+
+    int accepts = atomic_load(&srv.accept_count);
+    int64_t status1 = 0, status2 = 0;
+    cj_as_i64(cj_get(cj_get(res1, "value"), "status"), &status1);
+    cj_as_i64(cj_get(cj_get(res2, "value"), "status"), &status2);
+    char *ok_hex = cg_text_hex_encode((const uint8_t *)"ok", 2);
+    bool ok1 = cj_get_bool(res1, "ok", false) && status1 == 101;
+    bool ok2 = cj_get_bool(res2, "ok", false) && status2 == 200 &&
+               streq(cj_get_str(cj_get(res2, "value"), "bodyHex"), ok_hex);
+    free(ok_hex);
+    cj_free(res1);
+    cj_free(res2);
+    cj_free(req1);
+    cj_free(req2);
+    free(url1);
+    free(url2);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    CHECK(ok1, "first request returned 101 Switching Protocols (got %" PRId64 ")", status1);
+    CHECK(ok2, "second request returned 200 'ok' on fresh connection (got %" PRId64 ")", status2);
+    CHECK(accepts == 2, "expected 2 separate TCP connections after 101, got %d", accepts);
+    return true;
+}
+
+static cj *make_headless_input(const char *update_url, const char *public_key, bool allow_preview) {
+    cj *cfg = cj_objv("autoUpdate", cj_str("atBackground"), "httpsOnly", cj_bool(false), "allowPreview",
+                      cj_bool(allow_preview), "updateUrl", cj_str(update_url), "statsUrl", cj_str(""), NULL);
+    if (public_key && *public_key) cj_set(cfg, "publicKey", cj_str(public_key));
+    return cj_objv("config", cfg, "native",
+                   cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+}
+
+static bool test_21_embedded_nul_crash_guard_and_preview(void) {
+    mock_server *srv = server_start();
+    char *dl_url = cg_fmt("http://127.0.0.1:%u/b.zip", (unsigned)srv->port);
+    char *update_url = cg_fmt("http://127.0.0.1:%u/latest", (unsigned)srv->port);
+    char *reply = cg_fmt("{\"version\":\"2.0.0\",\"url\":\"%s\"}", dl_url);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply);
+    free(reply);
+    free(dl_url);
+
+    char *rsa_path = cg_fmt("%s/crypto-rsa.json", g_fixtures_dir);
+    cj *rsa_fix = load_json_file(rsa_path);
+    free(rsa_path);
+    const char *pub_pem = cj_get_str(rsa_fix, "publicKeyPem");
+    CHECK(pub_pem && *pub_pem, "load publicKeyPem from crypto-rsa.json");
+
+    /* Subcase A: poisoned embedded-NUL crashGuard key must NOT block real "2.0.0". */
+    char *dir = make_subdir("nul-cg-a");
+    mock_host *h = mock_host_new();
+    mh_kv_set(h, "CapacitorUpdater.crashGuard",
+              "{\"2.0.0\\u0000evil\":{\"step\":\"download\",\"id\":\"bad\",\"attempts\":2,\"active\":0,"
+              "\"process\":\"\",\"pid\":0,\"background\":false,\"failed\":true}}");
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    cj *in = make_headless_input(update_url, pub_pem, false);
+    cj_free(rsa_fix);
+    cj *res = engine_call(eng, "headlessUpdateCheck", in);
+    const char *err_a = cj_get_str(cj_get(res, "value"), "error");
+    bool a_ok = cj_get_bool(res, "ok", false) && streq(err_a, "session_key_required");
+    cj_free(res);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    CHECK(a_ok, "embedded-NUL crashGuard key must not alias '2.0.0' (expected session_key_required, got %s)",
+          err_a ? err_a : "null");
+
+    /* Subcase B: real "2.0.0" (failed:true) alongside "2.0.0\0evil" (failed:false) still blocks "2.0.0". */
+    char *dir2 = make_subdir("nul-cg-b");
+    mock_host *h2 = mock_host_new();
+    mh_kv_set(h2, "CapacitorUpdater.crashGuard",
+              "{\"2.0.0\":{\"step\":\"download\",\"id\":\"real\",\"attempts\":2,\"active\":0,"
+              "\"process\":\"\",\"pid\":0,\"background\":false,\"failed\":true},"
+              "\"2.0.0\\u0000evil\":{\"step\":\"download\",\"id\":\"other\",\"attempts\":0,\"active\":0,"
+              "\"process\":\"\",\"pid\":0,\"background\":false,\"failed\":false}}");
+    CapgoEngine *eng2 = make_engine(dir2, h2, NULL);
+    cj *res2 = engine_call(eng2, "headlessUpdateCheck", in);
+    const char *status_b = cj_get_str(cj_get(res2, "value"), "status");
+    const char *err_b = cj_get_str(cj_get(res2, "value"), "error");
+    bool b_ok = cj_get_bool(res2, "ok", false) && streq(status_b, "failed") && streq(err_b, "native_crash_blocked");
+    cj_free(res2);
+    cj_free(in);
+    capgo_engine_free(eng2);
+    rm_tree_shell(dir2);
+    free(dir2);
+    server_stop(srv);
+    free(update_url);
+    CHECK(b_ok, "real '2.0.0' crash block must survive embedded-NUL sibling (got %s/%s)",
+          status_b ? status_b : "null", err_b ? err_b : "null");
+
+    /* Preview cleanup: embedded-NUL key must be dropped without deleting real "prev000001". */
+    char *dir3 = make_subdir("nul-preview");
+    mock_host *h3 = mock_host_new();
+    CapgoEngine *eng3 = make_engine(dir3, h3, NULL);
+    char *vdir = cg_fmt("%s/versions", dir3);
+    char *bdir = cg_fmt("%s/prev000001", vdir);
+    mkdir(vdir, 0700);
+    free(vdir);
+    mkdir(bdir, 0700);
+    char *idx = cg_fmt("%s/index.html", bdir);
+    write_all_file(idx, "ok", 2);
+    free(idx);
+    free(bdir);
+    cj *save = cj_objv("id", cj_str("prev000001"), "bundle",
+                       cj_objv("id", cj_str("prev000001"), "version", cj_str("1.2.3"), "status", cj_str("success"),
+                               NULL),
+                       NULL);
+    cj_free(engine_call(eng3, "bundleSave", save));
+    cj_free(save);
+    mh_kv_set(h3, "CapacitorUpdater.previewSessions",
+              "{\"prev000001\":{\"name\":\"Real Preview\",\"createdAt\":\"2026-01-01T00:00:00Z\","
+              "\"updatedAt\":\"2026-01-01T00:00:00Z\",\"lastUsedAt\":\"2026-01-01T00:00:00Z\"},"
+              "\"prev000001\\u0000evil\":{\"name\":\"Poison\",\"createdAt\":\"2026-01-02T00:00:00Z\","
+              "\"updatedAt\":\"2026-01-02T00:00:00Z\",\"lastUsedAt\":\"2026-01-02T00:00:00Z\"}}");
+    bool preview_ok = true;
+    for (int pass = 0; pass < 2; pass++) {
+        cj *list_env = engine_call(eng3, "previewMenuPreviews", NULL);
+        const cj *arr = cj_get(list_env, "value");
+        const cj *item = cj_at(arr, 0);
+        if (!cj_get_bool(list_env, "ok", false) || cj_len(arr) != 1 ||
+            !streq(cj_get_str(item, "id"), "prev000001") || !streq(cj_get_str(item, "name"), "Real Preview")) {
+            preview_ok = false;
+        }
+        cj_free(list_env);
+    }
+    char *saved_raw = mh_kv_get(h3, "CapacitorUpdater.previewSessions");
+    cj *saved = saved_raw ? cj_parse(saved_raw, NULL) : NULL;
+    free(saved_raw);
+    bool stored_ok = cj_is_obj(saved) && cj_len(saved) == 1 && streq(cj_key_at(saved, 0), "prev000001") &&
+                     !cj_key_has_nul(saved, 0);
+    cj_free(saved);
+    capgo_engine_free(eng3);
+    rm_tree_shell(dir3);
+    free(dir3);
+    CHECK(preview_ok, "previewMenuPreviews kept only real 'prev000001' across repeated calls");
+    CHECK(stored_ok, "persisted previewSessions contains only non-NUL 'prev000001'");
+    return true;
+}
+
+static bool test_22_headless_preview_apply_default_and_crash_guard_order(void) {
+    mock_server *srv = server_start();
+    srv->repeat_last = false;
+    char *update_url = cg_fmt("http://127.0.0.1:%u/latest", (unsigned)srv->port);
+
+    char *dir = make_subdir("headless-preview");
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    cj *in = make_headless_input(update_url, NULL, true);
+
+    /* Preview flag "1" and "true" must both skip with zero network hits. */
+    const char *flags[2] = {"1", "true"};
+    for (int i = 0; i < 2; i++) {
+        mh_kv_set(h, "CapacitorUpdater.previewSession", flags[i]);
+        cj *res = engine_call(eng, "headlessUpdateCheck", in);
+        const cj *val = cj_get(res, "value");
+        bool ok = cj_get_bool(res, "ok", false) && streq(cj_get_str(val, "status"), "skipped") &&
+                  streq(cj_get_str(val, "reason"), "preview_session");
+        cj_free(res);
+        if (!ok) {
+            cj_free(in);
+            capgo_engine_free(eng);
+            rm_tree_shell(dir);
+            free(dir);
+            free(update_url);
+            server_stop(srv);
+            CHECK(false, "previewSession='%s' must skip headless update check", flags[i]);
+        }
+    }
+    int preview_hits = atomic_load(&srv->hits);
+    CHECK(preview_hits == 0, "preview session must make 0 network requests (got %d)", preview_hits);
+
+    /* Crash-blocked A -> invalid-URL B -> A must keep A crash-blocked. */
+    mh_kv_set(h, "CapacitorUpdater.previewSession", NULL);
+    mh_kv_set(h, "CapacitorUpdater.crashGuard",
+              "{\"2.0.0\":{\"step\":\"download\",\"id\":\"a\",\"attempts\":2,\"active\":0,"
+              "\"process\":\"\",\"pid\":0,\"background\":false,\"failed\":true}}");
+    char *reply_a = cg_fmt("{\"version\":\"2.0.0\",\"url\":\"http://127.0.0.1:%u/a.zip\"}", (unsigned)srv->port);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_a);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n",
+                    "{\"version\":\"3.0.0\",\"url\":\"not-a-url\"}");
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_a);
+    free(reply_a);
+
+    cj *r1 = engine_call(eng, "headlessUpdateCheck", in);
+    cj *r2 = engine_call(eng, "headlessUpdateCheck", in);
+    cj *r3 = engine_call(eng, "headlessUpdateCheck", in);
+    bool order_ok = streq(cj_get_str(cj_get(r1, "value"), "error"), "native_crash_blocked") &&
+                    streq(cj_get_str(cj_get(r2, "value"), "error"), "invalid_url") &&
+                    streq(cj_get_str(cj_get(r3, "value"), "error"), "native_crash_blocked");
+    cj_free(r1);
+    cj_free(r2);
+    cj_free(r3);
+    CHECK(order_ok, "invalid URL response for B must not clear crash block on A");
+
+    /* applyCurrent defaults to true when omitted. */
+    char *vdir = cg_fmt("%s/versions", dir);
+    char *bdir = cg_fmt("%s/cur0000001", vdir);
+    mkdir(vdir, 0700);
+    free(vdir);
+    mkdir(bdir, 0700);
+    char *idx = cg_fmt("%s/index.html", bdir);
+    write_all_file(idx, "hi", 2);
+    free(idx);
+    free(bdir);
+    cj *save = cj_objv("id", cj_str("cur0000001"), "bundle",
+                       cj_objv("id", cj_str("cur0000001"), "version", cj_str("1.5.0"), "status", cj_str("success"),
+                               NULL),
+                       NULL);
+    cj_free(engine_call(eng, "bundleSave", save));
+    cj_free(save);
+    cj *set_in = cj_objv("id", cj_str("cur0000001"), NULL);
+    cj_free(engine_call(eng, "bundleSet", set_in));
+    cj_free(set_in);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", "{\"version\":\"builtin\"}");
+    cj *r4 = engine_call(eng, "headlessUpdateCheck", in);
+    const cj *v4 = cj_get(r4, "value");
+    bool apply_ok = cj_get_bool(r4, "ok", false) && streq(cj_get_str(v4, "status"), "updated") &&
+                    streq(cj_get_str(v4, "version"), "builtin") && cj_get_bool(v4, "applied", false);
+    cj_free(r4);
+
+    cj_free(in);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    free(update_url);
+    server_stop(srv);
+    CHECK(apply_ok, "headlessUpdateCheck without applyCurrent must default applied=true");
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -2578,6 +2908,10 @@ int main(int argc, char **argv) {
         {"17_http_1xx_early_hints", test_17_http_1xx_early_hints},
         {"18_json_embedded_nul_object_keys", test_18_json_embedded_nul_object_keys},
         {"19_json_rejects_invalid_utf8", test_19_json_rejects_invalid_utf8},
+        {"20_http_101_no_keep_alive", test_20_http_101_no_keep_alive},
+        {"21_embedded_nul_crash_guard_and_preview", test_21_embedded_nul_crash_guard_and_preview},
+        {"22_headless_preview_apply_default_and_crash_guard_order",
+         test_22_headless_preview_apply_default_and_crash_guard_order},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

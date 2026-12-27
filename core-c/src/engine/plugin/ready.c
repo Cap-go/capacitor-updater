@@ -473,6 +473,7 @@ static char *current_version_name(cg_engine *engine) {
 void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id,
                                       const char *previous_next_id) {
     cg_lock(&engine->plugin.next_bundle_lock);
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     bool gen_unchanged = atomic_load(&engine->plugin.next_bundle_generation) == expected_gen;
     cg_bundle_info queued;
     bool has_queued = cg_store_next_bundle(engine, &queued);
@@ -482,8 +483,9 @@ void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, 
                    : (previous_next_id == NULL || !*previous_next_id);
     if (has_queued) cg_bundle_info_clear(&queued);
     if (still_points_at_installed || (gen_unchanged && live_next_matches_previous)) {
-        cg_store_set_next_bundle(engine, NULL);
+        cg_store_clear_next_bundle_locked(engine);
     }
+    cg_engine_storage_unlock(sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
 }
 

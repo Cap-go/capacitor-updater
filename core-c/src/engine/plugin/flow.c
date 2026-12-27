@@ -612,7 +612,7 @@ static bool install_if_already_backgrounded(cg_engine *engine) {
 static bool should_install_queued_bundle_on_foreground(cg_engine *engine) {
     cg_plugin_state *state = cg_plugin_lock_state(engine);
     const cg_plugin_config *config = &state->config;
-    bool allowed = cg_plugin_config_auto_update_enabled(config) &&
+    bool allowed = cg_plugin_config_auto_update_enabled(config) && !config->reload_waits_for_app_ready &&
                    strcmp(config->auto_update_mode, CG_AUTO_UPDATE_ONLY_DOWNLOAD) != 0 &&
                    (strcmp(config->direct_update_mode, CG_AUTO_UPDATE_ALWAYS) == 0 ||
                     strcmp(config->direct_update_mode, CG_AUTO_UPDATE_LAUNCH) == 0);
@@ -1585,7 +1585,7 @@ void cg_flow_notify_breaking_events_if_needed(cg_engine *engine, const cj *respo
 cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *err) {
     const cj *config_in = cj_get(input, "config");
     const cj *native_in = cj_get(input, "native");
-    bool apply_current = cj_get_bool(input, "applyCurrent", false);
+    bool apply_current = cj_get_bool(input, "applyCurrent", true);
     cj empty = {.type = CJ_OBJECT};
     const cj *object = cj_is_obj(config_in) ? config_in : &empty;
     cg_plugin_config plugin_cfg;
@@ -1639,9 +1639,7 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
 
     cj *out = NULL;
     bool preview_flag = false;
-    char *preview_raw = cg_plugin_kv_text(engine, CG_KEY_PREVIEW_SESSION);
-    if (preview_raw && strcmp(preview_raw, "true") == 0) preview_flag = true;
-    free(preview_raw);
+    if (!cg_plugin_kv_flag(engine, CG_KEY_PREVIEW_SESSION, &preview_flag)) preview_flag = false;
 
     if (plugin_cfg.server_url_configured || !cg_plugin_config_auto_update_enabled(&plugin_cfg)) {
         out = cj_objv("status", cj_str("skipped"), "reason", cj_str("auto_update_disabled"), NULL);
@@ -1722,32 +1720,6 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
     }
 
     cg_error gate = CG_ERROR_INIT;
-    if (!cg_store_require_version_not_below_builtin(engine, latest_version, &gate)) {
-        cg_stats_flush_stats(engine);
-        out = cj_objv("status", cj_str("failed"), "error", cj_str(cg_or_empty(gate.code)), "message",
-                      cj_str(cg_or_empty(gate.message)), NULL);
-        cg_err_clear(&gate);
-        free(latest_version);
-        cg_bundle_info_clear(&current);
-        cj_free(response);
-        goto cleanup;
-    }
-
-    /* A version that crashed the app natively twice in a row waits for another one. */
-    cg_crash_guard_forget_native_steps_except(engine, latest_version);
-    if (cg_crash_guard_native_step_failed(engine, latest_version)) {
-        cg_error_log(&engine->host,
-                     "Latest bundle %s crashed the app natively twice in a row: skipped until the server offers "
-                     "another version",
-                     latest_version);
-        out = cj_objv("status", cj_str("failed"), "error", cj_str("native_crash_blocked"), "message",
-                      cj_str("Latest version crashed the app natively. Aborting update."), NULL);
-        free(latest_version);
-        cg_bundle_info_clear(&current);
-        cj_free(response);
-        goto cleanup;
-    }
-
     char *dl_url = text_or_empty(response, "url");
     char *session_key = text_or_empty(response, "sessionKey");
     char *checksum = text_or_empty(response, "checksum");
@@ -1761,6 +1733,25 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
         char *msg = cg_policy_https_only_message(dl_url);
         cg_host_log(&engine->host, CG_ERROR, msg);
         out = cj_objv("status", cj_str("failed"), "error", cj_str("https_only"), "message", cj_str_own(msg), NULL);
+        goto done_latest;
+    }
+    if (!cg_store_require_version_not_below_builtin(engine, latest_version, &gate)) {
+        cg_stats_flush_stats(engine);
+        out = cj_objv("status", cj_str("failed"), "error", cj_str(cg_or_empty(gate.code)), "message",
+                      cj_str(cg_or_empty(gate.message)), NULL);
+        cg_err_clear(&gate);
+        goto done_latest;
+    }
+
+    /* A version that crashed the app natively twice in a row waits for another one. */
+    cg_crash_guard_forget_native_steps_except(engine, latest_version);
+    if (cg_crash_guard_native_step_failed(engine, latest_version)) {
+        cg_error_log(&engine->host,
+                     "Latest bundle %s crashed the app natively twice in a row: skipped until the server offers "
+                     "another version",
+                     latest_version);
+        out = cj_objv("status", cj_str("failed"), "error", cj_str("native_crash_blocked"), "message",
+                      cj_str("Latest version crashed the app natively. Aborting update."), NULL);
         goto done_latest;
     }
     if (!cg_download_require_encryption_compiled(engine, &gate) ||

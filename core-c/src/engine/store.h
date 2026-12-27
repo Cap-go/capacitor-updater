@@ -109,6 +109,8 @@ typedef struct {
 void cg_set_next_outcome_clear(cg_set_next_outcome *outcome);
 /* Caller holds storage_lock and `next` is non-NULL. Initializes *out. */
 void cg_store_set_next_bundle_locked(cg_engine *engine, const char *next, cg_set_next_outcome *out);
+/* Caller holds storage_lock. Clears stored next bundle key. */
+void cg_store_clear_next_bundle_locked(cg_engine *engine);
 /* next NULL clears it. */
 bool cg_store_set_next_bundle(cg_engine *engine, const char *next);
 /* Clears stored next bundle when it matches the currently active bundle (PR #948). */
