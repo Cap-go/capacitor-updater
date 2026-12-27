@@ -1073,12 +1073,14 @@ run_edge_case_once edge-direct-network-drop
         adjust = module['deprioritize_simulator_background_services']
         snapshot = '1 0 launchd\n2 1 launchd_sim\n3 1 healthd\n4 1 healthappd\n5 2 healthd\n6 2 healthappd\n7 2 Health'
         for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
-            lower = mock.Mock()
-            with self.subTest(stage=stage), mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
+            background = mock.Mock(return_value=True)
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
                     mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
                     mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
                 adjust(module[stage])
-                self.assertEqual(lower.mock_calls, [mock.call(5, 'healthd'), mock.call(6, 'healthappd')])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (5, 6)])
+                self.assertEqual(background.call_args_list, [mock.call(5), mock.call(6)])
 
     def test_driver_scan_ignores_host_services_and_simulator_ui(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
@@ -1122,8 +1124,8 @@ run_edge_case_once edge-direct-network-drop
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
-            # Only simulator engagement and diagnostics (4, 5), never host copies (2, 8).
-            self.assertEqual(background.call_args_list, [mock.call(4), mock.call(5), mock.call(14), mock.call(20)])
+            # Exclude host engagement, diagnostics and asset services (2, 8, 9).
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20)])
             expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()

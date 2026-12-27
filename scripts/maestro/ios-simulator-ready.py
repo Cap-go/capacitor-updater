@@ -13,11 +13,15 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 # Match ps ucomm exactly, including its truncated extraction service name.
 # Health indexing can start during boot or later during driver installation.
 HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
-BACKGROUND_SERVICES = HEALTH_SERVICES | frozenset((
+# Nice alone left Health and asset work competing with preference reads.
+BACKGROUND_IO_SERVICES = HEALTH_SERVICES | frozenset((
+    "STExtractionServ", "CalendarWidgetEx", "diagnosticd", "amsengagementd", "mobileassetd",
+))
+BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
-    "amsengagementd", "AMDEngagementExt", "diagnosticd", "mobileassetd",
-    "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
-    "com.apple.MapKit", "NewsToday2", "NewsTag", "CalendarWidgetEx", "BatteriesAvocado", "SleepWidgetExten",
+    "AMDEngagementExt",
+    "MobileCal", "PeopleWidget_iOS",
+    "com.apple.MapKit", "NewsToday2", "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
@@ -173,7 +177,7 @@ def request_background_scheduling(pid):
 def lower_service_priority(pid, name):
     try:
         os.setpriority(os.PRIO_PROCESS, pid, 19)
-        if name in ("STExtractionServ", "CalendarWidgetEx", "diagnosticd", "amsengagementd"):
+        if name in BACKGROUND_IO_SERVICES:
             outcome = "requested" if request_background_scheduling(pid) else "skipped"
             print(f"[bootstrap] {outcome} simulator {name} background scheduling")
         print(f"[bootstrap] lowered simulator {name} priority")
