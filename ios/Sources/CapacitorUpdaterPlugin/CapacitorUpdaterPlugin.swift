@@ -242,11 +242,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("unable to force reload, the plugin might fallback to the builtin version")
         }
         self.registerNotificationObservers()
-        let currentlyInBackground = onMainSync { UIApplication.shared.applicationState == .background }
-        if !currentlyInBackground {
-            // PR #1037/#1041: run cold-start update check at userInitiated QoS off the main thread.
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.engineOp("appForeground")
+        onMainSync {
+            if UIApplication.shared.applicationState != .background {
+                // Record the foreground transition synchronously on main before any
+                // didEnterBackground notification can interleave; the engine dispatches
+                // the cold-start update check onto its worker thread.
+                self.engineOp("appForeground")
             }
         }
     }
