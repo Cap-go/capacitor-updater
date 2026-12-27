@@ -160,9 +160,25 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
     }
     if (!method) method = "GET";
     const cj *json = cj_get(input, "json");
+    bool has_body_size = false;
+    int64_t body_size = 0;
+    if (!opt_i64(input, "bodySize", &has_body_size, &body_size, err)) {
+        if (owns_client) cg_http_free(client);
+        return true;
+    }
+    if (body_size > (int64_t)CG_NET_MAX_API_BODY_BYTES) body_size = (int64_t)CG_NET_MAX_API_BODY_BYTES;
     cg_net_response response;
-    bool ok = !cj_is_null(json) ? cg_http_send_json(client, method, url, json, &response, &net)
-                                : cg_http_send(client, method, url, NULL, 0, NULL, 0, &response, &net);
+    bool ok = false;
+    if (!cj_is_null(json)) {
+        ok = cg_http_send_json(client, method, url, json, &response, &net);
+    } else if (has_body_size && body_size > 0) {
+        uint8_t *raw_body = cg_malloc((size_t)body_size);
+        memset(raw_body, 'a', (size_t)body_size);
+        ok = cg_http_send(client, method, url, NULL, 0, raw_body, (size_t)body_size, &response, &net);
+        free(raw_body);
+    } else {
+        ok = cg_http_send(client, method, url, NULL, 0, NULL, 0, &response, &net);
+    }
     size_t resumed = cg_http_tls_resumed_count(client);
     size_t entries = cg_http_tls_cache_entries(client);
     if (owns_client) cg_http_free(client);

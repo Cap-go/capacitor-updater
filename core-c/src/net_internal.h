@@ -38,10 +38,11 @@ bool net_io_set(net_io_error *err, net_io_kind kind, const char *format, ...) CG
 bool net_io_errno(net_io_error *err, int errnum);
 void net_io_clear(net_io_error *err);
 
-/* Blocking socket I/O (timeouts are SO_RCVTIMEO / SO_SNDTIMEO). recv: bytes, 0 at EOF, -1 on error. */
+/* Blocking socket I/O (timeouts re-applied before every send/recv syscall). recv: bytes, 0 at EOF, -1 on error. */
 bool net_sock_apply_deadline(int fd, uint64_t idle_ms, uint64_t deadline_ms, net_io_error *err);
-long net_sock_recv(int fd, uint8_t *buffer, size_t len, net_io_error *err);
-bool net_sock_send_all(int fd, const uint8_t *data, size_t len, net_io_error *err);
+long net_sock_recv(int fd, uint8_t *buffer, size_t len, uint64_t idle_ms, uint64_t deadline_ms, net_io_error *err);
+bool net_sock_send_all(int fd, const uint8_t *data, size_t len, uint64_t idle_ms, uint64_t deadline_ms,
+                       net_io_error *err);
 
 /* ---- TLS (net_tls.c) */
 typedef struct net_tls net_tls;

@@ -297,21 +297,12 @@ static int bio_recv(void *context, unsigned char *buffer, size_t len) {
     if (len > INT_MAX) len = INT_MAX;
     if (tls->spos == tls->slen) {
         tls->spos = tls->slen = 0;
-        if (!net_sock_apply_deadline(tls->fd, tls->idle_timeout_ms, tls->deadline_ms, &tls->io))
-            return BIO_RECV_FAILED;
         if (len >= TLS_SOCKET_BUFFER) {
-            long direct = net_sock_recv(tls->fd, buffer, len, &tls->io);
-            if (direct < 0 && (tls->io.kind == NET_IO_WOULD_BLOCK || tls->io.kind == NET_IO_TIMED_OUT) &&
-                tls->deadline_ms != 0 && (uint64_t)cg_mono_ms() >= tls->deadline_ms) {
-                net_io_set(&tls->io, NET_IO_TIMED_OUT, "Request exceeded overall resource timeout");
-            }
+            long direct = net_sock_recv(tls->fd, buffer, len, tls->idle_timeout_ms, tls->deadline_ms, &tls->io);
             return direct < 0 ? BIO_RECV_FAILED : (int)direct;
         }
-        long read = net_sock_recv(tls->fd, tls->sbuf, TLS_SOCKET_BUFFER, &tls->io);
-        if (read < 0 && (tls->io.kind == NET_IO_WOULD_BLOCK || tls->io.kind == NET_IO_TIMED_OUT) &&
-            tls->deadline_ms != 0 && (uint64_t)cg_mono_ms() >= tls->deadline_ms) {
-            net_io_set(&tls->io, NET_IO_TIMED_OUT, "Request exceeded overall resource timeout");
-        }
+        long read = net_sock_recv(tls->fd, tls->sbuf, TLS_SOCKET_BUFFER, tls->idle_timeout_ms, tls->deadline_ms,
+                                  &tls->io);
         if (read <= 0) return read < 0 ? BIO_RECV_FAILED : 0;
         tls->slen = (size_t)read;
     }

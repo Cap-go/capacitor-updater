@@ -138,18 +138,26 @@ bool net_sock_apply_deadline(int fd, uint64_t idle_ms, uint64_t deadline_ms, net
     return true;
 }
 
-long net_sock_recv(int fd, uint8_t *buffer, size_t len, net_io_error *err) {
+long net_sock_recv(int fd, uint8_t *buffer, size_t len, uint64_t idle_ms, uint64_t deadline_ms, net_io_error *err) {
     for (;;) {
+        if (!net_sock_apply_deadline(fd, idle_ms, deadline_ms, err)) return -1;
         ssize_t read = recv(fd, buffer, len, 0);
         if (read >= 0) return (long)read;
         if (errno == EINTR) continue;
+        if ((errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) && deadline_ms != 0 &&
+            now_ms() >= deadline_ms) {
+            net_io_set(err, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+            return -1;
+        }
         net_io_errno(err, errno);
         return -1;
     }
 }
 
-bool net_sock_send_all(int fd, const uint8_t *data, size_t len, net_io_error *err) {
+bool net_sock_send_all(int fd, const uint8_t *data, size_t len, uint64_t idle_ms, uint64_t deadline_ms,
+                       net_io_error *err) {
     while (len > 0) {
+        if (!net_sock_apply_deadline(fd, idle_ms, deadline_ms, err)) return false;
 #ifdef MSG_NOSIGNAL
         ssize_t sent = send(fd, data, len, MSG_NOSIGNAL);
 #else
@@ -157,6 +165,10 @@ bool net_sock_send_all(int fd, const uint8_t *data, size_t len, net_io_error *er
 #endif
         if (sent < 0) {
             if (errno == EINTR) continue;
+            if ((errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) && deadline_ms != 0 &&
+                now_ms() >= deadline_ms) {
+                return net_io_set(err, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+            }
             return net_io_errno(err, errno);
         }
         if (sent == 0) return net_io_set(err, NET_IO_OTHER, "failed to write whole buffer");
@@ -944,14 +956,10 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
             cg_buf_puts(&connect_request, "\r\n");
         }
         cg_buf_puts(&connect_request, "\r\n");
-        bool sent = net_sock_apply_deadline(fd, route->timeout_ms, deadline_ms, &io) &&
-                    net_sock_send_all(fd, (const uint8_t *)connect_request.data, connect_request.len, &io);
+        bool sent = net_sock_send_all(fd, (const uint8_t *)connect_request.data, connect_request.len,
+                                      route->timeout_ms, deadline_ms, &io);
         cg_buf_free(&connect_request);
         if (!sent) {
-            if ((io.kind == NET_IO_WOULD_BLOCK || io.kind == NET_IO_TIMED_OUT) && deadline_ms != 0 &&
-                now_ms() >= deadline_ms) {
-                net_io_set(&io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
-            }
             io_transport_fail(err, url_text, &io);
             net_io_clear(&io);
             close(fd);
@@ -991,8 +999,8 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
 /* Raw read; a socket read timeout becomes ureq's "timed out reading response" or the overall
  * resource timeout error when the deadline has elapsed. */
 static long conn_read_raw(net_conn *conn, uint8_t *buffer, size_t len, net_io_error *io) {
-    if (!conn->tls && !net_sock_apply_deadline(conn->fd, conn->idle_timeout_ms, conn->deadline_ms, io)) return -1;
-    long read = conn->tls ? net_tls_read(conn->tls, buffer, len, io) : net_sock_recv(conn->fd, buffer, len, io);
+    long read = conn->tls ? net_tls_read(conn->tls, buffer, len, io)
+                          : net_sock_recv(conn->fd, buffer, len, conn->idle_timeout_ms, conn->deadline_ms, io);
     if (read < 0 && (io->kind == NET_IO_WOULD_BLOCK || io->kind == NET_IO_TIMED_OUT)) {
         if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
             net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
@@ -1348,26 +1356,36 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
         free(trimmed);
         if (!valid) return chunk_error(io);
         if (size == 0) {
-            /* read_end: "\r\n", or the end of the stream. */
-            for (int i = 0; i < 2; i++) {
+            /* Consume bounded trailer lines until the terminating blank line before pooling. */
+            cg_buf trailer = {0};
+            size_t trailer_count = 0;
+            for (;;) {
                 if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+                    cg_buf_free(&trailer);
+                    response->finished = true;
+                    conn_close(response->conn);
+                    response->conn = NULL;
                     net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
                     return -1;
                 }
-                net_io_error end_error = {0};
-                int byte = conn_byte(conn, &end_error);
-                if (byte == -2 && end_error.kind == NET_IO_TIMED_OUT) {
-                    *io = end_error;
+                if (!read_line(conn, "chunk trailers", &trailer, io)) {
+                    cg_buf_free(&trailer);
+                    response->finished = true;
+                    conn_close(response->conn);
+                    response->conn = NULL;
                     return -1;
                 }
-                bool closed = byte == -2 && (end_error.kind == NET_IO_CONNECTION_RESET ||
-                                             end_error.kind == NET_IO_CONNECTION_ABORTED);
-                bool failed = byte == -2 && !closed;
-                net_io_clear(&end_error);
-                if (failed) return chunk_error(io);
-                if (byte == -1 || closed) break;
-                if (byte != (i == 0 ? '\r' : '\n')) return chunk_error(io);
+                if (trailer.len == 0) break;
+                if (++trailer_count > MAX_HEADER_COUNT) {
+                    cg_buf_free(&trailer);
+                    response->finished = true;
+                    conn_close(response->conn);
+                    response->conn = NULL;
+                    net_io_set(io, NET_IO_INVALID_DATA, "Too many HTTP trailer headers");
+                    return -1;
+                }
             }
+            cg_buf_free(&trailer);
             response_done(response);
             return 0;
         }
@@ -1385,12 +1403,12 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
         net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
         return -1;
     }
-    /* ureq: a stream ending inside a chunk reads as the end of the body. */
     if (read == 0) {
         response->finished = true;
         conn_close(response->conn);
         response->conn = NULL;
-        return 0;
+        net_io_set(io, NET_IO_UNEXPECTED_EOF, "Unexpected EOF inside chunk body");
+        return -1;
     }
     response->chunk_left -= (uint64_t)read;
     if (response->chunk_left == 0) {
@@ -1415,6 +1433,13 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
             return -1;
         }
         net_io_clear(&ignored);
+        if (cr == -1 || lf == -1) {
+            response->finished = true;
+            conn_close(response->conn);
+            response->conn = NULL;
+            net_io_set(io, NET_IO_UNEXPECTED_EOF, "Unexpected EOF after chunk body");
+            return -1;
+        }
         if (cr != '\r' || lf != '\n') return chunk_error(io);
         response->chunk_open = false;
     }
@@ -1544,8 +1569,8 @@ static bool idempotent(const char *method) {
 }
 
 static bool conn_write(net_conn *conn, const uint8_t *data, size_t len, net_io_error *io) {
-    if (!conn->tls && !net_sock_apply_deadline(conn->fd, conn->idle_timeout_ms, conn->deadline_ms, io)) return false;
-    bool ok = conn->tls ? net_tls_write_all(conn->tls, data, len, io) : net_sock_send_all(conn->fd, data, len, io);
+    bool ok = conn->tls ? net_tls_write_all(conn->tls, data, len, io)
+                        : net_sock_send_all(conn->fd, data, len, conn->idle_timeout_ms, conn->deadline_ms, io);
     if (!ok && (io->kind == NET_IO_WOULD_BLOCK || io->kind == NET_IO_TIMED_OUT) && conn->deadline_ms != 0 &&
         now_ms() >= conn->deadline_ms) {
         net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);

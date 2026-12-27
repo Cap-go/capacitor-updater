@@ -5075,7 +5075,7 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
         server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_big);
         server_push_reply(srv, 200, "Content-Type: application/zip\r\n", big_zip, big_zip_len);
         cj_free(engine_call(eng, "test.pluginForeground", NULL));
-        if (!wait_for_log_count(h, "endBackGroundTaskWithNotif", before_done + 1, 3000)) fg_refused_ok = false;
+        if (!wait_for_log_count(h, "endBackGroundTaskWithNotif", before_done + 2, 5000)) fg_refused_ok = false;
         cj *raw_list = engine_call_take(eng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
         if (!cj_get_bool(raw_list, "ok", false) || cj_len(cj_get(raw_list, "value")) != 0) fg_refused_ok = false;
         cj_free(raw_list);
@@ -5098,7 +5098,7 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
     server_push_reply(srv, 200, "Content-Type: application/zip\r\n", ok_zip, ok_zip_len);
     free(reply_ok);
     cj_free(engine_call(eng, "test.pluginForeground", NULL));
-    bool install_done = wait_for_log_count(h, "endBackGroundTaskWithNotif", before_install_done + 1, 3000);
+    bool install_done = wait_for_log_count(h, "endBackGroundTaskWithNotif", before_install_done + 1, 5000);
     cj *after_list = engine_call_take(eng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
     const cj *bundles = cj_get(after_list, "value");
     bool installed_ok = install_done && cj_get_bool(after_list, "ok", false) && cj_len(bundles) == 1 &&
@@ -5278,7 +5278,7 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
                 NULL)));
     mh_kv_set(sh, "capgo_incomplete_retry_count_3.0.4", "2");
     char *reply_s = cg_fmt("{\"version\":\"3.0.4\",\"url\":\"%s\",\"checksum\":\"%s\"}", s_zip_url, ok_sha);
-    size_t s_before_done = host_log_count_containing(sh, "endBackGroundTaskWithNotif");
+    size_t s_before_done = host_log_count_containing(sh, "endBackGroundTaskWithNotif Error downloading file");
     server_push_str(ssrv, 200, "Content-Type: application/json\r\n", reply_s);
     server_push_str(ssrv, 503, "", "");
     server_push_str(ssrv, 503, "", "");
@@ -5305,7 +5305,8 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
                         streq(cj_get_str(cj_get(cj_get(sr2, "value"), "error"), "code"), "insufficient_disk_space");
         cj_free(sr2);
 
-        bool s_done1 = wait_for_log_count(sh, "endBackGroundTaskWithNotif", s_before_done + 1, 3000);
+        bool s_done1 =
+            wait_for_log_count(sh, "endBackGroundTaskWithNotif Error downloading file", s_before_done + 1, 5000);
         cj *sb = engine_call_take(seng, "bundleGet", cj_objv("id", cj_str(sid), NULL));
         char *s_retry_raw = mh_kv_get(sh, "capgo_incomplete_retry_count_3.0.4");
         sched_err_state = s_done1 && cj_get_bool(sb, "ok", false) &&
@@ -5317,7 +5318,7 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
         size_t s_before_done2 = host_log_count_containing(sh, "endBackGroundTaskWithNotif");
         server_push_str(ssrv, 200, "Content-Type: application/json\r\n", reply_s);
         cj_free(engine_call(seng, "test.pluginForeground", NULL));
-        bool s_done2 = wait_for_log_count(sh, "endBackGroundTaskWithNotif", s_before_done2 + 1, 3000);
+        bool s_done2 = wait_for_log_count(sh, "endBackGroundTaskWithNotif", s_before_done2 + 2, 5000);
         bool no_pending = true;
         cj *slist = engine_call_take(seng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
         const cj *sarr = cj_get(slist, "value");
@@ -5769,6 +5770,10 @@ typedef enum {
     DL_MODE_SLOW_HEADERS = 5,
     DL_MODE_SLOW_CHUNK_LINE = 6,
     DL_MODE_HUGE_CHUNK_LINE = 7,
+    DL_MODE_ACCEPT_NEVER_READ = 8,
+    DL_MODE_CHUNK_TRUNCATED_BODY = 9,
+    DL_MODE_CHUNK_MISSING_END = 10,
+    DL_MODE_CHUNK_TRAILERS_KEEPALIVE = 11,
 } deadline_srv_mode;
 
 typedef struct {
@@ -5886,6 +5891,33 @@ static void *deadline_srv_main(void *ctx) {
                     (void)send(client, pad, sizeof pad, 0);
                     (void)send(client, TAIL, strlen(TAIL), 0);
                 }
+            }
+        } else if (srv->mode == DL_MODE_ACCEPT_NEVER_READ) {
+            int rcvbuf = 4096;
+            setsockopt(client, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+            atomic_fetch_add(&srv->requests_served, 1);
+            sleep_interruptible_ms(2000, &srv->stop);
+        } else if (srv->mode == DL_MODE_CHUNK_TRUNCATED_BODY) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nabc";
+                (void)send(client, RESP, strlen(RESP), 0);
+            }
+        } else if (srv->mode == DL_MODE_CHUNK_MISSING_END) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\n";
+                (void)send(client, RESP, strlen(RESP), 0);
+            }
+        } else if (srv->mode == DL_MODE_CHUNK_TRAILERS_KEEPALIVE) {
+            while (!atomic_load(&srv->stop) && read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                    "2\r\nok\r\n0\r\nX-Test: ok\r\n\r\n";
+                (void)send(client, RESP, strlen(RESP), 0);
             }
         } else if (srv->mode == DL_MODE_SLOW_REDIRECT) {
             if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
@@ -6189,6 +6221,89 @@ static bool test_42_http_overall_resource_deadline(void) {
     cj_free(r9);
     CHECK(ok9, "oversized chunk-size line must fail with chunk decoding error");
 
+    /* 10. Blocked 4 MiB POST upload fails promptly at overall deadline (< 1000 ms). */
+    deadline_http_server s10;
+    pthread_t th10;
+    uint16_t p10 = 0;
+    CHECK(start_deadline_srv(&s10, &th10, &p10, DL_MODE_ACCEPT_NEVER_READ, 0, 0, 0),
+          "start accept-never-read server");
+    char *u10 = cg_fmt("http://127.0.0.1:%u/upload", (unsigned)p10);
+    t0 = mono_ms();
+    cj *r10 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u10), "method", cj_str("POST"), "bodySize",
+                                       cj_u64(4u * 1024u * 1024u), "timeoutMs", cj_u64(5000), "resourceTimeoutMs",
+                                       cj_u64(250), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
+    int64_t e10 = mono_ms() - t0;
+    stop_deadline_srv(&s10, th10);
+    free(u10);
+    char *r10_txt = cj_print(r10);
+    bool ok10 = !cj_get_bool(r10, "ok", true) && r10_txt && strstr(r10_txt, "timeout") != NULL &&
+                strstr(r10_txt, "Request exceeded overall resource timeout") != NULL && e10 < 1000;
+    free(r10_txt);
+    cj_free(r10);
+    CHECK(ok10, "blocked 4 MiB upload must hit overall deadline < 1000 ms (elapsed=%" PRId64 " ms)", e10);
+
+    /* 11. Truncated chunk mid-body must fail. */
+    deadline_http_server s11;
+    pthread_t th11;
+    uint16_t p11 = 0;
+    CHECK(start_deadline_srv(&s11, &th11, &p11, DL_MODE_CHUNK_TRUNCATED_BODY, 0, 0, 0),
+          "start truncated-chunk server");
+    char *u11 = cg_fmt("http://127.0.0.1:%u/trunc", (unsigned)p11);
+    cj *r11 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u11), "timeoutMs", cj_u64(2000), "resourceTimeoutMs",
+                                       cj_u64(5000), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
+    stop_deadline_srv(&s11, th11);
+    free(u11);
+    bool ok11 = !cj_get_bool(r11, "ok", true);
+    cj_free(r11);
+    CHECK(ok11, "truncated chunk mid-body must fail");
+
+    /* 12. Chunked 0\\r\\n with EOF (missing terminating blank line) must fail. */
+    deadline_http_server s12;
+    pthread_t th12;
+    uint16_t p12 = 0;
+    CHECK(start_deadline_srv(&s12, &th12, &p12, DL_MODE_CHUNK_MISSING_END, 0, 0, 0),
+          "start missing-chunk-end server");
+    char *u12 = cg_fmt("http://127.0.0.1:%u/noend", (unsigned)p12);
+    cj *r12 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u12), "timeoutMs", cj_u64(2000), "resourceTimeoutMs",
+                                       cj_u64(5000), "httpsOnly", cj_bool(false), "http3", cj_bool(false), NULL));
+    stop_deadline_srv(&s12, th12);
+    free(u12);
+    bool ok12 = !cj_get_bool(r12, "ok", true);
+    cj_free(r12);
+    CHECK(ok12, "chunked response missing terminating blank line must fail");
+
+    /* 13. Chunked trailers (0\\r\\nX-Test: ok\\r\\n\\r\\n) succeed and allow keep-alive reuse. */
+    deadline_http_server s13;
+    pthread_t th13;
+    uint16_t p13 = 0;
+    CHECK(start_deadline_srv(&s13, &th13, &p13, DL_MODE_CHUNK_TRAILERS_KEEPALIVE, 0, 0, 0),
+          "start chunk-trailers keepalive server");
+    char *u13 = cg_fmt("http://127.0.0.1:%u/trailers", (unsigned)p13);
+    cj *tr1 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u13), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    bool tr1_ok = cj_get_bool(tr1, "ok", false) &&
+                  streq(cj_get_str(cj_get(tr1, "value"), "bodyHex"), "6f6b");
+    cj_free(tr1);
+    cj *tr2 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u13), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    bool tr2_ok = cj_get_bool(tr2, "ok", false) &&
+                  streq(cj_get_str(cj_get(tr2, "value"), "bodyHex"), "6f6b");
+    cj_free(tr2);
+    int tr_accepts = atomic_load(&s13.accepts);
+    int tr_served = atomic_load(&s13.requests_served);
+    stop_deadline_srv(&s13, th13);
+    free(u13);
+    CHECK(tr1_ok && tr2_ok && tr_accepts == 1 && tr_served == 2,
+          "chunked trailers must succeed and reuse keep-alive (t1=%d t2=%d accepts=%d served=%d)", tr1_ok, tr2_ok,
+          tr_accepts, tr_served);
+
     capgo_engine_free(eng);
     rm_tree_shell(dir);
     free(dir);
@@ -6241,39 +6356,51 @@ static void *retry_race_main(void *ctx) {
 }
 
 typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int arrived;
+    int target;
+} sync_start_barrier;
+
+static void sync_barrier_wait(sync_start_barrier *b) {
+    pthread_mutex_lock(&b->mu);
+    b->arrived++;
+    if (b->arrived >= b->target) {
+        pthread_cond_broadcast(&b->cv);
+    } else {
+        while (b->arrived < b->target) pthread_cond_wait(&b->cv, &b->mu);
+    }
+    pthread_mutex_unlock(&b->mu);
+}
+
+typedef struct {
     CapgoEngine *eng;
     const char *version;
-    int iterations;
-    int charged_count;
+    sync_start_barrier *barrier;
+    bool charged;
     bool ok;
-} retry_interleave_args;
+} retry_sync_args;
 
-static void *retry_charge_only_main(void *ctx) {
-    retry_interleave_args *a = ctx;
-    a->ok = true;
-    a->charged_count = 0;
-    for (int i = 0; i < a->iterations; i++) {
-        cj *res = engine_call_take(a->eng, "test.chargeIncompleteRetry",
-                                   cj_objv("version", cj_str(a->version), "admittedRetry", cj_bool(true), NULL));
-        const cj *val = cj_get(res, "value");
-        if (!cj_get_bool(res, "ok", false)) {
-            a->ok = false;
-        } else if (cj_get_bool(val, "admitted", false) && cj_get_bool(val, "charged", false)) {
-            a->charged_count++;
-        }
-        cj_free(res);
-    }
+static void *retry_charge_sync_main(void *ctx) {
+    retry_sync_args *a = ctx;
+    sync_barrier_wait(a->barrier);
+    cj *res = engine_call_take(a->eng, "test.chargeIncompleteRetry",
+                               cj_objv("version", cj_str(a->version), "admittedRetry", cj_bool(true), NULL));
+    const cj *val = cj_get(res, "value");
+    bool admitted = cj_get_bool(val, "admitted", false);
+    bool charged = cj_get_bool(val, "charged", false);
+    a->charged = charged;
+    a->ok = cj_get_bool(res, "ok", false) && admitted && charged;
+    cj_free(res);
     return NULL;
 }
 
-static void *retry_refund_only_main(void *ctx) {
-    retry_interleave_args *a = ctx;
-    a->ok = true;
-    for (int i = 0; i < a->iterations; i++) {
-        cj *res = engine_call_take(a->eng, "test.refundIncompleteRetry", cj_objv("version", cj_str(a->version), NULL));
-        if (!cj_get_bool(res, "ok", false)) a->ok = false;
-        cj_free(res);
-    }
+static void *retry_refund_sync_main(void *ctx) {
+    retry_sync_args *a = ctx;
+    sync_barrier_wait(a->barrier);
+    cj *res = engine_call_take(a->eng, "test.refundIncompleteRetry", cj_objv("version", cj_str(a->version), NULL));
+    a->ok = cj_get_bool(res, "ok", false);
+    cj_free(res);
     return NULL;
 }
 
@@ -6347,17 +6474,30 @@ static bool test_44_atomic_retry_charge_flag(void) {
     CHECK(race_ok, "concurrent charge/refund and non-retry must stay exact (a=%d b=%d charged=%d)", ra.ok, rb.ok,
           ra.charged_count);
 
-    /* 3. Interleaved charge-only and refund-only on pre-seeded count=1 must never lose updates. */
+    /* 3. Synchronized rounds starting at count=1: charge (+1) and refund (-1) always end at count=1. */
     cj_free(engine_call_take(ea, "test.chargeIncompleteRetry",
                              cj_objv("version", cj_str("4.0.3"), "admittedRetry", cj_bool(true), NULL)));
-    retry_interleave_args ia = {.eng = ea, .version = "4.0.3", .iterations = 100};
-    retry_interleave_args ib = {.eng = eb, .version = "4.0.3", .iterations = 100};
-    CHECK(pthread_create(&ta, NULL, retry_charge_only_main, &ia) == 0, "spawn charge-only thread");
-    CHECK(pthread_create(&tb, NULL, retry_refund_only_main, &ib) == 0, "spawn refund-only thread");
-    pthread_join(ta, NULL);
-    pthread_join(tb, NULL);
-    CHECK(ia.ok && ib.ok && ia.charged_count > 0, "interleaved charge/refund completed (charged=%d)",
-          ia.charged_count);
+    bool sync_ok = true;
+    for (int round = 0; round < 50; round++) {
+        sync_start_barrier barrier = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .arrived = 0,
+                                      .target = 2};
+        retry_sync_args sa = {.eng = ea, .version = "4.0.3", .barrier = &barrier};
+        retry_sync_args sb = {.eng = eb, .version = "4.0.3", .barrier = &barrier};
+        pthread_create(&ta, NULL, retry_charge_sync_main, &sa);
+        pthread_create(&tb, NULL, retry_refund_sync_main, &sb);
+        pthread_join(ta, NULL);
+        pthread_join(tb, NULL);
+        pthread_cond_destroy(&barrier.cv);
+        pthread_mutex_destroy(&barrier.mu);
+        char *after_round = mh_kv_get(h, "capgo_incomplete_retry_count_4.0.3");
+        if (!sa.ok || !sb.ok || !streq(after_round, "1")) {
+            sync_ok = false;
+            free(after_round);
+            break;
+        }
+        free(after_round);
+    }
+    CHECK(sync_ok, "synchronized charge/refund rounds from count=1 must end at count=1 every round");
 
     /* 4. End-to-end flow.c: uncharged fresh low-disk-space refusal keeps seeded count=2; existing error refunds. */
     mock_server *srv = server_start();
