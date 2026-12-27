@@ -146,9 +146,28 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
     cj_set(runtime, "timeoutMs", cj_u64(timeout_ms));
     cj_set(runtime, "allowHttpsToHttpRedirect",
            cj_bool(cg_plugin_object_bool(object, "allowHttpsToHttpRedirect", false)));
+    cj_set(runtime, "httpsOnly", cj_bool(config.https_only));
+    cj_set(runtime, "builtinMinimum", cj_bool(config.builtin_minimum));
+    cj_set(runtime, "http3", cj_bool(config.http3));
     char *version_build = CG_CONFIG_DUP(engine, version_build);
     if (*config.native_version && !*version_build) cj_set(runtime, "versionBuild", cj_str(config.native_version));
     free(version_build);
+    if (config.https_only) {
+        static const struct {
+            const char *label;
+            const char *field;
+        } endpoints[] = {
+            {"updateUrl", "updateUrl"},
+            {"statsUrl", "statsUrl"},
+            {"channelUrl", "channelUrl"},
+        };
+        for (size_t i = 0; i < 3; i++) {
+            const char *url = cj_get_str(runtime, endpoints[i].field);
+            if (url && *url && !cg_policy_is_https_url(url))
+                cg_error_log(host, "httpsOnly is enabled and %s %s is not https; requests to it will fail",
+                             endpoints[i].label, url);
+        }
+    }
     cg_error configure_error = CG_ERROR_INIT;
     bool configured = cg_engine_configure(engine, runtime, &configure_error);
     cj_free(runtime);
@@ -288,6 +307,7 @@ static void cleanup_main(cg_engine_weak *weak, void *ctx) {
         cg_bundle_list_clear(&bundles);
         cg_store_cleanup_delta_cache(engine);
     }
+    cg_store_reconcile_interrupted_downloads(engine);
     cg_store_drain_pending_deletes(engine);
     cg_strs allowed = cg_store_allowed_bundle_ids_for_cleanup(engine);
     cg_store_cleanup_download_directories(engine, &allowed, NULL);
@@ -712,6 +732,7 @@ static bool download_latest(cg_engine *engine, const cj *response, const char *u
                         "Latest bundle already exists in incomplete state (%s) and will be deleted, download will "
                         "overwrite it.",
                         cg_bundle_status_str(cg_bundle_info_status(&existing)));
+                cg_store_reserve_incomplete_retry(engine, latest_version);
                 cg_bundle_info queued;
                 if (cg_store_next_bundle(engine, &queued)) {
                     if (strcmp(queued.id, existing.id) == 0) cg_store_set_next_bundle(engine, NULL);
@@ -719,20 +740,29 @@ static bool download_latest(cg_engine *engine, const cj *response, const char *u
                 }
                 cg_store_delete_bundle(engine, existing.id, true, true);
             }
-            cg_download_request request;
-            cg_download_request_init(&request);
-            cg_replace(&request.url, cg_strdup(url));
-            cg_replace(&request.version, cg_strdup(latest_version));
-            cg_replace(&request.session_key, cg_strdup(session_key));
-            cg_replace(&request.checksum, text_or_empty(response, "checksum"));
-            const cj *manifest = cj_get(response, "manifest");
-            request.manifest = cj_is_arr(manifest) ? cj_clone(manifest) : NULL;
-            request.link = text(response, "link");
-            request.comment = text(response, "comment");
-            request.emit_events = false;
-            if (request.manifest) ok = cg_manifest_download_manifest(engine, &request, &result, &error);
-            else ok = cg_download_download_zip(engine, &request, &result, &error);
-            cg_download_request_clear(&request);
+            if (!cg_store_charge_incomplete_retry(engine, latest_version, has_existing)) {
+                cg_error_log(host, "Incomplete download retry cap reached for %s", latest_version);
+                cg_err_set(&error, "retry_cap_reached", "Incomplete download retry cap reached");
+                ok = false;
+            } else {
+                cg_download_request request;
+                cg_download_request_init(&request);
+                cg_replace(&request.url, cg_strdup(url));
+                cg_replace(&request.version, cg_strdup(latest_version));
+                cg_replace(&request.session_key, cg_strdup(session_key));
+                cg_replace(&request.checksum, text_or_empty(response, "checksum"));
+                const cj *manifest = cj_get(response, "manifest");
+                request.manifest = cj_is_arr(manifest) ? cj_clone(manifest) : NULL;
+                request.link = text(response, "link");
+                request.comment = text(response, "comment");
+                request.emit_events = false;
+                if (request.manifest) ok = cg_manifest_download_manifest(engine, &request, &result, &error);
+                else ok = cg_download_download_zip(engine, &request, &result, &error);
+                cg_download_request_clear(&request);
+                if (!ok && cg_err_is(&error, "download_detached")) {
+                    cg_store_refund_incomplete_retry(engine, latest_version);
+                }
+            }
         }
         if (has_existing) cg_bundle_info_clear(&existing);
     }
@@ -786,8 +816,19 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
         cg_flow_notify_breaking_events_if_needed(engine, response, latest);
         bool failed = strcmp(kind, "failed") == 0;
         const char *latest_version = *latest ? latest : cg_bundle_info_version_name(&current);
+        if (failed) {
+            /* Failed update checks report update_check_error (not download_fail). */
+            char *err_code = text_or_empty(response, "error");
+            int64_t status_code = 0;
+            cj_as_i64(cj_get(response, "statusCode"), &status_code);
+            cj *meta = cj_objv("error", cj_str(*err_code ? err_code : "unknown"), NULL);
+            if (status_code > 0) cj_set(meta, "status_code", cj_str_own(cg_fmt("%lld", (long long)status_code)));
+            cg_stats_send_stats(engine, "update_check_error", cg_bundle_info_version_name(&current), NULL, meta);
+            cj_free(meta);
+            free(err_code);
+        }
         cg_cycle_end end = cg_flow_cycle_end(message, latest_version, &current, failed, planned);
-        end.send_stats = failed;
+        end.send_stats = false;
         cg_flow_end_update_cycle(engine, &end);
         free(latest);
         free(message);
@@ -849,14 +890,36 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
             message_update);
     session_key = text_or_empty(response, "sessionKey");
     has_existing = cg_store_get_bundle_info_by_name(engine, latest_version, &existing);
+    if (!has_existing) has_existing = cg_store_find_registry_bundle_by_version_name(engine, latest_version, &existing);
+    bool existing_on_disk = has_existing && cg_store_bundle_exists(engine, existing.id);
+    bool existing_reusable = has_existing && existing_on_disk && is_reusable(&existing);
+    bool existing_interrupted = has_existing && cg_store_is_interrupted_bundle(engine, existing.id);
+    bool can_retry_incomplete = cg_store_incomplete_retry_count(engine, latest_version) < CG_MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+    cg_error floor_err = CG_ERROR_INIT;
+    if (!cg_store_require_version_not_below_builtin(engine, latest_version, &floor_err)) {
+        cg_cycle_end end = cg_flow_cycle_end(cg_or_empty(floor_err.message), latest_version, &current, true, planned);
+        end.send_stats = false;
+        cg_flow_end_update_cycle(engine, &end);
+        cg_err_clear(&floor_err);
+        goto done;
+    }
     cg_bundle_info next;
-    if (has_existing && is_reusable(&existing) && require_session_key_quiet(engine, session_key)) {
+    if (existing_reusable && require_session_key_quiet(engine, session_key)) {
         cg_info(host, "Latest bundle already exists and download is NOT required. %s", message_update);
         cg_bundle_info_copy(&next, &existing);
-    } else if (has_existing && cg_bundle_info_is_error(&existing)) {
+    } else if (has_existing && cg_bundle_info_is_error(&existing) &&
+               !((existing_interrupted || !existing_on_disk) && can_retry_incomplete)) {
+        cg_store_remove_capped_interrupted_bundle_files(engine, existing.id, latest_version);
         cg_error_log(host, "Latest bundle already exists, and is in error state. Aborting update.");
         cg_cycle_end end = cg_flow_cycle_end("Latest bundle already exists, and is in error state. Aborting update.",
                                              latest_version, &current, true, planned);
+        cg_flow_end_update_cycle(engine, &end);
+        goto done;
+    } else if (!has_existing && !can_retry_incomplete) {
+        cg_error_log(host, "Incomplete download retry cap reached for %s. Aborting update.", latest_version);
+        cg_cycle_end end = cg_flow_cycle_end("Incomplete download retry cap reached. Aborting update.",
+                                             latest_version, &current, true, planned);
+        end.send_stats = false;
         cg_flow_end_update_cycle(engine, &end);
         goto done;
     } else if (!download_latest(engine, response, url, latest_version, session_key, planned, &existing, has_existing,
@@ -1087,11 +1150,8 @@ void cg_flow_notify_breaking_events_if_needed(cg_engine *engine, const cj *respo
     } else {
         name = cg_strdup(version);
     }
-    static const char *const events[] = {"breakingAvailable", "majorAvailable"};
-    for (size_t i = 0; i < 2; i++) {
-        cj *payload = cj_objv("version", cj_str(name), NULL);
-        cg_host_emit(&engine->host, events[i], payload);
-        cj_free(payload);
-    }
+    cj *payload = cj_objv("version", cj_str(name), NULL);
+    cg_host_emit(&engine->host, "breakingAvailable", payload);
+    cj_free(payload);
     free(name);
 }

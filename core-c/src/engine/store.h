@@ -27,6 +27,7 @@
 #include "rt/str.h"
 
 #define CG_TEMP_UNZIP_PREFIX "capgo_unzip_"
+#define CG_MAX_INCOMPLETE_DOWNLOAD_RETRIES 3
 
 /* `&dyn Fn() -> bool` cancellation probe. A NULL function never cancels. */
 typedef struct {
@@ -96,6 +97,23 @@ bool cg_store_preview_fallback_bundle(cg_engine *engine, cg_bundle_info *out);
 bool cg_store_set_preview_fallback_bundle(cg_engine *engine, const char *fallback);
 /* next NULL clears it. */
 bool cg_store_set_next_bundle(cg_engine *engine, const char *next);
+/* Clears stored next bundle when it matches the currently active bundle (PR #948). */
+bool cg_store_clear_next_bundle_if_current(cg_engine *engine);
+/* builtinMinimum version floor gate; sends version_below_native stat once per distinct rejection. */
+bool cg_store_require_version_not_below_builtin(cg_engine *engine, const char *version, cg_error *err);
+
+/* ---- interrupted download retry accounting (PR #1024) */
+int cg_store_incomplete_retry_count(cg_engine *engine, const char *version);
+void cg_store_reserve_incomplete_retry(cg_engine *engine, const char *version);
+bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bool admitted_retry);
+void cg_store_refund_incomplete_retry(cg_engine *engine, const char *version);
+void cg_store_reset_incomplete_retry(cg_engine *engine, const char *version);
+void cg_store_mark_interrupted_bundle(cg_engine *engine, const char *bundle_id);
+bool cg_store_is_interrupted_bundle(cg_engine *engine, const char *bundle_id);
+void cg_store_clear_interrupted_bundle(cg_engine *engine, const char *bundle_id);
+void cg_store_remove_capped_interrupted_bundle_files(cg_engine *engine, const char *bundle_id, const char *version);
+bool cg_store_find_registry_bundle_by_version_name(cg_engine *engine, const char *version, cg_bundle_info *out);
+void cg_store_reconcile_interrupted_downloads(cg_engine *engine);
 
 /* ---- delete */
 void cg_store_enqueue_pending_delete(cg_engine *engine, const char *id);

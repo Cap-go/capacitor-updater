@@ -9,8 +9,10 @@
 #include "engine/store.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "engine/engine.h"
 #include "engine/fsutil.h"
@@ -634,6 +636,285 @@ void cg_store_drain_pending_deletes(cg_engine *engine) {
     cg_strs_free(&ids);
 }
 
+/* ---------------------------------------------------------------- version floor & retries */
+
+static char *retry_scoped_key(cg_engine *engine, const char *prefix, const char *version) {
+    bool preview = CG_CONFIG_FLAG(engine, preview_session);
+    return cg_fmt("%s%s%s", prefix, preview ? "preview:" : "", cg_or_empty(version));
+}
+
+static bool can_queue_stats(cg_engine *engine) {
+    cg_engine_config *config = cg_engine_config_snapshot(engine);
+    bool ok = !atomic_load(&engine->stats.stopped) && !config->preview_session && *config->stats_url;
+    cg_config_release(config);
+    return ok;
+}
+
+bool cg_store_require_version_not_below_builtin(cg_engine *engine, const char *version, cg_error *err) {
+    cg_engine_config *config = cg_engine_config_snapshot(engine);
+    bool enabled = config->builtin_minimum;
+    char *native_version = cg_strdup(config->version_build);
+    cg_config_release(config);
+    if (!enabled) {
+        cg_lock(&engine->floor_lock);
+        free(engine->last_version_floor_rejection);
+        engine->last_version_floor_rejection = NULL;
+        cg_unlock(&engine->floor_lock);
+        free(native_version);
+        return true;
+    }
+    cg_version_order order = cg_policy_compare_numeric_core(version, native_version);
+    if (order == CG_VERSION_UNPARSEABLE) {
+        cg_lock(&engine->floor_lock);
+        free(engine->last_version_floor_rejection);
+        engine->last_version_floor_rejection = NULL;
+        cg_unlock(&engine->floor_lock);
+        cg_debug(&engine->host, "builtinMinimum skipped: cannot parse bundle version '%s' or native version '%s'",
+                 cg_or_empty(version), native_version);
+        free(native_version);
+        return true;
+    }
+    if (order == CG_VERSION_BELOW) {
+        char *message = cg_fmt("Bundle version %s is below native version %s (builtinMinimum)", cg_or_empty(version),
+                               native_version);
+        cg_host_log(&engine->host, CG_ERROR, message);
+        bool report = false;
+        if (can_queue_stats(engine)) {
+            cg_lock(&engine->floor_lock);
+            if (!cg_eq(engine->last_version_floor_rejection, message)) {
+                cg_replace(&engine->last_version_floor_rejection, cg_strdup(message));
+                report = true;
+            }
+            cg_unlock(&engine->floor_lock);
+        }
+        if (report) cg_stats_send_stats(engine, "version_below_native", version, NULL, NULL);
+        free(native_version);
+        return cg_err_set_own(err, "version_below_native", message);
+    }
+    cg_lock(&engine->floor_lock);
+    free(engine->last_version_floor_rejection);
+    engine->last_version_floor_rejection = NULL;
+    cg_unlock(&engine->floor_lock);
+    free(native_version);
+    return true;
+}
+
+bool cg_store_clear_next_bundle_if_current(cg_engine *engine) {
+    cg_bundle_info next;
+    if (!cg_store_next_bundle(engine, &next)) return false;
+    cg_bundle_info current;
+    cg_store_current_bundle(engine, &current);
+    bool same = !cg_bundle_info_is_unknown(&next) && strcmp(cg_bundle_info_id(&next), cg_bundle_info_id(&current)) == 0;
+    char *next_id = cg_strdup(cg_bundle_info_id(&next));
+    cg_bundle_info_clear(&next);
+    cg_bundle_info_clear(&current);
+    if (!same) {
+        free(next_id);
+        return false;
+    }
+    cg_info(&engine->host, "Next bundle %s is already the current bundle. Clearing next.", next_id);
+    free(next_id);
+    cg_store_set_next_bundle(engine, NULL);
+    return true;
+}
+
+int cg_store_incomplete_retry_count(cg_engine *engine, const char *version) {
+    if (!version || !*version) return 0;
+    char *key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
+    char *raw = kv(engine, key);
+    free(key);
+    int64_t count = 0;
+    if (!raw || !cg_parse_i64(raw, &count) || count < 0) count = 0;
+    free(raw);
+    return count > INT_MAX ? INT_MAX : (int)count;
+}
+
+void cg_store_reserve_incomplete_retry(cg_engine *engine, const char *version) {
+    if (!version || !*version) return;
+    char *key = retry_scoped_key(engine, "capgo_incomplete_retry_reserved_", version);
+    cg_host_kv_set(&engine->host, key, "true");
+    free(key);
+}
+
+bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bool admitted_retry) {
+    if (!version || !*version) return true;
+    cg_lock(&engine->retry_lock);
+    char *count_key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
+    char *res_key = retry_scoped_key(engine, "capgo_incomplete_retry_reserved_", version);
+    char *reserved_raw = kv(engine, res_key);
+    bool reserved = reserved_raw && strcmp(reserved_raw, "true") == 0;
+    free(reserved_raw);
+    if (!admitted_retry && !reserved) {
+        free(count_key);
+        free(res_key);
+        cg_unlock(&engine->retry_lock);
+        return true;
+    }
+    char *count_raw = kv(engine, count_key);
+    int64_t count = 0;
+    if (!count_raw || !cg_parse_i64(count_raw, &count) || count < 0) count = 0;
+    free(count_raw);
+    if (count >= CG_MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+        free(count_key);
+        free(res_key);
+        cg_unlock(&engine->retry_lock);
+        return false;
+    }
+    char *next_text = cg_fmt("%lld", (long long)(count + 1));
+    cg_host_kv_set(&engine->host, count_key, next_text);
+    cg_host_kv_set(&engine->host, res_key, NULL);
+    free(next_text);
+    free(count_key);
+    free(res_key);
+    cg_unlock(&engine->retry_lock);
+    return true;
+}
+
+void cg_store_refund_incomplete_retry(cg_engine *engine, const char *version) {
+    if (!version || !*version) return;
+    cg_lock(&engine->retry_lock);
+    char *count_key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
+    char *count_raw = kv(engine, count_key);
+    int64_t count = 0;
+    if (count_raw && cg_parse_i64(count_raw, &count) && count > 1) {
+        char *next_text = cg_fmt("%lld", (long long)(count - 1));
+        cg_host_kv_set(&engine->host, count_key, next_text);
+        free(next_text);
+    } else {
+        cg_host_kv_set(&engine->host, count_key, NULL);
+    }
+    free(count_raw);
+    free(count_key);
+    cg_unlock(&engine->retry_lock);
+}
+
+void cg_store_reset_incomplete_retry(cg_engine *engine, const char *version) {
+    if (!version || !*version) return;
+    char *count_key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
+    char *res_key = retry_scoped_key(engine, "capgo_incomplete_retry_reserved_", version);
+    char *block_key = retry_scoped_key(engine, "capgo_integrity_blocked_version_", version);
+    char *rep_key = retry_scoped_key(engine, "capgo_incomplete_fail_reported_", version);
+    cg_host_kv_set(&engine->host, count_key, NULL);
+    cg_host_kv_set(&engine->host, res_key, NULL);
+    cg_host_kv_set(&engine->host, block_key, NULL);
+    cg_host_kv_set(&engine->host, rep_key, NULL);
+    free(count_key);
+    free(res_key);
+    free(block_key);
+    free(rep_key);
+}
+
+void cg_store_mark_interrupted_bundle(cg_engine *engine, const char *bundle_id) {
+    if (!bundle_id || !*bundle_id) return;
+    char *key = cg_fmt("capgo_interrupted_download_bundle_%s", bundle_id);
+    cg_host_kv_set(&engine->host, key, "true");
+    free(key);
+}
+
+bool cg_store_is_interrupted_bundle(cg_engine *engine, const char *bundle_id) {
+    if (!bundle_id || !*bundle_id) return false;
+    char *key = cg_fmt("capgo_interrupted_download_bundle_%s", bundle_id);
+    char *raw = kv(engine, key);
+    free(key);
+    bool flag = raw && strcmp(raw, "true") == 0;
+    free(raw);
+    return flag;
+}
+
+void cg_store_clear_interrupted_bundle(cg_engine *engine, const char *bundle_id) {
+    if (!bundle_id || !*bundle_id) return;
+    char *key = cg_fmt("capgo_interrupted_download_bundle_%s", bundle_id);
+    cg_host_kv_set(&engine->host, key, NULL);
+    free(key);
+}
+
+void cg_store_remove_capped_interrupted_bundle_files(cg_engine *engine, const char *bundle_id, const char *version) {
+    if (!cg_store_is_interrupted_bundle(engine, bundle_id)) return;
+    if (cg_store_incomplete_retry_count(engine, version) < CG_MAX_INCOMPLETE_DOWNLOAD_RETRIES) return;
+    cg_error err = CG_ERROR_INIT;
+    char *dir = cg_store_bundle_directory(engine, bundle_id, &err);
+    cg_err_clear(&err);
+    if (dir) {
+        cg_store_remove_path(dir, &err);
+        cg_err_clear(&err);
+        free(dir);
+    }
+    char *storage = CG_CONFIG_DUP(engine, storage_root);
+    if (*storage) {
+        char *tmp = cg_fmt("%s/temp_%s.tmp", storage, bundle_id);
+        char *dat = cg_fmt("%s/update_%s.dat", storage, bundle_id);
+        unlink(tmp);
+        unlink(dat);
+        free(tmp);
+        free(dat);
+    }
+    free(storage);
+}
+
+bool cg_store_find_registry_bundle_by_version_name(cg_engine *engine, const char *version, cg_bundle_info *out) {
+    if (!version || !*version) return false;
+    cg_bundle_list records;
+    cg_store_list(engine, true, &records);
+    bool has_tombstone = false;
+    cg_bundle_info tombstone = {0};
+    bool found = false;
+    for (size_t i = 0; i < records.len; i++) {
+        cg_bundle_info *info = &records.items[i];
+        if (cg_bundle_info_is_builtin(info) || cg_bundle_info_is_unknown(info) ||
+            strcmp(cg_bundle_info_version_name(info), version) != 0)
+            continue;
+        if (!cg_bundle_info_is_deleted(info) && !cg_bundle_info_is_deleting(info)) {
+            cg_bundle_info_copy(out, info);
+            found = true;
+            break;
+        }
+        if (!has_tombstone) {
+            cg_bundle_info_copy(&tombstone, info);
+            has_tombstone = true;
+        }
+    }
+    cg_bundle_list_clear(&records);
+    if (!found && has_tombstone) {
+        *out = tombstone;
+        return true;
+    }
+    if (has_tombstone) cg_bundle_info_clear(&tombstone);
+    return found;
+}
+
+void cg_store_reconcile_interrupted_downloads(cg_engine *engine) {
+    cg_strs pending_jobs = cg_scheduled_pending_job_ids(engine);
+    cg_bundle_list records;
+    cg_store_list(engine, true, &records);
+    for (size_t i = 0; i < records.len; i++) {
+        cg_bundle_info *info = &records.items[i];
+        const char *id = cg_bundle_info_id(info);
+        const char *version = cg_bundle_info_version_name(info);
+        if (!*id || cg_bundle_info_status(info) != CG_BUNDLE_DOWNLOADING) continue;
+        if (cg_strs_contains(&pending_jobs, id)) continue;
+        bool in_flight = false;
+        cg_lock(&engine->downloads.lock);
+        cg_download_entry *entry = cg_download_map_find(&engine->downloads, version);
+        in_flight = entry && entry->len > 0;
+        cg_unlock(&engine->downloads.lock);
+        if (in_flight) continue;
+        cg_store_mark_interrupted_bundle(engine, id);
+        cg_store_set_bundle_status(engine, id, CG_BUNDLE_ERROR);
+        char *rep_key = retry_scoped_key(engine, "capgo_incomplete_fail_reported_", version);
+        char *reported_raw = kv(engine, rep_key);
+        bool reported = reported_raw && strcmp(reported_raw, "true") == 0;
+        free(reported_raw);
+        if (!reported) {
+            cg_host_kv_set(&engine->host, rep_key, "true");
+            cg_stats_send_stats(engine, "download_fail", version, NULL, NULL);
+        }
+        free(rep_key);
+        cg_store_remove_capped_interrupted_bundle_files(engine, id, version);
+    }
+    cg_bundle_list_clear(&records);
+    cg_strs_free(&pending_jobs);
+}
+
 /* ---------------------------------------------------------------- set / reset */
 
 static void set_failed(cg_engine *engine, const char *id, const cg_bundle_info *bundle) {
@@ -662,10 +943,18 @@ bool cg_store_set_bundle(cg_engine *engine, const char *id) {
     cg_info(&engine->host, "Setting next active bundle: %s", id);
     bool set = cg_store_bundle_exists(engine, id);
     if (set) {
+        cg_error floor_err = CG_ERROR_INIT;
+        if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&bundle), &floor_err)) {
+            cg_err_clear(&floor_err);
+            free(dir);
+            cg_bundle_info_clear(&bundle);
+            return false;
+        }
         cg_bundle_info previous;
         cg_store_current_bundle(engine, &previous);
         set_current_bundle_path(engine, dir);
         cg_store_set_bundle_status(engine, id, CG_BUNDLE_PENDING);
+        cg_store_clear_next_bundle_if_current(engine);
         cg_stats_send_stats(engine, "set", cg_bundle_info_version_name(&bundle),
                             cg_bundle_info_version_name(&previous), NULL);
         cg_bundle_info_clear(&previous);
@@ -683,6 +972,11 @@ bool cg_store_can_set(cg_engine *engine, const cg_bundle_info *bundle) {
 
 bool cg_store_stage_pending_reload(cg_engine *engine, const cg_bundle_info *bundle) {
     if (cg_bundle_info_is_builtin(bundle) || !cg_store_bundle_exists(engine, cg_bundle_info_id(bundle))) return false;
+    cg_error floor_err = CG_ERROR_INIT;
+    if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(bundle), &floor_err)) {
+        cg_err_clear(&floor_err);
+        return false;
+    }
     cg_error err = CG_ERROR_INIT;
     char *dir = cg_store_bundle_directory(engine, cg_bundle_info_id(bundle), &err);
     cg_err_clear(&err);
@@ -807,8 +1101,24 @@ void cg_store_auto_reset(cg_engine *engine, const char *current_native_build_ver
                 "Stored native build version %s does not match current native build version %s. Triggering reset.",
                 previous, native);
         cg_store_reset(engine, false);
+        free(previous);
+        return;
     }
     free(previous);
+    /* Enforce builtinMinimum on the restored active bundle without deleting retained files. */
+    cg_store_current_bundle(engine, &current);
+    if (!cg_bundle_info_is_builtin(&current)) {
+        cg_error floor_err = CG_ERROR_INIT;
+        if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&current), &floor_err)) {
+            cg_err_clear(&floor_err);
+            cg_store_clear_next_bundle_if_current(engine);
+            char *path = builtin_path(engine);
+            set_current_bundle_path(engine, path);
+            free(path);
+            set_fallback_bundle(engine, NULL);
+        }
+    }
+    cg_bundle_info_clear(&current);
 }
 
 typedef struct {
@@ -844,6 +1154,8 @@ void cg_store_set_success(cg_engine *engine, const char *id, bool auto_delete_pr
         has_preview && strcmp(cg_bundle_info_id(&preview), cg_bundle_info_id(&fallback)) == 0;
     if (has_preview) cg_bundle_info_clear(&preview);
     cg_store_get_bundle_info(engine, id, &bundle);
+    cg_store_reset_incomplete_retry(engine, cg_bundle_info_version_name(&bundle));
+    cg_store_clear_interrupted_bundle(engine, id);
     cg_info(&engine->host, "Version successfully loaded: %s", cg_bundle_info_version_name(&bundle));
     const char *previous_id = cg_bundle_info_id(&fallback);
     const char *previous_version = cg_bundle_info_version_name(&fallback);

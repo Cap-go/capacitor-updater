@@ -14,6 +14,7 @@
 
 #include "capgo_updater_core.h"
 #include "fuzz_support.h"
+#include "policy.h"
 #include "rt/json.h"
 #include "rt/str.h"
 
@@ -28,6 +29,7 @@ static void create_engine(void) {
     cj_set(config, "versionBuild", cj_str("1.0.0"));
     cj_set(config, "deviceId", cj_str("fuzz"));
     cj_set(config, "timeoutMs", cj_u64(2000));
+    cj_set(config, "httpsOnly", cj_bool(false));
     cj_set(config, "storageRoot", cj_str_own(cg_fmt("%s", dir)));
     cj_set(config, "bundleRoot", cj_str_own(cg_fmt("%s/versions", dir)));
     cj_set(config, "cacheDir", cj_str_own(cg_fmt("%s/cache", dir)));
@@ -54,6 +56,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     char *error = NULL;
     cj *parsed = cj_parse(reply, &error);
     if (!parsed) fz_fail("engine reply is not JSON: %s", reply);
+    const char *version = cj_get_str(parsed, "version");
+    if (version) (void)cg_policy_compare_numeric_core(version, "1.0.0");
+    const char *url = cj_get_str(parsed, "url");
+    if (url) (void)cg_policy_is_https_url(url);
     free(error);
     cj_free(parsed);
     capgo_core_free(reply);

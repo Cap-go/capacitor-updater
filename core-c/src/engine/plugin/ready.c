@@ -454,6 +454,7 @@ bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *
         *error = cg_fmt("Update failed, id %s does not exist.", id);
         goto done;
     }
+    cg_store_clear_next_bundle_if_current(engine);
     cg_store_get_bundle_info(engine, id, &bundle);
     bool preview = cg_plugin_lock_state(engine)->preview_session_enabled;
     cg_plugin_unlock_state(engine);

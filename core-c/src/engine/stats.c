@@ -20,6 +20,7 @@
 #include "engine/fsutil.h"
 #include "engine/store.h"
 #include "http.h"
+#include "net_url.h"
 
 /* ---------------------------------------------------------------- queued events */
 
@@ -265,6 +266,27 @@ static void ensure_stats_timer(cg_engine *engine) {
     if (!cg_spawn("stats", stats_timer, weak)) cg_engine_weak_release(weak);
 }
 
+/* Safe origin only (PR #990): scheme://host[:non-default-port], never path/query/userinfo. */
+static char *safe_destination_url(const char *raw_url) {
+    if (!raw_url || !*raw_url) return cg_strdup("invalid");
+    cg_url parsed;
+    if (cg_url_parse(raw_url, NULL, &parsed) != CG_URL_OK || parsed.host == CG_URL_HOST_NONE) {
+        cg_url_clear(&parsed);
+        return cg_strdup("invalid");
+    }
+    char *scheme = cg_url_scheme(&parsed);
+    char *host = cg_url_host_str(&parsed);
+    int port = parsed.port;
+    cg_url_clear(&parsed);
+    bool is_default = port < 0 || (strcmp(scheme, "http") == 0 && port == 80) ||
+                      (strcmp(scheme, "https") == 0 && port == 443);
+    char *out = is_default ? cg_fmt("%s://%s", scheme, host ? host : "")
+                           : cg_fmt("%s://%s:%d", scheme, host ? host : "", port);
+    free(scheme);
+    free(host);
+    return out;
+}
+
 static void requeue_stats(cg_engine *engine, cg_queued_events *events);
 
 void cg_stats_flush_stats(cg_engine *engine) {
@@ -311,9 +333,13 @@ void cg_stats_flush_stats(cg_engine *engine) {
     cg_stats_persist_stats(engine, false);
     cj *body = cj_arr();
     for (size_t i = 0; i < events.len; i++) cj_push(body, cj_clone(events.items[i].event));
+    char *safe_dest = safe_destination_url(stats_url);
+    int64_t started_ms = cg_mono_ms();
     cg_net_response response = {0};
     cg_net_error error = CG_NET_ERROR_INIT;
     bool sent = cg_http_post_json(engine->http, stats_url, body, &response, &error);
+    int64_t elapsed_ms = cg_mono_ms() - started_ms;
+    if (elapsed_ms < 0) elapsed_ms = 0;
     cj_free(body);
     free(stats_url);
     if (atomic_load(&stats->stopped)) {
@@ -321,18 +347,22 @@ void cg_stats_flush_stats(cg_engine *engine) {
         if (sent) cg_net_response_clear(&response);
         cg_net_error_clear(&error);
         cg_queued_events_clear(&events);
+        free(safe_dest);
         return;
     }
     if (!sent) {
         requeue_stats(engine, &events);
-        cg_host_log(&engine->host, CG_ERROR, "Failed to send stats batch");
-        cg_debug(&engine->host, "Error: %s", cg_or_empty(error.message));
+        cg_error_log(&engine->host, "Error sending stats batch destination=%s status=unavailable elapsedMs=%lld",
+                     safe_dest, (long long)elapsed_ms);
+        cg_debug(&engine->host, "Error kind: %s", cg_net_error_kind_code(error.kind));
         cg_net_error_clear(&error);
     } else {
         cg_remote_block block;
         cg_backend_handle_rate_limit(engine, &response, &block);
         if (block.blocked) {
             requeue_stats(engine, &events);
+            cg_error_log(&engine->host, "Error sending stats batch destination=%s status=%u elapsedMs=%lld",
+                         safe_dest, (unsigned)response.status, (long long)elapsed_ms);
         } else if (cg_net_response_is_success(&response)) {
             cg_lock(&stats->in_flight_lock);
             cg_queued_events_clear(&stats->in_flight);
@@ -356,19 +386,23 @@ void cg_stats_flush_stats(cg_engine *engine) {
             }
         } else if (cg_http_is_retryable_http_status(response.status)) {
             requeue_stats(engine, &events);
-            cg_host_log(&engine->host, CG_ERROR, "Error sending stats batch");
+            cg_error_log(&engine->host, "Error sending stats batch destination=%s status=%u elapsedMs=%lld",
+                         safe_dest, (unsigned)response.status, (long long)elapsed_ms);
             cg_debug(&engine->host, "Retrying later, response code: %u", (unsigned)response.status);
         } else {
             cg_lock(&stats->in_flight_lock);
             cg_queued_events_clear(&stats->in_flight);
             cg_unlock(&stats->in_flight_lock);
             cg_stats_persist_stats(engine, false);
-            cg_host_log(&engine->host, CG_ERROR, "Dropping stats batch after permanent error");
+            cg_error_log(&engine->host,
+                         "Dropping stats batch after permanent error destination=%s status=%u elapsedMs=%lld",
+                         safe_dest, (unsigned)response.status, (long long)elapsed_ms);
             cg_debug(&engine->host, "Response code: %u", (unsigned)response.status);
         }
         cg_remote_block_clear(&block);
         cg_net_response_clear(&response);
     }
+    free(safe_dest);
     cg_queued_events_clear(&events);
     atomic_store(&stats->flush_in_flight, false);
 }

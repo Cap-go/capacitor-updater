@@ -45,7 +45,7 @@ cj *cg_backend_unset_channel(cg_engine *engine, const char *persist_key, const c
                              bool allow_set_default_channel);
 cj *cg_backend_set_channel(cg_engine *engine, const char *channel, const char *persist_key,
                            bool allow_set_default_channel, const char *config_default_channel);
-cj *cg_backend_get_channel(cg_engine *engine, const char *persist_key);
+cj *cg_backend_get_channel(cg_engine *engine, const char *persist_key, const char *config_default_channel);
 cj *cg_backend_list_channels(cg_engine *engine);
 /* Asks `<updateUrl>/manifest_size` how much a manifest download weighs. `manifest`: a JSON
  * array (borrowed; NULL reads as []). version NULL = None. */

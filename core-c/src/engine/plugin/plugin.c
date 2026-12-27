@@ -120,7 +120,11 @@ void cg_plugin_config_from_json(const cj *config, const cj *native, cg_strs *war
     out->allow_modify_app_id = cg_plugin_object_bool(object, "allowModifyAppId", false);
     out->allow_manual_bundle_error = cg_plugin_object_bool(object, "allowManualBundleError", false);
     out->allow_preview = cg_plugin_object_bool(object, "allowPreview", false);
-    out->persist_custom_id = cg_plugin_object_bool(object, "persistCustomId", false);
+    out->https_only = cg_plugin_object_bool(object, "httpsOnly", true);
+    /* PR #1065: default builtinMinimum off in allowPreview container apps unless explicitly set. */
+    out->builtin_minimum = cg_plugin_object_bool(object, "builtinMinimum", !out->allow_preview);
+    out->http3 = cg_plugin_object_bool(object, "http3", true);
+    out->persist_custom_id = cg_plugin_object_bool(object, "persistCustomId", true);
     out->persist_modify_url = cg_plugin_object_bool(object, "persistModifyUrl", false);
     out->allow_set_default_channel = cg_plugin_object_bool(object, "allowSetDefaultChannel", true);
     out->persist_default_channel_on_reinstall =

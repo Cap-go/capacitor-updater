@@ -62,6 +62,12 @@ typedef struct cg_engine_config {
     bool preview_session;
     /* Follow redirects that downgrade HTTPS to HTTP (off by default). */
     bool allow_https_to_http_redirect;
+    /* Require https:// on every updater endpoint, download URL and redirect hop (default true). */
+    bool https_only;
+    /* Refuse bundles whose major.minor.patch is below version_build (default true). */
+    bool builtin_minimum;
+    /* Prefer host HTTP/3 transport for single-stream ZIP downloads (default true). */
+    bool http3;
     uint64_t timeout_ms;
     /* Directory holding one sub-directory per downloaded bundle id. */
     char *bundle_root;

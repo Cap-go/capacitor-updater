@@ -25,6 +25,7 @@
 #include "engine/plugin/telemetry.h"
 #include "engine/stats.h"
 #include "engine/store.h"
+#include "policy.h"
 
 /* Methods implemented by the engine (everything but listeners and app store APIs). */
 static const char *const ENGINE_METHODS[] = {
@@ -172,6 +173,13 @@ static cj *set_url(cg_engine *engine, const cj *args, const char *method, const 
     }
     const char *url = string_arg(args, "url");
     if (!url) return cg_rejection_newf(rejection, "%s called without url", method);
+    if (!cg_policy_https_only_allowed(url, CG_CONFIG_FLAG(engine, https_only))) {
+        char *message = cg_policy_https_only_message(url);
+        cg_host_log(&engine->host, CG_ERROR, message);
+        cg_rejection_new(rejection, message);
+        free(message);
+        return NULL;
+    }
     if (PLUGIN_FLAG(engine, persist_modify_url)) cg_plugin_kv_write(engine, key, url);
     cj *settings = cj_objv(field, cj_clone(cj_get(args, "url")), NULL);
     cg_error err = CG_ERROR_INIT;
@@ -420,6 +428,7 @@ cj *cg_methods_run_plugin_method(cg_engine *engine, const char *name, const cj *
     if (IS("isAutoUpdateAvailable"))
         return cj_objv("available", cj_bool(!PLUGIN_FLAG(engine, server_url_configured)), NULL);
     if (IS("getNextBundle")) {
+        cg_store_clear_next_bundle_if_current(engine);
         cg_bundle_info next;
         if (!cg_store_next_bundle(engine, &next)) return cj_null();
         cj *value = cg_bundle_info_to_js(&next);

@@ -73,6 +73,7 @@
 #define CG_KEY_STATS_URL "CapacitorUpdater.statsUrl"
 #define CG_KEY_CHANNEL_URL "CapacitorUpdater.channelUrl"
 #define CG_KEY_DEFAULT_CHANNEL "CapacitorUpdater.defaultChannel"
+#define CG_KEY_DEFAULT_CHANNEL_FROM_SET_CHANNEL "CapacitorUpdater.defaultChannelFromSetChannel"
 #define CG_KEY_PREVIEW_SESSION "CapacitorUpdater.previewSession"
 #define CG_KEY_PREVIEW_ALERT_PENDING "CapacitorUpdater.previewSessionAlertPending"
 #define CG_KEY_PREVIEW_SESSIONS "CapacitorUpdater.previewSessions"
@@ -116,6 +117,9 @@ typedef struct {
     bool allow_modify_app_id;
     bool allow_manual_bundle_error;
     bool allow_preview;
+    bool https_only;
+    bool builtin_minimum;
+    bool http3;
     bool persist_custom_id;
     bool persist_modify_url;
     bool allow_set_default_channel;

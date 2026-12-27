@@ -78,18 +78,36 @@ cg_strs cg_host_kv_keys(const cg_host *host) {
     return keys;
 }
 
-void cg_host_emit(const cg_host *host, const char *event, const cj *payload) {
-    if (!host || !host->cb.emit) return;
-    char *text = cj_print(payload);
-    host->cb.emit(host->cb.context, event, text);
+static void emit_event(const cg_host *host, const char *event, const cj *payload, bool retained) {
+    if (!host || !host->cb.emit || !event) return;
+    /* v9.0.0 removed majorAvailable; emit breakingAvailable only (no duplicates). */
+    if (strcmp(event, "majorAvailable") == 0) return;
+    if (strcmp(event, "updaterEvent") == 0) {
+        cj *copy = cj_clone(payload);
+        if (retained && cj_is_obj(copy)) cj_set(copy, CG_RETAIN_EVENT_KEY, cj_bool(true));
+        char *text = cj_print(copy);
+        host->cb.emit(host->cb.context, event, text);
+        free(text);
+        cj_free(copy);
+        return;
+    }
+    /* Strip __retainUntilConsumed from inner data so it only lives at the envelope root. */
+    cj *data = cj_is_obj(payload) ? cj_clone(payload) : cj_obj();
+    if (cj_is_obj(data)) cj_remove(data, CG_RETAIN_EVENT_KEY);
+    cj *envelope = cj_objv("type", cj_str(event), "data", data, NULL);
+    if (retained) cj_set(envelope, CG_RETAIN_EVENT_KEY, cj_bool(true));
+    char *text = cj_print(envelope);
+    host->cb.emit(host->cb.context, "updaterEvent", text);
     free(text);
+    cj_free(envelope);
+}
+
+void cg_host_emit(const cg_host *host, const char *event, const cj *payload) {
+    emit_event(host, event, payload, false);
 }
 
 void cg_host_emit_retained(const cg_host *host, const char *event, const cj *payload) {
-    cj *copy = cj_clone(payload);
-    if (cj_is_obj(copy)) cj_set(copy, CG_RETAIN_EVENT_KEY, cj_bool(true));
-    cg_host_emit(host, event, copy);
-    cj_free(copy);
+    emit_event(host, event, payload, true);
 }
 
 cj *cg_host_hook(const cg_host *host, const char *name, const cj *payload) {

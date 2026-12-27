@@ -78,11 +78,12 @@ static cj *headers_json(const cg_net_headers *headers) {
 }
 
 static bool collect_body(void *context, const cg_net_stream *event, cg_net_error *err) {
+    (void)err;
     if (event->kind == CG_NET_STREAM_CHUNK) cg_buf_put(context, event->data, event->len);
     return true;
 }
 
-/* testing.rs http_request: one request with a fresh client (no pooled connection or TLS session). */
+/* testing.rs http_request: uses a fresh client by default, or engine->http when useEngineHttp is true. */
 static bool http_request(struct cg_engine *engine, const cj *input, cj **result, cg_error *err) {
     const char *user_agent_input;
     if (!opt_str(input, "userAgent", &user_agent_input, err)) return true;
@@ -91,35 +92,59 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
     if (!opt_i64(input, "timeoutMs", &has_timeout, &timeout_ms, err)) return true;
     if (!has_timeout) timeout_ms = 10000;
     if (timeout_ms < 1) timeout_ms = 1;
-    char *user_agent = user_agent_input ? cg_strdup(user_agent_input) : cg_engine_user_agent(engine);
-    cg_http *client = cg_http_new(&engine->host, user_agent, (uint64_t)timeout_ms);
-    free(user_agent);
+    bool use_engine_http = cj_get_bool(input, "useEngineHttp", false);
+    bool https_only = cj_get_bool(input, "httpsOnly", false);
+    bool allow_downgrade = cj_get_bool(input, "allowDowngrade", false);
+    bool http3 = cj_get_bool(input, "http3", true);
+    bool owns_client = !use_engine_http;
+    cg_http *client = NULL;
+    if (use_engine_http) {
+        client = engine->http;
+        if (cj_has(input, "httpsOnly")) cg_http_set_https_only(client, https_only);
+        if (cj_has(input, "allowDowngrade")) cg_http_set_allow_https_to_http_redirect(client, allow_downgrade);
+        if (cj_has(input, "http3")) cg_http_set_http3(client, http3);
+    } else {
+        char *user_agent = user_agent_input ? cg_strdup(user_agent_input) : cg_engine_user_agent(engine);
+        client = cg_http_new(&engine->host, user_agent, (uint64_t)timeout_ms);
+        free(user_agent);
+        cg_http_set_https_only(client, https_only);
+        cg_http_set_allow_https_to_http_redirect(client, allow_downgrade);
+        cg_http_set_http3(client, http3);
+    }
     const char *url;
     if (!req_str(input, "url", &url, err)) {
-        cg_http_free(client);
+        if (owns_client) cg_http_free(client);
         return true;
     }
     cg_net_error net = CG_NET_ERROR_INIT;
-    bool download = false;
-    cj_as_bool(cj_get(input, "download"), &download);
+    bool download = cj_get_bool(input, "download", false);
     if (download) {
+        const char *body_path = NULL;
+        if (!opt_str(input, "bodyPath", &body_path, err)) {
+            if (owns_client) cg_http_free(client);
+            return true;
+        }
+        bool use_host_http3 = cj_get_bool(input, "useHostHttp3", false);
         cg_buf body = {0};
         cg_net_stream_head head;
-        if (!cg_http_download(client, url, NULL, 0, collect_body, &body, &head, &net)) {
+        if (!cg_http_download_to(client, url, NULL, 0, body_path, use_host_http3, collect_body, &body, &head, &net)) {
             cg_buf_free(&body);
-            cg_http_free(client);
+            if (owns_client) cg_http_free(client);
             return net_error(&net, err);
         }
         *result = cj_objv("status", cj_u64(head.status), "headers", headers_json(&head.headers), "bodyHex",
-                          cj_str_own(cg_text_hex_encode((const uint8_t *)body.data, body.len)), NULL);
+                          cj_str_own(cg_text_hex_encode((const uint8_t *)body.data, body.len)), "protocol",
+                          cj_str(head.protocol ? head.protocol : ""), "bodyInFile", cj_bool(head.body_in_file),
+                          "tlsResumedCount", cj_u64(cg_http_tls_resumed_count(client)), "tlsCacheEntries",
+                          cj_u64(cg_http_tls_cache_entries(client)), NULL);
         cg_net_stream_head_clear(&head);
         cg_buf_free(&body);
-        cg_http_free(client);
+        if (owns_client) cg_http_free(client);
         return true;
     }
     const char *method;
     if (!opt_str(input, "method", &method, err)) {
-        cg_http_free(client);
+        if (owns_client) cg_http_free(client);
         return true;
     }
     if (!method) method = "GET";
@@ -127,10 +152,14 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
     cg_net_response response;
     bool ok = !cj_is_null(json) ? cg_http_send_json(client, method, url, json, &response, &net)
                                 : cg_http_send(client, method, url, NULL, 0, NULL, 0, &response, &net);
-    cg_http_free(client);
+    size_t resumed = cg_http_tls_resumed_count(client);
+    size_t entries = cg_http_tls_cache_entries(client);
+    if (owns_client) cg_http_free(client);
     if (!ok) return net_error(&net, err);
     *result = cj_objv("status", cj_u64(response.status), "headers", headers_json(&response.headers), "bodyHex",
-                      cj_str_own(cg_text_hex_encode(response.body, response.body_len)), NULL);
+                      cj_str_own(cg_text_hex_encode(response.body, response.body_len)), "protocol",
+                      cj_str(response.protocol ? response.protocol : ""), "tlsResumedCount", cj_u64(resumed),
+                      "tlsCacheEntries", cj_u64(entries), NULL);
     cg_net_response_clear(&response);
     return true;
 }

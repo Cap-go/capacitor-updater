@@ -28,6 +28,7 @@
 #include "engine/stats.h"
 #include "engine/store.h"
 #include "http.h"
+#include "policy.h"
 
 /* Minimum free space (x2 margin) required before any bundle download. */
 #define MIN_FREE_BYTES (50ull * 1024 * 1024)
@@ -156,6 +157,32 @@ bool cg_download_is_retryable_download_error(const cg_error *error) {
         return retryable;
     }
     return false;
+}
+
+bool cg_download_is_fast_inline_retryable(const cg_error *error) {
+    const char *code = error->code ? error->code : "";
+    const char *message = cg_or_empty(error->message);
+    if (strcmp(code, "http_error") == 0) {
+        if (!cg_starts_with(message, "HTTP error: ")) return false;
+        char *status_text = cg_trim(message + strlen("HTTP error: "));
+        int64_t status = 0;
+        bool parsed = cg_parse_i64(status_text, &status);
+        free(status_text);
+        return parsed && (status == 408 || (status >= 500 && status <= 599));
+    }
+    if (cg_starts_with(message, "Failed to download ")) {
+        const char *tag = "Unexpected response code: ";
+        const char *at = strstr(message, tag);
+        if (at) {
+            char *status_text = cg_trim(at + strlen(tag));
+            int64_t status = 0;
+            bool parsed = cg_parse_i64(status_text, &status);
+            free(status_text);
+            return parsed && (status == 408 || (status >= 500 && status <= 599));
+        }
+    }
+    return strcmp(code, "network_error") == 0 || strcmp(code, "timeout") == 0 ||
+           strcmp(code, "incomplete_download") == 0;
 }
 
 bool cg_download_net_error_retryable(const cg_net_error *error) {
@@ -319,10 +346,27 @@ void cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record,
     }
 }
 
+static void stat_version_attempt(cg_engine *engine, const char *action, const char *version, const char *id) {
+    cj *meta = cj_objv("attempt_id", cj_str(id), NULL);
+    cg_stats_send_stats(engine, action, version, NULL, meta);
+    cj_free(meta);
+}
+
+static bool require_https_url(cg_engine *engine, const char *url, cg_error *err) {
+    if (!cg_policy_https_only_allowed(url, CG_CONFIG_FLAG(engine, https_only))) {
+        char *message = cg_policy_https_only_message(url);
+        cg_host_log(&engine->host, CG_ERROR, message);
+        return cg_err_set_own(err, "https_only", message);
+    }
+    return true;
+}
+
 bool cg_download_download_zip(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
                               cg_error *err) {
     if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
     if (!cg_download_require_checksum(engine, request->checksum, request->version, err)) return false;
+    if (!require_https_url(engine, request->url, err)) return false;
+    if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) return false;
     char *blocked = cg_host_before_download(&engine->host);
     if (blocked) return cg_err_set_own(err, "download_blocked", blocked);
     if (!clear_failed_version(engine, request->version, err)) return false;
@@ -445,14 +489,33 @@ static bool zip_head(zip_transfer *t, const cg_net_stream_head *head, cg_net_err
         uint64_t wanted = t->expected_total > UINT64_MAX / 2 ? UINT64_MAX : t->expected_total * 2;
         if (free_bytes < wanted) return cg_net_error_set(err, CG_NET_IO, "insufficient_disk_space");
     }
+    t->written = append ? t->existing : 0;
+    if (head->body_in_file) {
+        /* Host transport already wrote the body directly to t->temp (do not truncate it). */
+        if (t->file) {
+            cg_block_writer_free(t->file);
+            t->file = NULL;
+        }
+        return true;
+    }
     int fd = cg_fsutil_open(t->temp, O_CREAT | O_WRONLY | (append ? O_APPEND : O_TRUNC), 0666);
     if (fd < 0) return cg_net_error_set_own(err, CG_NET_IO, cg_io_message(errno));
-    t->written = append ? t->existing : 0;
     /* A resumed body only covers the tail: no streamed result. */
     cg_stream_sink none = {.kind = CG_SINK_NONE};
     if (t->file) cg_block_writer_free(t->file);
     t->file = cg_block_writer_new(fd, append ? &none : t->sink);
     return true;
+}
+
+/* PR #988: emit 1% progress increments (10..70); telemetry throttles stats to 10% buckets. */
+static void zip_progress_step(zip_transfer *t) {
+    if (!t->has_expected_total || t->expected_total == 0) return;
+    int64_t percent = f64_to_i64(((double)t->written / (double)t->expected_total) * 100.0);
+    percent = percent < 10 ? 10 : percent > 70 ? 70 : percent;
+    if (percent > t->last_percent) {
+        t->last_percent = percent;
+        cg_download_progress(t->engine, t->id, percent);
+    }
 }
 
 static bool zip_chunk(zip_transfer *t, const uint8_t *data, size_t len, cg_net_error *err) {
@@ -465,20 +528,19 @@ static bool zip_chunk(zip_transfer *t, const uint8_t *data, size_t len, cg_net_e
         return false;
     }
     t->written += len;
-    if (t->has_expected_total && t->expected_total > 0) {
-        int64_t percent = f64_to_i64(((double)t->written / (double)t->expected_total) * 100.0);
-        percent = percent < 10 ? 10 : percent > 70 ? 70 : percent;
-        if (percent >= t->last_percent + 10) {
-            t->last_percent = (percent / 10) * 10;
-            cg_download_progress(t->engine, t->id, t->last_percent);
-        }
-    }
+    zip_progress_step(t);
     return true;
 }
 
 static bool zip_handler(void *context, const cg_net_stream *event, cg_net_error *err) {
     zip_transfer *t = context;
     if (event->kind == CG_NET_STREAM_HEAD) return zip_head(t, event->head, err);
+    if (event->kind == CG_NET_STREAM_WRITTEN) {
+        if (cg_cancel_is_cancelled(t->cancel)) return stopped(err);
+        t->written = event->written;
+        zip_progress_step(t);
+        return true;
+    }
     return zip_chunk(t, event->data, event->len, err);
 }
 
@@ -498,7 +560,9 @@ static bool transfer_zip_once(cg_engine *engine, const char *url, const char *ve
     snprintf(range, sizeof range, "bytes=%" PRIu64 "-", t.existing);
     cg_net_header headers[1] = {{"Range", range}};
     cg_net_error net = CG_NET_ERROR_INIT;
-    bool ok = cg_http_download(engine->http, url, headers, t.existing > 0 ? 1 : 0, zip_handler, &t, NULL, &net);
+    /* Single-stream ZIP transfers may use the host HTTP/3 transport hook (hybrid policy). */
+    bool ok = cg_http_download_to(engine->http, url, headers, t.existing > 0 ? 1 : 0, temp, true, zip_handler, &t,
+                                  NULL, &net);
     char *streamed_hash = NULL;
     if (t.file) {
         cg_error io = CG_ERROR_INIT;
@@ -616,7 +680,8 @@ static bool transfer_zip(cg_engine *engine, const char *url, const char *version
             cg_err_clear(&error);
             continue;
         }
-        if (!retryable || attempt >= attempts || cg_cancel_is_cancelled(cancel)) {
+        if (!retryable || !cg_download_is_fast_inline_retryable(&error) || attempt >= attempts ||
+            cg_cancel_is_cancelled(cancel)) {
             if (err) {
                 cg_err_move(err, &error);
             } else {
@@ -626,48 +691,64 @@ static bool transfer_zip(cg_engine *engine, const char *url, const char *version
         }
         cg_warn(&engine->host, "Download attempt %u failed (%s), retrying", attempt, cg_or_empty(error.message));
         cg_err_clear(&error);
-        cg_sleep_ms(500 * (int64_t)attempt);
+        /* Bounded fast inline backoff: 250 ms after attempt 1, 500 ms after attempt 2. */
+        for (unsigned tick = 0; tick < 5u * attempt; tick++) {
+            if (cg_cancel_is_cancelled(cancel)) return cg_err_set(err, "download_stopped", "Download cancelled");
+            cg_sleep_ms(50);
+        }
     }
 }
 
-/* Decrypts (when encrypted) and checks the zip against the expected checksum before anything is
- * extracted. Returns the SHA-256 of the plain zip (malloc'd), NULL with *err. Takes ownership of
- * streamed_hash. */
+/* Verifies V4 ciphertext SHA-256 BEFORE decrypting (when publicKey is set), then decrypts
+ * and checks the plaintext zip against the signed plaintext digest before extraction.
+ * Returns the SHA-256 of the plain zip (malloc'd), NULL with *err. Takes ownership of
+ * streamed_hash (which is the ciphertext SHA-256 when encrypted, else plaintext SHA-256). */
 static char *verify_zip(cg_engine *engine, const char *zip, const cg_download_request *request, char *streamed_hash,
                         bool encrypted, cg_error *err) {
     char *public_key = CG_CONFIG_DUP(engine, public_key);
-    char *expected = cg_strdup(request->checksum);
-    char *plain_hash = streamed_hash;
+    cg_bundle_checksum expected = {0};
     char *actual = NULL;
-    if (encrypted && plain_hash) {
-        char *decrypted = cg_crypto_decrypt_checksum(request->checksum, public_key, err);
-        if (!decrypted) goto fail;
-        cg_replace(&expected, decrypted);
-    } else if (cg_crypto_is_valid_session_key(request->session_key)) {
+    char *cipher_hash = encrypted ? streamed_hash : NULL;
+    char *plain_hash = encrypted ? NULL : streamed_hash;
+    if (!cg_crypto_decrypt_bundle_checksum(request->checksum, public_key, &expected, err)) goto fail;
+    if (*public_key || encrypted) {
+        if (!cipher_hash) {
+            cipher_hash = cg_checksum_sha256_file(zip, err);
+            if (!cipher_hash) goto fail;
+        }
+        cg_ciphertext_verdict verdict = cg_crypto_verify_ciphertext_digest(cipher_hash, expected.ciphertext);
+        free(cipher_hash);
+        cipher_hash = NULL;
+        if (verdict == CG_CIPHERTEXT_MISSING) {
+            stat_version(engine, "checksum_fail", request->version);
+            cg_err_set(err, "checksum_fail",
+                       "Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo "
+                       "CLI.");
+            goto fail;
+        }
+        if (verdict == CG_CIPHERTEXT_MISMATCH) {
+            cg_host_log(&engine->host, CG_ERROR, "Ciphertext checksum mismatch");
+            stat_version(engine, "checksum_fail", request->version);
+            cg_err_set(err, "checksum_fail",
+                       "Checksum verification failed: encrypted bytes do not match the signed checksum");
+            goto fail;
+        }
+    }
+    if (encrypted) {
         cg_session_key session;
         bool has_key = false;
         cg_error error = CG_ERROR_INIT;
         bool ok = cg_crypto_bundle_session_key(public_key, request->session_key, &session, &has_key, &error);
-        free(plain_hash);
-        plain_hash = NULL;
         if (ok && has_key) {
             plain_hash = cg_aes_cbc_decrypt_file_in_place_hashed(zip, session.key, session.iv, &error);
             ok = plain_hash != NULL;
         }
         if (!ok) {
-            /* The checksum covers the decrypted zip. */
             stat_version(engine, "decrypt_fail", request->version);
             cg_err_set(err, "decrypt_fail", "AES file decryption failed: %s", cg_or_empty(error.message));
             cg_err_clear(&error);
             goto fail;
         }
-        char *decrypted = cg_crypto_decrypt_checksum(request->checksum, public_key, err);
-        if (!decrypted) goto fail;
-        cg_replace(&expected, decrypted);
-    } else if (*public_key) {
-        char *decrypted = cg_crypto_decrypt_checksum(request->checksum, public_key, err);
-        if (!decrypted) goto fail;
-        cg_replace(&expected, decrypted);
     }
     if (plain_hash) {
         actual = plain_hash;
@@ -677,21 +758,22 @@ static char *verify_zip(cg_engine *engine, const char *zip, const cg_download_re
         if (!actual) goto fail;
     }
     /* Exact match, as both native implementations compared the zip checksum. */
-    if (strcmp(expected, actual) != 0) {
+    if (strcmp(expected.plain, actual) != 0) {
         cg_host_log(&engine->host, CG_ERROR, "Checksum mismatch");
-        cg_debug(&engine->host, "Expected: %s, Got: %s", expected, actual);
+        cg_debug(&engine->host, "Expected: %s, Got: %s", expected.plain, actual);
         stat_version(engine, "checksum_fail", request->version);
-        cg_err_set(err, "checksum_fail", "Checksum failed: expected %s, got %s", expected, actual);
+        cg_err_set(err, "checksum_fail", "Checksum failed: expected %s, got %s", expected.plain, actual);
         free(actual);
         actual = NULL;
         goto fail;
     }
-    free(expected);
+    cg_bundle_checksum_clear(&expected);
     free(public_key);
     return actual;
 fail:
+    free(cipher_hash);
     free(plain_hash);
-    free(expected);
+    cg_bundle_checksum_clear(&expected);
     free(public_key);
     return NULL;
 }
@@ -722,18 +804,9 @@ static bool finish_zip_download(cg_engine *engine, const cg_download_request *re
                                 const char *temp, const char *plain, char *streamed_hash, bool encrypted,
                                 const cg_cancel *cancel, cg_bundle_info *out, cg_error *err) {
     const char *id = record->id;
-    /* Decrypted while downloading: the plaintext replaces the ciphertext. */
-    if (streamed_hash && encrypted) {
-        if (rename(plain, temp) != 0) {
-            const char *paths[] = {temp, plain};
-            remove_files(paths, 2);
-            free(streamed_hash);
-            return cg_err_set(err, "unzip_fail", "Cannot move the decrypted bundle");
-        }
-    } else {
-        unlink(plain);
-    }
-    stat_version(engine, "download_zip_complete", request->version);
+    /* Always hash bytes as received: V4 verifies encrypted-byte SHA-256 before decrypting. */
+    unlink(plain);
+    stat_version_attempt(engine, "download_zip_complete", request->version, id);
     cg_download_progress(engine, id, 71);
 
     char *checksum = verify_zip(engine, temp, request, streamed_hash, encrypted, err);
@@ -799,8 +872,12 @@ static bool finish_zip_download(cg_engine *engine, const cg_download_request *re
 static bool download_zip_inner(cg_engine *engine, const cg_download_request *request, const cg_bundle_info *record,
                                const cg_cancel *cancel, bool resumable, cg_bundle_info *out, cg_error *err) {
     const char *id = record->id;
+    if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
+    if (!cg_download_require_checksum(engine, request->checksum, request->version, err)) return false;
+    if (!require_https_url(engine, request->url, err)) return false;
+    if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) return false;
     if (!cg_download_check_disk_space(engine, MIN_FREE_BYTES, request->version, err)) return false;
-    stat_version(engine, "download_zip_start", request->version);
+    stat_version_attempt(engine, "download_zip_start", request->version, id);
     char *storage = CG_CONFIG_DUP(engine, storage_root);
     cg_error io = CG_ERROR_INIT;
     if (!cg_fsutil_create_dir_all_err(storage, &io)) {
@@ -815,32 +892,17 @@ static bool download_zip_inner(cg_engine *engine, const cg_download_request *req
     name = cg_fmt("update_%s.dat", id);
     char *info = cg_fsutil_join(storage, name);
     free(name);
-    /* Plain zips are hashed while they download; encrypted ones are decrypted (and the plaintext
-     * hashed) while they download. Resumed transfers fall back to a pass over the file. */
     name = cg_fmt("temp_%s.plain", id);
     char *plain = cg_fsutil_join(storage, name);
     free(name);
     free(storage);
-    bool encrypted = cg_crypto_is_valid_session_key(request->session_key);
+    char *public_key = CG_CONFIG_DUP(engine, public_key);
+    bool encrypted = *public_key && cg_crypto_is_valid_session_key(request->session_key);
+    free(public_key);
+    /* Always use CG_SINK_HASH: for encrypted bundles this computes ciphertext SHA-256 in-line
+     * so unverified bytes never reach AES-CBC; resumed transfers hash on disk in verify_zip. */
     cg_stream_sink sink = {.kind = CG_SINK_HASH};
-    if (encrypted) {
-        char *public_key = CG_CONFIG_DUP(engine, public_key);
-        cg_session_key session;
-        bool has_key = false;
-        cg_error ignored = CG_ERROR_INIT;
-        if (cg_crypto_bundle_session_key(public_key, request->session_key, &session, &has_key, &ignored) &&
-            has_key) {
-            sink.kind = CG_SINK_DECRYPT;
-            memcpy(sink.key, session.key, sizeof sink.key);
-            memcpy(sink.iv, session.iv, sizeof sink.iv);
-            sink.plain = plain;
-        } else {
-            sink.kind = CG_SINK_NONE;
-        }
-        cg_err_clear(&ignored);
-        free(public_key);
-    }
-    unsigned attempts = resumable ? 1 : MAX_ZIP_ATTEMPTS;
+    unsigned attempts = MAX_ZIP_ATTEMPTS;
     char *streamed_hash = NULL;
     cg_error error = CG_ERROR_INIT;
     bool ok = false;

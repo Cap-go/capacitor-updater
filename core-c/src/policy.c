@@ -9,7 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "net_url.h"
 #include "rt/str.h"
+#include "text.h"
 
 int64_t cg_policy_normalized_period_check_delay_seconds(int64_t seconds) {
     if (seconds <= 0) return 0;
@@ -101,4 +103,101 @@ int64_t cg_policy_manifest_max_concurrent_files(int64_t processor_count) {
     int64_t count = processor_count > 1 ? processor_count : 1;
     int64_t scaled = count > INT64_MAX / 8 ? INT64_MAX : count * 8;
     return scaled < 8 ? 8 : scaled > 32 ? 32 : scaled;
+}
+
+bool cg_policy_is_https_url(const char *url) {
+    if (!url || !*url) return false;
+    cg_url parsed;
+    if (cg_url_parse(url, NULL, &parsed) != CG_URL_OK) return false;
+    bool ok = cg_url_scheme_is(&parsed, "https") && parsed.host != CG_URL_HOST_NONE;
+    cg_url_clear(&parsed);
+    return ok;
+}
+
+bool cg_policy_https_only_allowed(const char *url, bool https_only) {
+    return !https_only || cg_policy_is_https_url(url);
+}
+
+char *cg_policy_https_only_message(const char *url) {
+    return cg_fmt("httpsOnly is enabled and %s is not https", cg_or_empty(url));
+}
+
+static bool is_ascii_digit(unsigned char c) { return c >= '0' && c <= '9'; }
+
+/* Parses major, minor, patch as normalized decimal strings (no leading zeros, "0" if empty).
+ * Caller frees the 3 strings in `parts`. */
+static bool parse_numeric_core_parts(const char *version, char *parts[3]) {
+    parts[0] = parts[1] = parts[2] = NULL;
+    if (!version) return false;
+    const char *plus = strchr(version, '+');
+    size_t len = plus ? (size_t)(plus - version) : strlen(version);
+    cg_buf compact = {0};
+    for (size_t i = 0; i < len;) {
+        uint32_t cp = 0;
+        size_t step = cg_text_utf8_next(version + i, len - i, &cp);
+        if (!cg_text_is_unicode_whitespace(cp)) cg_buf_put(&compact, version + i, step);
+        i += step;
+    }
+    if (compact.len == 0 || !is_ascii_digit((unsigned char)compact.data[0])) {
+        cg_buf_free(&compact);
+        return false;
+    }
+    const char *dash = memchr(compact.data, '-', compact.len);
+    size_t core_len = dash ? (size_t)(dash - compact.data) : compact.len;
+    const char *p = compact.data;
+    const char *end = compact.data + core_len;
+    for (int i = 0; i < 3; i++) {
+        if (p >= end) {
+            parts[i] = cg_strdup("0");
+            continue;
+        }
+        const char *dot = memchr(p, '.', (size_t)(end - p));
+        const char *tok_end = dot ? dot : end;
+        const char *dig = p;
+        while (dig < tok_end && is_ascii_digit((unsigned char)*dig)) dig++;
+        const char *nz = p;
+        while (nz < dig && *nz == '0') nz++;
+        parts[i] = nz < dig ? cg_strndup(nz, (size_t)(dig - nz)) : cg_strdup("0");
+        p = dot ? dot + 1 : end;
+    }
+    cg_buf_free(&compact);
+    return true;
+}
+
+cg_version_order cg_policy_compare_numeric_core(const char *bundle_version, const char *native_version) {
+    char *a[3] = {NULL, NULL, NULL};
+    char *b[3] = {NULL, NULL, NULL};
+    if (!parse_numeric_core_parts(bundle_version, a) || !parse_numeric_core_parts(native_version, b)) {
+        for (int i = 0; i < 3; i++) {
+            free(a[i]);
+            free(b[i]);
+        }
+        return CG_VERSION_UNPARSEABLE;
+    }
+    cg_version_order order = CG_VERSION_SAME;
+    for (int i = 0; i < 3; i++) {
+        size_t la = strlen(a[i]);
+        size_t lb = strlen(b[i]);
+        if (la != lb) {
+            order = la < lb ? CG_VERSION_BELOW : CG_VERSION_ABOVE;
+            break;
+        }
+        int cmp = memcmp(a[i], b[i], la);
+        if (cmp != 0) {
+            order = cmp < 0 ? CG_VERSION_BELOW : CG_VERSION_ABOVE;
+            break;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        free(a[i]);
+        free(b[i]);
+    }
+    return order;
+}
+
+bool cg_policy_builtin_minimum_blocks(const char *bundle_version, const char *native_version, bool builtin_minimum,
+                                      cg_version_order *order_out) {
+    cg_version_order order = cg_policy_compare_numeric_core(bundle_version, native_version);
+    if (order_out) *order_out = order;
+    return builtin_minimum && order == CG_VERSION_BELOW;
 }

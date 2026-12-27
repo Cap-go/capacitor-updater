@@ -44,11 +44,21 @@ bool net_sock_send_all(int fd, const uint8_t *data, size_t len, net_io_error *er
 
 /* ---- TLS (net_tls.c) */
 typedef struct net_tls net_tls;
+typedef struct net_tls_cache net_tls_cache;
+
+/* Per-cg_http bounded TLS session cache (serialized sessions, 300s monotonic TTL, max 16 entries). */
+net_tls_cache *net_tls_cache_new(void);
+void net_tls_cache_clear(net_tls_cache *cache);
+void net_tls_cache_free(net_tls_cache *cache);
+size_t net_tls_cache_resumed_count(net_tls_cache *cache);
+size_t net_tls_cache_entry_count(net_tls_cache *cache);
 
 /* Handshake on a connected socket, then the host trust decision and the name check (rustls
- * HostVerifier). `server_name` is the URL host ("example.com", "127.0.0.1", "[::1]"). NULL with
- * *err (Rust io::Error display) on failure; nothing has been sent but the handshake. */
-net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, net_io_error *err);
+ * HostVerifier). `server_name` is the URL host ("example.com", "127.0.0.1", "[::1]"). `cache`
+ * may be NULL (disables resumption). NULL with *err (Rust io::Error display) on failure; nothing
+ * has been sent but the handshake. */
+net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, uint16_t port, net_tls_cache *cache,
+                         net_io_error *err);
 /* Plaintext read: bytes, 0 at the end of the stream (close_notify), -1 on error. */
 long net_tls_read(net_tls *tls, uint8_t *buffer, size_t len, net_io_error *err);
 bool net_tls_write_all(net_tls *tls, const uint8_t *data, size_t len, net_io_error *err);

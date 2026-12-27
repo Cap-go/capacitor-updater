@@ -39,6 +39,7 @@ typedef struct {
     char *name;
     uint64_t header_offset;
     uint64_t compressed_size;
+    uint64_t uncompressed_size;
     uint16_t method;
     size_t position; /* archive order */
 } apk_entry;
@@ -140,7 +141,7 @@ static bool parse_central_directory(const uint8_t *central, size_t len, const ch
         uint16_t flags = u16_at(central, at + 8);
         uint16_t method = u16_at(central, at + 10);
         uint64_t compressed_size = u32_at(central, at + 20);
-        uint32_t uncompressed_size = u32_at(central, at + 24);
+        uint64_t uncompressed_size = u32_at(central, at + 24);
         size_t name_len = u16_at(central, at + 28);
         size_t extra_len = u16_at(central, at + 30);
         size_t comment_len = u16_at(central, at + 32);
@@ -163,9 +164,12 @@ static bool parse_central_directory(const uint8_t *central, size_t len, const ch
                 if (size > extra_left - 4) size = extra_left - 4;
                 if (id == 1) {
                     size_t fields = size / 8, field = 0;
-                    if (uncompressed_size == 0xFFFFFFFFu && field < fields) field++;
-                    if (compressed_size == 0xFFFFFFFFu && field < fields) compressed_size = u64_at(extra, 4 + 8 * field++);
-                    if (header_offset == 0xFFFFFFFFu && field < fields) header_offset = u64_at(extra, 4 + 8 * field++);
+                    if (uncompressed_size == 0xFFFFFFFFu && field < fields)
+                        uncompressed_size = u64_at(extra, 4 + 8 * field++);
+                    if (compressed_size == 0xFFFFFFFFu && field < fields)
+                        compressed_size = u64_at(extra, 4 + 8 * field++);
+                    if (header_offset == 0xFFFFFFFFu && field < fields)
+                        header_offset = u64_at(extra, 4 + 8 * field++);
                 }
                 extra += 4 + size;
                 extra_left -= 4 + size;
@@ -176,7 +180,7 @@ static bool parse_central_directory(const uint8_t *central, size_t len, const ch
                     entries = cg_realloc(entries, cap * sizeof *entries);
                 }
                 entries[count] = (apk_entry){cg_strndup((const char *)name, name_len), header_offset,
-                                             compressed_size, method, count};
+                                             compressed_size, uncompressed_size, method, count};
                 count++;
             }
         }
@@ -300,6 +304,14 @@ static void held_free(cg_reader *self) {
     cg_reader_free(reader->inner);
     cg_apk_index_release(reader->index);
     free(reader);
+}
+
+bool cg_apk_index_entry_size(const cg_apk_index *index, const char *name, uint64_t *size_out) {
+    if (!index || !name) return false;
+    const apk_entry *entry = find(index, name);
+    if (!entry) return false;
+    if (size_out) *size_out = entry->uncompressed_size;
+    return true;
 }
 
 cg_reader *cg_apk_index_entry(cg_apk_index *index, const char *name) {

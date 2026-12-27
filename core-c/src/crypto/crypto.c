@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "crypto/checksum.h"
 #include "crypto/rsa.h"
 #include "rt/str.h"
 #include "rt/sync.h"
@@ -71,36 +72,115 @@ static cg_rsa_public_key *cached_public_key(const char *pem, cg_error *err) {
     return key;
 }
 
-char *cg_crypto_decrypt_checksum(const char *checksum, const char *public_key, cg_error *err) {
+void cg_bundle_checksum_clear(cg_bundle_checksum *value) {
+    if (!value) return;
+    free(value->plain);
+    free(value->ciphertext);
+    value->plain = NULL;
+    value->ciphertext = NULL;
+}
+
+static int hex_nibble_value(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool cg_crypto_is_sha256_hex(const char *value) {
+    if (!value) return false;
+    size_t len = strlen(value);
+    if (len != 64) return false;
+    for (size_t i = 0; i < 64; i++) {
+        if (hex_nibble_value((unsigned char)value[i]) < 0) return false;
+    }
+    return true;
+}
+
+cg_ciphertext_verdict cg_crypto_verify_ciphertext_digest(const char *actual_sha256_hex,
+                                                         const char *expected_sha256_hex) {
+    if (!cg_crypto_is_sha256_hex(expected_sha256_hex)) return CG_CIPHERTEXT_MISSING;
+    if (!cg_crypto_is_sha256_hex(actual_sha256_hex)) return CG_CIPHERTEXT_MISMATCH;
+    unsigned diff = 0;
+    for (size_t i = 0; i < 64; i++) {
+        int a = hex_nibble_value((unsigned char)actual_sha256_hex[i]);
+        int b = hex_nibble_value((unsigned char)expected_sha256_hex[i]);
+        diff |= (unsigned)(a ^ b);
+    }
+    return diff == 0 ? CG_CIPHERTEXT_OK : CG_CIPHERTEXT_MISMATCH;
+}
+
+cg_ciphertext_verdict cg_crypto_verify_ciphertext_file(const char *path, const char *expected_sha256_hex,
+                                                       cg_error *err) {
+    if (!cg_crypto_is_sha256_hex(expected_sha256_hex)) {
+        cg_err_set(err, "invalid_checksum",
+                   "Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo "
+                   "CLI.");
+        return CG_CIPHERTEXT_MISSING;
+    }
+    char *actual = cg_checksum_sha256_file(path, err);
+    if (!actual) return CG_CIPHERTEXT_MISMATCH;
+    cg_ciphertext_verdict verdict = cg_crypto_verify_ciphertext_digest(actual, expected_sha256_hex);
+    free(actual);
+    if (verdict == CG_CIPHERTEXT_MISMATCH) {
+        cg_err_set(err, "checksum_fail",
+                   "Checksum verification failed: encrypted bytes do not match the signed checksum");
+    }
+    return verdict;
+}
+
+bool cg_crypto_decrypt_bundle_checksum(const char *checksum, const char *public_key, cg_bundle_checksum *out,
+                                       cg_error *err) {
+    out->plain = NULL;
+    out->ciphertext = NULL;
     checksum = cg_or_empty(checksum);
-    if (cg_empty(public_key)) return cg_strdup(checksum);
+    if (cg_empty(public_key)) {
+        out->plain = cg_strdup(checksum);
+        return true;
+    }
+    /* Strict even-length hex only: base64 format was removed in 9.0.0. */
     size_t len = 0;
-    uint8_t *encrypted =
-        cg_text_is_hex(checksum) ? cg_text_hex_decode(checksum, &len) : cg_text_base64_decode(checksum, &len);
+    uint8_t *encrypted = cg_text_is_hex(checksum) ? cg_text_hex_decode(checksum, &len) : NULL;
     if (!encrypted || len == 0) {
         free(encrypted);
-        cg_err_set(err, "invalid_checksum", "Cannot decode checksum as hex or base64");
-        return NULL;
+        return cg_err_set(err, "invalid_checksum",
+                          "Cannot decode checksum as hex. Re-upload the bundle with a current Capgo CLI.");
     }
     if (len != 256) {
         free(encrypted);
-        cg_err_set(err, "checksum_not_encrypted",
-                   "Checksum is not RSA encrypted (size: %zu bytes, expected 256 for RSA-2048). Upload the bundle "
-                   "with encryption when a public key is configured.",
-                   len);
-        return NULL;
+        return cg_err_set(err, "checksum_not_encrypted",
+                          "Checksum is not RSA encrypted (size: %zu bytes, expected 256 for RSA-2048). Upload the "
+                          "bundle with encryption when a public key is configured.",
+                          len);
     }
-    char *out = NULL;
+    bool ok = false;
     cg_rsa_public_key *key = cached_public_key(public_key, err);
     if (key) {
-        size_t decrypted_len;
+        size_t decrypted_len = 0;
         uint8_t *decrypted = cg_rsa_public_decrypt(key, encrypted, len, &decrypted_len, err);
-        if (decrypted) out = cg_text_hex_encode(decrypted, decrypted_len);
+        if (decrypted) {
+            if (decrypted_len != 64) {
+                cg_err_set(err, "invalid_checksum",
+                           "Signed checksum has no ciphertext digest. Re-upload the bundle with a Capgo CLI that "
+                           "supports updater 9.");
+            } else {
+                out->plain = cg_text_hex_encode(decrypted, 32);
+                out->ciphertext = cg_text_hex_encode(decrypted + 32, 32);
+                ok = true;
+            }
+        }
         free(decrypted);
         cg_rsa_release(key);
     }
     free(encrypted);
-    return out;
+    return ok;
+}
+
+char *cg_crypto_decrypt_checksum(const char *checksum, const char *public_key, cg_error *err) {
+    cg_bundle_checksum parsed = {0};
+    if (!cg_crypto_decrypt_bundle_checksum(checksum, public_key, &parsed, err)) return NULL;
+    free(parsed.ciphertext);
+    return parsed.plain;
 }
 
 static bool decrypt_session_key(const char *public_key, const char *session_key, cg_session_key *out,

@@ -15,7 +15,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -42,6 +44,7 @@ typedef struct {
     char *file_name;
     char *download_url;
     char *hash;
+    char *ciphertext_hash; /* V4 encrypted-byte SHA-256 hex when publicKey is set, else NULL */
     bool brotli;
     char *target;
     char *builtin;      /* NULL = None */
@@ -54,6 +57,7 @@ static void task_clear(task *t) {
     free(t->file_name);
     free(t->download_url);
     free(t->hash);
+    free(t->ciphertext_hash);
     free(t->target);
     free(t->builtin);
     free(t->asset);
@@ -145,9 +149,226 @@ static cg_reader *apk_entry(const char *apk, const char *name, cg_apk_index **in
     return reader;
 }
 
-static bool apk_matches(const char *apk, const char *name, const char *hash) {
+#define BUILTIN_HASHES_FILE "ota-builtin-hashes.json"
+
+typedef struct {
+    char *rel_path;
+    char sha256[65];
+    int64_t size; /* -1 when absent (legacy string entries) */
+} builtin_hash_entry;
+
+typedef struct {
+    atomic_int refs;
+    char *source;
+    builtin_hash_entry *entries; /* sorted by rel_path */
+    size_t count;
+} builtin_hash_table;
+
+static int cmp_builtin_entry(const void *a, const void *b) {
+    return strcmp(((const builtin_hash_entry *)a)->rel_path, ((const builtin_hash_entry *)b)->rel_path);
+}
+
+static void builtin_table_release(builtin_hash_table *table) {
+    if (!table || atomic_fetch_sub(&table->refs, 1) != 1) return;
+    for (size_t i = 0; i < table->count; i++) free(table->entries[i].rel_path);
+    free(table->entries);
+    free(table->source);
+    free(table);
+}
+
+static builtin_hash_table *parse_builtin_table(const char *source, const char *json_text, size_t json_len) {
+    builtin_hash_table *table = cg_calloc(1, sizeof *table);
+    atomic_init(&table->refs, 1);
+    table->source = cg_strdup(source);
+    if (!json_text || json_len == 0) return table;
+    cj *root = cj_parsen(json_text, json_len, NULL);
+    const cj *files = cj_is_obj(root) ? cj_get(root, "files") : NULL;
+    if (!cj_is_obj(files)) {
+        cj_free(root);
+        return table;
+    }
+    size_t n = cj_len(files);
+    if (n == 0) {
+        cj_free(root);
+        return table;
+    }
+    table->entries = cg_calloc(n, sizeof(builtin_hash_entry));
+    size_t count = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *key = cj_key_at(files, i);
+        const cj *val = cj_value_at(files, i);
+        const char *hash = NULL;
+        int64_t size = -1;
+        if (cj_is_str(val)) {
+            hash = cj_as_str(val);
+        } else if (cj_is_obj(val)) {
+            hash = cj_get_str(val, "sha256");
+            const cj *sz = cj_get(val, "size");
+            if (!cj_is_null(sz)) {
+                int64_t parsed = -1;
+                if (!cj_as_i64(sz, &parsed) || parsed < 0) continue;
+                size = parsed;
+            }
+        }
+        if (!key || !*key || !hash || !cg_crypto_is_sha256_hex(hash)) continue;
+        table->entries[count].rel_path = cg_strdup(key);
+        memcpy(table->entries[count].sha256, hash, 65);
+        table->entries[count].size = size;
+        count++;
+    }
+    cj_free(root);
+    table->count = count;
+    if (count > 1) qsort(table->entries, count, sizeof(builtin_hash_entry), cmp_builtin_entry);
+    return table;
+}
+
+static const builtin_hash_entry *builtin_table_find(const builtin_hash_table *table, const char *rel_path) {
+    if (!table || !rel_path) return NULL;
+    size_t lo = 0, hi = table->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int cmp = strcmp(table->entries[mid].rel_path, rel_path);
+        if (cmp == 0) return &table->entries[mid];
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+static cg_mutex builtin_table_mutex = CG_MUTEX_INIT;
+static builtin_hash_table *cached_disk_table;
+static builtin_hash_table *cached_apk_table;
+
+static builtin_hash_table *retain_table(builtin_hash_table *t) {
+    if (t) atomic_fetch_add(&t->refs, 1);
+    return t;
+}
+
+static char *read_all_reader(cg_reader *reader, size_t *len_out) {
+    cg_buf buf = {0};
+    uint8_t chunk[8192];
+    cg_error ignored = CG_ERROR_INIT;
+    for (;;) {
+        ptrdiff_t n = cg_reader_read(reader, chunk, sizeof chunk, &ignored);
+        cg_err_clear(&ignored);
+        if (n < 0) {
+            cg_buf_free(&buf);
+            return NULL;
+        }
+        if (n == 0) break;
+        if (buf.len + (size_t)n > 16u * 1024u * 1024u) {
+            cg_buf_free(&buf);
+            return NULL;
+        }
+        cg_buf_put(&buf, chunk, (size_t)n);
+    }
+    *len_out = buf.len;
+    return cg_buf_take(&buf);
+}
+
+static builtin_hash_table *disk_builtin_table(const char *builtin_dir) {
+    if (!builtin_dir || !*builtin_dir) return NULL;
+    cg_lock(&builtin_table_mutex);
+    if (cached_disk_table && strcmp(cached_disk_table->source, builtin_dir) == 0) {
+        builtin_hash_table *res = retain_table(cached_disk_table);
+        cg_unlock(&builtin_table_mutex);
+        return res;
+    }
+    cg_unlock(&builtin_table_mutex);
+    char *path = cg_fsutil_join(builtin_dir, BUILTIN_HASHES_FILE);
+    char *text = NULL;
+    size_t len = 0;
+    cg_error ignored = CG_ERROR_INIT;
+    cg_reader *reader = cg_fsutil_file_reader(path, &ignored);
+    cg_err_clear(&ignored);
+    free(path);
+    if (reader) {
+        text = read_all_reader(reader, &len);
+        cg_reader_free(reader);
+    }
+    builtin_hash_table *table = parse_builtin_table(builtin_dir, text, len);
+    free(text);
+    cg_lock(&builtin_table_mutex);
+    builtin_table_release(cached_disk_table);
+    cached_disk_table = retain_table(table);
+    cg_unlock(&builtin_table_mutex);
+    return table;
+}
+
+static builtin_hash_table *apk_builtin_table(const char *apk) {
+    if (!apk || !*apk) return NULL;
+    cg_lock(&builtin_table_mutex);
+    if (cached_apk_table && strcmp(cached_apk_table->source, apk) == 0) {
+        builtin_hash_table *res = retain_table(cached_apk_table);
+        cg_unlock(&builtin_table_mutex);
+        return res;
+    }
+    cg_unlock(&builtin_table_mutex);
     cg_apk_index *index = NULL;
-    cg_reader *reader = apk_entry(apk, name, &index);
+    cg_reader *reader = apk_entry(apk, "public/" BUILTIN_HASHES_FILE, &index);
+    char *text = NULL;
+    size_t len = 0;
+    if (reader) {
+        text = read_all_reader(reader, &len);
+        cg_reader_free(reader);
+    }
+    cg_apk_index_release(index);
+    builtin_hash_table *table = parse_builtin_table(apk, text, len);
+    free(text);
+    cg_lock(&builtin_table_mutex);
+    builtin_table_release(cached_apk_table);
+    cached_apk_table = retain_table(table);
+    cg_unlock(&builtin_table_mutex);
+    return table;
+}
+
+/* Returns 1 = match, 0 = mismatch, -1 = inconclusive (fall back to SHA-256). */
+static int disk_builtin_verdict(const builtin_hash_table *table, const char *builtin_dir, const char *path,
+                                const char *expected_hash) {
+    if (!table || table->count == 0 || !builtin_dir || !*builtin_dir) return -1;
+    size_t base_len = strlen(builtin_dir);
+    while (base_len > 0 && builtin_dir[base_len - 1] == '/') base_len--;
+    if (strncmp(path, builtin_dir, base_len) != 0 || path[base_len] != '/') return -1;
+    const char *rel = path + base_len + 1;
+    const builtin_hash_entry *entry = builtin_table_find(table, rel);
+    if (!entry) return -1;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    if (entry->size >= 0 && (uint64_t)st.st_size != (uint64_t)entry->size) return -1;
+    return cg_eq_nocase(entry->sha256, expected_hash) ? 1 : 0;
+}
+
+static bool disk_builtin_matches(const builtin_hash_table *table, const char *builtin_dir, const char *path,
+                                 const char *expected_hash) {
+    int verdict = disk_builtin_verdict(table, builtin_dir, path, expected_hash);
+    if (verdict >= 0) return verdict == 1;
+    return cg_fsutil_file_matches_hash(path, expected_hash);
+}
+
+static int apk_builtin_verdict(const builtin_hash_table *table, cg_apk_index *index, const char *entry_name,
+                               const char *expected_hash) {
+    if (!table || table->count == 0 || !index || !cg_starts_with(entry_name, "assets/public/")) return -1;
+    const char *rel = entry_name + strlen("assets/public/");
+    const builtin_hash_entry *entry = builtin_table_find(table, rel);
+    if (!entry) return -1;
+    uint64_t actual_size = 0;
+    if (!cg_apk_index_entry_size(index, entry_name, &actual_size)) return 0;
+    if (entry->size >= 0 && actual_size != (uint64_t)entry->size) return -1;
+    return cg_eq_nocase(entry->sha256, expected_hash) ? 1 : 0;
+}
+
+static bool apk_matches(const char *apk, const builtin_hash_table *table, const char *name, const char *hash) {
+    cg_apk_index *index = cg_apk_index_shared(apk);
+    if (!index) return false;
+    char *entry_name = cg_fmt("assets/%s", name);
+    int verdict = apk_builtin_verdict(table, index, entry_name, hash);
+    if (verdict >= 0) {
+        free(entry_name);
+        cg_apk_index_release(index);
+        return verdict == 1;
+    }
+    cg_reader *reader = cg_apk_index_entry(index, entry_name);
+    free(entry_name);
     bool matches = false;
     if (reader) {
         cg_error ignored = CG_ERROR_INIT;
@@ -161,16 +382,33 @@ static bool apk_matches(const char *apk, const char *name, const char *hash) {
     return matches;
 }
 
-static bool apk_copy_if_matches(const char *apk, const char *name, const char *hash, const char *target) {
-    cg_apk_index *index = NULL;
-    cg_reader *reader = apk_entry(apk, name, &index);
+static bool apk_copy_if_matches(const char *apk, const builtin_hash_table *table, const char *name, const char *hash,
+                                const char *target) {
+    cg_apk_index *index = cg_apk_index_shared(apk);
+    if (!index) return false;
+    char *entry_name = cg_fmt("assets/%s", name);
+    int verdict = apk_builtin_verdict(table, index, entry_name, hash);
+    if (verdict == 0) {
+        free(entry_name);
+        cg_apk_index_release(index);
+        return false;
+    }
+    cg_reader *reader = cg_apk_index_entry(index, entry_name);
+    free(entry_name);
     bool copied = false;
     if (reader) {
         cg_error ignored = CG_ERROR_INIT;
         char *written = NULL;
-        copied = cg_fsutil_write_verified(reader, target, hash, &written, &ignored) && written;
-        cg_err_clear(&ignored);
+        /* When table hash + uncompressed size matched we copy without re-hashing the APK entry;
+         * wait: cg_fsutil_write_verified with expected==NULL writes atomically and computes hash,
+         * so reuse write_verified(reader, target, NULL, &written, &ignored) -> single pass! */
+        if (verdict == 1) {
+            copied = cg_fsutil_write_verified(reader, target, NULL, &written, &ignored) && written;
+        } else {
+            copied = cg_fsutil_write_verified(reader, target, hash, &written, &ignored) && written;
+        }
         free(written);
+        cg_err_clear(&ignored);
         cg_reader_free(reader);
     }
     cg_apk_index_release(index);
@@ -306,20 +544,34 @@ static cg_reader *cbc_reader_new(int fd, const cg_session_key *key) {
 
 /* ---------------------------------------------------------------- hashes and cache */
 
-/* Engine::manifest_hash: NULL (Rust None) when absent or undecryptable. */
-static char *manifest_hash(const char *public_key, const cj *entry, const char *session_key) {
+/* Engine::manifest_hash: NULL (Rust None) when absent or undecryptable.
+ * When publicKey is set, decrypts V4 checksum into both plain and ciphertext SHA-256 hex. */
+static bool manifest_bundle_hash(const char *public_key, const cj *entry, const char *session_key,
+                                 cg_bundle_checksum *out) {
+    out->plain = NULL;
+    out->ciphertext = NULL;
     const cj *value = entry_value(entry, "file_hash");
-    if (!value || value->v.s.len == 0) return NULL;
-    char *hash = hash_text(value);
-    if (!*public_key) return hash;
-    char *decrypted = NULL;
+    if (!value || value->v.s.len == 0) return false;
+    char *raw = hash_text(value);
+    if (!*public_key) {
+        out->plain = raw;
+        return true;
+    }
+    bool ok = false;
     if (cg_crypto_is_valid_session_key(session_key)) {
         cg_error ignored = CG_ERROR_INIT;
-        decrypted = cg_crypto_decrypt_checksum(hash, public_key, &ignored);
+        ok = cg_crypto_decrypt_bundle_checksum(raw, public_key, out, &ignored);
         cg_err_clear(&ignored);
     }
-    free(hash);
-    return decrypted;
+    free(raw);
+    return ok;
+}
+
+static char *manifest_hash(const char *public_key, const cj *entry, const char *session_key) {
+    cg_bundle_checksum parsed = {0};
+    if (!manifest_bundle_hash(public_key, entry, session_key, &parsed)) return NULL;
+    free(parsed.ciphertext);
+    return parsed.plain;
 }
 
 /* Engine::cache_paths: (current, legacy) delta-cache files of a hash, NULL when none. */
@@ -350,6 +602,8 @@ static bool reusable(const char *path, const char *hash) {
 cj *cg_manifest_missing_bundle_files(cg_engine *engine, const cj *manifest, const char *session_key) {
     cg_engine_config *config = cg_engine_config_snapshot(engine);
     char *assets = apk_assets(engine);
+    builtin_hash_table *disk_table = disk_builtin_table(config->builtin_dir);
+    builtin_hash_table *apk_table = assets ? apk_builtin_table(assets) : NULL;
     cj *missing = cj_arr();
     size_t total = cj_is_arr(manifest) ? cj_len(manifest) : 0;
     for (size_t i = 0; i < total; i++) {
@@ -359,11 +613,12 @@ cj *cg_manifest_missing_bundle_files(cg_engine *engine, const cj *manifest, cons
         bool is_missing = true;
         if (hash && file_name && file_name->v.s.len > 0) {
             char *path = resolve_target(config->builtin_dir, file_name);
-            if (path && *config->builtin_dir && cg_fsutil_file_matches_hash(path, hash)) is_missing = false;
+            if (path && *config->builtin_dir && disk_builtin_matches(disk_table, config->builtin_dir, path, hash))
+                is_missing = false;
             free(path);
             if (is_missing && assets) {
                 char *asset = builtin_asset(file_name);
-                if (asset && apk_matches(assets, asset, hash)) is_missing = false;
+                if (asset && apk_matches(assets, apk_table, asset, hash)) is_missing = false;
                 free(asset);
             }
             if (is_missing) {
@@ -378,6 +633,8 @@ cj *cg_manifest_missing_bundle_files(cg_engine *engine, const cj *manifest, cons
         if (is_missing) cj_push(missing, cj_clone(entry));
     }
     size_t missing_count = cj_len(missing);
+    builtin_table_release(disk_table);
+    builtin_table_release(apk_table);
     free(assets);
     cg_config_release(config);
     return cj_objv("missing", missing, "total", cj_u64(total), "missingCount", cj_u64(missing_count),
@@ -386,9 +643,59 @@ cj *cg_manifest_missing_bundle_files(cg_engine *engine, const cj *manifest, cons
 
 /* ---------------------------------------------------------------- download_manifest */
 
+static void emit_manifest_failure_summary(cg_engine *engine, const char *version, const char *attempt_id,
+                                          int64_t started_ms, size_t completed, size_t total, size_t failed,
+                                          int64_t last_percent, const char *first_file, const char *stage,
+                                          const char *error_type, const char *error_code, int http_status) {
+    int64_t elapsed_ms = cg_mono_ms() - started_ms;
+    if (elapsed_ms < 0) elapsed_ms = 0;
+    cj *meta = cj_objv("attempt_id", cj_str(attempt_id ? attempt_id : ""), "files_completed",
+                       cj_str_own(cg_fmt("%zu", completed)), "files_total", cj_str_own(cg_fmt("%zu", total)),
+                       "files_failed", cj_str_own(cg_fmt("%zu", failed)), "error_type",
+                       cj_str(error_type ? error_type : "unknown"), "error_code",
+                       cj_str(error_code ? error_code : "unknown"), "elapsed_ms",
+                       cj_str_own(cg_fmt("%lld", (long long)elapsed_ms)), "failure_stage",
+                       cj_str(stage ? stage : "prepare_or_schedule"), "last_percent",
+                       cj_str_own(cg_fmt("%lld", (long long)(last_percent < 0 ? 0 : last_percent))), NULL);
+    if (first_file && *first_file) cj_set(meta, "first_file", cj_str(first_file));
+    if (http_status > 0) cj_set(meta, "http_status", cj_str_own(cg_fmt("%d", http_status)));
+    cg_stats_send_stats(engine, "download_manifest_file_fail", version, NULL, meta);
+    cj_free(meta);
+}
+
+static bool require_manifest_https(cg_engine *engine, const cg_download_request *request, const cj *manifest,
+                                   const char **first_file_out, cg_error *err) {
+    if (!CG_CONFIG_FLAG(engine, https_only)) return true;
+    if (request->url && *request->url && !cg_policy_is_https_url(request->url)) {
+        char *message = cg_policy_https_only_message(request->url);
+        cg_host_log(&engine->host, CG_ERROR, message);
+        return cg_err_set_own(err, "https_only", message);
+    }
+    size_t n = cj_is_arr(manifest) ? cj_len(manifest) : 0;
+    for (size_t i = 0; i < n; i++) {
+        const cj *entry = cj_at(manifest, i);
+        const cj *url_val = entry_value(entry, "download_url");
+        if (!url_val || url_val->v.s.len == 0) continue;
+        char *url = url_text(url_val);
+        bool ok = cg_policy_is_https_url(url);
+        if (!ok) {
+            const cj *fn = entry_value(entry, "file_name");
+            if (first_file_out && fn && fn->v.s.len > 0) *first_file_out = cj_as_str(fn);
+            char *message = cg_policy_https_only_message(url);
+            cg_host_log(&engine->host, CG_ERROR, message);
+            free(url);
+            return cg_err_set_own(err, "https_only", message);
+        }
+        free(url);
+    }
+    return true;
+}
+
 bool cg_manifest_download_manifest(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
                                    cg_error *err) {
     if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
+    if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) return false;
+    if (!require_manifest_https(engine, request, request->manifest, NULL, err)) return false;
     char *blocked = cg_host_before_download(&engine->host);
     if (blocked) return cg_err_set_own(err, "download_blocked", blocked);
     cg_bundle_info existing;
@@ -518,19 +825,22 @@ static bool plan_tasks(cg_engine *engine, const cg_download_request *request, co
             free(file_name);
             continue;
         }
-        char *hash = manifest_hash(config->public_key, entry, request->session_key);
-        if (!hash) {
+        cg_bundle_checksum parsed = {0};
+        if (!manifest_bundle_hash(config->public_key, entry, request->session_key, &parsed)) {
             cg_error_log(&engine->host, "Checksum decryption failed for %s", file_name);
             first_fail(&first, "decrypt_fail", cg_fmt("Cannot decrypt file_hash for %s", file_name));
             free(file_name);
             continue;
         }
+        char *hash = parsed.plain;
+        char *ciphertext_hash = parsed.ciphertext;
         char *target = resolve_target(destination, file_name_value);
         if (!target) {
             cg_error_log(&engine->host, "Invalid manifest file path: %s", file_name);
             manifest_path_fail(engine, request->version, file_name);
             first_fail(&first, "invalid_manifest", cg_fmt("Invalid manifest file path: %s", file_name));
             free(hash);
+            free(ciphertext_hash);
             free(file_name);
             continue;
         }
@@ -539,6 +849,7 @@ static bool plan_tasks(cg_engine *engine, const cg_download_request *request, co
             manifest_path_fail(engine, request->version, file_name);
             first_fail(&first, "invalid_manifest", cg_fmt("Duplicate manifest target path for %s", file_name));
             free(hash);
+            free(ciphertext_hash);
             free(target);
             free(file_name);
             continue;
@@ -548,6 +859,7 @@ static bool plan_tasks(cg_engine *engine, const cg_download_request *request, co
         t->file_name = file_name;
         t->download_url = url_text(entry_value(entry, "download_url"));
         t->hash = hash;
+        t->ciphertext_hash = ciphertext_hash;
         t->brotli = cg_ends_with(file_name, ".br");
         t->target = target;
         t->builtin = *builtin ? resolve_target(builtin, file_name_value) : NULL;
@@ -633,7 +945,10 @@ typedef struct {
     cg_engine *engine;
     const cg_download_request *request;
     lazy_session *session;
+    const char *builtin_dir;
+    builtin_hash_table *disk_table;
     const char *assets; /* APK path, NULL = None */
+    builtin_hash_table *apk_table;
     const cg_cancel *cancel;
     const char *id;
     task *tasks;
@@ -642,10 +957,28 @@ typedef struct {
     size_t next;
     cg_mutex queue_lock;
     atomic_size_t completed;
+    atomic_size_t failed_files;
     atomic_bool failed;
     cg_mutex error_lock;
     cg_error first_error;
+    char *first_file;
+    char *failure_stage;
+    int http_status;
 } pool;
+
+static void record_pool_failure(pool *p, const task *t, const char *stage, int http_status, cg_error *error) {
+    atomic_fetch_add(&p->failed_files, 1);
+    atomic_store(&p->failed, true);
+    cg_lock(&p->error_lock);
+    if (!p->first_error.code) {
+        cg_err_move(&p->first_error, error);
+        cg_replace(&p->first_file, t ? cg_strdup(t->file_name) : NULL);
+        cg_replace(&p->failure_stage, cg_strdup(stage ? stage : "download"));
+        p->http_status = http_status;
+    }
+    cg_unlock(&p->error_lock);
+    cg_err_clear(error);
+}
 
 static void file_stat(cg_engine *engine, const char *action, const char *version, const char *file_name) {
     char *name = cg_fmt("%s:%s", version, file_name);
@@ -679,6 +1012,34 @@ static bool cached_copy(const char *cached, const char *hash, const char *target
  * *err (the function returned). */
 static int write_target(pool *p, const task *t, const char *partial, const char *partial_dir, char *streamed_hash,
                         cg_error *io, cg_error *err) {
+    /* V4: verify SHA-256 of the encrypted partial BEFORE touching AES-CBC. */
+    if (t->ciphertext_hash) {
+        char *cipher_hash = streamed_hash;
+        streamed_hash = NULL;
+        if (!cipher_hash) {
+            cipher_hash = cg_checksum_sha256_file(partial, io);
+            if (!cipher_hash) return -1;
+        }
+        cg_ciphertext_verdict verdict = cg_crypto_verify_ciphertext_digest(cipher_hash, t->ciphertext_hash);
+        free(cipher_hash);
+        if (verdict != CG_CIPHERTEXT_OK) {
+            unlink(partial);
+            size_t target_len = 0;
+            const char *target_name = cg_paths_manifest_target_name(t->file_name, &target_len);
+            char *stat_target = cg_fmt("%s:%.*s", p->request->version, (int)target_len, target_name);
+            cg_stats_send_stats(p->engine, "download_manifest_checksum_fail", stat_target, NULL, NULL);
+            free(stat_target);
+            if (verdict == CG_CIPHERTEXT_MISSING) {
+                cg_err_set(err, "checksum_fail",
+                           "Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current "
+                           "Capgo CLI.");
+            } else {
+                cg_err_set(err, "checksum_fail",
+                           "Checksum verification failed: encrypted bytes do not match the signed checksum");
+            }
+            return -2;
+        }
+    }
     const cg_session_key *session = NULL;
     const char *session_error = NULL;
     if (!lazy_session_get(p->session, &session, &session_error)) {
@@ -878,10 +1239,11 @@ done:
 }
 
 static bool download_manifest_file(pool *p, const task *t, cg_error *err) {
-    for (int attempt = 1; ; attempt++) {
+    for (int attempt = 1;; attempt++) {
         if (download_manifest_file_once(p, t, err)) return true;
-        if (attempt >= p->attempts || !cg_download_is_retryable_download_error(err) ||
-            cg_ends_with(cg_or_empty(err->message), "Unexpected response code: 429")) return false;
+        /* Fast bounded inline retries (max 3 total attempts, 250/500 ms backoff) for both
+         * foreground and scheduled transfers: only transient transport errors, 408, or 5xx. */
+        if (attempt >= p->attempts || !cg_download_is_fast_inline_retryable(err)) return false;
         cg_err_clear(err);
         for (int tick = 0; tick < 5 * attempt; tick++) {
             if (cg_cancel_is_cancelled(p->cancel))
@@ -903,15 +1265,16 @@ static bool process_manifest_file(pool *p, const task *t, cg_error *err) {
             return false;
         }
     }
-    /* 1. Builtin bundle on disk. */
-    if (t->builtin && cg_fsutil_file_matches_hash(t->builtin, t->hash)) {
+    /* 1. Builtin bundle on disk (uses ota-builtin-hashes.json when present). */
+    if (t->builtin && disk_builtin_matches(p->disk_table, p->builtin_dir, t->builtin, t->hash)) {
         cg_error ignored = CG_ERROR_INIT;
         bool copied = cg_fsutil_copy_atomically(t->builtin, t->target, &ignored);
         cg_err_clear(&ignored);
         if (copied) return true;
     }
-    /* 2. Builtin APK assets (Android). */
-    if (p->assets && t->asset && apk_copy_if_matches(p->assets, t->asset, t->hash, t->target)) return true;
+    /* 2. Builtin APK assets (Android, uses ota-builtin-hashes.json + uncompressed size). */
+    if (p->assets && t->asset && apk_copy_if_matches(p->assets, p->apk_table, t->asset, t->hash, t->target))
+        return true;
     /* 3. Delta cache (hash-named files were verified when written). */
     if (t->cache && cached_copy(t->cache, t->hash, t->target)) return true;
     if (t->legacy_cache && cached_copy(t->legacy_cache, t->hash, t->target)) return true;
@@ -935,46 +1298,91 @@ static void worker_main(void *arg) {
         } else {
             cg_error_log(&p->engine->host, "Manifest file download failed: %s (%s)", t->file_name,
                          cg_or_empty(error.message));
-            atomic_store(&p->failed, true);
-            cg_lock(&p->error_lock);
-            if (!p->first_error.code) {
-                cg_err_move(&p->first_error, &error);
+            const char *stage = "download";
+            int http_status = 0;
+            if (cg_err_is(&error, "checksum_fail")) stage = "checksum";
+            else if (cg_err_is(&error, "decrypt_fail")) stage = "decrypt";
+            else if (cg_err_is(&error, "brotli_fail")) stage = "brotli";
+            else if (cg_err_is(&error, "io_error")) stage = "write";
+            const char *msg = cg_or_empty(error.message);
+            const char *code_tag = strstr(msg, "Unexpected response code: ");
+            if (code_tag) {
+                char *digits = cg_trim(code_tag + strlen("Unexpected response code: "));
+                int64_t parsed = 0;
+                if (cg_parse_i64(digits, &parsed) && parsed > 0) http_status = (int)parsed;
+                free(digits);
             }
-            cg_unlock(&p->error_lock);
-            cg_err_clear(&error);
+            record_pool_failure(p, t, stage, http_status, &error);
             return;
         }
     }
 }
 
 bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_request *request, const cj *manifest,
-                                         const cg_bundle_info *record, const cg_cancel *cancel, bool resumable, cg_bundle_info *out,
-                                         cg_error *err) {
+                                         const cg_bundle_info *record, const cg_cancel *cancel, bool resumable,
+                                         cg_bundle_info *out, cg_error *err) {
+    (void)resumable;
     const char *id = record->id;
+    int64_t started_ms = cg_mono_ms();
     size_t entries = cj_is_arr(manifest) ? cj_len(manifest) : 0;
+    if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) {
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
+                                      "prepare_or_schedule", err->code, err->code, 0);
+        return false;
+    }
+    if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) {
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
+                                      "prepare_or_schedule", err->code, err->code, 0);
+        return false;
+    }
+    const char *bad_file = NULL;
+    if (!require_manifest_https(engine, request, manifest, &bad_file, err)) {
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, bad_file ? 1 : 0, 0,
+                                      bad_file, "prepare_or_schedule", err->code, err->code, 0);
+        return false;
+    }
     uint64_t needed = (uint64_t)entries * PER_FILE_ESTIMATE;
     if (!cg_download_check_disk_space(engine, needed > MIN_FREE_BYTES ? needed : MIN_FREE_BYTES, request->version,
-                                      err))
+                                      err)) {
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
+                                      "prepare_or_schedule", err->code, err->code, 0);
         return false;
+    }
     char *destination = cg_store_bundle_directory(engine, id, err);
-    if (!destination) return false;
+    if (!destination) {
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
+                                      "prepare_or_schedule", err->code, err->code, 0);
+        return false;
+    }
     cg_error io = CG_ERROR_INIT;
     if (!cg_fsutil_create_dir_all_err(destination, &io)) {
         cg_err_set(err, "io_error", "Failed to create destination directory: %s", cg_or_empty(io.message));
         cg_err_clear(&io);
         free(destination);
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
+                                      "prepare_or_schedule", "io_error", "io_error", 0);
         return false;
     }
     char *cache = CG_CONFIG_DUP(engine, cache_dir);
     if (*cache) cg_fsutil_create_dir_all(cache);
     free(cache);
-    cg_stats_send_stats(engine, "download_manifest_start", request->version, NULL, NULL);
+    cj *start_meta = cj_objv("attempt_id", cj_str(id), NULL);
+    cg_stats_send_stats(engine, "download_manifest_start", request->version, NULL, start_meta);
+    cj_free(start_meta);
     task *tasks = NULL;
     size_t total = 0;
     bool planned = plan_tasks(engine, request, manifest, destination, &tasks, &total, err);
     free(destination);
-    if (!planned) return false;
+    if (!planned) {
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 1, 0, NULL,
+                                      "prepare_or_schedule", err->code, err->code, 0);
+        return false;
+    }
     char *public_key = CG_CONFIG_DUP(engine, public_key);
+    char *builtin_dir = CG_CONFIG_DUP(engine, builtin_dir);
+    builtin_hash_table *disk_table = disk_builtin_table(builtin_dir);
+    char *assets = apk_assets(engine);
+    builtin_hash_table *apk_table = assets ? apk_builtin_table(assets) : NULL;
     lazy_session session = {.public_key = public_key, .session_key = request->session_key};
     cg_mutex_init(&session.lock);
     int64_t limit = cg_policy_manifest_max_concurrent_files(cg_cpu_count());
@@ -983,14 +1391,19 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
     pool p = {.engine = engine,
               .request = request,
               .session = &session,
+              .builtin_dir = builtin_dir,
+              .disk_table = disk_table,
+              .assets = assets,
+              .apk_table = apk_table,
               .cancel = cancel,
               .id = id,
               .tasks = tasks,
-              .total = total, .attempts = resumable ? 1 : 3};
-    p.assets = apk_assets(engine);
+              .total = total,
+              .attempts = 3};
     cg_mutex_init(&p.queue_lock);
     cg_mutex_init(&p.error_lock);
     atomic_init(&p.completed, 0);
+    atomic_init(&p.failed_files, 0);
     atomic_init(&p.failed, false);
     /* std::thread::scope: every worker is joined before returning. */
     pthread_t *threads = cg_calloc(workers, sizeof(pthread_t));
@@ -1003,19 +1416,32 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
     worker_main(&p);
     for (size_t i = 0; i < started; i++) cg_join(threads[i]);
     free(threads);
+    size_t completed = atomic_load(&p.completed);
+    size_t failed_count = atomic_load(&p.failed_files);
     cg_mutex_destroy(&p.queue_lock);
     cg_mutex_destroy(&p.error_lock);
     cg_mutex_destroy(&session.lock);
     free(session.error);
+    builtin_table_release(disk_table);
+    builtin_table_release(apk_table);
+    free(builtin_dir);
     free(public_key);
-    free((char *)p.assets);
+    free(assets);
     for (size_t i = 0; i < total; i++) task_clear(&tasks[i]);
     free(tasks);
     if (cg_cancel_is_cancelled(cancel)) {
+        free(p.first_file);
+        free(p.failure_stage);
         cg_err_clear(&p.first_error);
         return cg_err_set(err, "download_stopped", "Download cancelled");
     }
     if (p.first_error.code) {
+        int64_t last_percent = completed == 0 || total == 0 ? 0 : 10 + (int64_t)(completed * 60 / total);
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, completed, total, failed_count,
+                                      last_percent, p.first_file, p.failure_stage, p.first_error.code,
+                                      p.first_error.code, p.http_status);
+        free(p.first_file);
+        free(p.failure_stage);
         if (err) {
             cg_err_move(err, &p.first_error);
         } else {
@@ -1023,7 +1449,11 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
         }
         return false;
     }
-    cg_stats_send_stats(engine, "download_manifest_complete", request->version, NULL, NULL);
+    free(p.first_file);
+    free(p.failure_stage);
+    cj *complete_meta = cj_objv("attempt_id", cj_str(id), NULL);
+    cg_stats_send_stats(engine, "download_manifest_complete", request->version, NULL, complete_meta);
+    cj_free(complete_meta);
     cg_download_progress(engine, id, 71);
     cg_download_progress(engine, id, 91);
     cg_download_finish_install(engine, record, "", request, out);

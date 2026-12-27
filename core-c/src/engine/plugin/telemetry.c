@@ -559,7 +559,9 @@ void cg_telemetry_notify_download(cg_engine *engine, const char *id, int64_t per
     cj_free(payload);
     if (percent >= 100) {
         cg_plugin_emit_bundle_event(engine, "downloadComplete", &bundle);
-        cg_stats_send_stats(engine, "download_complete", cg_bundle_info_version_name(&bundle), NULL, NULL);
+        cj *meta = cj_objv("attempt_id", cj_str(id), NULL);
+        cg_stats_send_stats(engine, "download_complete", cg_bundle_info_version_name(&bundle), NULL, meta);
+        cj_free(meta);
         cg_plugin_state_remove_stat_percent(cg_plugin_lock_state(engine), id);
         cg_plugin_unlock_state(engine);
         cg_bundle_info_clear(&bundle);
@@ -577,7 +579,9 @@ void cg_telemetry_notify_download(cg_engine *engine, const char *id, int64_t per
     cg_plugin_unlock_state(engine);
     if (should_send) {
         char *action = cg_fmt("download_%lld", (long long)bucket);
-        cg_stats_send_stats(engine, action, cg_bundle_info_version_name(&bundle), NULL, NULL);
+        cj *meta = cj_objv("attempt_id", cj_str(id), NULL);
+        cg_stats_send_stats(engine, action, cg_bundle_info_version_name(&bundle), NULL, meta);
+        cj_free(meta);
         free(action);
     }
     cg_bundle_info_clear(&bundle);

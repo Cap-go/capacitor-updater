@@ -61,6 +61,10 @@ struct cg_engine {
     cg_stats_state stats;
     /* Serializes cg_store_delete_bundle (Rust `delete_lock`). */
     cg_mutex delete_lock;
+    /* Serializes version-floor rejection latching and incomplete-retry accounting. */
+    cg_mutex floor_lock;
+    char *last_version_floor_rejection;
+    cg_mutex retry_lock;
     /* In-flight downloads per version (download.h; the same version can download twice at
      * once, e.g. `download()` overlapping the update cycle). */
     cg_download_map downloads;

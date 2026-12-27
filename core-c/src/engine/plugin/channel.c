@@ -241,6 +241,7 @@ static bool clear_persisted_default_channel(cg_engine *engine) {
         return false;
     }
     cg_plugin_kv_write(engine, CG_KEY_DEFAULT_CHANNEL, NULL);
+    cg_plugin_kv_write(engine, CG_KEY_DEFAULT_CHANNEL_FROM_SET_CHANNEL, NULL);
     cg_plugin_kv_write(engine, CG_KEY_PREVIEW_PREVIOUS_DEFAULT_CHANNEL, NULL);
     cg_plugin_kv_write(engine, CG_KEY_PREVIEW_PREVIOUS_DEFAULT_CHANNEL_WAS_SET, NULL);
     return true;
@@ -538,7 +539,10 @@ cj *cg_channel_method_unset_channel(cg_engine *engine, const cj *args, cg_reject
 }
 
 cj *cg_channel_method_get_channel(cg_engine *engine, cg_rejection *rejection) {
-    cj *result = cg_backend_get_channel(engine, CG_KEY_DEFAULT_CHANNEL);
+    cg_plugin_config config;
+    cg_plugin_plugin_config(engine, &config);
+    cj *result = cg_backend_get_channel(engine, CG_KEY_DEFAULT_CHANNEL, config.default_channel);
+    cg_plugin_config_clear(&config);
     if (cj_has(result, "error")) {
         channel_error(result, "GETCHANNEL_FAILED", rejection);
         cj_free(result);

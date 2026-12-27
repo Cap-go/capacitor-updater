@@ -51,7 +51,29 @@ bool cg_policy_should_reset_for_foreign_bundle(const char *bundle_path, bool is_
 bool cg_policy_should_clear_persisted_default_channel(bool persist_default_channel_on_reinstall,
                                                       bool reset_when_update, bool native_build_version_changed,
                                                       bool restored_reinstall);
-/* HTTP + decode share one pool: 8x cores, at least 32, at most 64 (overflow-safe). */
+/* HTTP + decode share one pool: 8x cores, at least 8, at most 32 (overflow-safe). */
 int64_t cg_policy_manifest_max_concurrent_files(int64_t processor_count);
+
+/* httpsOnly policy helpers (default true in v9). */
+bool cg_policy_is_https_url(const char *url);
+bool cg_policy_https_only_allowed(const char *url, bool https_only);
+/* malloc'd: "httpsOnly is enabled and <url> is not https". */
+char *cg_policy_https_only_message(const char *url);
+
+typedef enum {
+    CG_VERSION_BELOW = -1,
+    CG_VERSION_SAME = 0,
+    CG_VERSION_ABOVE = 1,
+    CG_VERSION_UNPARSEABLE = 2,
+} cg_version_order;
+
+/* Exact numeric-core version comparator matching origin/main (iOS CapgoSemanticVersion and
+ * Android CapgoUpdater.parseCoreVersionComponents): drops `+build`, strips all Unicode
+ * White_Space, requires leading ASCII digit, cuts `-prerelease`, compares the leading ASCII
+ * digits of the first 3 dot-separated parts as arbitrary-precision integers (missing -> 0,
+ * 4th+ ignored). */
+cg_version_order cg_policy_compare_numeric_core(const char *bundle_version, const char *native_version);
+bool cg_policy_builtin_minimum_blocks(const char *bundle_version, const char *native_version, bool builtin_minimum,
+                                      cg_version_order *order_out);
 
 #endif

@@ -13,7 +13,9 @@
  * common name fallback). Mbed TLS verifies the handshake signatures with the leaf key; the
  * chain is judged right after the handshake, before any application byte is written, and
  * every failure (rejection, no verifier, name mismatch, oversized chain) closes the
- * connection. No session resumption: every connection is verified.
+ * connection. Per-cg_http TLS 1.2 / 1.3 (PSK+ECDHE ephemeral) session resumption is
+ * supported only after the host verifier accepts the initial chain, and never when no
+ * host certificate verifier is registered.
  */
 
 #include <arpa/inet.h>
@@ -32,14 +34,34 @@
 #include "net_internal.h"
 #include "psa/crypto.h"
 #include "rt/str.h"
+#include "rt/sync.h"
 
 /* Ciphertext read-ahead: whole records (and several of them) per recv. */
 #define TLS_SOCKET_BUFFER (64 * 1024)
 /* Longest server certificate chain passed to the host verifier (Rust MAX_CERTIFICATE_CHAIN). */
 #define MAX_CERTIFICATE_CHAIN 32
+/* Per-cg_http serialized TLS session cache limits. */
+#define TLS_CACHE_MAX_ENTRIES 16
+#define TLS_CACHE_TTL_MS (300ll * 1000ll)
+#define TLS_SESSION_MAX_BYTES (16u * 1024u)
 /* BIO failure codes; the socket error itself is kept in net_tls.io. */
 #define BIO_RECV_FAILED (-0x004C)
 #define BIO_SEND_FAILED (-0x004E)
+
+typedef struct {
+    char *key;
+    uint8_t *data;
+    size_t len;
+    int64_t expires_ms;
+    int64_t last_used_ms;
+} tls_cache_entry;
+
+struct net_tls_cache {
+    cg_mutex lock;
+    tls_cache_entry entries[TLS_CACHE_MAX_ENTRIES];
+    size_t count;
+    size_t resumed_hits;
+};
 
 struct net_tls {
     int fd;
@@ -47,7 +69,144 @@ struct net_tls {
     uint8_t *sbuf;
     size_t spos, slen;
     net_io_error io; /* socket error seen by the BIO */
+    net_tls_cache *cache;
+    char *cache_key;
+    bool verified_by_host;
 };
+
+net_tls_cache *net_tls_cache_new(void) {
+    net_tls_cache *cache = cg_calloc(1, sizeof *cache);
+    cg_mutex_init(&cache->lock);
+    return cache;
+}
+
+static void cache_entry_clear(tls_cache_entry *entry) {
+    free(entry->key);
+    free(entry->data);
+    memset(entry, 0, sizeof *entry);
+}
+
+void net_tls_cache_clear(net_tls_cache *cache) {
+    if (!cache) return;
+    cg_lock(&cache->lock);
+    for (size_t i = 0; i < cache->count; i++) cache_entry_clear(&cache->entries[i]);
+    cache->count = 0;
+    cg_unlock(&cache->lock);
+}
+
+void net_tls_cache_free(net_tls_cache *cache) {
+    if (!cache) return;
+    net_tls_cache_clear(cache);
+    cg_mutex_destroy(&cache->lock);
+    free(cache);
+}
+
+size_t net_tls_cache_resumed_count(net_tls_cache *cache) {
+    if (!cache) return 0;
+    cg_lock(&cache->lock);
+    size_t hits = cache->resumed_hits;
+    cg_unlock(&cache->lock);
+    return hits;
+}
+
+size_t net_tls_cache_entry_count(net_tls_cache *cache) {
+    if (!cache) return 0;
+    cg_lock(&cache->lock);
+    size_t count = cache->count;
+    cg_unlock(&cache->lock);
+    return count;
+}
+
+static void cache_prune_expired(net_tls_cache *cache, int64_t now) {
+    size_t kept = 0;
+    for (size_t i = 0; i < cache->count; i++) {
+        if (now >= cache->entries[i].expires_ms) {
+            cache_entry_clear(&cache->entries[i]);
+        } else {
+            if (kept != i) cache->entries[kept] = cache->entries[i];
+            kept++;
+        }
+    }
+    if (kept < cache->count) memset(&cache->entries[kept], 0, (cache->count - kept) * sizeof(cache->entries[0]));
+    cache->count = kept;
+}
+
+static uint8_t *cache_load(net_tls_cache *cache, const char *key, size_t *len_out) {
+    if (!cache || !key) return NULL;
+    int64_t now = cg_mono_ms();
+    uint8_t *copy = NULL;
+    cg_lock(&cache->lock);
+    cache_prune_expired(cache, now);
+    for (size_t i = 0; i < cache->count; i++) {
+        if (strcmp(cache->entries[i].key, key) == 0) {
+            cache->entries[i].last_used_ms = now;
+            copy = cg_malloc(cache->entries[i].len);
+            memcpy(copy, cache->entries[i].data, cache->entries[i].len);
+            *len_out = cache->entries[i].len;
+            break;
+        }
+    }
+    cg_unlock(&cache->lock);
+    return copy;
+}
+
+static void cache_store(net_tls_cache *cache, const char *key, const uint8_t *data, size_t len) {
+    if (!cache || !key || !data || len == 0 || len > TLS_SESSION_MAX_BYTES) return;
+    int64_t now = cg_mono_ms();
+    cg_lock(&cache->lock);
+    cache_prune_expired(cache, now);
+    size_t slot = cache->count;
+    for (size_t i = 0; i < cache->count; i++) {
+        if (strcmp(cache->entries[i].key, key) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == TLS_CACHE_MAX_ENTRIES) {
+        size_t lru = 0;
+        for (size_t i = 1; i < cache->count; i++) {
+            if (cache->entries[i].last_used_ms < cache->entries[lru].last_used_ms) lru = i;
+        }
+        slot = lru;
+        cache_entry_clear(&cache->entries[slot]);
+    } else if (slot == cache->count) {
+        cache->count++;
+    } else {
+        cache_entry_clear(&cache->entries[slot]);
+    }
+    cache->entries[slot].key = cg_strdup(key);
+    cache->entries[slot].data = cg_malloc(len);
+    memcpy(cache->entries[slot].data, data, len);
+    cache->entries[slot].len = len;
+    cache->entries[slot].expires_ms = now + TLS_CACHE_TTL_MS;
+    cache->entries[slot].last_used_ms = now;
+    cg_unlock(&cache->lock);
+}
+
+static void cache_record_hit(net_tls_cache *cache) {
+    if (!cache) return;
+    cg_lock(&cache->lock);
+    cache->resumed_hits++;
+    cg_unlock(&cache->lock);
+}
+
+static void tls_save_session(net_tls *tls) {
+    if (!tls->verified_by_host || !tls->cache || !tls->cache_key) return;
+    mbedtls_ssl_session session;
+    mbedtls_ssl_session_init(&session);
+    if (mbedtls_ssl_get_session(&tls->ssl, &session) == 0) {
+        size_t needed = 0;
+        int ret = mbedtls_ssl_session_save(&session, NULL, 0, &needed);
+        if ((ret == MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL || ret == 0) && needed > 0 && needed <= TLS_SESSION_MAX_BYTES) {
+            uint8_t *buf = cg_malloc(needed);
+            size_t written = 0;
+            if (mbedtls_ssl_session_save(&session, buf, needed, &written) == 0 && written > 0)
+                cache_store(tls->cache, tls->cache_key, buf, written);
+            free(buf);
+        }
+    }
+    mbedtls_ssl_session_free(&session);
+}
 
 /* ---- shared configuration (read-only after initialization, shared by all connections) */
 
@@ -89,6 +248,10 @@ static void tls_init(void) {
     mbedtls_ssl_conf_max_tls_version(&tls_conf, MBEDTLS_SSL_VERSION_TLS1_3);
     mbedtls_ssl_conf_ciphersuites(&tls_conf, tls_suites);
     mbedtls_ssl_conf_groups(&tls_conf, tls_groups);
+    mbedtls_ssl_conf_session_tickets(&tls_conf, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+    mbedtls_ssl_conf_tls13_enable_signal_new_session_tickets(&tls_conf,
+                                                             MBEDTLS_SSL_TLS1_3_SIGNAL_NEW_SESSION_TICKETS_ENABLED);
+    mbedtls_ssl_conf_tls13_key_exchange_modes(&tls_conf, MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_EPHEMERAL_ALL);
     tls_ready = true;
 }
 
@@ -434,7 +597,8 @@ static bool verify_peer(net_tls *tls, const cg_host *host, const char *name, boo
 
 /* ---- connections */
 
-net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, net_io_error *err) {
+net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, uint16_t port, net_tls_cache *cache,
+                         net_io_error *err) {
     pthread_once(&tls_once, tls_init);
     /* ureq passes the URL host; IPv6 literals lose their brackets. */
     const char *start = server_name;
@@ -461,6 +625,10 @@ net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, n
         free(name);
         return NULL;
     }
+    bool can_resume = cache != NULL && host != NULL && host->cb.verify_server_certificate != NULL;
+    char *lower_name = cg_lower(verified_name);
+    char *cache_key = can_resume ? cg_fmt("%s:%u", lower_name, (unsigned)port) : NULL;
+    free(lower_name);
     net_tls *tls = cg_calloc(1, sizeof *tls);
     tls->fd = fd;
     tls->sbuf = cg_malloc(TLS_SOCKET_BUFFER);
@@ -483,23 +651,68 @@ net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, n
         mbedtls_strerror(ret, detail, sizeof detail);
         net_io_set(err, NET_IO_OTHER, "%s", detail);
         net_tls_free(tls);
+        free(cache_key);
         free(name);
         return NULL;
     }
+    bool tried_resume = false;
+    if (can_resume) {
+        size_t saved_len = 0;
+        uint8_t *saved = cache_load(cache, cache_key, &saved_len);
+        if (saved) {
+            mbedtls_ssl_session session;
+            mbedtls_ssl_session_init(&session);
+            if (mbedtls_ssl_session_load(&session, saved, saved_len) == 0 &&
+                mbedtls_ssl_set_session(&tls->ssl, &session) == 0) {
+                tried_resume = true;
+            }
+            mbedtls_ssl_session_free(&session);
+            free(saved);
+        }
+    }
     mbedtls_ssl_set_bio(&tls->ssl, tls, bio_send, bio_recv, NULL);
-    do {
-        ret = mbedtls_ssl_handshake(&tls->ssl);
-    } while (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE);
+    /* Step through the handshake so we observe MBEDTLS_SSL_SERVER_CERTIFICATE directly
+     * using public mbedtls/ssl.h states only. With certificate-only initial suites and pure
+     * PSK disabled, skipping ServerCertificate proves the server resumed a session that
+     * previously passed verify_peer(). */
+    bool saw_server_certificate = false;
+    for (;;) {
+        int state = tls->ssl.MBEDTLS_PRIVATE(state);
+        if (state == MBEDTLS_SSL_HANDSHAKE_OVER) {
+            ret = 0;
+            break;
+        }
+        if (state == MBEDTLS_SSL_SERVER_CERTIFICATE) saw_server_certificate = true;
+        ret = mbedtls_ssl_handshake_step(&tls->ssl);
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
+            ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+            continue;
+        if (ret != 0) break;
+    }
     bool ok = ret == 0;
+    bool actually_resumed = ok && tried_resume && !saw_server_certificate;
     if (!ok) tls_failure(tls, ret, true, err);
-    else ok = verify_peer(tls, host, verified_name, is_ip, ip, ip_len, err);
+    else if (!actually_resumed) ok = verify_peer(tls, host, verified_name, is_ip, ip, ip_len, err);
     free(name);
     if (!ok) {
         if (ret == 0)
             mbedtls_ssl_send_alert_message(&tls->ssl, MBEDTLS_SSL_ALERT_LEVEL_FATAL,
                                            MBEDTLS_SSL_ALERT_MSG_CERT_UNKNOWN);
+        free(cache_key);
         net_tls_free(tls);
         return NULL;
+    }
+    if (can_resume) {
+        tls->verified_by_host = true;
+        tls->cache = cache;
+        tls->cache_key = cache_key;
+        if (actually_resumed) {
+            cache_record_hit(cache);
+        } else if (mbedtls_ssl_get_version_number(&tls->ssl) == MBEDTLS_SSL_VERSION_TLS1_2) {
+            tls_save_session(tls);
+        }
+    } else {
+        free(cache_key);
     }
     return tls;
 }
@@ -509,9 +722,11 @@ long net_tls_read(net_tls *tls, uint8_t *buffer, size_t len, net_io_error *err) 
     for (;;) {
         int ret = mbedtls_ssl_read(&tls->ssl, buffer, len);
         if (ret > 0) return ret;
-        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
-            ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+        if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            tls_save_session(tls);
             continue;
+        }
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
         if (ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
         tls_failure(tls, ret == 0 ? MBEDTLS_ERR_SSL_CONN_EOF : ret, false, err);
         return -1;
@@ -526,9 +741,11 @@ bool net_tls_write_all(net_tls *tls, const uint8_t *data, size_t len, net_io_err
             len -= (size_t)ret;
             continue;
         }
-        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
-            ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET)
+        if (ret == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
+            tls_save_session(tls);
             continue;
+        }
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
         tls_failure(tls, ret, false, err);
         return false;
     }
@@ -544,6 +761,7 @@ void net_tls_free(net_tls *tls) {
     if (!tls) return;
     mbedtls_ssl_free(&tls->ssl);
     free(tls->sbuf);
+    free(tls->cache_key);
     net_io_clear(&tls->io);
     free(tls);
 }

@@ -17,6 +17,7 @@
 #include "engine/store.h"
 #include "http.h"
 #include "net_url.h"
+#include "policy.h"
 
 /* ---------------------------------------------------------------- rate limit state */
 
@@ -337,8 +338,22 @@ static char *channel_url(cg_engine *engine, const char *missing_message, cj **er
     return url;
 }
 
+#define FROM_SET_CHANNEL_KEY "CapacitorUpdater.defaultChannelFromSetChannel"
+
 static void persist_default_channel(cg_engine *engine, const char *key, const char *channel) {
     if (key && *key) cg_host_kv_set(&engine->host, key, channel);
+}
+
+static bool kv_bool_flag(cg_engine *engine, const char *key) {
+    if (!key || !*key) return false;
+    char *value = cg_host_kv_get(&engine->host, key, NULL);
+    bool flag = value && strcmp(value, "true") == 0;
+    free(value);
+    return flag;
+}
+
+static void persist_from_set_channel(cg_engine *engine, const char *persist_key, const char *value) {
+    if (persist_key && *persist_key) cg_host_kv_set(&engine->host, FROM_SET_CHANNEL_KEY, value);
 }
 
 /* `self.config_mut().default_channel = channel`. */
@@ -355,6 +370,7 @@ cj *cg_backend_unset_channel(cg_engine *engine, const char *persist_key, const c
         return error_map("disabled_by_config", "unsetChannel is disabled by configuration");
     }
     persist_default_channel(engine, persist_key, NULL);
+    persist_from_set_channel(engine, persist_key, NULL);
     set_default_channel(engine, config_default_channel);
     cg_info(&engine->host, "Persisted defaultChannel cleared, reverted to config value: %s", config_default_channel);
     return cj_objv("status", cj_str("ok"), "message", cj_str("Channel override removed"), NULL);
@@ -379,11 +395,13 @@ cj *cg_backend_set_channel(cg_engine *engine, const char *channel, const char *p
     bool unset = false;
     if (cj_as_bool(cj_get(res, "unset"), &unset) && unset) {
         persist_default_channel(engine, persist_key, NULL);
+        persist_from_set_channel(engine, persist_key, NULL);
         set_default_channel(engine, config_default_channel);
         cg_host_log(&engine->host, CG_INFO, "Public channel requested, channel override removed");
     } else {
         set_default_channel(engine, channel);
         persist_default_channel(engine, persist_key, channel);
+        persist_from_set_channel(engine, persist_key, "true");
         cg_info(&engine->host, "defaultChannel persisted locally: %s", channel);
     }
     return res;
@@ -412,7 +430,7 @@ static cj *channel_status_error(const cg_net_response *response) {
     return ret;
 }
 
-cj *cg_backend_get_channel(cg_engine *engine, const char *persist_key) {
+cj *cg_backend_get_channel(cg_engine *engine, const char *persist_key, const char *config_default_channel) {
     if (cg_backend_is_remote_blocked(engine)) return remote_blocked_error();
     cj *error_out = NULL;
     char *url = channel_url(engine, "Channel URL is not set", &error_out);
@@ -454,12 +472,31 @@ cj *cg_backend_get_channel(cg_engine *engine, const char *persist_key) {
         ret = cj_objv("error", cj_str_own(value_text(cj_get(object, "error"))), "message",
                       cj_str(message ? message : "server did not provide a message"), NULL);
     } else {
+        const char *status = cj_get_str(object, "status");
         const char *raw_channel = cj_get_str(object, "channel");
-        if (raw_channel) {
+        if (status && strcmp(status, "default") == 0) {
+            /* Do not persist status="default" responses; migrate stale pre-marker fallbacks. */
+            if (raw_channel) {
+                char *channel = cg_trim(raw_channel);
+                char *persisted = persist_key && *persist_key ? cg_host_kv_get(&engine->host, persist_key, NULL) : NULL;
+                bool matches = *channel && (strcmp(channel, default_channel) == 0 ||
+                                            (persisted && strcmp(channel, persisted) == 0));
+                if (matches && !kv_bool_flag(engine, FROM_SET_CHANNEL_KEY)) {
+                    set_default_channel(engine, config_default_channel ? config_default_channel : "");
+                    persist_default_channel(engine, persist_key, NULL);
+                    persist_from_set_channel(engine, persist_key, NULL);
+                    cg_info(&engine->host, "defaultChannel cleared stale getChannel() fallback: %s", channel);
+                }
+                free(persisted);
+                free(channel);
+            }
+        } else if (raw_channel) {
             char *channel = cg_trim(raw_channel);
             if (*channel && strcmp(channel, CG_BUNDLE_ID_BUILTIN) != 0) {
+                bool preserve_marker = kv_bool_flag(engine, FROM_SET_CHANNEL_KEY) && strcmp(channel, default_channel) == 0;
                 set_default_channel(engine, channel);
                 persist_default_channel(engine, persist_key, channel);
+                if (!preserve_marker) persist_from_set_channel(engine, persist_key, "false");
                 cg_info(&engine->host, "defaultChannel synchronized from getChannel(): %s", channel);
             }
             free(channel);
@@ -641,6 +678,12 @@ cj *cg_backend_fetch_json(cg_engine *engine, const char *url, cg_error *err) {
     cg_url_clear(&parsed);
     if (!web) {
         cg_err_set(err, "invalid_url", "Expected an http or https URL");
+        return NULL;
+    }
+    if (!cg_policy_https_only_allowed(url, CG_CONFIG_FLAG(engine, https_only))) {
+        char *message = cg_policy_https_only_message(url);
+        cg_host_log(&engine->host, CG_ERROR, message);
+        cg_err_set_own(err, "https_only", message);
         return NULL;
     }
     cg_buf body = {0};

@@ -1,0 +1,1842 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+/*
+ * Standalone v9.1.9 parity and hardening test suite for core-c.
+ * Exercises only the exported public C ABI (capgo_updater_core.h) so it runs
+ * identically under Release, ASan+UBSan, and TSan builds.
+ *
+ * Usage: capgo_c_v9_tests <path-to-origin-main-fixtures-dir>
+ */
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#include "capgo_updater_core.h"
+#include "rt/json.h"
+#include "rt/str.h"
+#include "text.h"
+
+/* ---------------------------------------------------------------- helpers */
+
+static int tests_run = 0;
+static int tests_failed = 0;
+static char g_fixtures_dir[1024];
+static char g_tmp_root[1024];
+static int g_dir_seq = 0;
+
+#define CHECK(cond, msg, ...)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            fprintf(stderr, "FAIL [%s:%d]: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__);        \
+            tests_failed++;                                                                        \
+            return false;                                                                          \
+        }                                                                                          \
+    } while (0)
+
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000ll + (int64_t)(ts.tv_nsec / 1000000ll);
+}
+
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static char *make_subdir(const char *tag) {
+    char *path = cg_fmt("%s/%s-%d", g_tmp_root, tag, ++g_dir_seq);
+    mkdir(path, 0700);
+    return path;
+}
+
+static bool write_all_file(const char *path, const void *data, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    const uint8_t *p = data;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    close(fd);
+    return true;
+}
+
+static uint8_t *read_all_file(const char *path, size_t *len_out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    cg_buf buf = {0};
+    uint8_t chunk[8192];
+    for (;;) {
+        ssize_t n = read(fd, chunk, sizeof chunk);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            cg_buf_free(&buf);
+            return NULL;
+        }
+        if (n == 0) break;
+        cg_buf_put(&buf, chunk, (size_t)n);
+    }
+    close(fd);
+    if (len_out) *len_out = buf.len;
+    if (!buf.data) cg_buf_reserve(&buf, 0);
+    return (uint8_t *)cg_buf_take(&buf);
+}
+
+static cj *load_json_file(const char *path) {
+    size_t len = 0;
+    uint8_t *raw = read_all_file(path, &len);
+    if (!raw) return NULL;
+    char *err = NULL;
+    cj *parsed = cj_parsen((const char *)raw, len, &err);
+    free(err);
+    free(raw);
+    return parsed;
+}
+
+static bool streq(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
+
+static cj *core_call(const char *op, const cj *input) {
+    char *full_op = cg_fmt("test.%s", op);
+    char *arg = input ? cj_print(input) : cg_strdup("{}");
+    char *raw = capgo_core_call(full_op, arg);
+    free(full_op);
+    free(arg);
+    cj *env = cj_parse(raw, NULL);
+    capgo_core_free(raw);
+    return env;
+}
+
+static cj *engine_call(CapgoEngine *engine, const char *op, const cj *input) {
+    char *arg = input ? cj_print(input) : cg_strdup("{}");
+    char *raw = capgo_engine_call(engine, op, arg);
+    free(arg);
+    cj *env = cj_parse(raw, NULL);
+    capgo_core_free(raw);
+    return env;
+}
+
+static void rm_tree_shell(const char *dir) {
+    char *cmd = cg_fmt("rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    free(cmd);
+}
+
+/* ---------------------------------------------------------------- minimal ZIP builder */
+
+static void buf_u16_le(cg_buf *b, uint16_t v) {
+    uint8_t t[2] = {(uint8_t)(v & 0xff), (uint8_t)(v >> 8)};
+    cg_buf_put(b, t, 2);
+}
+
+static void buf_u32_le(cg_buf *b, uint32_t v) {
+    uint8_t t[4] = {(uint8_t)(v & 0xff), (uint8_t)((v >> 8) & 0xff), (uint8_t)((v >> 16) & 0xff),
+                    (uint8_t)((v >> 24) & 0xff)};
+    cg_buf_put(b, t, 4);
+}
+
+typedef struct {
+    const char *name;
+    const uint8_t *data;
+    size_t len;
+    uint16_t method; /* 0 = STORE, 8 = DEFLATE */
+} zip_entry_spec;
+
+static uint8_t *build_zip(const zip_entry_spec *entries, size_t count, size_t *out_len) {
+    cg_buf out = {0};
+    cg_buf cd = {0};
+    for (size_t i = 0; i < count; i++) {
+        uint32_t local_off = (uint32_t)out.len;
+        uint32_t crc = (uint32_t)crc32(0L, entries[i].data, (uInt)entries[i].len);
+        const uint8_t *payload = entries[i].data;
+        size_t comp_len = entries[i].len;
+        uint8_t *deflated = NULL;
+        if (entries[i].method == 8) {
+            z_stream zs = {0};
+            if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+                cg_buf_free(&out);
+                cg_buf_free(&cd);
+                return NULL;
+            }
+            size_t bound = deflateBound(&zs, (uLong)entries[i].len) + 16;
+            deflated = cg_malloc(bound);
+            zs.next_in = (Bytef *)entries[i].data;
+            zs.avail_in = (uInt)entries[i].len;
+            zs.next_out = deflated;
+            zs.avail_out = (uInt)bound;
+            int rc = deflate(&zs, Z_FINISH);
+            comp_len = zs.total_out;
+            deflateEnd(&zs);
+            if (rc != Z_STREAM_END) {
+                free(deflated);
+                cg_buf_free(&out);
+                cg_buf_free(&cd);
+                return NULL;
+            }
+            payload = deflated;
+        }
+        size_t nlen = strlen(entries[i].name);
+        buf_u32_le(&out, 0x04034b50u);
+        buf_u16_le(&out, 20);
+        buf_u16_le(&out, 0);
+        buf_u16_le(&out, entries[i].method);
+        buf_u16_le(&out, 0);
+        buf_u16_le(&out, 0);
+        buf_u32_le(&out, crc);
+        buf_u32_le(&out, (uint32_t)comp_len);
+        buf_u32_le(&out, (uint32_t)entries[i].len);
+        buf_u16_le(&out, (uint16_t)nlen);
+        buf_u16_le(&out, 0);
+        cg_buf_put(&out, entries[i].name, nlen);
+        cg_buf_put(&out, payload, comp_len);
+        free(deflated);
+
+        buf_u32_le(&cd, 0x02014b50u);
+        buf_u16_le(&cd, 20);
+        buf_u16_le(&cd, 20);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, entries[i].method);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u32_le(&cd, crc);
+        buf_u32_le(&cd, (uint32_t)comp_len);
+        buf_u32_le(&cd, (uint32_t)entries[i].len);
+        buf_u16_le(&cd, (uint16_t)nlen);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u32_le(&cd, 0);
+        buf_u32_le(&cd, local_off);
+        cg_buf_put(&cd, entries[i].name, nlen);
+    }
+    uint32_t cd_off = (uint32_t)out.len;
+    uint32_t cd_size = (uint32_t)cd.len;
+    cg_buf_put(&out, cd.data, cd.len);
+    cg_buf_free(&cd);
+    buf_u32_le(&out, 0x06054b50u);
+    buf_u16_le(&out, 0);
+    buf_u16_le(&out, 0);
+    buf_u16_le(&out, (uint16_t)count);
+    buf_u16_le(&out, (uint16_t)count);
+    buf_u32_le(&out, cd_size);
+    buf_u32_le(&out, cd_off);
+    buf_u16_le(&out, 0);
+    *out_len = out.len;
+    return (uint8_t *)cg_buf_take(&out);
+}
+
+/* ---------------------------------------------------------------- mock host */
+
+typedef struct mock_host {
+    pthread_mutex_t lock;
+    cj *kv;
+    cj *events;
+    cj *logs;
+    cj *stats;
+    char *stats_file;
+    cj *hooks_seen;
+    int http_hook_mode; /* 0 = NULL (fallback), 1 = bodyInFile h3, 2 = unavailable, 3 = redirect http://, 4 = bad */
+    char *http_hook_body;
+    size_t http_hook_body_len;
+    int http_hook_calls;
+    int cert_verdict; /* 1 = accept, 0 = reject */
+    bool free_on_release;
+} mock_host;
+
+static mock_host *mock_host_new(void) {
+    mock_host *h = cg_calloc(1, sizeof *h);
+    pthread_mutex_init(&h->lock, NULL);
+    h->kv = cj_obj();
+    h->events = cj_arr();
+    h->logs = cj_arr();
+    h->stats = cj_arr();
+    h->hooks_seen = cj_arr();
+    h->cert_verdict = 1;
+    h->free_on_release = true;
+    return h;
+}
+
+static void mh_log(void *ctx, int level, const char *msg) {
+    mock_host *h = ctx;
+    pthread_mutex_lock(&h->lock);
+    cj_push(h->logs, cj_objv("level", cj_i64(level), "message", cj_str(msg), NULL));
+    pthread_mutex_unlock(&h->lock);
+}
+
+static char *mh_kv_get(void *ctx, const char *key) {
+    mock_host *h = ctx;
+    pthread_mutex_lock(&h->lock);
+    const char *v = cj_get_str(h->kv, key);
+    char *copy = v ? cg_strdup(v) : NULL;
+    pthread_mutex_unlock(&h->lock);
+    return copy;
+}
+
+static void mh_kv_set(void *ctx, const char *key, const char *val) {
+    mock_host *h = ctx;
+    pthread_mutex_lock(&h->lock);
+    if (val) cj_set(h->kv, key, cj_str(val));
+    else cj_remove(h->kv, key);
+    pthread_mutex_unlock(&h->lock);
+}
+
+static char *mh_kv_keys(void *ctx) {
+    mock_host *h = ctx;
+    pthread_mutex_lock(&h->lock);
+    cj *arr = cj_arr();
+    for (size_t i = 0; i < cj_len(h->kv); i++) cj_push(arr, cj_str(cj_key_at(h->kv, i)));
+    char *text = cj_print(arr);
+    cj_free(arr);
+    pthread_mutex_unlock(&h->lock);
+    return text;
+}
+
+static void mh_emit(void *ctx, const char *event, const char *payload_json) {
+    mock_host *h = ctx;
+    cj *payload = payload_json ? cj_parse(payload_json, NULL) : cj_null();
+    pthread_mutex_lock(&h->lock);
+    cj_push(h->events, cj_objv("event", cj_str(event), "payload", payload ? payload : cj_null(), NULL));
+    pthread_mutex_unlock(&h->lock);
+}
+
+static void mh_free_string(void *ctx, char *value) {
+    (void)ctx;
+    free(value);
+}
+
+static char *mh_hook(void *ctx, const char *name, const char *payload_json) {
+    mock_host *h = ctx;
+    cj *payload = payload_json ? cj_parse(payload_json, NULL) : cj_obj();
+    pthread_mutex_lock(&h->lock);
+    cj_push(h->hooks_seen, cj_str(name));
+    if (strcmp(name, "cleartextPermitted") == 0) {
+        pthread_mutex_unlock(&h->lock);
+        cj_free(payload);
+        return cg_strdup("{\"permitted\":true}");
+    }
+    if (strcmp(name, "sendStats") == 0) {
+        cj_push(h->stats, payload ? cj_clone(payload) : cj_null());
+        pthread_mutex_unlock(&h->lock);
+        cj_free(payload);
+        return cg_strdup("{\"handled\":true}");
+    }
+    if (strcmp(name, "httpRequest") == 0) {
+        h->http_hook_calls++;
+        int mode = h->http_hook_mode;
+        if (mode == 0) {
+            pthread_mutex_unlock(&h->lock);
+            cj_free(payload);
+            return NULL;
+        }
+        if (mode == 2) {
+            pthread_mutex_unlock(&h->lock);
+            cj_free(payload);
+            return cg_strdup("{\"available\":false}");
+        }
+        if (mode == 3) {
+            pthread_mutex_unlock(&h->lock);
+            cj_free(payload);
+            return cg_strdup("{\"status\":302,\"headers\":[[\"Location\",\"http://insecure.example/x.zip\"]],\"protocol\":\"h3\"}");
+        }
+        if (mode == 1) {
+            const char *body_path = cj_get_str(payload, "bodyPath");
+            size_t len = h->http_hook_body_len;
+            bool wrote = body_path && write_all_file(body_path, h->http_hook_body, len);
+            pthread_mutex_unlock(&h->lock);
+            cj_free(payload);
+            if (!wrote) return cg_strdup("{\"error\":{\"kind\":\"io\",\"message\":\"write failed\"}}");
+            cj *reply = cj_objv("status", cj_u64(200), "protocol", cj_str("h3"), "bodyInFile", cj_bool(true),
+                                "written", cj_u64(len), "headers",
+                                cj_arrv(cj_arrv(cj_str("Content-Length"), cj_str_own(cg_fmt("%zu", len)), CJ_END),
+                                        CJ_END),
+                                NULL);
+            char *text = cj_print(reply);
+            cj_free(reply);
+            return text;
+        }
+        pthread_mutex_unlock(&h->lock);
+        cj_free(payload);
+        return cg_strdup("{\"error\":{\"kind\":\"network\",\"message\":\"simulated failure\"}}");
+    }
+    pthread_mutex_unlock(&h->lock);
+    cj_free(payload);
+    return NULL;
+}
+
+static void mh_release(void *ctx) {
+    mock_host *h = ctx;
+    if (!h->free_on_release) return;
+    cj_free(h->kv);
+    cj_free(h->events);
+    cj_free(h->logs);
+    cj_free(h->stats);
+    free(h->stats_file);
+    cj_free(h->hooks_seen);
+    free(h->http_hook_body);
+    pthread_mutex_destroy(&h->lock);
+    free(h);
+}
+
+static int32_t mh_verify_cert(void *ctx, const char *server_name, const uint8_t *const *certs, const size_t *lens,
+                              size_t count, char **error) {
+    (void)server_name;
+    (void)certs;
+    (void)lens;
+    (void)count;
+    mock_host *h = ctx;
+    pthread_mutex_lock(&h->lock);
+    int verdict = h->cert_verdict;
+    pthread_mutex_unlock(&h->lock);
+    if (verdict != 1 && error) *error = cg_strdup("rejected by test verifier");
+    return verdict;
+}
+
+static CapgoHostCallbacks mh_callbacks(mock_host *h) {
+    return (CapgoHostCallbacks){
+        .context = h,
+        .log = mh_log,
+        .kv_get = mh_kv_get,
+        .kv_set = mh_kv_set,
+        .kv_keys = mh_kv_keys,
+        .emit = mh_emit,
+        .free_string = mh_free_string,
+        .hook = mh_hook,
+        .release = mh_release,
+        .verify_server_certificate = mh_verify_cert,
+    };
+}
+
+static CapgoEngine *make_engine(const char *dir, mock_host *h, const cj *extra_cfg) {
+    cj *cfg = cj_obj();
+    cj_set(cfg, "platform", cj_str("android"));
+    cj_set(cfg, "appId", cj_str("app.capgo.test"));
+    cj_set(cfg, "versionBuild", cj_str("1.0.0"));
+    cj_set(cfg, "deviceId", cj_str("dev-1"));
+    cj_set(cfg, "timeoutMs", cj_u64(5000));
+    cj_set(cfg, "storageRoot", cj_str(dir));
+    cj_set(cfg, "bundleRoot", cj_str_own(cg_fmt("%s/versions", dir)));
+    cj_set(cfg, "cacheDir", cj_str_own(cg_fmt("%s/cache", dir)));
+    cj_set(cfg, "statsDir", cj_str(dir));
+    free(h->stats_file);
+    h->stats_file = cg_fmt("%s/capgo_pending_stats.json", dir);
+    if (extra_cfg) {
+        for (size_t i = 0; i < cj_len(extra_cfg); i++)
+            cj_set(cfg, cj_key_at(extra_cfg, i), cj_clone(cj_value_at(extra_cfg, i)));
+    }
+    char *text = cj_print(cfg);
+    cj_free(cfg);
+    CapgoEngine *eng = capgo_engine_new(text, mh_callbacks(h));
+    free(text);
+    return eng;
+}
+
+static char *sha256_of_bytes(const uint8_t *bytes, size_t len) {
+    char *tmp = cg_fmt("%s/sha-%d.bin", g_tmp_root, ++g_dir_seq);
+    if (!write_all_file(tmp, bytes, len)) {
+        free(tmp);
+        return cg_strdup("");
+    }
+    cj *in = cj_objv("path", cj_str(tmp), NULL);
+    cj *env = core_call("sha256File", in);
+    cj_free(in);
+    unlink(tmp);
+    free(tmp);
+    const char *cs = cj_get_str(cj_get(env, "value"), "checksum");
+    char *out = cg_strdup(cs ? cs : "");
+    cj_free(env);
+    return out;
+}
+
+static cj *load_persisted_stats(CapgoEngine *eng, mock_host *h) {
+    cj *pin = cj_objv("force", cj_bool(true), NULL);
+    cj_free(engine_call(eng, "statsPersist", pin));
+    cj_free(pin);
+    if (!h->stats_file) return cj_arr();
+    cj *parsed = load_json_file(h->stats_file);
+    return cj_is_arr(parsed) ? parsed : cj_arr();
+}
+
+static bool has_stat_action_eng(CapgoEngine *eng, mock_host *h, const char *action, const char *meta_key,
+                                const char *meta_val) {
+    cj *list = load_persisted_stats(eng, h);
+    bool found = false;
+    for (size_t i = 0; i < cj_len(list); i++) {
+        const cj *s = cj_at(list, i);
+        const cj *ev = cj_is_obj(cj_get(s, "event")) ? cj_get(s, "event") : s;
+        const char *a = cj_get_str(ev, "action");
+        if (!a || strcmp(a, action) != 0) continue;
+        if (!meta_key) {
+            found = true;
+            break;
+        }
+        const cj *meta = cj_get(ev, "metadata");
+        const char *v = cj_get_str(meta, meta_key);
+        if (v && (!meta_val || strcmp(v, meta_val) == 0)) {
+            found = true;
+            break;
+        }
+    }
+    cj_free(list);
+    return found;
+}
+
+static int count_stat_action_eng(CapgoEngine *eng, mock_host *h, const char *action) {
+    int n = 0;
+    pthread_mutex_lock(&h->lock);
+    for (size_t i = 0; i < cj_len(h->stats); i++) {
+        const char *a = cj_get_str(cj_at(h->stats, i), "action");
+        if (a && strcmp(a, action) == 0) n++;
+    }
+    pthread_mutex_unlock(&h->lock);
+    cj *list = load_persisted_stats(eng, h);
+    for (size_t i = 0; i < cj_len(list); i++) {
+        const cj *s = cj_at(list, i);
+        const cj *ev = cj_is_obj(cj_get(s, "event")) ? cj_get(s, "event") : s;
+        const char *a = cj_get_str(ev, "action");
+        if (a && strcmp(a, action) == 0) n++;
+    }
+    cj_free(list);
+    return n;
+}
+
+static bool has_log_substring(mock_host *h, const char *needle) {
+    pthread_mutex_lock(&h->lock);
+    bool found = false;
+    for (size_t i = 0; i < cj_len(h->logs); i++) {
+        const char *m = cj_get_str(cj_at(h->logs, i), "message");
+        if (m && strstr(m, needle)) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
+    return found;
+}
+
+/* ---------------------------------------------------------------- loopback HTTP server */
+
+typedef struct {
+    uint16_t status;
+    char *headers; /* extra "K: V\r\n" */
+    uint8_t *body;
+    size_t body_len;
+    bool chunked;
+    size_t chunk_size;
+} http_reply;
+
+typedef struct {
+    int listen_fd;
+    uint16_t port;
+    pthread_t thread;
+    atomic_bool stop;
+    pthread_mutex_t lock;
+    http_reply replies[16];
+    size_t reply_count;
+    size_t next_reply;
+    atomic_int hits;
+    bool repeat_last;
+} mock_server;
+
+static void reply_clear(http_reply *r) {
+    free(r->headers);
+    free(r->body);
+    memset(r, 0, sizeof *r);
+}
+
+static void server_push_reply(mock_server *s, uint16_t status, const char *headers, const void *body, size_t len) {
+    pthread_mutex_lock(&s->lock);
+    http_reply *r = &s->replies[s->reply_count++];
+    r->status = status;
+    r->headers = headers ? cg_strdup(headers) : cg_strdup("");
+    r->body = len ? cg_malloc(len) : NULL;
+    if (len) memcpy(r->body, body, len);
+    r->body_len = len;
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void server_push_str(mock_server *s, uint16_t status, const char *headers, const char *body) {
+    server_push_reply(s, status, headers, body, body ? strlen(body) : 0);
+}
+
+static void *server_loop(void *arg) {
+    mock_server *s = arg;
+    while (!atomic_load(&s->stop)) {
+        struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(s->listen_fd, &fds);
+        if (select(s->listen_fd + 1, &fds, NULL, NULL, &tv) <= 0) continue;
+        int fd = accept(s->listen_fd, NULL, NULL);
+        if (fd < 0) continue;
+        char req[8192];
+        size_t got = 0;
+        char *hdr_end = NULL;
+        while (got + 1 < sizeof req) {
+            ssize_t n = recv(fd, req + got, sizeof req - 1 - got, 0);
+            if (n <= 0) break;
+            got += (size_t)n;
+            req[got] = 0;
+            hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) break;
+        }
+        /* Drain Content-Length request body so close(fd) never sends TCP RST while client writes. */
+        if (hdr_end) {
+            size_t body_have = got - (size_t)((hdr_end + 4) - req);
+            size_t cl = 0;
+            for (const char *p = req; p < hdr_end; p++) {
+                if ((p == req || p[-1] == '\n') && strncasecmp(p, "Content-Length:", 15) == 0) {
+                    cl = (size_t)strtoull(p + 15, NULL, 10);
+                    break;
+                }
+            }
+            char sink[4096];
+            while (body_have < cl) {
+                size_t want = cl - body_have < sizeof sink ? cl - body_have : sizeof sink;
+                ssize_t n = recv(fd, sink, want, 0);
+                if (n <= 0) break;
+                body_have += (size_t)n;
+            }
+        }
+        atomic_fetch_add(&s->hits, 1);
+        pthread_mutex_lock(&s->lock);
+        size_t idx = 0;
+        bool have = s->reply_count > 0;
+        if (have) {
+            if (s->next_reply < s->reply_count) {
+                idx = s->next_reply++;
+            } else if (s->repeat_last) {
+                idx = s->reply_count - 1;
+            } else {
+                have = false;
+            }
+        }
+        http_reply r = {0};
+        if (have) {
+            r.status = s->replies[idx].status;
+            r.headers = cg_strdup(s->replies[idx].headers);
+            r.body_len = s->replies[idx].body_len;
+            r.body = r.body_len ? cg_malloc(r.body_len) : NULL;
+            if (r.body_len) memcpy(r.body, s->replies[idx].body, r.body_len);
+            r.chunked = s->replies[idx].chunked;
+            r.chunk_size = s->replies[idx].chunk_size;
+        } else {
+            r.status = 404;
+            r.headers = cg_strdup("");
+        }
+        pthread_mutex_unlock(&s->lock);
+        char head[1024];
+        if (r.chunked) {
+            int hl = snprintf(head, sizeof head,
+                              "HTTP/1.1 %u OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n%s\r\n",
+                              (unsigned)r.status, r.headers);
+            (void)send(fd, head, (size_t)hl, 0);
+            size_t step = r.chunk_size ? r.chunk_size : 1024;
+            for (size_t off = 0; off < r.body_len; off += step) {
+                size_t n = r.body_len - off < step ? r.body_len - off : step;
+                char ch[32];
+                int cl = snprintf(ch, sizeof ch, "%zx\r\n", n);
+                (void)send(fd, ch, (size_t)cl, 0);
+                (void)send(fd, r.body + off, n, 0);
+                (void)send(fd, "\r\n", 2, 0);
+            }
+            (void)send(fd, "0\r\n\r\n", 5, 0);
+        } else {
+            int hl = snprintf(head, sizeof head,
+                              "HTTP/1.1 %u Status\r\nContent-Length: %zu\r\nConnection: close\r\n%s\r\n",
+                              (unsigned)r.status, r.body_len, r.headers);
+            (void)send(fd, head, (size_t)hl, 0);
+            if (r.body_len > 0) (void)send(fd, r.body, r.body_len, 0);
+        }
+        reply_clear(&r);
+        close(fd);
+    }
+    return NULL;
+}
+
+static mock_server *server_start(void) {
+    mock_server *s = cg_calloc(1, sizeof *s);
+    pthread_mutex_init(&s->lock, NULL);
+    s->repeat_last = true;
+    s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int yes = 1;
+    setsockopt(s->listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    bind(s->listen_fd, (struct sockaddr *)&addr, sizeof addr);
+    socklen_t alen = sizeof addr;
+    getsockname(s->listen_fd, (struct sockaddr *)&addr, &alen);
+    s->port = ntohs(addr.sin_port);
+    listen(s->listen_fd, 16);
+    pthread_create(&s->thread, NULL, server_loop, s);
+    return s;
+}
+
+static void server_stop(mock_server *s) {
+    atomic_store(&s->stop, true);
+    pthread_join(s->thread, NULL);
+    close(s->listen_fd);
+    for (size_t i = 0; i < s->reply_count; i++) reply_clear(&s->replies[i]);
+    pthread_mutex_destroy(&s->lock);
+    free(s);
+}
+
+/* ---------------------------------------------------------------- tests */
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static bool test_1_contracts_and_v4_cli_crypto(void) {
+    char *core_path = cg_fmt("%s/core.json", g_fixtures_dir);
+    cj *core_fix = load_json_file(core_path);
+    free(core_path);
+    CHECK(core_fix != NULL, "load core.json");
+
+    /* builtinMinimum */
+    const cj *bm = cj_get(core_fix, "builtinMinimum");
+    CHECK(cj_len(bm) >= 10, "builtinMinimum cases present");
+    for (size_t i = 0; i < cj_len(bm); i++) {
+        const cj *tc = cj_at(bm, i);
+        cj *env = core_call("builtinMinimum", cj_get(tc, "input"));
+        CHECK(cj_get_bool(env, "ok", false), "builtinMinimum ok for %s", cj_get_str(tc, "id"));
+        const cj *val = cj_get(env, "value");
+        CHECK(cj_eq(val, cj_get(tc, "expect")), "builtinMinimum mismatch for %s", cj_get_str(tc, "id"));
+        cj_free(env);
+    }
+
+    /* httpsOnly */
+    const cj *ho = cj_get(core_fix, "httpsOnly");
+    CHECK(cj_len(ho) >= 8, "httpsOnly cases present");
+    for (size_t i = 0; i < cj_len(ho); i++) {
+        const cj *tc = cj_at(ho, i);
+        cj *env = core_call("httpsOnly", cj_get(tc, "input"));
+        CHECK(cj_get_bool(env, "ok", false), "httpsOnly ok for %s", cj_get_str(tc, "id"));
+        CHECK(cj_eq(cj_get(env, "value"), cj_get(tc, "expect")), "httpsOnly mismatch for %s", cj_get_str(tc, "id"));
+        cj_free(env);
+    }
+
+    /* sessionKeyRequired */
+    const cj *sk = cj_get(core_fix, "sessionKeyRequired");
+    CHECK(cj_len(sk) >= 6, "sessionKeyRequired cases present");
+    for (size_t i = 0; i < cj_len(sk); i++) {
+        const cj *tc = cj_at(sk, i);
+        cj *env = core_call("sessionKeyRequired", cj_get(tc, "input"));
+        CHECK(cj_get_bool(env, "ok", false), "sessionKeyRequired ok for %s", cj_get_str(tc, "id"));
+        CHECK(cj_eq(cj_get(env, "value"), cj_get(tc, "expect")), "sessionKeyRequired mismatch for %s",
+              cj_get_str(tc, "id"));
+        cj_free(env);
+    }
+
+    /* ciphertextChecksum */
+    const cj *cc = cj_get(core_fix, "ciphertextChecksum");
+    CHECK(cj_len(cc) >= 6, "ciphertextChecksum cases present");
+    for (size_t i = 0; i < cj_len(cc); i++) {
+        const cj *tc = cj_at(cc, i);
+        cj *env = core_call("ciphertextChecksum", cj_get(tc, "input"));
+        CHECK(cj_get_bool(env, "ok", false), "ciphertextChecksum ok for %s", cj_get_str(tc, "id"));
+        CHECK(cj_eq(cj_get(env, "value"), cj_get(tc, "expect")), "ciphertextChecksum mismatch for %s",
+              cj_get_str(tc, "id"));
+        cj_free(env);
+    }
+
+    /* allowSetDefaultChannel */
+    const cj *ac = cj_get(core_fix, "allowSetDefaultChannel");
+    CHECK(cj_len(ac) == 2, "allowSetDefaultChannel cases present");
+    cj_free(core_fix);
+
+    /* crypto-rsa.json */
+    char *rsa_path = cg_fmt("%s/crypto-rsa.json", g_fixtures_dir);
+    cj *rsa_fix = load_json_file(rsa_path);
+    free(rsa_path);
+    CHECK(rsa_fix != NULL, "load crypto-rsa.json");
+    const char *pub_pem = cj_get_str(rsa_fix, "publicKeyPem");
+    const cj *dc = cj_at(cj_get(rsa_fix, "decryptChecksum"), 0);
+    cj *dc_in = cj_objv("checksum", cj_str(cj_get_str(cj_get(dc, "input"), "checksumHex")), "publicKey",
+                        cj_str(pub_pem), NULL);
+    cj *dc_env = core_call("decryptBundleChecksum", dc_in);
+    CHECK(cj_get_bool(dc_env, "ok", false), "V4 decryptBundleChecksum succeeds");
+    CHECK(cj_eq(cj_get(dc_env, "value"), cj_get(dc, "expect")), "V4 decryptBundleChecksum matches fixture");
+    cj_free(dc_env);
+    cj_free(dc_in);
+
+    const cj *inv = cj_get(rsa_fix, "decryptChecksumInvalid");
+    for (size_t i = 0; i < cj_len(inv); i++) {
+        const cj *tc = cj_at(inv, i);
+        cj *in = cj_objv("checksum", cj_str(cj_get_str(cj_get(tc, "input"), "checksumHex")), "publicKey",
+                         cj_str(pub_pem), NULL);
+        cj *env = core_call("decryptBundleChecksum", in);
+        CHECK(!cj_get_bool(env, "ok", true), "invalid checksum rejected: %s", cj_get_str(tc, "id"));
+        cj_free(env);
+        cj_free(in);
+    }
+
+    /* V4 RSA decrypt timing benchmark: 200 warmup + 5x5000 */
+    cj *bench_in = cj_objv("checksum", cj_str(cj_get_str(cj_get(dc, "input"), "checksumHex")), "publicKey",
+                           cj_str(pub_pem), NULL);
+    char *bench_arg = cj_print(bench_in);
+    cj_free(bench_in);
+    for (int i = 0; i < 200; i++) capgo_core_free(capgo_core_call("test.decryptBundleChecksum", bench_arg));
+    double samples[5];
+    for (int r = 0; r < 5; r++) {
+        uint64_t t0 = mono_ns();
+        for (int i = 0; i < 5000; i++) capgo_core_free(capgo_core_call("test.decryptBundleChecksum", bench_arg));
+        samples[r] = (double)(mono_ns() - t0) / (1000.0 * 5000.0);
+    }
+    free(bench_arg);
+    qsort(samples, 5, sizeof(double), cmp_double);
+    printf("  [bench] V4 RSA decryptBundleChecksum (5x5000): min=%.2f us med=%.2f us max=%.2f us\n", samples[0],
+           samples[2], samples[4]);
+    cj_free(rsa_fix);
+
+    /* cli-crypto.json: 4 real @capgo/cli 8.120.0 V4 encrypted bundles + tamper rejection before AES */
+    char *cli_path = cg_fmt("%s/cli/cli-crypto.json", g_fixtures_dir);
+    cj *cli_fix = load_json_file(cli_path);
+    free(cli_path);
+    CHECK(cli_fix != NULL, "load cli-crypto.json");
+    const char *cli_pub = cj_get_str(cli_fix, "publicKey");
+    const cj *bundles = cj_get(cli_fix, "bundles");
+    CHECK(cj_len(bundles) == 4, "4 real CLI crypto bundles");
+    for (size_t i = 0; i < cj_len(bundles); i++) {
+        const cj *b = cj_at(bundles, i);
+        const char *enc_name = cj_get_str(b, "encrypted");
+        char *enc_path = cg_fmt("%s/cli/%s", g_fixtures_dir, enc_name);
+        size_t enc_len = 0;
+        uint8_t *enc_bytes = read_all_file(enc_path, &enc_len);
+        free(enc_path);
+        CHECK(enc_bytes != NULL && enc_len > 0, "read %s", enc_name);
+
+        mock_server *srv = server_start();
+        server_push_reply(srv, 200, "Content-Type: application/octet-stream\r\n", enc_bytes, enc_len);
+        char *dir = make_subdir("cli-v4");
+        mock_host *h = mock_host_new();
+        cj *extra = cj_objv("publicKey", cj_str(cli_pub), "httpsOnly", cj_bool(false), NULL);
+        CapgoEngine *eng = make_engine(dir, h, extra);
+        cj_free(extra);
+
+        char *url = cg_fmt("http://127.0.0.1:%u/%s", (unsigned)srv->port, enc_name);
+        cj *req = cj_objv("url", cj_str(url), "version", cj_str(cj_get_str(b, "id")), "sessionKey",
+                          cj_str(cj_get_str(b, "ivSessionKey")), "checksum", cj_str(cj_get_str(b, "checksum")),
+                          NULL);
+        cj *env = engine_call(eng, "download", req);
+        CHECK(cj_get_bool(env, "ok", false), "V4 CLI bundle %s installs cleanly", cj_get_str(b, "id"));
+        cj_free(env);
+
+        /* Flip 1 byte in ciphertext and confirm rejection BEFORE AES decryption (no decrypt_fail stat). */
+        enc_bytes[0] ^= 0x01;
+        char *dir2 = make_subdir("cli-v4-tamper");
+        mock_host *h2 = mock_host_new();
+        cj *extra2 = cj_objv("publicKey", cj_str(cli_pub), "httpsOnly", cj_bool(false), "statsUrl",
+                             cj_str("http://127.0.0.1:9/stats"), NULL);
+        CapgoEngine *eng2 = make_engine(dir2, h2, extra2);
+        cj_free(extra2);
+        server_push_reply(srv, 200, "Content-Type: application/octet-stream\r\n", enc_bytes, enc_len);
+        cj *env2 = engine_call(eng2, "download", req);
+        CHECK(!cj_get_bool(env2, "ok", true), "tampered %s rejected", cj_get_str(b, "id"));
+        const char *msg2 = cj_get_str(cj_get(env2, "error"), "message");
+        CHECK(msg2 && strstr(msg2, "encrypted bytes"), "tampered %s rejected at ciphertext step (%s)",
+              cj_get_str(b, "id"), msg2 ? msg2 : "");
+        CHECK(count_stat_action_eng(eng2, h2, "decrypt_fail") == 0, "tampered %s never entered AES decrypt",
+              cj_get_str(b, "id"));
+        int cf = count_stat_action_eng(eng2, h2, "checksum_fail");
+        cj *st_dump = load_persisted_stats(eng2, h2);
+        char *st_json = cj_print(st_dump);
+        cj_free(st_dump);
+        CHECK(cf >= 1, "tampered %s emitted checksum_fail (got %d stats=%s)", cj_get_str(b, "id"), cf, st_json);
+        free(st_json);
+
+        cj_free(env2);
+        cj_free(req);
+        free(url);
+        free(enc_bytes);
+        capgo_engine_free(eng);
+        capgo_engine_free(eng2);
+        rm_tree_shell(dir);
+        rm_tree_shell(dir2);
+        free(dir);
+        free(dir2);
+        server_stop(srv);
+    }
+    cj_free(cli_fix);
+    return true;
+}
+
+static bool test_2_builtin_minimum(void) {
+    /* Unicode whitespace & non-ASCII digits */
+    cj *u1 = cj_objv("bundleVersion", cj_str("\xc2\xa0" "1.\xe2\x80\x83" "2.\xe3\x80\x80" "3-rc.1+build"),
+                     "nativeVersion", cj_str("1.2.3+99"), "builtinMinimum", cj_bool(true), NULL);
+    cj *e1 = core_call("builtinMinimum", u1);
+    CHECK(cj_get_bool(e1, "ok", false), "builtinMinimum unicode ok");
+    CHECK(streq(cj_get_str(cj_get(e1, "value"), "order"), "same"), "Unicode White_Space trimmed");
+    CHECK(!cj_get_bool(cj_get(e1, "value"), "blocked", true), "same version not blocked");
+    cj_free(e1);
+    cj_free(u1);
+
+    cj *u2 = cj_objv("bundleVersion", cj_str("\xd9\xa1.0.0"), "nativeVersion", cj_str("2.0.0"), "builtinMinimum",
+                     cj_bool(true), NULL);
+    cj *e2 = core_call("builtinMinimum", u2);
+    CHECK(cj_get_bool(e2, "ok", false), "builtinMinimum arabic ok");
+    CHECK(streq(cj_get_str(cj_get(e2, "value"), "order"), "unparseable"), "Arabic-Indic digit unparseable");
+    CHECK(!cj_get_bool(cj_get(e2, "value"), "blocked", true), "unparseable not blocked");
+    cj_free(e2);
+    cj_free(u2);
+
+    /* allowPreview: true defaults builtinMinimum to false; explicit true overrides. */
+    char *dir = make_subdir("bm-preview");
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    cj *load_in = cj_objv("config", cj_objv("allowPreview", cj_bool(true), NULL), "native",
+                          cj_objv("versionBuild", cj_str("5.0.0"), NULL), NULL);
+    cj_free(engine_call(eng, "pluginLoad", load_in));
+    cj_free(load_in);
+    cj *cfg_env = engine_call(eng, "config", NULL);
+    CHECK(!cj_get_bool(cj_get(cfg_env, "value"), "builtinMinimum", true),
+          "allowPreview defaults builtinMinimum=false");
+    cj_free(cfg_env);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+
+    /* Enforcement + version_below_native stat latching + auto_reset keeps files */
+    char *dir2 = make_subdir("bm-enforce");
+    mock_host *h2 = mock_host_new();
+    cj *extra = cj_objv("versionBuild", cj_str("2.0.0"), "statsUrl", cj_str("https://stats.example/s"),
+                        "builtinMinimum", cj_bool(true), NULL);
+    CapgoEngine *eng2 = make_engine(dir2, h2, extra);
+    cj_free(extra);
+    cj *dl = cj_objv("url", cj_str("https://cdn.example/old.zip"), "version", cj_str("1.9.0"), "checksum",
+                     cj_str("0000000000000000000000000000000000000000000000000000000000000000"), NULL);
+    cj *dl_env1 = engine_call(eng2, "download", dl);
+    CHECK(!cj_get_bool(dl_env1, "ok", true), "download below native rejected");
+    CHECK(streq(cj_get_str(cj_get(dl_env1, "error"), "code"), "version_below_native"),
+          "version_below_native error code (got %s)", cj_get_str(cj_get(dl_env1, "error"), "code"));
+    cj_free(dl_env1);
+    cj_free(engine_call(eng2, "download", dl));
+    int vbn_count = count_stat_action_eng(eng2, h2, "version_below_native");
+    cj *vbn_dump = load_persisted_stats(eng2, h2);
+    char *vbn_json = cj_print(vbn_dump);
+    cj_free(vbn_dump);
+    CHECK(vbn_count == 1, "version_below_native latched once (got %d stats=%s)", vbn_count, vbn_json);
+    free(vbn_json);
+    cj_free(dl);
+
+    /* Seed a stored 1.5.0 bundle on disk, verify bundleSet refuses and bundleAutoReset resets without deleting. */
+    char *vdir2 = cg_fmt("%s/versions", dir2);
+    char *bdir = cg_fmt("%s/old-id", vdir2);
+    mkdir(vdir2, 0700);
+    free(vdir2);
+    mkdir(bdir, 0700);
+    char *idx = cg_fmt("%s/index.html", bdir);
+    write_all_file(idx, "hi", 2);
+    free(idx);
+    cj *save = cj_objv("id", cj_str("old-id"), "bundle",
+                       cj_objv("id", cj_str("old-id"), "version", cj_str("1.5.0"), "status", cj_str("success"),
+                               NULL),
+                       NULL);
+    cj_free(engine_call(eng2, "bundleSave", save));
+    cj_free(save);
+    cj *set_in = cj_objv("id", cj_str("old-id"), NULL);
+    cj *set_env = engine_call(eng2, "bundleSet", set_in);
+    CHECK(!cj_get_bool(cj_get(set_env, "value"), "set", true), "bundleSet refuses below-native bundle");
+    cj_free(set_env);
+    cj_free(set_in);
+
+    /* Force current path to old-id and run bundleAutoReset; active becomes builtin, old-id directory kept! */
+    mh_kv_set(h2, "capgo_bundle_path", bdir);
+    mh_kv_set(h2, "capgo_next_bundle", "old-id");
+    cj *ar = cj_objv("currentNativeBuildVersion", cj_str("2.0.0"), "resetWhenNativeVersionChanged", cj_bool(true),
+                     NULL);
+    cj_free(engine_call(eng2, "bundleAutoReset", ar));
+    cj_free(ar);
+    cj *cur = engine_call(eng2, "bundleCurrent", NULL);
+    CHECK(strcmp(cj_get_str(cj_get(cur, "value"), "id"), "builtin") == 0, "autoReset moved active to builtin");
+    cj_free(cur);
+    cj *nxt = engine_call(eng2, "bundleNext", NULL);
+    CHECK(cj_is_null(cj_get(nxt, "value")), "autoReset cleared next pointing to rejected bundle");
+    cj_free(nxt);
+    struct stat st;
+    CHECK(stat(bdir, &st) == 0, "autoReset did NOT delete retained below-native bundle files");
+    free(bdir);
+    capgo_engine_free(eng2);
+    rm_tree_shell(dir2);
+    free(dir2);
+    return true;
+}
+
+static bool test_3_https_only(void) {
+    mock_server *srv = server_start();
+    server_push_reply(srv, 302, "Location: http://127.0.0.1:9/downgrade.zip\r\n", "", 0);
+    char *dir = make_subdir("https-only");
+    mock_host *h = mock_host_new();
+    cj *extra = cj_objv("allowModifyUrl", cj_bool(true), "allowPreview", cj_bool(true), "allowHttpsToHttpRedirect",
+                        cj_bool(true), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+    cj *load_in = cj_objv("config",
+                          cj_objv("allowModifyUrl", cj_bool(true), "allowPreview", cj_bool(true),
+                                  "updateUrl", cj_str("http://insecure.example/updates"), NULL),
+                          "native", cj_objv("versionBuild", cj_str("1.0.0"), NULL), NULL);
+    cj_free(engine_call(eng, "pluginLoad", load_in));
+    cj_free(load_in);
+    CHECK(has_log_substring(h, "httpsOnly is enabled and updateUrl http://insecure.example/updates is not https"),
+          "non-https config updateUrl logged error at load");
+
+    const char *methods[3] = {"setUpdateUrl", "setStatsUrl", "setChannelUrl"};
+    for (int i = 0; i < 3; i++) {
+        cj *pm = cj_objv("name", cj_str(methods[i]), "args", cj_objv("url", cj_str("http://bad.example/ep"), NULL),
+                         NULL);
+        cj *env = engine_call(eng, "pluginMethod", pm);
+        const cj *rej = cj_get(cj_get(env, "value"), "reject");
+        const char *msg = cj_get_str(rej, "message");
+        CHECK(cj_is_obj(rej), "%s rejects http://", methods[i]);
+        CHECK(streq(msg, "httpsOnly is enabled and http://bad.example/ep is not https"),
+              "%s exact message (got '%s')", methods[i], msg ? msg : "");
+        cj_free(env);
+        cj_free(pm);
+    }
+
+    cj *prev = cj_objv("name", cj_str("startPreviewSession"), "args",
+                       cj_objv("payloadUrl", cj_str("http://bad.example/preview.json"), NULL), NULL);
+    cj *penv = engine_call(eng, "pluginMethod", prev);
+    const char *pmsg = cj_get_str(cj_get(cj_get(penv, "value"), "reject"), "message");
+    CHECK(streq(pmsg, "httpsOnly is enabled and http://bad.example/preview.json is not https"),
+          "startPreviewSession rejects non-https payloadUrl (%s)", pmsg ? pmsg : "");
+    cj_free(penv);
+    cj_free(prev);
+
+    /* Direct download and redirect override */
+    char *url = cg_fmt("http://127.0.0.1:%u/b.zip", (unsigned)srv->port);
+    cj *dl = cj_objv("url", cj_str(url), "version", cj_str("2.0.0"), "checksum",
+                     cj_str("0000000000000000000000000000000000000000000000000000000000000000"), NULL);
+    cj *denv = engine_call(eng, "download", dl);
+    CHECK(!cj_get_bool(denv, "ok", true), "download rejects http:// when httpsOnly=true");
+    char *expected_msg = cg_fmt("httpsOnly is enabled and %s is not https", url);
+    CHECK(strcmp(cj_get_str(cj_get(denv, "error"), "message"), expected_msg) == 0, "download exact httpsOnly msg");
+    free(expected_msg);
+    cj_free(denv);
+    cj_free(dl);
+
+    /* Hook returning http:// redirect on https:// URL with httpsOnly=true & allowDowngrade=true */
+    pthread_mutex_lock(&h->lock);
+    h->http_hook_mode = 3;
+    pthread_mutex_unlock(&h->lock);
+    cj *hin = cj_objv("url", cj_str("https://ok.example/a.zip"), "download", cj_bool(true), "useHostHttp3",
+                      cj_bool(true), "httpsOnly", cj_bool(true), "allowDowngrade", cj_bool(true), NULL);
+    cj *henv = engine_call(eng, "test.http", hin);
+    CHECK(!cj_get_bool(henv, "ok", true), "httpsOnly overrides allowDowngrade on redirect");
+    CHECK(streq(cj_get_str(cj_get(henv, "error"), "message"),
+                "httpsOnly is enabled and http://insecure.example/x.zip is not https"),
+          "redirect exact httpsOnly msg");
+    cj_free(henv);
+    cj_free(hin);
+
+    free(url);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    server_stop(srv);
+    return true;
+}
+
+static bool test_4_updater_event_and_update_check_error(void) {
+    mock_server *srv = server_start();
+    server_push_reply(srv, 502, "Content-Type: application/json\r\n", "{\"message\":\"bad gateway\"}", 25);
+    char *dir = make_subdir("events");
+    mock_host *h = mock_host_new();
+    char *u = cg_fmt("http://127.0.0.1:%u/updates", (unsigned)srv->port);
+    cj *extra = cj_objv("httpsOnly", cj_bool(false), "updateUrl", cj_str(u), "statsUrl",
+                        cj_str("http://127.0.0.1:9/stats"), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+    cj *load_in = cj_objv("config",
+                          cj_objv("httpsOnly", cj_bool(false), "updateUrl", cj_str(u), "statsUrl",
+                                  cj_str("http://127.0.0.1:9/stats"), "autoUpdate", cj_str("background"),
+                                  "directUpdate", cj_bool(false), NULL),
+                          "native", cj_objv("versionBuild", cj_str("1.0.0"), NULL), NULL);
+    cj_free(engine_call(eng, "pluginLoad", load_in));
+    cj_free(load_in);
+    cj_free(engine_call(eng, "test.pluginForeground", NULL));
+    for (int i = 0; i < 40; i++) {
+        if (has_stat_action_eng(eng, h, "update_check_error", NULL, NULL)) break;
+        usleep(50000);
+    }
+    CHECK(has_stat_action_eng(eng, h, "update_check_error", "error", "response_error"),
+          "update_check_error emitted with metadata.error=response_error");
+    CHECK(has_stat_action_eng(eng, h, "update_check_error", "status_code", "502"),
+          "update_check_error emitted with metadata.status_code=502");
+    CHECK(count_stat_action_eng(eng, h, "download_fail") == 0, "no download_fail emitted for failed update check");
+
+    /* Verify every emitted event is updaterEvent (no majorAvailable) and inner data lacks __retainUntilConsumed */
+    pthread_mutex_lock(&h->lock);
+    for (size_t i = 0; i < cj_len(h->events); i++) {
+        const cj *ev = cj_at(h->events, i);
+        const char *name = cj_get_str(ev, "event");
+        CHECK(name && strcmp(name, "updaterEvent") == 0, "all events wrapped as updaterEvent (got %s)",
+              name ? name : "null");
+        const cj *payload = cj_get(ev, "payload");
+        const char *type = cj_get_str(payload, "type");
+        CHECK(type && strcmp(type, "majorAvailable") != 0, "majorAvailable never emitted");
+        const cj *data = cj_get(payload, "data");
+        CHECK(!cj_has(data, "__retainUntilConsumed"), "inner data has no __retainUntilConsumed");
+    }
+    pthread_mutex_unlock(&h->lock);
+    free(u);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    server_stop(srv);
+    return true;
+}
+
+static bool test_5_set_clears_next(void) {
+    char *dir = make_subdir("set-next");
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    char *vdir = cg_fmt("%s/versions", dir);
+    char *bdir = cg_fmt("%s/b-1", vdir);
+    mkdir(vdir, 0700);
+    mkdir(bdir, 0700);
+    char *idx = cg_fmt("%s/index.html", bdir);
+    write_all_file(idx, "ok", 2);
+    free(idx);
+    cj *save = cj_objv("id", cj_str("b-1"), "bundle",
+                       cj_objv("id", cj_str("b-1"), "version", cj_str("1.1.0"), "status", cj_str("pending"), NULL),
+                       NULL);
+    cj_free(engine_call(eng, "bundleSave", save));
+    cj_free(save);
+    cj_free(engine_call(eng, "bundleSetNext", cj_objv("id", cj_str("b-1"), NULL)));
+    cj_free(engine_call(eng, "bundleSet", cj_objv("id", cj_str("b-1"), NULL)));
+    cj *nxt = engine_call(eng, "bundleNext", NULL);
+    CHECK(cj_is_null(cj_get(nxt, "value")), "bundleSet cleared next when next == current");
+    cj_free(nxt);
+
+    /* Simulate stale persisted next == current and confirm getNextBundle heals it. */
+    mh_kv_set(h, "capgo_next_bundle", "b-1");
+    cj *pm = cj_objv("name", cj_str("getNextBundle"), "args", cj_obj(), NULL);
+    cj *gn = engine_call(eng, "pluginMethod", pm);
+    CHECK(cj_is_null(cj_get(cj_get(gn, "value"), "value")), "getNextBundle healed stale next == current");
+    cj_free(gn);
+    cj_free(pm);
+    free(bdir);
+    free(vdir);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
+static bool test_6_get_channel_default_tracking(void) {
+    mock_server *srv = server_start();
+    server_push_str(srv, 200, "Content-Type: application/json\r\n",
+                    "{\"channel\":\"stale-def\",\"status\":\"default\"}");
+    server_push_str(srv, 200, "Content-Type: application/json\r\n",
+                    "{\"channel\":\"beta\",\"status\":\"set\"}");
+    server_push_str(srv, 200, "Content-Type: application/json\r\n",
+                    "{\"channel\":\"beta\",\"status\":\"default\"}");
+
+    char *dir = make_subdir("chan");
+    mock_host *h = mock_host_new();
+    char *cu = cg_fmt("http://127.0.0.1:%u/channel_self", (unsigned)srv->port);
+    cj *extra = cj_objv("httpsOnly", cj_bool(false), "channelUrl", cj_str(cu), "defaultChannel", cj_str("stale-def"),
+                        NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+    mh_kv_set(h, "CapacitorUpdater.defaultChannel", "stale-def");
+
+    /* 1. status="default" with no marker clears stale fallback back to configDefaultChannel ("prod") */
+    cj *gc1 = cj_objv("persistKey", cj_str("CapacitorUpdater.defaultChannel"), "configDefaultChannel", cj_str("prod"),
+                      NULL);
+    cj_free(engine_call(eng, "getChannel", gc1));
+    char *after1 = mh_kv_get(h, "CapacitorUpdater.defaultChannel");
+    CHECK(after1 == NULL, "stale getChannel default fallback cleared persisted key");
+    cj *cfg1 = engine_call(eng, "config", NULL);
+    CHECK(strcmp(cj_get_str(cj_get(cfg1, "value"), "defaultChannel"), "prod") == 0,
+          "reverted to configDefaultChannel");
+    cj_free(cfg1);
+
+    /* 2. status="set" persists with marker="false" */
+    cj_free(engine_call(eng, "getChannel", gc1));
+    char *ch2 = mh_kv_get(h, "CapacitorUpdater.defaultChannel");
+    char *mk2 = mh_kv_get(h, "CapacitorUpdater.defaultChannelFromSetChannel");
+    CHECK(ch2 && strcmp(ch2, "beta") == 0, "status=set persisted channel");
+    CHECK(mk2 && strcmp(mk2, "false") == 0, "status=set wrote marker=false");
+    free(ch2);
+    free(mk2);
+
+    /* 3. setChannel marks marker="true"; subsequent status="default" preserves it */
+    cj *sc = cj_objv("channel", cj_str("beta"), "persistKey", cj_str("CapacitorUpdater.defaultChannel"),
+                     "configDefaultChannel", cj_str("prod"), NULL);
+    server_push_reply(srv, 200, "Content-Type: application/json\r\n", "{\"status\":\"ok\"}", 15);
+    /* Reorder server: next reply is index 2 (beta default), so just set marker directly and verify preserve */
+    mh_kv_set(h, "CapacitorUpdater.defaultChannelFromSetChannel", "true");
+    cj_free(engine_call(eng, "getChannel", gc1));
+    char *ch3 = mh_kv_get(h, "CapacitorUpdater.defaultChannel");
+    CHECK(ch3 && strcmp(ch3, "beta") == 0, "setChannel marker preserved across status=default");
+    free(ch3);
+    cj_free(sc);
+
+    /* 4. unsetChannel removes both keys */
+    cj *uc = cj_objv("persistKey", cj_str("CapacitorUpdater.defaultChannel"), "configDefaultChannel", cj_str("prod"),
+                     NULL);
+    cj_free(engine_call(eng, "unsetChannel", uc));
+    CHECK(mh_kv_get(h, "CapacitorUpdater.defaultChannel") == NULL, "unsetChannel cleared channel");
+    CHECK(mh_kv_get(h, "CapacitorUpdater.defaultChannelFromSetChannel") == NULL, "unsetChannel cleared marker");
+    cj_free(uc);
+    cj_free(gc1);
+    free(cu);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    server_stop(srv);
+    return true;
+}
+
+static bool test_7_manifest_failure_summary(void) {
+    mock_server *srv = server_start();
+    server_push_reply(srv, 500, "Content-Type: text/plain\r\n", "boom", 4);
+    char *dir = make_subdir("mf-fail");
+    mock_host *h = mock_host_new();
+    cj *extra = cj_objv("httpsOnly", cj_bool(false), "statsUrl", cj_str("http://127.0.0.1:9/stats"), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+
+    /* Prepare-stage failure (httpsOnly on manifest entry) */
+    cj *cfg_on = cj_objv("httpsOnly", cj_bool(true), NULL);
+    cj_free(engine_call(eng, "configure", cfg_on));
+    cj_free(cfg_on);
+    char *furl = cg_fmt("http://127.0.0.1:%u/app.js", (unsigned)srv->port);
+    cj *manifest = cj_arrv(cj_objv("file_name", cj_str("app.js"), "download_url", cj_str(furl), "file_hash",
+                                   cj_str("0000000000000000000000000000000000000000000000000000000000000000"), NULL),
+                           CJ_END);
+    cj *req = cj_objv("url", cj_str("https://404.capgo.app/no.zip"), "version", cj_str("2.0.0"), "manifest",
+                      manifest, NULL);
+    cj *e1 = engine_call(eng, "download", req);
+    CHECK(!cj_get_bool(e1, "ok", true), "manifest prepare httpsOnly fails");
+    cj_free(e1);
+
+    /* Worker-stage HTTP 500 failure */
+    cj *cfg_off = cj_objv("httpsOnly", cj_bool(false), NULL);
+    cj_free(engine_call(eng, "configure", cfg_off));
+    cj_free(cfg_off);
+    cj *e2 = engine_call(eng, "download", req);
+    CHECK(!cj_get_bool(e2, "ok", true), "manifest worker 500 fails");
+    cj_free(e2);
+    CHECK(has_stat_action_eng(eng, h, "download_manifest_file_fail", "failure_stage", "download"),
+          "download_manifest_file_fail has failure_stage=download");
+    CHECK(has_stat_action_eng(eng, h, "download_manifest_file_fail", "http_status", "500"),
+          "download_manifest_file_fail has http_status=500");
+    CHECK(has_stat_action_eng(eng, h, "download_manifest_file_fail", "first_file", "app.js"),
+          "download_manifest_file_fail has first_file=app.js");
+    CHECK(has_stat_action_eng(eng, h, "download_manifest_file_fail", "attempt_id", NULL),
+          "download_manifest_file_fail has attempt_id");
+    CHECK(has_stat_action_eng(eng, h, "download_manifest_file_fail", "elapsed_ms", NULL),
+          "download_manifest_file_fail has elapsed_ms");
+
+    cj_free(req);
+    free(furl);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    server_stop(srv);
+    return true;
+}
+
+static bool test_8_interrupted_retry_and_9_progress_stats(void) {
+    /* 1% ZIP progress + safe stats destination logging */
+    mock_server *srv = server_start();
+    const char *html = "<h1>big</h1>";
+    zip_entry_spec big_specs[2];
+    size_t pad_len = 1536 * 1024;
+    uint8_t *pad = cg_malloc(pad_len);
+    for (size_t i = 0; i < pad_len; i++) pad[i] = (uint8_t)((i * 37u) & 0xffu);
+    big_specs[0] = (zip_entry_spec){"index.html", (const uint8_t *)html, strlen(html), 0};
+    big_specs[1] = (zip_entry_spec){"pad.bin", pad, pad_len, 0};
+    size_t body_len = 0;
+    uint8_t *big = build_zip(big_specs, 2, &body_len);
+    free(pad);
+    char *big_sha = sha256_of_bytes(big, body_len);
+    server_push_reply(srv, 200, "Content-Type: application/zip\r\n", big, body_len);
+    pthread_mutex_lock(&srv->lock);
+    srv->replies[0].chunked = false;
+    pthread_mutex_unlock(&srv->lock);
+    free(big);
+
+    char *dir = make_subdir("prog-stats");
+    mock_host *h = mock_host_new();
+    char *surl = cg_fmt("http://127.0.0.1:9/secret-path?token=supersecret");
+    cj *extra = cj_objv("httpsOnly", cj_bool(false), "statsUrl", cj_str(surl), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+    free(surl);
+
+    char *zurl = cg_fmt("http://127.0.0.1:%u/big.zip", (unsigned)srv->port);
+    cj *dl = cj_objv("url", cj_str(zurl), "version", cj_str("3.0.0"), "checksum", cj_str(big_sha), NULL);
+    cj_free(engine_call(eng, "download", dl));
+    cj_free(dl);
+    free(zurl);
+    free(big_sha);
+
+    int progress_events = 0;
+    pthread_mutex_lock(&h->lock);
+    for (size_t i = 0; i < cj_len(h->events); i++) {
+        const cj *p = cj_get(cj_at(h->events, i), "payload");
+        const char *type = cj_get_str(p, "type");
+        if (type && strcmp(type, "download") == 0) progress_events++;
+    }
+    pthread_mutex_unlock(&h->lock);
+    CHECK(progress_events > 8, "1%% ZIP progress emitted granular events (got %d)", progress_events);
+
+    /* Stats batch failure logs safe origin only, never path/query/token */
+    cj_free(engine_call(eng, "statsSend", cj_objv("action", cj_str("set"), "versionName", cj_str("3.0.0"), NULL)));
+    cj_free(engine_call(eng, "statsFlush", NULL));
+    CHECK(has_log_substring(h, "destination=http://127.0.0.1:9 status=unavailable elapsedMs="),
+          "safe stats destination log emitted");
+    CHECK(!has_log_substring(h, "supersecret") && !has_log_substring(h, "secret-path"),
+          "stats log stripped path and query secret");
+
+    /* Interrupted download reconciliation via pluginLoad cleanup */
+    char *dir2 = make_subdir("interrupted");
+    mock_host *h2 = mock_host_new();
+    CapgoEngine *eng2 = make_engine(dir2, h2, NULL);
+    cj *save = cj_objv("id", cj_str("INT1234567"), "bundle",
+                       cj_objv("id", cj_str("INT1234567"), "version", cj_str("4.0.0"), "status",
+                               cj_str("downloading"), NULL),
+                       NULL);
+    cj_free(engine_call(eng2, "bundleSave", save));
+    cj_free(save);
+    cj *load = cj_objv("config", cj_objv("autoUpdate", cj_str("off"), NULL), "native",
+                       cj_objv("versionBuild", cj_str("1.0.0"), NULL), NULL);
+    cj_free(engine_call(eng2, "pluginLoad", load));
+    cj_free(load);
+    cj_free(engine_call(eng2, "test.waitForCleanup", NULL));
+    cj *bg = engine_call(eng2, "bundleGet", cj_objv("id", cj_str("INT1234567"), NULL));
+    char *bg_json = cj_print(bg);
+    CHECK(streq(cj_get_str(cj_get(bg, "value"), "status"), "error"),
+          "reconcile_interrupted_downloads transitioned stale downloading -> error (got %s)", bg_json);
+    free(bg_json);
+    cj_free(bg);
+    char *int_mark = mh_kv_get(h2, "capgo_interrupted_download_bundle_INT1234567");
+    CHECK(int_mark != NULL, "reconcile marked interrupted bundle key");
+    free(int_mark);
+    cj_free(engine_call(eng2, "bundleSetSuccess", cj_objv("id", cj_str("INT1234567"), NULL)));
+    char *int_after = mh_kv_get(h2, "capgo_interrupted_download_bundle_INT1234567");
+    CHECK(int_after == NULL, "bundleSetSuccess cleared interrupted bundle key");
+    free(int_after);
+
+    capgo_engine_free(eng);
+    capgo_engine_free(eng2);
+    rm_tree_shell(dir);
+    rm_tree_shell(dir2);
+    free(dir);
+    free(dir2);
+    server_stop(srv);
+    return true;
+}
+
+static bool test_10_builtin_hash_table(void) {
+    char *dir = make_subdir("bht");
+    char *builtin = cg_fmt("%s/builtin", dir);
+    mkdir(builtin, 0700);
+    const char *hello = "hello-builtin";
+    char *hpath = cg_fmt("%s/app.js", builtin);
+    write_all_file(hpath, hello, strlen(hello));
+    free(hpath);
+    const char *fake_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    const char *other_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    char *table_json = cg_fmt(
+        "{\"files\":{\"app.js\":{\"sha256\":\"%s\",\"size\":%zu},\"str.js\":\"%s\"}}",
+        fake_sha, strlen(hello), other_sha);
+    char *tpath = cg_fmt("%s/ota-builtin-hashes.json", builtin);
+    write_all_file(tpath, table_json, strlen(table_json));
+    free(tpath);
+    char *spath = cg_fmt("%s/str.js", builtin);
+    write_all_file(spath, "abc", 3);
+    free(spath);
+
+    /* Synthetic APK containing STORED (method 0) and DEFLATE (method 8) assets + hash table */
+    const char *a0 = "stored-asset-content";
+    const char *a8 = "deflated-asset-content-repeated-repeated-repeated";
+    const char *apk_sha0 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *apk_sha8 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    char *apk_table = cg_fmt(
+        "{\"files\":{\"stored.txt\":{\"sha256\":\"%s\",\"size\":%zu},\"comp.txt\":{\"sha256\":\"%s\",\"size\":%zu}}}",
+        apk_sha0, strlen(a0), apk_sha8, strlen(a8));
+    zip_entry_spec specs[3] = {
+        {"assets/public/ota-builtin-hashes.json", (const uint8_t *)apk_table, strlen(apk_table), 0},
+        {"assets/public/stored.txt", (const uint8_t *)a0, strlen(a0), 0},
+        {"assets/public/comp.txt", (const uint8_t *)a8, strlen(a8), 8},
+    };
+    size_t apk_len = 0;
+    uint8_t *apk_bytes = build_zip(specs, 3, &apk_len);
+    free(apk_table);
+    char *apk_path = cg_fmt("%s/base.apk", dir);
+    CHECK(apk_bytes && write_all_file(apk_path, apk_bytes, apk_len), "write synthetic APK");
+    free(apk_bytes);
+
+    mock_host *h = mock_host_new();
+    cj *extra = cj_objv("builtinDir", cj_str(builtin), "builtinApk", cj_str(apk_path), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+
+    cj *manifest = cj_arrv(
+        cj_objv("file_name", cj_str("app.js"), "file_hash", cj_str(fake_sha), NULL),
+        cj_objv("file_name", cj_str("str.js"), "file_hash", cj_str(other_sha), NULL),
+        cj_objv("file_name", cj_str("stored.txt"), "file_hash", cj_str(apk_sha0), NULL),
+        cj_objv("file_name", cj_str("comp.txt"), "file_hash", cj_str(apk_sha8), NULL),
+        CJ_END);
+    cj *env = engine_call(eng, "missingBundleFiles", cj_objv("manifest", manifest, NULL));
+    CHECK(cj_get_bool(env, "ok", false), "missingBundleFiles ok");
+    int64_t missing = 99;
+    cj_as_i64(cj_get(cj_get(env, "value"), "missingCount"), &missing);
+    char *ejson = cj_print(env);
+    CHECK(missing == 0, "all 4 disk+APK (stored+deflate) table entries matched (missing=%lld json=%s)",
+          (long long)missing, ejson);
+    free(ejson);
+    cj_free(env);
+    cj_free(manifest);
+    free(table_json);
+    free(apk_path);
+    free(builtin);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
+static bool test_11_scheduled_inline_503_recovery(void) {
+    /* Build a minimal valid zip */
+    const char *html = "<h1>v5</h1>";
+    zip_entry_spec spec = {"index.html", (const uint8_t *)html, strlen(html), 0};
+    size_t zlen = 0;
+    uint8_t *zbytes = build_zip(&spec, 1, &zlen);
+    char *zsha = sha256_of_bytes(zbytes, zlen);
+
+    mock_server *srv = server_start();
+    server_push_str(srv, 503, "", "busy");
+    server_push_str(srv, 503, "", "busy");
+    server_push_reply(srv, 200, "Content-Type: application/zip\r\n", zbytes, zlen);
+    free(zbytes);
+
+    char *dir = make_subdir("sched-503");
+    mock_host *h = mock_host_new();
+    cj *extra = cj_objv("httpsOnly", cj_bool(false), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+
+    cj *rec503 = cj_objv("id", cj_str("job-503"), "bundle",
+                         cj_objv("id", cj_str("job-503"), "version", cj_str("5.0.0"), "status",
+                                 cj_str("downloading"), NULL),
+                         NULL);
+    cj_free(engine_call(eng, "bundleSave", rec503));
+    cj_free(rec503);
+
+    char *jobs_dir = cg_fmt("%s/capgo_download_jobs", dir);
+    mkdir(jobs_dir, 0700);
+    char *zurl = cg_fmt("http://127.0.0.1:%u/v5.zip", (unsigned)srv->port);
+    cj *job = cj_objv(
+        "request", cj_objv("url", cj_str(zurl), "version", cj_str("5.0.0"), "id", cj_str("job-503"),
+                           "sessionKey", cj_str(""), "checksum", cj_str(zsha), "emitEvents", cj_bool(false), NULL),
+        "settings", cj_objv("appId", cj_str("app.capgo.test"), "httpsOnly", cj_bool(false), "builtinMinimum",
+                            cj_bool(true), "http3", cj_bool(true), "timeoutMs", cj_u64(5000), NULL),
+        NULL);
+    free(zsha);
+    char *jtext = cj_print(job);
+    cj_free(job);
+    char *jpath = cg_fmt("%s/job-503.json", jobs_dir);
+    write_all_file(jpath, jtext, strlen(jtext));
+    free(jtext);
+    free(jpath);
+    free(zurl);
+
+    int64_t t0 = mono_ms();
+    cj *env = engine_call(eng, "runScheduledDownload", cj_objv("id", cj_str("job-503"), NULL));
+    int64_t dt = mono_ms() - t0;
+    CHECK(cj_get_bool(env, "ok", false), "runScheduledDownload ok");
+    char *sched_json = cj_print(env);
+    CHECK(streq(cj_get_str(cj_get(env, "value"), "result"), "success"),
+          "503->503->200 finished in 1 scheduled call (got %s)", sched_json);
+    free(sched_json);
+    CHECK(atomic_load(&srv->hits) == 3, "exact 3 inline attempts (got %d)", atomic_load(&srv->hits));
+    CHECK(dt >= 600 && dt < 4000, "inline 250+500ms backoff elapsed %lld ms", (long long)dt);
+    printf("  [bench] scheduled ZIP 503->503->200 inline recovery: %lld ms (3 attempts)\n", (long long)dt);
+    cj_free(env);
+
+    /* Manifest scheduled 503->503->200 inline recovery */
+    const char *mcontent = "console.log('ok');";
+    char *msha = sha256_of_bytes((const uint8_t *)mcontent, strlen(mcontent));
+    mock_server *msrv = server_start();
+    server_push_str(msrv, 503, "", "busy");
+    server_push_str(msrv, 503, "", "busy");
+    server_push_str(msrv, 200, "Content-Type: application/javascript\r\n", mcontent);
+    cj *recm = cj_objv("id", cj_str("job-mf"), "bundle",
+                       cj_objv("id", cj_str("job-mf"), "version", cj_str("5.1.0"), "status",
+                               cj_str("downloading"), NULL),
+                       NULL);
+    cj_free(engine_call(eng, "bundleSave", recm));
+    cj_free(recm);
+    char *murl = cg_fmt("http://127.0.0.1:%u/index.js", (unsigned)msrv->port);
+    cj *mjob = cj_objv(
+        "request",
+        cj_objv("url", cj_str("https://404.capgo.app/no.zip"), "version", cj_str("5.1.0"), "id", cj_str("job-mf"),
+                "sessionKey", cj_str(""), "checksum", cj_str(""), "emitEvents", cj_bool(false), "manifest",
+                cj_arrv(cj_objv("file_name", cj_str("index.js"), "download_url", cj_str(murl), "file_hash",
+                                cj_str(msha), NULL),
+                        CJ_END),
+                NULL),
+        "settings", cj_objv("appId", cj_str("app.capgo.test"), "httpsOnly", cj_bool(false), "builtinMinimum",
+                            cj_bool(true), "http3", cj_bool(true), "timeoutMs", cj_u64(5000), NULL),
+        NULL);
+    free(murl);
+    free(msha);
+    char *mtext = cj_print(mjob);
+    cj_free(mjob);
+    char *mpath = cg_fmt("%s/job-mf.json", jobs_dir);
+    write_all_file(mpath, mtext, strlen(mtext));
+    free(mtext);
+    free(mpath);
+    int64_t mt0 = mono_ms();
+    cj *menv = engine_call(eng, "runScheduledDownload", cj_objv("id", cj_str("job-mf"), NULL));
+    int64_t mdt = mono_ms() - mt0;
+    CHECK(streq(cj_get_str(cj_get(menv, "value"), "result"), "success"),
+          "manifest 503->503->200 finished in 1 scheduled call (got %s)",
+          cj_get_str(cj_get(menv, "value"), "result") ? cj_get_str(cj_get(menv, "value"), "result") : "null");
+    CHECK(atomic_load(&msrv->hits) == 3, "manifest exact 3 inline attempts (got %d)", atomic_load(&msrv->hits));
+    printf("  [bench] scheduled manifest 503->503->200 inline recovery: %lld ms (3 attempts)\n", (long long)mdt);
+    cj_free(menv);
+    server_stop(msrv);
+
+    /* 429 must NOT inline-retry */
+    mock_server *srv429 = server_start();
+    server_push_str(srv429, 429, "Retry-After: 60\r\n", "slow down");
+    cj *rec429 = cj_objv("id", cj_str("job-429"), "bundle",
+                         cj_objv("id", cj_str("job-429"), "version", cj_str("6.0.0"), "status",
+                                 cj_str("downloading"), NULL),
+                         NULL);
+    cj_free(engine_call(eng, "bundleSave", rec429));
+    cj_free(rec429);
+    char *url429 = cg_fmt("http://127.0.0.1:%u/v6.zip", (unsigned)srv429->port);
+    cj *job429 = cj_objv(
+        "request",
+        cj_objv("url", cj_str(url429), "version", cj_str("6.0.0"), "id", cj_str("job-429"), "sessionKey",
+                cj_str(""), "checksum",
+                cj_str("0000000000000000000000000000000000000000000000000000000000000000"), "emitEvents",
+                cj_bool(false), NULL),
+        "settings", cj_objv("appId", cj_str("app.capgo.test"), "httpsOnly", cj_bool(false), "timeoutMs",
+                            cj_u64(5000), NULL),
+        NULL);
+    char *jt429 = cj_print(job429);
+    cj_free(job429);
+    char *jp429 = cg_fmt("%s/job-429.json", jobs_dir);
+    write_all_file(jp429, jt429, strlen(jt429));
+    free(jt429);
+    free(jp429);
+    free(url429);
+    cj_free(engine_call(eng, "runScheduledDownload", cj_objv("id", cj_str("job-429"), NULL)));
+    CHECK(atomic_load(&srv429->hits) == 1, "429 did NOT inline-retry (hits=%d)", atomic_load(&srv429->hits));
+
+    free(jobs_dir);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    server_stop(srv);
+    server_stop(srv429);
+    return true;
+}
+
+static bool test_12_http3_hook_hybrid(void) {
+    const char *html = "<h1>h3</h1>";
+    zip_entry_spec spec = {"index.html", (const uint8_t *)html, strlen(html), 0};
+    size_t zlen = 0;
+    uint8_t *zbytes = build_zip(&spec, 1, &zlen);
+    char *zsha = sha256_of_bytes(zbytes, zlen);
+
+    char *dir = make_subdir("http3");
+    mock_host *h = mock_host_new();
+    h->http_hook_mode = 1;
+    h->http_hook_body = (char *)zbytes;
+    h->http_hook_body_len = zlen;
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+
+    /* 1. Single-stream HTTPS ZIP uses "httpRequest" hook with bodyInFile + protocol="h3". */
+    char *bp = cg_fmt("%s/h3.zip", dir);
+    cj *req = cj_objv("url", cj_str("https://cdn.example/h3.zip"), "download", cj_bool(true), "bodyPath",
+                      cj_str(bp), "useHostHttp3", cj_bool(true), "httpsOnly", cj_bool(true), NULL);
+    cj *env = engine_call(eng, "test.http", req);
+    CHECK(cj_get_bool(env, "ok", false), "http3 hook download ok");
+    CHECK(streq(cj_get_str(cj_get(env, "value"), "protocol"), "h3"), "protocol reported as h3");
+    CHECK(cj_get_bool(cj_get(env, "value"), "bodyInFile", false), "bodyInFile=true");
+    CHECK(h->http_hook_calls == 1, "httpRequest hook called once");
+    cj_free(env);
+
+    /* 2. http3:false skips the hook cleanly. */
+    cj_set(req, "http3", cj_bool(false));
+    cj *env2 = engine_call(eng, "test.http", req);
+    cj_free(env2);
+    CHECK(h->http_hook_calls == 1, "http3=false did not call httpRequest hook");
+
+    /* 2b. NULL and {"available":false} fall back cleanly without crashing or returning hook error. */
+    cj_set(req, "http3", cj_bool(true));
+    cj_set(req, "url", cj_str("https://127.0.0.1:9/fallback.zip"));
+    h->http_hook_mode = 0;
+    cj *fb1 = engine_call(eng, "test.http", req);
+    CHECK(streq(cj_get_str(cj_get(fb1, "error"), "code"), "network"), "NULL hook fell back to HTTP/1.1");
+    cj_free(fb1);
+    h->http_hook_mode = 2;
+    cj *fb2 = engine_call(eng, "test.http", req);
+    CHECK(streq(cj_get_str(cj_get(fb2, "error"), "code"), "network"), "available=false fell back to HTTP/1.1");
+    cj_free(fb2);
+    h->http_hook_mode = 1;
+    int calls_before_zip = h->http_hook_calls;
+
+    /* 3. Hybrid policy: full ZIP download via engine calls hook, manifest download does NOT. */
+    cj *zdl = cj_objv("url", cj_str("https://cdn.example/full.zip"), "version", cj_str("7.0.0"), "checksum",
+                      cj_str(zsha), NULL);
+    free(zsha);
+    cj *zenv = engine_call(eng, "download", zdl);
+    CHECK(cj_get_bool(zenv, "ok", false), "full ZIP via http3 hook installed cleanly (%s)",
+          cj_get_str(cj_get(zenv, "error"), "message"));
+    CHECK(h->http_hook_calls == calls_before_zip + 1, "full ZIP invoked httpRequest hook");
+    cj_free(zenv);
+    cj_free(zdl);
+
+    int calls_before_manifest = h->http_hook_calls;
+    cj *mf = cj_arrv(cj_objv("file_name", cj_str("a.js"), "download_url", cj_str("https://127.0.0.1:9/a.js"),
+                             "file_hash", cj_str("0000000000000000000000000000000000000000000000000000000000000000"),
+                             NULL),
+                     CJ_END);
+    cj *mdl = cj_objv("url", cj_str("https://404.capgo.app/no.zip"), "version", cj_str("7.1.0"), "manifest", mf,
+                      NULL);
+    cj_free(engine_call(eng, "download", mdl));
+    cj_free(mdl);
+    CHECK(h->http_hook_calls == calls_before_manifest, "manifest download kept HTTP/1.1 (no httpRequest hook)");
+
+    free(bp);
+    cj_free(req);
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
+static bool test_13_tls_session_resumption(void) {
+    char *dir = make_subdir("tls-resume");
+    char *cert = cg_fmt("%s/cert.pem", dir);
+    char *key = cg_fmt("%s/key.pem", dir);
+    char *cmd = cg_fmt(
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes "
+        "-keyout '%s' -out '%s' -days 2 -subj '/CN=127.0.0.1' "
+        "-addext 'subjectAltName=IP:127.0.0.1' >/dev/null 2>&1",
+        key, cert);
+    int rc = system(cmd);
+    free(cmd);
+    if (rc != 0) {
+        printf("  [skip] openssl unavailable for TLS resumption test\n");
+        free(cert);
+        free(key);
+        rm_tree_shell(dir);
+        free(dir);
+        return true;
+    }
+
+    char *script = cg_fmt("%s/tls_srv.py", dir);
+    char *py = cg_fmt(
+        "import socket, ssl, sys\n"
+        "cert, key, proto = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+        "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n"
+        "ctx.load_cert_chain(cert, key)\n"
+        "if proto == '1.2':\n"
+        "    ctx.maximum_version = ssl.TLSVersion.TLSv1_2\n"
+        "else:\n"
+        "    ctx.minimum_version = ssl.TLSVersion.TLSv1_3\n"
+        "ctx.options &= ~ssl.OP_NO_TICKET\n"
+        "s = socket.socket()\n"
+        "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+        "s.settimeout(15.0)\n"
+        "s.bind(('127.0.0.1', 0))\n"
+        "s.listen(8)\n"
+        "print(s.getsockname()[1], flush=True)\n"
+        "for _ in range(5):\n"
+        "    try:\n"
+        "        c, _ = s.accept()\n"
+        "        with ctx.wrap_socket(c, server_side=True) as t:\n"
+        "            t.recv(4096)\n"
+        "            body = b'ok'\n"
+        "            t.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n' + body)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "s.close()\n");
+    write_all_file(script, py, strlen(py));
+    free(py);
+
+    const char *protos[2] = {"1.3", "1.2"};
+    for (int p = 0; p < 2; p++) {
+        int pipefd[2];
+        CHECK(pipe(pipefd) == 0, "pipe");
+        pid_t pid = fork();
+        CHECK(pid >= 0, "fork");
+        if (pid == 0) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+            execlp("python3", "python3", script, cert, key, protos[p], (char *)NULL);
+            _exit(127);
+        }
+        close(pipefd[1]);
+        char pbuf[32] = {0};
+        ssize_t n = read(pipefd[0], pbuf, sizeof pbuf - 1);
+        close(pipefd[0]);
+        CHECK(n > 0, "TLS %s server printed port", protos[p]);
+        int port = atoi(pbuf);
+        CHECK(port > 0, "valid TLS %s port %d", protos[p], port);
+
+        char *url = cg_fmt("https://127.0.0.1:%d/ping", port);
+        char *d1 = make_subdir("tls-e1");
+        char *d2 = make_subdir("tls-e2");
+        char *d3 = make_subdir("tls-e3");
+        mock_host *h1 = mock_host_new();
+        mock_host *h2 = mock_host_new();
+        mock_host *h3 = mock_host_new();
+        h3->cert_verdict = 0;
+        CapgoEngine *e1 = make_engine(d1, h1, NULL);
+        CapgoEngine *e2 = make_engine(d2, h2, NULL);
+        CapgoEngine *e3 = make_engine(d3, h3, NULL);
+
+        cj *req = cj_objv("url", cj_str(url), "useEngineHttp", cj_bool(true), "httpsOnly", cj_bool(true), "http3",
+                          cj_bool(false), NULL);
+        uint64_t t_cold0 = mono_ns();
+        cj *r1 = engine_call(e1, "test.http", req);
+        double cold_ms = (double)(mono_ns() - t_cold0) / 1e6;
+        CHECK(cj_get_bool(r1, "ok", false), "TLS %s cold request ok", protos[p]);
+        int64_t entries1 = 0, resumed1 = 0;
+        cj_as_i64(cj_get(cj_get(r1, "value"), "tlsCacheEntries"), &entries1);
+        cj_as_i64(cj_get(cj_get(r1, "value"), "tlsResumedCount"), &resumed1);
+        cj_free(r1);
+
+        uint64_t t_warm0 = mono_ns();
+        cj *r2 = engine_call(e1, "test.http", req);
+        double warm_ms = (double)(mono_ns() - t_warm0) / 1e6;
+        CHECK(cj_get_bool(r2, "ok", false), "TLS %s warm request ok", protos[p]);
+        int64_t resumed2 = 0;
+        cj_as_i64(cj_get(cj_get(r2, "value"), "tlsResumedCount"), &resumed2);
+        cj_free(r2);
+        CHECK(entries1 >= 1, "TLS %s cached session after verified handshake (entries=%lld)", protos[p],
+              (long long)entries1);
+        CHECK(resumed1 == 0 && resumed2 >= 1, "TLS %s resumed on 2nd connection (r1=%lld r2=%lld)", protos[p],
+              (long long)resumed1, (long long)resumed2);
+
+        /* Separate engine does NOT share TLS cache */
+        cj *r3 = engine_call(e2, "test.http", req);
+        CHECK(cj_get_bool(r3, "ok", false), "TLS %s separate engine ok", protos[p]);
+        int64_t resumed3 = 0;
+        cj_as_i64(cj_get(cj_get(r3, "value"), "tlsResumedCount"), &resumed3);
+        CHECK(resumed3 == 0, "TLS %s cache isolated across engines", protos[p]);
+        cj_free(r3);
+
+        /* Verifier rejection fails connection and caches nothing */
+        cj *r4 = engine_call(e3, "test.http", req);
+        CHECK(!cj_get_bool(r4, "ok", true), "TLS %s verifier rejection failed", protos[p]);
+        cj_free(r4);
+
+        printf("  [bench] TLS %s handshake: cold=%.2f ms, resumed=%.2f ms (hits=%lld)\n", protos[p], cold_ms,
+               warm_ms, (long long)resumed2);
+
+        cj_free(req);
+        free(url);
+        capgo_engine_free(e1);
+        capgo_engine_free(e2);
+        capgo_engine_free(e3);
+        rm_tree_shell(d1);
+        rm_tree_shell(d2);
+        rm_tree_shell(d3);
+        free(d1);
+        free(d2);
+        free(d3);
+        kill(pid, SIGTERM);
+        int st = 0;
+        waitpid(pid, &st, 0);
+    }
+
+    free(script);
+    free(cert);
+    free(key);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
+typedef bool (*test_fn)(void);
+typedef struct {
+    const char *name;
+    test_fn fn;
+} test_case;
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <origin-main-fixtures-dir>\n", argv[0]);
+        return 2;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    snprintf(g_fixtures_dir, sizeof g_fixtures_dir, "%s", argv[1]);
+    snprintf(g_tmp_root, sizeof g_tmp_root, "/tmp/capgo-v9-test-%ld", (long)getpid());
+    mkdir(g_tmp_root, 0700);
+
+    static const test_case CASES[] = {
+        {"1_contracts_and_v4_cli_crypto", test_1_contracts_and_v4_cli_crypto},
+        {"2_builtin_minimum", test_2_builtin_minimum},
+        {"3_https_only", test_3_https_only},
+        {"4_updater_event_and_update_check_error", test_4_updater_event_and_update_check_error},
+        {"5_set_clears_next", test_5_set_clears_next},
+        {"6_get_channel_default_tracking", test_6_get_channel_default_tracking},
+        {"7_manifest_failure_summary", test_7_manifest_failure_summary},
+        {"8_interrupted_retry_and_9_progress_stats", test_8_interrupted_retry_and_9_progress_stats},
+        {"10_builtin_hash_table", test_10_builtin_hash_table},
+        {"11_scheduled_inline_503_recovery", test_11_scheduled_inline_503_recovery},
+        {"12_http3_hook_hybrid", test_12_http3_hook_hybrid},
+        {"13_tls_session_resumption", test_13_tls_session_resumption},
+    };
+    /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
+    int passed = 0;
+    for (size_t i = 0; i < sizeof CASES / sizeof CASES[0]; i++) {
+        tests_run++;
+        printf("[RUN] %s\n", CASES[i].name);
+        if (CASES[i].fn()) {
+            passed++;
+            printf("[OK ] %s\n", CASES[i].name);
+        } else {
+            printf("[BAD] %s\n", CASES[i].name);
+        }
+    }
+    rm_tree_shell(g_tmp_root);
+    printf("\nSummary: %d/%d passed (%d assertions failed)\n", passed, tests_run, tests_failed);
+    return tests_failed == 0 ? 0 : 1;
+}

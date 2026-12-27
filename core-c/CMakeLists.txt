@@ -6,6 +6,9 @@
 # AES, SHA-256, RSA big numbers) and the Brotli decoder. zlib comes from the platform
 # (Android NDK, Apple SDKs, Linux).
 cmake_minimum_required(VERSION 3.20)
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "16.0" CACHE STRING "Minimum iOS deployment version")
+endif()
 project(capgo_updater_core_c C)
 
 set(CMAKE_C_STANDARD 11)
@@ -112,6 +115,24 @@ else()
   target_link_options(capgo_updater_core PRIVATE -Wl,--gc-sections)
 endif()
 
+# Release size/speed tuning: optimize control-plane C files for size (-Os) while keeping
+# hot crypto, archive, Mbed TLS, and Brotli paths at -O3. Enable ThinLTO on non-Apple shared
+# Clang builds (Android .so) only; never on static iOS .a, sanitizer, or fuzz builds.
+if(NOT CAPGO_SANITIZE AND NOT CAPGO_FUZZ AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+  set(CAPGO_CTRL_SOURCES ${CORE_SOURCES})
+  list(FILTER CAPGO_CTRL_SOURCES EXCLUDE REGEX ".*/src/(crypto/|engine/archive\\.c$|engine/fsutil\\.c$)")
+  set_source_files_properties(${CAPGO_CTRL_SOURCES} PROPERTIES COMPILE_OPTIONS
+    "-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers;$<$<CONFIG:Release>:-Os>")
+  set(CAPGO_HOT_SOURCES ${CORE_SOURCES})
+  list(FILTER CAPGO_HOT_SOURCES INCLUDE REGEX ".*/src/(crypto/|engine/archive\\.c$|engine/fsutil\\.c$)")
+  set_source_files_properties(${CAPGO_HOT_SOURCES} PROPERTIES COMPILE_OPTIONS
+    "-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers;$<$<CONFIG:Release>:-O3>")
+  if(CAPGO_SHARED AND NOT APPLE)
+    target_compile_options(capgo_updater_core PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+    target_link_options(capgo_updater_core PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+  endif()
+endif()
+
 if(CAPGO_SANITIZE)
   target_compile_options(capgo_updater_core PRIVATE -fsanitize=${CAPGO_SANITIZE} -fno-omit-frame-pointer -g)
   target_link_options(capgo_updater_core PRIVATE -fsanitize=${CAPGO_SANITIZE})
@@ -138,6 +159,27 @@ find_package(Threads REQUIRED)
 target_link_libraries(capgo_updater_core PRIVATE ZLIB::ZLIB Threads::Threads)
 if(ANDROID)
   target_link_libraries(capgo_updater_core PRIVATE log)
+endif()
+
+# Standalone C parity tests (v9.1.9 contracts, security invariants, HTTP/3 hook, TLS resumption).
+if(CAPGO_TEST_SUPPORT AND NOT CAPGO_FUZZ AND NOT CMAKE_CROSSCOMPILING)
+  add_executable(capgo_c_v9_tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v9_parity.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/rt/json.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/rt/str.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/text.c)
+  target_include_directories(capgo_c_v9_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(capgo_c_v9_tests PRIVATE _GNU_SOURCE _DARWIN_C_SOURCE _FILE_OFFSET_BITS=64)
+  target_compile_options(capgo_c_v9_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+  if(CAPGO_SANITIZE)
+    target_compile_options(capgo_c_v9_tests PRIVATE -fsanitize=${CAPGO_SANITIZE} -fno-omit-frame-pointer -g)
+    target_link_options(capgo_c_v9_tests PRIVATE -fsanitize=${CAPGO_SANITIZE})
+  endif()
+  target_link_libraries(capgo_c_v9_tests PRIVATE capgo_updater_core ZLIB::ZLIB Threads::Threads)
+  if(NOT APPLE)
+    target_link_libraries(capgo_c_v9_tests PRIVATE m)
+  endif()
 endif()
 
 # libFuzzer targets (fuzz/<target>.c, same targets and corpus as core/fuzz): clang only, built

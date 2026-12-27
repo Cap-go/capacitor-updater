@@ -136,6 +136,9 @@ void cg_download_request_clear(cg_download_request *request);
 /* Transfer failures a later attempt can fix (network_error, timeout, incomplete_download,
  * retryable http_error). */
 bool cg_download_is_retryable_download_error(const cg_error *error);
+/* Strict fast inline retry policy (250/500 ms backoff, max 3 attempts): ONLY transient
+ * transport errors, HTTP 408, and HTTP 5xx (NEVER 429, TLS, checksum, crypto, storage). */
+bool cg_download_is_fast_inline_retryable(const cg_error *error);
 /* Whether a transfer failure can succeed on a later attempt. */
 bool cg_download_net_error_retryable(const cg_net_error *error);
 /* Error code of a transfer failure (static string). */

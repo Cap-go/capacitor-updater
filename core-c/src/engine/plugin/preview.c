@@ -22,6 +22,7 @@
 #include "engine/store.h"
 #include "host.h"
 #include "net_url.h"
+#include "policy.h"
 #include "rt/str.h"
 
 #define PREVIEW_NOTICE_DELAY_MS 600
@@ -1027,6 +1028,16 @@ cj *cg_preview_method_start_preview_session(cg_engine *engine, const cj *args, c
         cg_plugin_preview_loader(engine, false, "preview-session-invalid-payload");
         free(app_id);
         return cg_rejection_new(rejection, "Invalid preview payloadUrl");
+    }
+    if (payload_url && !cg_policy_https_only_allowed(payload_url, CG_CONFIG_FLAG(engine, https_only))) {
+        char *message = cg_policy_https_only_message(payload_url);
+        cg_host_log(&engine->host, CG_ERROR, message);
+        cg_plugin_preview_loader(engine, false, "preview-session-https-only");
+        cg_rejection_new(rejection, message);
+        free(message);
+        free(app_id);
+        free(payload_url);
+        return NULL;
     }
     if (!prepare_preview_fallback_if_needed(engine)) {
         cg_plugin_preview_loader(engine, false, "preview-session-fallback-failed");

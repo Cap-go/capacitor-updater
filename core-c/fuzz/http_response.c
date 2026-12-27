@@ -30,6 +30,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     fz_server_set_response(data + 1, size - 1);
     cg_host host = {fz_host_callbacks()};
     cg_http *http = cg_http_new(&host, "capgo-fuzz", 2000);
+    /* Bit 1 toggles httpsOnly so both HTTP parsing/redirects and httpsOnly enforcement are fuzzed. */
+    cg_http_set_https_only(http, (data[0] & 2) != 0);
     char url[64];
     snprintf(url, sizeof url, "http://127.0.0.1:%u/fuzz", (unsigned)port);
     cg_net_error err = CG_NET_ERROR_INIT;

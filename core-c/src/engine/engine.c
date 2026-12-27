@@ -96,11 +96,15 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     engine->http = cg_http_new(&engine->host, user_agent, config->timeout_ms);
     free(user_agent);
     cg_http_set_allow_https_to_http_redirect(engine->http, config->allow_https_to_http_redirect);
+    cg_http_set_https_only(engine->http, config->https_only);
+    cg_http_set_http3(engine->http, config->http3);
     cg_mutex_init(&engine->config_lock);
     cg_mutex_init(&engine->config_write);
     engine->config = config;
     cg_stats_state_init(&engine->stats);
     cg_mutex_init(&engine->delete_lock);
+    cg_mutex_init(&engine->floor_lock);
+    cg_mutex_init(&engine->retry_lock);
     cg_download_map_init(&engine->downloads);
     cg_plugin_init(&engine->plugin);
     atomic_init(&engine->downloads_detached, false);
@@ -115,6 +119,10 @@ static void engine_drop(cg_engine *engine) {
     cg_stats_shutdown_stats(engine);
     cg_plugin_destroy(&engine->plugin);
     cg_download_map_destroy(&engine->downloads);
+    cg_mutex_destroy(&engine->retry_lock);
+    free(engine->last_version_floor_rejection);
+    engine->last_version_floor_rejection = NULL;
+    cg_mutex_destroy(&engine->floor_lock);
     cg_mutex_destroy(&engine->delete_lock);
     cg_stats_state_destroy(&engine->stats);
     cg_config_release(engine->config);
@@ -227,6 +235,8 @@ bool cg_engine_configure(cg_engine *engine, const cj *value, cg_error *err) {
         return false;
     }
     bool allow_downgrade = config->allow_https_to_http_redirect;
+    bool https_only = config->https_only;
+    bool http3 = config->http3;
     uint64_t timeout_ms = config->timeout_ms;
     char *user_agent;
     http_settings(config, &user_agent);
@@ -234,6 +244,8 @@ bool cg_engine_configure(cg_engine *engine, const cj *value, cg_error *err) {
     cg_http_set_user_agent(engine->http, user_agent);
     cg_http_set_timeout(engine->http, timeout_ms);
     cg_http_set_allow_https_to_http_redirect(engine->http, allow_downgrade);
+    cg_http_set_https_only(engine->http, https_only);
+    cg_http_set_http3(engine->http, http3);
     free(user_agent);
     return true;
 }

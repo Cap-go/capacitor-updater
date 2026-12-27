@@ -35,6 +35,10 @@ void cg_apk_index_release(cg_apk_index *index);
 /* Number of indexed entries. */
 size_t cg_apk_index_len(const cg_apk_index *index);
 
+/* Returns the uncompressed byte length of `name` (stored or compressed) from the central
+ * directory without decompressing the entry. */
+bool cg_apk_index_entry_size(const cg_apk_index *index, const char *name, uint64_t *size_out);
+
 /* ApkIndex::with_entry: a reader over the decompressed bytes of name (stored, or raw deflate
  * without CRC check); NULL when the entry is missing, its local header is unreadable or it uses
  * an unsupported compression method. Rust returns None when its closure fails: callers treat a

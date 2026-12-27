@@ -83,6 +83,7 @@ typedef struct {
     cg_net_headers headers;
     uint8_t *body; /* malloc'd, NUL-terminated (not counted in body_len); never NULL after success */
     size_t body_len;
+    char *protocol; /* e.g. "http/1.1" or "h3"; malloc'd or NULL */
 } cg_net_response;
 
 const char *cg_net_response_header(const cg_net_response *response, const char *name);
@@ -99,18 +100,21 @@ typedef struct {
     cg_net_headers headers;
     bool has_content_length;
     uint64_t content_length;
+    bool body_in_file; /* true when host HTTP/3 transport already wrote the body to body_path */
+    char *protocol;    /* e.g. "http/1.1" or "h3"; malloc'd or NULL */
 } cg_net_stream_head;
 
 const char *cg_net_stream_head_header(const cg_net_stream_head *head, const char *name);
 void cg_net_stream_head_clear(cg_net_stream_head *head);
 
-typedef enum { CG_NET_STREAM_HEAD = 0, CG_NET_STREAM_CHUNK } cg_net_stream_kind;
+typedef enum { CG_NET_STREAM_HEAD = 0, CG_NET_STREAM_CHUNK, CG_NET_STREAM_WRITTEN } cg_net_stream_kind;
 
 typedef struct {
     cg_net_stream_kind kind;
     const cg_net_stream_head *head; /* CG_NET_STREAM_HEAD */
     const uint8_t *data;            /* CG_NET_STREAM_CHUNK */
     size_t len;
+    uint64_t written;               /* CG_NET_STREAM_WRITTEN */
 } cg_net_stream;
 
 /* Download event handler: return false with *err set to abort the transfer (the error is
@@ -131,6 +135,14 @@ char *cg_http_get_user_agent(cg_http *http);
 /* Connect/read/write timeout (0 keeps the 20 s default). Downloads use at least 60 s. */
 void cg_http_set_timeout(cg_http *http, uint64_t timeout_ms);
 void cg_http_set_allow_https_to_http_redirect(cg_http *http, bool allow);
+/* Defaults to true in cg_http_new. When true, non-HTTPS URLs and redirects are rejected
+ * (overriding allow_https_to_http_redirect). */
+void cg_http_set_https_only(cg_http *http, bool enabled);
+/* Defaults to true in cg_http_new. Controls host "httpRequest" HTTP/3 hook dispatch on
+ * single-stream HTTPS downloads. */
+void cg_http_set_http3(cg_http *http, bool enabled);
+size_t cg_http_tls_resumed_count(cg_http *http);
+size_t cg_http_tls_cache_entries(cg_http *http);
 
 /* Sends a request (follows up to 5 redirects) and buffers the (API sized, gzip decoded) body.
  * `body` NULL = no body (no Content-Length). Non-2xx statuses are responses, not errors.
@@ -148,6 +160,14 @@ bool cg_http_send_json(cg_http *http, const char *method, const char *url, const
 bool cg_http_download(cg_http *http, const char *url, const cg_net_header *headers, size_t header_count,
                       cg_net_stream_handler handler, void *context, cg_net_stream_head *head_out,
                       cg_net_error *err);
+
+/* Like cg_http_download, allowing single-stream HTTPS transfers (when `use_host_http3` and
+ * `http3` are enabled) to delegate each hop to the host "httpRequest" hook with optional
+ * direct-to-file output at `body_path`. Falls back transparently to built-in HTTP/1.1 when
+ * the host hook returns NULL or {"available": false}. */
+bool cg_http_download_to(cg_http *http, const char *url, const cg_net_header *headers, size_t header_count,
+                         const char *body_path, bool use_host_http3, cg_net_stream_handler handler, void *context,
+                         cg_net_stream_head *head_out, cg_net_error *err);
 
 /* A redirect may never downgrade HTTPS to plain HTTP unless explicitly allowed. */
 bool cg_net_redirect_allowed(const char *from_scheme, const char *to_scheme, bool allow_downgrade);

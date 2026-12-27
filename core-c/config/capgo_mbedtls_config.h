@@ -15,7 +15,13 @@
 /* ARMv8 SHA-256 instructions when the CPU has them (AES uses AESCE by default). */
 #define MBEDTLS_SHA256_USE_ARMV8_A_CRYPTO_IF_PRESENT
 
-/* Server side, DTLS and session caches: client only. */
+/* Server side and DTLS: client only. Client-side TLS 1.2/1.3 session resumption uses a
+ * per-cg_http serialized session cache (net_tls.c) with ephemeral PSK (PFS) only; server
+ * ticket/cache helpers stay disabled.
+ *
+ * Note: Mbed TLS 3.6 does not support Ed25519 X.509/TLS leaf certificates. On iOS/Android,
+ * single-stream ZIP transfers using the host HTTP/3 transport hook (URLSession / HttpEngine)
+ * handle Ed25519 certificates natively without adding another TLS library to core-c. */
 #undef MBEDTLS_SSL_SRV_C
 #undef MBEDTLS_SSL_PROTO_DTLS
 #undef MBEDTLS_SSL_DTLS_ANTI_REPLAY
@@ -29,7 +35,8 @@
 #undef MBEDTLS_SSL_EARLY_DATA
 #undef MBEDTLS_SSL_RENEGOTIATION
 #undef MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_PSK_ENABLED
-#undef MBEDTLS_SSL_TLS1_3_KEY_EXCHANGE_MODE_PSK_EPHEMERAL_ENABLED
+#undef MBEDTLS_SSL_MAX_FRAGMENT_LENGTH
+#undef MBEDTLS_SSL_ALPN
 #undef MBEDTLS_KEY_EXCHANGE_PSK_ENABLED
 #undef MBEDTLS_KEY_EXCHANGE_DHE_PSK_ENABLED
 #undef MBEDTLS_KEY_EXCHANGE_ECDHE_PSK_ENABLED
@@ -63,6 +70,9 @@
 #undef MBEDTLS_CCM_C
 #undef MBEDTLS_NIST_KW_C
 #undef MBEDTLS_CMAC_C
+#undef MBEDTLS_CIPHER_MODE_CFB
+#undef MBEDTLS_CIPHER_MODE_OFB
+#undef MBEDTLS_CIPHER_MODE_XTS
 #undef MBEDTLS_RIPEMD160_C
 #undef MBEDTLS_MD5_C
 #undef MBEDTLS_LMS_C

@@ -58,8 +58,9 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         cj *out = cj_objv("defaultChannel", cj_str(config->default_channel), "customId", cj_str(config->custom_id),
                           "statsUrl", cj_str(config->stats_url), "channelUrl", cj_str(config->channel_url),
                           "updateUrl", cj_str(config->update_url), "keyId", cj_str(config->key_id),
-                          "previewSession", cj_bool(config->preview_session), "userAgent",
-                          cj_str_own(cg_engine_user_agent(engine)), NULL);
+                          "previewSession", cj_bool(config->preview_session), "httpsOnly",
+                          cj_bool(config->https_only), "builtinMinimum", cj_bool(config->builtin_minimum), "http3",
+                          cj_bool(config->http3), "userAgent", cj_str_own(cg_engine_user_agent(engine)), NULL);
         cg_config_release(config);
         return out;
     }
@@ -316,7 +317,9 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         return cg_backend_unset_channel(engine, opt_str(input, "persistKey"),
                                         cg_or_empty(opt_str(input, "configDefaultChannel")),
                                         flag(input, "allowSetDefaultChannel", true));
-    if (IS("getChannel")) return cg_backend_get_channel(engine, opt_str(input, "persistKey"));
+    if (IS("getChannel"))
+        return cg_backend_get_channel(engine, opt_str(input, "persistKey"),
+                                      cg_or_empty(opt_str(input, "configDefaultChannel")));
     if (IS("listChannels")) return cg_backend_list_channels(engine);
     if (IS("bundleDownloadSize")) {
         const cj *manifest = cj_get(input, "manifest");

@@ -260,6 +260,27 @@ static cj *contract_policy(const char *name, const cj *input, cg_error *err, boo
         if (!opt_str(input, "value", &value, err)) return NULL;
         return cj_objv("status", cj_str(cg_bundle_parse_bundle_status(value)), NULL);
     }
+    if (strcmp(name, "builtinMinimum") == 0) {
+        const char *bundle_version, *native_version;
+        bool builtin_minimum;
+        if (!opt_str(input, "bundleVersion", &bundle_version, err) ||
+            !opt_str(input, "nativeVersion", &native_version, err) ||
+            !req_bool(input, "builtinMinimum", &builtin_minimum, err))
+            return NULL;
+        cg_version_order order;
+        bool blocked = cg_policy_builtin_minimum_blocks(bundle_version, native_version, builtin_minimum, &order);
+        const char *order_str = order == CG_VERSION_BELOW ? "below"
+                              : order == CG_VERSION_SAME  ? "same"
+                              : order == CG_VERSION_ABOVE ? "above"
+                                                          : "unparseable";
+        return cj_objv("order", cj_str(order_str), "blocked", cj_bool(blocked), NULL);
+    }
+    if (strcmp(name, "httpsOnly") == 0) {
+        const char *url;
+        bool https_only;
+        if (!opt_str(input, "url", &url, err) || !req_bool(input, "httpsOnly", &https_only, err)) return NULL;
+        return cj_objv("allowed", cj_bool(cg_policy_https_only_allowed(url, https_only)), NULL);
+    }
     *handled = false;
     return NULL;
 }
@@ -394,6 +415,27 @@ static cj *contract_crypto(const char *name, const cj *input, cg_error *err, boo
         if (!opt_str(input, "sessionKey", &session_key, err)) return NULL;
         return cj_objv("valid", cj_bool(cg_crypto_is_valid_session_key(session_key)), NULL);
     }
+    if (strcmp(name, "sessionKeyRequired") == 0) {
+        bool public_key_present;
+        const char *session_key;
+        if (!req_bool(input, "publicKeyPresent", &public_key_present, err) ||
+            !opt_str(input, "sessionKey", &session_key, err))
+            return NULL;
+        bool valid = cg_crypto_is_valid_session_key(session_key);
+        return cj_objv("sessionKeyValid", cj_bool(valid), "required", cj_bool(public_key_present && !valid), NULL);
+    }
+    if (strcmp(name, "ciphertextChecksum") == 0) {
+        const char *content, *expected;
+        if (!str_or_empty(input, "content", &content, err) || !opt_str(input, "expectedSha256", &expected, err))
+            return NULL;
+        char *actual = cg_checksum_sha256_hex((const uint8_t *)content, strlen(content));
+        cg_ciphertext_verdict verdict = cg_crypto_verify_ciphertext_digest(actual, expected);
+        free(actual);
+        const char *result = verdict == CG_CIPHERTEXT_OK      ? "ok"
+                           : verdict == CG_CIPHERTEXT_MISSING ? "missing"
+                                                              : "mismatch";
+        return cj_objv("result", cj_str(result), NULL);
+    }
     if (strcmp(name, "keyId") == 0) {
         const char *public_key;
         if (!str_or_empty(input, "publicKey", &public_key, err)) return NULL;
@@ -436,6 +478,17 @@ static cj *contract_crypto(const char *name, const cj *input, cg_error *err, boo
             return NULL;
         char *decrypted = cg_crypto_decrypt_checksum(checksum, public_key, err);
         return decrypted ? cj_objv("checksum", cj_str_own(decrypted), NULL) : NULL;
+    }
+    if (strcmp(name, "decryptBundleChecksum") == 0) {
+        const char *checksum, *public_key;
+        if (!str_or_empty(input, "checksum", &checksum, err) || !str_or_empty(input, "publicKey", &public_key, err))
+            return NULL;
+        cg_bundle_checksum parsed = {0};
+        if (!cg_crypto_decrypt_bundle_checksum(checksum, public_key, &parsed, err)) return NULL;
+        cj *out = cj_objv("decryptedHex", cj_str(parsed.plain), "ciphertextHex",
+                          parsed.ciphertext ? cj_str(parsed.ciphertext) : cj_null(), NULL);
+        cg_bundle_checksum_clear(&parsed);
+        return out;
     }
     /* What download.c runs on a zip: session key, then in-place AES-CBC decryption. */
     if (strcmp(name, "decryptFile") == 0) {
