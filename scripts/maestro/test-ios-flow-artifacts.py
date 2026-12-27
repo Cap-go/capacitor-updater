@@ -1572,6 +1572,16 @@ run_edge_case_once edge-direct-network-drop
     def test_hosted_preflight_overlaps_only_read_only_probes(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')
 
+    def test_global_probe_waits_for_eof_without_decoding_preferences(self):
+        sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
+        with mock.patch.dict(sample.__globals__, SIMCTL=('simctl',)), mock.patch.object(
+            subprocess, 'run', side_effect=[mock.Mock(stdout=bytes([255])), mock.Mock(stdout='1\n')]
+        ) as run:
+            self.assertEqual(sample('spawn', 'device', 'defaults', 'read', '-g'), '')
+            self.assertEqual(sample('spawn', 'device', 'defaults', 'read', 'com.apple.Accessibility', 'ReduceMotionEnabled'), '1')
+            self.assertEqual([call.kwargs['stdout'] for call in run.call_args_list], [subprocess.PIPE] * 2)
+            self.assertEqual([call.kwargs['text'] for call in run.call_args_list], [False, True])
+
     def test_fast_ui_cannot_authorize_write_after_preference_timeout(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         run = mock.Mock(side_effect=subprocess.TimeoutExpired('xcrun', 3))
@@ -1579,7 +1589,7 @@ run_edge_case_once edge-direct-network-drop
                 mock.patch.object(subprocess, 'run', run), ThreadPoolExecutor(max_workers=1) as worker:
             self.assertIs(ready('device', time.monotonic(), worker), False)
         run.assert_called_once_with(['xcrun', 'simctl', 'spawn', 'device', 'defaults', 'read', '-g'],
-                                    check=True, stdout=subprocess.DEVNULL, text=True, timeout=3)
+                                    check=True, stdout=subprocess.PIPE, text=False, timeout=3)
 
     def test_fast_ui_waits_for_guest_preferences_before_write(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-preflight')

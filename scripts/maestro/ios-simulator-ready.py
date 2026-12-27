@@ -67,14 +67,16 @@ def probe_command():
 def sample(*args):
     # A late response cannot count. Reap the stale client before sampling
     # again, staying in the supervisor's process group for cancellation.
-    # Global preferences are a latency probe only. Avoid piping and decoding
-    # the whole domain on every sample. UI and write confirmation need values.
+    # Keep a pipe even for the latency-only global read. On older Python,
+    # communicate() waits for pipe EOF, while a timed wait without pipes
+    # polls for exit in steps of up to 50 ms against a 500 ms gate.
+    # Only decode UI and write confirmation values.
     discard = args[-3:] == ("defaults", "read", "-g")
     start = time.monotonic()
     try:
         result = subprocess.run(
-            [*SIMCTL, *args], check=True, stdout=subprocess.DEVNULL if discard else subprocess.PIPE,
-            text=True, timeout=MAX_LATENCY,
+            [*SIMCTL, *args], check=True, stdout=subprocess.PIPE,
+            text=not discard, timeout=MAX_LATENCY,
         )
     except subprocess.TimeoutExpired:
         print(f"[bootstrap] {args[0]} probe exceeded {MAX_LATENCY}s")
