@@ -1117,9 +1117,12 @@ static bool finish_zip_download(cg_engine *engine, const cg_download_request *re
         const char *stat = cg_extract_error_stat(&extract_error);
         if (stat) stat_version(engine, stat, request->version);
         bool cancelled = extract_error.kind == CG_EXTRACT_CANCELLED;
-        if (!cancelled) stat_version(engine, "unzip_fail", request->version);
-        cg_err_set_own(err, cancelled ? "download_stopped" : "unzip_fail",
-                       cg_extract_error_message(&extract_error, NULL));
+        bool insufficient_space = extract_error.kind == CG_EXTRACT_INSUFFICIENT_DISK_SPACE;
+        if (!cancelled && !insufficient_space) stat_version(engine, "unzip_fail", request->version);
+        const char *code = cancelled            ? "download_stopped"
+                           : insufficient_space ? "insufficient_disk_space"
+                                                : "unzip_fail";
+        cg_err_set_own(err, code, cg_extract_error_message(&extract_error, NULL));
         cg_extract_error_clear(&extract_error);
         free(extract_dir);
         free(checksum);

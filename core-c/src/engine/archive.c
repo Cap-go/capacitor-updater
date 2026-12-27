@@ -1176,6 +1176,7 @@ const char *cg_extract_error_stat(const cg_extract_error *error) {
     case CG_EXTRACT_WINDOWS_PATH: return "windows_path_fail";
     case CG_EXTRACT_PATH_ESCAPE: return "canonical_path_fail";
     case CG_EXTRACT_DIRECTORY: return "directory_path_fail";
+    case CG_EXTRACT_INSUFFICIENT_DISK_SPACE: return "insufficient_disk_space";
     default: return NULL;
     }
 }
@@ -1187,6 +1188,8 @@ char *cg_extract_error_message(const cg_extract_error *error, size_t *len) {
     case CG_EXTRACT_PATH_ESCAPE: prefix = "Unzip failed: entry escapes bundle: "; break;
     case CG_EXTRACT_DIRECTORY: prefix = "Failed to ensure directory: "; break;
     case CG_EXTRACT_CANCELLED: prefix = "download_stopped"; break;
+    case CG_EXTRACT_INSUFFICIENT_DISK_SPACE:
+    case CG_EXTRACT_FAILED:
     default: break;
     }
     cg_buf out = {0};
@@ -1322,6 +1325,8 @@ typedef struct {
     const zip_archive *za;
     file_entry *files;
     size_t count;
+    uint64_t max_uncompressed_bytes;
+    atomic_uint_fast64_t total_written;
     atomic_size_t next;
     atomic_bool stop;
     cg_mutex mutex;
@@ -1376,6 +1381,27 @@ static bool write_file_entry(extract_shared *shared, const file_entry *file, uin
         if (written > file->declared) {
             ok = set_error(error, CG_EXTRACT_FAILED,
                            cg_fmt("Entry %s inflates beyond its declared size", entry->name));
+            break;
+        }
+        uint_fast64_t prev_total = atomic_load_explicit(&shared->total_written, memory_order_relaxed);
+        uint64_t next_total = 0;
+        bool budget_exceeded = false;
+        for (;;) {
+            next_total = sat_add((uint64_t)prev_total, (uint64_t)n);
+            if (next_total > shared->max_uncompressed_bytes) {
+                budget_exceeded = true;
+                break;
+            }
+            if (atomic_compare_exchange_weak_explicit(&shared->total_written, &prev_total, (uint_fast64_t)next_total,
+                                                      memory_order_relaxed, memory_order_relaxed)) {
+                break;
+            }
+        }
+        if (budget_exceeded) {
+            ok = set_error(error, CG_EXTRACT_FAILED,
+                           cg_fmt("Archive uncompressed size (%llu bytes) exceeds maximum allowed (%llu bytes)",
+                                  (unsigned long long)next_total,
+                                  (unsigned long long)shared->max_uncompressed_bytes));
             break;
         }
         if (!cg_fsutil_write_all(fd, out, (size_t)n)) {
@@ -1441,14 +1467,33 @@ static void free_files(file_entry *files, size_t count) {
     free(files);
 }
 
-bool cg_archive_extract_zip(const char *zip_path, const char *destination, cg_extract_progress progress,
-                            cg_extract_cancelled cancelled, void *ctx, cg_extract_error *error) {
+bool cg_archive_extract_zip_with_budget(const char *zip_path, const char *destination,
+                                        uint64_t max_uncompressed_bytes, bool has_free_override,
+                                        uint64_t free_space_override, cg_extract_progress progress,
+                                        cg_extract_cancelled cancelled, void *ctx, cg_extract_error *error) {
     zip_archive za;
     char *open_message = zip_open(zip_path, &za);
     if (open_message) {
         set_failed(error, zip_path, open_message);
         free(open_message);
         return false;
+    }
+    uint64_t total_uncompressed = 0;
+    for (size_t i = 0; i < za.count; i++) total_uncompressed = sat_add(total_uncompressed, za.entries[i].size);
+    if (total_uncompressed > max_uncompressed_bytes) {
+        zip_close(&za);
+        return set_error(error, CG_EXTRACT_FAILED,
+                         cg_fmt("Archive uncompressed size (%llu bytes) exceeds maximum allowed (%llu bytes)",
+                                (unsigned long long)total_uncompressed, (unsigned long long)max_uncompressed_bytes));
+    }
+    uint64_t required_bytes = sat_mul(total_uncompressed, 2);
+    uint64_t free_bytes = free_space_override;
+    bool free_known = has_free_override || cg_fsutil_available_space(destination, &free_bytes);
+    if (free_known && free_bytes < required_bytes) {
+        zip_close(&za);
+        return set_error(error, CG_EXTRACT_INSUFFICIENT_DISK_SPACE,
+                         cg_fmt("Insufficient disk space for extraction: %llu bytes free, %llu needed",
+                                (unsigned long long)free_bytes, (unsigned long long)required_bytes));
     }
     if (!cg_fsutil_create_dir_all(destination)) {
         zip_close(&za);
@@ -1650,6 +1695,8 @@ bool cg_archive_extract_zip(const char *zip_path, const char *destination, cg_ex
         shared.za = &za;
         shared.files = files;
         shared.count = file_count;
+        shared.max_uncompressed_bytes = max_uncompressed_bytes;
+        atomic_init(&shared.total_written, 0);
         atomic_init(&shared.next, 0);
         atomic_init(&shared.stop, false);
         cg_mutex_init(&shared.mutex);
@@ -1707,6 +1754,12 @@ bool cg_archive_extract_zip(const char *zip_path, const char *destination, cg_ex
     free_files(files, file_count);
     zip_close(&za);
     return ok;
+}
+
+bool cg_archive_extract_zip(const char *zip_path, const char *destination, cg_extract_progress progress,
+                            cg_extract_cancelled cancelled, void *ctx, cg_extract_error *error) {
+    return cg_archive_extract_zip_with_budget(zip_path, destination, MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES, false, 0,
+                                              progress, cancelled, ctx, error);
 }
 
 /* ---- install */

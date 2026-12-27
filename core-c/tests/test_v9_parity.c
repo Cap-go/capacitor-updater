@@ -13,6 +13,7 @@
  */
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -4545,6 +4546,293 @@ static bool test_38_notify_app_ready_and_rollback_log_reentry(void) {
     return true;
 }
 
+static bool dir_missing_or_empty(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode)) return false;
+    DIR *d = opendir(path);
+    if (!d) return false;
+    bool empty = true;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0) {
+            empty = false;
+            break;
+        }
+    }
+    closedir(d);
+    return empty;
+}
+
+typedef struct {
+    const char *name;
+    const uint8_t *data;
+    size_t len;
+    uint32_t declared_size;
+} zip_declared_spec;
+
+static uint8_t *build_zip_declared(const zip_declared_spec *entries, size_t count, size_t *out_len) {
+    cg_buf out = {0};
+    cg_buf cd = {0};
+    for (size_t i = 0; i < count; i++) {
+        uint32_t local_off = (uint32_t)out.len;
+        uint32_t crc = (uint32_t)crc32(0L, entries[i].data, (uInt)entries[i].len);
+        size_t nlen = strlen(entries[i].name);
+        buf_u32_le(&out, 0x04034b50u);
+        buf_u16_le(&out, 20);
+        buf_u16_le(&out, 0);
+        buf_u16_le(&out, 0);
+        buf_u16_le(&out, 0);
+        buf_u16_le(&out, 0);
+        buf_u32_le(&out, crc);
+        buf_u32_le(&out, (uint32_t)entries[i].len);
+        buf_u32_le(&out, entries[i].declared_size);
+        buf_u16_le(&out, (uint16_t)nlen);
+        buf_u16_le(&out, 0);
+        cg_buf_put(&out, entries[i].name, nlen);
+        if (entries[i].len) cg_buf_put(&out, entries[i].data, entries[i].len);
+
+        buf_u32_le(&cd, 0x02014b50u);
+        buf_u16_le(&cd, 20);
+        buf_u16_le(&cd, 20);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u32_le(&cd, crc);
+        buf_u32_le(&cd, (uint32_t)entries[i].len);
+        buf_u32_le(&cd, entries[i].declared_size);
+        buf_u16_le(&cd, (uint16_t)nlen);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u32_le(&cd, 0);
+        buf_u32_le(&cd, local_off);
+        cg_buf_put(&cd, entries[i].name, nlen);
+    }
+    uint32_t cd_off = (uint32_t)out.len;
+    uint32_t cd_size = (uint32_t)cd.len;
+    cg_buf_put(&out, cd.data, cd.len);
+    cg_buf_free(&cd);
+    buf_u32_le(&out, 0x06054b50u);
+    buf_u16_le(&out, 0);
+    buf_u16_le(&out, 0);
+    buf_u16_le(&out, (uint16_t)count);
+    buf_u16_le(&out, (uint16_t)count);
+    buf_u32_le(&out, cd_size);
+    buf_u32_le(&out, cd_off);
+    buf_u16_le(&out, 0);
+    *out_len = out.len;
+    return (uint8_t *)cg_buf_take(&out);
+}
+
+static bool test_39_zip_uncompressed_budget_and_disk_space(void) {
+    char *dir = make_subdir("zip-budget");
+    bool ok = false;
+    char *single_zip = cg_fmt("%s/single.zip", dir);
+    char *multi_zip = cg_fmt("%s/multi.zip", dir);
+    char *real_zip = cg_fmt("%s/real.zip", dir);
+    char *dest_single = cg_fmt("%s/out-single", dir);
+    char *dest_multi = cg_fmt("%s/out-multi", dir);
+    char *dest_space_fail = cg_fmt("%s/out-space-fail", dir);
+    char *dest_space_raw = cg_fmt("%s/out-space-raw", dir);
+    char *dest_space_ok = cg_fmt("%s/out-space-ok", dir);
+    char *dest_budget_fail = cg_fmt("%s/out-budget-fail", dir);
+    char *dest_budget_ok = cg_fmt("%s/out-budget-ok", dir);
+    uint8_t *single_bytes = NULL, *multi_bytes = NULL, *real_bytes = NULL;
+    size_t single_len = 0, multi_len = 0, real_len = 0;
+
+    static const uint8_t empty[1] = {0};
+    zip_declared_spec single_specs[2] = {
+        {"sub/", empty, 0, 0},
+        {"big.bin", empty, 0, 1024u * 1024u * 1024u + 1u},
+    };
+    single_bytes = build_zip_declared(single_specs, 2, &single_len);
+    if (!single_bytes || !write_all_file(single_zip, single_bytes, single_len)) goto cleanup;
+
+    /* 1. Single entry > 1 GiB rejected before creating destination or extracting. */
+    cj *in1 = cj_objv("zip", cj_str(single_zip), "destination", cj_str(dest_single), "report", cj_bool(true), NULL);
+    cj *r1 = core_call("extractZip", in1);
+    cj_free(in1);
+    const cj *e1 = cj_get(cj_get(r1, "value"), "error");
+    bool c1 = cj_get_bool(r1, "ok", false) && streq(cj_get_str(e1, "code"), "failed") &&
+              cj_is_null(cj_get(e1, "stat")) &&
+              streq(cj_get_str(e1, "message"),
+                    "Archive uncompressed size (1073741825 bytes) exceeds maximum allowed (1073741824 bytes)") &&
+              dir_missing_or_empty(dest_single);
+    cj_free(r1);
+    if (!c1) {
+        fprintf(stderr, "single entry > 1 GiB check failed\n");
+        goto cleanup;
+    }
+
+    /* 2. Multi-entry sum > 1 GiB (each entry 600 MiB < 1 GiB, total 1200 MiB > 1 GiB). */
+    zip_declared_spec multi_specs[3] = {
+        {"sub/", empty, 0, 0},
+        {"a.bin", empty, 0, 600u * 1024u * 1024u},
+        {"b.bin", empty, 0, 600u * 1024u * 1024u},
+    };
+    multi_bytes = build_zip_declared(multi_specs, 3, &multi_len);
+    if (!multi_bytes || !write_all_file(multi_zip, multi_bytes, multi_len)) goto cleanup;
+    cj *in2 = cj_objv("zip", cj_str(multi_zip), "destination", cj_str(dest_multi), "report", cj_bool(true), NULL);
+    cj *r2 = core_call("extractZip", in2);
+    cj_free(in2);
+    const cj *e2 = cj_get(cj_get(r2, "value"), "error");
+    bool c2 = cj_get_bool(r2, "ok", false) && streq(cj_get_str(e2, "code"), "failed") &&
+              cj_is_null(cj_get(e2, "stat")) &&
+              streq(cj_get_str(e2, "message"),
+                    "Archive uncompressed size (1258291200 bytes) exceeds maximum allowed (1073741824 bytes)") &&
+              dir_missing_or_empty(dest_multi);
+    cj_free(r2);
+    if (!c2) {
+        fprintf(stderr, "multi-entry sum > 1 GiB check failed\n");
+        goto cleanup;
+    }
+
+    /* 3. Pre-extraction disk space check with real 4096-byte ZIP (needed = 8192 bytes). */
+    uint8_t page[4096];
+    memset(page, 'x', sizeof page);
+    zip_entry_spec real_specs[2] = {
+        {"sub/", empty, 0, 0},
+        {"index.html", page, sizeof page, 0},
+    };
+    real_bytes = build_zip(real_specs, 2, &real_len);
+    if (!real_bytes || !write_all_file(real_zip, real_bytes, real_len)) goto cleanup;
+
+    mkdir(dest_space_fail, 0700);
+    cj *in3a = cj_objv("zip", cj_str(real_zip), "destination", cj_str(dest_space_fail), "freeSpaceOverride",
+                       cj_u64(8191), "report", cj_bool(true), NULL);
+    cj *r3a = core_call("extractZip", in3a);
+    cj_free(in3a);
+    const cj *e3a = cj_get(cj_get(r3a, "value"), "error");
+    bool c3a = cj_get_bool(r3a, "ok", false) && streq(cj_get_str(e3a, "code"), "insufficient_disk_space") &&
+               streq(cj_get_str(e3a, "stat"), "insufficient_disk_space") &&
+               streq(cj_get_str(e3a, "message"),
+                     "Insufficient disk space for extraction: 8191 bytes free, 8192 needed") &&
+               dir_missing_or_empty(dest_space_fail);
+    cj_free(r3a);
+    if (!c3a) {
+        fprintf(stderr, "insufficient disk space (report=true) check failed\n");
+        goto cleanup;
+    }
+
+    cj *in3b = cj_objv("zip", cj_str(real_zip), "destination", cj_str(dest_space_raw), "freeSpaceOverride",
+                       cj_u64(8191), "report", cj_bool(false), NULL);
+    cj *r3b = core_call("extractZip", in3b);
+    cj_free(in3b);
+    bool c3b = !cj_get_bool(r3b, "ok", true) &&
+               streq(cj_get_str(cj_get(r3b, "error"), "code"), "insufficient_disk_space") &&
+               dir_missing_or_empty(dest_space_raw);
+    cj_free(r3b);
+    if (!c3b) {
+        fprintf(stderr, "insufficient disk space (report=false) check failed\n");
+        goto cleanup;
+    }
+
+    cj *in3c = cj_objv("zip", cj_str(real_zip), "destination", cj_str(dest_space_ok), "freeSpaceOverride",
+                       cj_u64(8192), "report", cj_bool(true), NULL);
+    cj *r3c = core_call("extractZip", in3c);
+    cj_free(in3c);
+    char *idx3 = cg_fmt("%s/index.html", dest_space_ok);
+    struct stat st3;
+    bool c3c = cj_get_bool(r3c, "ok", false) && cj_is_null(cj_get(cj_get(r3c, "value"), "error")) &&
+               stat(idx3, &st3) == 0 && st3.st_size == 4096;
+    free(idx3);
+    cj_free(r3c);
+    if (!c3c) {
+        fprintf(stderr, "exact disk space boundary (8192) check failed\n");
+        goto cleanup;
+    }
+
+    /* 4. Custom maxUncompressedBytes budget boundary (4095 fails, 4096 succeeds). */
+    cj *in4a = cj_objv("zip", cj_str(real_zip), "destination", cj_str(dest_budget_fail), "maxUncompressedBytes",
+                       cj_u64(4095), "report", cj_bool(true), NULL);
+    cj *r4a = core_call("extractZip", in4a);
+    cj_free(in4a);
+    const cj *e4a = cj_get(cj_get(r4a, "value"), "error");
+    bool c4a = cj_get_bool(r4a, "ok", false) && streq(cj_get_str(e4a, "code"), "failed") &&
+               streq(cj_get_str(e4a, "message"),
+                     "Archive uncompressed size (4096 bytes) exceeds maximum allowed (4095 bytes)") &&
+               dir_missing_or_empty(dest_budget_fail);
+    cj_free(r4a);
+    if (!c4a) {
+        fprintf(stderr, "custom maxUncompressedBytes=4095 check failed\n");
+        goto cleanup;
+    }
+
+    cj *in4b = cj_objv("zip", cj_str(real_zip), "destination", cj_str(dest_budget_ok), "maxUncompressedBytes",
+                       cj_u64(4096), "report", cj_bool(true), NULL);
+    cj *r4b = core_call("extractZip", in4b);
+    cj_free(in4b);
+    char *idx4 = cg_fmt("%s/index.html", dest_budget_ok);
+    struct stat st4;
+    bool c4b = cj_get_bool(r4b, "ok", false) && cj_is_null(cj_get(cj_get(r4b, "value"), "error")) &&
+               stat(idx4, &st4) == 0 && st4.st_size == 4096;
+    free(idx4);
+    cj_free(r4b);
+    if (!c4b) {
+        fprintf(stderr, "custom maxUncompressedBytes=4096 check failed\n");
+        goto cleanup;
+    }
+
+    /* 5. End-to-end download of single-entry > 1 GiB ZIP fails with unzip_fail and records stat. */
+    char *single_sha = sha256_of_bytes(single_bytes, single_len);
+    mock_server *srv = server_start();
+    server_push_reply(srv, 200, "Content-Type: application/zip\r\n", single_bytes, single_len);
+    char *dl_url = cg_fmt("http://127.0.0.1:%u/big.zip", (unsigned)srv->port);
+    char *dl_dir = make_subdir("zip-budget-dl");
+    mock_host *h = mock_host_new();
+    cj *extra = cj_objv("httpsOnly", cj_bool(false), "statsUrl", cj_str("http://127.0.0.1:9/stats"), NULL);
+    CapgoEngine *eng = make_engine(dl_dir, h, extra);
+    cj_free(extra);
+    cj *dl_req = cj_objv("url", cj_str(dl_url), "version", cj_str("9.9.1"), "checksum", cj_str(single_sha), NULL);
+    cj *dl_res = engine_call(eng, "download", dl_req);
+    cj_free(dl_req);
+    free(dl_url);
+    free(single_sha);
+    bool c5_err = !cj_get_bool(dl_res, "ok", true) &&
+                  streq(cj_get_str(cj_get(dl_res, "error"), "code"), "unzip_fail");
+    cj_free(dl_res);
+    bool c5_stat = false;
+    pthread_mutex_lock(&h->lock);
+    for (size_t i = 0; i < cj_len(h->stats); i++) {
+        if (streq(cj_get_str(cj_at(h->stats, i), "action"), "unzip_fail")) {
+            c5_stat = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
+    capgo_engine_free(eng);
+    server_stop(srv);
+    rm_tree_shell(dl_dir);
+    free(dl_dir);
+    if (!c5_err || !c5_stat) {
+        fprintf(stderr, "end-to-end download check failed (err=%d stat=%d)\n", c5_err, c5_stat);
+        goto cleanup;
+    }
+
+    ok = true;
+cleanup:
+    free(single_bytes);
+    free(multi_bytes);
+    free(real_bytes);
+    free(single_zip);
+    free(multi_zip);
+    free(real_zip);
+    free(dest_single);
+    free(dest_multi);
+    free(dest_space_fail);
+    free(dest_space_raw);
+    free(dest_space_ok);
+    free(dest_budget_fail);
+    free(dest_budget_ok);
+    rm_tree_shell(dir);
+    free(dir);
+    CHECK(ok, "zip uncompressed budget and pre-extraction disk-space checks passed");
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -4605,6 +4893,7 @@ int main(int argc, char **argv) {
          test_36_prestage_peer_activation_before_reload_and_reset},
         {"37_stats_dying_owner_strong_zero_no_duplicate", test_37_stats_dying_owner_strong_zero_no_duplicate},
         {"38_notify_app_ready_and_rollback_log_reentry", test_38_notify_app_ready_and_rollback_log_reentry},
+        {"39_zip_uncompressed_budget_and_disk_space", test_39_zip_uncompressed_budget_and_disk_space},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

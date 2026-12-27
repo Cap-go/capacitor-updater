@@ -36,6 +36,20 @@ static bool flag(const cj *input, const char *key) {
     return cj_as_bool(cj_get(input, key), &value) && value;
 }
 
+static bool opt_u64(const cj *input, const char *key, bool *present, uint64_t *out, cg_error *err) {
+    *present = false;
+    const cj *value = cj_get(input, key);
+    if (!value || cj_is_null(value)) return true;
+    if (!cj_as_u64(value, out)) {
+        char *text = cj_print(value);
+        cg_err_invalid_input(err, "`%s` must be an unsigned integer, got %s", key, text);
+        free(text);
+        return false;
+    }
+    *present = true;
+    return true;
+}
+
 static bool always_cancelled(void *ctx) { return *(bool *)ctx; }
 
 /* testing.rs extract_error: code = kind, message = the inner string. */
@@ -44,6 +58,7 @@ static const char *extract_code(cg_extract_kind kind) {
     case CG_EXTRACT_WINDOWS_PATH: return "windows_path";
     case CG_EXTRACT_PATH_ESCAPE: return "path_escape";
     case CG_EXTRACT_DIRECTORY: return "directory";
+    case CG_EXTRACT_INSUFFICIENT_DISK_SPACE: return "insufficient_disk_space";
     case CG_EXTRACT_CANCELLED: return "cancelled";
     default: return "failed";
     }
@@ -55,8 +70,14 @@ bool cg_testing_archive(const char *name, const cj *input, cj **result, cg_error
         const char *zip = req_str(input, "zip", err);
         const char *destination = zip ? req_str(input, "destination", err) : NULL;
         if (!destination) return true;
+        bool has_max = false, has_free = false;
+        uint64_t max_bytes = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES, free_bytes = 0;
+        if (!opt_u64(input, "maxUncompressedBytes", &has_max, &max_bytes, err)) return true;
+        if (!opt_u64(input, "freeSpaceOverride", &has_free, &free_bytes, err)) return true;
+        if (!has_max) max_bytes = MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES;
         cg_extract_error error = CG_EXTRACT_ERROR_INIT;
-        if (cg_archive_extract_zip(zip, destination, NULL, always_cancelled, &cancelled, &error)) {
+        if (cg_archive_extract_zip_with_budget(zip, destination, max_bytes, has_free, free_bytes, NULL,
+                                               always_cancelled, &cancelled, &error)) {
             *result = cj_objv("error", cj_null(), NULL);
             return true;
         }
