@@ -1110,6 +1110,18 @@ static const char *response_header(const net_response *response, const char *nam
     return NULL;
 }
 
+static bool is_framing_header_line(const char *line, size_t len) {
+    const char *colon = memchr(line, ':', len);
+    if (!colon) return false;
+    const char *start = line;
+    const char *end = colon;
+    while (start < end && (*start == ' ' || *start == '\t')) start++;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    size_t name_len = (size_t)(end - start);
+    return (name_len == 14 && strncasecmp(start, "Content-Length", 14) == 0) ||
+           (name_len == 17 && strncasecmp(start, "Transfer-Encoding", 17) == 0);
+}
+
 static void response_add_header(net_response *response, const char *line, size_t len) {
     size_t index = 0;
     while (index < len && line[index] != ':') {
@@ -1205,6 +1217,7 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
             cg_buf_free(&line);
             return false;
         }
+        bool last_was_framing = false;
         while (response->header_count <= MAX_HEADER_COUNT) {
             if (!read_line(conn, "a header", &line, io)) {
                 io_transport_fail(err, url_text, io);
@@ -1212,6 +1225,14 @@ static bool read_head(net_conn *conn, const char *method, const char *url_text, 
                 return false;
             }
             if (line.len == 0) break;
+            if (line.data[0] == ' ' || line.data[0] == '\t') {
+                if (last_was_framing) {
+                    cg_buf_free(&line);
+                    return transport_fail(err, UREQ_BAD_HEADER, url_text, "folded framing header", NULL);
+                }
+                continue;
+            }
+            last_was_framing = is_framing_header_line(line.data, line.len);
             response_add_header(response, line.data, line.len);
         }
         if (response->header_count > MAX_HEADER_COUNT) {

@@ -5774,6 +5774,8 @@ typedef enum {
     DL_MODE_CHUNK_TRUNCATED_BODY = 9,
     DL_MODE_CHUNK_MISSING_END = 10,
     DL_MODE_CHUNK_TRAILERS_KEEPALIVE = 11,
+    DL_MODE_FOLDED_FRAMING_HEADER = 12,
+    DL_MODE_FOLDED_NON_FRAMING_HEADER = 13,
 } deadline_srv_mode;
 
 typedef struct {
@@ -5917,6 +5919,20 @@ static void *deadline_srv_main(void *ctx) {
                 static const char RESP[] =
                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
                     "2\r\nok\r\n0\r\nX-Test: ok\r\n\r\n";
+                (void)send(client, RESP, strlen(RESP), 0);
+            }
+        } else if (srv->mode == DL_MODE_FOLDED_FRAMING_HEADER) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n chunked\r\nConnection: close\r\n\r\n0\r\n\r\n";
+                (void)send(client, RESP, strlen(RESP), 0);
+            }
+        } else if (srv->mode == DL_MODE_FOLDED_NON_FRAMING_HEADER) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nX-Note: hello\r\n world\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 (void)send(client, RESP, strlen(RESP), 0);
             }
         } else if (srv->mode == DL_MODE_SLOW_REDIRECT) {
@@ -6303,6 +6319,42 @@ static bool test_42_http_overall_resource_deadline(void) {
     CHECK(tr1_ok && tr2_ok && tr_accepts == 1 && tr_served == 2,
           "chunked trailers must succeed and reuse keep-alive (t1=%d t2=%d accepts=%d served=%d)", tr1_ok, tr2_ok,
           tr_accepts, tr_served);
+
+    /* 14. Folded Transfer-Encoding continuation line must be rejected. */
+    deadline_http_server s14;
+    pthread_t th14;
+    uint16_t p14 = 0;
+    CHECK(start_deadline_srv(&s14, &th14, &p14, DL_MODE_FOLDED_FRAMING_HEADER, 0, 0, 0),
+          "start folded framing header server");
+    char *u14 = cg_fmt("http://127.0.0.1:%u/folded-te", (unsigned)p14);
+    cj *r14 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u14), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    stop_deadline_srv(&s14, th14);
+    free(u14);
+    const char *e14 = cj_get_str(cj_get(r14, "error"), "message");
+    bool ok14 = !cj_get_bool(r14, "ok", true) && e14 != NULL && strstr(e14, "folded framing header") != NULL;
+    cj_free(r14);
+    CHECK(ok14, "folded Transfer-Encoding header must fail with folded framing header error");
+
+    /* 15. Folded non-framing header continuation line remains allowed. */
+    deadline_http_server s15;
+    pthread_t th15;
+    uint16_t p15 = 0;
+    CHECK(start_deadline_srv(&s15, &th15, &p15, DL_MODE_FOLDED_NON_FRAMING_HEADER, 0, 0, 0),
+          "start folded non-framing header server");
+    char *u15 = cg_fmt("http://127.0.0.1:%u/folded-note", (unsigned)p15);
+    cj *r15 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u15), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(2000),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    stop_deadline_srv(&s15, th15);
+    free(u15);
+    bool ok15 = cj_get_bool(r15, "ok", false) &&
+                streq(cj_get_str(cj_get(r15, "value"), "bodyHex"), "6f6b");
+    cj_free(r15);
+    CHECK(ok15, "folded non-framing header must succeed");
 
     capgo_engine_free(eng);
     rm_tree_shell(dir);
