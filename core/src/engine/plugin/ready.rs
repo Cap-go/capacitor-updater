@@ -789,13 +789,22 @@ impl Engine {
 
     // ---- splash screen -----------------------------------------------------------------------
 
+    pub(crate) fn show_splashscreen_without_timeout(&self) {
+        self.plugin_state().background_splash_shown = true;
+        self.hook(hooks::SPLASH, json!({ "action": "show" }));
+    }
+
     pub(crate) fn show_splashscreen(&self) {
         let generation = self
             .plugin
             .splash_timer
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        self.plugin_state().auto_splashscreen_timed_out = false;
+        {
+            let mut state = self.plugin_state();
+            state.auto_splashscreen_timed_out = false;
+            state.background_splash_shown = false;
+        }
         self.hook(hooks::SPLASH, json!({ "action": "show" }));
         let timeout = self.plugin_config().auto_splashscreen_timeout_ms;
         if timeout == 0 {
@@ -821,6 +830,7 @@ impl Engine {
         self.plugin
             .splash_timer
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.plugin_state().background_splash_shown = false;
         self.hook(hooks::SPLASH, json!({ "action": "hide" }));
     }
 }

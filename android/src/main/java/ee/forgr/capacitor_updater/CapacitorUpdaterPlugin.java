@@ -873,9 +873,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.error("Invalid payload for event " + event + ": " + e.getMessage());
             return;
         }
-        if ("updateCheckResult".equals(event) && this.nativeUpdatePrompt != null) {
-            this.nativeUpdatePrompt.maybeShowForUpdateBlock(payload);
-        }
         // The engine flags the events kept for listeners registered after they fired.
         final boolean retain = payload.optBoolean(RETAIN_EVENT_KEY, false);
         payload.remove(RETAIN_EVENT_KEY);
@@ -930,6 +927,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
             case "keepUrlPath":
                 this.keepUrlPathAfterReload = payload.optBoolean("enabled", false);
                 this.syncKeepUrlPathFlag(this.keepUrlPathAfterReload);
+                return null;
+            case "nativeUpdatePrompt":
+                if (this.nativeUpdatePrompt != null) {
+                    try {
+                        this.nativeUpdatePrompt.maybeShowForUpdateBlock(JSObject.fromJSONObject(payload));
+                    } catch (final JSONException e) {
+                        logger.error("Invalid payload for nativeUpdatePrompt hook: " + e.getMessage());
+                    }
+                }
                 return null;
             default:
                 // backgroundTask, excludeFromBackup: nothing to do on Android (noBackupDir is never backed up).

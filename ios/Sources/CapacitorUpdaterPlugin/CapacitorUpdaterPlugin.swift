@@ -192,9 +192,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         implementation.setLogger(logger)
         self.nativeUpdatePromptCoordinator = NativeUpdatePromptCoordinator(plugin: self)
         implementation.onEvent = { [weak self] event, payload, retain in
-            if event == "updateCheckResult" {
-                self?.nativeUpdatePromptCoordinator?.maybeShowForUpdateBlock(response: payload)
-            }
             self?.notifyListenersOnMain(event, data: payload, retainUntilConsumed: retain)
         }
         implementation.onHook = { [weak self] name, payload in
@@ -478,6 +475,8 @@ extension CapacitorUpdaterPlugin {
                 self.keepUrlPathAfterReload = enabled
             }
             syncKeepUrlPathFlag(enabled: enabled)
+        case "nativeUpdatePrompt":
+            self.nativeUpdatePromptCoordinator?.maybeShowForUpdateBlock(response: payload)
         default:
             break
         }

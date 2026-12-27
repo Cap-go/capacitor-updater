@@ -68,6 +68,7 @@
 #define CG_HOOK_CANCEL_BUNDLE_DOWNLOAD "cancelBundleDownload"
 #define CG_HOOK_CAN_APPLY_HEADLESS "canApplyHeadless"
 #define CG_HOOK_HAS_LIVE_DOWNLOAD "hasLiveDownload"
+#define CG_HOOK_NATIVE_UPDATE_PROMPT "nativeUpdatePrompt"
 #define CG_HOOK_RELEASE_METHOD_LANE "releaseMethodLane"
 
 /* ---- persisted keys owned by the plugin layer (Rust plugin::keys) */
@@ -184,6 +185,7 @@ typedef struct {
     bool was_recently_installed_or_updated;
     bool on_launch_direct_update_used;
     bool auto_splashscreen_timed_out;
+    bool background_splash_shown;
     bool preview_session_enabled;
     bool preview_alert_pending;
     bool leaving_preview_for_link;

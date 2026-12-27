@@ -377,6 +377,17 @@ void cg_flow_app_moved_to_foreground(cg_engine *engine) {
         cg_ready_send_ready_to_js(engine, &current, "disabled");
     }
     cg_bundle_info_clear(&current);
+    bool hide_stale_splash = false;
+    {
+        cg_plugin_state *state = cg_plugin_lock_state(engine);
+        if (!state->in_background && state->background_splash_shown) {
+            state->background_splash_shown = false;
+            hide_stale_splash = !(state->has_download_started_at && !state->auto_splashscreen_timed_out &&
+                                  !(state->has_cycle_download && state->cycle_download.launch_released));
+        }
+        cg_plugin_unlock_state(engine);
+    }
+    if (hide_stale_splash) cg_ready_hide_splashscreen(engine);
     bool in_background = cg_plugin_lock_state(engine)->in_background;
     cg_plugin_unlock_state(engine);
     if (!in_background) cg_ready_check_app_ready(engine, cg_ready_app_ready_check_timeout(engine));
@@ -393,8 +404,6 @@ void cg_flow_background_splash(cg_engine *engine) {
     /* The page is paused: its readiness is checked again from the next foreground. */
     cg_ready_invalidate_app_ready_check(engine);
     cg_telemetry_mark_session_foreground(engine, false);
-    cg_plugin_lock_state(engine)->auto_splashscreen_timed_out = false;
-    cg_plugin_unlock_state(engine);
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
     if (config.auto_splashscreen) {
@@ -418,9 +427,17 @@ void cg_flow_background_splash(cg_engine *engine) {
                         mode);
             can_show = false;
         }
+        {
+            cg_plugin_state *state = cg_plugin_lock_state(engine);
+            if (state->preview_session_enabled ||
+                (state->has_cycle_download && state->cycle_download.launch_released)) {
+                can_show = false;
+            }
+            cg_plugin_unlock_state(engine);
+        }
         if (can_show) {
             cg_info(&engine->host, "Showing splashscreen for launcher/task switcher");
-            cg_ready_show_splashscreen(engine);
+            cg_ready_show_splashscreen_without_timeout(engine);
         }
     }
     cg_plugin_config_clear(&config);
@@ -599,6 +616,7 @@ static void clear_update_cycle(cg_engine *engine) {
         cg_plugin_state *state = cg_plugin_lock_state(engine);
         state->has_download_started_at = false;
         cg_plugin_state_set_cycle_download(state, NULL);
+        state->auto_splashscreen_timed_out = false;
         cg_plugin_unlock_state(engine);
     }
     background_task(engine, "end", "Finish Download Tasks");
@@ -667,12 +685,15 @@ const char *cg_flow_background_download(cg_engine *engine) {
         status = "unavailable";
         goto done;
     }
+    cg_plugin_lock_state(engine)->auto_splashscreen_timed_out = false;
+    cg_plugin_unlock_state(engine);
     /* PR #1015: arm autoSplashscreen timeout on launch direct update without consuming atInstall. */
     cg_plugin_config splash_cfg;
     cg_plugin_plugin_config(engine, &splash_cfg);
     bool auto_splash = splash_cfg.auto_splashscreen;
     cg_plugin_config_clear(&splash_cfg);
-    if (auto_splash && can_plan_direct_update_without_consuming(engine)) cg_ready_show_splashscreen(engine);
+    bool splash_shown = auto_splash && can_plan_direct_update_without_consuming(engine);
+    if (splash_shown) cg_ready_show_splashscreen(engine);
     bool planned = cg_flow_should_use_direct_update(engine);
     const char *message_update;
     if (direct_update_allowed_now(engine, planned)) message_update = "Update will occur now.";
@@ -691,8 +712,13 @@ const char *cg_flow_background_download(cg_engine *engine) {
     job->planned = planned;
     job->message_update = message_update;
     if (!cg_engine_spawn_weak(engine, "update", update_main, job, update_job_drop)) {
-        cg_plugin_lock_state(engine)->has_download_started_at = false;
-        cg_plugin_unlock_state(engine);
+        {
+            cg_plugin_state *state = cg_plugin_lock_state(engine);
+            state->has_download_started_at = false;
+            state->auto_splashscreen_timed_out = false;
+            cg_plugin_unlock_state(engine);
+        }
+        if (splash_shown) cg_ready_hide_splashscreen(engine);
         background_task(engine, "end", "Finish Download Tasks");
         status = "unavailable";
     }
@@ -973,6 +999,7 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
     cg_bundle_info_clear(&current);
     current_bundle(engine, &current);
     char *latest_version = text_or_empty(response, "version");
+    cg_flow_notify_breaking_events_if_needed(engine, response, latest_version);
     char *url = NULL, *session_key = NULL;
     cg_bundle_info existing;
     bool has_existing = false;
@@ -985,7 +1012,6 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
     const cj *manifest = cj_get(response, "manifest");
     bool has_manifest = cj_is_arr(manifest) && cj_len(manifest) > 0;
     if (!has_manifest && !is_http_url(url)) {
-        cg_flow_notify_breaking_events_if_needed(engine, response, latest_version);
         cg_error_log(host, "Error no url or wrong format");
         cg_cycle_end end = cg_flow_cycle_end("Error no url or wrong format", latest_version, &current, true, planned);
         cg_flow_end_update_cycle(engine, &end);
@@ -1425,6 +1451,9 @@ void cg_flow_periodic_tick(cg_engine *engine) {
     current_bundle(engine, &current);
     if (cj_has(response, "error") || cj_has(response, "kind")) {
         notify_update_check_result(engine, response, &current, NULL, NULL);
+        char *latest = text_or_empty(response, "version");
+        cg_flow_notify_breaking_events_if_needed(engine, response, latest);
+        free(latest);
     } else {
         char *version = text(response, "version");
         if (version && *version && strcmp(version, cg_bundle_info_version_name(&current)) != 0) {
@@ -1440,8 +1469,9 @@ void cg_flow_periodic_tick(cg_engine *engine) {
 void cg_flow_notify_breaking_events_if_needed(cg_engine *engine, const cj *response, const char *version) {
     bool breaking = false;
     if (!cj_as_bool(cj_get(response, "breaking"), &breaking)) breaking = false;
-    breaking = breaking || cg_eq(cj_as_str(cj_get(response, "error")), "disable_auto_update_to_major") ||
-               cg_eq(cj_as_str(cj_get(response, "message")), "store_update_required");
+    const char *error = cj_as_str(cj_get(response, "error"));
+    breaking = breaking || cg_eq(cj_as_str(cj_get(response, "message")), "store_update_required") ||
+               (error && strncmp(error, "disable_auto_update", 19) == 0);
     if (!breaking) return;
     char *name;
     if (!version || !*version) {
@@ -1455,6 +1485,7 @@ void cg_flow_notify_breaking_events_if_needed(cg_engine *engine, const cj *respo
     cj *payload = cj_objv("version", cj_str(name), NULL);
     cg_host_emit(&engine->host, "breakingAvailable", payload);
     cj_free(payload);
+    cj_free(cg_host_hook(&engine->host, CG_HOOK_NATIVE_UPDATE_PROMPT, response));
     free(name);
 }
 
@@ -1736,13 +1767,20 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
         bool can_apply_now = cj_get_bool(hook_reply, "allowed", apply_current);
         cj_free(hook_reply);
         bool apply_now = can_apply_now && !cg_delay_has_delay_conditions(engine);
+        bool applied = false;
         if (set_next) {
-            if (apply_now) cg_store_set_bundle(engine, next.id);
-            else cg_store_set_next_bundle(engine, next.id);
+            if (apply_now) {
+                if (cg_store_set_bundle(engine, next.id)) {
+                    cg_store_set_next_bundle(engine, NULL);
+                    applied = true;
+                }
+            } else {
+                cg_store_set_next_bundle(engine, next.id);
+            }
         }
         cg_stats_flush_stats(engine);
         out = cj_objv("status", cj_str("updated"), "version", cj_str(latest_version), "bundleId", cj_str(next.id),
-                      "applied", cj_bool(apply_now && set_next), NULL);
+                      "applied", cj_bool(applied), NULL);
         cg_bundle_info_clear(&next);
     }
 

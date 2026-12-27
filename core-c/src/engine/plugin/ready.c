@@ -928,10 +928,20 @@ static void splash_timer_main(cg_engine_weak *weak, void *ctx) {
     cg_engine_release(engine);
 }
 
+void cg_ready_show_splashscreen_without_timeout(cg_engine *engine) {
+    cg_plugin_lock_state(engine)->background_splash_shown = true;
+    cg_plugin_unlock_state(engine);
+    cj_free(cg_plugin_hook(engine, CG_HOOK_SPLASH, cj_objv("action", cj_str("show"), NULL)));
+}
+
 void cg_ready_show_splashscreen(cg_engine *engine) {
     uint64_t generation = atomic_fetch_add(&engine->plugin.splash_timer, 1) + 1;
-    cg_plugin_lock_state(engine)->auto_splashscreen_timed_out = false;
-    cg_plugin_unlock_state(engine);
+    {
+        cg_plugin_state *state = cg_plugin_lock_state(engine);
+        state->auto_splashscreen_timed_out = false;
+        state->background_splash_shown = false;
+        cg_plugin_unlock_state(engine);
+    }
     cj_free(cg_plugin_hook(engine, CG_HOOK_SPLASH, cj_objv("action", cj_str("show"), NULL)));
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
@@ -946,5 +956,7 @@ void cg_ready_show_splashscreen(cg_engine *engine) {
 
 void cg_ready_hide_splashscreen(cg_engine *engine) {
     atomic_fetch_add(&engine->plugin.splash_timer, 1);
+    cg_plugin_lock_state(engine)->background_splash_shown = false;
+    cg_plugin_unlock_state(engine);
     cj_free(cg_plugin_hook(engine, CG_HOOK_SPLASH, cj_objv("action", cj_str("hide"), NULL)));
 }

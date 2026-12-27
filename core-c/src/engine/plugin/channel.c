@@ -640,6 +640,7 @@ cj *cg_channel_method_get_latest(cg_engine *engine, const cj *args, cg_rejection
         cj_free(result);
         return NULL;
     }
+    cg_flow_notify_breaking_events_if_needed(engine, result, version);
     free(version);
     if (include_size) attach_bundle_size(engine, result);
     return result;

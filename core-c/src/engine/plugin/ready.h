@@ -49,6 +49,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
 cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generation, bool host_validated);
 /* `getFailedUpdate`. Owned. */
 cj *cg_ready_take_failed_update(cg_engine *engine);
+void cg_ready_show_splashscreen_without_timeout(cg_engine *engine);
 void cg_ready_show_splashscreen(cg_engine *engine);
 void cg_ready_hide_splashscreen(cg_engine *engine);
 

@@ -4095,7 +4095,7 @@ fn stale_check_app_ready_timer_skips_rollback_while_new_set_is_in_apply_bundle()
     }
     engine.call("bundleSet", &json!({ "id": "old0000001" })).unwrap();
     engine.call("appForeground", &json!({})).unwrap();
-    let arm_deadline = Instant::now() + Duration::from_secs(5);
+    let armed_deadline = Instant::now() + Duration::from_secs(5);
     while !host
         .inner
         .logs
@@ -4105,9 +4105,8 @@ fn stale_check_app_ready_timer_skips_rollback_while_new_set_is_in_apply_bundle()
         .any(|(_, msg)| msg.contains("Wait for 1000 ms, then check for notifyAppReady"))
     {
         assert!(
-            Instant::now() < arm_deadline,
-            "expected appForeground to arm check_app_ready timer: {:?}",
-            host.inner.logs.lock().unwrap()
+            Instant::now() < armed_deadline,
+            "appForeground did not arm check_app_ready timer"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -4150,4 +4149,539 @@ fn stale_check_app_ready_timer_skips_rollback_while_new_set_is_in_apply_bundle()
         "success"
     );
     assert!(host.inner.events_named("updateFailed").is_empty());
+}
+
+#[test]
+fn restored_unconfirmed_bundle_rearms_check_app_ready_and_rolls_back() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+
+    struct FailNextApplyHost {
+        inner: MemoryHost,
+    }
+
+    impl Host for FailNextApplyHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" {
+                let path = payload["path"].as_str().unwrap_or_default();
+                let ok = !path.ends_with("nextfailed01");
+                return Some(json!({ "ok": ok, "guard": false }));
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(FailNextApplyHost {
+        inner: MemoryHost::default(),
+    });
+    let engine = AbiEngine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-h1",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 1000,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    for (id, ver) in [("unconfirmed1", "1.5.0"), ("nextfailed01", "2.0.0")] {
+        let bdir = dir.path().join("versions").join(id);
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("index.html"), b"<html>ok</html>").unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": ver,
+                        "downloaded": "2026-01-01T00:00:00.000Z",
+                        "checksum": "",
+                        "status": "pending",
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    engine.call("bundleSet", &json!({ "id": "unconfirmed1" })).unwrap();
+    engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "next", "args": { "id": "nextfailed01" } }),
+        )
+        .unwrap();
+
+    let reload_res = engine
+        .call("pluginMethod", &json!({ "name": "reload", "args": {} }))
+        .unwrap();
+    assert!(
+        reload_res.get("reject").is_some(),
+        "expected reload rejection: {reload_res}"
+    );
+    assert_eq!(engine.call("bundleCurrent", &json!({})).unwrap()["id"], "unconfirmed1");
+
+    // Without calling notifyAppReady, the re-armed check_app_ready timer rolls unconfirmed1 back to builtin.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while engine.call("bundleCurrent", &json!({})).unwrap()["id"] != "builtin" {
+        assert!(
+            Instant::now() < deadline,
+            "restored unconfirmed1 bundle did not roll back: {:?}",
+            host.inner.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let failed = host.inner.events_named("updateFailed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["bundle"]["id"], "unconfirmed1");
+}
+
+#[test]
+fn background_splash_does_not_consume_at_install_direct_update() {
+    let p = Plugin::load(json!({ "autoUpdate": "atInstall", "autoSplashscreen": true }));
+    p.backend.offer("2.0.0", web_bundle("at-install-bg-splash"));
+    p.background();
+    assert!(
+        p.t.host
+            .hooks_named("splash")
+            .iter()
+            .any(|payload| payload["action"] == "show"),
+        "expected splash show hook on background: {:?}",
+        p.t.host.hooks_named("splash")
+    );
+    p.foreground();
+    assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["version"], "2.0.0");
+    assert_eq!(p.current()["version"], "2.0.0");
+}
+
+#[test]
+fn background_splash_does_not_arm_timeout_while_backgrounded() {
+    let p = Plugin::load(json!({
+        "autoUpdate": "always",
+        "autoSplashscreen": true,
+        "autoSplashscreenTimeout": 100,
+    }));
+    p.foreground();
+    p.wait_for_event("appReady", 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p
+        .t
+        .host
+        .hooks_named("backgroundTask")
+        .iter()
+        .filter(|h| h["name"] == "Finish Download Tasks" && h["action"] == "end")
+        .count()
+        < 1
+    {
+        assert!(Instant::now() < deadline, "initial update cycle did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let shows_before =
+        p.t.host
+            .hooks_named("splash")
+            .iter()
+            .filter(|payload| payload["action"] == "show")
+            .count();
+    let hides_before =
+        p.t.host
+            .hooks_named("splash")
+            .iter()
+            .filter(|payload| payload["action"] == "hide")
+            .count();
+
+    p.background();
+    std::thread::sleep(Duration::from_millis(250));
+
+    let splash_hooks = p.t.host.hooks_named("splash");
+    let shows_after = splash_hooks
+        .iter()
+        .filter(|payload| payload["action"] == "show")
+        .count();
+    let hides_after = splash_hooks
+        .iter()
+        .filter(|payload| payload["action"] == "hide")
+        .count();
+    assert!(
+        shows_after > shows_before,
+        "expected splash show on background: before={shows_before}, after={shows_after}, hooks={splash_hooks:?}"
+    );
+    assert_eq!(
+        hides_after, hides_before,
+        "background splash must not trigger timeout hide: {splash_hooks:?}"
+    );
+    assert!(
+        !p.t.host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, line)| line.contains("autoSplashscreen timeout reached")),
+        "background splash must not arm splash timeout: {:?}",
+        p.t.host.logs.lock().unwrap()
+    );
+
+    p.backend.offer("2.0.0", web_bundle("bg-splash-no-timeout"));
+    p.foreground();
+    assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["version"], "2.0.0");
+    assert_eq!(p.current()["version"], "2.0.0");
+}
+
+#[test]
+fn background_during_timed_out_direct_update_preserves_timeout_flag() {
+    let b2 = web_bundle("timeout-v2");
+    let b2_checksum = sha256(&b2);
+    let b3 = web_bundle("timeout-v3");
+    let b3_checksum = sha256(&b3);
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let latest = Arc::new(Mutex::new(Value::Null));
+    let latest_clone = latest.clone();
+    let b2_clone = b2.clone();
+    let b3_clone = b3.clone();
+
+    let server = FakeServer::start(move |req| {
+        let path = req.url.split('?').next().unwrap_or_default();
+        match path {
+            "/updates" => FakeServer::json(200, latest_clone.lock().unwrap().clone()),
+            "/b2.zip" => {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                (200, vec![], b2_clone.clone())
+            }
+            "/b3.zip" => (200, vec![], b3_clone.clone()),
+            "/stats" => FakeServer::json(200, json!({ "ok": true })),
+            _ => (404, vec![], vec![]),
+        }
+    });
+    *latest.lock().unwrap() = json!({
+        "version": "2.0.0",
+        "url": format!("{}/b2.zip", server.url),
+        "checksum": b2_checksum,
+    });
+
+    let t = Plugin::engine();
+    t.host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    t.host.reply_to_hook("previewNotice", json!({ "shown": true }));
+    t.call(
+        "pluginLoad",
+        json!({
+            "config": {
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": format!("{}/stats", server.url),
+                "channelUrl": format!("{}/channel_self", server.url),
+                "autoUpdate": "always",
+                "autoSplashscreen": true,
+                "autoSplashscreenTimeout": 150,
+                "httpsOnly": false,
+                "appReadyTimeout": 1000,
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": t.root().join("nobackup").to_string_lossy(),
+                "pendingBundleMinAppReadyTimeoutMs": 0,
+            },
+        }),
+    );
+    t.engine.wait_for_cleanup_for_tests();
+    t.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t.call("appForeground", json!({}));
+
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !t
+        .host
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, line)| line.contains("autoSplashscreen timeout reached"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "splash timeout did not fire: {:?}",
+            t.host.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Backgrounding and returning while the timed-out direct download is still active
+    // must preserve auto_splashscreen_timed_out so the visible foreground page is not reloaded.
+    t.call("appBackground", json!({}));
+    t.call("appForeground", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !t
+        .host
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, line)| line.contains("Download already in progress, skipping duplicate download request"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "foreground return did not hit active cycle: {:?}",
+            t.host.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = release_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t
+        .host
+        .hooks_named("backgroundTask")
+        .iter()
+        .filter(|h| h["name"] == "Finish Download Tasks" && h["action"] == "end")
+        .count()
+        < 1
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed-out download cycle did not finish: {:?}",
+            t.host.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        t.host.hooks_named("applyBundle").len(),
+        0,
+        "timed-out direct update must not reload foreground page"
+    );
+    assert_eq!(t.call("bundleCurrent", json!({}))["id"], "builtin");
+    assert_eq!(t.call("bundleNext", json!({}))["version"], "2.0.0");
+
+    // A subsequent cycle after this cycle finishes resets the flag and can apply directly again.
+    *latest.lock().unwrap() = json!({
+        "version": "3.0.0",
+        "url": format!("{}/b3.zip", server.url),
+        "checksum": b3_checksum,
+    });
+    t.call("appBackground", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t.host.events_named("set").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "queued 2.0.0 did not install on background: {:?}",
+            t.host.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(t.host.events_named("set")[0]["bundle"]["version"], "2.0.0");
+
+    t.call("appForeground", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t.host.events_named("set").len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "subsequent direct update 3.0.0 did not apply on foreground: {:?}",
+            t.host.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "3.0.0");
+}
+
+#[test]
+fn native_update_prompt_hook_fires_for_auto_and_manual_breaking_responses() {
+    let wait_for_cycle_end = |p: &Plugin, expected_count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p
+            .t
+            .host
+            .hooks_named("backgroundTask")
+            .iter()
+            .filter(|h| h["name"] == "Finish Download Tasks" && h["action"] == "end")
+            .count()
+            < expected_count
+        {
+            assert!(
+                Instant::now() < deadline,
+                "update cycle #{expected_count} did not finish: {:?}",
+                p.t.host.logs.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let with_normalized = |mut value: Value| {
+        let obj = value.as_object_mut().unwrap();
+        obj.entry("statusCode").or_insert(json!(200));
+        if obj.contains_key("error") {
+            obj.entry("message")
+                .or_insert(json!("server did not provide a message"));
+        }
+        value
+    };
+
+    // Automatic foreground checks and periodic ticks.
+    let p = Plugin::load(json!({ "autoUpdate": "onlyDownload" }));
+
+    let minor_block = json!({
+        "error": "disable_auto_update_to_minor",
+        "kind": "blocked",
+        "version": "2.1.0",
+        "comment": "minor-block",
+    });
+    *p.backend.latest.lock().unwrap() = minor_block.clone();
+    p.foreground();
+    wait_for_cycle_end(&p, 1);
+    assert_eq!(
+        p.t.host.hooks_named("nativeUpdatePrompt"),
+        vec![with_normalized(minor_block)]
+    );
+    assert_eq!(p.events("breakingAvailable")[0]["version"], "2.1.0");
+
+    let bundle_v3 = web_bundle("breaking-v3");
+    let breaking_with_url = json!({
+        "version": "3.0.0",
+        "breaking": true,
+        "url": format!("{}/b.zip", p.backend.server.url),
+        "checksum": sha256(&bundle_v3),
+        "link": "https://example.com/store",
+    });
+    *p.backend.bundle.lock().unwrap() = bundle_v3;
+    *p.backend.latest.lock().unwrap() = breaking_with_url.clone();
+    p.background();
+    p.foreground();
+    wait_for_cycle_end(&p, 2);
+    assert_eq!(p.t.host.hooks_named("nativeUpdatePrompt").len(), 2);
+    assert_eq!(
+        p.t.host.hooks_named("nativeUpdatePrompt")[1],
+        with_normalized(breaking_with_url)
+    );
+    assert_eq!(p.events("breakingAvailable")[1]["version"], "3.0.0");
+
+    let store_required_no_url = json!({
+        "version": "4.0.0",
+        "message": "store_update_required",
+    });
+    *p.backend.latest.lock().unwrap() = store_required_no_url.clone();
+    p.background();
+    p.foreground();
+    wait_for_cycle_end(&p, 3);
+    assert_eq!(
+        p.t.host.hooks_named("nativeUpdatePrompt").len(),
+        3,
+        "store_update_required without URL must fire nativeUpdatePrompt exactly once"
+    );
+    assert_eq!(
+        p.t.host.hooks_named("nativeUpdatePrompt")[2],
+        with_normalized(store_required_no_url)
+    );
+    assert_eq!(p.events("breakingAvailable")[2]["version"], "4.0.0");
+
+    let patch_block = json!({
+        "error": "disable_auto_update_to_patch",
+        "kind": "blocked",
+        "version": "4.1.0",
+    });
+    *p.backend.latest.lock().unwrap() = patch_block.clone();
+    p.t.call("test.pluginPeriodicTick", json!({}));
+    assert_eq!(p.t.host.hooks_named("nativeUpdatePrompt").len(), 4);
+    assert_eq!(
+        p.t.host.hooks_named("nativeUpdatePrompt")[3],
+        with_normalized(patch_block)
+    );
+    assert_eq!(p.events("breakingAvailable")[3]["version"], "4.1.0");
+
+    // Manual getLatest() calls (autoUpdate disabled).
+    let manual = Plugin::load(json!({ "autoUpdate": false }));
+
+    let manual_breaking_ok = json!({
+        "version": "5.0.0",
+        "breaking": true,
+        "url": "https://example.com/5.zip",
+        "link": "https://example.com/manual",
+    });
+    *manual.backend.latest.lock().unwrap() = manual_breaking_ok.clone();
+    let resolved_ok = manual.resolve("getLatest", json!({}));
+    assert_eq!(resolved_ok["version"], "5.0.0");
+    assert_eq!(
+        manual.t.host.hooks_named("nativeUpdatePrompt"),
+        vec![with_normalized(manual_breaking_ok)]
+    );
+    assert_eq!(manual.events("breakingAvailable")[0]["version"], "5.0.0");
+
+    let manual_store_msg = json!({
+        "message": "store_update_required",
+        "version": "6.0.0",
+        "comment": "store",
+    });
+    *manual.backend.latest.lock().unwrap() = manual_store_msg.clone();
+    assert_eq!(
+        manual.reject("getLatest", json!({}))["message"],
+        "store_update_required"
+    );
+    assert_eq!(manual.t.host.hooks_named("nativeUpdatePrompt").len(), 2);
+    assert_eq!(
+        manual.t.host.hooks_named("nativeUpdatePrompt")[1],
+        with_normalized(manual_store_msg)
+    );
+    assert_eq!(manual.events("breakingAvailable")[1]["version"], "6.0.0");
+
+    let manual_minor_block = json!({
+        "error": "disable_auto_update_to_minor",
+        "kind": "blocked",
+        "version": "6.1.0",
+    });
+    *manual.backend.latest.lock().unwrap() = manual_minor_block.clone();
+    let resolved_blocked = manual.resolve("getLatest", json!({}));
+    assert_eq!(resolved_blocked["kind"], "blocked");
+    assert_eq!(manual.t.host.hooks_named("nativeUpdatePrompt").len(), 3);
+    assert_eq!(
+        manual.t.host.hooks_named("nativeUpdatePrompt")[2],
+        with_normalized(manual_minor_block)
+    );
+    assert_eq!(manual.events("breakingAvailable")[2]["version"], "6.1.0");
 }
