@@ -948,6 +948,22 @@ run_edge_case_once edge-direct-network-drop
         events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
         self.assertEqual(events, ['recovery', 'reset', 'recovery'])
 
+    def test_metadata_warmup_only_reads_matching_stock_apps_until_ready(self):
+        warm = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['warm_apps']
+        ready = self.root / 'ready'
+        runtime = self.root / 'iOS_fixture/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS.simruntime/Contents/Resources/RuntimeRoot'
+        version = runtime / 'System/Library/CoreServices/SystemVersion.plist'
+        version.parent.mkdir(parents=True)
+        version.write_text('<plist><dict><key>ProductVersion</key><string>18.5</string></dict></plist>')
+        for name in ('Calendar.app', 'Other.bundle'):
+            info = runtime / 'Applications' / name / 'Info.plist'
+            info.parent.mkdir(parents=True)
+            info.write_bytes(b'fixture')
+        self.assertEqual(warm(self.root, '26.2', ready), 0)
+        self.assertEqual(warm(self.root, '18.5', ready), 1)
+        ready.touch()
+        self.assertEqual(warm(self.root, '18.5', ready), 0)
+
     def test_hosted_selection_overlaps_setup_but_boot_requires_assets(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='stage-assets')
 

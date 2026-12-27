@@ -118,14 +118,20 @@ finish_bootstrap() {
 }
 
 wait_for_maestro_assets() {
-  local limit="$1" waited=0
+  local limit="$1" started="$SECONDS"
+  # Spend only existing asset wait time on warming the runtime. Missing
+  # mounts or slow reads must never replace the real readiness checks.
+  if [[ "$CURRENT_STAGE" == "asset preparation" && ! -f "$MAESTRO_READY_FILE" &&
+        "${CAPGO_IOS_RUNNER_ENVIRONMENT:-}" == github-hosted ]] && (( limit >= 3 )); then
+    run_with_timeout 2 python3 "$ROOT_DIR/scripts/maestro/ios-warm-app-metadata.py" "$MAESTRO_READY_FILE" ||
+      echo "[bootstrap] optional metadata read incomplete"
+  fi
   until [[ -f "$MAESTRO_READY_FILE" ]]; do
-    if ((waited >= limit)); then
+    if ((SECONDS - started >= limit)); then
       echo "$CURRENT_STAGE did not signal maestro-ready within ${limit}s."
       return 1
     fi
     sleep 1
-    waited=$((waited + 1))
   done
 }
 
