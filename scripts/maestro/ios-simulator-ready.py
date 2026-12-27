@@ -15,13 +15,17 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
 # Nice alone left Health and asset work competing with preference reads.
 BACKGROUND_IO_SERVICES = HEALTH_SERVICES | frozenset((
-    "STExtractionServ", "ScreenTimeWidget", "CalendarWidgetEx", "diagnosticd", "amsengagementd", "mobileassetd",
+    "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd",
+    # Stock widgets compete with readiness probes during the first boot.
+    # Leave their shared hosts (chronod and SpringBoard) untouched.
+    "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
+    "HealthBalanceWid", "FitnessWidget",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
     "AMDEngagementExt",
     "MobileCal", "PeopleWidget_iOS",
-    "com.apple.MapKit", "NewsToday2", "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
+    "com.apple.MapKit", "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
