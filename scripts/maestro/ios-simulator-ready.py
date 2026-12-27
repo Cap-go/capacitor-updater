@@ -262,7 +262,7 @@ def wait_for_ui_recovery(device, drain_until, next_scan):
         # another spawn to the queue until UI alone fits that budget.
         responsive = responsive_appearance(device)
         finished = time.monotonic()
-        if responsive and finished - started < HOSTED_STAGE_LIMIT:
+        if responsive and finished - started < preference_stage_limit():
             return next_scan
         next_scan = pause_between_probes(finished, next_scan)
 

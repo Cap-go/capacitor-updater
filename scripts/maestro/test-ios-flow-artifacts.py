@@ -1597,6 +1597,22 @@ run_edge_case_once edge-direct-network-drop
                 self.assertEqual(recover('device', None, True), duration + 15)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(3 - duration)] if duration < 3 else [])
 
+    def test_hosted_ui_recovery_must_fit_the_paired_preference_budget(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([0.82, 0.65, 0.5, 0.49])
+
+        def ui(_):
+            clock.monotonic.return_value += next(durations)
+            return True
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            recover.__globals__, time=clock, responsive_appearance=ui
+        ):
+            self.assertEqual(recover('device', 0, 15), 15)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 3)
+
     def test_slow_ui_reply_does_not_resume_spawns_after_double_stall(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
         clock = mock.Mock()
