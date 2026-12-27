@@ -1397,6 +1397,34 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(events, ['pair'] * 3 + ['read', 'scan', 'read', 'read', 'read'] + ['pair'] * 3)
 
+    def test_isolated_reads_back_off_under_sustained_load_and_charge_scan_time(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        starts = []
+        durations = iter([0.75, 0.5, 0.625, 3, 0.375])
+
+        def advance(seconds):
+            clock.monotonic.return_value += seconds
+
+        def read(*_):
+            starts.append(clock.monotonic())
+            elapsed = next(durations)
+            advance(elapsed)
+            return None if elapsed == 3 else 'ok'
+
+        def scan():
+            advance(0.25)
+            return 20
+
+        clock.sleep.side_effect = advance
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            recover.__globals__, time=clock, sample=read, scan_background_services=scan
+        ):
+            self.assertEqual(recover('device', 3), 20)
+        self.assertEqual(starts, [0, 1.75, 3.25, 6.25, 10.25])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2.125, 1, 1)])
+
     def test_hosted_recovery_repeats_until_a_fast_pair_resets_the_counter(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         pairs = mock.Mock(side_effect=[False] * 7 + [True, False, False, True, True, True])

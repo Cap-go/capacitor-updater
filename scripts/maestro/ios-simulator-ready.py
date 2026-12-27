@@ -267,9 +267,8 @@ def wait_for_ui_recovery(device, drain_until, next_scan):
         next_scan = pause_between_probes(finished, next_scan)
 
 
-def pause_between_probes(finished, next_scan):
+def pause_between_probes(finished, next_scan, *, pause=HOSTED_STAGE_LIMIT):
     # Charge host-side scans to the existing quiet interval.
-    pause = HOSTED_STAGE_LIMIT
     if next_scan is not None and finished >= next_scan:
         next_scan = scan_background_services()
         pause -= time.monotonic() - finished
@@ -333,13 +332,22 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
 def wait_for_preference_recovery(device, next_scan):
     # Avoid competing UI requests while guest process startup is slow.
     # This read is never credited toward the paired readiness streak.
+    misses = 0
     while True:
         started = time.monotonic()
         read = sample("spawn", device, "defaults", "read", "-g")
         finished = time.monotonic()
-        next_scan = pause_between_probes(finished, next_scan)
-        if read is not None and finished - started < preference_stage_limit():
-            return next_scan
+        elapsed = finished - started
+        if read is not None and elapsed < preference_stage_limit():
+            return pause_between_probes(finished, next_scan)
+        # Repeated global reads can keep the guest busy throughout recovery.
+        # After three misses, space starts by one probe budget. Count the
+        # read and any process scan toward that interval, not the next probe.
+        misses += 1
+        pause = HOSTED_STAGE_LIMIT
+        if misses >= 3:
+            pause = max(pause, MAX_LATENCY - elapsed)
+        next_scan = pause_between_probes(finished, next_scan, pause=pause)
 
 
 def wait_for_preflight(device, required):
