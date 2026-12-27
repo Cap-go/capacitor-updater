@@ -56,6 +56,11 @@ pub struct Engine {
     pub(crate) stats: stats::StatsState,
     /// Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving.
     pub(crate) reset_epoch: std::sync::atomic::AtomicU64,
+    /// Leaf lock serializing `server_path` writes and `active_bundle_generation` bumps.
+    /// Strictly below `storage_lock`, `next_bundle_lock`, `install_lock`, and `plugin_state`.
+    pub(crate) active_bundle_lock: Mutex<()>,
+    /// Monotonically incremented whenever the active bundle path (`server_path`) changes.
+    pub(crate) active_bundle_generation: std::sync::atomic::AtomicU64,
     pub(crate) plugin: plugin::Plugin,
     /// Set when the host releases the engine: callers waiting for a scheduled download return.
     pub(crate) downloads_detached: std::sync::atomic::AtomicBool,
@@ -112,6 +117,8 @@ impl Engine {
             config: RwLock::new(Arc::new(config)),
             stats: stats::StatsState::default(),
             reset_epoch: std::sync::atomic::AtomicU64::new(0),
+            active_bundle_lock: Mutex::new(()),
+            active_bundle_generation: std::sync::atomic::AtomicU64::new(0),
             plugin: plugin::Plugin::default(),
             downloads_detached: Default::default(),
             last_version_floor_rejection: Mutex::new(None),

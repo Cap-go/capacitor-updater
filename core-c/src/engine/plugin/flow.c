@@ -30,6 +30,8 @@
 #include "net_url.h"
 #include "policy.h"
 
+static bool can_plan_direct_update_without_consuming(cg_engine *engine);
+
 cg_cycle_end cg_flow_cycle_end(const char *message, const char *latest_version, const cg_bundle_info *current,
                                bool error, bool planned) {
     cg_cycle_end end;
@@ -403,7 +405,7 @@ void cg_flow_background_splash(cg_engine *engine) {
                     "autoUpdate or disable autoSplashscreen.");
             can_show = false;
         }
-        if (!cg_flow_should_use_direct_update(engine)) {
+        if (!can_plan_direct_update_without_consuming(engine)) {
             const char *mode = config.direct_update_mode;
             if (strcmp(mode, CG_DIRECT_UPDATE_DISABLED) == 0)
                 cg_warn(&engine->host,

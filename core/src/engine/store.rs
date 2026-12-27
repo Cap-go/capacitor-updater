@@ -256,13 +256,24 @@ impl Engine {
         self.get_bundle_info(Some(&self.current_bundle_id()))
     }
 
-    fn set_current_bundle_path(&self, path: &str) {
+    fn set_current_bundle_path(&self, path: &str) -> u64 {
         self.host.will_switch_bundle(path);
-        self.kv_put(&self.config().keys.server_path, Some(path));
+        let key = self.config().keys.server_path.clone();
+        let generation = {
+            let _guard = self
+                .active_bundle_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.kv_put(&key, Some(path));
+            self.active_bundle_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1
+        };
         self.host.info(format!(
             "Current bundle set to: {}",
             if path.is_empty() { ID_BUILTIN } else { path }
         ));
+        generation
     }
 
     fn builtin_path(&self) -> String {
@@ -508,10 +519,13 @@ impl Engine {
     // ---- set / reset -------------------------------------------------------------------
 
     pub fn set_bundle(&self, id: &str) -> bool {
+        self.set_bundle_with_generation(id).is_some()
+    }
+
+    pub(crate) fn set_bundle_with_generation(&self, id: &str) -> Option<u64> {
         let bundle = self.get_bundle_info(Some(id));
         if bundle.is_builtin() {
-            self.reset(false);
-            return true;
+            return Some(self.reset_with_generation(false));
         }
         let dir = match self.bundle_directory(id) {
             Ok(dir) => dir,
@@ -520,27 +534,27 @@ impl Engine {
                 self.host.debug(format!("Bundle ID: {id}, Error: {}", error.message));
                 self.set_bundle_status(id, BundleStatus::Error);
                 self.send_stats("set_fail", Some(bundle.version_name()), None, None);
-                return false;
+                return None;
             }
         };
         self.host.info(format!("Setting next active bundle: {id}"));
         if self.bundle_exists(id) {
             if self.require_version_not_below_builtin(bundle.version_name()).is_err() {
-                return false;
+                return None;
             }
             let previous = self.current_bundle().version_name().to_string();
-            self.set_current_bundle_path(&dir.to_string_lossy());
+            let generation = self.set_current_bundle_path(&dir.to_string_lossy());
             self.set_bundle_status(id, BundleStatus::Pending);
             // PR #948: clear `next` once this bundle is activated by set().
             if self.next_bundle().is_some_and(|next| next.id() == id) {
                 self.set_next_bundle(None);
             }
             self.send_stats("set", Some(bundle.version_name()), Some(&previous), None);
-            return true;
+            return Some(generation);
         }
         self.set_bundle_status(id, BundleStatus::Error);
         self.send_stats("set_fail", Some(bundle.version_name()), None, None);
-        false
+        None
     }
 
     pub fn can_set(&self, bundle: &BundleInfo) -> bool {
@@ -548,18 +562,19 @@ impl Engine {
     }
 
     pub fn stage_pending_reload(&self, bundle: &BundleInfo) -> bool {
+        self.stage_pending_reload_with_generation(bundle).is_some()
+    }
+
+    pub(crate) fn stage_pending_reload_with_generation(&self, bundle: &BundleInfo) -> Option<u64> {
         if bundle.is_builtin() || !self.bundle_exists(bundle.id()) {
-            return false;
+            return None;
         }
         if self.require_version_not_below_builtin(bundle.version_name()).is_err() {
-            return false;
+            return None;
         }
         match self.bundle_directory(bundle.id()) {
-            Ok(dir) => {
-                self.set_current_bundle_path(&dir.to_string_lossy());
-                true
-            }
-            Err(_) => false,
+            Ok(dir) => Some(self.set_current_bundle_path(&dir.to_string_lossy())),
+            Err(_) => None,
         }
     }
 
@@ -568,7 +583,7 @@ impl Engine {
             return false;
         }
         if bundle.is_builtin() {
-            self.set_current_bundle_path(&self.builtin_path());
+            let _ = self.set_current_bundle_path(&self.builtin_path());
             return true;
         }
         self.stage_pending_reload(bundle)
@@ -588,32 +603,49 @@ impl Engine {
         }
     }
 
-    pub fn restore_reset_state(&self, state: &ResetState) {
+    pub(crate) fn restore_reset_state_locked(&self, state: &ResetState) -> u64 {
         let path = if state.current_bundle_path.trim().is_empty() {
             self.builtin_path()
         } else {
             state.current_bundle_path.clone()
         };
-        self.kv_put(&self.config().keys.server_path, Some(&path));
+        let keys = self.config().keys.clone();
+        self.kv_put(&keys.server_path, Some(&path));
         let fallback = if state.fallback_bundle_id.is_empty() {
             ID_BUILTIN
         } else {
             &state.fallback_bundle_id
         };
-        self.kv_put(&self.config().keys.fallback, Some(fallback));
+        self.kv_put(&keys.fallback, Some(fallback));
         match state.next_bundle_id.as_deref().filter(|next| !next.is_empty()) {
-            Some(next) => self.kv_put(&self.config().keys.next, Some(next)),
-            None => self.kv_put(&self.config().keys.next, None),
+            Some(next) => self.kv_put(&keys.next, Some(next)),
+            None => self.kv_put(&keys.next, None),
         }
+        self.active_bundle_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
+    pub fn restore_reset_state(&self, state: &ResetState) {
+        let _guard = self
+            .active_bundle_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _ = self.restore_reset_state_locked(state);
     }
 
     pub fn prepare_reset_state_for_transition(&self) {
+        let _ = self.prepare_reset_state_for_transition_with_generation();
+    }
+
+    pub(crate) fn prepare_reset_state_for_transition_with_generation(&self) -> u64 {
         let storage_lock = self.storage_lock();
         let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
         self.reset_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.set_current_bundle_path(&self.builtin_path());
+        let generation = self.set_current_bundle_path(&self.builtin_path());
         self.set_fallback_bundle(None);
         self.kv_put(&self.config().keys.next, None);
+        generation
     }
 
     pub fn finalize_reset_transition(&self, previous_bundle_name: &str, internal: bool) {
@@ -627,10 +659,15 @@ impl Engine {
     }
 
     pub fn reset(&self, internal: bool) {
+        let _ = self.reset_with_generation(internal);
+    }
+
+    fn reset_with_generation(&self, internal: bool) -> u64 {
         self.host.debug(format!("reset: {internal}"));
         let previous = self.current_bundle().version_name().to_string();
-        self.prepare_reset_state_for_transition();
+        let generation = self.prepare_reset_state_for_transition_with_generation();
         self.finalize_reset_transition(&previous, internal);
+        generation
     }
 
     pub(crate) fn stored_native_build_version(&self) -> String {

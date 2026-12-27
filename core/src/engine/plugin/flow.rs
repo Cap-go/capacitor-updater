@@ -317,6 +317,13 @@ impl Engine {
 
     // ---- lifecycle ---------------------------------------------------------------------------
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn begin_foreground_transition(&self) {
+        self.plugin_state().in_background = false;
+        self.invalidate_app_ready_check();
+        self.mark_session_foreground(true);
+    }
+
     pub(crate) fn app_moved_to_foreground(&self) {
         self.mark_native_steps_background(false);
         let current = self.current_bundle();
@@ -362,7 +369,7 @@ impl Engine {
                 self.host.warn("autoSplashscreen is enabled but autoUpdate is disabled. Splashscreen will not be shown. Enable autoUpdate or disable autoSplashscreen.");
                 can_show = false;
             }
-            if !self.should_use_direct_update() {
+            if !self.can_plan_direct_update_without_consuming() {
                 match config.direct_update_mode.as_str() {
                     policy::DIRECT_UPDATE_DISABLED => self.host.warn("autoSplashscreen is enabled but directUpdate is not configured for immediate updates. Set directUpdate to 'always' or disable autoSplashscreen."),
                     mode @ (policy::AUTO_UPDATE_INSTALL | policy::AUTO_UPDATE_LAUNCH) => self.host.info(format!(

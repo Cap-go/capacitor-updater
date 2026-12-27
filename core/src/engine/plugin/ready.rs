@@ -124,6 +124,7 @@ impl Engine {
             .app_ready_check
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        let expected_active_gen = self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst);
         self.host.info(format!(
             "Wait for {} ms, then check for notifyAppReady",
             wait.as_millis()
@@ -136,6 +137,16 @@ impl Engine {
             if engine.plugin.app_ready_check.load(std::sync::atomic::Ordering::SeqCst) != generation {
                 return;
             }
+            if engine
+                .active_bundle_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != expected_active_gen
+            {
+                engine
+                    .host
+                    .info("Active bundle changed before notifyAppReady check fired, skipping stale rollback");
+                return;
+            }
             // A backgrounded (or frozen, then thawed) app cannot confirm its page: the next
             // foreground arms a fresh check.
             if engine.plugin_state().in_background {
@@ -144,7 +155,7 @@ impl Engine {
                     .info("App is in background, notifyAppReady check deferred to the next foreground");
                 return;
             }
-            engine.check_revert();
+            engine.check_revert_for_generation(Some(expected_active_gen));
         });
     }
 
@@ -156,7 +167,22 @@ impl Engine {
     }
 
     /// Rolls back the current bundle when `notifyAppReady` never confirmed it.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn check_revert(&self) {
+        self.check_revert_for_generation(None);
+    }
+
+    fn check_revert_for_generation(&self, expected_active_gen: Option<u64>) {
+        let is_superseded = || {
+            expected_active_gen.is_some_and(|expected| {
+                self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != expected
+            })
+        };
+        if is_superseded() {
+            self.host
+                .info("Active bundle changed before notifyAppReady check fired, skipping stale rollback");
+            return;
+        }
         let current = self.current_bundle();
         if current.is_builtin() {
             self.host
@@ -185,6 +211,11 @@ impl Engine {
                 .confirmation
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            if is_superseded() {
+                self.host
+                    .info("Active bundle changed before rollback confirmation, skipping stale rollback");
+                return;
+            }
             // notifyAppReady may have confirmed the bundle, or a concurrent rollback already started (PR #986).
             let latest = self.current_bundle();
             if latest.id() != current.id()
@@ -214,7 +245,12 @@ impl Engine {
             self.send_stats("update_fail", Some(current.version_name()), None, None);
             self.set_error(current.id());
         }
-        self.perform_reset(true, false, true);
+        if is_superseded() {
+            self.host
+                .info("Active bundle changed before rollback reset, skipping stale perform_reset");
+        } else {
+            self.perform_reset(true, false, true);
+        }
         {
             let mut state = self.plugin_state();
             if state.rolling_back_bundle_id.as_deref() == Some(rollback_id.as_str()) {
@@ -366,49 +402,110 @@ impl Engine {
         }
     }
 
-    fn restore_reset_state_preserving_app_next(&self, previous: &crate::engine::store::ResetState, expected_gen: u64) {
-        let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+    fn restore_reset_state_if_active_generation_matches(
+        &self,
+        previous: &crate::engine::store::ResetState,
+        expected_next_gen: u64,
+        expected_active_gen: u64,
+    ) -> Option<u64> {
+        let _next_guard = self.plugin.next_bundle_lock.lock_or_recover();
+        let _active_guard = self.active_bundle_lock.lock_or_recover();
+        if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != expected_active_gen {
+            return None;
+        }
         let mut restored = previous.clone();
         if self
             .plugin
             .next_bundle_generation
             .load(std::sync::atomic::Ordering::SeqCst)
-            != expected_gen
+            != expected_next_gen
         {
             restored.next_bundle_id = self.capture_reset_state().next_bundle_id;
         }
-        self.restore_reset_state(&restored);
+        Some(self.restore_reset_state_locked(&restored))
     }
 
-    fn capture_reset_state_with_next_generation(&self) -> (crate::engine::store::ResetState, u64) {
+    fn restore_if_still_owner(
+        &self,
+        previous: &crate::engine::store::ResetState,
+        expected_next_gen: u64,
+        expected_active_gen: u64,
+        context: &str,
+    ) {
+        match self.restore_reset_state_if_active_generation_matches(previous, expected_next_gen, expected_active_gen) {
+            Some(restored_gen) => {
+                if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen {
+                    self.restore_live_bundle();
+                    let in_background = self.plugin_state().in_background;
+                    if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen
+                        && !in_background
+                    {
+                        self.check_app_ready(self.app_ready_check_timeout());
+                    }
+                } else {
+                    self.host.info(format!(
+                        "{context}: skipping live bundle restore because a newer bundle activation superseded it"
+                    ));
+                }
+            }
+            None => {
+                self.host.info(format!(
+                    "{context}: skipping restore because a newer bundle activation superseded it"
+                ));
+            }
+        }
+    }
+
+    fn capture_reset_state_with_generations(&self) -> (crate::engine::store::ResetState, u64, u64) {
         let _guard = self.plugin.next_bundle_lock.lock_or_recover();
-        let generation = self
+        let next_gen = self
             .plugin
             .next_bundle_generation
             .load(std::sync::atomic::Ordering::SeqCst);
-        (self.capture_reset_state(), generation)
+        let active_gen = self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst);
+        (self.capture_reset_state(), next_gen, active_gen)
     }
 
     /// Stages `bundle`, reloads, finalizes (or restores everything on failure).
     pub(crate) fn apply_downloaded_bundle(&self, bundle: &BundleInfo) -> bool {
         let _step = self.begin_native_step(STEP_SET, step_version(bundle), bundle.id());
-        let (previous_state, reload_queue_gen) = self.capture_reset_state_with_next_generation();
+        let (previous_state, reload_queue_gen, before_active_gen) = self.capture_reset_state_with_generations();
         let previous_name = self.current_bundle().version_name().to_string();
-        if !self.stage_pending_reload(bundle) {
-            self.restore_reset_state_preserving_app_next(&previous_state, reload_queue_gen);
+        let Some(staged_active_gen) = self.stage_pending_reload_with_generation(bundle) else {
+            if let Some(restored_gen) = self.restore_reset_state_if_active_generation_matches(
+                &previous_state,
+                reload_queue_gen,
+                before_active_gen,
+            ) {
+                let in_background = self.plugin_state().in_background;
+                if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen
+                    && !in_background
+                {
+                    self.check_app_ready(self.app_ready_check_timeout());
+                }
+            }
             self.host.error(format!(
                 "Direct update failed to stage downloaded bundle: {}",
                 bundle.id()
             ));
             return false;
-        }
+        };
         if self.reload_app() {
+            if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
+                self.host
+                    .info("Direct update reload superseded by a newer bundle activation");
+                return false;
+            }
             self.finalize_pending_reload(bundle, &previous_name);
             self.clear_next_if_unchanged(reload_queue_gen, bundle.id());
             return true;
         }
-        self.restore_reset_state_preserving_app_next(&previous_state, reload_queue_gen);
-        self.restore_live_bundle();
+        self.restore_if_still_owner(
+            &previous_state,
+            reload_queue_gen,
+            staged_active_gen,
+            "Direct update reload failed",
+        );
         self.host.error(format!(
             "Direct update reload failed after staging bundle: {}",
             bundle.id()
@@ -449,15 +546,14 @@ impl Engine {
     /// `reload()` from JavaScript: applies a pending bundle first when there is one.
     pub(crate) fn reload_with_pending(&self) -> Result<(), super::Rejection> {
         let current = self.current_bundle();
-        let (next, previous_state, reload_queue_gen) = {
+        let (next, previous_state, reload_queue_gen, before_active_gen) = {
             let _guard = self.plugin.next_bundle_lock.lock_or_recover();
-            let generation = self
+            let next_gen = self
                 .plugin
                 .next_bundle_generation
                 .load(std::sync::atomic::Ordering::SeqCst);
-            let next = self.next_bundle();
-            let previous = next.as_ref().map(|_| self.capture_reset_state());
-            (next, previous, generation)
+            let active_gen = self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst);
+            (self.next_bundle(), self.capture_reset_state(), next_gen, active_gen)
         };
         if let Some(next) =
             next.filter(|next| !self.is_preview_state_active() && !next.is_error() && next.id() != current.id())
@@ -467,19 +563,34 @@ impl Engine {
                     .map_err(|error| super::Rejection::with_code(error.message, "VERSION_BELOW_NATIVE"))?;
             }
             let _step = (!next.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&next), next.id()));
-            let previous_state = previous_state.unwrap_or_else(|| self.capture_reset_state());
             let previous_name = current.version_name().to_string();
             self.host.info(format!(
                 "Applying pending bundle before reload: {}",
                 next.version_name()
             ));
-            let staged = if next.is_builtin() {
-                self.prepare_reset_state_for_transition();
-                true
+            let staged_active_gen = if next.is_builtin() {
+                Some(self.prepare_reset_state_for_transition_with_generation())
             } else {
-                self.stage_pending_reload(&next)
+                self.stage_pending_reload_with_generation(&next)
             };
-            if staged && self.reload_app() {
+            let Some(staged_active_gen) = staged_active_gen else {
+                self.restore_if_still_owner(
+                    &previous_state,
+                    reload_queue_gen,
+                    before_active_gen,
+                    "Pending bundle staging failed",
+                );
+                return Err(super::Rejection::new(format!(
+                    "Reload failed after applying pending bundle: {}",
+                    next.version_name()
+                )));
+            };
+            if self.reload_app() {
+                if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
+                    self.host
+                        .info("Pending bundle reload superseded by a newer bundle activation");
+                    return Err(super::Rejection::new("Reload superseded by a newer bundle activation"));
+                }
                 if next.is_builtin() {
                     self.finalize_reset_transition(&previous_name, false);
                 } else {
@@ -490,8 +601,12 @@ impl Engine {
                 self.show_preview_notice_if_needed();
                 return Ok(());
             }
-            self.restore_reset_state_preserving_app_next(&previous_state, reload_queue_gen);
-            self.restore_live_bundle();
+            self.restore_if_still_owner(
+                &previous_state,
+                reload_queue_gen,
+                staged_active_gen,
+                "Pending bundle reload failed",
+            );
             return Err(super::Rejection::new(format!(
                 "Reload failed after applying pending bundle: {}",
                 next.version_name()
@@ -508,8 +623,14 @@ impl Engine {
     /// Reset to the pending bundle, the last successful bundle, or builtin.
     pub(crate) fn perform_reset(&self, to_last_successful: bool, use_pending_bundle: bool, internal: bool) -> bool {
         let fallback = self.fallback_bundle();
-        let pending = self.next_bundle();
-        let previous_state = self.capture_reset_state();
+        let (pending, previous_state, reload_queue_gen) = {
+            let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+            let next_gen = self
+                .plugin
+                .next_bundle_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+            (self.next_bundle(), self.capture_reset_state(), next_gen)
+        };
         let previous_name = self.current_bundle().version_name().to_string();
 
         if use_pending_bundle {
@@ -524,38 +645,70 @@ impl Engine {
             if !pending.is_builtin() && self.require_version_not_below_builtin(pending.version_name()).is_err() {
                 return false;
             }
-            self.prepare_reset_state_for_transition();
+            let reset_active_gen = self.prepare_reset_state_for_transition_with_generation();
             self.host
                 .info(format!("Resetting to pending bundle: {}", pending.version_name()));
-            let applied = pending.is_builtin() || self.set_bundle(pending.id());
-            if applied && self.reload_app() {
-                self.finalize_reset_transition(&previous_name, internal);
-                self.emit_set_event(&pending);
-                self.set_next_bundle(None);
-                return true;
+            let staged_active_gen = if pending.is_builtin() {
+                Some(reset_active_gen)
+            } else {
+                self.set_bundle_with_generation(pending.id())
+            };
+            if let Some(staged_active_gen) = staged_active_gen {
+                if self.reload_app() {
+                    if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
+                        self.host
+                            .info("Reset to pending bundle superseded by a newer bundle activation");
+                        return false;
+                    }
+                    self.finalize_reset_transition(&previous_name, internal);
+                    self.emit_set_event(&pending);
+                    self.clear_next_if_unchanged(reload_queue_gen, pending.id());
+                    return true;
+                }
             }
             // PR #986: do not overwrite a concurrent watchdog rollback with the pre-reload state.
             let watchdog_handled = self.plugin_state().rolling_back_bundle_id.is_some()
                 || (!pending.is_builtin() && self.get_bundle_info(Some(pending.id())).status() == BundleStatus::Error);
             if !watchdog_handled {
-                self.restore_reset_state(&previous_state);
-                self.restore_live_bundle();
+                self.restore_if_still_owner(
+                    &previous_state,
+                    reload_queue_gen,
+                    staged_active_gen.unwrap_or(reset_active_gen),
+                    "Reset to pending bundle failed",
+                );
             }
             return false;
         }
 
         if to_last_successful && !fallback.is_builtin() {
             if self.can_set(&fallback) && self.require_version_not_below_builtin(fallback.version_name()).is_ok() {
-                self.prepare_reset_state_for_transition();
+                let reset_active_gen = self.prepare_reset_state_for_transition_with_generation();
                 self.host.info(format!("Resetting to: {}", fallback.version_name()));
-                if self.set_bundle(fallback.id()) && self.reload_app() {
-                    self.finalize_reset_transition(&previous_name, internal);
-                    self.emit_set_event(&fallback);
-                    return true;
+                let staged_active_gen = self.set_bundle_with_generation(fallback.id());
+                if let Some(staged_active_gen) = staged_active_gen {
+                    let reloaded = self.reload_app();
+                    if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
+                        self.host
+                            .info("Reset to fallback bundle superseded by a newer bundle activation");
+                        return false;
+                    }
+                    if reloaded {
+                        self.finalize_reset_transition(&previous_name, internal);
+                        self.emit_set_event(&fallback);
+                        return true;
+                    }
+                } else if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != reset_active_gen {
+                    self.host
+                        .info("Reset to fallback bundle superseded by a newer bundle activation");
+                    return false;
                 }
                 if !internal {
-                    self.restore_reset_state(&previous_state);
-                    self.restore_live_bundle();
+                    self.restore_if_still_owner(
+                        &previous_state,
+                        reload_queue_gen,
+                        staged_active_gen.unwrap_or(reset_active_gen),
+                        "Reset to fallback bundle failed",
+                    );
                     return false;
                 }
                 self.host
@@ -566,15 +719,24 @@ impl Engine {
             }
         }
 
-        self.prepare_reset_state_for_transition();
+        let staged_active_gen = self.prepare_reset_state_for_transition_with_generation();
         self.host.info("Resetting to builtin version");
         if self.reload_app() {
+            if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
+                self.host
+                    .info("Reset to builtin superseded by a newer bundle activation");
+                return false;
+            }
             self.finalize_reset_transition(&previous_name, internal);
             return true;
         }
         if !internal {
-            self.restore_reset_state(&previous_state);
-            self.restore_live_bundle();
+            self.restore_if_still_owner(
+                &previous_state,
+                reload_queue_gen,
+                staged_active_gen,
+                "Reset to builtin failed",
+            );
         }
         false
     }
