@@ -414,4 +414,68 @@ extension EngineMethodLanesTests {
         plugin.markNavigationCommitted(recoveryNav)
         XCTAssertTrue(plugin.acceptsHostReadyCall(call))
     }
+
+    func testKvoModeAcceptsEarlyNotifyAppReadyWhenProgressAdvancesInFlight() throws {
+        let call = try bareReadyCall(id: "kvo-early")
+        plugin.markReloadStarted(trackingMode: .kvo)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.103, isLoading: true)
+        XCTAssertTrue(plugin.acceptsHostReadyCall(call))
+    }
+
+    func testKvoModeRejectsStaleProgressUntilReloadStarts() throws {
+        let call = try bareReadyCall(id: "kvo-stale")
+        plugin.markReloadStarted(trackingMode: .kvo)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.5, newValue: 0.8, isLoading: true)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.8, newValue: 0.1, isLoading: true)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.5, isLoading: true)
+        XCTAssertTrue(plugin.acceptsHostReadyCall(call))
+    }
+
+    func testKvoModeFailedLoadAndFailedProvisionalLoadKeepReadinessBlocked() throws {
+        let failedCall = try bareReadyCall(id: "kvo-failed")
+        plugin.markReloadStarted(trackingMode: .kvo)
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 0.1)
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 1.0, isLoading: false)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(failedCall))
+
+        let provisionalCall = try bareReadyCall(id: "kvo-provisional")
+        plugin.markReloadStarted(trackingMode: .kvo)
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.0, isLoading: true)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 0.0)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(provisionalCall))
+    }
+
+    func testKvoModeFastCompletionUnblocksReadiness() throws {
+        let call = try bareReadyCall(id: "kvo-fast")
+        plugin.markReloadStarted(trackingMode: .kvo)
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 1.0)
+        XCTAssertTrue(plugin.acceptsHostReadyCall(call))
+    }
+
+    func testDelegateModeIgnoresKvoCallbacks() throws {
+        let call = try bareReadyCall(id: "delegate-ignores-kvo")
+        plugin.markReloadStarted(trackingMode: .delegate)
+        plugin.recordPendingReloadNavigation(NSObject())
+
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.5, isLoading: true)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 1.0)
+        XCTAssertFalse(plugin.acceptsHostReadyCall(call))
+    }
 }
