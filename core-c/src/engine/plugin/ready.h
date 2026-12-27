@@ -16,6 +16,7 @@
 
 #include "bundle.h"
 #include "engine/engine_api.h"
+#include "engine/plugin/plugin.h"
 #include "rt/json.h"
 
 /* The document-start script stamping notifyAppReady calls with `generation`. malloc'd. */
@@ -39,10 +40,10 @@ void cg_ready_restore_live_bundle(cg_engine *engine);
 bool cg_ready_reload_app(cg_engine *engine);
 bool cg_ready_reload_without_waiting(cg_engine *engine);
 bool cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *bundle);
-/* Result<BundleInfo, String>: true with *out initialized, false with *error (malloc'd). */
-bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *out, char **error);
-/* Result<(), String>: false with *error (malloc'd). */
-bool cg_ready_reload_with_pending(cg_engine *engine, char **error);
+/* Result<BundleInfo, Rejection>: true with *out initialized, false with *rejection set. */
+bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *out, cg_rejection *rejection);
+/* Result<(), Rejection>: false with *rejection set. */
+bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection);
 bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use_pending_bundle, bool internal);
 /* `notifyAppReady`; reported_generation NULL = None. Owned. */
 cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generation, bool host_validated);

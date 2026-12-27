@@ -354,34 +354,68 @@ pub fn extract_zip(
         for _ in 0..workers {
             let sender = sender.clone();
             let (files, next, stop, first_error) = (&files, &next, &stop, &first_error);
-            handles.push(scope.spawn(move || {
-                let mut archive = match open_archive(zip_path) {
-                    Ok(archive) => archive,
-                    Err(error) => {
-                        first_error.lock_or_recover().get_or_insert(error);
-                        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return;
-                    }
-                };
-                let mut buffer = vec![0u8; crate::crypto::checksum::IO_BUFFER_BYTES];
-                loop {
-                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        return;
-                    }
-                    let position = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let Some(entry) = files.get(position) else {
-                        return;
+            let spawned = std::thread::Builder::new()
+                .name("capgo-unzip".into())
+                .spawn_scoped(scope, move || {
+                    let mut archive = match open_archive(zip_path) {
+                        Ok(archive) => archive,
+                        Err(error) => {
+                            first_error.lock_or_recover().get_or_insert(error);
+                            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
                     };
-                    if let Err(error) = write_file_entry(&mut archive, entry, &mut buffer, zip_path) {
-                        first_error.lock_or_recover().get_or_insert(error);
-                        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-                        return;
+                    let mut buffer = vec![0u8; crate::crypto::checksum::IO_BUFFER_BYTES];
+                    loop {
+                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        let position = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let Some(entry) = files.get(position) else {
+                            return;
+                        };
+                        if let Err(error) = write_file_entry(&mut archive, entry, &mut buffer, zip_path) {
+                            first_error.lock_or_recover().get_or_insert(error);
+                            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                            return;
+                        }
+                        let _ = sender.send(());
                     }
-                    let _ = sender.send(());
-                }
-            }));
+                });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
         }
         drop(sender);
+        if handles.is_empty() {
+            // OS refused to spawn even one worker thread: extract inline on the caller thread.
+            let mut archive = match open_archive(zip_path) {
+                Ok(archive) => archive,
+                Err(error) => {
+                    first_error.lock_or_recover().get_or_insert(error);
+                    return;
+                }
+            };
+            let mut buffer = vec![0u8; crate::crypto::checksum::IO_BUFFER_BYTES];
+            loop {
+                if cancelled() {
+                    first_error.lock_or_recover().get_or_insert(ExtractError::Cancelled);
+                    return;
+                }
+                let position = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(entry) = files.get(position) else {
+                    break;
+                };
+                if let Err(error) = write_file_entry(&mut archive, entry, &mut buffer, zip_path) {
+                    first_error.lock_or_recover().get_or_insert(error);
+                    return;
+                }
+                done += 1;
+                progress(done, total);
+            }
+            return;
+        }
         // Progress and cancellation stay on the caller's thread.
         for () in receiver.iter() {
             done += 1;

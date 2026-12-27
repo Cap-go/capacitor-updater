@@ -103,9 +103,9 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     engine->config = config;
     cg_stats_state_init(&engine->stats);
     cg_mutex_init(&engine->delete_lock);
+    atomic_init(&engine->reset_epoch, 0);
     cg_mutex_init(&engine->floor_lock);
     cg_mutex_init(&engine->retry_lock);
-    cg_download_map_init(&engine->downloads);
     cg_plugin_init(&engine->plugin);
     atomic_init(&engine->downloads_detached, false);
 #ifdef __ANDROID__
@@ -118,7 +118,6 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
 static void engine_drop(cg_engine *engine) {
     cg_stats_shutdown_stats(engine);
     cg_plugin_destroy(&engine->plugin);
-    cg_download_map_destroy(&engine->downloads);
     cg_mutex_destroy(&engine->retry_lock);
     free(engine->last_version_floor_rejection);
     engine->last_version_floor_rejection = NULL;

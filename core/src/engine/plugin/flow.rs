@@ -54,6 +54,13 @@ fn text(object: &Map<String, Value>, key: &str) -> Option<String> {
         .map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_string))
 }
 
+enum QueueNextOutcome {
+    Queued,
+    PreservedAppQueue,
+    AlreadyActive,
+    Failed,
+}
+
 impl Engine {
     // ---- load --------------------------------------------------------------------------------
 
@@ -403,8 +410,9 @@ impl Engine {
         self.persist_stats(true);
     }
 
-    /// Installs the bundle queued with `next` / `setNext` (at background).
+    /// Installs the bundle queued with `next` / `setNext` (at background or after completion while backgrounded).
     pub(crate) fn install_next(&self) {
+        let _install_guard = self.plugin.install_lock.lock_or_recover();
         if self.block_for_preview() {
             return;
         }
@@ -434,6 +442,12 @@ impl Engine {
         } else {
             self.host
                 .error(format!("Update to bundle: {} Failed!", next.version_name()));
+        }
+    }
+
+    fn install_if_already_backgrounded(&self) {
+        if self.plugin_state().in_background && !self.has_delay_conditions() && !self.is_preview_state_active() {
+            self.install_next();
         }
     }
 
@@ -657,7 +671,7 @@ impl Engine {
                 continue;
             }
             let version = info.version_name().to_string();
-            if self.is_downloading(&version) {
+            if self.is_bundle_downloading(info.id()) || self.is_downloading(&version) {
                 continue;
             }
             self.host
@@ -830,6 +844,10 @@ impl Engine {
             self.clear_update_cycle();
             return;
         }
+        let cycle_queue_gen = self
+            .plugin
+            .next_bundle_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         self.host.info(format!("Check for update via {update_url}"));
         let response = self.get_latest(Some(update_url), None, None);
         if self.block_for_preview() {
@@ -881,7 +899,7 @@ impl Engine {
         let latest_version = text(&response, "version").unwrap_or_default();
 
         if latest_version == ID_BUILTIN {
-            self.update_to_builtin(&current, planned);
+            self.update_to_builtin(&current, planned, cycle_queue_gen);
             return;
         }
         let url = text(&response, "url").unwrap_or_default();
@@ -1111,7 +1129,7 @@ impl Engine {
             self.clear_update_cycle();
             return;
         }
-        self.install_downloaded(&next, &current, &latest_version, planned);
+        self.install_downloaded(&next, &current, &latest_version, planned, cycle_queue_gen);
     }
 
     /// A caller starts / stops waiting for the scheduled download of `version`.
@@ -1157,7 +1175,7 @@ impl Engine {
         self.config().public_key.is_empty() || crate::crypto::is_valid_session_key(Some(session_key))
     }
 
-    fn update_to_builtin(&self, current: &BundleInfo, planned: bool) {
+    fn update_to_builtin(&self, current: &BundleInfo, planned: bool, cycle_queue_gen: u64) {
         self.host.info("Latest version is builtin");
         if self.direct_update_allowed_now(planned) {
             self.host.info("Direct update to builtin version");
@@ -1170,16 +1188,45 @@ impl Engine {
                 self.host
                     .info("Direct update skipped because splashscreen timeout occurred. Update will be applied later.");
             }
-            self.host.info("Setting next bundle to builtin");
-            self.set_next_bundle(Some(ID_BUILTIN));
-            let end = CycleEnd::new(
-                "Next update will be to builtin version",
-                ID_BUILTIN,
-                current,
-                false,
-                planned,
-            );
-            self.end_update_cycle(end);
+            let builtin = self.get_bundle_info(Some(ID_BUILTIN));
+            match self.queue_next_preserving_app(&builtin, cycle_queue_gen) {
+                QueueNextOutcome::Queued => {
+                    self.host.info("Setting next bundle to builtin");
+                    let end = CycleEnd::new(
+                        "Next update will be to builtin version",
+                        ID_BUILTIN,
+                        current,
+                        false,
+                        planned,
+                    );
+                    self.end_update_cycle(end);
+                    self.install_if_already_backgrounded();
+                }
+                QueueNextOutcome::PreservedAppQueue => {
+                    let end = CycleEnd::new(
+                        "update downloaded, preserving app next bundle",
+                        ID_BUILTIN,
+                        current,
+                        false,
+                        planned,
+                    );
+                    self.end_update_cycle(end);
+                }
+                QueueNextOutcome::AlreadyActive => {
+                    let end = CycleEnd::new("No need to update", ID_BUILTIN, current, false, planned);
+                    self.end_update_cycle(end);
+                }
+                QueueNextOutcome::Failed => {
+                    let end = CycleEnd::new(
+                        "Update downloaded, but next bundle could not be queued",
+                        ID_BUILTIN,
+                        current,
+                        true,
+                        planned,
+                    );
+                    self.end_update_cycle(end);
+                }
+            }
         } else {
             self.host
                 .info("autoUpdate is set to onlyDownload, builtin version will not be set as next bundle");
@@ -1200,14 +1247,27 @@ impl Engine {
         }
     }
 
-    fn install_downloaded(&self, next: &BundleInfo, current: &BundleInfo, latest_version: &str, planned: bool) {
+    fn install_downloaded(
+        &self,
+        next: &BundleInfo,
+        current: &BundleInfo,
+        latest_version: &str,
+        planned: bool,
+        cycle_queue_gen: u64,
+    ) {
         if self.direct_update_allowed_now(planned) {
             if self.has_delay_conditions() {
                 self.host.info("Update delayed until delay conditions met");
+                if matches!(
+                    self.queue_next_preserving_app(next, cycle_queue_gen),
+                    QueueNextOutcome::Queued
+                ) {
+                    self.emit_bundle_event("updateAvailable", next);
+                }
                 let end = CycleEnd::new(
                     "Update delayed until delay conditions met",
                     latest_version,
-                    next,
+                    current,
                     false,
                     planned,
                 );
@@ -1218,26 +1278,42 @@ impl Engine {
                 self.emit_set_event(next);
                 let end = CycleEnd::new("update installed", latest_version, next, false, planned);
                 self.end_update_cycle(end);
-            } else if self.queue_next(next) {
-                self.emit_bundle_event("updateAvailable", next);
-                let live = self.current_bundle();
-                let end = CycleEnd::new(
-                    "Direct update reload failed, update will install next background",
-                    latest_version,
-                    &live,
-                    false,
-                    planned,
-                );
-                self.end_update_cycle(end);
             } else {
-                let end = CycleEnd::new(
-                    "Direct update reload failed, and next bundle could not be queued",
-                    latest_version,
-                    current,
-                    true,
-                    planned,
-                );
-                self.end_update_cycle(end);
+                match self.queue_next_preserving_app(next, cycle_queue_gen) {
+                    QueueNextOutcome::Queued => {
+                        self.emit_bundle_event("updateAvailable", next);
+                        let live = self.current_bundle();
+                        let end = CycleEnd::new(
+                            "Direct update reload failed, update will install next background",
+                            latest_version,
+                            &live,
+                            false,
+                            planned,
+                        );
+                        self.end_update_cycle(end);
+                    }
+                    QueueNextOutcome::PreservedAppQueue | QueueNextOutcome::AlreadyActive => {
+                        let live = self.current_bundle();
+                        let end = CycleEnd::new(
+                            "Direct update reload failed, update will install next background",
+                            latest_version,
+                            &live,
+                            false,
+                            planned,
+                        );
+                        self.end_update_cycle(end);
+                    }
+                    QueueNextOutcome::Failed => {
+                        let end = CycleEnd::new(
+                            "Direct update reload failed, and next bundle could not be queued",
+                            latest_version,
+                            current,
+                            true,
+                            planned,
+                        );
+                        self.end_update_cycle(end);
+                    }
+                }
             }
         } else if self.plugin_config().should_set_next_bundle() {
             if planned {
@@ -1245,25 +1321,44 @@ impl Engine {
                     "Direct update skipped because splashscreen timeout occurred. Update will install on next app background.",
                 );
             }
-            if self.queue_next(next) {
-                self.emit_bundle_event("updateAvailable", next);
-                let end = CycleEnd::new(
-                    "update downloaded, will install next background",
-                    latest_version,
-                    current,
-                    false,
-                    planned,
-                );
-                self.end_update_cycle(end);
-            } else {
-                let end = CycleEnd::new(
-                    "Update downloaded, but next bundle could not be queued",
-                    latest_version,
-                    current,
-                    true,
-                    planned,
-                );
-                self.end_update_cycle(end);
+            match self.queue_next_preserving_app(next, cycle_queue_gen) {
+                QueueNextOutcome::Queued => {
+                    self.emit_bundle_event("updateAvailable", next);
+                    let end = CycleEnd::new(
+                        "update downloaded, will install next background",
+                        latest_version,
+                        current,
+                        false,
+                        planned,
+                    );
+                    self.end_update_cycle(end);
+                    self.install_if_already_backgrounded();
+                }
+                QueueNextOutcome::PreservedAppQueue => {
+                    self.emit_bundle_event("updateAvailable", next);
+                    let end = CycleEnd::new(
+                        "update downloaded, preserving app next bundle",
+                        latest_version,
+                        current,
+                        false,
+                        planned,
+                    );
+                    self.end_update_cycle(end);
+                }
+                QueueNextOutcome::AlreadyActive => {
+                    let end = CycleEnd::new("No need to update", latest_version, current, false, planned);
+                    self.end_update_cycle(end);
+                }
+                QueueNextOutcome::Failed => {
+                    let end = CycleEnd::new(
+                        "Update downloaded, but next bundle could not be queued",
+                        latest_version,
+                        current,
+                        true,
+                        planned,
+                    );
+                    self.end_update_cycle(end);
+                }
             }
         } else {
             self.host
@@ -1281,13 +1376,47 @@ impl Engine {
         }
     }
 
-    fn queue_next(&self, bundle: &BundleInfo) -> bool {
+    fn queue_next_preserving_app(&self, bundle: &BundleInfo, expected_gen: u64) -> QueueNextOutcome {
+        let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+        if self.current_bundle().id() == bundle.id() {
+            return QueueNextOutcome::AlreadyActive;
+        }
+        if !bundle.is_builtin() && self.get_bundle_info(Some(bundle.id())).is_error() {
+            return QueueNextOutcome::Failed;
+        }
+        if self
+            .plugin
+            .next_bundle_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != expected_gen
+        {
+            if let Some(existing) = self.next_bundle().filter(|b| b.id() != bundle.id()) {
+                let config = self.config();
+                let above_floor = !config.builtin_minimum
+                    || policy::compare_core_version_strings(existing.version_name(), &config.version_build)
+                        != Some(std::cmp::Ordering::Less);
+                let installable = existing.is_builtin()
+                    || (!existing.is_error()
+                        && !existing.is_deleted()
+                        && !existing.is_deleting()
+                        && self.bundle_exists(existing.id())
+                        && above_floor);
+                if installable {
+                    self.host.info(format!(
+                        "Preserving app-selected next bundle {} over auto-update bundle {}",
+                        existing.id(),
+                        bundle.id()
+                    ));
+                    return QueueNextOutcome::PreservedAppQueue;
+                }
+            }
+        }
         if self.set_next_bundle(Some(bundle.id())) {
-            return true;
+            return QueueNextOutcome::Queued;
         }
         self.host
             .error(format!("Failed to queue downloaded bundle as next: {}", bundle.id()));
-        false
+        QueueNextOutcome::Failed
     }
 
     // ---- triggers ----------------------------------------------------------------------------
@@ -1405,6 +1534,11 @@ impl Engine {
             self.host.error(&msg);
             return Ok(json!({ "status": "failed", "error": "https_only", "message": msg }));
         }
+        let stored_native = self.stored_native_build_version();
+        if !stored_native.is_empty() && !plugin_cfg.native_build.is_empty() && stored_native != plugin_cfg.native_build
+        {
+            return Ok(json!({ "status": "native_update_pending" }));
+        }
 
         let response = self.get_latest(Some(&update_url), None, None);
         if response.contains_key("error") || response.contains_key("kind") {
@@ -1437,12 +1571,21 @@ impl Engine {
             return Ok(json!({ "status": "up_to_date" }));
         }
         if latest_version == ID_BUILTIN {
-            if apply_current && plugin_cfg.should_set_next_bundle() {
+            let can_apply_now = self
+                .hook(super::hooks::CAN_APPLY_HEADLESS, json!({}))
+                .and_then(|value| value.get("allowed").and_then(Value::as_bool))
+                .unwrap_or(apply_current);
+            let apply_now = can_apply_now && !self.has_delay_conditions();
+            if apply_now && plugin_cfg.should_set_next_bundle() {
                 self.reset(false);
             } else if plugin_cfg.should_set_next_bundle() {
                 self.set_next_bundle(Some(ID_BUILTIN));
             }
-            return Ok(json!({ "status": "updated", "version": ID_BUILTIN }));
+            return Ok(json!({
+                "status": "updated",
+                "version": ID_BUILTIN,
+                "applied": apply_now && plugin_cfg.should_set_next_bundle(),
+            }));
         }
         let url = text(&response, "url").unwrap_or_default();
         let manifest = response.get("manifest").and_then(Value::as_array).cloned();
@@ -1499,6 +1642,19 @@ impl Engine {
         let next = if is_reusable {
             existing.unwrap()
         } else {
+            let existing_id = existing.as_ref().map(|b| b.id().to_string()).unwrap_or_default();
+            let live_download = self.is_downloading(&latest_version)
+                || self.has_pending_job_for_version(&latest_version)
+                || self
+                    .hook(
+                        super::hooks::HAS_LIVE_DOWNLOAD,
+                        json!({ "version": latest_version, "bundleId": existing_id }),
+                    )
+                    .and_then(|value| value.get("active").and_then(Value::as_bool))
+                    .unwrap_or(false);
+            if live_download {
+                return Ok(json!({ "status": "skipped", "reason": "download_in_progress" }));
+            }
             let retry_count = self.incomplete_download_retry_count(&latest_version);
             let integrity_blocked = self.is_integrity_blocked_version(&latest_version);
             let bundle_on_disk = existing.as_ref().is_some_and(|b| self.bundle_exists(b.id()));
@@ -1567,8 +1723,13 @@ impl Engine {
             }
         };
 
+        let can_apply_now = self
+            .hook(super::hooks::CAN_APPLY_HEADLESS, json!({}))
+            .and_then(|value| value.get("allowed").and_then(Value::as_bool))
+            .unwrap_or(apply_current);
+        let apply_now = can_apply_now && !self.has_delay_conditions();
         if plugin_cfg.should_set_next_bundle() {
-            if apply_current {
+            if apply_now {
                 self.set_bundle(next.id());
             } else {
                 self.set_next_bundle(Some(next.id()));
@@ -1579,7 +1740,7 @@ impl Engine {
             "status": "updated",
             "version": latest_version,
             "bundleId": next.id(),
-            "applied": apply_current && plugin_cfg.should_set_next_bundle(),
+            "applied": apply_now && plugin_cfg.should_set_next_bundle(),
         }))
     }
 

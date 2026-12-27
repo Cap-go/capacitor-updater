@@ -1176,7 +1176,7 @@ static bool download_manifest_file_once(pool *p, const task *t, cg_error *err) {
             if (retryable) {
                 /* The partial stays for the next attempt; the code says it can succeed later. */
                 file_stat(engine, "download_manifest_file_fail", request->version, t->file_name);
-                cg_err_set_own(err, has_status ? "network_error" : cg_download_net_error_code(&net), full);
+                cg_err_set_own(err, has_status ? "http_error" : cg_download_net_error_code(&net), full);
             } else {
                 file_fail(p, t, full, err);
             }
@@ -1314,7 +1314,7 @@ static void worker_main(void *arg) {
 
 bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_request *request, const cj *manifest,
                                          const cg_bundle_info *record, const cg_cancel *cancel, bool resumable,
-                                         cg_bundle_info *out, cg_error *err) {
+                                         uint64_t start_reset_epoch, cg_bundle_info *out, cg_error *err) {
     (void)resumable;
     const char *id = record->id;
     int64_t started_ms = cg_mono_ms();
@@ -1454,58 +1454,5 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
     cj_free(complete_meta);
     cg_download_progress(engine, id, 71);
     cg_download_progress(engine, id, 91);
-    cg_download_finish_install(engine, record, "", request, out);
-    return true;
-}
-
-/* ---------------------------------------------------------------- download tokens */
-
-cg_cancel *cg_manifest_register_download_token(cg_engine *engine, const char *version) {
-    cg_cancel *token = cg_cancel_new();
-    cg_download_map *map = &engine->downloads;
-    cg_lock(&map->lock);
-    cg_download_entry *entry = cg_download_map_find(map, version);
-    if (!entry) {
-        if (map->len == map->cap) {
-            map->cap = map->cap ? map->cap * 2 : 4;
-            map->items = cg_realloc(map->items, map->cap * sizeof(cg_download_entry));
-        }
-        entry = &map->items[map->len++];
-        memset(entry, 0, sizeof *entry);
-        entry->version = cg_strdup(version);
-    }
-    if (entry->len == entry->cap) {
-        entry->cap = entry->cap ? entry->cap * 2 : 2;
-        entry->tokens = cg_realloc(entry->tokens, entry->cap * sizeof(cg_cancel *));
-    }
-    entry->tokens[entry->len++] = cg_cancel_retain(token);
-    cg_unlock(&map->lock);
-    return token;
-}
-
-void cg_manifest_unregister_download_token(cg_engine *engine, const char *version, const cg_cancel *token) {
-    cg_download_map *map = &engine->downloads;
-    cg_cancel *removed = NULL;
-    cg_lock(&map->lock);
-    cg_download_entry *entry = cg_download_map_find(map, version);
-    if (entry) {
-        size_t out = 0;
-        for (size_t i = 0; i < entry->len; i++) {
-            if (entry->tokens[i] == token) {
-                removed = entry->tokens[i];
-            } else {
-                entry->tokens[out++] = entry->tokens[i];
-            }
-        }
-        entry->len = out;
-        if (entry->len == 0) {
-            free(entry->tokens);
-            free(entry->version);
-            size_t index = (size_t)(entry - map->items);
-            map->items[index] = map->items[--map->len];
-        }
-    }
-    cg_unlock(&map->lock);
-    /* Released outside the leaf lock. */
-    cg_cancel_release(removed);
+    return cg_download_finish_install(engine, record, "", request, cancel, start_reset_epoch, out, err);
 }

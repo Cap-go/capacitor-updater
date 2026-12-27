@@ -252,6 +252,9 @@ void cg_plugin_init(cg_plugin *plugin) {
     atomic_init(&plugin->splash_timer, 0);
     atomic_init(&plugin->periodic_started, false);
     cg_mutex_init(&plugin->cycle);
+    cg_mutex_init(&plugin->install_lock);
+    cg_mutex_init(&plugin->next_bundle_lock);
+    atomic_init(&plugin->next_bundle_generation, 0);
     cg_mutex_init(&plugin->confirmation);
     cg_mutex_init(&plugin->lifecycle_lock);
     plugin->lifecycle_head = plugin->lifecycle_tail = NULL;
@@ -277,6 +280,8 @@ void cg_plugin_destroy(cg_plugin *plugin) {
     cg_mutex_destroy(&plugin->cleanup.lock);
     cg_cond_destroy(&plugin->cleanup.changed);
     cg_mutex_destroy(&plugin->cycle);
+    cg_mutex_destroy(&plugin->install_lock);
+    cg_mutex_destroy(&plugin->next_bundle_lock);
     cg_mutex_destroy(&plugin->confirmation);
     cg_mutex_destroy(&plugin->lifecycle_lock);
 }
@@ -296,6 +301,13 @@ cj *cg_rejection_newf(cg_rejection *rejection, const char *format, ...) {
     va_end(args);
     cg_rejection_clear(rejection);
     rejection->message = message;
+    return NULL;
+}
+
+cj *cg_rejection_with_code(cg_rejection *rejection, const char *message, const char *code) {
+    cg_rejection_clear(rejection);
+    rejection->message = cg_strdup(cg_or_empty(message));
+    rejection->code = cg_strdup(cg_or_empty(code));
     return NULL;
 }
 

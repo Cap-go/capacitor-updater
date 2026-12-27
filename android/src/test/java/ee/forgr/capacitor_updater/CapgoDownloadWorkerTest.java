@@ -457,4 +457,35 @@ public class CapgoDownloadWorkerTest {
         assertNotNull(call.get(10, TimeUnit.SECONDS).optJSONObject("reject"));
         assertTrue(this.ranges.isEmpty());
     }
+
+    @Test
+    public void cancelBundleCancelsOnlyTargetBundleAndRejectsMainThread() throws Exception {
+        final Logger logger = new Logger("CapgoDownloadWorkerTest", new Logger.Options(Logger.LogLevel.silent));
+        CapgoDownloadWorker.enqueue(this.context, "bundle0001", "2.0.0", false);
+        CapgoDownloadWorker.enqueue(this.context, "bundle0002", "2.0.0", false);
+        // Main thread cannot wait for cancellation completion.
+        assertFalse(CapgoDownloadWorker.cancelBundle(this.context, "bundle0001", logger));
+        // Off the main thread: only bundle0001 is cancelled; bundle0002 stays ENQUEUED.
+        final boolean cancelled = this.callers
+            .submit(() -> CapgoDownloadWorker.cancelBundle(this.context, "bundle0001", logger))
+            .get(10, TimeUnit.SECONDS);
+        assertTrue(cancelled);
+        final WorkManager wm = WorkManager.getInstance(this.context);
+        final WorkInfo first = wm.getWorkInfosForUniqueWork(CapgoDownloadWorker.uniqueWorkName("bundle0001")).get().get(0);
+        final WorkInfo second = wm.getWorkInfosForUniqueWork(CapgoDownloadWorker.uniqueWorkName("bundle0002")).get().get(0);
+        assertEquals(WorkInfo.State.CANCELLED, first.getState());
+        assertEquals(WorkInfo.State.ENQUEUED, second.getState());
+    }
+
+    @Test
+    public void hasActiveWorkForVersionTracksActiveAndFinishedJobs() throws Exception {
+        assertFalse(CapgoDownloadWorker.hasActiveWorkForVersion(this.context, "3.0.0"));
+        CapgoDownloadWorker.enqueue(this.context, "bundle0003", "3.0.0", false);
+        assertTrue(CapgoDownloadWorker.hasActiveWorkForVersion(this.context, "3.0.0"));
+        final Logger logger = new Logger("CapgoDownloadWorkerTest", new Logger.Options(Logger.LogLevel.silent));
+        assertTrue(
+            this.callers.submit(() -> CapgoDownloadWorker.cancelBundle(this.context, "bundle0003", logger)).get(10, TimeUnit.SECONDS)
+        );
+        assertFalse(CapgoDownloadWorker.hasActiveWorkForVersion(this.context, "3.0.0"));
+    }
 }

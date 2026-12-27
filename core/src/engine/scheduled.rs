@@ -49,13 +49,18 @@ struct Waiter {
     outcome: Option<Scheduled>,
 }
 
+struct RunningJob {
+    version: String,
+    cancel: Cancel,
+}
+
 /// Process-wide: the job may run on another engine of the process (a worker started
 /// before the plugin loaded) than the one waiting for it.
 #[derive(Default)]
 struct Jobs {
     waiters: HashMap<String, Waiter>,
     /// Attempts running in this process, by job id.
-    running: HashMap<String, Cancel>,
+    running: HashMap<String, RunningJob>,
 }
 
 #[derive(Default)]
@@ -260,9 +265,9 @@ impl Engine {
             "Resuming the scheduled download of {} started before the app restarted",
             request.version
         ));
-        let cancel = self.register_download_token(&request.version);
+        let cancel = self.register_download_token(id, &request.version);
         let outcome = self.await_scheduled(id, &request.version, &cancel);
-        self.unregister_download_token(&request.version, &cancel);
+        self.unregister_download_token(&cancel);
         Some(self.scheduled_result(&request, &record, outcome))
     }
 
@@ -334,6 +339,7 @@ impl Engine {
     /// `runScheduledDownload {id}`: one attempt of scheduled job `id`.
     /// Answers `{result: "success" | "retry" | "failure", bundle?, error?}`.
     pub fn run_scheduled_download(&self, id: &str) -> Value {
+        let start_reset_epoch = self.reset_epoch.load(Ordering::SeqCst);
         let job = fs::read(self.job_path(id))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -351,7 +357,10 @@ impl Engine {
             // Engine created for the job alone (no plugin in this process yet).
             if let Err(error) = self.configure(job.get("settings").unwrap_or(&Value::Null)) {
                 self.host
-                    .warn(format!("Scheduled download settings rejected: {}", error.message));
+                    .error(format!("Scheduled download settings rejected: {}", error.message));
+                self.discard_job(id);
+                publish(id, Scheduled::Settled(Err(error.clone())));
+                return failure_reply(&error);
             }
         }
         let record = self.get_bundle_info(Some(id));
@@ -364,11 +373,60 @@ impl Engine {
             publish(id, Scheduled::Settled(Err(error.clone())));
             return failure_reply(&error);
         }
-        let cancel = self.register_download_token(&request.version);
-        jobs().running.insert(id.to_string(), cancel.clone());
-        let result = self.transfer_and_install(&request, &record, &cancel, true);
-        jobs().running.remove(id);
-        self.unregister_download_token(&request.version, &cancel);
+        let cancel = Cancel::default();
+        {
+            // Never let two overlapping attempts of the same job share `temp_{id}.tmp`.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut state = jobs();
+            while let Some(previous) = state.running.get(id) {
+                previous.cancel.0.store(true, Ordering::SeqCst);
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return json!({
+                        "result": "retry",
+                        "error": {
+                            "code": "download_stopped",
+                            "message": "Previous download attempt still unwinding"
+                        }
+                    });
+                }
+                let (guard, result) = registry()
+                    .changed
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                state = guard;
+                if result.timed_out() && state.running.contains_key(id) {
+                    return json!({
+                        "result": "retry",
+                        "error": {
+                            "code": "download_stopped",
+                            "message": "Previous download attempt still unwinding"
+                        }
+                    });
+                }
+            }
+            state.running.insert(
+                id.to_string(),
+                RunningJob {
+                    version: request.version.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+        self.register_existing_download_token(id, &request.version, &cancel);
+        let result = self.transfer_and_install(&request, &record, &cancel, true, start_reset_epoch);
+        {
+            let mut state = jobs();
+            if state
+                .running
+                .get(id)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(&current.cancel.0, &cancel.0))
+            {
+                state.running.remove(id);
+            }
+        }
+        registry().changed.notify_all();
+        self.unregister_download_token(&cancel);
         match result {
             Ok(installed) => {
                 self.remove_job(id);
@@ -407,9 +465,99 @@ impl Engine {
 
     /// `stopScheduledDownload {id}`: the scheduler stopped the job; abort its attempt.
     pub fn stop_scheduled_download(&self, id: &str) {
-        if let Some(cancel) = jobs().running.get(id) {
-            cancel.0.store(true, Ordering::SeqCst);
+        if let Some(entry) = jobs().running.get(id) {
+            entry.cancel.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    fn job_version(&self, id: &str) -> Option<String> {
+        fs::read(self.job_path(id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|job| job["request"]["version"].as_str().map(str::to_string))
+    }
+
+    /// True if any pending job file, waiter, or running scheduled attempt targets `version`.
+    pub(crate) fn has_pending_job_for_version(&self, version: &str) -> bool {
+        if self
+            .pending_job_ids()
+            .into_iter()
+            .any(|id| self.job_version(&id).as_deref() == Some(version))
+        {
+            return true;
+        }
+        let state = jobs();
+        state.waiters.values().any(|waiter| waiter.version == version)
+            || state.running.values().any(|entry| entry.version == version)
+    }
+
+    /// True if another bundle id (not `exclude_id`) has a pending job, waiter, or running attempt for `version`.
+    pub(crate) fn has_other_scheduled_download_for_version(&self, version: &str, exclude_id: &str) -> bool {
+        if self
+            .pending_job_ids()
+            .into_iter()
+            .filter(|id| id != exclude_id)
+            .any(|id| self.job_version(&id).as_deref() == Some(version))
+        {
+            return true;
+        }
+        let state = jobs();
+        state
+            .waiters
+            .iter()
+            .any(|(id, waiter)| id != exclude_id && waiter.version == version)
+            || state
+                .running
+                .iter()
+                .any(|(id, entry)| id != exclude_id && entry.version == version)
+    }
+
+    /// Cancels in-process and scheduled downloads of bundle `id` only, waiting (bounded) until
+    /// every active attempt for `id` exits. Leaves sibling downloads of the same version running.
+    pub(crate) fn cancel_bundle_download(&self, id: &str, version: &str) -> bool {
+        self.cancel_bundle_download_tokens(id);
+        self.discard_job(id);
+        self.stop_scheduled_download(id);
+        publish(id, Scheduled::Cancelled);
+
+        let reply = self.hook(hooks::CANCEL_BUNDLE_DOWNLOAD, json!({ "id": id, "version": version }));
+        match reply.and_then(|value| value.get("ok").and_then(Value::as_bool)) {
+            Some(true) => {}
+            Some(false) => return false,
+            None => {
+                // Host does not implement bundle-scoped cancellation: fall back to version-wide
+                // only when no other bundle id shares this version.
+                if !version.is_empty()
+                    && !self.has_other_in_process_download_for_version(version, id)
+                    && !self.has_other_scheduled_download_for_version(version, id)
+                    && !self.host.cancel_version_download(version)
+                {
+                    return false;
+                }
+            }
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        {
+            let mut state = jobs();
+            while state.running.contains_key(id) {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (guard, result) = registry()
+                    .changed
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                state = guard;
+                if result.timed_out() && state.running.contains_key(id) {
+                    return false;
+                }
+            }
+        }
+        // Let fast in-process transfers unwind synchronously, without blocking delete() on stalled sockets.
+        let _ = self.wait_for_in_process_bundle_download(id, Duration::from_millis(250));
+        true
     }
 
     /// Cancels the scheduled downloads of `version` (every one with `None`) after the
@@ -421,10 +569,7 @@ impl Engine {
             .filter(|id| match version {
                 None => true,
                 Some(version) => {
-                    let job_version = fs::read(self.job_path(id))
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                        .and_then(|job| job["request"]["version"].as_str().map(str::to_string));
+                    let job_version = self.job_version(id);
                     let waiting_version = jobs().waiters.get(id).map(|waiter| waiter.version.clone());
                     job_version.as_deref() == Some(version) || waiting_version.as_deref() == Some(version)
                 }
@@ -480,5 +625,45 @@ mod tests {
             .is_none());
         assert!(engine.pending_job_ids().is_empty());
         assert!(!jobs().waiters.contains_key(record.id()));
+    }
+
+    #[test]
+    fn overlapping_scheduled_attempt_keeps_newer_running_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(
+            Arc::new(MemoryHost::default()),
+            &json!({
+                "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                "storageRoot": dir.path().to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        let id = "overlap001";
+        let old_cancel = Cancel::default();
+        let new_cancel = Cancel::default();
+        jobs().running.insert(
+            id.to_string(),
+            RunningJob {
+                version: "2.0.0".into(),
+                cancel: new_cancel.clone(),
+            },
+        );
+        // Simulate an older attempt unwinding after a newer attempt replaced jobs().running[id].
+        {
+            let mut state = jobs();
+            if state
+                .running
+                .get(id)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(&current.cancel.0, &old_cancel.0))
+            {
+                state.running.remove(id);
+            }
+        }
+        assert!(jobs()
+            .running
+            .get(id)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(&current.cancel.0, &new_cancel.0)));
+        jobs().running.remove(id);
+        let _ = engine;
     }
 }

@@ -194,11 +194,35 @@ public class CapgoUpdater {
 
                 @Override
                 public String onHook(final String name, final String payloadJson) {
+                    try {
+                        if ("canApplyHeadless".equals(name)) {
+                            return new JSONObject().put("allowed", !CapacitorUpdaterPlugin.isInstanceLoaded()).toString();
+                        }
+                        if ("hasLiveDownload".equals(name)) {
+                            final String version = payloadJson == null ? "" : new JSONObject(payloadJson).optString("version", "");
+                            final boolean active = CapgoDownloadWorker.hasActiveWorkForVersion(context, version);
+                            return new JSONObject().put("active", active).toString();
+                        }
+                    } catch (final JSONException e) {
+                        logger.warn("Headless hook " + name + " failed: " + e.getMessage());
+                    }
                     return null;
                 }
             }
         );
         return updater.createEngine(identity, serverPathKey);
+    }
+
+    /** {@code cancelBundleDownload}: cancel only bundle {@code id}'s WorkManager job and wait until it stops. */
+    private String cancelBundleDownloadReply(final String payloadJson) {
+        try {
+            final String id = new JSONObject(payloadJson).optString("id", "");
+            final boolean ok = CapgoDownloadWorker.cancelBundle(this.context, id, logger);
+            return new JSONObject().put("ok", ok).toString();
+        } catch (final JSONException | RuntimeException e) {
+            logger.error("Cannot cancel scheduled download: " + e.getMessage());
+            return "{\"ok\":false}";
+        }
     }
 
     /** {@code scheduleDownload}: the engine's download becomes a WorkManager job. {@code null} keeps it in-process. */
@@ -283,6 +307,9 @@ public class CapgoUpdater {
                 }
                 if ("scheduleDownload".equals(name)) {
                     return scheduleDownload(payloadJson);
+                }
+                if ("cancelBundleDownload".equals(name)) {
+                    return cancelBundleDownloadReply(payloadJson);
                 }
                 if ("proxyForUrl".equals(name)) {
                     return proxyForUrlReply(payloadJson, ProxySelector.getDefault());

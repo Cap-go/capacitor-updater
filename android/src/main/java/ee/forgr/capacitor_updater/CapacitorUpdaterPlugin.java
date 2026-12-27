@@ -94,7 +94,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return INSTANCE_LOADED.get();
     }
 
-    private final String pluginVersion = "9.1.9";
+    // The release bump (capacitor-plugin-standard-version) rewrites only a private final String field named
+    // pluginVersion that holds a string literal, so the version lives in that form below. PLUGIN_VERSION
+    // exposes it to code that runs without a plugin instance.
+    private static final class VersionHolder {
+
+        private final String pluginVersion = "9.1.9";
+    }
+
+    static final String PLUGIN_VERSION = new VersionHolder().pluginVersion;
+
+    private final String pluginVersion = PLUGIN_VERSION;
 
     private Logger logger;
     // Cleared (and the Rust engine freed) in handleOnDestroy.

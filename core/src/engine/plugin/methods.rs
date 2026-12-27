@@ -228,7 +228,17 @@ impl Engine {
                     return Err(Rejection::new("Next called without id"));
                 };
                 self.host.info(format!("Setting next active id {id}"));
-                if !self.set_next_bundle(Some(id)) {
+                let ok = {
+                    let _guard = self.plugin.next_bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let ok = self.set_next_bundle(Some(id));
+                    if ok {
+                        self.plugin
+                            .next_bundle_generation
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    ok
+                };
+                if !ok {
                     return Err(Rejection::new(format!(
                         "Set next id failed. Bundle {id} does not exist."
                     )));
@@ -239,7 +249,7 @@ impl Engine {
                 let Some(id) = string_arg(args, "id") else {
                     return Err(Rejection::new("Set called without id"));
                 };
-                self.set_and_reload(id).map(|_| Value::Null).map_err(Rejection::new)
+                self.set_and_reload(id).map(|_| Value::Null)
             }
             "startPreviewSession" => self.method_start_preview_session(args),
             "listPreviews" => self.method_list_previews(),
@@ -282,12 +292,13 @@ impl Engine {
                 "bundle": self.current_bundle().to_js(),
                 "native": self.plugin_config().native_version,
             })),
-            "reload" => self.reload_with_pending().map(|()| Value::Null).map_err(Rejection::new),
+            "reload" => self.reload_with_pending().map(|()| Value::Null),
             "setMultiDelay" => {
                 let Some(conditions) = args.get("delayConditions").and_then(Value::as_array) else {
                     return Err(Rejection::new("setMultiDelay called without delayCondition"));
                 };
-                if self.set_multi_delay(conditions) {
+                let condition_mode = string_arg(args, "conditionMode");
+                if self.set_multi_delay(conditions, condition_mode) {
                     Ok(Value::Null)
                 } else {
                     Err(Rejection::new("Failed to delay update"))

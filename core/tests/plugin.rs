@@ -1071,6 +1071,270 @@ fn native_version_delay_orders_prerelease_numbers_numerically() {
     assert!(stored.contains("beta.11"), "beta.10 has not reached beta.11: {stored}");
 }
 
+#[test]
+fn or_condition_mode_persists_handles_invalid_and_clears_on_cancel() {
+    let p = Plugin::load(json!({ "autoUpdate": false }));
+    p.resolve(
+        "setMultiDelay",
+        json!({
+            "conditionMode": "or",
+            "delayConditions": [
+                { "kind": "background", "value": "invalid-number" },
+                { "kind": "kill" },
+                { "kind": "date", "value": "2999-01-01T00:00:00Z" }
+            ]
+        }),
+    );
+    assert_eq!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").as_deref(), Some("or"));
+    // An invalid background entry in OR mode must drop itself without canceling valid sibling delays.
+    p.t.call("test.pluginForeground", json!({}));
+    let remaining = p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").unwrap();
+    assert!(!remaining.contains("invalid-number"), "{remaining}");
+    assert!(remaining.contains("kill"), "{remaining}");
+    assert!(remaining.contains("2999-01-01"), "{remaining}");
+    assert_eq!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").as_deref(), Some("or"));
+
+    // Persisted OR mode survives a relaunch and cancels all remaining conditions when kill fires.
+    let relaunched = p.relaunch();
+    relaunched.call("appTerminate", &json!({})).unwrap();
+    assert!(p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").is_none());
+    assert!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").is_none());
+
+    // cancelDelay also clears DELAY_CONDITION_MODE; unknown modes default to "and".
+    p.resolve(
+        "setMultiDelay",
+        json!({
+            "conditionMode": "bogus",
+            "delayConditions": [{ "kind": "kill" }]
+        }),
+    );
+    assert_eq!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").as_deref(), Some("and"));
+    p.resolve("cancelDelay", json!({}));
+    assert!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").is_none());
+}
+
+#[test]
+fn background_delay_preserved_when_background_timestamp_missing_or_zero() {
+    let p = Plugin::load(json!({ "autoUpdate": false }));
+    p.resolve(
+        "setMultiDelay",
+        json!({ "delayConditions": [{ "kind": "background", "value": "0" }] }),
+    );
+    // Missing timestamp on cold launch preserves background delay.
+    p.t.host.kv_set("BACKGROUND_TIMESTAMP_KEY_CAPGO", None);
+    p.t.call("test.pluginForeground", json!({}));
+    assert!(p
+        .t
+        .kv("DELAY_CONDITION_PREFERENCES_CAPGO")
+        .is_some_and(|raw| raw.contains("background")));
+
+    // After app termination sets timestamp to 0, foreground must still preserve the delay.
+    p.t.call("appTerminate", json!({}));
+    p.t.call("test.pluginForeground", json!({}));
+    assert!(p
+        .t
+        .kv("DELAY_CONDITION_PREFERENCES_CAPGO")
+        .is_some_and(|raw| raw.contains("background")));
+}
+
+#[test]
+fn set_and_reload_preserve_version_below_native_code() {
+    let p = Plugin::load_with(json!({ "autoUpdate": false }), json!({ "versionName": "2.0.0" }));
+    p.t.call("configure", json!({ "versionBuild": "2.0.0" }));
+    p.t.install_bundle("older00001", "1.5.0", "pending");
+
+    let set_res = p.method("set", json!({ "id": "older00001" }));
+    assert_eq!(set_res["reject"]["code"], "VERSION_BELOW_NATIVE", "{set_res}");
+
+    p.resolve("next", json!({ "id": "older00001" }));
+    let reload_res = p.method("reload", json!({}));
+    assert_eq!(reload_res["reject"]["code"], "VERSION_BELOW_NATIVE", "{reload_res}");
+}
+
+#[test]
+fn direct_update_with_delay_condition_queues_and_installs_after_delay_clears() {
+    let p = Plugin::load(json!({ "autoUpdate": "always" }));
+    let bundle = web_bundle("delayed-direct");
+    p.backend.offer("2.0.0", bundle);
+    p.resolve("setMultiDelay", json!({ "delayConditions": [{ "kind": "kill" }] }));
+    p.foreground();
+    let ready = p.wait_for_event("appReady", 1);
+    assert_eq!(ready[0]["status"], "Update delayed until delay conditions met");
+    // Must report the live builtin bundle (not the uninstalled next bundle).
+    assert_eq!(ready[0]["bundle"]["id"], "builtin", "{ready:?}");
+    assert!(p.events("set").is_empty(), "must not install while delayed");
+    assert_eq!(p.events("updateAvailable").len(), 1);
+    assert_eq!(p.resolve("getNextBundle", json!({}))["version"], "2.0.0");
+
+    // Killing clears the kill delay, then backgrounding installs the queued bundle.
+    p.t.call("appTerminate", json!({}));
+    assert!(p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").is_none());
+    p.background();
+    assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["version"], "2.0.0");
+}
+
+#[test]
+fn download_completing_while_backgrounded_installs_without_second_background() {
+    let bundle = web_bundle("bg-complete");
+    let checksum = sha256(&bundle);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let served = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            (200, vec![], served.clone())
+        }
+        "/stats" => FakeServer::json(200, json!({ "ok": true })),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let t = Plugin::engine();
+    t.host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    t.host.reply_to_hook("previewNotice", json!({ "shown": true }));
+    let config = json!({
+        "updateUrl": format!("{}/updates", server.url),
+        "statsUrl": format!("{}/stats", server.url),
+        "channelUrl": format!("{}/channel_self", server.url),
+        "autoUpdate": "atBackground",
+        "httpsOnly": false,
+        "appReadyTimeout": 1000,
+    });
+    t.call(
+        "pluginLoad",
+        json!({
+            "config": config,
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": t.root().join("nobackup").to_string_lossy(),
+                "pendingBundleMinAppReadyTimeoutMs": 0,
+            },
+        }),
+    );
+    t.engine.wait_for_cleanup_for_tests();
+    t.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t.call("appForeground", json!({}));
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // App moves to background while the bundle is still downloading.
+    t.call("appBackground", json!({}));
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(t.host.events_named("set").is_empty());
+
+    // Releasing the download completes and installs immediately without a second background event.
+    let _ = release_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t.host.events_named("set").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "bundle was not installed after completing while backgrounded"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(t.host.events_named("set")[0]["bundle"]["version"], "2.0.0");
+    assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "2.0.0");
+}
+
+#[test]
+fn explicit_next_selection_during_download_is_preserved() {
+    let bundle = web_bundle("preserve-next");
+    let checksum = sha256(&bundle);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let served = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            (200, vec![], served.clone())
+        }
+        "/stats" => FakeServer::json(200, json!({ "ok": true })),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let t = Plugin::engine();
+    t.host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    t.host.reply_to_hook("previewNotice", json!({ "shown": true }));
+    let config = json!({
+        "updateUrl": format!("{}/updates", server.url),
+        "statsUrl": format!("{}/stats", server.url),
+        "channelUrl": format!("{}/channel_self", server.url),
+        "autoUpdate": "atBackground",
+        "httpsOnly": false,
+        "appReadyTimeout": 1000,
+    });
+    t.call(
+        "pluginLoad",
+        json!({
+            "config": config,
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": t.root().join("nobackup").to_string_lossy(),
+                "pendingBundleMinAppReadyTimeoutMs": 0,
+            },
+        }),
+    );
+    t.engine.wait_for_cleanup_for_tests();
+    t.install_bundle("chosen0001", "1.5.0", "pending");
+    t.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t.call("appForeground", json!({}));
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // App explicitly selects chosen0001 while the 2.0.0 download is in flight.
+    let res = t.call(
+        "pluginMethod",
+        json!({ "name": "next", "args": { "id": "chosen0001" } }),
+    );
+    assert!(res.get("resolve").is_some(), "{res}");
+
+    let _ = release_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t.host.events_named("appReady").is_empty() {
+        assert!(Instant::now() < deadline, "update cycle did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(t.call("bundleNext", json!({}))["id"], "chosen0001");
+}
+
 // ---- readiness and rollback ---------------------------------------------------------------------
 
 #[test]

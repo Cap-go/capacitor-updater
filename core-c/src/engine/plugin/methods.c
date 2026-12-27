@@ -255,8 +255,14 @@ static cj *method_next(cg_engine *engine, const cj *args, cg_rejection *rejectio
     const char *id = string_arg(args, "id");
     if (!id) return cg_rejection_new(rejection, "Next called without id");
     cg_info(&engine->host, "Setting next active id %s", id);
-    if (has_nul_arg(args, "id") || !cg_store_set_next_bundle(engine, id))
+    if (has_nul_arg(args, "id"))
         return cg_rejection_newf(rejection, "Set next id failed. Bundle %s does not exist.", id);
+    bool ok = false;
+    cg_lock(&engine->plugin.next_bundle_lock);
+    ok = cg_store_set_next_bundle(engine, id);
+    if (ok) atomic_fetch_add(&engine->plugin.next_bundle_generation, 1);
+    cg_unlock(&engine->plugin.next_bundle_lock);
+    if (!ok) return cg_rejection_newf(rejection, "Set next id failed. Bundle %s does not exist.", id);
     cg_bundle_info bundle;
     cg_store_get_bundle_info(engine, id, &bundle);
     cj *value = cg_bundle_info_to_js(&bundle);
@@ -273,12 +279,7 @@ static cj *method_set(cg_engine *engine, const cj *args, cg_rejection *rejection
         return cg_rejection_newf(rejection, "Update failed, id %s does not exist.", id);
     }
     cg_bundle_info bundle;
-    char *error = NULL;
-    if (!cg_ready_set_and_reload(engine, id, &bundle, &error)) {
-        cg_rejection_new(rejection, error);
-        free(error);
-        return NULL;
-    }
+    if (!cg_ready_set_and_reload(engine, id, &bundle, rejection)) return NULL;
     cg_bundle_info_clear(&bundle);
     return cj_null();
 }
@@ -383,16 +384,13 @@ cj *cg_methods_run_plugin_method(cg_engine *engine, const char *name, const cj *
     }
     if (IS("current")) return method_current(engine);
     if (IS("reload")) {
-        char *error = NULL;
-        if (cg_ready_reload_with_pending(engine, &error)) return cj_null();
-        cg_rejection_new(rejection, error);
-        free(error);
+        if (cg_ready_reload_with_pending(engine, rejection)) return cj_null();
         return NULL;
     }
     if (IS("setMultiDelay")) {
         const cj *conditions = cj_get(args, "delayConditions");
         if (!cj_is_arr(conditions)) return cg_rejection_new(rejection, "setMultiDelay called without delayCondition");
-        if (cg_delay_set_multi_delay(engine, conditions)) return cj_null();
+        if (cg_delay_set_multi_delay(engine, conditions, string_arg(args, "conditionMode"))) return cj_null();
         return cg_rejection_new(rejection, "Failed to delay update");
     }
     if (IS("cancelDelay")) {

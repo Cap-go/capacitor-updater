@@ -465,14 +465,14 @@ bool cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *b
     return ok;
 }
 
-bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *out, char **error) {
+bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *out, cg_rejection *rejection) {
     cg_info(&engine->host, "Setting active bundle %s", id);
     cg_bundle_info target;
     cg_store_get_bundle_info(engine, id, &target);
     if (!cg_bundle_info_is_builtin(&target) && cg_store_bundle_exists(engine, id)) {
         cg_error floor_err = CG_ERROR_INIT;
         if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&target), &floor_err)) {
-            *error = cg_strdup(cg_or_empty(floor_err.message));
+            cg_rejection_with_code(rejection, cg_or_empty(floor_err.message), "VERSION_BELOW_NATIVE");
             cg_err_clear(&floor_err);
             cg_bundle_info_clear(&target);
             return false;
@@ -484,7 +484,7 @@ bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *
     bool ok = false;
     cg_bundle_info bundle;
     if (!cg_store_set_bundle(engine, id)) {
-        *error = cg_fmt("Update failed, id %s does not exist.", id);
+        cg_rejection_newf(rejection, "Update failed, id %s does not exist.", id);
         goto done;
     }
     cg_store_clear_next_bundle_if_current(engine);
@@ -494,12 +494,12 @@ bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *
     if (preview) {
         cj_free(cg_preview_record_preview_bundle(engine, &bundle, NULL));
         if (!cg_ready_reload_without_waiting(engine)) {
-            *error = cg_fmt("Reload failed after setting preview bundle %s", id);
+            cg_rejection_newf(rejection, "Reload failed after setting preview bundle %s", id);
             cg_bundle_info_clear(&bundle);
             goto done;
         }
     } else if (!cg_ready_reload_app(engine)) {
-        *error = cg_fmt("Reload failed after setting bundle %s", id);
+        cg_rejection_newf(rejection, "Reload failed after setting bundle %s", id);
         cg_bundle_info_clear(&bundle);
         goto done;
     }
@@ -514,7 +514,7 @@ done:
     return ok;
 }
 
-bool cg_ready_reload_with_pending(cg_engine *engine, char **error) {
+bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
     cg_bundle_info current, next;
     cg_store_current_bundle(engine, &current);
     bool has_next = cg_store_next_bundle(engine, &next);
@@ -523,7 +523,7 @@ bool cg_ready_reload_with_pending(cg_engine *engine, char **error) {
         if (!cg_bundle_info_is_builtin(&next)) {
             cg_error floor_err = CG_ERROR_INIT;
             if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&next), &floor_err)) {
-                *error = cg_strdup(cg_or_empty(floor_err.message));
+                cg_rejection_with_code(rejection, cg_or_empty(floor_err.message), "VERSION_BELOW_NATIVE");
                 cg_err_clear(&floor_err);
                 cg_bundle_info_clear(&next);
                 cg_bundle_info_clear(&current);
@@ -554,7 +554,8 @@ bool cg_ready_reload_with_pending(cg_engine *engine, char **error) {
         } else {
             cg_store_restore_reset_state(engine, &previous_state);
             cg_ready_restore_live_bundle(engine);
-            *error = cg_fmt("Reload failed after applying pending bundle: %s", cg_bundle_info_version_name(&next));
+            cg_rejection_newf(rejection, "Reload failed after applying pending bundle: %s",
+                              cg_bundle_info_version_name(&next));
         }
         free(previous_name);
         cg_reset_state_clear(&previous_state);
@@ -569,7 +570,7 @@ bool cg_ready_reload_with_pending(cg_engine *engine, char **error) {
         cg_preview_show_preview_notice_if_needed(engine);
         return true;
     }
-    *error = cg_strdup("Reload failed");
+    cg_rejection_new(rejection, "Reload failed");
     return false;
 }
 

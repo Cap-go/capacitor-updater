@@ -78,6 +78,13 @@ bool cg_scheduled_scheduled_result(cg_engine *engine, const cg_download_request 
 cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id);
 /* `stopScheduledDownload {id}`: the scheduler stopped the job; abort its attempt. */
 void cg_scheduled_stop_scheduled_download(cg_engine *engine, const char *id);
+/* True when any pending job file, waiter, or running scheduled attempt targets `version`. */
+bool cg_scheduled_has_pending_job_for_version(cg_engine *engine, const char *version);
+/* True when another bundle id (not `exclude_id`) has a pending job, waiter, or running attempt. */
+bool cg_scheduled_has_other_scheduled_for_version(cg_engine *engine, const char *version, const char *exclude_id);
+/* Cancels in-process and scheduled downloads of bundle `id` only, waiting (bounded) until
+ * every active attempt for `id` exits. Leaves sibling downloads of the same version running. */
+bool cg_scheduled_cancel_bundle_download(cg_engine *engine, const char *id, const char *version);
 /* Cancels the scheduled downloads of `version` (every one with NULL). */
 void cg_scheduled_cancel_scheduled_downloads(cg_engine *engine, const char *version);
 /* Cancels the platform jobs of `version` (`cancelVersionDownload` hook), then their engine

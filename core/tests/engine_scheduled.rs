@@ -732,3 +732,109 @@ fn adopt_scheduled_download_sets_replace_only_when_not_running_here() {
     let _ = release_tx2.send(());
     assert_eq!(worker.join().unwrap()["result"], "success");
 }
+
+#[test]
+fn manifest_http_429_is_not_retried_inline() {
+    let calls = Arc::new(Mutex::new(0usize));
+    let counter = calls.clone();
+    let server = FakeServer::start(move |_| {
+        *counter.lock().unwrap() += 1;
+        (429, vec![("Retry-After".into(), "60".into())], vec![])
+    });
+    let t = TestEngine::new(json!({}));
+    scheduling(&t);
+    let content = b"<html>throttled</html>";
+    let manifest = json!([{
+        "file_name": "index.html",
+        "file_hash": sha256(content),
+        "download_url": format!("{}/files/index.html", server.url),
+    }]);
+    let caller = download_async(&t.engine, json!({ "version": "2.0.0", "manifest": manifest }));
+    let id = scheduled_job(&t.host, 1);
+    let reply = run_job(&t.engine, &id);
+    assert_eq!(reply["result"], "retry", "{reply}");
+    assert_eq!(*calls.lock().unwrap(), 1, "manifest 429 must never inline-retry");
+    t.call("bundleDelete", json!({ "id": id }));
+    let _ = caller.join().unwrap();
+}
+
+#[test]
+fn rejected_scheduled_job_settings_fail_and_discard_job() {
+    let t = TestEngine::new(json!({ "statsUrl": "" }));
+    scheduling(&t);
+    let caller = download_async(
+        &t.engine,
+        json!({ "url": "http://127.0.0.1:9/b.zip", "version": "2.0.0", "checksum": "abc" }),
+    );
+    let id = scheduled_job(&t.host, 1);
+    t.call("detachScheduledDownloads", json!({}));
+    assert_eq!(caller.join().unwrap().unwrap_err().code, "download_detached");
+
+    let path = job_file(t.root(), &id);
+    let mut job: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    job["settings"]["publicKey"] = json!("not-a-valid-pem");
+    std::fs::write(&path, job.to_string()).unwrap();
+
+    let cold = AbiEngine::new(
+        t.host.clone(),
+        &json!({
+            "platform": "android",
+            "bundleRoot": t.root().join("versions").to_string_lossy(),
+            "storageRoot": t.root().to_string_lossy(),
+            "cacheDir": t.root().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    let reply = run_job(&cold, &id);
+    assert_eq!(reply["result"], "failure", "{reply}");
+    assert!(!path.exists(), "invalid job must be discarded");
+}
+
+#[test]
+fn bundle_scoped_cancel_keeps_sibling_version_download() {
+    let bundle = web_bundle("sibling");
+    let checksum = sha256(&bundle);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let served = bundle.clone();
+    let server = FakeServer::start(move |_| {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+        (200, vec![], served.clone())
+    });
+
+    let t = TestEngine::new(json!({ "statsUrl": "" }));
+    // First bundle downloads in-process and blocks on the server.
+    let first_engine = t.engine.clone();
+    let first_url = format!("{}/first.zip", server.url);
+    let first_checksum = checksum.clone();
+    let first_handle = std::thread::spawn(move || {
+        first_engine.call(
+            "download",
+            &json!({ "url": first_url, "version": "2.0.0", "checksum": first_checksum, "inProcess": true }),
+        )
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Second bundle of the exact same version is queued as a scheduled job; deleting it must not cancel the first.
+    scheduling(&t);
+    t.host.reply_to_hook("cancelBundleDownload", json!({ "ok": true }));
+    let second_handle = download_async(
+        &t.engine,
+        json!({ "url": format!("{}/second.zip", server.url), "version": "2.0.0", "checksum": checksum }),
+    );
+    let second_id = scheduled_job(&t.host, 1);
+    assert_eq!(t.call("bundleDelete", json!({ "id": second_id }))["deleted"], true);
+    assert_eq!(second_handle.join().unwrap().unwrap_err().code, "download_stopped");
+
+    let _ = release_tx.send(());
+    let installed = first_handle.join().unwrap().unwrap();
+    assert_eq!(installed["status"], "pending");
+    assert_eq!(installed["version"], "2.0.0");
+}

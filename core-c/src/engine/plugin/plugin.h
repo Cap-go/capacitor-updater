@@ -65,6 +65,9 @@
 #define CG_HOOK_CLEARTEXT_PERMITTED "cleartextPermitted"
 #define CG_HOOK_SCHEDULE_DOWNLOAD "scheduleDownload"
 #define CG_HOOK_PROXY_FOR_URL "proxyForUrl"
+#define CG_HOOK_CANCEL_BUNDLE_DOWNLOAD "cancelBundleDownload"
+#define CG_HOOK_CAN_APPLY_HEADLESS "canApplyHeadless"
+#define CG_HOOK_HAS_LIVE_DOWNLOAD "hasLiveDownload"
 #define CG_HOOK_RELEASE_METHOD_LANE "releaseMethodLane"
 
 /* ---- persisted keys owned by the plugin layer (Rust plugin::keys) */
@@ -95,6 +98,7 @@
 #define CG_KEY_LAST_VERSION_BUILD "CapacitorUpdater.lastVersionBuild"
 #define CG_KEY_LAST_VERSION_CODE "CapacitorUpdater.lastVersionCode"
 #define CG_KEY_DELAY_CONDITIONS "DELAY_CONDITION_PREFERENCES_CAPGO"
+#define CG_KEY_DELAY_CONDITION_MODE "DELAY_CONDITION_MODE_PREFERENCES_CAPGO"
 #define CG_KEY_BACKGROUND_TIMESTAMP "BACKGROUND_TIMESTAMP_KEY_CAPGO"
 /* Files in the host's no-backup directory. */
 #define CG_KEY_INSTALL_MARKER_FILE "CapacitorUpdater.defaultChannelInstallMarker"
@@ -257,6 +261,11 @@ typedef struct {
     atomic_bool periodic_started;
     /* Serializes starting the update cycle. */
     cg_mutex cycle;
+    /* Serializes `install_next()` across background transitions and download completions. */
+    cg_mutex install_lock;
+    /* Serializes JS `next()` and update-cycle auto-queueing so explicit `next()` wins. */
+    cg_mutex next_bundle_lock;
+    atomic_uint_fast64_t next_bundle_generation;
     /* Serializes `notifyAppReady` confirming the current bundle with the rollback check
      * failing it: a confirmation never loses against a concurrent rollback. */
     cg_mutex confirmation;
@@ -284,6 +293,8 @@ typedef struct {
 /* Rejection::new (replaces a previous one). Always returns NULL (for `return reject(...)`). */
 cj *cg_rejection_new(cg_rejection *rejection, const char *message);
 cj *cg_rejection_newf(cg_rejection *rejection, const char *format, ...) CG_PRINTF(2, 3);
+/* Rejection::with_code: sets message and code (no data). Returns NULL. */
+cj *cg_rejection_with_code(cg_rejection *rejection, const char *message, const char *code);
 /* Rejection::coded: data = {message, error}. Returns NULL. */
 cj *cg_rejection_coded(cg_rejection *rejection, const char *message, const char *code, const char *error);
 /* From<CoreError>: the message only. Returns NULL. */

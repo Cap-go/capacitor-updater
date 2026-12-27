@@ -23,11 +23,19 @@ for revision in "${revisions[@]}"; do
   git archive "$revision" android/src/main android/src/shakeMenuStub android/gradle android/gradlew android/gradle.properties android/settings.gradle android/build.gradle android/consumer-rules.pro android/proguard-rules.pro | tar -xf - -C "$dir"
   ln -s "$scratch/node_modules" "$dir/node_modules"
   if git cat-file -e "$revision:core/Cargo.toml" 2>/dev/null; then
-    if [[ ! -d "$repo_root/android/src/main/jniLibs" ]]; then
-      CAPGO_CORE_ANDROID_ABIS=x86_64 bash "$repo_root/scripts/build-core.sh" android
-    fi
+    rev_commit="$(git rev-parse --verify "$revision^{commit}")"
+    head_commit="$(git rev-parse --verify "$HEAD_SHA^{commit}")"
     rm -rf "$dir/android/src/main/jniLibs"
-    cp -R "$repo_root/android/src/main/jniLibs" "$dir/android/src/main/jniLibs"
+    if [[ "$rev_commit" == "$head_commit" && -d "$repo_root/android/src/main/jniLibs" ]]; then
+      cp -R "$repo_root/android/src/main/jniLibs" "$dir/android/src/main/jniLibs"
+    else
+      archive_paths=(core scripts/build-core.sh)
+      if git cat-file -e "$revision:core-c" 2>/dev/null; then
+        archive_paths+=(core-c)
+      fi
+      git archive "$revision" "${archive_paths[@]}" | tar -xf - -C "$dir"
+      (cd "$dir" && CAPGO_CORE_ANDROID_ABIS=x86_64 bash scripts/build-core.sh android)
+    fi
     mkdir -p "$dir/android/src/androidTest/java/ee/forgr/capacitor_updater"
     cp "$repo_root/scripts/perf/CoreInstallBenchmark.java" "$dir/android/src/androidTest/java/ee/forgr/capacitor_updater/CoreInstallBenchmark.java"
   else

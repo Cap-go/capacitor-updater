@@ -148,6 +148,77 @@ public final class CapgoDownloadWorker extends Worker {
         return false;
     }
 
+    /**
+     * Cancels only the job of bundle {@code id} and waits (bounded) until it stops, so sibling downloads of the same
+     * version keep running. Returns {@code false} when called on the main thread or when the job did not stop in time.
+     */
+    static boolean cancelBundle(final Context context, final String id, final Logger logger) {
+        if (id == null || id.isEmpty()) {
+            return true;
+        }
+        final WorkManager workManager;
+        try {
+            workManager = WorkManager.getInstance(context.getApplicationContext());
+        } catch (final IllegalStateException e) {
+            return true; // WorkManager not initialized: no job can exist.
+        }
+        final String workName = uniqueWorkName(id);
+        workManager.cancelUniqueWork(workName);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            logger.warn("Cannot wait on the main thread for the scheduled download of bundle " + id + " to stop");
+            return false;
+        }
+        final long deadline = System.currentTimeMillis() + CANCEL_WAIT_MS;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                final List<WorkInfo> infos = workManager.getWorkInfosForUniqueWork(workName).get(CANCEL_WAIT_MS, TimeUnit.MILLISECONDS);
+                boolean active = false;
+                for (final WorkInfo info : infos) {
+                    active |= !info.getState().isFinished();
+                }
+                if (!active) {
+                    return true;
+                }
+                Thread.sleep(100);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } catch (final Exception e) {
+                logger.error("Cannot check scheduled download state: " + e.getMessage());
+                return false;
+            }
+        }
+        logger.error("Timed out waiting for the scheduled download of bundle " + id + " to stop");
+        return false;
+    }
+
+    /** Returns {@code true} when any non-finished WorkManager job targets {@code version} (fails safe on query errors). */
+    static boolean hasActiveWorkForVersion(final Context context, final String version) {
+        if (version == null || version.isEmpty()) {
+            return false;
+        }
+        final WorkManager workManager;
+        try {
+            workManager = WorkManager.getInstance(context.getApplicationContext());
+        } catch (final IllegalStateException e) {
+            return false; // WorkManager not initialized: no job can exist.
+        }
+        try {
+            final List<WorkInfo> infos = workManager.getWorkInfosByTag(versionTag(version)).get(2, TimeUnit.SECONDS);
+            for (final WorkInfo info : infos) {
+                if (!info.getState().isFinished()) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return true;
+        } catch (final Exception e) {
+            return true;
+        }
+    }
+
     static void cancelAll(final Context context) {
         try {
             WorkManager.getInstance(context.getApplicationContext()).cancelAllWorkByTag(TAG);

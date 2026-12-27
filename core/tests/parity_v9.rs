@@ -540,7 +540,7 @@ fn incomplete_download_reconciles_caps_retries_and_resets_on_ready() {
                 "updateUrl": format!("{}/updates", update_server.url),
                 "statsUrl": format!("{}/stats", server.url),
             },
-            "native": { "versionName": "1.0.0", "versionCode": "10" },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
         }),
     );
     assert_eq!(capped["status"], "failed", "{capped}");
@@ -592,7 +592,7 @@ fn headless_update_check_enforces_gates_and_downloads_in_process() {
                 "httpsOnly": true,
                 "updateUrl": format!("{}/updates", server.url),
             },
-            "native": { "versionName": "1.0.0", "versionCode": "10" },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
         }),
     );
     assert_eq!(blocked_http["status"], "failed");
@@ -608,7 +608,7 @@ fn headless_update_check_enforces_gates_and_downloads_in_process() {
                 "updateUrl": format!("{}/updates", server.url),
                 "statsUrl": format!("{}/stats", server.url),
             },
-            "native": { "versionName": "1.0.0", "versionCode": "10" },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
             "applyCurrent": true,
         }),
     );
@@ -620,6 +620,423 @@ fn headless_update_check_enforces_gates_and_downloads_in_process() {
         "headlessUpdateCheck must download in-process without scheduleDownload"
     );
     assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "2.0.0");
+}
+
+#[test]
+fn headless_update_check_guards_native_live_ui_and_delays() {
+    let bundle = web_bundle("headless-guards");
+    let checksum = sha256_hex(&bundle);
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let bundle_clone = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => (200, vec![], bundle_clone.clone()),
+        "/stats" => FakeServer::json(200, json!({ "ok": true })),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    // 1. Native update pending: stored versionCode != current versionCode.
+    let t_native = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t_native.host.kv_set("LatestNativeBuildVersion", Some("9"));
+    let native_res = t_native.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
+        }),
+    );
+    assert_eq!(native_res["status"], "native_update_pending", "{native_res}");
+
+    // 2. Live download: skipped without charging retry or deleting existing record.
+    let t_live = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t_live.host.reply_to_hook("hasLiveDownload", json!({ "active": true }));
+    t_live.call(
+        "bundleSave",
+        json!({
+            "id": "live000001",
+            "bundle": {
+                "id": "live000001",
+                "version": "2.0.0",
+                "downloaded": "2026-01-01T00:00:00.000Z",
+                "checksum": "",
+                "status": "downloading",
+            }
+        }),
+    );
+    let live_res = t_live.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
+        }),
+    );
+    assert_eq!(live_res["status"], "skipped", "{live_res}");
+    assert_eq!(live_res["reason"], "download_in_progress", "{live_res}");
+    assert_eq!(t_live.kv("capgo_incomplete_retry_count_2.0.0"), None);
+    assert_eq!(
+        t_live.call("bundleGet", json!({ "id": "live000001" }))["status"],
+        "downloading"
+    );
+
+    // 3. UI opened mid-download (`canApplyHeadless: false`): queues as next, applied: false.
+    let t_ui = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t_ui.host.reply_to_hook("canApplyHeadless", json!({ "allowed": false }));
+    let ui_res = t_ui.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
+            "applyCurrent": true,
+        }),
+    );
+    assert_eq!(ui_res["status"], "updated", "{ui_res}");
+    assert_eq!(ui_res["applied"], false, "{ui_res}");
+    assert_eq!(t_ui.call("bundleNext", json!({}))["version"], "2.0.0");
+
+    // 4. Active delay conditions: queues as next, applied: false.
+    let t_delay = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t_delay
+        .host
+        .kv_set("DELAY_CONDITION_PREFERENCES_CAPGO", Some(r#"[{"kind":"kill"}]"#));
+    let delay_res = t_delay.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
+            "applyCurrent": true,
+        }),
+    );
+    assert_eq!(delay_res["status"], "updated", "{delay_res}");
+    assert_eq!(delay_res["applied"], false, "{delay_res}");
+    assert_eq!(t_delay.call("bundleNext", json!({}))["version"], "2.0.0");
+}
+
+#[test]
+fn finish_install_aborts_on_delete_or_reset_and_fail_download_never_resurrects() {
+    let bundle = web_bundle("race-check");
+    let checksum = sha256_hex(&bundle);
+
+    // Case A: delete while in-process download is in flight -> never revived or set as next.
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let served = bundle.clone();
+    let server = FakeServer::start(move |_| {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+        (200, vec![], served.clone())
+    });
+    let t = TestEngine::new(json!({ "statsUrl": "" }));
+    let e = t.engine.clone();
+    let url = format!("{}/race.zip", server.url);
+    let cs = checksum.clone();
+    let worker = std::thread::spawn(move || {
+        e.call(
+            "download",
+            &json!({ "url": url, "version": "2.0.0", "checksum": cs, "setNext": true, "inProcess": true }),
+        )
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let id = t.call("bundleList", json!({ "raw": true })).as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_engine = t.engine.clone();
+    let del_id = id.clone();
+    let deleter = std::thread::spawn(move || del_engine.call("bundleDelete", &json!({ "id": del_id })));
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = release_tx.send(());
+    assert_eq!(worker.join().unwrap().unwrap_err().code, "download_stopped");
+    assert_eq!(deleter.join().unwrap().unwrap()["deleted"], true);
+    assert!(t
+        .call("bundleList", json!({ "raw": true }))
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(t.call("bundleNext", json!({})).is_null());
+
+    // Case B: reset while in-process download is in flight -> reset_epoch aborts finish_install.
+    let (started_tx2, started_rx2) = std::sync::mpsc::channel();
+    let (release_tx2, release_rx2) = std::sync::mpsc::channel::<()>();
+    let started_tx2 = Arc::new(Mutex::new(Some(started_tx2)));
+    let release_rx2 = Arc::new(Mutex::new(Some(release_rx2)));
+    let served2 = bundle.clone();
+    let server2 = FakeServer::start(move |_| {
+        if let Some(tx) = started_tx2.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx2.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+        (200, vec![], served2.clone())
+    });
+    let t2 = TestEngine::new(json!({ "statsUrl": "" }));
+    let e2 = t2.engine.clone();
+    let url2 = format!("{}/reset.zip", server2.url);
+    let worker2 = std::thread::spawn(move || {
+        e2.call(
+            "download",
+            &json!({ "url": url2, "version": "2.0.0", "checksum": checksum, "setNext": true, "inProcess": true }),
+        )
+    });
+    started_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    t2.call("bundleReset", json!({ "internal": true }));
+    let _ = release_tx2.send(());
+    assert_eq!(worker2.join().unwrap().unwrap_err().code, "download_stopped");
+    assert!(t2.call("bundleNext", json!({})).is_null());
+
+    // Case C: fail_download on a removed / deleted record never resurrects it as ERROR.
+    let (started_tx3, started_rx3) = std::sync::mpsc::channel();
+    let (release_tx3, release_rx3) = std::sync::mpsc::channel::<()>();
+    let started_tx3 = Arc::new(Mutex::new(Some(started_tx3)));
+    let release_rx3 = Arc::new(Mutex::new(Some(release_rx3)));
+    let server3 = FakeServer::start(move |_| {
+        if let Some(tx) = started_tx3.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx3.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+        (404, vec![], vec![])
+    });
+    let t3 = TestEngine::new(json!({ "statsUrl": "" }));
+    let e3 = t3.engine.clone();
+    let url3 = format!("{}/fail.zip", server3.url);
+    let worker3 = std::thread::spawn(move || {
+        e3.call(
+            "download",
+            &json!({ "url": url3, "version": "2.0.0", "checksum": "abc", "inProcess": true }),
+        )
+    });
+    started_rx3.recv_timeout(Duration::from_secs(5)).unwrap();
+    let id3 = t3.call("bundleList", json!({ "raw": true })).as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_engine3 = t3.engine.clone();
+    let del_id3 = id3.clone();
+    let deleter3 = std::thread::spawn(move || del_engine3.call("bundleDelete", &json!({ "id": del_id3 })));
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = release_tx3.send(());
+    assert!(worker3.join().unwrap().is_err());
+    assert_eq!(deleter3.join().unwrap().unwrap()["deleted"], true);
+    assert!(t3
+        .call("bundleList", json!({ "raw": true }))
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn shared_storage_root_protects_headless_in_process_download_from_foreground_cleanup() {
+    let bundle = web_bundle("shared-headless");
+    let checksum = sha256_hex(&bundle);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let served = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            (200, vec![], served.clone())
+        }
+        "/stats" => FakeServer::json(200, json!({ "ok": true })),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let shared_host = Arc::new(MemoryHost::default());
+    shared_host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    shared_host.reply_to_hook("canApplyHeadless", json!({ "allowed": false }));
+    let storage_dir = tempfile::tempdir().unwrap();
+    let root = storage_dir.path();
+    let make_engine = || {
+        Arc::new(
+            AbiEngine::new(
+                shared_host.clone(),
+                &json!({
+                    "platform": "android",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "9.1.9",
+                    "versionBuild": "1.0.0",
+                    "versionCode": "20",
+                    "versionOs": "15",
+                    "deviceId": "device-shared",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                }),
+            )
+            .unwrap(),
+        )
+    };
+
+    let headless = make_engine();
+    let headless_handle = {
+        let engine = headless.clone();
+        let update_url = format!("{}/updates", server.url);
+        let stats_url = format!("{}/stats", server.url);
+        std::thread::spawn(move || {
+            engine.call(
+                "headlessUpdateCheck",
+                &json!({
+                    "config": {
+                        "autoUpdate": "atBackground",
+                        "httpsOnly": false,
+                        "updateUrl": update_url,
+                        "statsUrl": stats_url,
+                    },
+                    "native": { "versionName": "1.0.0", "versionCode": "20" },
+                    "applyCurrent": true,
+                }),
+            )
+        })
+    };
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Active temp unzip folder must survive foreground cleanup while headless downloads on the same storage_root.
+    let active_unzip = root.join("capgo_unzip_active");
+    std::fs::create_dir_all(&active_unzip).unwrap();
+    let active_id = headless
+        .call("bundleList", &json!({ "raw": true }))
+        .unwrap()
+        .as_array()
+        .unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let foreground = make_engine();
+    foreground
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": { "autoUpdate": false, "httpsOnly": false, "statsUrl": "" },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "20",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    foreground.wait_for_cleanup_for_tests();
+    assert_eq!(
+        foreground.call("bundleGet", &json!({ "id": active_id })).unwrap()["status"],
+        "downloading"
+    );
+    assert!(active_unzip.exists(), "active unzip folder must not be swept");
+
+    let _ = release_tx.send(());
+    let result = headless_handle.join().unwrap().unwrap();
+    assert_eq!(result["status"], "updated", "{result}");
+    assert_eq!(result["applied"], false, "{result}");
+    assert_eq!(
+        foreground.call("bundleNext", &json!({})).unwrap()["id"],
+        active_id.as_str()
+    );
+}
+
+#[test]
+fn delete_on_stalled_in_process_download_returns_fast_and_never_revives() {
+    let bundle = web_bundle("stalled-delete");
+    let checksum = sha256_hex(&bundle);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let served = bundle.clone();
+    let server = FakeServer::start(move |_| {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+        (200, vec![], served.clone())
+    });
+
+    let t = TestEngine::new(json!({ "statsUrl": "" }));
+    let engine = t.engine.clone();
+    let url = format!("{}/stalled.zip", server.url);
+    let worker = std::thread::spawn(move || {
+        engine.call(
+            "download",
+            &json!({ "url": url, "version": "2.0.0", "checksum": checksum, "setNext": true, "inProcess": true }),
+        )
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let id = t.call("bundleList", json!({ "raw": true })).as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let started = std::time::Instant::now();
+    let deleted = t.call("bundleDelete", json!({ "id": id }));
+    let elapsed = started.elapsed();
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "delete blocked too long on stalled in-process download: {elapsed:?}"
+    );
+
+    let _ = release_tx.send(());
+    assert_eq!(worker.join().unwrap().unwrap_err().code, "download_stopped");
+    assert!(t
+        .call("bundleList", json!({ "raw": true }))
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!t.root().join("versions").join(&id).exists());
+    assert!(t.call("bundleNext", json!({})).is_null());
 }
 
 #[test]

@@ -456,7 +456,15 @@ static void write_conditions(cg_engine *engine, const cj *array) {
 }
 
 /* Stores conditions; `background` without a value means "0 ms". */
-bool cg_delay_set_multi_delay(cg_engine *engine, const cj *conditions) {
+bool cg_delay_set_multi_delay(cg_engine *engine, const cj *conditions, const char *condition_mode) {
+    const char *mode = "and";
+    if (condition_mode) {
+        if (strcmp(condition_mode, "or") == 0) {
+            mode = "or";
+        } else if (strcmp(condition_mode, "and") != 0) {
+            cg_warn(&engine->host, "Invalid delay conditionMode '%s', defaulting to 'and'", condition_mode);
+        }
+    }
     cj *normalized = cj_arr();
     for (size_t i = 0; i < cj_len(conditions); i++) {
         cj *condition = cj_clone(cj_at(conditions, i));
@@ -470,6 +478,7 @@ bool cg_delay_set_multi_delay(cg_engine *engine, const cj *conditions) {
         cj_push(normalized, condition);
     }
     write_conditions(engine, normalized);
+    cg_plugin_kv_write(engine, CG_KEY_DELAY_CONDITION_MODE, mode);
     cj_free(normalized);
     cg_host_log(&engine->host, CG_INFO, "Delay update saved");
     return true;
@@ -477,8 +486,16 @@ bool cg_delay_set_multi_delay(cg_engine *engine, const cj *conditions) {
 
 bool cg_delay_cancel_delay(cg_engine *engine, const char *source) {
     cg_plugin_kv_write(engine, CG_KEY_DELAY_CONDITIONS, NULL);
+    cg_plugin_kv_write(engine, CG_KEY_DELAY_CONDITION_MODE, NULL);
     cg_info(&engine->host, "All delays canceled from %s", source);
     return true;
+}
+
+static bool is_or_condition_mode(cg_engine *engine) {
+    char *value = cg_plugin_kv_text(engine, CG_KEY_DELAY_CONDITION_MODE);
+    bool or_mode = value && strcmp(value, "or") == 0;
+    free(value);
+    return or_mode;
 }
 
 void cg_delay_set_background_timestamp(cg_engine *engine, int64_t timestamp) {
@@ -491,23 +508,19 @@ void cg_delay_unset_background_timestamp(cg_engine *engine) {
     cg_plugin_kv_write(engine, CG_KEY_BACKGROUND_TIMESTAMP, NULL);
 }
 
-/* Rust `text.trim().parse::<i64>()`. */
-static bool parse_trimmed_i64(const char *text, int64_t *out) {
-    char *trimmed = cg_trim(text ? text : "");
-    bool ok = cg_parse_i64(trimmed, out);
-    free(trimmed);
-    return ok;
-}
-
 static int64_t background_timestamp(cg_engine *engine) {
     char *value = cg_plugin_kv_text(engine, CG_KEY_BACKGROUND_TIMESTAMP);
     int64_t timestamp = 0;
-    if (!value || !parse_trimmed_i64(value, &timestamp)) timestamp = 0;
+    if (value) {
+        char *trimmed = cg_trim(value);
+        if (!cg_parse_i64(trimmed, &timestamp)) timestamp = 0;
+        free(trimmed);
+    }
     free(value);
     return timestamp;
 }
 
-/* Drops the conditions satisfied by `source`; keeps the rest. */
+/* Evaluates delay conditions against `source` in AND or OR mode. */
 void cg_delay_check_cancel_delay(cg_engine *engine, cg_delay_source source) {
     cg_delay_conditions conditions;
     cg_delay_delay_conditions(engine, &conditions);
@@ -515,6 +528,8 @@ void cg_delay_check_cancel_delay(cg_engine *engine, cg_delay_source source) {
         cg_delay_conditions_clear(&conditions);
         return;
     }
+    bool use_or_mode = is_or_condition_mode(engine);
+    size_t conditions_len = conditions.len;
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
     cg_native_version native;
@@ -523,10 +538,12 @@ void cg_delay_check_cancel_delay(cg_engine *engine, cg_delay_source source) {
     int64_t now = cg_plugin_now_ms();
     const cg_host *host = &engine->host;
     cj *stored = cj_arr();
+    bool any_met = false;
     for (size_t index = 0; index < conditions.len; index++) {
         const cg_delay_condition *condition = &conditions.items[index];
         const char *value = condition->value ? condition->value : "";
-        bool keep;
+        bool met = false;
+        bool keep = false;
         if (strcmp(condition->kind, "background") == 0) {
             if (source == CG_DELAY_FOREGROUND) {
                 char *trimmed = cg_trim(value);
@@ -538,58 +555,99 @@ void cg_delay_check_cancel_delay(cg_engine *engine, cg_delay_source source) {
                             "Background condition (value: %s) had an invalid value at index %zu. We will likely "
                             "remove it.",
                             value, index);
+                    met = false;
                     keep = false;
                 } else {
                     int64_t bg_ts = background_timestamp(engine);
                     if (bg_ts <= 0) {
+                        met = false;
                         keep = true;
                     } else {
                         int64_t delta = now > bg_ts ? now - bg_ts : 0;
-                        keep = delta <= limit;
+                        met = delta > limit;
+                        keep = !met;
                     }
                 }
             } else {
+                met = false;
                 keep = true;
             }
         } else if (strcmp(condition->kind, "kill") == 0) {
-            keep = source != CG_DELAY_KILLED;
+            if (source == CG_DELAY_KILLED) {
+                met = true;
+                keep = false;
+            } else {
+                met = false;
+                keep = true;
+            }
         } else if (strcmp(condition->kind, "date") == 0) {
             if (!*value) {
                 cg_error_log(host, "Date delay (value: %s) condition removed due to empty value at index %zu", value,
                              index);
+                met = false;
                 keep = false;
             } else {
                 int passed = cg_delay_is_date_passed(value, now);
                 if (passed < 0) {
                     cg_error_log(host, "Date delay (value: %s) condition removed due to parsing issue at index %zu",
                                  value, index);
+                    met = false;
                     keep = false;
                 } else {
-                    keep = !passed;
+                    met = passed != 0;
+                    keep = !met;
                 }
             }
         } else if (strcmp(condition->kind, "nativeVersion") == 0) {
-            cg_native_version limit;
-            if (cg_native_version_parse(value, &limit) && has_native) {
-                keep = cg_native_version_cmp(&native, &limit) < 0;
-                cg_native_version_clear(&limit);
-            } else {
-                cg_native_version_clear(&limit);
-                cg_error_log(host,
-                             "Native version delay (value: %s) condition removed due to parsing issue at index %zu",
+            char *trimmed = cg_trim(value);
+            bool empty_val = !*trimmed;
+            free(trimmed);
+            if (empty_val) {
+                cg_error_log(host, "Native version delay (value: %s) condition removed due to empty value at index %zu",
                              value, index);
+                met = false;
                 keep = false;
+            } else {
+                cg_native_version limit;
+                if (cg_native_version_parse(value, &limit) && has_native) {
+                    met = cg_native_version_cmp(&native, &limit) >= 0;
+                    keep = !met;
+                    cg_native_version_clear(&limit);
+                } else {
+                    cg_native_version_clear(&limit);
+                    cg_error_log(host,
+                                 "Native version delay (value: %s) condition removed due to parsing issue at index %zu",
+                                 value, index);
+                    met = false;
+                    keep = false;
+                }
             }
         } else {
+            cg_error_log(host, "Unknown delay condition kind: %s at index %zu", condition->kind, index);
+            met = false;
             keep = false;
         }
-        cg_info(host, "%s delay (value: %s) %s at index %zu (source: %s)", condition->kind, value,
-                keep ? "kept" : "removed", index, cg_delay_source_name(source));
+        if (!use_or_mode) {
+            cg_info(host, "%s delay (value: %s) %s at index %zu (source: %s)", condition->kind, value,
+                    keep ? "kept" : "removed", index, cg_delay_source_name(source));
+        }
+        if (met) any_met = true;
         if (keep) cj_push(stored, cg_delay_condition_to_json(condition));
     }
     if (has_native) cg_native_version_clear(&native);
-    if (cj_len(stored) == 0) cg_delay_cancel_delay(engine, "checkCancelDelay");
-    else write_conditions(engine, stored);
+    if (use_or_mode) {
+        if (any_met) {
+            cg_info(host, "Delay condition met in OR mode (source: %s), canceling delay", cg_delay_source_name(source));
+            cg_delay_cancel_delay(engine, "checkCancelDelay");
+        } else if (cj_len(stored) == 0) {
+            cg_delay_cancel_delay(engine, "checkCancelDelay");
+        } else if (cj_len(stored) != conditions_len) {
+            write_conditions(engine, stored);
+        }
+    } else {
+        if (cj_len(stored) == 0) cg_delay_cancel_delay(engine, "checkCancelDelay");
+        else write_conditions(engine, stored);
+    }
     cj_free(stored);
     cg_delay_conditions_clear(&conditions);
 }

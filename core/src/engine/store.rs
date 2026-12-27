@@ -402,50 +402,56 @@ impl Engine {
     /// Deletes a bundle folder. Marks the record DELETING first so a kill mid-delete
     /// resumes on next launch; only drops the record once the folder is gone.
     pub fn delete_bundle(&self, id: &str, remove_info: bool, cancel_active_download: bool) -> bool {
-        let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        let dir = match self.bundle_directory(id) {
-            Ok(dir) => dir,
-            Err(error) => {
-                self.host.error("Cannot delete bundle with invalid id");
-                self.host.debug(format!("Bundle ID: {id}, Error: {}", error.message));
+        let (dir, deleted) = {
+            let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let dir = match self.bundle_directory(id) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    self.host.error("Cannot delete bundle with invalid id");
+                    self.host.debug(format!("Bundle ID: {id}, Error: {}", error.message));
+                    return false;
+                }
+            };
+            let deleted = self.get_bundle_info(Some(id));
+            if deleted.is_builtin() || self.current_bundle_id() == id {
+                self.host.error("Cannot delete current or builtin bundle");
+                self.host.debug(format!("Bundle ID: {id}"));
                 return false;
             }
+            let protected = |bundle: Option<BundleInfo>| {
+                bundle.is_some_and(|bundle| {
+                    !bundle.is_deleted() && !bundle.is_error() && !bundle.is_deleting() && bundle.id() == id
+                })
+            };
+            if protected(self.preview_fallback_bundle()) {
+                self.host.error("Cannot delete the preview fallback bundle");
+                self.host.debug(format!("Bundle ID: {id}"));
+                return false;
+            }
+            if protected(self.next_bundle()) {
+                self.host.error("Cannot delete the next bundle");
+                self.host.debug(format!("Bundle ID: {id}"));
+                return false;
+            }
+            if !self.has_stored_bundle_info(id) && !dir.exists() {
+                self.host.error("Cannot delete unknown bundle");
+                self.host.debug(format!("Bundle ID: {id}"));
+                return false;
+            }
+            if !deleted.is_deleting() && !self.save_bundle_info(id, Some(&deleted.with_status(BundleStatus::Deleting)))
+            {
+                self.host
+                    .error("Failed to persist DELETING marker, aborting disk delete");
+                return false;
+            }
+            (dir, deleted)
         };
-        let deleted = self.get_bundle_info(Some(id));
-        if deleted.is_builtin() || self.current_bundle_id() == id {
-            self.host.error("Cannot delete current or builtin bundle");
-            self.host.debug(format!("Bundle ID: {id}"));
-            return false;
-        }
-        let protected = |bundle: Option<BundleInfo>| {
-            bundle.is_some_and(|bundle| {
-                !bundle.is_deleted() && !bundle.is_error() && !bundle.is_deleting() && bundle.id() == id
-            })
-        };
-        if protected(self.preview_fallback_bundle()) {
-            self.host.error("Cannot delete the preview fallback bundle");
-            self.host.debug(format!("Bundle ID: {id}"));
-            return false;
-        }
-        if protected(self.next_bundle()) {
-            self.host.error("Cannot delete the next bundle");
-            self.host.debug(format!("Bundle ID: {id}"));
-            return false;
-        }
-        if !self.has_stored_bundle_info(id) && !dir.exists() {
-            self.host.error("Cannot delete unknown bundle");
-            self.host.debug(format!("Bundle ID: {id}"));
-            return false;
-        }
-        if !deleted.is_deleting() && !self.save_bundle_info(id, Some(&deleted.with_status(BundleStatus::Deleting))) {
-            self.host
-                .error("Failed to persist DELETING marker, aborting disk delete");
-            return false;
-        }
-        if cancel_active_download && !self.cancel_version_download(deleted.version_name()) {
+        // Never hold delete_lock across host cancellation hooks or waits (deadlocks with finish_install / fail_download).
+        if cancel_active_download && !self.cancel_bundle_download(id, deleted.version_name()) {
             self.host.error("Failed to cancel active download before delete");
             return false;
         }
+        let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
         if dir.exists() {
             if let Err(error) = remove_path(&dir) {
                 self.host.error("Failed to delete bundle folder, will retry later");
@@ -600,12 +606,15 @@ impl Engine {
     }
 
     pub fn prepare_reset_state_for_transition(&self) {
+        let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        self.reset_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.set_current_bundle_path(&self.builtin_path());
         self.set_fallback_bundle(None);
         self.kv_put(&self.config().keys.next, None);
     }
 
     pub fn finalize_reset_transition(&self, previous_bundle_name: &str, internal: bool) {
+        self.cancel_all_in_process_downloads();
         self.host.cancel_all_downloads();
         self.cancel_scheduled_downloads(None);
         if !internal {
@@ -621,7 +630,7 @@ impl Engine {
         self.finalize_reset_transition(&previous, internal);
     }
 
-    fn stored_native_build_version(&self) -> String {
+    pub(crate) fn stored_native_build_version(&self) -> String {
         let keys = self.config().keys.clone();
         let current = self.kv_or(&keys.native_build_version, "");
         if current.is_empty() {
@@ -696,10 +705,10 @@ impl Engine {
         if delete_previous {
             let engine = self.clone();
             self.spawn("delete", move || {
-                if !engine.cancel_version_download(&previous_version) {
+                if !engine.cancel_bundle_download(&previous_id, &previous_version) {
                     engine
                         .host
-                        .error("Failed to cancel previous version download before delete");
+                        .error("Failed to cancel previous bundle download before delete");
                     return;
                 }
                 if engine.delete_bundle(&previous_id, true, false) {
@@ -793,10 +802,10 @@ impl Engine {
             if !entry.path().is_dir() || !name.starts_with(TEMP_UNZIP_PREFIX) {
                 continue;
             }
-            if super::scheduled::running_jobs() > 0 {
-                // A scheduled download of this process may be extracting into it.
+            if super::scheduled::running_jobs() > 0 || self.has_active_in_process_downloads() {
+                // An active scheduled or in-process download on this storage root may be extracting into it.
                 self.host
-                    .info("Scheduled download running, orphaned temp folders are swept next launch");
+                    .info("Download running, orphaned temp folders are swept next launch");
                 return;
             }
             match remove_path(&entry.path()) {

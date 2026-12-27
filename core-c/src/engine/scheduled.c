@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -48,6 +49,7 @@ typedef struct waiter {
 /* Attempt running in this process, by job id. */
 typedef struct running_job {
     char *id;
+    char *version;
     cg_cancel *cancel; /* one reference */
     struct running_job *next;
 } running_job;
@@ -433,10 +435,10 @@ int cg_scheduled_adopt_scheduled_download(cg_engine *engine, const char *version
     }
     cg_info(&engine->host, "Resuming the scheduled download of %s started before the app restarted",
             request.version);
-    cg_cancel *cancel = cg_manifest_register_download_token(engine, request.version);
+    cg_cancel *cancel = cg_download_register_token(engine, id, request.version);
     cg_scheduled outcome;
     await_scheduled(engine, id, request.version, cancel, &outcome);
-    cg_manifest_unregister_download_token(engine, request.version, cancel);
+    cg_download_unregister_token(cancel);
     cg_cancel_release(cancel);
     bool ok = cg_scheduled_scheduled_result(engine, &request, &record, &outcome, out, err);
     cg_bundle_info_clear(&record);
@@ -488,6 +490,7 @@ bool cg_scheduled_scheduled_result(cg_engine *engine, const cg_download_request 
 
 cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
     static const cj null_value = {.type = CJ_NULL};
+    uint64_t start_reset_epoch = atomic_load(&engine->reset_epoch);
     cj *job = read_job(engine, id);
     const cj *raw = cj_is_obj(job) ? cj_get(job, "request") : NULL;
     cg_download_request request;
@@ -514,8 +517,16 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
         /* Engine created for the job alone (no plugin in this process yet). */
         const cj *settings = cj_is_obj(job) ? cj_get(job, "settings") : NULL;
         cg_error error = CG_ERROR_INIT;
-        if (!cg_engine_configure(engine, settings ? settings : &null_value, &error))
-            cg_warn(&engine->host, "Scheduled download settings rejected: %s", cg_or_empty(error.message));
+        if (!cg_engine_configure(engine, settings ? settings : &null_value, &error)) {
+            cg_error_log(&engine->host, "Scheduled download settings rejected: %s", cg_or_empty(error.message));
+            cj_free(job);
+            discard_job(engine, id);
+            publish_error(id, &error);
+            cj *reply = failure_reply(&error);
+            cg_err_clear(&error);
+            cg_download_request_clear(&request);
+            return reply;
+        }
         cg_err_clear(&error);
     }
     cj_free(job);
@@ -533,34 +544,53 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
         cg_download_request_clear(&request);
         return reply;
     }
-    cg_cancel *cancel = cg_manifest_register_download_token(engine, request.version);
-    cg_lock(&jobs_lock);
-    running_job **slot = find_running(id);
-    if (*slot) {
-        cg_cancel_release((*slot)->cancel);
-        (*slot)->cancel = cg_cancel_retain(cancel);
-    } else {
+    cg_cancel *cancel = cg_cancel_new();
+    {
+        /* Never let two overlapping attempts of the same job share `temp_{id}.tmp`. */
+        int64_t now = cg_mono_ms();
+        int64_t deadline = 5000 > INT64_MAX - now ? INT64_MAX : now + 5000;
+        cg_lock(&jobs_lock);
+        while (*find_running(id)) {
+            cg_cancel_set((*find_running(id))->cancel);
+            int64_t cur = cg_mono_ms();
+            if (cur >= deadline) {
+                cg_unlock(&jobs_lock);
+                cg_cancel_release(cancel);
+                cg_bundle_info_clear(&record);
+                cg_download_request_clear(&request);
+                return cj_objv("result", cj_str("retry"), "error",
+                               cj_objv("code", cj_str("download_stopped"), "message",
+                                       cj_str("Previous download attempt still unwinding"), NULL),
+                               NULL);
+            }
+            cg_cond_wait_ms(&jobs_changed, &jobs_lock, deadline - cur);
+        }
         running_job *entry = cg_calloc(1, sizeof(running_job));
         entry->id = cg_strdup(id);
+        entry->version = cg_strdup(request.version);
         entry->cancel = cg_cancel_retain(cancel);
         entry->next = running;
         running = entry;
+        cg_unlock(&jobs_lock);
     }
-    cg_unlock(&jobs_lock);
+    cg_download_register_existing_token(engine, id, request.version, cancel);
     cg_bundle_info installed;
     cg_error error = CG_ERROR_INIT;
-    bool ok = cg_download_transfer_and_install(engine, &request, &record, cancel, true, &installed, &error);
+    bool ok = cg_download_transfer_and_install(engine, &request, &record, cancel, true, start_reset_epoch,
+                                               &installed, &error);
     cg_lock(&jobs_lock);
-    slot = find_running(id);
-    if (*slot) {
+    running_job **slot = find_running(id);
+    if (*slot && (*slot)->cancel == cancel) {
         running_job *entry = *slot;
         *slot = entry->next;
         cg_cancel_release(entry->cancel);
         free(entry->id);
+        free(entry->version);
         free(entry);
     }
     cg_unlock(&jobs_lock);
-    cg_manifest_unregister_download_token(engine, request.version, cancel);
+    cg_cond_broadcast(&jobs_changed);
+    cg_download_unregister_token(cancel);
     cg_cancel_release(cancel);
     cj *reply;
     if (ok) {
@@ -609,6 +639,93 @@ void cg_scheduled_stop_scheduled_download(cg_engine *engine, const char *id) {
     cg_unlock(&jobs_lock);
 }
 
+static char *job_version(cg_engine *engine, const char *id) {
+    cj *job = read_job(engine, id);
+    const cj *v = cj_path(job, "request", "version", NULL);
+    char *copy = (cj_is_str(v) && !cj_str_has_nul(v)) ? cg_strdup(cj_as_str(v)) : NULL;
+    cj_free(job);
+    return copy;
+}
+
+bool cg_scheduled_has_pending_job_for_version(cg_engine *engine, const char *version) {
+    if (!version || !*version) return false;
+    cg_strs pending = cg_scheduled_pending_job_ids(engine);
+    bool found = false;
+    for (size_t i = 0; i < pending.len && !found; i++) {
+        char *ver = job_version(engine, pending.items[i]);
+        found = ver && strcmp(ver, version) == 0;
+        free(ver);
+    }
+    cg_strs_free(&pending);
+    if (found) return true;
+    cg_lock(&jobs_lock);
+    for (waiter *w = waiters; w && !found; w = w->next)
+        if (strcmp(w->version, version) == 0) found = true;
+    for (running_job *r = running; r && !found; r = r->next)
+        if (strcmp(r->version, version) == 0) found = true;
+    cg_unlock(&jobs_lock);
+    return found;
+}
+
+bool cg_scheduled_has_other_scheduled_for_version(cg_engine *engine, const char *version, const char *exclude_id) {
+    if (!version || !*version) return false;
+    const char *skip = cg_or_empty(exclude_id);
+    cg_strs pending = cg_scheduled_pending_job_ids(engine);
+    bool found = false;
+    for (size_t i = 0; i < pending.len && !found; i++) {
+        if (strcmp(pending.items[i], skip) == 0) continue;
+        char *ver = job_version(engine, pending.items[i]);
+        found = ver && strcmp(ver, version) == 0;
+        free(ver);
+    }
+    cg_strs_free(&pending);
+    if (found) return true;
+    cg_lock(&jobs_lock);
+    for (waiter *w = waiters; w && !found; w = w->next)
+        if (strcmp(w->id, skip) != 0 && strcmp(w->version, version) == 0) found = true;
+    for (running_job *r = running; r && !found; r = r->next)
+        if (strcmp(r->id, skip) != 0 && strcmp(r->version, version) == 0) found = true;
+    cg_unlock(&jobs_lock);
+    return found;
+}
+
+bool cg_scheduled_cancel_bundle_download(cg_engine *engine, const char *id, const char *version) {
+    const char *ver = cg_or_empty(version);
+    cg_download_cancel_bundle_tokens(engine, id);
+    discard_job(engine, id);
+    cg_scheduled_stop_scheduled_download(engine, id);
+    publish_cancelled(id);
+
+    cj *reply = cg_plugin_hook(engine, CG_HOOK_CANCEL_BUNDLE_DOWNLOAD,
+                               cj_objv("id", cj_str(id), "version", cj_str(ver), NULL));
+    bool ok_flag = false;
+    bool has_ok = reply && cj_as_bool(cj_get(reply, "ok"), &ok_flag);
+    cj_free(reply);
+    if (has_ok) {
+        if (!ok_flag) return false;
+    } else if (*ver && !cg_download_has_other_in_process_for_version(engine, ver, id) &&
+               !cg_scheduled_has_other_scheduled_for_version(engine, ver, id) &&
+               !cg_host_cancel_version_download(&engine->host, ver)) {
+        return false;
+    }
+
+    int64_t now = cg_mono_ms();
+    int64_t deadline = 10000 > INT64_MAX - now ? INT64_MAX : now + 10000;
+    cg_lock(&jobs_lock);
+    while (*find_running(id)) {
+        int64_t cur = cg_mono_ms();
+        if (cur >= deadline) {
+            cg_unlock(&jobs_lock);
+            return false;
+        }
+        cg_cond_wait_ms(&jobs_changed, &jobs_lock, deadline - cur);
+    }
+    cg_unlock(&jobs_lock);
+    /* Let fast in-process transfers unwind synchronously without blocking delete() on stalled sockets. */
+    (void)cg_download_wait_for_in_process_bundle(engine, id, 250);
+    return true;
+}
+
 void cg_scheduled_cancel_scheduled_downloads(cg_engine *engine, const char *version) {
     cg_strs pending = cg_scheduled_pending_job_ids(engine);
     cg_strs ids = {0};
@@ -616,11 +733,9 @@ void cg_scheduled_cancel_scheduled_downloads(cg_engine *engine, const char *vers
         const char *id = pending.items[i];
         bool matches = version == NULL;
         if (!matches) {
-            cj *job = read_job(engine, id);
-            const cj *job_version = cj_path(job, "request", "version", NULL);
-            bool job_matches = cj_is_str(job_version) && !cj_str_has_nul(job_version) &&
-                               strcmp(cj_as_str(job_version), version) == 0;
-            cj_free(job);
+            char *ver = job_version(engine, id);
+            bool job_matches = ver && strcmp(ver, version) == 0;
+            free(ver);
             cg_lock(&jobs_lock);
             waiter *entry = *find_waiter(id);
             bool waiting_matches = entry && strcmp(entry->version, version) == 0;

@@ -135,6 +135,8 @@ cj *cg_download_request_to_json(const cg_download_request *request);
 void cg_download_request_copy(cg_download_request *out, const cg_download_request *request);
 void cg_download_request_clear(cg_download_request *request);
 
+/* Extract HTTP status code from error messages ("Unexpected response code: NNN" / "HTTP error: NNN"). */
+bool cg_download_extract_http_status_code(const char *message, int64_t *out);
 /* Transfer failures a later attempt can fix (network_error, timeout, incomplete_download,
  * retryable http_error). */
 bool cg_download_is_retryable_download_error(const cg_error *error);
@@ -146,11 +148,21 @@ bool cg_download_net_error_retryable(const cg_net_error *error);
 /* Error code of a transfer failure (static string). */
 const char *cg_download_net_error_code(const cg_net_error *error);
 
+/* Process-wide in-process download token registry (scoped by storage_root / bundle_root). */
+void cg_download_register_existing_token(cg_engine *engine, const char *id, const char *version, cg_cancel *token);
+cg_cancel *cg_download_register_token(cg_engine *engine, const char *id, const char *version);
+void cg_download_unregister_token(const cg_cancel *token);
 /* progress: `notify_download(id, clamp(percent, 0, 100))` (telemetry). */
 void cg_download_progress(cg_engine *engine, const char *id, int64_t percent);
 /* Cancels in-flight downloads of `version` (returns whether one was running). */
 bool cg_download_cancel_download(cg_engine *engine, const char *version);
+bool cg_download_cancel_bundle_tokens(cg_engine *engine, const char *id);
+void cg_download_cancel_all_in_process(cg_engine *engine);
 bool cg_download_is_downloading(cg_engine *engine, const char *version);
+bool cg_download_is_bundle_downloading(cg_engine *engine, const char *id);
+bool cg_download_has_active_in_process(cg_engine *engine);
+bool cg_download_has_other_in_process_for_version(cg_engine *engine, const char *version, const char *exclude_id);
+bool cg_download_wait_for_in_process_bundle(cg_engine *engine, const char *id, int64_t timeout_ms);
 /* Refuses unencrypted delivery when a public key is configured (session_key_required). */
 bool cg_download_require_encryption_compiled(cg_engine *engine, cg_error *err);
 bool cg_download_require_session_key(cg_engine *engine, const char *session_key, const char *version,
@@ -159,12 +171,13 @@ bool cg_download_require_checksum(cg_engine *engine, const char *checksum, const
 bool cg_download_check_disk_space(cg_engine *engine, uint64_t needed, const char *version, cg_error *err);
 /* A DOWNLOADING record for the request (its id or a new one), saved. *out initialized. */
 void cg_download_start_record(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out);
-/* Marks a download failed: ERROR record, `downloadFailed` event and `download_fail` stat. */
+/* Marks a download failed: ERROR record (only if still DOWNLOADING), `downloadFailed` event and `download_fail` stat. */
 void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, const cg_error *error,
                                bool emit_events);
-/* Final step shared by zip and manifest downloads. *out initialized. */
-void cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record, const char *checksum,
-                                const cg_download_request *request, cg_bundle_info *out);
+/* Final step shared by zip and manifest downloads, serialized with delete/reset. */
+bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record, const char *checksum,
+                                const cg_download_request *request, const cg_cancel *cancel,
+                                uint64_t start_reset_epoch, cg_bundle_info *out, cg_error *err);
 /* Downloads, verifies and installs a zip bundle. Blocking. */
 bool cg_download_download_zip(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
                               cg_error *err);
@@ -175,7 +188,7 @@ bool cg_download_run_download(cg_engine *engine, const cg_download_request *requ
 /* One transfer + install attempt of a started download (`resumable`: scheduled jobs). */
 bool cg_download_transfer_and_install(cg_engine *engine, const cg_download_request *request,
                                       const cg_bundle_info *record, const cg_cancel *cancel, bool resumable,
-                                      cg_bundle_info *out, cg_error *err);
+                                      uint64_t start_reset_epoch, cg_bundle_info *out, cg_error *err);
 /* settle_download(result): `ok` true passes *result through (returns true); `ok` false: *err
  * holds the error on input, the failure is recorded (ERROR record, events, partial manifest
  * folder removed) and false is returned with *err still set. */

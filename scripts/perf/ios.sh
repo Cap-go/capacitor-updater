@@ -11,11 +11,19 @@ for revision in "$BASE_SHA" "$HEAD_SHA"; do
   git archive "$revision" Package.swift ios/Sources ios/Tests scripts/test-ios.sh | tar -xf - -C "$dir"
   tests="$dir/ios/Tests/CapacitorUpdaterPluginTests"
   if git cat-file -e "$revision:core/Cargo.toml" 2>/dev/null; then
-    if [[ ! -d "$repo_root/ios/Frameworks/CapgoUpdaterCore.xcframework" ]]; then
-      CAPGO_CORE_IOS_SIMULATOR_ONLY=1 bash "$repo_root/scripts/build-core.sh" ios
-    fi
+    rev_commit="$(git rev-parse --verify "$revision^{commit}")"
+    head_commit="$(git rev-parse --verify "$HEAD_SHA^{commit}")"
     mkdir -p "$dir/ios/Frameworks"
-    cp -R "$repo_root/ios/Frameworks/CapgoUpdaterCore.xcframework" "$dir/ios/Frameworks/CapgoUpdaterCore.xcframework"
+    if [[ "$rev_commit" == "$head_commit" && -d "$repo_root/ios/Frameworks/CapgoUpdaterCore.xcframework" ]]; then
+      cp -R "$repo_root/ios/Frameworks/CapgoUpdaterCore.xcframework" "$dir/ios/Frameworks/CapgoUpdaterCore.xcframework"
+    else
+      archive_paths=(core scripts/build-core.sh)
+      if git cat-file -e "$revision:core-c" 2>/dev/null; then
+        archive_paths+=(core-c)
+      fi
+      git archive "$revision" "${archive_paths[@]}" | tar -xf - -C "$dir"
+      (cd "$dir" && CAPGO_CORE_IOS_SIMULATOR_ONLY=1 bash scripts/build-core.sh ios)
+    fi
     cp "$repo_root/scripts/perf/CoreInstallPerfTests.swift" "$tests/InstallPerfTests.swift"
   else
     # Expose the fixture to InstallPerfTests without importing tests that depend on newer plugin APIs.

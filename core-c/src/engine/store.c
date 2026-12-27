@@ -529,18 +529,20 @@ static bool protects(bool present, const cg_bundle_info *bundle, const char *id)
            !cg_bundle_info_is_deleting(bundle) && strcmp(cg_bundle_info_id(bundle), id) == 0;
 }
 
-static bool delete_locked(cg_engine *engine, const char *id, bool remove_info, bool cancel_active_download) {
+bool cg_store_delete_bundle(cg_engine *engine, const char *id, bool remove_info, bool cancel_active_download) {
     cg_host *host = &engine->host;
     cg_error err = CG_ERROR_INIT;
-    char *dir = cg_store_bundle_directory(engine, id, &err);
+    char *dir = NULL;
+    cg_bundle_info deleted = {0};
+    cg_lock(&engine->delete_lock);
+    dir = cg_store_bundle_directory(engine, id, &err);
     if (!dir) {
         cg_error_log(host, "Cannot delete bundle with invalid id");
         cg_debug(host, "Bundle ID: %s, Error: %s", id, cg_or_empty(err.message));
         cg_err_clear(&err);
+        cg_unlock(&engine->delete_lock);
         return false;
     }
-    bool result = false;
-    cg_bundle_info deleted;
     cg_store_get_bundle_info(engine, id, &deleted);
     char *current_id = cg_store_current_bundle_id(engine);
     bool is_current = strcmp(current_id, id) == 0;
@@ -548,7 +550,10 @@ static bool delete_locked(cg_engine *engine, const char *id, bool remove_info, b
     if (cg_bundle_info_is_builtin(&deleted) || is_current) {
         cg_error_log(host, "Cannot delete current or builtin bundle");
         cg_debug(host, "Bundle ID: %s", id);
-        goto done;
+        cg_unlock(&engine->delete_lock);
+        cg_bundle_info_clear(&deleted);
+        free(dir);
+        return false;
     }
     cg_bundle_info other;
     bool present = cg_store_preview_fallback_bundle(engine, &other);
@@ -557,7 +562,10 @@ static bool delete_locked(cg_engine *engine, const char *id, bool remove_info, b
     if (protected) {
         cg_error_log(host, "Cannot delete the preview fallback bundle");
         cg_debug(host, "Bundle ID: %s", id);
-        goto done;
+        cg_unlock(&engine->delete_lock);
+        cg_bundle_info_clear(&deleted);
+        free(dir);
+        return false;
     }
     present = cg_store_next_bundle(engine, &other);
     protected = protects(present, &other, id);
@@ -565,22 +573,39 @@ static bool delete_locked(cg_engine *engine, const char *id, bool remove_info, b
     if (protected) {
         cg_error_log(host, "Cannot delete the next bundle");
         cg_debug(host, "Bundle ID: %s", id);
-        goto done;
+        cg_unlock(&engine->delete_lock);
+        cg_bundle_info_clear(&deleted);
+        free(dir);
+        return false;
     }
     if (!cg_store_has_stored_bundle_info(engine, id) && !cg_fsutil_exists(dir)) {
         cg_error_log(host, "Cannot delete unknown bundle");
         cg_debug(host, "Bundle ID: %s", id);
-        goto done;
+        cg_unlock(&engine->delete_lock);
+        cg_bundle_info_clear(&deleted);
+        free(dir);
+        return false;
     }
     if (!cg_bundle_info_is_deleting(&deleted) && !save_with_status(engine, id, &deleted, CG_BUNDLE_DELETING)) {
         cg_error_log(host, "Failed to persist DELETING marker, aborting disk delete");
-        goto done;
+        cg_unlock(&engine->delete_lock);
+        cg_bundle_info_clear(&deleted);
+        free(dir);
+        return false;
     }
+    cg_unlock(&engine->delete_lock);
+
+    /* Never hold delete_lock across host cancellation hooks or waits (deadlocks with finish_install / fail_download). */
     if (cancel_active_download &&
-        !cg_scheduled_cancel_version_download(engine, cg_bundle_info_version_name(&deleted))) {
+        !cg_scheduled_cancel_bundle_download(engine, id, cg_bundle_info_version_name(&deleted))) {
         cg_error_log(host, "Failed to cancel active download before delete");
-        goto done;
+        cg_bundle_info_clear(&deleted);
+        free(dir);
+        return false;
     }
+
+    bool result = false;
+    cg_lock(&engine->delete_lock);
     if (cg_fsutil_exists(dir) && !cg_store_remove_path(dir, &err)) {
         cg_error_log(host, "Failed to delete bundle folder, will retry later");
         cg_debug(host, "Bundle ID: %s, Error: %s", id, cg_or_empty(err.message));
@@ -603,16 +628,10 @@ static bool delete_locked(cg_engine *engine, const char *id, bool remove_info, b
     cg_debug(host, "Bundle ID: %s", id);
     result = true;
 done:
+    cg_unlock(&engine->delete_lock);
     cg_bundle_info_clear(&deleted);
     free(dir);
     return result;
-}
-
-bool cg_store_delete_bundle(cg_engine *engine, const char *id, bool remove_info, bool cancel_active_download) {
-    cg_lock(&engine->delete_lock);
-    bool deleted = delete_locked(engine, id, remove_info, cancel_active_download);
-    cg_unlock(&engine->delete_lock);
-    return deleted;
 }
 
 void cg_store_drain_pending_deletes(cg_engine *engine) {
@@ -933,12 +952,7 @@ void cg_store_reconcile_interrupted_downloads(cg_engine *engine) {
         const char *version = cg_bundle_info_version_name(info);
         if (!*id || cg_bundle_info_status(info) != CG_BUNDLE_DOWNLOADING) continue;
         if (cg_strs_contains(&pending_jobs, id)) continue;
-        bool in_flight = false;
-        cg_lock(&engine->downloads.lock);
-        cg_download_entry *entry = cg_download_map_find(&engine->downloads, version);
-        in_flight = entry && entry->len > 0;
-        cg_unlock(&engine->downloads.lock);
-        if (in_flight) continue;
+        if (cg_download_is_bundle_downloading(engine, id) || cg_download_is_downloading(engine, version)) continue;
         cg_store_mark_interrupted_bundle(engine, id);
         cg_store_set_bundle_status(engine, id, CG_BUNDLE_ERROR);
         char *rep_key = cg_fmt("capgo_incomplete_fail_reported_%s", id);
@@ -1066,14 +1080,18 @@ void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state
 }
 
 void cg_store_prepare_reset_state_for_transition(cg_engine *engine) {
+    cg_lock(&engine->delete_lock);
+    atomic_fetch_add(&engine->reset_epoch, 1);
     char *path = builtin_path(engine);
     set_current_bundle_path(engine, path);
     free(path);
     set_fallback_bundle(engine, NULL);
     KV_PUT_KEY(engine, keys.next, NULL);
+    cg_unlock(&engine->delete_lock);
 }
 
 void cg_store_finalize_reset_transition(cg_engine *engine, const char *previous_bundle_name, bool internal) {
+    cg_download_cancel_all_in_process(engine);
     cg_host_cancel_all_downloads(&engine->host);
     cg_scheduled_cancel_scheduled_downloads(engine, NULL);
     if (!internal) {
@@ -1095,7 +1113,7 @@ void cg_store_reset(cg_engine *engine, bool internal) {
     free(previous);
 }
 
-static char *stored_native_build_version(cg_engine *engine) {
+char *cg_store_stored_native_build_version(cg_engine *engine) {
     char *key = CG_CONFIG_DUP(engine, keys.native_build_version);
     char *current = kv_or(engine, key, "");
     free(key);
@@ -1135,7 +1153,7 @@ void cg_store_auto_reset(cg_engine *engine, const char *current_native_build_ver
         cg_store_reset(engine, false);
         return;
     }
-    char *previous = stored_native_build_version(engine);
+    char *previous = cg_store_stored_native_build_version(engine);
     const char *native = cg_or_empty(current_native_build_version);
     if (reset_when_native_version_changed && *previous && *native && strcmp(previous, native) != 0) {
         cg_info(&engine->host,
@@ -1176,8 +1194,8 @@ static void delete_previous_drop(void *ctx) {
 
 static void delete_previous_run(cg_engine *engine, void *ctx) {
     delete_previous_job *job = ctx;
-    if (!cg_scheduled_cancel_version_download(engine, job->previous_version)) {
-        cg_error_log(&engine->host, "Failed to cancel previous version download before delete");
+    if (!cg_scheduled_cancel_bundle_download(engine, job->previous_id, job->previous_version)) {
+        cg_error_log(&engine->host, "Failed to cancel previous bundle download before delete");
         return;
     }
     if (cg_store_delete_bundle(engine, job->previous_id, true, false))
@@ -1308,9 +1326,9 @@ void cg_store_cleanup_orphaned_temp_folders(cg_engine *engine, const cg_cancelle
         char *path = cg_fsutil_join(root, names.items[i]);
         bool stop = false;
         if (cg_fsutil_is_dir(path) && cg_starts_with(name, CG_TEMP_UNZIP_PREFIX)) {
-            if (cg_scheduled_running_jobs() > 0) {
-                /* A scheduled download of this process may be extracting into it. */
-                cg_info(&engine->host, "Scheduled download running, orphaned temp folders are swept next launch");
+            if (cg_scheduled_running_jobs() > 0 || cg_download_has_active_in_process(engine)) {
+                /* An active scheduled or in-process download on this storage root may be extracting into it. */
+                cg_info(&engine->host, "Download running, orphaned temp folders are swept next launch");
                 stop = true;
             } else {
                 cg_error err = CG_ERROR_INIT;

@@ -112,19 +112,9 @@ public class CoreBindingTest {
         final String inputId = "user-" + emoji + "-test";
         final String kvId = "from-kv-" + emoji;
         final byte[] standardUtf8 = new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x98, (byte) 0x80 };
-        final byte[] modifiedUtf8 = new byte[] {
-            (byte) 0xED,
-            (byte) 0xA0,
-            (byte) 0xBD,
-            (byte) 0xED,
-            (byte) 0xB8,
-            (byte) 0x80,
-        };
+        final byte[] modifiedUtf8 = new byte[] { (byte) 0xED, (byte) 0xA0, (byte) 0xBD, (byte) 0xED, (byte) 0xB8, (byte) 0x80 };
 
-        final JSONObject resolved = CapgoCore.call(
-            "resolvePathInside",
-            CapgoCore.input("base", "/data/versions", "path", "dir-" + emoji)
-        );
+        final JSONObject resolved = CapgoCore.call("resolvePathInside", CapgoCore.input("base", "/data/versions", "path", "dir-" + emoji));
         assertEquals("/data/versions/dir-" + emoji, resolved.getString("path"));
 
         final File root = Files.createTempDirectory("capgo-jni-utf8").toFile();
@@ -299,7 +289,11 @@ public class CoreBindingTest {
                 final byte[] body = new byte[Math.max(0, Math.min(contentLength, all.length - bodyStart))];
                 System.arraycopy(all, bodyStart, body, 0, body.length);
                 final OutputStream out = socket.getOutputStream();
-                out.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".getBytes(StandardCharsets.US_ASCII));
+                out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".getBytes(
+                        StandardCharsets.US_ASCII
+                    )
+                );
                 out.flush();
                 return body;
             }

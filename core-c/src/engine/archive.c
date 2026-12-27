@@ -1663,6 +1663,7 @@ bool cg_archive_extract_zip(const char *zip_path, const char *destination, cg_ex
         shared.active = workers;
         for (size_t i = 0; i < workers; i++) {
             if (cg_spawn_joinable("unzip", extract_worker, &shared, &threads[started])) started++;
+            else break;
         }
         if (started < workers) {
             cg_lock(&shared.mutex);

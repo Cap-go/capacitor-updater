@@ -381,25 +381,29 @@ impl Engine {
     }
 
     /// `set(id)` from JavaScript: switch and reload.
-    pub(crate) fn set_and_reload(&self, id: &str) -> Result<BundleInfo, String> {
+    pub(crate) fn set_and_reload(&self, id: &str) -> Result<BundleInfo, super::Rejection> {
         self.host.info(format!("Setting active bundle {id}"));
         let candidate = self.get_bundle_info(Some(id));
         if !candidate.is_builtin() && self.bundle_exists(id) {
             self.require_version_not_below_builtin(candidate.version_name())
-                .map_err(|error| error.message)?;
+                .map_err(|error| super::Rejection::with_code(error.message, "VERSION_BELOW_NATIVE"))?;
         }
         let _step = (!candidate.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&candidate), id));
         if !self.set_bundle(id) {
-            return Err(format!("Update failed, id {id} does not exist."));
+            return Err(super::Rejection::new(format!("Update failed, id {id} does not exist.")));
         }
         let bundle = self.get_bundle_info(Some(id));
         if self.plugin_state().preview_session_enabled {
             self.record_preview_bundle(&bundle, None);
             if !self.reload_without_waiting() {
-                return Err(format!("Reload failed after setting preview bundle {id}"));
+                return Err(super::Rejection::new(format!(
+                    "Reload failed after setting preview bundle {id}"
+                )));
             }
         } else if !self.reload_app() {
-            return Err(format!("Reload failed after setting bundle {id}"));
+            return Err(super::Rejection::new(format!(
+                "Reload failed after setting bundle {id}"
+            )));
         }
         self.emit_set_event(&bundle);
         self.show_preview_notice_if_needed();
@@ -407,7 +411,7 @@ impl Engine {
     }
 
     /// `reload()` from JavaScript: applies a pending bundle first when there is one.
-    pub(crate) fn reload_with_pending(&self) -> Result<(), String> {
+    pub(crate) fn reload_with_pending(&self) -> Result<(), super::Rejection> {
         let current = self.current_bundle();
         let next = self.next_bundle();
         if let Some(next) =
@@ -415,7 +419,7 @@ impl Engine {
         {
             if !next.is_builtin() {
                 self.require_version_not_below_builtin(next.version_name())
-                    .map_err(|error| error.message)?;
+                    .map_err(|error| super::Rejection::with_code(error.message, "VERSION_BELOW_NATIVE"))?;
             }
             let _step = (!next.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&next), next.id()));
             let previous_state = self.capture_reset_state();
@@ -443,16 +447,16 @@ impl Engine {
             }
             self.restore_reset_state(&previous_state);
             self.restore_live_bundle();
-            return Err(format!(
+            return Err(super::Rejection::new(format!(
                 "Reload failed after applying pending bundle: {}",
                 next.version_name()
-            ));
+            )));
         }
         if self.reload_app() {
             self.show_preview_notice_if_needed();
             Ok(())
         } else {
-            Err("Reload failed".into())
+            Err(super::Rejection::new("Reload failed"))
         }
     }
 

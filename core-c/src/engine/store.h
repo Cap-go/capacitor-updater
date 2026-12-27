@@ -141,6 +141,8 @@ void cg_store_reset(cg_engine *engine, bool internal);
 /* Resets to builtin when the current bundle is gone, foreign, or the native app changed. */
 void cg_store_auto_reset(cg_engine *engine, const char *current_native_build_version,
                          bool reset_when_native_version_changed);
+/* Persisted native build version (legacy fallback included). malloc'd, never NULL. */
+char *cg_store_stored_native_build_version(cg_engine *engine);
 /* Marks `id` successful and makes it the fallback; optionally deletes the previous fallback
  * on a "delete" thread holding a strong engine reference (Rust `self: &Arc<Self>`). */
 void cg_store_set_success(cg_engine *engine, const char *id, bool auto_delete_previous);

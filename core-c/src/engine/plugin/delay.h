@@ -67,8 +67,8 @@ void cg_native_version_clear(cg_native_version *version);
 /* Stored conditions (`DELAY_CONDITION_PREFERENCES_CAPGO`), parse problems logged as warnings. */
 void cg_delay_delay_conditions(cg_engine *engine, cg_delay_conditions *out);
 bool cg_delay_has_delay_conditions(cg_engine *engine);
-/* `conditions`: JSON array (borrowed). */
-bool cg_delay_set_multi_delay(cg_engine *engine, const cj *conditions);
+/* `conditions`: JSON array (borrowed). `condition_mode`: "or", "and", or NULL ("and"). */
+bool cg_delay_set_multi_delay(cg_engine *engine, const cj *conditions, const char *condition_mode);
 bool cg_delay_cancel_delay(cg_engine *engine, const char *source);
 void cg_delay_set_background_timestamp(cg_engine *engine, int64_t timestamp);
 void cg_delay_unset_background_timestamp(cg_engine *engine);
