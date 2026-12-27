@@ -555,8 +555,9 @@ impl Engine {
                 }
             }
         }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        self.wait_for_in_process_bundle_download(id, remaining)
+        // Let fast in-process transfers unwind synchronously, without blocking delete() on stalled sockets.
+        let _ = self.wait_for_in_process_bundle_download(id, Duration::from_millis(250));
+        true
     }
 
     /// Cancels the scheduled downloads of `version` (every one with `None`) after the

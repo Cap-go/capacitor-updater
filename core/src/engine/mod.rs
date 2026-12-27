@@ -56,9 +56,6 @@ pub struct Engine {
     pub(crate) delete_lock: Mutex<()>,
     /// Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving.
     pub(crate) reset_epoch: std::sync::atomic::AtomicU64,
-    /// In-flight downloads tracked by bundle id, version, and cancel token.
-    pub(crate) downloads: Mutex<Vec<download::ActiveDownload>>,
-    pub(crate) downloads_changed: std::sync::Condvar,
     pub(crate) plugin: plugin::Plugin,
     /// Set when the host releases the engine: callers waiting for a scheduled download return.
     pub(crate) downloads_detached: std::sync::atomic::AtomicBool,
@@ -87,8 +84,6 @@ impl Engine {
             stats: stats::StatsState::default(),
             delete_lock: Mutex::new(()),
             reset_epoch: std::sync::atomic::AtomicU64::new(0),
-            downloads: Mutex::new(Vec::new()),
-            downloads_changed: std::sync::Condvar::new(),
             plugin: plugin::Plugin::default(),
             downloads_detached: Default::default(),
             last_version_floor_rejection: Mutex::new(None),

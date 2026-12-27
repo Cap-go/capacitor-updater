@@ -421,6 +421,11 @@ pub struct Plugin {
     periodic_started: AtomicBool,
     /// Serializes starting the update cycle.
     cycle: Mutex<()>,
+    /// Serializes `install_next()` across background transitions and download completions.
+    install_lock: Mutex<()>,
+    /// Serializes JS `next()` and update-cycle auto-queueing so explicit `next()` wins.
+    next_bundle_lock: Mutex<()>,
+    next_bundle_generation: AtomicU64,
     /// Serializes `notifyAppReady` confirming the current bundle with the rollback
     /// check failing it: a confirmation never loses against a concurrent rollback.
     confirmation: Mutex<()>,

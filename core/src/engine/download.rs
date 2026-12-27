@@ -181,15 +181,39 @@ impl Cancel {
     }
 }
 
-/// In-flight download entry tracked by bundle id, version, and cancel token.
+/// In-flight download entry tracked process-wide and scoped by `storage_root`.
 #[derive(Clone)]
 pub(crate) struct ActiveDownload {
+    pub(crate) storage_root: PathBuf,
     pub(crate) id: String,
     pub(crate) version: String,
     pub(crate) cancel: Cancel,
 }
 
+#[derive(Default)]
+struct InProcessDownloads {
+    entries: std::sync::Mutex<Vec<ActiveDownload>>,
+    changed: std::sync::Condvar,
+}
+
+static IN_PROCESS_DOWNLOADS: std::sync::OnceLock<InProcessDownloads> = std::sync::OnceLock::new();
+
+fn in_process_downloads() -> &'static InProcessDownloads {
+    IN_PROCESS_DOWNLOADS.get_or_init(InProcessDownloads::default)
+}
+
 impl Engine {
+    /// Scope key for process-wide in-process download tracking: `storage_root` when set,
+    /// else `bundle_root` so minimal unit tests stay isolated.
+    fn download_scope_root(&self) -> PathBuf {
+        let config = self.config();
+        if !config.storage_root.as_os_str().is_empty() {
+            config.storage_root.clone()
+        } else {
+            config.bundle_root.clone()
+        }
+    }
+
     pub(crate) fn progress(&self, id: &str, percent: i64) {
         self.notify_download(id, percent.clamp(0, 100));
     }
@@ -201,7 +225,9 @@ impl Engine {
     }
 
     pub(crate) fn register_existing_download_token(&self, id: &str, version: &str, token: &Cancel) {
-        self.downloads.lock_or_recover().push(ActiveDownload {
+        let root = self.download_scope_root();
+        in_process_downloads().entries.lock_or_recover().push(ActiveDownload {
+            storage_root: root,
             id: id.to_string(),
             version: version.to_string(),
             cancel: token.clone(),
@@ -210,18 +236,20 @@ impl Engine {
 
     /// Removes this download's token only and wakes waiters waiting for it to unwind.
     pub(crate) fn unregister_download_token(&self, token: &Cancel) {
-        let mut downloads = self.downloads.lock_or_recover();
+        let registry = in_process_downloads();
+        let mut downloads = registry.entries.lock_or_recover();
         downloads.retain(|entry| !Arc::ptr_eq(&entry.cancel.0, &token.0));
         drop(downloads);
-        self.downloads_changed.notify_all();
+        registry.changed.notify_all();
     }
 
-    /// Cancels all in-flight downloads of `version` (returns whether any was running).
+    /// Cancels all in-flight downloads of `version` for this storage root.
     pub fn cancel_download(&self, version: &str) -> bool {
-        let downloads = self.downloads.lock_or_recover();
+        let root = self.download_scope_root();
+        let downloads = in_process_downloads().entries.lock_or_recover();
         let mut matched = false;
         for entry in downloads.iter() {
-            if entry.version == version {
+            if entry.storage_root == root && entry.version == version {
                 entry.cancel.0.store(true, Ordering::SeqCst);
                 matched = true;
             }
@@ -229,12 +257,13 @@ impl Engine {
         matched
     }
 
-    /// Cancels all in-flight downloads of bundle `id` only (returns whether any was running).
+    /// Cancels all in-flight downloads of bundle `id` only for this storage root.
     pub(crate) fn cancel_bundle_download_tokens(&self, id: &str) -> bool {
-        let downloads = self.downloads.lock_or_recover();
+        let root = self.download_scope_root();
+        let downloads = in_process_downloads().entries.lock_or_recover();
         let mut matched = false;
         for entry in downloads.iter() {
-            if entry.id == id {
+            if entry.storage_root == root && entry.id == id {
                 entry.cancel.0.store(true, Ordering::SeqCst);
                 matched = true;
             }
@@ -242,48 +271,77 @@ impl Engine {
         matched
     }
 
-    /// Signals every in-flight download in this engine to stop (used on reset transitions).
+    /// Signals every in-flight download for this storage root to stop (used on reset transitions).
     pub(crate) fn cancel_all_in_process_downloads(&self) {
-        let downloads = self.downloads.lock_or_recover();
+        let root = self.download_scope_root();
+        let downloads = in_process_downloads().entries.lock_or_recover();
         for entry in downloads.iter() {
-            entry.cancel.0.store(true, Ordering::SeqCst);
+            if entry.storage_root == root {
+                entry.cancel.0.store(true, Ordering::SeqCst);
+            }
         }
     }
 
     pub fn is_downloading(&self, version: &str) -> bool {
-        self.downloads
+        let root = self.download_scope_root();
+        in_process_downloads()
+            .entries
             .lock_or_recover()
             .iter()
-            .any(|entry| entry.version == version)
+            .any(|entry| entry.storage_root == root && entry.version == version)
     }
 
-    #[cfg(test)]
     pub(crate) fn is_bundle_downloading(&self, id: &str) -> bool {
-        self.downloads.lock_or_recover().iter().any(|entry| entry.id == id)
+        let root = self.download_scope_root();
+        in_process_downloads()
+            .entries
+            .lock_or_recover()
+            .iter()
+            .any(|entry| entry.storage_root == root && entry.id == id)
+    }
+
+    pub(crate) fn has_active_in_process_downloads(&self) -> bool {
+        let root = self.download_scope_root();
+        in_process_downloads()
+            .entries
+            .lock_or_recover()
+            .iter()
+            .any(|entry| entry.storage_root == root)
     }
 
     pub(crate) fn has_other_in_process_download_for_version(&self, version: &str, exclude_id: &str) -> bool {
-        self.downloads
+        let root = self.download_scope_root();
+        in_process_downloads()
+            .entries
             .lock_or_recover()
             .iter()
-            .any(|entry| entry.version == version && entry.id != exclude_id)
+            .any(|entry| entry.storage_root == root && entry.version == version && entry.id != exclude_id)
     }
 
-    /// Waits (bounded) for all in-process downloads of bundle `id` to unregister.
+    /// Waits (bounded) for all in-process downloads of bundle `id` on this storage root to unregister.
     pub(crate) fn wait_for_in_process_bundle_download(&self, id: &str, timeout: Duration) -> bool {
+        let root = self.download_scope_root();
+        let registry = in_process_downloads();
         let deadline = std::time::Instant::now() + timeout;
-        let mut downloads = self.downloads.lock_or_recover();
-        while downloads.iter().any(|entry| entry.id == id) {
+        let mut downloads = registry.entries.lock_or_recover();
+        while downloads
+            .iter()
+            .any(|entry| entry.storage_root == root && entry.id == id)
+        {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
             }
-            let (guard, result) = self
-                .downloads_changed
+            let (guard, result) = registry
+                .changed
                 .wait_timeout(downloads, deadline - now)
                 .unwrap_or_else(|poison| poison.into_inner());
             downloads = guard;
-            if result.timed_out() && downloads.iter().any(|entry| entry.id == id) {
+            if result.timed_out()
+                && downloads
+                    .iter()
+                    .any(|entry| entry.storage_root == root && entry.id == id)
+            {
                 return false;
             }
         }
@@ -593,7 +651,7 @@ impl Engine {
         match result {
             Ok(installed) => Ok(installed),
             Err(error) => {
-                if request.manifest.is_some() {
+                if request.manifest.is_some() || error.code == "download_stopped" {
                     if let Ok(dir) = self.bundle_directory(record.id()) {
                         let _ = remove_path(&dir);
                     }

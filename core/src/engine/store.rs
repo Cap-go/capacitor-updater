@@ -778,10 +778,10 @@ impl Engine {
             if !entry.path().is_dir() || !name.starts_with(TEMP_UNZIP_PREFIX) {
                 continue;
             }
-            if super::scheduled::running_jobs() > 0 {
-                // A scheduled download of this process may be extracting into it.
+            if super::scheduled::running_jobs() > 0 || self.has_active_in_process_downloads() {
+                // An active scheduled or in-process download on this storage root may be extracting into it.
                 self.host
-                    .info("Scheduled download running, orphaned temp folders are swept next launch");
+                    .info("Download running, orphaned temp folders are swept next launch");
                 return;
             }
             match remove_path(&entry.path()) {
