@@ -13,11 +13,19 @@ import com.getcapacitor.Bridge;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginHandle;
+import com.getcapacitor.WebViewListener;
+import com.getcapacitor.WebViewLocalServer;
+import java.io.File;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.mockito.ArgumentCaptor;
@@ -130,6 +138,311 @@ public class CapacitorUpdaterUnitTest {
             final String reply = plugin.handleHook("applyBundle", "{\"path\":\"/x\",\"isBuiltin\":false,\"readyGeneration\":1}");
             assertFalse(new JSONObject(reply).getBoolean("ok"));
         });
+    }
+
+    @Test
+    public void applyBundleHostsViaLocalServerAndDispatchesSingleLoadUrl() throws Exception {
+        onMainThread((plugin, bridge) -> {
+            final android.webkit.WebView webView = mock(android.webkit.WebView.class);
+            final WebViewLocalServer localServer = mock(WebViewLocalServer.class);
+            final List<Runnable> posted = new ArrayList<>();
+            when(webView.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                posted.add(invocation.getArgument(0));
+                return true;
+            });
+
+            // Missing localServer or appUrl fails closed.
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(null);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            assertFalse(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"public\",\"isBuiltin\":true,\"readyGeneration\":1}")
+                ).getBoolean("ok")
+            );
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn(null);
+            assertFalse(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"public\",\"isBuiltin\":true,\"readyGeneration\":1}")
+                ).getBoolean("ok")
+            );
+
+            // Default (keepUrlPathAfterReload == false): builtin uses hostAssets, OTA uses hostFiles, one loadUrl each.
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            assertTrue(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"public\",\"isBuiltin\":true,\"readyGeneration\":1}")
+                ).getBoolean("ok")
+            );
+            assertEquals(1, posted.size());
+            posted.remove(0).run();
+            verify(localServer).hostAssets("public");
+            verify(webView).loadUrl("https://localhost");
+            verify(webView).clearHistory();
+
+            assertTrue(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"/data/versions/abc\",\"isBuiltin\":false,\"readyGeneration\":2}")
+                ).getBoolean("ok")
+            );
+            assertEquals(1, posted.size());
+            posted.remove(0).run();
+            verify(localServer).hostFiles("/data/versions/abc");
+            verify(webView, times(2)).loadUrl("https://localhost");
+            verify(webView, times(2)).clearHistory();
+
+            // keepUrlPathAfterReload == true preserves the current path with one loadUrl and no clearHistory.
+            plugin.handleHook("keepUrlPath", "{\"enabled\":true}");
+            posted.clear();
+            when(webView.getUrl()).thenReturn("https://localhost/orders/42");
+            assertTrue(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"/data/versions/xyz\",\"isBuiltin\":false,\"readyGeneration\":3}")
+                ).getBoolean("ok")
+            );
+            // syncKeepUrlPathFlag posts one evaluateJavascript runnable, plus the single applyBundle navigation runnable.
+            assertEquals(2, posted.size());
+            while (!posted.isEmpty()) {
+                posted.remove(0).run();
+            }
+            verify(localServer).hostFiles("/data/versions/xyz");
+            verify(webView).loadUrl("https://localhost/orders/42");
+            verify(webView, times(2)).clearHistory();
+            verify(bridge, never()).setServerAssetPath(any());
+            verify(bridge, never()).setServerBasePath(any());
+        });
+    }
+
+    @Test
+    public void staleReadyScriptReplacesGenerationOrFallsBackToZero() {
+        final String full =
+            "(function(){window.__CAPGO_READY_GEN=7;if(window.__capgoReadyBridge)return;next.loadGeneration=window.__CAPGO_READY_GEN;})();";
+        final String stale = CapacitorUpdaterPlugin.staleReadyScript(full);
+        assertTrue(stale.contains("window.__CAPGO_READY_GEN=0;"));
+        assertFalse(stale.contains("window.__CAPGO_READY_GEN=7;"));
+        assertTrue(stale.contains("next.loadGeneration=window.__CAPGO_READY_GEN"));
+        assertEquals("window.__CAPGO_READY_GEN=0;", CapacitorUpdaterPlugin.staleReadyScript(""));
+        assertEquals("window.__CAPGO_READY_GEN=0;", CapacitorUpdaterPlugin.staleReadyScript(null));
+        assertEquals("window.__CAPGO_READY_GEN=0;", CapacitorUpdaterPlugin.staleReadyScript("console.log('hi');"));
+    }
+
+    @Test
+    public void applyBundleWithoutDocumentStartScriptPreservesStalePageProtectionAcrossPageStart() throws Exception {
+        final File root = Files.createTempDirectory("capgo-ready-fallback").toFile();
+        CapgoEngine engine = null;
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class, (handler, context) ->
+                when(handler.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                    ((Runnable) invocation.getArgument(0)).run();
+                    return true;
+                })
+            )
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+
+            final RecordingPlugin plugin = new RecordingPlugin() {
+                @Override
+                boolean installReadyGenerationScript(final android.webkit.WebView webView, final String script) {
+                    return false;
+                }
+            };
+            final Bridge bridge = mock(Bridge.class);
+            final android.webkit.WebView webView = mock(android.webkit.WebView.class);
+            final WebViewLocalServer localServer = mock(WebViewLocalServer.class);
+            final List<Runnable> posted = new ArrayList<>();
+            final Deque<Runnable> bridgeQueue = new ArrayDeque<>();
+            final List<String> evaluatedScripts = new ArrayList<>();
+            final List<WebViewListener> listeners = new ArrayList<>();
+
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((invocation) -> {
+                listeners.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .addWebViewListener(any(WebViewListener.class));
+            doAnswer((invocation) -> {
+                bridgeQueue.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                posted.add(invocation.getArgument(0));
+                return true;
+            });
+            doAnswer((invocation) -> {
+                evaluatedScripts.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(webView)
+                .evaluateJavascript(anyString(), any());
+
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+
+            final Map<String, String> store = new ConcurrentHashMap<>();
+            final CapgoEngineHost host = new CapgoEngineHost() {
+                @Override
+                void log(final int level, final String message) {}
+
+                @Override
+                String kvGet(final String key, final String defaultValue) {
+                    return store.getOrDefault(key, defaultValue);
+                }
+
+                @Override
+                boolean kvContains(final String key) {
+                    return store.containsKey(key);
+                }
+
+                @Override
+                void kvSet(final String key, final String value) {
+                    if (value == null) {
+                        store.remove(key);
+                    } else {
+                        store.put(key, value);
+                    }
+                }
+
+                @Override
+                String kvKeysJson() {
+                    return new JSONArray(store.keySet()).toString();
+                }
+
+                @Override
+                void emit(final String event, final String payloadJson) {}
+
+                @Override
+                String hook(final String name, final String payloadJson) {
+                    return plugin.handleHook(name, payloadJson);
+                }
+            };
+
+            final File bundleDir = new File(root, "versions/bundle0001");
+            assertTrue(bundleDir.mkdirs());
+            Files.writeString(new File(bundleDir, "index.html").toPath(), "<html>v2</html>");
+            engine = new CapgoEngine(
+                CapgoCore.input(
+                    "platform",
+                    "android",
+                    "appId",
+                    "app.capgo.fallback",
+                    "pluginVersion",
+                    CapacitorUpdaterPlugin.PLUGIN_VERSION,
+                    "versionBuild",
+                    "1.0.0",
+                    "versionCode",
+                    "10",
+                    "versionOs",
+                    "14",
+                    "deviceId",
+                    "device-fallback",
+                    "bundleRoot",
+                    new File(root, "versions").getAbsolutePath(),
+                    "storageRoot",
+                    root.getAbsolutePath()
+                ),
+                host
+            );
+            plugin.setEngineForTesting(engine);
+
+            engine.call(
+                "bundleSave",
+                CapgoCore.input(
+                    "id",
+                    "bundle0001",
+                    "bundle",
+                    CapgoCore.input("id", "bundle0001", "version", "2.0.0", "downloaded", "2024-01-01T00:00:00.000Z", "status", "pending")
+                )
+            );
+            engine.call(
+                "pluginLoad",
+                CapgoCore.input(
+                    "config",
+                    CapgoCore.input("autoUpdate", false, "appReadyTimeout", 5000, "httpsOnly", false, "statsUrl", ""),
+                    "native",
+                    CapgoCore.input(
+                        "versionName",
+                        "1.0.0",
+                        "versionCode",
+                        "10",
+                        "noBackupDir",
+                        new File(root, "nobackup").getAbsolutePath(),
+                        "reloadWaitsForAppReady",
+                        false,
+                        "pendingBundleMinAppReadyTimeoutMs",
+                        0
+                    )
+                )
+            );
+            plugin.installPageTransitionListener();
+            assertEquals(1, listeners.size());
+            final WebViewListener pageListener = listeners.get(0);
+
+            engine.call("pluginMethod", CapgoCore.input("name", "notifyAppReady", "args", new JSONObject()));
+            // Ignore the initial keepUrlPath sync posted during pluginLoad.
+            posted.clear();
+            engine.call("pluginMethod", CapgoCore.input("name", "set", "args", CapgoCore.input("id", "bundle0001")));
+            assertEquals(1, posted.size());
+            posted.remove(0).run();
+
+            verify(webView).stopLoading();
+            verify(localServer).hostFiles(bundleDir.getAbsolutePath());
+            verify(bridge, never()).setServerBasePath(any());
+            verify(webView).loadUrl("https://localhost");
+            assertEquals(1, evaluatedScripts.size());
+            assertTrue(evaluatedScripts.get(0).contains("window.__CAPGO_READY_GEN=0;"));
+            assertTrue(evaluatedScripts.get(0).contains("next.loadGeneration=window.__CAPGO_READY_GEN"));
+
+            // Before onPageStarted: guard is still armed, so untagged and gen-0 calls are rejected.
+            engine.call("pluginMethod", CapgoCore.input("name", "notifyAppReady", "args", new JSONObject()));
+            assertEquals("pending", engine.call("bundleGet", CapgoCore.input("id", "bundle0001")).getString("status"));
+            engine.call("pluginMethod", CapgoCore.input("name", "notifyAppReady", "args", CapgoCore.input("loadGeneration", 0)));
+            assertEquals("pending", engine.call("bundleGet", CapgoCore.input("id", "bundle0001")).getString("status"));
+
+            // An untagged notifyAppReady queued by the outgoing page runs before the FIFO disarm task.
+            final CapgoEngine activeEngine = engine;
+            bridgeQueue.add(() -> {
+                try {
+                    activeEngine.call("pluginMethod", CapgoCore.input("name", "notifyAppReady", "args", new JSONObject()));
+                } catch (final CapgoCore.Failure e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            pageListener.onPageStarted(webView);
+            while (!bridgeQueue.isEmpty()) {
+                bridgeQueue.removeFirst().run();
+            }
+            assertEquals("pending", engine.call("bundleGet", CapgoCore.input("id", "bundle0001")).getString("status"));
+
+            // After disarm: gen-0 stays rejected, while untagged readiness from the new page succeeds.
+            engine.call("pluginMethod", CapgoCore.input("name", "notifyAppReady", "args", CapgoCore.input("loadGeneration", 0)));
+            assertEquals("pending", engine.call("bundleGet", CapgoCore.input("id", "bundle0001")).getString("status"));
+            engine.call("pluginMethod", CapgoCore.input("name", "notifyAppReady", "args", new JSONObject()));
+            assertEquals("success", engine.call("bundleGet", CapgoCore.input("id", "bundle0001")).getString("status"));
+        } finally {
+            if (engine != null) {
+                engine.close();
+            }
+            deleteRecursively(root);
+        }
+    }
+
+    private static void deleteRecursively(final File file) {
+        final File[] children = file.listFiles();
+        if (children != null) {
+            for (final File child : children) {
+                deleteRecursively(child);
+            }
+        }
+        file.delete();
     }
 
     @Test

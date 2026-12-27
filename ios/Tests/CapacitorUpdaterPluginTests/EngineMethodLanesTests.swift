@@ -1,3 +1,4 @@
+import Capacitor
 import XCTest
 @testable import CapacitorUpdaterPlugin
 
@@ -237,5 +238,117 @@ class EngineMethodLanesTests: XCTestCase {
         wait(for: [laneRan], timeout: 5)
         XCTAssertLessThan(Date().timeIntervalSince(started), 1, "the lane waits at most its 0.2 s hold limit")
         release.signal()
+    }
+
+    func testIsPageOriginBeforeReloadDetectsStaleOriginAndToleratesClockSkew() throws {
+        XCTAssertFalse(
+            CapacitorUpdaterPlugin.isPageOriginBeforeReload(
+                pageOriginMs: 100, reloadStartedAtWallMs: 0, reloadStartedAtMonoMs: 0, nowWallMs: 200, nowMonoMs: 200
+            )
+        )
+        XCTAssertTrue(
+            CapacitorUpdaterPlugin.isPageOriginBeforeReload(
+                pageOriginMs: 950, reloadStartedAtWallMs: 1000, reloadStartedAtMonoMs: 500, nowWallMs: 1200, nowMonoMs: 700
+            )
+        )
+        XCTAssertFalse(
+            CapacitorUpdaterPlugin.isPageOriginBeforeReload(
+                pageOriginMs: 995, reloadStartedAtWallMs: 1000, reloadStartedAtMonoMs: 500, nowWallMs: 1200, nowMonoMs: 700
+            )
+        )
+        XCTAssertFalse(
+            CapacitorUpdaterPlugin.isPageOriginBeforeReload(
+                pageOriginMs: 1100, reloadStartedAtWallMs: 1000, reloadStartedAtMonoMs: 500, nowWallMs: 1200, nowMonoMs: 700
+            )
+        )
+        XCTAssertFalse(
+            CapacitorUpdaterPlugin.isPageOriginBeforeReload(
+                pageOriginMs: 900, reloadStartedAtWallMs: 1000, reloadStartedAtMonoMs: 500, nowWallMs: -500, nowMonoMs: 700
+            )
+        )
+
+        let nowWallMs = Date().timeIntervalSince1970 * 1000.0
+        let nowMonoMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        plugin.readyStateLock.lock()
+        plugin.awaitingReloadCommit = false
+        plugin.reloadStartedAtWallMs = nowWallMs + 5000.0
+        plugin.reloadStartedAtMonoMs = nowMonoMs
+        plugin.stalePageTokens.removeAll()
+        plugin.readyStateLock.unlock()
+
+        let call = try XCTUnwrap(
+            CAPPluginCall(
+                callbackId: "skew-1",
+                methodName: "notifyAppReady",
+                options: ["pageToken": "tok-skew", "pageOriginMs": nowWallMs + 4000.0],
+                success: { _, _ in },
+                error: { _ in }
+            )
+        )
+        XCTAssertTrue(plugin.acceptsHostReadyCall(call))
+        plugin.readyStateLock.lock()
+        XCTAssertFalse(plugin.stalePageTokens.contains("tok-skew"))
+        plugin.readyStateLock.unlock()
+    }
+
+    func testNotifyAppReadyValidatesOnMethodLaneAfterPrecedingDetachedReload() throws {
+        try loadEngine(config: ["appReadyTimeout": 5000], native: ["reloadWaitsForAppReady": false])
+        _ = try methodLanes()
+        let bundleDir = try implementation.bundleDirectory(id: "stale00001")
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        try Data("<html>v2</html>".utf8).write(to: bundleDir.appendingPathComponent("index.html"))
+        _ = try implementation.engineCall("bundleSave", [
+            "id": "stale00001",
+            "bundle": ["id": "stale00001", "version": "2.0.0", "downloaded": "2024-01-01T00:00:00.000Z", "status": "pending"]
+        ])
+        _ = try implementation.engineCall("pluginMethod", ["name": "notifyAppReady", "args": [:]])
+
+        let plugin = self.plugin ?? CapacitorUpdaterPlugin()
+        implementation.onHook = { name, _ in
+            guard name == "applyBundle" else { return nil }
+            Thread.sleep(forTimeInterval: 0.05)
+            plugin.markReloadStarted()
+            return ["ok": true, "guard": false]
+        }
+
+        let setDone = expectation(description: "set finishes")
+        let staleDone = expectation(description: "stale notifyAppReady finishes")
+        var staleBundle: [String: Any]?
+        plugin.dispatchEngineMethod("set", ["id": "stale00001"]) { _ in setDone.fulfill() }
+        let staleCall = try XCTUnwrap(
+            CAPPluginCall(
+                callbackId: "stale-ready",
+                methodName: "notifyAppReady",
+                options: [:],
+                success: { result, _ in
+                    staleBundle = result?.data?["bundle"] as? [String: Any]
+                    staleDone.fulfill()
+                },
+                error: { error in XCTFail("unexpected error: \(String(describing: error))"); staleDone.fulfill() }
+            )
+        )
+        plugin.notifyAppReady(staleCall)
+        wait(for: [setDone, staleDone], timeout: 5)
+        XCTAssertNotNil(staleBundle)
+        let pending = try XCTUnwrap(try implementation.engineCall("bundleGet", ["id": "stale00001"]) as? [String: Any])
+        XCTAssertEqual(pending["status"] as? String, "pending")
+
+        plugin.readyStateLock.lock()
+        plugin.awaitingReloadCommit = false
+        plugin.readyStateLock.unlock()
+        let freshDone = expectation(description: "fresh notifyAppReady finishes")
+        let freshCall = try XCTUnwrap(
+            CAPPluginCall(
+                callbackId: "fresh-ready",
+                methodName: "notifyAppReady",
+                options: [:],
+                success: { _, _ in freshDone.fulfill() },
+                error: { error in XCTFail("unexpected error: \(String(describing: error))"); freshDone.fulfill() }
+            )
+        )
+        plugin.notifyAppReady(freshCall)
+        wait(for: [freshDone], timeout: 5)
+        let confirmed = try XCTUnwrap(try implementation.engineCall("bundleGet", ["id": "stale00001"]) as? [String: Any])
+        XCTAssertEqual(confirmed["status"] as? String, "success")
     }
 }

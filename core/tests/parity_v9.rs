@@ -1940,3 +1940,390 @@ fn startup_version_floor_preserves_compatible_next_and_downloads_and_clears_reje
         "startup version floor must not cancel unrelated downloads"
     );
 }
+
+#[test]
+fn shared_storage_root_clear_next_if_unchanged_never_erases_concurrent_next() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, LogLevel,
+    };
+
+    struct RaceNextHost {
+        inner: Arc<MemoryHost>,
+        apply_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        arm_id: Mutex<Option<String>>,
+        slow_next_id: Mutex<Option<String>>,
+    }
+
+    impl RaceNextHost {
+        fn new() -> Self {
+            let inner = Arc::new(MemoryHost::default());
+            inner.reply_to_hook("applyBundle", json!({ "ok": true }));
+            inner.reply_to_hook("previewNotice", json!({ "shown": true }));
+            Self {
+                inner,
+                apply_tx: Mutex::new(None),
+                arm_id: Mutex::new(None),
+                slow_next_id: Mutex::new(None),
+            }
+        }
+    }
+
+    impl Host for RaceNextHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            let value = self.inner.kv_get(key, default);
+            if key == "nextVersion" {
+                let slow = self.slow_next_id.lock().unwrap().clone();
+                if slow.is_some() && value.as_deref() == slow.as_deref() {
+                    // Bounded sleep only: never wait on the peer engine while holding storage_lock.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            value
+        }
+        fn kv_contains(&self, key: &str) -> bool {
+            self.inner.kv_contains(key)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" {
+                if let Some(id) = self.arm_id.lock().unwrap().take() {
+                    *self.slow_next_id.lock().unwrap() = Some(id);
+                }
+                if let Some(tx) = self.apply_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    let storage_dir = tempfile::tempdir().unwrap();
+    let root = storage_dir.path();
+    let shared_host = Arc::new(RaceNextHost::new());
+    let make_engine = || {
+        Arc::new(
+            AbiEngine::new(
+                shared_host.clone(),
+                &json!({
+                    "platform": "ios",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "9.1.9",
+                    "versionBuild": "1.0.0",
+                    "versionCode": "20",
+                    "versionOs": "16",
+                    "deviceId": "device-next-race",
+                    "builtinServerPath": "",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                    "httpsOnly": false,
+                }),
+            )
+            .unwrap(),
+        )
+    };
+    let install_local = |engine: &AbiEngine, id: &str, version: &str| {
+        let dir = root.join("versions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), format!("<html>{version}</html>")).unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": version,
+                        "downloaded": "2024-01-01T00:00:00.000Z",
+                        "checksum": "abc",
+                        "status": "pending",
+                    },
+                }),
+            )
+            .unwrap();
+    };
+
+    let engine1 = make_engine();
+    let engine2 = make_engine();
+    engine1
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "20",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "reloadWaitsForAppReady": false,
+                },
+            }),
+        )
+        .unwrap();
+    engine1.wait_for_cleanup_for_tests();
+    engine1
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+
+    // Part A: concurrent bundleSetNext on Engine 2 during Engine 1 reload across repeated iterations.
+    for iter in 0..5 {
+        let old_id = format!("old00000{iter}");
+        let new_id = format!("new00000{iter}");
+        install_local(&engine1, &old_id, &format!("2.{iter}.0"));
+        install_local(&engine1, &new_id, &format!("3.{iter}.0"));
+        assert_eq!(
+            engine1.call("bundleSetNext", &json!({ "id": old_id })).unwrap()["set"],
+            true
+        );
+
+        let (apply_tx, apply_rx) = std::sync::mpsc::channel();
+        *shared_host.apply_tx.lock().unwrap() = Some(apply_tx);
+        *shared_host.arm_id.lock().unwrap() = Some(old_id.clone());
+
+        let peer = engine2.clone();
+        let new_id_clone = new_id.clone();
+        let writer = std::thread::spawn(move || {
+            apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            peer.call("bundleSetNext", &json!({ "id": new_id_clone }))
+        });
+
+        engine1
+            .call("pluginMethod", &json!({ "name": "reload", "args": {} }))
+            .unwrap();
+        let set_res = writer.join().unwrap().unwrap();
+        assert_eq!(set_res["set"], true, "iter={iter}: {set_res}");
+        assert_eq!(
+            engine1.call("bundleCurrent", &json!({})).unwrap()["id"],
+            old_id,
+            "iter={iter}"
+        );
+        assert_eq!(
+            engine1.call("bundleNext", &json!({})).unwrap()["id"],
+            new_id,
+            "iter={iter}: Engine 1 clear_next_if_unchanged erased Engine 2's newer next bundle"
+        );
+
+        *shared_host.slow_next_id.lock().unwrap() = None;
+        engine1
+            .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+            .unwrap();
+    }
+
+    // Part B: concurrent in-process download with setNext: true on Engine 2 during Engine 1 reload.
+    let bundle = web_bundle("concurrent-next-dl");
+    let checksum = sha256_hex(&bundle);
+    let (dl_started_tx, dl_started_rx) = std::sync::mpsc::channel();
+    let (dl_release_tx, dl_release_rx) = std::sync::mpsc::channel();
+    let dl_started_tx = Arc::new(Mutex::new(Some(dl_started_tx)));
+    let dl_release_rx = Arc::new(Mutex::new(Some(dl_release_rx)));
+    let served = bundle.clone();
+    let server = FakeServer::start(move |req| {
+        if req.url == "/next.zip" {
+            if let Some(tx) = dl_started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = dl_release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            (200, vec![], served.clone())
+        } else {
+            (404, vec![], vec![])
+        }
+    });
+
+    let old_dl = "olddl00001";
+    install_local(&engine1, old_dl, "4.0.0");
+    assert_eq!(
+        engine1.call("bundleSetNext", &json!({ "id": old_dl })).unwrap()["set"],
+        true
+    );
+    *shared_host.apply_tx.lock().unwrap() = Some(dl_release_tx);
+    *shared_host.arm_id.lock().unwrap() = Some(old_dl.to_string());
+
+    let peer = engine2.clone();
+    let dl_url = format!("{}/next.zip", server.url);
+    let downloader = std::thread::spawn(move || {
+        peer.call(
+            "download",
+            &json!({
+                "url": dl_url,
+                "version": "5.0.0",
+                "checksum": checksum,
+                "setNext": true,
+                "inProcess": true,
+            }),
+        )
+    });
+    dl_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    engine1
+        .call("pluginMethod", &json!({ "name": "reload", "args": {} }))
+        .unwrap();
+    let dl_res = downloader.join().unwrap().unwrap();
+    assert_eq!(dl_res["version"], "5.0.0", "{dl_res}");
+    assert_eq!(engine1.call("bundleCurrent", &json!({})).unwrap()["id"], old_dl);
+    assert_eq!(
+        engine1.call("bundleNext", &json!({})).unwrap()["version"],
+        "5.0.0",
+        "Engine 1 clear_next_if_unchanged erased Engine 2's downloaded next bundle"
+    );
+}
+
+#[test]
+fn empty_manifest_array_falls_back_to_zip_or_fails_invalid_url_in_headless() {
+    let bundle = web_bundle("empty-manifest-zip");
+    let checksum = sha256_hex(&bundle);
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let bundle_clone = bundle.clone();
+    let case_reply = Arc::new(Mutex::new(json!({})));
+    let case_reply_clone = case_reply.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(200, case_reply_clone.lock().unwrap().clone()),
+        "/b.zip" => (200, vec![], bundle_clone.clone()),
+        "/stats" => FakeServer::json(200, json!({ "ok": true })),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    // Case A: empty manifest array with valid ZIP url downloads the ZIP.
+    *case_reply.lock().unwrap() = json!({
+        "version": "2.0.0",
+        "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+        "checksum": checksum_clone,
+        "manifest": [],
+    });
+    let t = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    let res = t.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": format!("{}/stats", server.url),
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
+            "applyCurrent": true,
+        }),
+    );
+    assert_eq!(res["status"], "updated", "{res}");
+    assert_eq!(res["version"], "2.0.0");
+    assert_eq!(res["applied"], true);
+    assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "2.0.0");
+
+    // Case B: empty manifest array without a valid url fails with invalid_url.
+    *case_reply.lock().unwrap() = json!({
+        "version": "3.0.0",
+        "url": "",
+        "manifest": [],
+    });
+    let t2 = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    let res2 = t2.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": format!("{}/stats", server.url),
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
+            "applyCurrent": true,
+        }),
+    );
+    assert_eq!(res2["status"], "failed", "{res2}");
+    assert_eq!(res2["error"], "invalid_url", "{res2}");
+}
+
+#[test]
+fn headless_update_check_omitted_apply_current_defaults_to_true() {
+    let bundle = web_bundle("headless-default-apply");
+    let checksum = sha256_hex(&bundle);
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let bundle_clone = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => (200, vec![], bundle_clone.clone()),
+        "/stats" => FakeServer::json(200, json!({ "ok": true })),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let t = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    let res = t.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": format!("{}/stats", server.url),
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "20" },
+        }),
+    );
+    assert_eq!(res["status"], "updated", "{res}");
+    assert_eq!(res["version"], "2.0.0");
+    assert_eq!(res["applied"], true);
+    assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "2.0.0");
+    assert!(t.call("bundleNext", json!({})).is_null());
+}

@@ -34,6 +34,7 @@ import com.getcapacitor.PluginHandle;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.PluginResult;
 import com.getcapacitor.WebViewListener;
+import com.getcapacitor.WebViewLocalServer;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.plugin.WebView;
 import com.getcapacitor.util.JSONUtils;
@@ -61,6 +62,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -77,6 +80,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     static final String SHAKE_MENU_GESTURE_THREE_FINGER_PINCH = "threeFingerPinch";
 
     private static final String KEEP_URL_FLAG_KEY = "__capgo_keep_url_path_after_reload";
+    private static final Pattern READY_GEN_ASSIGNMENT = Pattern.compile("window\\.__CAPGO_READY_GEN=\\d+;");
     /** Engine payload flag ({@code host::RETAIN_EVENT_KEY}): deliver with {@code retainUntilConsumed}. */
     static final String RETAIN_EVENT_KEY = "__retainUntilConsumed";
     private static final String SPLASH_SCREEN_PLUGIN_ID = "SplashScreen";
@@ -117,6 +121,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private WebViewListener pageTransitionListener;
     private volatile boolean pageTransitionListenerInstalled = false;
     private volatile boolean pageTransitionListenerPosted = false;
+    private final Object readyFallbackLock = new Object();
+    private int pendingPageStartReadyGeneration = -1;
+    private boolean pageStartDisarmScheduled = false;
+    private Object readyGenerationScriptHandler;
     private NativeUpdatePrompt nativeUpdatePrompt;
 
     private static final class HeldPluginEvent {
@@ -826,7 +834,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.deliverPluginEvent(event.eventName, event.data, event.retainUntilConsumed);
     }
 
-    private void installPageTransitionListener() {
+    void installPageTransitionListener() {
         if (this.bridge == null || this.pageTransitionListenerPosted) {
             return;
         }
@@ -840,6 +848,48 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 public void onPageStarted(final android.webkit.WebView webView) {
                     if (pageTransitionEvents.pageStarted()) {
                         mainHandler.post(() -> pageTransitionEvents.cleanupDone(CapacitorUpdaterPlugin.this::deliverHeldPluginEvent));
+                    }
+                    final Bridge currentBridge = CapacitorUpdaterPlugin.this.bridge;
+                    if (
+                        webView == null ||
+                        currentBridge == null ||
+                        currentBridge.getWebView() == null ||
+                        currentBridge.getWebView() == webView
+                    ) {
+                        final int generationToDisarm;
+                        synchronized (readyFallbackLock) {
+                            if (pendingPageStartReadyGeneration >= 0 && !pageStartDisarmScheduled) {
+                                pageStartDisarmScheduled = true;
+                                generationToDisarm = pendingPageStartReadyGeneration;
+                            } else {
+                                generationToDisarm = -1;
+                            }
+                        }
+                        if (generationToDisarm >= 0) {
+                            final Runnable disarm = () -> {
+                                final boolean shouldDisarm;
+                                synchronized (readyFallbackLock) {
+                                    if (pendingPageStartReadyGeneration == generationToDisarm) {
+                                        pendingPageStartReadyGeneration = -1;
+                                        pageStartDisarmScheduled = false;
+                                        shouldDisarm = true;
+                                    } else {
+                                        shouldDisarm = false;
+                                    }
+                                }
+                                if (shouldDisarm) {
+                                    CapacitorUpdaterPlugin.this.engineCall(
+                                        "readyGuardDisarm",
+                                        CapgoCore.input("generation", generationToDisarm)
+                                    );
+                                }
+                            };
+                            if (currentBridge != null) {
+                                currentBridge.execute(disarm);
+                            } else {
+                                disarm.run();
+                            }
+                        }
                     }
                 }
             };
@@ -993,14 +1043,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final Bridge bridge = this.bridge;
         final android.webkit.WebView webView = bridge == null ? null : bridge.getWebView();
         try {
-            if (webView == null) {
+            if (webView == null || bridge.getLocalServer() == null || bridge.getAppUrl() == null) {
                 return reply.put("ok", false);
             }
-            webView.post(() -> {
-                if (!this.installReadyGenerationScript(webView, readyScript)) {
-                    this.engineCall("readyGuardDisarm", CapgoCore.input("generation", generation));
-                }
-            });
             final boolean keepUrlPath = this.keepUrlPathAfterReload;
             if (keepUrlPath) {
                 this.syncKeepUrlPathFlag(true);
@@ -1011,78 +1056,87 @@ public class CapacitorUpdaterPlugin extends Plugin {
                       return url == null ? null : new URL(url);
                   })
                 : null;
-
-            final long hold = this.holdPluginTrafficForPageTransition(null);
+            String targetUrl = bridge.getAppUrl();
             if (currentUrl != null) {
-                if (usingBuiltin) {
-                    bridge.getLocalServer().hostAssets(path);
-                } else {
-                    bridge.getLocalServer().hostFiles(path);
-                }
                 try {
                     final URL appUrl = new URL(bridge.getAppUrl());
-                    final URL finalUrl = new URL(appUrl.getProtocol(), appUrl.getHost(), appUrl.getPort(), currentUrl.getPath());
-                    webView.post(() -> {
-                        if (hold != PageTransitionEventGate.NO_HOLD) {
-                            this.pageTransitionEvents.admitDispatch(hold, this::deliverHeldPluginEvent);
-                        }
-                        try {
-                            webView.loadUrl(finalUrl.toString());
-                            if (!keepUrlPath) {
-                                webView.clearHistory();
-                            }
-                            if (hold != PageTransitionEventGate.NO_HOLD) {
-                                this.pageTransitionEvents.navigationStarted(hold);
-                            }
-                        } catch (final RuntimeException ex) {
-                            if (hold != PageTransitionEventGate.NO_HOLD) {
-                                this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
-                            }
-                            throw ex;
-                        }
-                    });
+                    targetUrl = new URL(appUrl.getProtocol(), appUrl.getHost(), appUrl.getPort(), currentUrl.getPath()).toString();
                 } catch (final MalformedURLException e) {
+                    logger.error("Cannot get finalUrl from capacitor bridge " + e.getMessage());
+                }
+            }
+            final String finalTargetUrl = targetUrl;
+
+            final long hold = this.holdPluginTrafficForPageTransition(null);
+            webView.post(() -> {
+                final android.webkit.WebView currentWebView = bridge.getWebView();
+                final WebViewLocalServer localServer = bridge.getLocalServer();
+                if (currentWebView == null || localServer == null) {
                     if (hold != PageTransitionEventGate.NO_HOLD) {
                         this.pageTransitionEvents.releaseUndispatched(hold, this::deliverHeldPluginEvent);
                     }
-                    logger.error("Cannot get finalUrl from capacitor bridge " + e.getMessage());
-                    if (usingBuiltin) {
-                        bridge.setServerAssetPath(path);
-                    } else {
-                        bridge.setServerBasePath(path);
-                    }
+                    return;
                 }
-            } else {
-                if (usingBuiltin) {
-                    bridge.setServerAssetPath(path);
-                } else {
-                    bridge.setServerBasePath(path);
+                if (hold != PageTransitionEventGate.NO_HOLD) {
+                    this.pageTransitionEvents.admitDispatch(hold, this::deliverHeldPluginEvent);
                 }
-                webView.post(() -> {
-                    if (hold != PageTransitionEventGate.NO_HOLD) {
-                        this.pageTransitionEvents.admitDispatch(hold, this::deliverHeldPluginEvent);
-                    }
-                    final android.webkit.WebView currentWebView = bridge.getWebView();
-                    if (currentWebView != null) {
-                        try {
-                            currentWebView.loadUrl(bridge.getAppUrl());
-                            if (!keepUrlPath) {
-                                currentWebView.clearHistory();
-                            }
-                            if (hold != PageTransitionEventGate.NO_HOLD) {
-                                this.pageTransitionEvents.navigationStarted(hold);
-                            }
-                        } catch (final RuntimeException ex) {
-                            if (hold != PageTransitionEventGate.NO_HOLD) {
-                                this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
-                            }
-                            throw ex;
+                boolean fallbackPending = false;
+                try {
+                    final boolean guardArmed = this.installReadyGenerationScript(currentWebView, readyScript);
+                    if (guardArmed) {
+                        synchronized (this.readyFallbackLock) {
+                            this.pendingPageStartReadyGeneration = -1;
+                            this.pageStartDisarmScheduled = false;
                         }
-                    } else if (hold != PageTransitionEventGate.NO_HOLD) {
+                        if (usingBuiltin) {
+                            localServer.hostAssets(path);
+                        } else {
+                            localServer.hostFiles(path);
+                        }
+                    } else {
+                        try {
+                            currentWebView.stopLoading();
+                        } catch (final RuntimeException ignored) {}
+                        if (usingBuiltin) {
+                            localServer.hostAssets(path);
+                        } else {
+                            localServer.hostFiles(path);
+                        }
+                        try {
+                            currentWebView.evaluateJavascript(staleReadyScript(readyScript), null);
+                        } catch (final RuntimeException ignored) {}
+                        if (this.pageTransitionListenerInstalled || this.pageTransitionListenerPosted) {
+                            synchronized (this.readyFallbackLock) {
+                                this.pendingPageStartReadyGeneration = generation;
+                                this.pageStartDisarmScheduled = false;
+                            }
+                            fallbackPending = true;
+                        } else {
+                            this.engineCall("readyGuardDisarm", CapgoCore.input("generation", generation));
+                        }
+                    }
+                    currentWebView.loadUrl(finalTargetUrl);
+                    if (!keepUrlPath) {
+                        currentWebView.clearHistory();
+                    }
+                    if (hold != PageTransitionEventGate.NO_HOLD) {
+                        this.pageTransitionEvents.navigationStarted(hold);
+                    }
+                } catch (final RuntimeException ex) {
+                    if (fallbackPending) {
+                        synchronized (this.readyFallbackLock) {
+                            if (this.pendingPageStartReadyGeneration == generation) {
+                                this.pendingPageStartReadyGeneration = -1;
+                                this.pageStartDisarmScheduled = false;
+                            }
+                        }
+                    }
+                    if (hold != PageTransitionEventGate.NO_HOLD) {
                         this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
                     }
-                });
-            }
+                    throw ex;
+                }
+            });
             return reply.put("ok", true).put("guard", true);
         } catch (final JSONException e) {
             return reply;
@@ -1096,7 +1150,33 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private boolean installReadyGenerationScript(final android.webkit.WebView webView, final String script) {
+    static String staleReadyScript(final String readyScript) {
+        if (readyScript != null && !readyScript.isEmpty()) {
+            final Matcher matcher = READY_GEN_ASSIGNMENT.matcher(readyScript);
+            if (matcher.find()) {
+                return matcher.replaceFirst("window.__CAPGO_READY_GEN=0;");
+            }
+        }
+        return "window.__CAPGO_READY_GEN=0;";
+    }
+
+    private void removeReadyGenerationScriptHandler() {
+        final Object handler = this.readyGenerationScriptHandler;
+        this.readyGenerationScriptHandler = null;
+        if (handler != null) {
+            try {
+                try {
+                    Class.forName("androidx.webkit.ScriptHandler").getMethod("remove").invoke(handler);
+                } catch (final ClassNotFoundException ignored) {
+                    handler.getClass().getMethod("remove").invoke(handler);
+                }
+            } catch (final Exception e) {
+                logger.warn("Unable to remove previous ready generation script handler: " + e.getMessage());
+            }
+        }
+    }
+
+    boolean installReadyGenerationScript(final android.webkit.WebView webView, final String script) {
         try {
             if (script.isEmpty() || this.bridge == null || this.bridge.getAppUrl() == null) {
                 return false;
@@ -1124,7 +1204,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             .build()
             .toString();
         final Class<?> webViewCompat = Class.forName("androidx.webkit.WebViewCompat");
-        webViewCompat
+        this.removeReadyGenerationScriptHandler();
+        this.readyGenerationScriptHandler = webViewCompat
             .getMethod("addDocumentStartJavaScript", android.webkit.WebView.class, String.class, Set.class)
             .invoke(null, webView, script, java.util.Collections.singleton(allowedOrigin));
         return true;
@@ -1232,6 +1313,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     void setLoggerForTesting(final Logger logger) {
         this.logger = logger;
+    }
+
+    void setEngineForTesting(final CapgoEngine engine) {
+        this.engine = engine;
     }
 
     boolean isCurrentSplashscreenInvocationTokenForTesting(final int requestToken) {
@@ -1730,6 +1815,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 pageTransitionListenerInstalled = false;
                 pageTransitionListenerPosted = false;
             }
+            synchronized (readyFallbackLock) {
+                pendingPageStartReadyGeneration = -1;
+                pageStartDisarmScheduled = false;
+            }
+            this.removeReadyGenerationScriptHandler();
         } catch (final Exception e) {
             logger.error("Failed to run handleOnDestroy: " + e.getMessage());
         }

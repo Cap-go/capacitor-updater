@@ -447,7 +447,8 @@ impl Engine {
 
     fn should_install_queued_bundle_on_foreground(&self) -> bool {
         let config = self.plugin_config();
-        config.auto_update_enabled()
+        !config.reload_waits_for_app_ready
+            && config.auto_update_enabled()
             && config.auto_update_mode != policy::AUTO_UPDATE_ONLY_DOWNLOAD
             && matches!(
                 config.direct_update_mode.as_str(),
@@ -1076,7 +1077,11 @@ impl Engine {
             return;
         }
         let url = text(&response, "url").unwrap_or_default();
-        let manifest = response.get("manifest").and_then(Value::as_array).cloned();
+        let manifest = response
+            .get("manifest")
+            .and_then(Value::as_array)
+            .filter(|entries| !entries.is_empty())
+            .cloned();
         if manifest.is_none() && !is_http_url(&url) {
             self.host.error("Error no url or wrong format");
             let end = CycleEnd::new("Error no url or wrong format", &latest_version, &current, true, planned);
@@ -1811,7 +1816,11 @@ impl Engine {
             }));
         }
         let url = text(&response, "url").unwrap_or_default();
-        let manifest = response.get("manifest").and_then(Value::as_array).cloned();
+        let manifest = response
+            .get("manifest")
+            .and_then(Value::as_array)
+            .filter(|entries| !entries.is_empty())
+            .cloned();
         if manifest.is_none() && !is_http_url(&url) {
             return Ok(json!({ "status": "failed", "error": "invalid_url" }));
         }

@@ -167,7 +167,13 @@ impl Plugin {
     fn use_bundle(&self, id: &str, version: &str) {
         self.t.install_bundle(id, version, "success");
         self.t.call("bundleSet", json!({ "id": id }));
-        self.resolve("notifyAppReady", json!({ "loadGeneration": self.last_generation() }));
+        let generation = self.last_generation();
+        let args = if generation == 0 {
+            json!({})
+        } else {
+            json!({ "loadGeneration": generation })
+        };
+        self.resolve("notifyAppReady", args);
     }
 
     fn last_generation(&self) -> i64 {
@@ -1767,6 +1773,23 @@ fn notify_app_ready_confirms_and_ignores_stale_pages() {
     assert_eq!(p.current()["status"], "success");
     std::thread::sleep(Duration::from_millis(1200));
     assert!(p.events("updateFailed").is_empty());
+}
+
+#[test]
+fn notify_app_ready_rejects_stale_generation_zero_even_after_disarm() {
+    let p = Plugin::load(json!({ "autoUpdate": false }));
+    let id = "gen0test01";
+    p.t.install_bundle(id, "2.0.0", "pending");
+    p.resolve("set", json!({ "id": id }));
+    let generation = p.last_generation();
+    assert!(generation >= 1);
+    p.t.call("readyGuardDisarm", json!({ "generation": generation }));
+    // Outgoing pages stamped with generation 0 remain rejected even after disarm.
+    p.resolve("notifyAppReady", json!({ "loadGeneration": 0 }));
+    assert_eq!(p.current()["status"], "pending");
+    // Untagged readiness from the new page is accepted once the guard is disarmed.
+    p.resolve("notifyAppReady", json!({}));
+    assert_eq!(p.current()["status"], "success");
 }
 
 #[test]
@@ -5547,4 +5570,72 @@ fn queued_bundle_installs_on_foreground_for_direct_update_modes_after_delay_clea
     assert_eq!(p_prev.current()["id"], "builtin");
     assert_eq!(p_prev.t.call("bundleNext", json!({}))["id"], "QUEUEDPR01");
     assert!(p_prev.events("set").is_empty());
+
+    // (c3) Android (reloadWaitsForAppReady: true) does not install queued bundles on foreground.
+    let p_android = Plugin::load_with(
+        json!({ "autoUpdate": "onLaunch" }),
+        json!({ "reloadWaitsForAppReady": true }),
+    );
+    p_android.t.install_bundle("QUEUEDAN01", "2.0.0", "pending");
+    p_android.resolve("next", json!({ "id": "QUEUEDAN01" }));
+    p_android.resolve(
+        "setMultiDelay",
+        json!({ "delayConditions": [{ "kind": "background", "value": "100" }] }),
+    );
+    p_android.background();
+    wait_task_end(&p_android, "CapgoInstallNext", 1);
+    std::thread::sleep(Duration::from_millis(200));
+    p_android.foreground();
+    wait_task_end(&p_android, "Finish Download Tasks", 1);
+    assert_eq!(p_android.current()["id"], "builtin");
+    assert_eq!(p_android.resolve("getNextBundle", json!({}))["id"], "QUEUEDAN01");
+    assert!(p_android.events("set").is_empty());
+
+    // Subsequent background transition installs the queued bundle.
+    p_android.background();
+    wait_task_end(&p_android, "CapgoInstallNext", 2);
+    let sets = p_android.wait_for_event("set", 1);
+    assert_eq!(sets[0]["bundle"]["id"], "QUEUEDAN01");
+    assert_eq!(p_android.current()["id"], "QUEUEDAN01");
+    assert!(p_android.resolve("getNextBundle", json!({})).is_null());
+}
+
+#[test]
+fn empty_manifest_array_in_update_cycle_downloads_zip_or_fails_invalid_url() {
+    // Case A: empty manifest array with valid ZIP url downloads the ZIP.
+    let bundle = web_bundle("empty-manifest-cycle");
+    let p = Plugin::load(json!({ "autoUpdate": "always" }));
+    *p.backend.latest.lock().unwrap() = json!({
+        "version": "2.0.0",
+        "url": format!("{}/b.zip", p.backend.server.url),
+        "checksum": sha256(&bundle),
+        "manifest": [],
+    });
+    *p.backend.bundle.lock().unwrap() = bundle;
+    p.foreground();
+    let sets = p.wait_for_event("set", 1);
+    assert_eq!(sets[0]["bundle"]["version"], "2.0.0");
+    assert_eq!(p.current()["version"], "2.0.0");
+
+    // Case B: empty manifest array without valid url fails with invalid URL error.
+    let p2 = Plugin::load(json!({ "autoUpdate": "always" }));
+    *p2.backend.latest.lock().unwrap() = json!({
+        "version": "3.0.0",
+        "url": "",
+        "manifest": [],
+    });
+    p2.foreground();
+    let failed = p2.wait_for_event("downloadFailed", 1);
+    assert_eq!(failed[0]["version"], "3.0.0");
+    assert!(
+        p2.t.host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, line)| line.contains("Error no url or wrong format")),
+        "expected invalid URL log, got: {:?}",
+        p2.t.host.logs.lock().unwrap()
+    );
+    assert_eq!(p2.current()["id"], "builtin");
 }
