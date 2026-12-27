@@ -45,7 +45,7 @@ bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *
 bool cg_ready_reload_with_pending(cg_engine *engine, char **error);
 bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use_pending_bundle, bool internal);
 /* `notifyAppReady`; reported_generation NULL = None. Owned. */
-cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generation);
+cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generation, bool host_validated);
 /* `getFailedUpdate`. Owned. */
 cj *cg_ready_take_failed_update(cg_engine *engine);
 void cg_ready_show_splashscreen(cg_engine *engine);

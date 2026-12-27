@@ -228,15 +228,8 @@ fn a_dropped_transfer_is_retried_and_resumed() {
     let id = scheduled_job(&t.host, 1);
 
     let first = run_job(&t.engine, &id);
-    assert_eq!(first["result"], "retry", "{first}");
-    // One network attempt per run: the scheduler owns the backoff.
-    assert_eq!(ranges.lock().unwrap().len(), 1);
-    assert!(!caller.is_finished());
-    assert_eq!(record_status(&t, &id), "downloading");
-    assert!(t.root().join(format!("temp_{id}.tmp")).exists());
-
-    let second = run_job(&t.engine, &id);
-    assert_eq!(second["result"], "success", "{second}");
+    // Bounded fast inline retries recover a single dropped transfer without bouncing to WorkManager (30s).
+    assert_eq!(first["result"], "success", "{first}");
     let installed = caller.join().unwrap().unwrap();
     assert_eq!(installed["status"], "pending");
     let ranges = ranges.lock().unwrap().clone();
@@ -321,6 +314,7 @@ fn local_file_errors_fail_the_job() {
 
 #[test]
 fn not_found_is_definitive_and_server_errors_retry() {
+    // 1x 503 recovers inline in < 1.5s across 2 requests (beating 30s WorkManager backoff).
     let calls = Arc::new(Mutex::new(0));
     let bundle = web_bundle("5xx");
     let (served, counter) = (bundle.clone(), calls.clone());
@@ -339,18 +333,88 @@ fn not_found_is_definitive_and_server_errors_retry() {
         json!({ "url": format!("{}/b.zip", server.url), "version": "2.0.0", "checksum": sha256(&bundle) }),
     );
     let id = scheduled_job(&t.host, 1);
-    assert_eq!(run_job(&t.engine, &id)["result"], "retry");
+    let started = std::time::Instant::now();
     assert_eq!(run_job(&t.engine, &id)["result"], "success");
+    assert!(started.elapsed() < Duration::from_millis(1500));
+    assert_eq!(*calls.lock().unwrap(), 2);
     caller.join().unwrap().unwrap();
 
-    let missing = FakeServer::start(|_| (404, vec![], vec![]));
+    // 2x 503 recovers inline across 3 requests.
+    let calls2 = Arc::new(Mutex::new(0));
+    let (served2, counter2) = (bundle.clone(), calls2.clone());
+    let server2 = FakeServer::start(move |_| {
+        let mut calls = counter2.lock().unwrap();
+        *calls += 1;
+        if *calls <= 2 {
+            (503, vec![], vec![])
+        } else {
+            (200, vec![], served2.clone())
+        }
+    });
+    let caller = download_async(
+        &t.engine,
+        json!({ "url": format!("{}/b.zip", server2.url), "version": "2.1.0", "checksum": sha256(&bundle) }),
+    );
+    let id = scheduled_job(&t.host, 2);
+    assert_eq!(run_job(&t.engine, &id)["result"], "success");
+    assert_eq!(*calls2.lock().unwrap(), 3);
+    caller.join().unwrap().unwrap();
+
+    // 3x 503 returns "retry" after exactly 3 inline attempts, then succeeds on the next job run.
+    let calls3 = Arc::new(Mutex::new(0));
+    let (served3, counter3) = (bundle.clone(), calls3.clone());
+    let server3 = FakeServer::start(move |_| {
+        let mut calls = counter3.lock().unwrap();
+        *calls += 1;
+        if *calls <= 3 {
+            (503, vec![], vec![])
+        } else {
+            (200, vec![], served3.clone())
+        }
+    });
+    let caller = download_async(
+        &t.engine,
+        json!({ "url": format!("{}/b.zip", server3.url), "version": "2.2.0", "checksum": sha256(&bundle) }),
+    );
+    let id = scheduled_job(&t.host, 3);
+    assert_eq!(run_job(&t.engine, &id)["result"], "retry");
+    assert_eq!(*calls3.lock().unwrap(), 3);
+    assert_eq!(run_job(&t.engine, &id)["result"], "success");
+    assert_eq!(*calls3.lock().unwrap(), 4);
+    caller.join().unwrap().unwrap();
+
+    // 429 must NOT inline-retry (1 request, returns "retry").
+    let calls429 = Arc::new(Mutex::new(0));
+    let counter429 = calls429.clone();
+    let throttled = FakeServer::start(move |_| {
+        *counter429.lock().unwrap() += 1;
+        (429, vec![("Retry-After".into(), "60".into())], vec![])
+    });
+    let caller = download_async(
+        &t.engine,
+        json!({ "url": format!("{}/b.zip", throttled.url), "version": "2.3.0", "checksum": sha256(&bundle) }),
+    );
+    let id = scheduled_job(&t.host, 4);
+    assert_eq!(run_job(&t.engine, &id)["result"], "retry");
+    assert_eq!(*calls429.lock().unwrap(), 1);
+    t.call("bundleDelete", json!({ "id": id }));
+    let _ = caller.join().unwrap();
+
+    // 404 is definitive (1 request, "failure").
+    let calls404 = Arc::new(Mutex::new(0));
+    let counter404 = calls404.clone();
+    let missing = FakeServer::start(move |_| {
+        *counter404.lock().unwrap() += 1;
+        (404, vec![], vec![])
+    });
     let caller = download_async(
         &t.engine,
         json!({ "url": format!("{}/b.zip", missing.url), "version": "3.0.0", "checksum": "abc" }),
     );
-    let id = scheduled_job(&t.host, 2);
+    let id = scheduled_job(&t.host, 5);
     let reply = run_job(&t.engine, &id);
     assert_eq!(reply["result"], "failure", "{reply}");
+    assert_eq!(*calls404.lock().unwrap(), 1);
     assert_eq!(caller.join().unwrap().unwrap_err().code, "http_error");
 }
 
@@ -362,7 +426,7 @@ fn manifest_jobs_retry_then_install() {
     let server = FakeServer::start(move |_| {
         let mut calls = counter.lock().unwrap();
         *calls += 1;
-        if *calls == 1 {
+        if *calls <= 3 {
             (502, vec![], vec![])
         } else {
             (200, vec![], served.clone())
@@ -378,7 +442,9 @@ fn manifest_jobs_retry_then_install() {
     let caller = download_async(&t.engine, json!({ "version": "2.0.0", "manifest": manifest }));
     let id = scheduled_job(&t.host, 1);
     assert_eq!(run_job(&t.engine, &id)["result"], "retry");
+    assert_eq!(*calls.lock().unwrap(), 3);
     assert_eq!(run_job(&t.engine, &id)["result"], "success");
+    assert_eq!(*calls.lock().unwrap(), 4);
     let installed = caller.join().unwrap().unwrap();
     assert_eq!(installed["status"], "pending");
     let dir = t.root().join("versions").join(&id);

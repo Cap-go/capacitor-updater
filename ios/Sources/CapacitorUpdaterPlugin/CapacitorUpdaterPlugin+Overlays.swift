@@ -124,16 +124,17 @@ extension CapacitorUpdaterPlugin {
             return
         }
 
+        #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
         let script = self.splashscreenBridgeScript(for: action)
         let runInvocation = { [weak self] in
             guard let self = self, requestToken == self.splashscreenInvocationToken else {
                 return
             }
-            webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] (result: Result<Any, Error>) in
+            webView.capgo_callAsyncJavaScriptInPage(script, arguments: [:]) { [weak self] _, error in
                 guard let self = self, requestToken == self.splashscreenInvocationToken else {
                     return
                 }
-                if case .failure(let error) = result {
+                if let error {
                     self.retrySplashscreenAction(
                         action,
                         retriesRemaining: retriesRemaining,
@@ -147,6 +148,10 @@ extension CapacitorUpdaterPlugin {
             }
         }
         onMainAsync(runInvocation)
+        #else
+        _ = webView
+        self.logger.info("autoSplashscreen native bridge is excluded; enable autoSplashscreen in capacitor.config and run cap sync.")
+        #endif
     }
 
     private func retrySplashscreenAction(_ action: SplashscreenAction, retriesRemaining: Int, requestToken: Int, message: String) {

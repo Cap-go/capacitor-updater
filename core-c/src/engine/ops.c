@@ -67,6 +67,7 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
 
     /* ---- plugin layer (Capacitor glue calls these) */
     if (IS("pluginLoad")) return cg_plugin_plugin_load(engine, input, err);
+    if (IS("headlessUpdateCheck")) return cg_flow_headless_update_check(engine, input, err);
     if (IS("pluginMethod")) {
         const char *name = req_str(input, "name", err);
         if (!name) return NULL;

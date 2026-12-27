@@ -130,6 +130,10 @@ impl Engine {
             "allowHttpsToHttpRedirect".into(),
             json!(super::object_bool(&object, "allowHttpsToHttpRedirect", false)),
         );
+        runtime.insert("httpsOnly".into(), json!(config.https_only));
+        runtime.insert("builtinMinimum".into(), json!(config.builtin_minimum));
+        runtime.insert("http3".into(), json!(config.http3));
+        runtime.insert("encryptionCompiled".into(), json!(config.encryption_compiled));
         if !config.native_version.is_empty() && self.config().version_build.is_empty() {
             runtime.insert("versionBuild".into(), json!(config.native_version));
         }
@@ -139,7 +143,20 @@ impl Engine {
             self.host.error(error.message.clone());
             return Err(error);
         }
-        let key_id = self.config().key_id.clone();
+        // Warn (do not crash) when httpsOnly is enabled and a configured endpoint is not https.
+        let cfg = self.config();
+        for (name, endpoint) in [
+            ("updateUrl", cfg.update_url.as_str()),
+            ("statsUrl", cfg.stats_url.as_str()),
+            ("channelUrl", cfg.channel_url.as_str()),
+        ] {
+            if cfg.https_only && !endpoint.is_empty() && !policy::is_https_url(endpoint) {
+                self.host
+                    .error(format!("{} ({name})", policy::https_only_message(endpoint)));
+            }
+        }
+        let key_id = cfg.key_id.clone();
+        drop(cfg);
         if !key_id.is_empty() {
             self.host.info(format!("Public key prefix: {key_id}"));
         }
@@ -164,6 +181,17 @@ impl Engine {
         self.restore_preview_state_at_load();
         self.plugin_state().was_recently_installed_or_updated = stored_build.is_empty() || stored_build != native_build;
         self.auto_reset(&native_build, config.reset_when_update);
+        if !self.is_preview_state_active() && !self.is_using_builtin() {
+            let startup_bundle = self.current_bundle();
+            if self
+                .require_version_not_below_builtin(startup_bundle.version_name())
+                .is_err()
+            {
+                self.host
+                    .info("Stored startup bundle is below the native version. Falling back to builtin.");
+                self.reset(true);
+            }
+        }
         if native_build_changed {
             self.clear_preview_session_for_native_build_change();
         }
@@ -257,6 +285,7 @@ impl Engine {
                 engine.cleanup_delta_cache();
             }
             engine.drain_pending_deletes();
+            engine.reconcile_interrupted_downloads();
             let allowed = engine.allowed_bundle_ids_for_cleanup();
             engine.cleanup_download_directories(&allowed, &|| false);
             engine.cleanup_orphaned_temp_folders(&|| false);
@@ -452,6 +481,197 @@ impl Engine {
         }
     }
 
+    /// Whether this cycle would plan a direct update, without consuming `atInstall`.
+    fn can_plan_direct_update_without_consuming(&self) -> bool {
+        let state = self.plugin_state();
+        let config = &state.config;
+        if !config.auto_update_enabled()
+            || config.auto_update_mode == policy::AUTO_UPDATE_ONLY_DOWNLOAD
+            || state.auto_splashscreen_timed_out
+        {
+            return false;
+        }
+        match config.direct_update_mode.as_str() {
+            policy::AUTO_UPDATE_ALWAYS => true,
+            policy::AUTO_UPDATE_INSTALL => state.was_recently_installed_or_updated,
+            policy::AUTO_UPDATE_LAUNCH => !state.on_launch_direct_update_used,
+            _ => false,
+        }
+    }
+
+    // ---- incomplete download retry accounting (PR #1024) -------------------------------------
+
+    fn retry_scoped_version(&self, version: &str) -> String {
+        if self.is_preview_state_active() {
+            format!("preview:{version}")
+        } else {
+            version.to_string()
+        }
+    }
+
+    pub(crate) fn incomplete_download_retry_count(&self, version: &str) -> i64 {
+        let key = format!(
+            "{}{}",
+            keys::INCOMPLETE_RETRY_COUNT_PREFIX,
+            self.retry_scoped_version(version)
+        );
+        self.kv_text(&key).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0)
+    }
+
+    pub(crate) fn increment_incomplete_download_retry_count(&self, version: &str) -> i64 {
+        let key = format!(
+            "{}{}",
+            keys::INCOMPLETE_RETRY_COUNT_PREFIX,
+            self.retry_scoped_version(version)
+        );
+        let next = self.incomplete_download_retry_count(version) + 1;
+        self.kv_write(&key, Some(&next.to_string()));
+        next
+    }
+
+    pub(crate) fn mark_integrity_blocked_version(&self, version: &str) {
+        if version.is_empty() {
+            return;
+        }
+        let key = format!(
+            "{}{}",
+            keys::INTEGRITY_BLOCKED_VERSION_PREFIX,
+            self.retry_scoped_version(version)
+        );
+        self.kv_write_flag(&key, true);
+    }
+
+    pub(crate) fn is_integrity_blocked_version(&self, version: &str) -> bool {
+        if version.is_empty() {
+            return false;
+        }
+        let key = format!(
+            "{}{}",
+            keys::INTEGRITY_BLOCKED_VERSION_PREFIX,
+            self.retry_scoped_version(version)
+        );
+        self.kv_flag(&key).unwrap_or(false)
+    }
+
+    pub(crate) fn mark_interrupted_download_bundle(&self, bundle_id: &str) {
+        if bundle_id.is_empty() {
+            return;
+        }
+        let key = format!("{}{}", keys::INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX, bundle_id);
+        self.kv_write_flag(&key, true);
+    }
+
+    pub(crate) fn is_interrupted_download_bundle(&self, bundle_id: &str) -> bool {
+        if bundle_id.is_empty() {
+            return false;
+        }
+        let key = format!("{}{}", keys::INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX, bundle_id);
+        self.kv_flag(&key).unwrap_or(false)
+    }
+
+    pub(crate) fn clear_incomplete_download_retry_state(&self, bundle_id: &str, version: &str) {
+        if !bundle_id.is_empty() {
+            self.kv_write(
+                &format!("{}{}", keys::INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX, bundle_id),
+                None,
+            );
+            self.kv_write(&format!("{}{}", keys::INCOMPLETE_FAIL_REPORTED_PREFIX, bundle_id), None);
+        }
+        if !version.is_empty() {
+            let scoped = self.retry_scoped_version(version);
+            self.kv_write(&format!("{}{}", keys::INCOMPLETE_RETRY_COUNT_PREFIX, scoped), None);
+            self.kv_write(&format!("{}{}", keys::RECOVERED_FAILURE_PREFIX, scoped), None);
+            self.kv_write(
+                &format!("{}{}", keys::INCOMPLETE_RETRY_RESERVATION_PREFIX, scoped),
+                None,
+            );
+            self.kv_write(&format!("{}{}", keys::RETRY_CHARGE_PENDING_PREFIX, scoped), None);
+        }
+    }
+
+    pub(crate) fn should_retry_download_for_existing_bundle(
+        bundle: Option<&BundleInfo>,
+        bundle_on_disk: bool,
+        incomplete_retry_count: i64,
+        integrity_blocked: bool,
+        interrupted_download_failure: bool,
+        is_current_bundle: bool,
+        _is_queued_next: bool,
+    ) -> bool {
+        if incomplete_retry_count >= super::MAX_INCOMPLETE_DOWNLOAD_RETRIES {
+            return false;
+        }
+        let Some(bundle) = bundle else {
+            return true;
+        };
+        if integrity_blocked && !(bundle.is_error() && (!bundle_on_disk || interrupted_download_failure)) {
+            return false;
+        }
+        if bundle.is_deleted() || bundle.is_deleting() || bundle.is_downloading() {
+            return incomplete_retry_count < super::MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+        }
+        if bundle.is_error() {
+            if !bundle_on_disk {
+                return incomplete_retry_count < super::MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+            }
+            return interrupted_download_failure;
+        }
+        if bundle.status() == crate::bundle::BundleStatus::Success {
+            if is_current_bundle || bundle_on_disk {
+                return false;
+            }
+            return incomplete_retry_count < super::MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+        }
+        if bundle.status() == crate::bundle::BundleStatus::Pending {
+            if bundle_on_disk {
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn find_registry_bundle_by_version_name(&self, version: &str) -> Option<BundleInfo> {
+        let mut fallback = None;
+        for info in self.list(true) {
+            if info.version_name() != version {
+                continue;
+            }
+            if !info.is_deleted() {
+                return Some(info);
+            }
+            if fallback.is_none() {
+                fallback = Some(info);
+            }
+        }
+        fallback
+    }
+
+    fn reconcile_interrupted_downloads(&self) {
+        let pending_jobs: std::collections::HashSet<String> = self.pending_job_ids().into_iter().collect();
+        for info in self.list(true) {
+            if !info.is_downloading() {
+                continue;
+            }
+            if pending_jobs.contains(info.id()) {
+                continue;
+            }
+            let version = info.version_name().to_string();
+            if self.is_downloading(&version) {
+                continue;
+            }
+            self.host
+                .warn(format!("Reconciling interrupted download bundle: {}", info.id()));
+            self.mark_interrupted_download_bundle(info.id());
+            self.save_bundle_info(info.id(), Some(&info.with_status(crate::bundle::BundleStatus::Error)));
+            let reported_key = format!("{}{}", keys::INCOMPLETE_FAIL_REPORTED_PREFIX, info.id());
+            if !self.kv_flag(&reported_key).unwrap_or(false) {
+                self.send_stats("download_fail", Some(&version), None, None);
+                self.kv_write_flag(&reported_key, true);
+            }
+        }
+    }
+
     // ---- update cycle ------------------------------------------------------------------------
 
     /// A cycle is running and younger than the stuck timeout.
@@ -506,6 +726,14 @@ impl Engine {
         if !is_http_url(&update_url) {
             self.host.error("Error no url or wrong format");
             return "unavailable";
+        }
+        if !policy::is_url_allowed_by_https_only(&update_url, self.config().https_only) {
+            self.host.error(policy::https_only_message(&update_url));
+            return "unavailable";
+        }
+        // PR #1015: arm autoSplashscreen timeout on launch direct update without consuming `atInstall`.
+        if self.plugin_config().auto_splashscreen && self.can_plan_direct_update_without_consuming() {
+            self.show_splashscreen();
         }
         let planned = self.should_use_direct_update();
         let message_update = if self.direct_update_allowed_now(planned) {
@@ -614,13 +842,31 @@ impl Engine {
             let latest = text(&response, "version").unwrap_or_default();
             self.notify_breaking_events_if_needed(&response, &latest);
             let failed = kind == "failed";
+            if failed {
+                let error = text(&response, "error")
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| "unknown".into());
+                let status_code = response.get("statusCode").and_then(Value::as_i64).unwrap_or(0);
+                let mut metadata = Map::new();
+                metadata.insert("error".into(), json!(error));
+                if status_code > 0 {
+                    metadata.insert("status_code".into(), json!(status_code.to_string()));
+                }
+                self.send_stats(
+                    "update_check_error",
+                    Some(current.version_name()),
+                    Some(""),
+                    Some(&metadata),
+                );
+            }
             let latest_version = if latest.is_empty() {
                 current.version_name().to_string()
             } else {
                 latest
             };
             let mut end = CycleEnd::new(&message, &latest_version, &current, failed, planned);
-            end.send_stats = failed;
+            // Failed update checks report `update_check_error` above, never `download_fail`.
+            end.send_stats = false;
             self.end_update_cycle(end);
             return;
         }
@@ -639,10 +885,16 @@ impl Engine {
             return;
         }
         let url = text(&response, "url").unwrap_or_default();
-        if !is_http_url(&url) {
+        let manifest = response.get("manifest").and_then(Value::as_array).cloned();
+        if manifest.is_none() && !is_http_url(&url) {
             self.notify_breaking_events_if_needed(&response, &latest_version);
             self.host.error("Error no url or wrong format");
             let end = CycleEnd::new("Error no url or wrong format", &latest_version, &current, true, planned);
+            self.end_update_cycle(end);
+            return;
+        }
+        if let Err(error) = self.require_https_urls(&url, manifest.as_deref()) {
+            let end = CycleEnd::new(&error.message, &latest_version, &current, true, planned);
             self.end_update_cycle(end);
             return;
         }
@@ -650,6 +902,12 @@ impl Engine {
             self.host
                 .info(format!("No need to update, {} is the latest bundle.", current.id()));
             let end = CycleEnd::new("No need to update", &latest_version, &current, false, planned);
+            self.end_update_cycle(end);
+            return;
+        }
+        if let Err(error) = self.require_version_not_below_builtin(&latest_version) {
+            let mut end = CycleEnd::new(&error.message, &latest_version, &current, true, planned);
+            end.send_stats = false;
             self.end_update_cycle(end);
             return;
         }
@@ -676,15 +934,34 @@ impl Engine {
             current.version_name()
         ));
         let session_key = text(&response, "sessionKey").unwrap_or_default();
-        let existing = self.get_bundle_info_by_name(&latest_version);
+        let existing = self
+            .get_bundle_info_by_name(&latest_version)
+            .or_else(|| self.find_registry_bundle_by_version_name(&latest_version));
         let is_reusable = |bundle: &&BundleInfo| {
             bundle.is_downloaded()
                 && !bundle.is_downloading()
                 && !bundle.is_deleted()
                 && !bundle.is_deleting()
                 && !bundle.is_error()
+                && self.bundle_exists(bundle.id())
         };
-        let reusable = existing.as_ref().filter(is_reusable);
+        let reusable = existing
+            .as_ref()
+            .filter(is_reusable)
+            .filter(|_| !self.is_integrity_blocked_version(&latest_version));
+        let retry_count = self.incomplete_download_retry_count(&latest_version);
+        let integrity_blocked = self.is_integrity_blocked_version(&latest_version);
+        let is_current = existing
+            .as_ref()
+            .is_some_and(|b| b.id() == current.id() && current.status() == crate::bundle::BundleStatus::Success);
+        let is_queued_next = existing
+            .as_ref()
+            .zip(self.next_bundle())
+            .is_some_and(|(b, n)| b.id() == n.id());
+        let bundle_on_disk = existing.as_ref().is_some_and(|b| self.bundle_exists(b.id()));
+        let interrupted = existing
+            .as_ref()
+            .is_some_and(|b| self.is_interrupted_download_bundle(b.id()));
         let next = match (reusable, &existing) {
             (Some(bundle), _) if self.require_session_key_quiet(&session_key) => {
                 self.host.info(format!(
@@ -692,20 +969,41 @@ impl Engine {
                 ));
                 bundle.clone()
             }
-            (_, Some(bundle)) if bundle.is_error() => {
-                self.host
-                    .error("Latest bundle already exists, and is in error state. Aborting update.");
-                let end = CycleEnd::new(
-                    "Latest bundle already exists, and is in error state. Aborting update.",
-                    &latest_version,
-                    &current,
-                    true,
-                    planned,
-                );
+            (_, Some(bundle))
+                if !Self::should_retry_download_for_existing_bundle(
+                    Some(bundle),
+                    bundle_on_disk,
+                    retry_count,
+                    integrity_blocked,
+                    interrupted,
+                    is_current,
+                    is_queued_next,
+                ) =>
+            {
+                let message = if bundle.is_error() {
+                    "Latest bundle already exists, and is in error state. Aborting update."
+                } else {
+                    "Incomplete download retry limit reached. Aborting update."
+                };
+                self.host.error(message);
+                let end = CycleEnd::new(message, &latest_version, &current, true, planned);
+                self.end_update_cycle(end);
+                return;
+            }
+            (None, None) if retry_count >= super::MAX_INCOMPLETE_DOWNLOAD_RETRIES => {
+                let message = "Incomplete download retry limit reached. Aborting update.";
+                self.host.error(message);
+                let end = CycleEnd::new(message, &latest_version, &current, true, planned);
                 self.end_update_cycle(end);
                 return;
             }
             _ => {
+                let is_retry = existing.as_ref().is_some_and(|b| {
+                    b.is_error() || b.is_downloading() || b.is_deleted() || b.is_deleting() || !bundle_on_disk
+                });
+                if is_retry {
+                    self.increment_incomplete_download_retry_count(&latest_version);
+                }
                 self.consume_on_launch_direct_update(planned);
                 self.plugin_state().cycle_download = Some(super::CycleDownload {
                     version: latest_version.clone(),
@@ -724,10 +1022,10 @@ impl Engine {
                             self.cancel_version_download(&latest_version);
                         }
                         let existing = self.get_bundle_info_by_name(&latest_version);
-                        let finished = existing
-                            .as_ref()
-                            .filter(is_reusable)
-                            .filter(|_| self.require_session_key_quiet(&session_key));
+                        let finished = existing.as_ref().filter(is_reusable).filter(|_| {
+                            !self.is_integrity_blocked_version(&latest_version)
+                                && self.require_session_key_quiet(&session_key)
+                        });
                         if let Some(bundle) = finished {
                             self.host.info(format!(
                                 "Latest bundle {} was downloaded by its scheduled download",
@@ -750,7 +1048,7 @@ impl Engine {
                                 version: latest_version.clone(),
                                 session_key: session_key.clone(),
                                 checksum: text(&response, "checksum").unwrap_or_default(),
-                                manifest: response.get("manifest").and_then(Value::as_array).cloned(),
+                                manifest: manifest.clone(),
                                 link: text(&response, "link"),
                                 comment: text(&response, "comment"),
                                 emit_events: false,
@@ -778,12 +1076,18 @@ impl Engine {
                         let message = match error.code {
                             "session_key_required" => "Session key required when public key is present",
                             "checksum_required" => "Checksum required",
-                            "checksum_fail" => "Error checksum",
+                            "checksum_fail" | "missing_ciphertext_checksum" => "Error checksum",
+                            "encryption_not_enabled" => error.message.as_str(),
+                            "https_only" => error.message.as_str(),
+                            "version_below_native" => error.message.as_str(),
                             _ => "Error downloading file",
                         };
                         let current = self.current_bundle();
                         let mut end = CycleEnd::new(message, &latest_version, &current, true, planned);
                         end.stat_version = Some(&latest_version);
+                        if matches!(error.code, "https_only" | "version_below_native") {
+                            end.send_stats = false;
+                        }
                         self.end_update_cycle(end);
                         return;
                     }
@@ -992,8 +1296,13 @@ impl Engine {
     /// `already_running` or `unavailable` (no valid update URL, a preview session,
     /// or auto update disabled), the only statuses the TypeScript contract knows.
     pub(crate) fn trigger_update_check(&self) -> &'static str {
-        if !is_http_url(&self.config().update_url) {
+        let update_url = self.config().update_url.clone();
+        if !is_http_url(&update_url) {
             self.host.error("Error no url or wrong format");
+            return "unavailable";
+        }
+        if !policy::is_url_allowed_by_https_only(&update_url, self.config().https_only) {
+            self.host.error(policy::https_only_message(&update_url));
             return "unavailable";
         }
         if self.block_for_preview() {
@@ -1004,6 +1313,262 @@ impl Engine {
             return "unavailable";
         }
         self.background_download()
+    }
+
+    /// Headless background update check (Android `HeadlessUpdateWorker`, PR #999).
+    /// Applies every security gate (`httpsOnly`, `builtinMinimum`, `encryptionCompiled`,
+    /// `sessionKey`, `checksum`, PR #1024 retry cap) and downloads in-process.
+    pub(crate) fn headless_update_check(&self, input: &Value) -> CoreResult<Value> {
+        let config_json = input.get("config").cloned().unwrap_or(Value::Null);
+        let native = input.get("native").cloned().unwrap_or(Value::Null);
+        let apply_current = input.get("applyCurrent").and_then(Value::as_bool).unwrap_or(true);
+        let (plugin_cfg, warnings) = PluginConfig::from_json(&config_json, &native);
+        for warning in warnings {
+            self.host.error(warning);
+        }
+        {
+            let mut state = self.plugin_state();
+            state.config = plugin_cfg.clone();
+        }
+        let object = config_json.as_object().cloned().unwrap_or_default();
+        let persisted = |key: &str| {
+            if plugin_cfg.persist_modify_url {
+                self.kv_text(key)
+            } else {
+                None
+            }
+        };
+        let mut runtime = Map::new();
+        if let Some(app_id) = text(&object, "appId").filter(|id| !id.is_empty()) {
+            runtime.insert("appId".into(), json!(app_id));
+        }
+        let update_url = persisted(keys::UPDATE_URL)
+            .or_else(|| text(&object, "updateUrl"))
+            .unwrap_or_else(|| super::DEFAULT_UPDATE_URL.into());
+        let stats_url = persisted(keys::STATS_URL)
+            .or_else(|| text(&object, "statsUrl"))
+            .unwrap_or_else(|| super::DEFAULT_STATS_URL.into());
+        let channel_url = persisted(keys::CHANNEL_URL)
+            .or_else(|| text(&object, "channelUrl"))
+            .unwrap_or_else(|| super::DEFAULT_CHANNEL_URL.into());
+        runtime.insert("updateUrl".into(), json!(update_url));
+        runtime.insert("statsUrl".into(), json!(stats_url));
+        runtime.insert("channelUrl".into(), json!(channel_url));
+        runtime.insert(
+            "publicKey".into(),
+            json!(text(&object, "publicKey").unwrap_or_default()),
+        );
+        runtime.insert("httpsOnly".into(), json!(plugin_cfg.https_only));
+        runtime.insert("builtinMinimum".into(), json!(plugin_cfg.builtin_minimum));
+        runtime.insert("http3".into(), json!(plugin_cfg.http3));
+        runtime.insert("encryptionCompiled".into(), json!(plugin_cfg.encryption_compiled));
+        runtime.insert(
+            "allowHttpsToHttpRedirect".into(),
+            json!(super::object_bool(&object, "allowHttpsToHttpRedirect", false)),
+        );
+        let response_timeout = super::object_i64(&object, "responseTimeout", 20);
+        runtime.insert(
+            "timeoutMs".into(),
+            json!(if response_timeout > 0 {
+                (response_timeout as u64).saturating_mul(1000)
+            } else {
+                20_000
+            }),
+        );
+        if !plugin_cfg.native_version.is_empty() && self.config().version_build.is_empty() {
+            runtime.insert("versionBuild".into(), json!(plugin_cfg.native_version));
+        }
+        if let Some(ch) = self.kv_text(keys::DEFAULT_CHANNEL).filter(|c| !c.is_empty()) {
+            runtime.insert("defaultChannel".into(), json!(ch));
+        } else if !plugin_cfg.default_channel.is_empty() {
+            runtime.insert("defaultChannel".into(), json!(plugin_cfg.default_channel));
+        }
+        if plugin_cfg.persist_custom_id {
+            if let Some(custom_id) = self.kv_text(keys::CUSTOM_ID).filter(|c| !c.is_empty()) {
+                runtime.insert("customId".into(), json!(custom_id));
+            }
+        }
+        self.configure(&Value::Object(runtime))?;
+        self.restore_pending_stats();
+
+        if plugin_cfg.server_url_configured || !plugin_cfg.auto_update_enabled() {
+            return Ok(json!({ "status": "skipped", "reason": "auto_update_disabled" }));
+        }
+        if self.kv_flag(keys::PREVIEW_SESSION).unwrap_or(false) && plugin_cfg.allow_preview {
+            return Ok(json!({ "status": "skipped", "reason": "preview_session" }));
+        }
+        if !is_http_url(&update_url) {
+            return Ok(json!({ "status": "skipped", "reason": "invalid_update_url" }));
+        }
+        if !policy::is_url_allowed_by_https_only(&update_url, self.config().https_only) {
+            let msg = policy::https_only_message(&update_url);
+            self.host.error(&msg);
+            return Ok(json!({ "status": "failed", "error": "https_only", "message": msg }));
+        }
+
+        let response = self.get_latest(Some(&update_url), None, None);
+        if response.contains_key("error") || response.contains_key("kind") {
+            let kind = policy::normalized_update_response_kind(response.get("kind").and_then(Value::as_str));
+            if kind == "failed" {
+                let error = text(&response, "error")
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| "unknown".into());
+                let status_code = response.get("statusCode").and_then(Value::as_i64).unwrap_or(0);
+                let mut metadata = Map::new();
+                metadata.insert("error".into(), json!(error));
+                if status_code > 0 {
+                    metadata.insert("status_code".into(), json!(status_code.to_string()));
+                }
+                self.send_stats(
+                    "update_check_error",
+                    Some(self.current_bundle().version_name()),
+                    Some(""),
+                    Some(&metadata),
+                );
+                self.flush_stats();
+                return Ok(json!({ "status": "failed", "error": error }));
+            }
+            return Ok(json!({ "status": "up_to_date" }));
+        }
+
+        let current = self.current_bundle();
+        let latest_version = text(&response, "version").unwrap_or_default();
+        if latest_version.is_empty() || latest_version == current.version_name() {
+            return Ok(json!({ "status": "up_to_date" }));
+        }
+        if latest_version == ID_BUILTIN {
+            if apply_current && plugin_cfg.should_set_next_bundle() {
+                self.reset(false);
+            } else if plugin_cfg.should_set_next_bundle() {
+                self.set_next_bundle(Some(ID_BUILTIN));
+            }
+            return Ok(json!({ "status": "updated", "version": ID_BUILTIN }));
+        }
+        let url = text(&response, "url").unwrap_or_default();
+        let manifest = response.get("manifest").and_then(Value::as_array).cloned();
+        if manifest.is_none() && !is_http_url(&url) {
+            return Ok(json!({ "status": "failed", "error": "invalid_url" }));
+        }
+        if let Err(error) = self.require_https_urls(&url, manifest.as_deref()) {
+            return Ok(json!({ "status": "failed", "error": error.code, "message": error.message }));
+        }
+        if let Err(error) = self.require_version_not_below_builtin(&latest_version) {
+            self.flush_stats();
+            return Ok(json!({ "status": "failed", "error": error.code, "message": error.message }));
+        }
+        let session_key = text(&response, "sessionKey").unwrap_or_default();
+        let checksum = text(&response, "checksum").unwrap_or_default();
+        if let Err(error) = self.require_encryption_compiled() {
+            return Ok(json!({ "status": "failed", "error": error.code, "message": error.message }));
+        }
+        if let Err(error) = self.require_session_key(&session_key, &latest_version) {
+            self.flush_stats();
+            return Ok(json!({ "status": "failed", "error": error.code, "message": error.message }));
+        }
+        if manifest.is_none() {
+            if let Err(error) = self.require_checksum(&checksum, &latest_version) {
+                self.flush_stats();
+                return Ok(json!({ "status": "failed", "error": error.code, "message": error.message }));
+            }
+        }
+
+        let existing = self
+            .get_bundle_info_by_name(&latest_version)
+            .or_else(|| self.find_registry_bundle_by_version_name(&latest_version));
+        let is_reusable = existing.as_ref().is_some_and(|b| {
+            b.is_downloaded()
+                && !b.is_downloading()
+                && !b.is_deleted()
+                && !b.is_deleting()
+                && !b.is_error()
+                && self.bundle_exists(b.id())
+                && !self.is_integrity_blocked_version(&latest_version)
+        });
+        let next = if is_reusable {
+            existing.unwrap()
+        } else {
+            let retry_count = self.incomplete_download_retry_count(&latest_version);
+            let integrity_blocked = self.is_integrity_blocked_version(&latest_version);
+            let bundle_on_disk = existing.as_ref().is_some_and(|b| self.bundle_exists(b.id()));
+            let interrupted = existing
+                .as_ref()
+                .is_some_and(|b| self.is_interrupted_download_bundle(b.id()));
+            let is_current = existing
+                .as_ref()
+                .is_some_and(|b| b.id() == current.id() && current.status() == crate::bundle::BundleStatus::Success);
+            let is_queued_next = existing
+                .as_ref()
+                .zip(self.next_bundle())
+                .is_some_and(|(b, n)| b.id() == n.id());
+            if !Self::should_retry_download_for_existing_bundle(
+                existing.as_ref(),
+                bundle_on_disk,
+                retry_count,
+                integrity_blocked,
+                interrupted,
+                is_current,
+                is_queued_next,
+            ) {
+                return Ok(json!({
+                    "status": "failed",
+                    "error": "retry_limit_reached",
+                    "message": "Incomplete download retry limit reached or bundle is blocked"
+                }));
+            }
+            if existing.is_some() {
+                self.increment_incomplete_download_retry_count(&latest_version);
+                if let Some(bundle) = &existing {
+                    if self.next_bundle().is_some_and(|next| next.id() == bundle.id()) {
+                        self.set_next_bundle(None);
+                    }
+                    self.delete_bundle(bundle.id(), true, true);
+                }
+            }
+            let request = DownloadRequest {
+                url,
+                version: latest_version.clone(),
+                session_key,
+                checksum,
+                manifest,
+                link: text(&response, "link"),
+                comment: text(&response, "comment"),
+                emit_events: false,
+                in_process: true,
+                ..Default::default()
+            };
+            let result = if request.manifest.is_some() {
+                self.download_manifest(&request)
+            } else {
+                self.download_zip(&request)
+            };
+            match result {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    self.send_stats("download_fail", Some(&latest_version), None, None);
+                    self.flush_stats();
+                    return Ok(json!({
+                        "status": "failed",
+                        "error": error.code,
+                        "message": error.message
+                    }));
+                }
+            }
+        };
+
+        if plugin_cfg.should_set_next_bundle() {
+            if apply_current {
+                self.set_bundle(next.id());
+            } else {
+                self.set_next_bundle(Some(next.id()));
+            }
+        }
+        self.flush_stats();
+        Ok(json!({
+            "status": "updated",
+            "version": latest_version,
+            "bundleId": next.id(),
+            "applied": apply_current && plugin_cfg.should_set_next_bundle(),
+        }))
     }
 
     /// Periodic update check (`periodCheckDelay`), started once at load.
@@ -1050,7 +1615,7 @@ impl Engine {
         }
     }
 
-    /// `breakingAvailable` + `majorAvailable` for major / store-required updates.
+    /// `breakingAvailable` for major / store-required updates (`majorAvailable` removed in v9).
     pub(crate) fn notify_breaking_events_if_needed(&self, response: &Map<String, Value>, version: &str) {
         let breaking = response.get("breaking").and_then(Value::as_bool).unwrap_or(false)
             || response.get("error").and_then(Value::as_str) == Some("disable_auto_update_to_major")
@@ -1063,8 +1628,6 @@ impl Engine {
         } else {
             version.to_string()
         };
-        for event in ["breakingAvailable", "majorAvailable"] {
-            self.host.emit(event, &json!({ "version": version }));
-        }
+        self.host.emit("breakingAvailable", &json!({ "version": version }));
     }
 }

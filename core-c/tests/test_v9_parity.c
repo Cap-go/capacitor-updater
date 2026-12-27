@@ -422,6 +422,70 @@ static int32_t mh_verify_cert(void *ctx, const char *server_name, const uint8_t 
     return verdict;
 }
 
+static int32_t mh_http_request(void *ctx, const CapgoHttpRequest *req, const CapgoHttpSink *sink,
+                               char **result_json) {
+    mock_host *h = ctx;
+    pthread_mutex_lock(&h->lock);
+    h->http_hook_calls++;
+    int mode = h->http_hook_mode;
+    if (mode == 0) {
+        pthread_mutex_unlock(&h->lock);
+        return CAPGO_HTTP_UNAVAILABLE;
+    }
+    if (mode == 2) {
+        pthread_mutex_unlock(&h->lock);
+        return CAPGO_HTTP_UNAVAILABLE;
+    }
+    if (mode == 3) {
+        pthread_mutex_unlock(&h->lock);
+        if (sink->on_head &&
+            sink->on_head(sink->handle, 302, "[[\"Location\",\"http://insecure.example/x.zip\"]]") != 0) {
+            *result_json = cg_strdup("{\"error\":\"cancelled\",\"message\":\"redirect\"}");
+            return CAPGO_HTTP_FAILED;
+        }
+        *result_json = cg_strdup("{\"protocol\":\"h3\"}");
+        return CAPGO_HTTP_COMPLETED;
+    }
+    if (mode == 1) {
+        size_t len = h->http_hook_body_len;
+        uint8_t *copy = len ? cg_malloc(len) : NULL;
+        if (len) memcpy(copy, h->http_hook_body, len);
+        pthread_mutex_unlock(&h->lock);
+        char *hdrs = cg_fmt("[[\"Content-Length\",\"%zu\"]]", len);
+        int rc = sink->on_head ? sink->on_head(sink->handle, 200, hdrs) : 1;
+        free(hdrs);
+        if (rc != 0) {
+            free(copy);
+            *result_json = cg_strdup("{\"error\":\"cancelled\",\"message\":\"cancelled\"}");
+            return CAPGO_HTTP_FAILED;
+        }
+        if (req->body_path && *req->body_path) {
+            bool wrote = write_all_file(req->body_path, copy, len);
+            free(copy);
+            if (!wrote) {
+                *result_json = cg_strdup("{\"error\":\"io\",\"message\":\"write failed\"}");
+                return CAPGO_HTTP_FAILED;
+            }
+            if (sink->on_progress && sink->on_progress(sink->handle, (uint64_t)len) != 0) {
+                *result_json = cg_strdup("{\"error\":\"cancelled\",\"message\":\"cancelled\"}");
+                return CAPGO_HTTP_FAILED;
+            }
+        } else {
+            if (len && sink->on_data && sink->on_data(sink->handle, copy, len) != 0) {
+                free(copy);
+                *result_json = cg_strdup("{\"error\":\"cancelled\",\"message\":\"cancelled\"}");
+                return CAPGO_HTTP_FAILED;
+            }
+            free(copy);
+        }
+        *result_json = cg_strdup("{\"protocol\":\"h3\"}");
+        return CAPGO_HTTP_COMPLETED;
+    }
+    pthread_mutex_unlock(&h->lock);
+    *result_json = cg_strdup("{\"error\":\"network\",\"message\":\"simulated failure\"}");
+    return CAPGO_HTTP_FAILED;
+}
+
 static CapgoHostCallbacks mh_callbacks(mock_host *h) {
     return (CapgoHostCallbacks){
         .context = h,
@@ -434,6 +498,7 @@ static CapgoHostCallbacks mh_callbacks(mock_host *h) {
         .hook = mh_hook,
         .release = mh_release,
         .verify_server_certificate = mh_verify_cert,
+        .http_request = mh_http_request,
     };
 }
 
@@ -1008,7 +1073,7 @@ static bool test_3_https_only(void) {
                           "native", cj_objv("versionBuild", cj_str("1.0.0"), NULL), NULL);
     cj_free(engine_call(eng, "pluginLoad", load_in));
     cj_free(load_in);
-    CHECK(has_log_substring(h, "httpsOnly is enabled and updateUrl http://insecure.example/updates is not https"),
+    CHECK(has_log_substring(h, "httpsOnly is enabled and http://insecure.example/updates is not https (updateUrl)"),
           "non-https config updateUrl logged error at load");
 
     const char *methods[3] = {"setUpdateUrl", "setStatsUrl", "setChannelUrl"};
@@ -1096,18 +1161,14 @@ static bool test_4_updater_event_and_update_check_error(void) {
           "update_check_error emitted with metadata.status_code=502");
     CHECK(count_stat_action_eng(eng, h, "download_fail") == 0, "no download_fail emitted for failed update check");
 
-    /* Verify every emitted event is updaterEvent (no majorAvailable) and inner data lacks __retainUntilConsumed */
+    /* Verify raw events match Rust core (no majorAvailable; host bridges wrap updaterEvent). */
     pthread_mutex_lock(&h->lock);
     for (size_t i = 0; i < cj_len(h->events); i++) {
         const cj *ev = cj_at(h->events, i);
         const char *name = cj_get_str(ev, "event");
-        CHECK(name && strcmp(name, "updaterEvent") == 0, "all events wrapped as updaterEvent (got %s)",
+        CHECK(name && strcmp(name, "majorAvailable") != 0, "majorAvailable never emitted");
+        CHECK(name && strcmp(name, "updaterEvent") != 0, "core emits raw events, not updaterEvent wrapper (got %s)",
               name ? name : "null");
-        const cj *payload = cj_get(ev, "payload");
-        const char *type = cj_get_str(payload, "type");
-        CHECK(type && strcmp(type, "majorAvailable") != 0, "majorAvailable never emitted");
-        const cj *data = cj_get(payload, "data");
-        CHECK(!cj_has(data, "__retainUntilConsumed"), "inner data has no __retainUntilConsumed");
     }
     pthread_mutex_unlock(&h->lock);
     free(u);
@@ -1309,9 +1370,8 @@ static bool test_8_interrupted_retry_and_9_progress_stats(void) {
     int progress_events = 0;
     pthread_mutex_lock(&h->lock);
     for (size_t i = 0; i < cj_len(h->events); i++) {
-        const cj *p = cj_get(cj_at(h->events, i), "payload");
-        const char *type = cj_get_str(p, "type");
-        if (type && strcmp(type, "download") == 0) progress_events++;
+        const char *ev_name = cj_get_str(cj_at(h->events, i), "event");
+        if (ev_name && strcmp(ev_name, "download") == 0) progress_events++;
     }
     pthread_mutex_unlock(&h->lock);
     CHECK(progress_events > 8, "1%% ZIP progress emitted granular events (got %d)", progress_events);

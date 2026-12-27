@@ -355,7 +355,8 @@ cj *cg_methods_run_plugin_method(cg_engine *engine, const char *name, const cj *
     if (IS("notifyAppReady")) {
         int64_t generation;
         bool reported = cj_as_i64(cj_get(args, "loadGeneration"), &generation);
-        return cg_ready_notify_app_ready(engine, reported ? &generation : NULL);
+        bool host_validated = cj_get_bool(args, "hostValidated", false);
+        return cg_ready_notify_app_ready(engine, reported ? &generation : NULL, host_validated);
     }
     if (IS("setUpdateUrl")) return set_url(engine, args, "setUpdateUrl", CG_KEY_UPDATE_URL, "updateUrl", rejection);
     if (IS("setStatsUrl")) return set_url(engine, args, "setStatsUrl", CG_KEY_STATS_URL, "statsUrl", rejection);

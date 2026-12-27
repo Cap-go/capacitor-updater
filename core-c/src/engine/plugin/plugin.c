@@ -15,6 +15,7 @@
 
 #include "engine/engine.h"
 #include "engine/plugin/flow.h"
+#include "engine/plugin/ready.h"
 #include "engine/plugin/methods.h"
 #include "policy.h"
 #include "text.h"
@@ -61,7 +62,13 @@ void cg_plugin_config_from_json(const cj *config, const cj *native, cg_strs *war
     if (!cj_is_obj(native)) native = &empty;
     memset(out, 0, sizeof *out);
 
-    /* autoUpdate: boolean (legacy, combined with directUpdate) or a mode string. */
+    /* v9.0.0 removed `directUpdate`; warn when present and ignore it. */
+    if (cj_has(object, "directUpdate") && warnings) {
+        cg_strs_push(warnings,
+                     cg_strdup("The directUpdate config option was removed in 9.0.0 and is ignored. Use autoUpdate: "
+                               "\"atInstall\", \"onLaunch\" or \"always\" instead."));
+    }
+    /* autoUpdate: boolean or a mode string. */
     const cj *auto_update = cj_get(object, "autoUpdate");
     const char *configured = NULL;
     bool flag;
@@ -78,31 +85,7 @@ void cg_plugin_config_from_json(const cj *config, const cj *native, cg_strs *war
         out->auto_update_mode = cg_strdup(mode);
     } else {
         bool enabled = !configured || strcmp(configured, "true") == 0;
-        if (enabled) {
-            const cj *direct_value = cj_get(object, "directUpdate");
-            const char *direct = CG_DIRECT_UPDATE_DISABLED;
-            const char *text = cj_as_str(direct_value);
-            if (text) {
-                if (strcmp(text, "true") == 0) {
-                    direct = CG_AUTO_UPDATE_ALWAYS;
-                } else if (strcmp(text, "false") == 0 || strcmp(text, "atInstall") == 0 ||
-                           strcmp(text, "onLaunch") == 0 || strcmp(text, "always") == 0) {
-                    direct = text;
-                } else {
-                    if (warnings)
-                        cg_strs_push(warnings,
-                                     cg_fmt("Invalid directUpdate value: \"%s\". Supported values are: false, true, "
-                                            "\"always\", \"atInstall\", \"onLaunch\". Defaulting to \"false\".",
-                                            text));
-                    direct = CG_DIRECT_UPDATE_DISABLED;
-                }
-            } else if (cj_as_bool(direct_value, &flag) && flag) {
-                direct = CG_AUTO_UPDATE_ALWAYS;
-            }
-            out->auto_update_mode = cg_strdup(cg_policy_auto_update_mode_for_legacy_direct_update_mode(direct));
-        } else {
-            out->auto_update_mode = cg_strdup(CG_AUTO_UPDATE_OFF);
-        }
+        out->auto_update_mode = cg_strdup(enabled ? CG_AUTO_UPDATE_BACKGROUND : CG_AUTO_UPDATE_OFF);
     }
     out->direct_update_mode = cg_strdup(cg_policy_direct_update_mode_for_auto_update_mode(out->auto_update_mode));
 
@@ -123,7 +106,9 @@ void cg_plugin_config_from_json(const cj *config, const cj *native, cg_strs *war
     out->https_only = cg_plugin_object_bool(object, "httpsOnly", true);
     /* PR #1065: default builtinMinimum off in allowPreview container apps unless explicitly set. */
     out->builtin_minimum = cg_plugin_object_bool(object, "builtinMinimum", !out->allow_preview);
-    out->http3 = cg_plugin_object_bool(object, "http3", true);
+    out->http3 = cj_has(object, "http3") ? cg_plugin_object_bool(object, "http3", true)
+                                         : cg_plugin_object_bool(object, "systemHttp", true);
+    out->encryption_compiled = cg_plugin_object_bool(object, "encryptionCompiled", true);
     out->persist_custom_id = cg_plugin_object_bool(object, "persistCustomId", true);
     out->persist_modify_url = cg_plugin_object_bool(object, "persistModifyUrl", false);
     out->allow_set_default_channel = cg_plugin_object_bool(object, "allowSetDefaultChannel", true);
@@ -147,7 +132,7 @@ void cg_plugin_config_from_json(const cj *config, const cj *native, cg_strs *war
     uint64_t min_timeout;
     out->pending_bundle_min_timeout_ms = cj_as_u64(cj_get(native, "pendingBundleMinAppReadyTimeoutMs"), &min_timeout)
                                              ? min_timeout
-                                             : CG_PENDING_BUNDLE_MIN_APP_READY_TIMEOUT_MS;
+                                             : 0;
     out->track_unclean_exits = cj_get_bool(native, "trackUncleanExits", false);
 }
 
@@ -246,6 +231,7 @@ static void state_clear(cg_plugin_state *state) {
         free(state->last_notified_stat_percent.items[i].id);
     free(state->last_notified_stat_percent.items);
     free(state->cycle_download.version);
+    free(state->rolling_back_bundle_id);
     memset(state, 0, sizeof *state);
 }
 
@@ -531,6 +517,8 @@ void cg_plugin_wait_for_cleanup_for_tests(cg_engine *engine) {
 }
 
 void cg_plugin_plugin_terminate_for_tests(cg_engine *engine) { cg_flow_app_terminated(engine); }
+
+void cg_plugin_plugin_check_revert_for_tests(cg_engine *engine) { cg_ready_check_revert(engine); }
 
 /* ---------------------------------------------------------------- lifecycle queue */
 

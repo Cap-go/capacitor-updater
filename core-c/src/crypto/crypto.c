@@ -113,7 +113,7 @@ cg_ciphertext_verdict cg_crypto_verify_ciphertext_digest(const char *actual_sha2
 cg_ciphertext_verdict cg_crypto_verify_ciphertext_file(const char *path, const char *expected_sha256_hex,
                                                        cg_error *err) {
     if (!cg_crypto_is_sha256_hex(expected_sha256_hex)) {
-        cg_err_set(err, "invalid_checksum",
+        cg_err_set(err, "missing_ciphertext_checksum",
                    "Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo "
                    "CLI.");
         return CG_CIPHERTEXT_MISSING;
@@ -143,8 +143,7 @@ bool cg_crypto_decrypt_bundle_checksum(const char *checksum, const char *public_
     uint8_t *encrypted = cg_text_is_hex(checksum) ? cg_text_hex_decode(checksum, &len) : NULL;
     if (!encrypted || len == 0) {
         free(encrypted);
-        return cg_err_set(err, "invalid_checksum",
-                          "Cannot decode checksum as hex. Re-upload the bundle with a current Capgo CLI.");
+        return cg_err_set(err, "invalid_checksum", "Cannot decode checksum as hex");
     }
     if (len != 256) {
         free(encrypted);
@@ -161,8 +160,8 @@ bool cg_crypto_decrypt_bundle_checksum(const char *checksum, const char *public_
         if (decrypted) {
             if (decrypted_len != 64) {
                 cg_err_set(err, "invalid_checksum",
-                           "Signed checksum has no ciphertext digest. Re-upload the bundle with a Capgo CLI that "
-                           "supports updater 9.");
+                           "Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current "
+                           "Capgo CLI.");
             } else {
                 out->plain = cg_text_hex_encode(decrypted, 32);
                 out->ciphertext = cg_text_hex_encode(decrypted + 32, 32);

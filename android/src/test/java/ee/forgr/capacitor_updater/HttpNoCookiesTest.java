@@ -240,6 +240,8 @@ public class HttpNoCookiesTest {
                 new java.io.File(root, "versions").getAbsolutePath(),
                 "statsUrl",
                 "",
+                "httpsOnly",
+                false,
                 "channelUrl",
                 base + "/channel_self"
             ),

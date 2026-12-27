@@ -1,10 +1,10 @@
 import Capacitor
 import Foundation
 import os.log
-import WebKit
 
 public class Logger {
     static let maxWebViewLogPayloadChars = 4096
+    static let maxBufferedJSLogs = 200
 
     public enum LogLevel: Int {
         case silent = 0
@@ -69,6 +69,8 @@ public class Logger {
         }
     }
 
+    private let stateLock = NSLock()
+
     private var _labels: [LogLevel: String] = [
         LogLevel.silent: "",
         LogLevel.error: "🔴",
@@ -79,9 +81,13 @@ public class Logger {
 
     public var labels: [String: String] {
         get {
+            stateLock.lock()
+            let snapshot = _labels
+            stateLock.unlock()
+
             var result: [String: String] = [:]
 
-            for (level, label) in _labels {
+            for (level, label) in snapshot {
                 result[String(describing: level)] = label
             }
 
@@ -89,15 +95,30 @@ public class Logger {
         }
 
         set {
+            stateLock.lock()
             for (level, label) in newValue {
                 if let logLevel = LogLevel[level] {
                     _labels[logLevel] = label
                 }
             }
+            stateLock.unlock()
         }
     }
 
-    public var level = LogLevel.info
+    private var storedLevel = LogLevel.info
+
+    public var level: LogLevel {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return storedLevel
+        }
+        set {
+            stateLock.lock()
+            storedLevel = newValue
+            stateLock.unlock()
+        }
+    }
 
     public var levelName: String {
         get {
@@ -114,22 +135,67 @@ public class Logger {
 
     public var tag: String {
         get {
-            _tag
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _tag
         }
         set {
             if !newValue.isEmpty {
+                stateLock.lock()
                 _tag = newValue
+                stateLock.unlock()
             }
         }
     }
 
     private let kDefaultTimerLabel = "default"
     private var timers: [String: Date] = [:]
-    public var useSyslog = false
-    public var webView: WKWebView?
+    private var storedUseSyslog = false
+    public var useSyslog: Bool {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return storedUseSyslog
+        }
+        set {
+            stateLock.lock()
+            storedUseSyslog = newValue
+            stateLock.unlock()
+        }
+    }
+    private var storedJSLogHandler: ((_ level: String, _ message: String) -> Void)?
+    private var jsLogListenerReady = true
+    private var pendingJSLogs: [(level: String, message: String)] = []
 
-    public func setWebView(webView: WKWebView) {
-        self.webView = webView
+    public func setJSLogHandler(_ handler: ((_ level: String, _ message: String) -> Void)?) {
+        stateLock.lock()
+        storedJSLogHandler = handler
+        if handler == nil {
+            pendingJSLogs.removeAll()
+        }
+        stateLock.unlock()
+    }
+
+    public func setJSLogListenerReady(_ ready: Bool) {
+        stateLock.lock()
+        jsLogListenerReady = ready
+        stateLock.unlock()
+    }
+
+    public func flushBufferedJSLogsAndMarkReady() {
+        stateLock.lock()
+        jsLogListenerReady = true
+        let handler = storedJSLogHandler
+        let drained = pendingJSLogs
+        pendingJSLogs.removeAll()
+        stateLock.unlock()
+
+        guard let handler else {
+            return
+        }
+        for entry in drained {
+            handler(entry.level, entry.message)
+        }
     }
 
     public init(
@@ -198,17 +264,108 @@ public class Logger {
     }
 
     public func log(atLevel level: LogLevel, message: String) {
-        // This will never fail, but we have to keep swift happy
-        if let label = _labels[level] {
-            log(atLevel: level, label: label, tag: tag, message: message)
-            if let webView = self.webView, let script = buildWebViewConsoleScript(level: level, label: label, tag: tag, message: message) {
-                DispatchQueue.main.async {
-                    webView.evaluateJavaScript(script, completionHandler: nil)
+        stateLock.lock()
+        let allowed = storedLevel.rawValue >= level.rawValue
+        let label = _labels[level]
+        let currentTag = _tag
+        let currentUseSyslog = storedUseSyslog
+        let hasJSLogHandler = storedJSLogHandler != nil
+        stateLock.unlock()
+
+        guard allowed, let label else {
+            return
+        }
+
+        print(atLevel: level, label: label, tag: currentTag, message: message, useSyslog: currentUseSyslog)
+        guard hasJSLogHandler,
+              let entry = buildWebViewLogEntry(level: level, label: label, tag: currentTag, message: message) else {
+            return
+        }
+        var handlerToInvoke: ((_ level: String, _ message: String) -> Void)?
+        stateLock.lock()
+        if let handler = storedJSLogHandler {
+            if jsLogListenerReady {
+                handlerToInvoke = handler
+            } else {
+                pendingJSLogs.append((level: entry.level, message: entry.message))
+                if pendingJSLogs.count > Self.maxBufferedJSLogs {
+                    pendingJSLogs.removeFirst(pendingJSLogs.count - Self.maxBufferedJSLogs)
                 }
             }
         }
+        stateLock.unlock()
+        handlerToInvoke?(entry.level, entry.message)
     }
 
+    public func log(atLevel level: LogLevel, label: String?, tag: String, message: String) {
+        stateLock.lock()
+        let allowed = storedLevel.rawValue >= level.rawValue
+        let resolvedLabel = label ?? _labels[level]
+        let currentUseSyslog = storedUseSyslog
+        stateLock.unlock()
+
+        guard allowed, let resolvedLabel else {
+            return
+        }
+        print(atLevel: level, label: resolvedLabel, tag: tag, message: message, useSyslog: currentUseSyslog)
+    }
+
+    private func canLog(atLevel level: LogLevel) -> Bool {
+        self.level.rawValue >= level.rawValue
+    }
+
+    private func print(atLevel level: LogLevel, label: String, tag: String, message: String, useSyslog: Bool) {
+        var msg = message
+
+        if !label.isEmpty {
+            // If the label is ASCII, put it after the tag, otherwise before.
+            if label[label.startIndex].isASCII {
+                msg = "[\(tag)] \(label): \(message)"
+            } else {
+                msg = "\(label) [\(tag)]: \(message)"
+            }
+        } else {
+            msg = "[\(tag)]: \(message)"
+        }
+
+        if useSyslog {
+            os_log("%{public}@", type: level.asOSLogType(), msg)
+        } else {
+            Swift.print(msg)
+        }
+    }
+
+    public func time(_ label: String?) {
+        let key = label ?? ""
+        stateLock.lock()
+        timers[key] = Date()
+        stateLock.unlock()
+    }
+
+    public func timeLog(_ label: String?) {
+        let key = label ?? ""
+        stateLock.lock()
+        let timer = timers[key]
+        stateLock.unlock()
+
+        if let timer {
+            info(formatTimeInterval(timer.timeIntervalSinceNow))
+        } else {
+            warn("timer \(label ?? kDefaultTimerLabel) does not exist")
+        }
+    }
+
+    public func timeEnd(_ label: String?) {
+        timeLog(label)
+        let key = label ?? ""
+        stateLock.lock()
+        timers.removeValue(forKey: key)
+        timers.removeValue(forKey: label ?? kDefaultTimerLabel)
+        stateLock.unlock()
+    }
+}
+
+extension Logger {
     func consoleMethodName(for level: LogLevel) -> String? {
         switch level {
         case .error:
@@ -270,89 +427,33 @@ public class Logger {
         return String(decoding: payloadBytes[0..<end], as: UTF8.self) + suffix
     }
 
-    func buildWebViewConsoleScript(level: LogLevel, label: String, tag: String, message: String) -> String? {
+    func buildWebViewLogEntry(level: LogLevel, label: String, tag: String, message: String) -> (level: String, message: String)? {
         guard let consoleMethod = consoleMethodName(for: level) else {
             return nil
         }
 
         let payload = capWebViewLogPayload("\(label) \(tag) : \(message)")
-        return "console.\(consoleMethod)(\(toJSStringLiteral(payload)))"
+        return (level: consoleMethod, message: payload)
     }
 
-    func toJSStringLiteral(_ value: String) -> String {
-        // Prefer JSON encoding to produce a valid JS string literal
-        if let data = try? JSONEncoder().encode(value),
-           let encoded = String(data: data, encoding: .utf8) {
-            return encoded
+    static func encodeJSLogEventJSON(level: String, message: String) -> String? {
+        let object: [String: Any] = [
+            "detail": [
+                "level": level,
+                "message": message
+            ]
+        ]
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
         }
-
-        // Fallback manual escaping (unlikely to be used)
-        var escaped = value
-        escaped = escaped.replacingOccurrences(of: "\\", with: "\\\\")
-        escaped = escaped.replacingOccurrences(of: "\"", with: "\\\"")
-        escaped = escaped.replacingOccurrences(of: "'", with: "\\'")
-        escaped = escaped.replacingOccurrences(of: "\n", with: "\\n")
-        escaped = escaped.replacingOccurrences(of: "\r", with: "\\r")
-        escaped = escaped.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-        escaped = escaped.replacingOccurrences(of: "\u{2029}", with: "\\u2029")
-        return "\"\(escaped)\""
+        return json
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }
 
-    public func log(atLevel level: LogLevel, label: String?, tag: String, message: String) {
-        // This will never fail, but we have to keep swift happy
-        if let label = label ?? _labels[level] {
-            print(atLevel: level, label: label, tag: tag, message: message)
-            // eval
-        }
-    }
-
-    private func canLog(atLevel level: LogLevel) -> Bool {
-        self.level.rawValue >= level.rawValue
-    }
-
-    private func print(atLevel level: LogLevel, label: String, tag: String, message: String) {
-        guard canLog(atLevel: level) else {
-            return
-        }
-
-        var msg = message
-
-        if !label.isEmpty {
-            // If the label is ASCII, put it after the tag, otherwise before.
-            if label[label.startIndex].isASCII {
-                msg = "[\(tag)] \(label): \(message)"
-            } else {
-                msg = "\(label) [\(tag)]: \(message)"
-            }
-        } else {
-            msg = "[\(tag)]: \(message)"
-        }
-
-        if useSyslog {
-            os_log("%{public}@", type: level.asOSLogType(), msg)
-        } else {
-            Swift.print(msg)
-        }
-    }
-
-    public func time(_ label: String?) {
-        timers[label ?? ""] = Date()
-    }
-
-    public func timeLog(_ label: String?) {
-        if let timer = timers[label ?? ""] {
-            info(formatTimeInterval(timer.timeIntervalSinceNow))
-        } else {
-            warn("timer \(label ?? kDefaultTimerLabel) does not exist")
-        }
-    }
-
-    public func timeEnd(_ label: String?) {
-        timeLog(label)
-        timers.removeValue(forKey: label ?? kDefaultTimerLabel)
-    }
-
-    private func formatTimeInterval(_ interval: TimeInterval) -> String {
+    fileprivate func formatTimeInterval(_ interval: TimeInterval) -> String {
         let int = Int(interval)
         let millis = Int(((1 + interval.remainder(dividingBy: 1)) * 1000).rounded())
         let seconds = int % 60

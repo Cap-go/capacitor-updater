@@ -178,20 +178,33 @@ impl Engine {
             "notifyAppReady was not called, roll back current bundle: {}",
             current.id()
         ));
+        let rollback_id = current.id().to_string();
         {
             let _confirmation = self
                 .plugin
                 .confirmation
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            // notifyAppReady may have confirmed the bundle since the check above.
+            // notifyAppReady may have confirmed the bundle, or a concurrent rollback already started (PR #986).
             let latest = self.current_bundle();
-            if latest.id() != current.id() || latest.status() == BundleStatus::Success {
+            if latest.id() != current.id()
+                || latest.status() == BundleStatus::Success
+                || latest.status() == BundleStatus::Error
+            {
                 self.host.info(format!(
-                    "notifyAppReady was called meanwhile, keeping: {}",
+                    "notifyAppReady or another rollback already handled bundle: {}",
                     current.id()
                 ));
                 return;
+            }
+            {
+                let mut state = self.plugin_state();
+                if state.rolling_back_bundle_id.as_deref() == Some(rollback_id.as_str()) {
+                    self.host
+                        .info(format!("Rollback already in progress for bundle: {rollback_id}"));
+                    return;
+                }
+                state.rolling_back_bundle_id = Some(rollback_id.clone());
             }
             self.host
                 .info("Did you forget to call 'notifyAppReady()' in your Capacitor App code?");
@@ -202,6 +215,12 @@ impl Engine {
             self.set_error(current.id());
         }
         self.perform_reset(true, false, true);
+        {
+            let mut state = self.plugin_state();
+            if state.rolling_back_bundle_id.as_deref() == Some(rollback_id.as_str()) {
+                state.rolling_back_bundle_id = None;
+            }
+        }
         if self.plugin_config().auto_delete_failed && !current.is_builtin() {
             let failed_id = current.id().to_string();
             let latest = self.get_bundle_info(Some(&failed_id));
@@ -364,8 +383,12 @@ impl Engine {
     /// `set(id)` from JavaScript: switch and reload.
     pub(crate) fn set_and_reload(&self, id: &str) -> Result<BundleInfo, String> {
         self.host.info(format!("Setting active bundle {id}"));
-        let target = self.get_bundle_info(Some(id));
-        let _step = (!target.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&target), id));
+        let candidate = self.get_bundle_info(Some(id));
+        if !candidate.is_builtin() && self.bundle_exists(id) {
+            self.require_version_not_below_builtin(candidate.version_name())
+                .map_err(|error| error.message)?;
+        }
+        let _step = (!candidate.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&candidate), id));
         if !self.set_bundle(id) {
             return Err(format!("Update failed, id {id} does not exist."));
         }
@@ -390,6 +413,10 @@ impl Engine {
         if let Some(next) =
             next.filter(|next| !self.is_preview_state_active() && !next.is_error() && next.id() != current.id())
         {
+            if !next.is_builtin() {
+                self.require_version_not_below_builtin(next.version_name())
+                    .map_err(|error| error.message)?;
+            }
             let _step = (!next.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&next), next.id()));
             let previous_state = self.capture_reset_state();
             let previous_name = current.version_name().to_string();
@@ -445,6 +472,9 @@ impl Engine {
                 self.host.error("Pending bundle is not installable");
                 return false;
             }
+            if !pending.is_builtin() && self.require_version_not_below_builtin(pending.version_name()).is_err() {
+                return false;
+            }
             self.prepare_reset_state_for_transition();
             self.host
                 .info(format!("Resetting to pending bundle: {}", pending.version_name()));
@@ -455,13 +485,18 @@ impl Engine {
                 self.set_next_bundle(None);
                 return true;
             }
-            self.restore_reset_state(&previous_state);
-            self.restore_live_bundle();
+            // PR #986: do not overwrite a concurrent watchdog rollback with the pre-reload state.
+            let watchdog_handled = self.plugin_state().rolling_back_bundle_id.is_some()
+                || (!pending.is_builtin() && self.get_bundle_info(Some(pending.id())).status() == BundleStatus::Error);
+            if !watchdog_handled {
+                self.restore_reset_state(&previous_state);
+                self.restore_live_bundle();
+            }
             return false;
         }
 
         if to_last_successful && !fallback.is_builtin() {
-            if self.can_set(&fallback) {
+            if self.can_set(&fallback) && self.require_version_not_below_builtin(fallback.version_name()).is_ok() {
                 self.prepare_reset_state_for_transition();
                 self.host.info(format!("Resetting to: {}", fallback.version_name()));
                 if self.set_bundle(fallback.id()) && self.reload_app() {
@@ -496,9 +531,9 @@ impl Engine {
     }
 
     /// `notifyAppReady()`: confirms the current bundle.
-    pub(crate) fn notify_app_ready(&self, reported_generation: Option<i64>) -> Value {
+    pub(crate) fn notify_app_ready(&self, reported_generation: Option<i64>, host_validated: bool) -> Value {
         let current = self.current_bundle();
-        if !self.accepts_ready_call(reported_generation) {
+        if !host_validated && !self.accepts_ready_call(reported_generation) {
             self.host
                 .info("Ignoring notifyAppReady from a page that is no longer current");
             return json!({ "bundle": current.to_js() });
@@ -510,6 +545,7 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             engine.set_success(current.id(), self.plugin_config().auto_delete_previous);
+            engine.clear_incomplete_download_retry_state(current.id(), current.version_name());
         }
         self.report_app_launch_ready(&current);
         self.host.info(format!(

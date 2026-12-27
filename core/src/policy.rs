@@ -127,6 +127,64 @@ pub fn manifest_max_concurrent_files(processor_count: i64) -> i64 {
     processor_count.max(1).saturating_mul(8).clamp(8, 32)
 }
 
+/// True when `url` starts with an `https://` scheme (case-insensitive, trimmed).
+pub fn is_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+}
+
+/// `httpsOnly` gate for update checks, bundle downloads, redirects, and previews.
+pub fn is_url_allowed_by_https_only(url: &str, https_only: bool) -> bool {
+    !https_only || is_https_url(url)
+}
+
+pub fn https_only_message(url: &str) -> String {
+    format!("httpsOnly is enabled and {url} is not https")
+}
+
+fn strip_build_metadata(version: &str) -> &str {
+    version.split_once('+').map_or(version, |(before, _)| before)
+}
+
+fn parse_core_version_components(version: &str) -> Option<[String; 3]> {
+    // Strip build metadata, then drop all whitespace (matching iOS/Android v9: " 2.0.0" -> "2.0.0").
+    let without_build = strip_build_metadata(version);
+    let core: String = without_build.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if !core.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    // Cut prerelease before splitting so "1.2-rc.7" reads as 1.2.0, not 1.2.7.
+    let numeric = core.split_once('-').map_or(core.as_str(), |(before, _)| before);
+    let tokens: Vec<&str> = numeric.split('.').collect();
+    let mut parts = [String::from("0"), String::from("0"), String::from("0")];
+    for (slot, token) in parts.iter_mut().zip(tokens.iter().take(3)) {
+        let digits_len = token.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 {
+            let trimmed = token[..digits_len].trim_start_matches('0');
+            *slot = if trimmed.is_empty() {
+                "0".to_string()
+            } else {
+                trimmed.to_string()
+            };
+        }
+    }
+    Some(parts)
+}
+
+/// Compares major.minor.patch numerically without integer-width limits.
+/// Returns `None` when either version core is not parseable (non-numeric start).
+pub fn compare_core_version_strings(bundle_version: &str, native_version: &str) -> Option<std::cmp::Ordering> {
+    let left = parse_core_version_components(bundle_version)?;
+    let right = parse_core_version_components(native_version)?;
+    for (a, b) in left.iter().zip(right.iter()) {
+        let cmp = a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()));
+        if cmp != std::cmp::Ordering::Equal {
+            return Some(cmp);
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

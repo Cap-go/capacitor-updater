@@ -53,6 +53,7 @@ impl Engine {
 
                 // ---- plugin layer (Capacitor glue calls these)
                 "pluginLoad" => self.plugin_load(input)?,
+                "headlessUpdateCheck" => self.headless_update_check(input)?,
                 "pluginMethod" => {
                     self.plugin_method(req_str(input, "name")?, input.get("args").unwrap_or(&Value::Null))
                 }
@@ -247,7 +248,10 @@ impl Engine {
                     opt_str(input, "configDefaultChannel").unwrap_or_default(),
                     flag(input, "allowSetDefaultChannel", true),
                 )),
-                "getChannel" => Value::Object(self.get_channel(opt_str(input, "persistKey"))),
+                "getChannel" => Value::Object(self.get_channel_with_config_default(
+                    opt_str(input, "persistKey"),
+                    opt_str(input, "configDefaultChannel").unwrap_or_default(),
+                )),
                 "listChannels" => Value::Object(self.list_channels()),
                 "bundleDownloadSize" => {
                     let manifest = input

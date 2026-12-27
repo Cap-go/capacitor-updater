@@ -20,6 +20,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORPUS_DIR="$ROOT_DIR/fuzz/corpus"
+C_CORPUS_DIR="$ROOT_DIR/core-c/fuzz/corpus"
 TOOLCHAIN="${CAPGO_FUZZ_TOOLCHAIN:-nightly}"
 RUST_PROFILE="${CAPGO_FUZZ_RUST_PROFILE:-release}"
 C_BUILD_DIR="$ROOT_DIR/core-c/build-fuzz"
@@ -29,7 +30,23 @@ if [[ -d "$HOME/.cargo/bin" ]]; then
 fi
 
 targets() {
-  ls -1 "$CORPUS_DIR"
+  local core="${1:-rust}"
+  if [[ "$core" == "c" && -d "$C_CORPUS_DIR" ]]; then
+    { ls -1 "$CORPUS_DIR"; ls -1 "$C_CORPUS_DIR"; } | sort -u
+  else
+    ls -1 "$CORPUS_DIR"
+  fi
+}
+
+corpus_for() {
+  local core="$1" target="$2"
+  if [[ -d "$CORPUS_DIR/$target" ]]; then
+    echo "$CORPUS_DIR/$target"
+  elif [[ "$core" == "c" && -d "$C_CORPUS_DIR/$target" ]]; then
+    echo "$C_CORPUS_DIR/$target"
+  else
+    echo "$CORPUS_DIR/$target"
+  fi
 }
 
 fuzz_cc() {
@@ -100,13 +117,13 @@ run() {
     ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=$leaks:abort_on_error=1}" \
     UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1:halt_on_error=1}" \
     LSAN_OPTIONS="${LSAN_OPTIONS:-suppressions=$ROOT_DIR/fuzz/lsan.supp:print_suppressions=0}" \
-    "$bin" "$work" "$CORPUS_DIR/$target" \
+    "$bin" "$work" "$(corpus_for "$core" "$target")" \
     -max_total_time="$seconds" -timeout=25 -rss_limit_mb=4096 -max_len=65536 \
     -artifact_prefix="$artifacts/" -print_final_stats=1 "$@"
 }
 
 case "${1:-}" in
-  list) targets ;;
+  list) targets "${2:-rust}" ;;
   build)
     case "${2:-all}" in
       rust) build_rust ;;
@@ -137,7 +154,7 @@ case "${1:-}" in
     core="$2"
     seconds="$3"
     shift 3
-    selected="${*:-$(targets)}"
+    selected="${*:-$(targets "$core")}"
     failed=0
     for target in $selected; do
       echo "::group::$core $target"

@@ -11,9 +11,39 @@ use crate::sync::LockRecover;
 use serde_json::Value;
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::engine::plugin::hooks::{CLEARTEXT_PERMITTED, PROXY_FOR_URL, RELEASE_METHOD_LANE};
+
+/// One HTTP exchange delegated to the platform network stack (`Host::http_request`).
+pub struct HttpTransportRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body: Option<&'a [u8]>,
+    pub timeout: Duration,
+    /// `None`: body goes to `Data`. Otherwise host appends to this file and reports `Written`.
+    pub body_path: Option<&'a Path>,
+}
+
+/// Response events delivered synchronously on the thread calling `Host::http_request`.
+pub enum HttpTransportEvent<'a> {
+    Head {
+        status: u16,
+        headers: Vec<(String, String)>,
+    },
+    Data(&'a [u8]),
+    Written(u64),
+}
+
+/// Final outcome of `Host::http_request`.
+pub enum HttpTransportOutcome {
+    Unavailable,
+    Completed { protocol: Option<String> },
+    Failed { kind: String, message: String },
+}
 
 /// Payload flag of [`Host::emit_retained`] events: keep the event for listeners
 /// registered after it fired. Hosts strip it from the payload.
@@ -185,7 +215,25 @@ pub trait Host: Send + Sync + 'static {
     fn verify_server_certificate(&self, _chain: &[&[u8]], _server_name: &str) -> Option<Result<(), String>> {
         None
     }
+
+    /// Sends one request through the platform's network stack (URLSession, Android `HttpEngine`).
+    /// `sink` runs on the calling thread and returns `false` to cancel. Default: unavailable.
+    fn http_request(
+        &self,
+        _request: &HttpTransportRequest<'_>,
+        _sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+    ) -> HttpTransportOutcome {
+        HttpTransportOutcome::Unavailable
+    }
 }
+
+/// Scripted host transport for tests ([`MemoryHost::http_transport`]).
+#[cfg(any(test, feature = "test-support"))]
+pub type TestTransport = std::sync::Arc<
+    dyn Fn(&HttpTransportRequest<'_>, &mut dyn FnMut(HttpTransportEvent<'_>) -> bool) -> HttpTransportOutcome
+        + Send
+        + Sync,
+>;
 
 /// Convenience logging helpers.
 pub trait HostLog {
@@ -230,6 +278,8 @@ pub struct MemoryHost {
     /// Called with every log message, after it is recorded (lets tests act at a precise point).
     #[allow(clippy::type_complexity)]
     pub on_log: std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Scripted host HTTP transport. Unset: none unless `CAPGO_TEST_HOST_TRANSPORT=1`.
+    pub http_transport: std::sync::Mutex<Option<TestTransport>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -330,6 +380,20 @@ impl Host for MemoryHost {
         return Some(crate::net::platform_verify_for_tests(chain, server_name));
         #[cfg(not(feature = "test-support"))]
         None
+    }
+
+    fn http_request(
+        &self,
+        request: &HttpTransportRequest<'_>,
+        sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+    ) -> HttpTransportOutcome {
+        let transport = self.http_transport.lock_or_recover().clone();
+        match transport {
+            Some(transport) => transport(request, sink),
+            #[cfg(feature = "test-support")]
+            None if crate::test_transport::enabled_by_env() => crate::test_transport::send(self, request, sink),
+            None => HttpTransportOutcome::Unavailable,
+        }
     }
 
     /// Tests talk to local plain-HTTP servers: allowed unless a reply says otherwise.

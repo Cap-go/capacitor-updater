@@ -99,6 +99,7 @@ bool cg_download_request_from_json(const cj *input, cg_download_request *out, cg
     out->set_next = cj_get_bool(input, "setNext", false);
     out->direct_update = cj_get_bool(input, "directUpdate", false);
     out->emit_events = cj_get_bool(input, "emitEvents", true);
+    out->in_process = cj_get_bool(input, "inProcess", false);
     return true;
 }
 
@@ -109,7 +110,8 @@ cj *cg_download_request_to_json(const cg_download_request *request) {
                    "sessionKey", cj_str(request->session_key), "checksum", cj_str(request->checksum), "manifest",
                    request->manifest ? cj_clone(request->manifest) : cj_null(), "link", opt_str(request->link),
                    "comment", opt_str(request->comment), "setNext", cj_bool(request->set_next), "directUpdate",
-                   cj_bool(request->direct_update), "emitEvents", cj_bool(request->emit_events), NULL);
+                   cj_bool(request->direct_update), "emitEvents", cj_bool(request->emit_events), "inProcess",
+                   cj_bool(request->in_process), NULL);
 }
 
 static char *dup_opt(const char *value) { return value ? cg_strdup(value) : NULL; }
@@ -126,6 +128,7 @@ void cg_download_request_copy(cg_download_request *out, const cg_download_reques
     out->set_next = request->set_next;
     out->direct_update = request->direct_update;
     out->emit_events = request->emit_events;
+    out->in_process = request->in_process;
 }
 
 void cg_download_request_clear(cg_download_request *request) {
@@ -233,6 +236,19 @@ static void stat_version(cg_engine *engine, const char *action, const char *vers
     cg_stats_send_stats(engine, action, version, NULL, NULL);
 }
 
+bool cg_download_require_encryption_compiled(cg_engine *engine, cg_error *err) {
+    char *public_key = CG_CONFIG_DUP(engine, public_key);
+    bool refused = *public_key && !CG_CONFIG_FLAG(engine, encryption_compiled);
+    free(public_key);
+    if (refused) {
+        static const char message[] =
+            "Encryption support is not compiled in; run cap sync with publicKey configured";
+        cg_host_log(&engine->host, CG_ERROR, message);
+        return cg_err_set(err, "encryption_not_enabled", "%s", message);
+    }
+    return true;
+}
+
 bool cg_download_require_session_key(cg_engine *engine, const char *session_key, const char *version,
                                      cg_error *err) {
     char *public_key = CG_CONFIG_DUP(engine, public_key);
@@ -303,6 +319,13 @@ void cg_download_start_record(cg_engine *engine, const cg_download_request *requ
 void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, const cg_error *error,
                                bool emit_events) {
     cg_error_log(&engine->host, "Download failed: %s", cg_or_empty(error->message));
+    if (error && error->code &&
+        (strcmp(error->code, "checksum_fail") == 0 || strcmp(error->code, "missing_ciphertext_checksum") == 0 ||
+         strcmp(error->code, "checksum_required") == 0 || strcmp(error->code, "decrypt_fail") == 0 ||
+         strcmp(error->code, "session_key_required") == 0 || strcmp(error->code, "encryption_not_enabled") == 0 ||
+         strcmp(error->code, "signature_fail") == 0)) {
+        cg_store_mark_integrity_blocked_version(engine, cg_bundle_info_version_name(record));
+    }
     cg_bundle_info *failed = cg_bundle_info_with_status(record, CG_BUNDLE_ERROR);
     cg_store_save_bundle_info(engine, record->id, failed);
     cg_bundle_info_free(failed);
@@ -363,17 +386,17 @@ static bool require_https_url(cg_engine *engine, const char *url, cg_error *err)
 
 bool cg_download_download_zip(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
                               cg_error *err) {
-    if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
-    if (!cg_download_require_checksum(engine, request->checksum, request->version, err)) return false;
     if (!require_https_url(engine, request->url, err)) return false;
     if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) return false;
+    if (!cg_download_require_encryption_compiled(engine, err)) return false;
+    if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
+    if (!cg_download_require_checksum(engine, request->checksum, request->version, err)) return false;
     char *blocked = cg_host_before_download(&engine->host);
     if (blocked) return cg_err_set_own(err, "download_blocked", blocked);
     if (!clear_failed_version(engine, request->version, err)) return false;
     cg_bundle_info record;
     cg_download_start_record(engine, request, &record);
     cg_download_progress(engine, record.id, 0);
-    cg_download_progress(engine, record.id, 5);
     bool ok = cg_download_run_download(engine, request, &record, out, err);
     cg_bundle_info_clear(&record);
     return ok;
@@ -385,7 +408,7 @@ bool cg_download_run_download(cg_engine *engine, const cg_download_request *requ
     cg_scheduled scheduled;
     memset(&scheduled, 0, sizeof scheduled);
     bool ok;
-    if (cg_scheduled_schedule_download(engine, request, record, cancel, &scheduled)) {
+    if (!request->in_process && cg_scheduled_schedule_download(engine, request, record, cancel, &scheduled)) {
         ok = cg_scheduled_scheduled_result(engine, request, record, &scheduled, out, err);
     } else {
         cg_error local = CG_ERROR_INIT;
@@ -456,10 +479,12 @@ typedef struct {
     uint64_t existing;
     cg_block_writer *file;
     uint64_t written;
+    uint64_t base; /* bytes already in the file when the body started (host-written bodies) */
     bool has_expected_total;
     uint64_t expected_total;
     uint64_t offset;
     int64_t last_percent;
+    bool emitted_one_percent;
     uint16_t plan_status;
     char *content_range;
     bool has_body_len;
@@ -490,16 +515,23 @@ static bool zip_head(zip_transfer *t, const cg_net_stream_head *head, cg_net_err
         if (free_bytes < wanted) return cg_net_error_set(err, CG_NET_IO, "insufficient_disk_space");
     }
     t->written = append ? t->existing : 0;
+    t->base = t->written;
+    if (!t->emitted_one_percent) {
+        t->emitted_one_percent = true;
+        t->last_percent = 1;
+        cg_download_progress(t->engine, t->id, 1);
+    }
+    int fd = cg_fsutil_open(t->temp, O_CREAT | O_WRONLY | (append ? O_APPEND : O_TRUNC), 0666);
+    if (fd < 0) return cg_net_error_set_own(err, CG_NET_IO, cg_io_message(errno));
     if (head->body_in_file) {
-        /* Host transport already wrote the body directly to t->temp (do not truncate it). */
+        /* The file is ready (truncated or kept for append): the host writes directly. */
         if (t->file) {
             cg_block_writer_free(t->file);
             t->file = NULL;
         }
+        close(fd);
         return true;
     }
-    int fd = cg_fsutil_open(t->temp, O_CREAT | O_WRONLY | (append ? O_APPEND : O_TRUNC), 0666);
-    if (fd < 0) return cg_net_error_set_own(err, CG_NET_IO, cg_io_message(errno));
     /* A resumed body only covers the tail: no streamed result. */
     cg_stream_sink none = {.kind = CG_SINK_NONE};
     if (t->file) cg_block_writer_free(t->file);
@@ -537,7 +569,7 @@ static bool zip_handler(void *context, const cg_net_stream *event, cg_net_error 
     if (event->kind == CG_NET_STREAM_HEAD) return zip_head(t, event->head, err);
     if (event->kind == CG_NET_STREAM_WRITTEN) {
         if (cg_cancel_is_cancelled(t->cancel)) return stopped(err);
-        t->written = event->written;
+        t->written = t->base + event->written;
         zip_progress_step(t);
         return true;
     }

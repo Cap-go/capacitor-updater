@@ -149,6 +149,7 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
     cj_set(runtime, "httpsOnly", cj_bool(config.https_only));
     cj_set(runtime, "builtinMinimum", cj_bool(config.builtin_minimum));
     cj_set(runtime, "http3", cj_bool(config.http3));
+    cj_set(runtime, "encryptionCompiled", cj_bool(config.encryption_compiled));
     char *version_build = CG_CONFIG_DUP(engine, version_build);
     if (*config.native_version && !*version_build) cj_set(runtime, "versionBuild", cj_str(config.native_version));
     free(version_build);
@@ -164,8 +165,7 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
         for (size_t i = 0; i < 3; i++) {
             const char *url = cj_get_str(runtime, endpoints[i].field);
             if (url && *url && !cg_policy_is_https_url(url))
-                cg_error_log(host, "httpsOnly is enabled and %s %s is not https; requests to it will fail",
-                             endpoints[i].label, url);
+                cg_error_log(host, "httpsOnly is enabled and %s is not https (%s)", url, endpoints[i].label);
         }
     }
     cg_error configure_error = CG_ERROR_INIT;
@@ -212,6 +212,19 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
         !*stored_build || strcmp(stored_build, native_build) != 0;
     cg_plugin_unlock_state(engine);
     cg_store_auto_reset(engine, native_build, config.reset_when_update);
+    if (!cg_plugin_is_preview_state_active(engine) && !cg_store_is_using_builtin(engine)) {
+        cg_bundle_info startup_bundle;
+        current_bundle(engine, &startup_bundle);
+        cg_error startup_floor = CG_ERROR_INIT;
+        bool ok_floor =
+            cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&startup_bundle), &startup_floor);
+        cg_err_clear(&startup_floor);
+        cg_bundle_info_clear(&startup_bundle);
+        if (!ok_floor) {
+            cg_info(host, "Stored startup bundle is below the native version. Falling back to builtin.");
+            cg_store_reset(engine, true);
+        }
+    }
     if (native_build_changed) cg_preview_clear_preview_session_for_native_build_change(engine);
     const char *launch_url = cj_as_str(cj_get(native, "launchUrl"));
     if (launch_url) cg_preview_leave_preview_for_launch_url(engine, launch_url);
@@ -575,6 +588,21 @@ static void update_main(cg_engine_weak *weak, void *ctx) {
     cg_engine_release(engine);
 }
 
+static bool can_plan_direct_update_without_consuming(cg_engine *engine) {
+    cg_plugin_state *state = cg_plugin_lock_state(engine);
+    bool allowed = false;
+    if (cg_plugin_config_auto_update_enabled(&state->config) &&
+        strcmp(state->config.auto_update_mode, CG_AUTO_UPDATE_ONLY_DOWNLOAD) != 0 &&
+        !state->auto_splashscreen_timed_out) {
+        const char *mode = state->config.direct_update_mode;
+        if (strcmp(mode, CG_AUTO_UPDATE_ALWAYS) == 0) allowed = true;
+        else if (strcmp(mode, CG_AUTO_UPDATE_INSTALL) == 0) allowed = state->was_recently_installed_or_updated;
+        else if (strcmp(mode, CG_AUTO_UPDATE_LAUNCH) == 0) allowed = !state->on_launch_direct_update_used;
+    }
+    cg_plugin_unlock_state(engine);
+    return allowed;
+}
+
 const char *cg_flow_background_download(cg_engine *engine) {
     cg_lock(&engine->plugin.cycle);
     const char *status = "queued";
@@ -594,6 +622,19 @@ const char *cg_flow_background_download(cg_engine *engine) {
         status = "unavailable";
         goto done;
     }
+    if (!cg_policy_https_only_allowed(update_url, CG_CONFIG_FLAG(engine, https_only))) {
+        char *msg = cg_policy_https_only_message(update_url);
+        cg_host_log(&engine->host, CG_ERROR, msg);
+        free(msg);
+        status = "unavailable";
+        goto done;
+    }
+    /* PR #1015: arm autoSplashscreen timeout on launch direct update without consuming atInstall. */
+    cg_plugin_config splash_cfg;
+    cg_plugin_plugin_config(engine, &splash_cfg);
+    bool auto_splash = splash_cfg.auto_splashscreen;
+    cg_plugin_config_clear(&splash_cfg);
+    if (auto_splash && can_plan_direct_update_without_consuming(engine)) cg_ready_show_splashscreen(engine);
     bool planned = cg_flow_should_use_direct_update(engine);
     const char *message_update;
     if (direct_update_allowed_now(engine, planned)) message_update = "Update will occur now.";
@@ -780,15 +821,23 @@ static bool download_latest(cg_engine *engine, const cj *response, const char *u
     }
     cg_error_log(host, "Error downloading file %s", cg_or_empty(error.message));
     const char *message = "Error downloading file";
+    bool send_stats = true;
     if (cg_err_is(&error, "session_key_required")) message = "Session key required when public key is present";
     else if (cg_err_is(&error, "checksum_required")) message = "Checksum required";
-    else if (cg_err_is(&error, "checksum_fail")) message = "Error checksum";
-    cg_err_clear(&error);
+    else if (cg_err_is(&error, "checksum_fail") || cg_err_is(&error, "missing_ciphertext_checksum"))
+        message = "Error checksum";
+    else if (cg_err_is(&error, "encryption_not_enabled")) message = cg_or_empty(error.message);
+    else if (cg_err_is(&error, "https_only") || cg_err_is(&error, "version_below_native")) {
+        message = cg_or_empty(error.message);
+        send_stats = false;
+    }
     cg_bundle_info current;
     current_bundle(engine, &current);
     cg_cycle_end end = cg_flow_cycle_end(message, latest_version, &current, true, planned);
     end.stat_version = latest_version;
+    end.send_stats = send_stats;
     cg_flow_end_update_cycle(engine, &end);
+    cg_err_clear(&error);
     cg_bundle_info_clear(&current);
     return false;
 }
@@ -1154,4 +1203,262 @@ void cg_flow_notify_breaking_events_if_needed(cg_engine *engine, const cj *respo
     cg_host_emit(&engine->host, "breakingAvailable", payload);
     cj_free(payload);
     free(name);
+}
+
+/* Android HeadlessUpdateWorker engine op: in-process update check with all plugin gates. */
+cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *err) {
+    const cj *config_in = cj_get(input, "config");
+    const cj *native_in = cj_get(input, "native");
+    bool apply_current = cj_get_bool(input, "applyCurrent", false);
+    cj empty = {.type = CJ_OBJECT};
+    const cj *object = cj_is_obj(config_in) ? config_in : &empty;
+    cg_plugin_config plugin_cfg;
+    cg_plugin_config_from_json(config_in, native_in, NULL, &plugin_cfg);
+
+    cj *runtime = cj_obj();
+    char *app_id = text(object, "appId");
+    if (app_id && *app_id) cj_set(runtime, "appId", cj_str(app_id));
+    free(app_id);
+    cj *update_url_val = url_setting(engine, &plugin_cfg, object, CG_KEY_UPDATE_URL, "updateUrl", CG_DEFAULT_UPDATE_URL);
+    cj *stats_url_val = url_setting(engine, &plugin_cfg, object, CG_KEY_STATS_URL, "statsUrl", CG_DEFAULT_STATS_URL);
+    cj *channel_url_val =
+        url_setting(engine, &plugin_cfg, object, CG_KEY_CHANNEL_URL, "channelUrl", CG_DEFAULT_CHANNEL_URL);
+    char *update_url = cg_strdup(cg_or_empty(cj_as_str(update_url_val)));
+    char *stats_url = cg_strdup(cg_or_empty(cj_as_str(stats_url_val)));
+    char *channel_url = cg_strdup(cg_or_empty(cj_as_str(channel_url_val)));
+    cj_set(runtime, "updateUrl", update_url_val);
+    cj_set(runtime, "statsUrl", stats_url_val);
+    cj_set(runtime, "channelUrl", channel_url_val);
+    cj_set(runtime, "publicKey", cj_str_own(text_or_empty(object, "publicKey")));
+    cj_set(runtime, "httpsOnly", cj_bool(plugin_cfg.https_only));
+    cj_set(runtime, "builtinMinimum", cj_bool(plugin_cfg.builtin_minimum));
+    cj_set(runtime, "http3", cj_bool(plugin_cfg.http3));
+    cj_set(runtime, "encryptionCompiled", cj_bool(plugin_cfg.encryption_compiled));
+    cj_set(runtime, "allowHttpsToHttpRedirect",
+           cj_bool(cg_plugin_object_bool(object, "allowHttpsToHttpRedirect", false)));
+    int64_t response_timeout = cg_plugin_object_i64(object, "responseTimeout", 20);
+    uint64_t timeout_ms = 20000;
+    if (response_timeout > 0) {
+        uint64_t seconds = (uint64_t)response_timeout;
+        timeout_ms = seconds > UINT64_MAX / 1000 ? UINT64_MAX : seconds * 1000;
+    }
+    cj_set(runtime, "timeoutMs", cj_u64(timeout_ms));
+    char *version_build = CG_CONFIG_DUP(engine, version_build);
+    if (*plugin_cfg.native_version && !*version_build) cj_set(runtime, "versionBuild", cj_str(plugin_cfg.native_version));
+    free(version_build);
+    char *persisted_channel = cg_plugin_kv_text(engine, CG_KEY_DEFAULT_CHANNEL);
+    if (persisted_channel && *persisted_channel) cj_set(runtime, "defaultChannel", cj_str(persisted_channel));
+    else if (*plugin_cfg.default_channel) cj_set(runtime, "defaultChannel", cj_str(plugin_cfg.default_channel));
+    free(persisted_channel);
+    if (plugin_cfg.persist_custom_id) {
+        char *custom_id = cg_plugin_kv_text(engine, CG_KEY_CUSTOM_ID);
+        if (custom_id && *custom_id) cj_set(runtime, "customId", cj_str(custom_id));
+        free(custom_id);
+    }
+    bool configured = cg_engine_configure(engine, runtime, err);
+    cj_free(runtime);
+    if (!configured) {
+        free(update_url);
+        free(stats_url);
+        free(channel_url);
+        cg_plugin_config_clear(&plugin_cfg);
+        return NULL;
+    }
+    cg_stats_restore_pending_stats(engine);
+
+    cj *out = NULL;
+    bool preview_flag = false;
+    char *preview_raw = cg_plugin_kv_text(engine, CG_KEY_PREVIEW_SESSION);
+    if (preview_raw && strcmp(preview_raw, "true") == 0) preview_flag = true;
+    free(preview_raw);
+
+    if (plugin_cfg.server_url_configured || !cg_plugin_config_auto_update_enabled(&plugin_cfg)) {
+        out = cj_objv("status", cj_str("skipped"), "reason", cj_str("auto_update_disabled"), NULL);
+        goto cleanup;
+    }
+    if (preview_flag && plugin_cfg.allow_preview) {
+        out = cj_objv("status", cj_str("skipped"), "reason", cj_str("preview_session"), NULL);
+        goto cleanup;
+    }
+    if (!is_http_url(update_url)) {
+        out = cj_objv("status", cj_str("skipped"), "reason", cj_str("invalid_update_url"), NULL);
+        goto cleanup;
+    }
+    if (!cg_policy_https_only_allowed(update_url, CG_CONFIG_FLAG(engine, https_only))) {
+        char *msg = cg_policy_https_only_message(update_url);
+        cg_host_log(&engine->host, CG_ERROR, msg);
+        out = cj_objv("status", cj_str("failed"), "error", cj_str("https_only"), "message", cj_str_own(msg), NULL);
+        goto cleanup;
+    }
+
+    cj *response = cg_backend_get_latest(engine, update_url, NULL, NULL);
+    cg_bundle_info current;
+    current_bundle(engine, &current);
+    if (cj_has(response, "error") || cj_has(response, "kind")) {
+        const char *kind = cg_policy_normalized_update_response_kind(cj_as_str(cj_get(response, "kind")));
+        if (strcmp(kind, "failed") == 0) {
+            char *error_code = text_or_empty(response, "error");
+            const char *code_str = *error_code ? error_code : "unknown";
+            int64_t status_code = 0;
+            cj_as_i64(cj_get(response, "statusCode"), &status_code);
+            cj *meta = cj_objv("error", cj_str(code_str), NULL);
+            if (status_code > 0) cj_set(meta, "status_code", cj_str_own(cg_fmt("%lld", (long long)status_code)));
+            cg_stats_send_stats(engine, "update_check_error", cg_bundle_info_version_name(&current), "", meta);
+            cj_free(meta);
+            cg_stats_flush_stats(engine);
+            out = cj_objv("status", cj_str("failed"), "error", cj_str(code_str), NULL);
+            free(error_code);
+        } else {
+            out = cj_objv("status", cj_str("up_to_date"), NULL);
+        }
+        cg_bundle_info_clear(&current);
+        cj_free(response);
+        goto cleanup;
+    }
+
+    char *latest_version = text_or_empty(response, "version");
+    if (!*latest_version || strcmp(latest_version, cg_bundle_info_version_name(&current)) == 0) {
+        out = cj_objv("status", cj_str("up_to_date"), NULL);
+        free(latest_version);
+        cg_bundle_info_clear(&current);
+        cj_free(response);
+        goto cleanup;
+    }
+    bool set_next = cg_plugin_config_should_set_next_bundle(&plugin_cfg);
+    if (strcmp(latest_version, CG_BUNDLE_ID_BUILTIN) == 0) {
+        if (apply_current && set_next) cg_store_reset(engine, false);
+        else if (set_next) cg_store_set_next_bundle(engine, CG_BUNDLE_ID_BUILTIN);
+        cg_stats_flush_stats(engine);
+        out = cj_objv("status", cj_str("updated"), "version", cj_str(CG_BUNDLE_ID_BUILTIN), "applied",
+                      cj_bool(apply_current && set_next), NULL);
+        free(latest_version);
+        cg_bundle_info_clear(&current);
+        cj_free(response);
+        goto cleanup;
+    }
+
+    cg_error gate = CG_ERROR_INIT;
+    if (!cg_store_require_version_not_below_builtin(engine, latest_version, &gate)) {
+        cg_stats_flush_stats(engine);
+        out = cj_objv("status", cj_str("failed"), "error", cj_str(cg_or_empty(gate.code)), "message",
+                      cj_str(cg_or_empty(gate.message)), NULL);
+        cg_err_clear(&gate);
+        free(latest_version);
+        cg_bundle_info_clear(&current);
+        cj_free(response);
+        goto cleanup;
+    }
+
+    char *dl_url = text_or_empty(response, "url");
+    char *session_key = text_or_empty(response, "sessionKey");
+    char *checksum = text_or_empty(response, "checksum");
+    const cj *manifest = cj_get(response, "manifest");
+    bool has_manifest = cj_is_arr(manifest);
+    if (!has_manifest && !cg_policy_https_only_allowed(dl_url, CG_CONFIG_FLAG(engine, https_only))) {
+        char *msg = cg_policy_https_only_message(dl_url);
+        cg_host_log(&engine->host, CG_ERROR, msg);
+        out = cj_objv("status", cj_str("failed"), "error", cj_str("https_only"), "message", cj_str_own(msg), NULL);
+        goto done_latest;
+    }
+    if (!cg_download_require_encryption_compiled(engine, &gate) ||
+        !cg_download_require_session_key(engine, session_key, latest_version, &gate) ||
+        (!has_manifest && !cg_download_require_checksum(engine, checksum, latest_version, &gate))) {
+        cg_stats_flush_stats(engine);
+        out = cj_objv("status", cj_str("failed"), "error", cj_str(cg_or_empty(gate.code)), "message",
+                      cj_str(cg_or_empty(gate.message)), NULL);
+        cg_err_clear(&gate);
+        goto done_latest;
+    }
+
+    cg_bundle_info existing;
+    bool has_existing = cg_store_get_bundle_info_by_name(engine, latest_version, &existing);
+    if (!has_existing) has_existing = cg_store_find_registry_bundle_by_version_name(engine, latest_version, &existing);
+    bool on_disk = has_existing && cg_store_bundle_exists(engine, existing.id);
+    bool integrity_blocked = cg_store_is_integrity_blocked_version(engine, latest_version);
+    bool reusable = has_existing && on_disk && is_reusable(&existing) && !integrity_blocked;
+    cg_bundle_info next;
+    bool have_next = false;
+    if (reusable) {
+        cg_bundle_info_copy(&next, &existing);
+        have_next = true;
+    } else {
+        int retry_count = cg_store_incomplete_retry_count(engine, latest_version);
+        bool interrupted = has_existing && cg_store_is_interrupted_bundle(engine, existing.id);
+        bool can_retry = retry_count < CG_MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+        if (has_existing) {
+            if (integrity_blocked && !(cg_bundle_info_is_error(&existing) && (!on_disk || interrupted)))
+                can_retry = false;
+            else if (cg_bundle_info_is_error(&existing) && on_disk && !interrupted)
+                can_retry = false;
+            else if (cg_bundle_info_status(&existing) == CG_BUNDLE_SUCCESS &&
+                     ((strcmp(existing.id, current.id) == 0 &&
+                       cg_bundle_info_status(&current) == CG_BUNDLE_SUCCESS) ||
+                      on_disk))
+                can_retry = false;
+        }
+        if (!can_retry) {
+            out = cj_objv("status", cj_str("failed"), "error", cj_str("retry_limit_reached"), "message",
+                          cj_str("Incomplete download retry limit reached or bundle is blocked"), NULL);
+            if (has_existing) cg_bundle_info_clear(&existing);
+            goto done_latest;
+        }
+        if (has_existing) {
+            cg_store_reserve_incomplete_retry(engine, latest_version);
+            cg_store_charge_incomplete_retry(engine, latest_version, true);
+            cg_bundle_info queued;
+            if (cg_store_next_bundle(engine, &queued)) {
+                if (strcmp(queued.id, existing.id) == 0) cg_store_set_next_bundle(engine, NULL);
+                cg_bundle_info_clear(&queued);
+            }
+            cg_store_delete_bundle(engine, existing.id, true, true);
+        }
+        cg_download_request request = {0};
+        request.url = cg_strdup(dl_url);
+        request.version = cg_strdup(latest_version);
+        request.session_key = cg_strdup(session_key);
+        request.checksum = cg_strdup(checksum);
+        request.manifest = has_manifest ? cj_clone(manifest) : NULL;
+        request.link = text(response, "link");
+        request.comment = text(response, "comment");
+        request.emit_events = false;
+        request.in_process = true;
+        bool ok = request.manifest ? cg_manifest_download_manifest(engine, &request, &next, &gate)
+                                   : cg_download_download_zip(engine, &request, &next, &gate);
+        cg_download_request_clear(&request);
+        if (!ok) {
+            cg_stats_send_stats(engine, "download_fail", latest_version, NULL, NULL);
+            cg_stats_flush_stats(engine);
+            out = cj_objv("status", cj_str("failed"), "error", cj_str(cg_or_empty(gate.code)), "message",
+                          cj_str(cg_or_empty(gate.message)), NULL);
+            cg_err_clear(&gate);
+            if (has_existing) cg_bundle_info_clear(&existing);
+            goto done_latest;
+        }
+        have_next = true;
+    }
+    if (has_existing) cg_bundle_info_clear(&existing);
+    if (have_next) {
+        if (set_next) {
+            if (apply_current) cg_store_set_bundle(engine, next.id);
+            else cg_store_set_next_bundle(engine, next.id);
+        }
+        cg_stats_flush_stats(engine);
+        out = cj_objv("status", cj_str("updated"), "version", cj_str(latest_version), "bundleId", cj_str(next.id),
+                      "applied", cj_bool(apply_current && set_next), NULL);
+        cg_bundle_info_clear(&next);
+    }
+
+done_latest:
+    free(dl_url);
+    free(session_key);
+    free(checksum);
+    free(latest_version);
+    cg_bundle_info_clear(&current);
+    cj_free(response);
+cleanup:
+    free(update_url);
+    free(stats_url);
+    free(channel_url);
+    cg_plugin_config_clear(&plugin_cfg);
+    return out;
 }

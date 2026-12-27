@@ -522,6 +522,8 @@ void cg_http_set_https_only(cg_http *http, bool enabled) { atomic_store(&http->h
 
 void cg_http_set_http3(cg_http *http, bool enabled) { atomic_store(&http->http3, enabled); }
 
+void cg_http_set_system_http(cg_http *http, bool enabled) { atomic_store(&http->http3, enabled); }
+
 size_t cg_http_tls_resumed_count(cg_http *http) {
     return http ? net_tls_cache_resumed_count(http->tls_cache) : 0;
 }
@@ -1589,7 +1591,7 @@ static void note_protocol(cg_http *http, const char *url_text, const char *proto
         cg_replace(&http->protocol_names.items[index], cg_strdup(protocol));
     }
     cg_unlock(&http->lock);
-    if (changed) cg_debug(http->host, "Host HTTP/3 transport: %s with %s", protocol, host);
+    if (changed) cg_debug(http->host, "System HTTP transport: %s with %s", protocol, host);
     free(host);
 }
 
@@ -1602,33 +1604,28 @@ static cg_net_error_kind transport_error_kind(const char *kind) {
     return CG_NET_NETWORK;
 }
 
-/* Parses headers from either [[name, value], ...] or {name: value}, skipping any entry with
- * an embedded NUL byte, lowercasing names, and keeping the first value per name. */
-static void parse_hook_headers(const cj *raw, cg_net_headers *out) {
-    if (cj_is_arr(raw)) {
-        size_t n = cj_len(raw);
-        for (size_t i = 0; i < n; i++) {
-            const cj *pair = cj_at(raw, i);
-            if (!cj_is_arr(pair) || cj_len(pair) < 2) continue;
-            const cj *k = cj_at(pair, 0);
-            const cj *v = cj_at(pair, 1);
-            if (!cj_is_str(k) || !cj_is_str(v)) continue;
-            if (cj_str_has_nul(k) || cj_str_has_nul(v)) continue;
-            char *name = cg_lower(cj_as_str(k));
-            if (!cg_net_headers_get(out, name)) cg_net_headers_push(out, name, cj_as_str(v));
-            free(name);
-        }
-    } else if (cj_is_obj(raw)) {
-        size_t n = cj_len(raw);
-        for (size_t i = 0; i < n; i++) {
-            const char *raw_name = cj_key_at(raw, i);
-            const cj *v = cj_value_at(raw, i);
-            if (!raw_name || !cj_is_str(v) || cj_str_has_nul(v)) continue;
-            char *name = cg_lower(raw_name);
-            if (!cg_net_headers_get(out, name)) cg_net_headers_push(out, name, cj_as_str(v));
-            free(name);
-        }
+/* net.rs normalize_headers: lower-case names, each with the first value of that name. */
+static void normalize_headers(const cg_http_event *event, cg_net_headers *out) {
+    for (size_t i = 0; i < event->header_count; i++) {
+        const char *value = "";
+        for (size_t j = 0; j < event->header_count; j++)
+            if (strcasecmp(event->names[j], event->names[i]) == 0) {
+                value = event->values[j];
+                break;
+            }
+        char *name = cg_lower(event->names[i]);
+        cg_net_headers_push(out, name, value);
+        free(name);
     }
+}
+
+static bool headers_gzip(const cg_net_headers *headers) {
+    const char *encoding = cg_net_headers_get(headers, "Content-Encoding");
+    if (!encoding) return false;
+    char *trimmed = cg_trim(encoding);
+    bool gzip = strcasecmp(trimmed, "gzip") == 0 || strcasecmp(trimmed, "x-gzip") == 0;
+    free(trimmed);
+    return gzip;
 }
 
 static void strip_content_coding(cg_net_headers *headers) {
@@ -1647,13 +1644,80 @@ static void strip_content_coding(cg_net_headers *headers) {
 
 typedef enum { HOP_ERROR = 0, HOP_UNAVAILABLE, HOP_REDIRECT, HOP_FINAL } hop_result;
 
+typedef struct {
+    const char *body_path;
+    cg_net_stream_handler handler;
+    void *context;
+    bool have_head;
+    cg_net_stream_head head;
+    bool redirect;
+    uint16_t redirect_status;
+    char *location;
+    bool failed;
+    cg_net_error failure;
+} hop_state;
+
+static bool hop_violation(hop_state *s, const char *problem) {
+    s->failed = true;
+    return cg_net_error_set(&s->failure, CG_NET_NETWORK, "Invalid response from the system HTTP transport: %s",
+                            problem);
+}
+
+static bool hop_sink(void *context, const cg_http_event *event) {
+    hop_state *s = context;
+    cg_net_stream stream;
+    switch (event->kind) {
+    case CG_HTTP_EVENT_HEAD: {
+        if (s->have_head) return hop_violation(s, "second response head");
+        cg_net_headers headers = {0};
+        normalize_headers(event, &headers);
+        const char *location = cg_net_headers_get(&headers, "location");
+        /* The engine follows redirects itself: no body needed. */
+        if (location && event->status >= 300 && event->status < 400 && event->status != 304) {
+            s->redirect = true;
+            s->redirect_status = event->status;
+            s->location = cg_strdup(location);
+            cg_net_headers_clear(&headers);
+            return false;
+        }
+        memset(&s->head, 0, sizeof s->head);
+        s->head.status = event->status;
+        const char *length = cg_net_headers_get(&headers, "content-length");
+        if (length) {
+            char *trimmed = cg_trim(length);
+            s->head.has_content_length = cg_parse_u64(trimmed, &s->head.content_length);
+            free(trimmed);
+        }
+        s->head.headers = headers;
+        s->head.body_in_file = s->body_path != NULL;
+        s->have_head = true;
+        stream = (cg_net_stream){.kind = CG_NET_STREAM_HEAD, .head = &s->head};
+        break;
+    }
+    case CG_HTTP_EVENT_DATA:
+        if (!s->have_head) return hop_violation(s, "body before the response head");
+        stream = (cg_net_stream){.kind = CG_NET_STREAM_CHUNK, .data = event->data, .len = event->len};
+        break;
+    case CG_HTTP_EVENT_WRITTEN:
+        if (!s->have_head) return hop_violation(s, "body before the response head");
+        stream = (cg_net_stream){.kind = CG_NET_STREAM_WRITTEN, .written = event->written};
+        break;
+    default:
+        return hop_violation(s, "unknown event");
+    }
+    if (s->handler(s->context, &stream, &s->failure)) return true;
+    s->failed = true;
+    return false;
+}
+
+/* net.rs host_hop: one hop through the host transport (CapgoHostCallbacks.http_request). */
 static hop_result host_hop(cg_http *http, bool download, bool use_host_http3, const char *method, const char *url,
-                           const cg_net_header *headers, size_t header_count, const char *body_path,
-                           cg_net_stream_handler handler, void *context, cg_net_stream_head *head_out,
-                           uint16_t *status_out, char **location_out, cg_net_error *err) {
-    if (!use_host_http3 || !atomic_load(&http->http3) || !cg_policy_is_https_url(url) || !host_transport_url(url))
-        return HOP_UNAVAILABLE;
-    if (!http->host || !http->host->cb.hook) return HOP_UNAVAILABLE;
+                           const cg_net_header *headers, size_t header_count, const uint8_t *body, size_t body_len,
+                           const char *body_path, cg_net_stream_handler handler, void *context,
+                           cg_net_stream_head *head_out, uint16_t *status_out, char **location_out,
+                           cg_net_error *err) {
+    if (!use_host_http3 || !atomic_load(&http->http3) || !host_transport_url(url)) return HOP_UNAVAILABLE;
+    if (!http->host || !http->host->cb.http_request) return HOP_UNAVAILABLE;
     char *user_agent = cg_http_get_user_agent(http);
     cj *list = cj_arrv(cj_arrv(cj_str("User-Agent"), cj_str_own(user_agent), CJ_END), CJ_END);
     bool has_accept = false;
@@ -1662,111 +1726,46 @@ static hop_result host_hop(cg_http *http, bool download, bool use_host_http3, co
         if (strcasecmp(headers[i].name, "Accept") == 0) has_accept = true;
     }
     if (!has_accept) cj_push(list, cj_arrv(cj_str("Accept"), cj_str("*/*"), CJ_END));
-    cj *req = cj_objv("method", cj_str(method), "url", cj_str(url), "headers", list, "timeoutMs",
-                      cj_u64(timeout_for(http, download)), "http3", cj_bool(true), NULL);
-    if (body_path && *body_path) cj_set(req, "bodyPath", cj_str(body_path));
-    cj *reply = cg_host_hook(http->host, HOST_HTTP_HOOK, req);
-    cj_free(req);
-    if (!reply || cj_is_null(reply)) {
-        cj_free(reply);
-        return HOP_UNAVAILABLE;
+    char *headers_json = cj_print(list);
+    cj_free(list);
+    hop_state s = {.body_path = body_path, .handler = handler, .context = context, .failure = CG_NET_ERROR_INIT};
+    cg_http_transport_outcome outcome;
+    cg_host_http_request(http->host, method, url, headers_json, body, body_len, timeout_for(http, download), body_path,
+                         hop_sink, &s, &outcome);
+    free(headers_json);
+    hop_result result = HOP_ERROR;
+    if (s.failed) {
+        cg_net_error_set_own(err, s.failure.kind, s.failure.message ? s.failure.message : cg_strdup(""));
+        s.failure.message = NULL;
+    } else if (s.redirect) {
+        *status_out = s.redirect_status;
+        *location_out = s.location;
+        s.location = NULL;
+        result = HOP_REDIRECT;
+    } else if (outcome.result == CG_HTTP_TRANSPORT_UNAVAILABLE && !s.have_head) {
+        result = HOP_UNAVAILABLE;
+    } else if (outcome.result == CG_HTTP_TRANSPORT_COMPLETED && s.have_head) {
+        note_protocol(http, url, outcome.protocol);
+        s.head.protocol = outcome.protocol;
+        outcome.protocol = NULL;
+        *head_out = s.head;
+        memset(&s.head, 0, sizeof s.head);
+        s.have_head = false;
+        result = HOP_FINAL;
+    } else if (outcome.result == CG_HTTP_TRANSPORT_FAILED) {
+        cg_net_error_set_own(err, transport_error_kind(outcome.kind), outcome.message);
+        outcome.message = NULL;
+    } else {
+        hop_violation(&s, outcome.result == CG_HTTP_TRANSPORT_COMPLETED ? "no response head"
+                                                                        : "unavailable after the response head");
+        cg_net_error_set_own(err, s.failure.kind, s.failure.message);
+        s.failure.message = NULL;
     }
-    if (!cj_is_obj(reply)) {
-        cj_free(reply);
-        cg_net_error_set(err, CG_NET_NETWORK, "Invalid response from host HTTP/3 transport: expected object");
-        return HOP_ERROR;
-    }
-    bool available = true;
-    if (cj_as_bool(cj_get(reply, "available"), &available) && !available) {
-        cj_free(reply);
-        return HOP_UNAVAILABLE;
-    }
-    const cj *error_val = cj_get(reply, "error");
-    if (error_val && !cj_is_null(error_val)) {
-        const char *kind = cj_is_obj(error_val) ? cj_get_str(error_val, "kind") : "network";
-        const char *message = cj_is_obj(error_val) ? cj_get_str(error_val, "message") : cj_as_str(error_val);
-        cg_net_error_set(err, transport_error_kind(kind), "%s", message ? message : "Host HTTP/3 request failed");
-        cj_free(reply);
-        return HOP_ERROR;
-    }
-    int64_t raw_status = 0;
-    if (!cj_as_i64(cj_get(reply, "status"), &raw_status) || raw_status < 100 || raw_status > 599) {
-        cj_free(reply);
-        cg_net_error_set(err, CG_NET_NETWORK, "Invalid response from host HTTP/3 transport: bad status");
-        return HOP_ERROR;
-    }
-    uint16_t status = (uint16_t)raw_status;
-    cg_net_headers parsed_headers = {0};
-    parse_hook_headers(cj_get(reply, "headers"), &parsed_headers);
-    const char *location = cg_net_headers_get(&parsed_headers, "location");
-    if (location && status >= 300 && status < 400 && status != 304) {
-        *status_out = status;
-        *location_out = cg_strdup(location);
-        cg_net_headers_clear(&parsed_headers);
-        cj_free(reply);
-        return HOP_REDIRECT;
-    }
-    cg_net_stream_head head = {0};
-    head.status = status;
-    head.headers = parsed_headers;
-    const char *length = cg_net_headers_get(&head.headers, "content-length");
-    if (length) {
-        char *trimmed = cg_trim(length);
-        head.has_content_length = cg_parse_u64(trimmed, &head.content_length);
-        free(trimmed);
-    }
-    const cj *b64 = cj_get(reply, "bodyBase64");
-    bool default_in_file = body_path != NULL && *body_path != '\0' && !cj_is_str(b64);
-    bool in_file = default_in_file;
-    cj_as_bool(cj_get(reply, "bodyInFile"), &in_file);
-    head.body_in_file = in_file;
-    const char *protocol = cj_get_str(reply, "protocol");
-    head.protocol = cg_strdup(protocol && *protocol ? protocol : "unknown");
-    note_protocol(http, url, head.protocol);
-
-    cg_net_stream event = {.kind = CG_NET_STREAM_HEAD, .head = &head};
-    if (!handler(context, &event, err)) {
-        cg_net_stream_head_clear(&head);
-        cj_free(reply);
-        return HOP_ERROR;
-    }
-    if (head.body_in_file) {
-        uint64_t written = 0;
-        if (!cj_as_u64(cj_get(reply, "written"), &written)) {
-            struct stat st;
-            if (body_path && stat(body_path, &st) == 0 && st.st_size >= 0) written = (uint64_t)st.st_size;
-        }
-        event = (cg_net_stream){.kind = CG_NET_STREAM_WRITTEN, .written = written};
-        if (!handler(context, &event, err)) {
-            cg_net_stream_head_clear(&head);
-            cj_free(reply);
-            return HOP_ERROR;
-        }
-    } else if (cj_is_str(b64)) {
-        size_t body_len = 0;
-        uint8_t *decoded = cg_text_base64_decode_n(b64->v.s.ptr, b64->v.s.len, &body_len);
-        if (!decoded) {
-            cg_net_stream_head_clear(&head);
-            cj_free(reply);
-            cg_net_error_set(err, CG_NET_NETWORK, "Invalid response from host HTTP/3 transport: bad bodyBase64");
-            return HOP_ERROR;
-        }
-        if (body_len > 0) {
-            event = (cg_net_stream){.kind = CG_NET_STREAM_CHUNK, .data = decoded, .len = body_len};
-            bool ok = handler(context, &event, err);
-            free(decoded);
-            if (!ok) {
-                cg_net_stream_head_clear(&head);
-                cj_free(reply);
-                return HOP_ERROR;
-            }
-        } else {
-            free(decoded);
-        }
-    }
-    cj_free(reply);
-    *head_out = head;
-    return HOP_FINAL;
+    cg_http_transport_outcome_clear(&outcome);
+    cg_net_error_clear(&s.failure);
+    free(s.location);
+    cg_net_stream_head_clear(&s.head);
+    return result;
 }
 
 typedef struct {
@@ -1776,7 +1775,8 @@ typedef struct {
 } exchange_out;
 
 /* Up to 5 redirects; enforces httpsOnly (overriding allow_downgrade) on every hop and target.
- * Single-stream HTTPS downloads may delegate hops to the host "httpRequest" hook. */
+ * Single-stream ZIP downloads and API calls delegate hops to the host http_request callback
+ * when `http3` is enabled; parallel manifest downloads keep built-in HTTP/1.1. */
 static bool exchange(cg_http *http, bool download, bool use_host_http3, const char *method_in, const char *url,
                      const cg_net_header *headers, size_t header_count, const uint8_t *body_in, size_t body_len,
                      const char *body_path, cg_net_stream_handler handler, void *context, exchange_out *out,
@@ -1797,8 +1797,8 @@ static bool exchange(cg_http *http, bool download, bool use_host_http3, const ch
         char *location = NULL;
         hop_result via_host = HOP_UNAVAILABLE;
         if (handler) {
-            via_host = host_hop(http, download, use_host_http3, method, current, headers, header_count, body_path,
-                                handler, context, &out->head, &status, &location, err);
+            via_host = host_hop(http, download, use_host_http3, method, current, headers, header_count, body, body_len,
+                                body_path, handler, context, &out->head, &status, &location, err);
         }
         if (via_host == HOP_ERROR) goto done;
         if (via_host == HOP_FINAL) {
@@ -2000,6 +2000,50 @@ static bool gunzip(const uint8_t *in, size_t len, size_t cap, cg_buf *out, net_i
  * public requests
  * ==================================================================================== */
 
+/* cg_http_send through the host transport: the decoded body arrives in chunks; the cap ends it
+ * (like Read::take). */
+typedef struct {
+    bool have_head;
+    cg_net_stream_head head;
+    cg_buf buffer;
+    bool capped;
+} send_state;
+
+static bool send_sink(void *context, const cg_net_stream *event, cg_net_error *err) {
+    send_state *s = context;
+    if (event->kind == CG_NET_STREAM_HEAD) {
+        cg_net_stream_head_clear(&s->head);
+        s->head.status = event->head->status;
+        s->head.has_content_length = event->head->has_content_length;
+        s->head.content_length = event->head->content_length;
+        s->head.body_in_file = event->head->body_in_file;
+        for (size_t i = 0; i < event->head->headers.len; i++)
+            cg_net_headers_push(&s->head.headers, event->head->headers.items[i].name,
+                                event->head->headers.items[i].value);
+        s->have_head = true;
+    } else if (event->kind == CG_NET_STREAM_CHUNK) {
+        size_t room = CG_NET_MAX_API_BODY_BYTES - s->buffer.len;
+        if (event->len >= room) {
+            cg_buf_put(&s->buffer, event->data, room);
+            s->capped = true;
+            return cg_net_error_set(err, CG_NET_IO, "Response body cap reached");
+        }
+        cg_buf_put(&s->buffer, event->data, event->len);
+    }
+    return true;
+}
+
+static void host_response(cg_net_stream_head *head, cg_buf *buffer, cg_net_response *out) {
+    out->status = head->status;
+    out->headers = head->headers;
+    if (headers_gzip(&out->headers)) strip_content_coding(&out->headers);
+    out->protocol = head->protocol;
+    memset(head, 0, sizeof *head);
+    out->body_len = buffer->len;
+    out->body = buffer->data ? (uint8_t *)buffer->data : (uint8_t *)cg_calloc(1, 1);
+    memset(buffer, 0, sizeof *buffer);
+}
+
 bool cg_http_send(cg_http *http, const char *method, const char *url, const cg_net_header *headers,
                   size_t header_count, const uint8_t *body, size_t body_len, cg_net_response *out,
                   cg_net_error *err) {
@@ -2007,10 +2051,24 @@ bool cg_http_send(cg_http *http, const char *method, const char *url, const cg_n
     /* Transparent gzip, as OkHttp and URLSession did for API calls. */
     size_t count;
     cg_net_header *all = with_accept_encoding(headers, header_count, "gzip", &count);
+    send_state state = {0};
     exchange_out ex;
-    bool ok = exchange(http, false, false, method, url, all, count, body, body_len, NULL, NULL, NULL, &ex, err);
+    bool ok = exchange(http, false, true, method, url, all, count, body, body_len, NULL, send_sink, &state, &ex, err);
     free(all);
-    if (!ok) return false;
+    if (!ok || ex.by_host) {
+        if (ok) {
+            host_response(&ex.head, &state.buffer, out);
+        } else if (state.have_head && state.capped) {
+            cg_net_error_clear(err);
+            host_response(&state.head, &state.buffer, out);
+            ok = true;
+        }
+        cg_net_stream_head_clear(&state.head);
+        cg_buf_free(&state.buffer);
+        return ok;
+    }
+    cg_net_stream_head_clear(&state.head);
+    cg_buf_free(&state.buffer);
     net_response response = ex.response;
     out->status = response.status;
     headers_of(&response, &out->headers);

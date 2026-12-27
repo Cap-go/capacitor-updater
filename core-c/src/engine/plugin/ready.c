@@ -265,6 +265,19 @@ void cg_ready_check_revert(cg_engine *engine) {
             cg_bundle_info_clear(&current);
             return;
         }
+        /* PR #986: guard against concurrent rollback checks firing duplicate updateFailed events. */
+        {
+            cg_plugin_state *state = cg_plugin_lock_state(engine);
+            bool already = state->rolling_back_bundle_id && strcmp(state->rolling_back_bundle_id, current.id) == 0;
+            if (!already) cg_replace(&state->rolling_back_bundle_id, cg_strdup(current.id));
+            cg_plugin_unlock_state(engine);
+            if (already) {
+                cg_info(host, "Rollback already in progress for bundle: %s", current.id);
+                cg_unlock(&engine->plugin.confirmation);
+                cg_bundle_info_clear(&current);
+                return;
+            }
+        }
         cg_info(host, "Did you forget to call 'notifyAppReady()' in your Capacitor App code?");
         char *stored = cg_bundle_info_to_stored_json(&current);
         cg_plugin_kv_write(engine, CG_KEY_LAST_FAILED_BUNDLE, stored);
@@ -276,6 +289,12 @@ void cg_ready_check_revert(cg_engine *engine) {
         cg_unlock(&engine->plugin.confirmation);
     }
     cg_ready_perform_reset(engine, true, false, true);
+    {
+        cg_plugin_state *state = cg_plugin_lock_state(engine);
+        if (state->rolling_back_bundle_id && strcmp(state->rolling_back_bundle_id, current.id) == 0)
+            cg_replace(&state->rolling_back_bundle_id, NULL);
+        cg_plugin_unlock_state(engine);
+    }
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
     bool auto_delete_failed = config.auto_delete_failed;
@@ -445,6 +464,15 @@ bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *
     cg_info(&engine->host, "Setting active bundle %s", id);
     cg_bundle_info target;
     cg_store_get_bundle_info(engine, id, &target);
+    if (!cg_bundle_info_is_builtin(&target) && cg_store_bundle_exists(engine, id)) {
+        cg_error floor_err = CG_ERROR_INIT;
+        if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&target), &floor_err)) {
+            *error = cg_strdup(cg_or_empty(floor_err.message));
+            cg_err_clear(&floor_err);
+            cg_bundle_info_clear(&target);
+            return false;
+        }
+    }
     /* Recorded under the target's version (an owned copy: target is cleared at the end). */
     char *step_version = cg_bundle_info_is_builtin(&target) ? NULL : cg_strdup(cg_crash_guard_step_version(&target));
     if (step_version) cg_crash_guard_begin_native_step(engine, CG_STEP_SET, step_version, id);
@@ -487,6 +515,16 @@ bool cg_ready_reload_with_pending(cg_engine *engine, char **error) {
     bool has_next = cg_store_next_bundle(engine, &next);
     if (has_next && !cg_plugin_is_preview_state_active(engine) && !cg_bundle_info_is_error(&next) &&
         strcmp(next.id, current.id) != 0) {
+        if (!cg_bundle_info_is_builtin(&next)) {
+            cg_error floor_err = CG_ERROR_INIT;
+            if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&next), &floor_err)) {
+                *error = cg_strdup(cg_or_empty(floor_err.message));
+                cg_err_clear(&floor_err);
+                cg_bundle_info_clear(&next);
+                cg_bundle_info_clear(&current);
+                return false;
+            }
+        }
         bool guarded = !cg_bundle_info_is_builtin(&next);
         if (guarded) cg_crash_guard_begin_native_step(engine, CG_STEP_SET, cg_crash_guard_step_version(&next), next.id);
         cg_reset_state previous_state;
@@ -555,8 +593,20 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                 cg_store_set_next_bundle(engine, NULL);
                 result = true;
             } else {
-                cg_store_restore_reset_state(engine, &previous_state);
-                cg_ready_restore_live_bundle(engine);
+                /* PR #986: do not overwrite a concurrent watchdog rollback with the pre-reload state. */
+                cg_plugin_state *state = cg_plugin_lock_state(engine);
+                bool watchdog_handled = state->rolling_back_bundle_id != NULL;
+                cg_plugin_unlock_state(engine);
+                if (!watchdog_handled && !cg_bundle_info_is_builtin(&pending)) {
+                    cg_bundle_info latest;
+                    cg_store_get_bundle_info(engine, pending.id, &latest);
+                    watchdog_handled = cg_bundle_info_status(&latest) == CG_BUNDLE_ERROR;
+                    cg_bundle_info_clear(&latest);
+                }
+                if (!watchdog_handled) {
+                    cg_store_restore_reset_state(engine, &previous_state);
+                    cg_ready_restore_live_bundle(engine);
+                }
             }
         }
         goto done;
@@ -601,10 +651,10 @@ done:
     return result;
 }
 
-cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generation) {
+cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generation, bool host_validated) {
     cg_bundle_info current;
     cg_store_current_bundle(engine, &current);
-    if (!cg_ready_accepts_ready_call(engine, reported_generation)) {
+    if (!host_validated && !cg_ready_accepts_ready_call(engine, reported_generation)) {
         cg_info(&engine->host, "Ignoring notifyAppReady from a page that is no longer current");
         cj *out = cj_objv("bundle", cg_bundle_info_to_js(&current), NULL);
         cg_bundle_info_clear(&current);
@@ -619,6 +669,7 @@ cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generat
         bool auto_delete_previous = config.auto_delete_previous;
         cg_plugin_config_clear(&config);
         cg_store_set_success(engine, current.id, auto_delete_previous);
+        cg_store_clear_incomplete_download_retry_state(engine, current.id, cg_bundle_info_version_name(&current));
         cg_unlock(&engine->plugin.confirmation);
     }
     cg_telemetry_report_app_launch_ready(engine, &current);

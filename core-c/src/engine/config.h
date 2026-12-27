@@ -66,8 +66,10 @@ typedef struct cg_engine_config {
     bool https_only;
     /* Refuse bundles whose major.minor.patch is below version_build (default true). */
     bool builtin_minimum;
-    /* Prefer host HTTP/3 transport for single-stream ZIP downloads (default true). */
+    /* Prefer host HTTP/3 transport for single-stream ZIP downloads and API calls (default true). */
     bool http3;
+    /* False only on stripped iOS builds without CAPGO_UPDATER_ENCRYPTION. */
+    bool encryption_compiled;
     uint64_t timeout_ms;
     /* Directory holding one sub-directory per downloaded bundle id. */
     char *bundle_root;

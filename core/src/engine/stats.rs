@@ -189,7 +189,10 @@ impl Engine {
         }
         self.persist_stats(false);
         let body = Value::Array(events.iter().map(|queued| queued.event.clone()).collect());
+        let destination = safe_stats_destination(&stats_url);
+        let started = std::time::Instant::now();
         let result = self.http.post_json(&stats_url, &body);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         if self.stats.stopped.load(Ordering::SeqCst) {
             self.stats.flush_in_flight.store(false, Ordering::SeqCst);
             return;
@@ -197,7 +200,12 @@ impl Engine {
         match result {
             Err(error) => {
                 self.requeue_stats(events);
-                self.host.error("Failed to send stats batch");
+                self.host.error(format_stats_failure(
+                    "Failed to send stats batch",
+                    &destination,
+                    "unavailable",
+                    elapsed_ms,
+                ));
                 self.host.debug(format!("Error: {error}"));
             }
             Ok(response) => {
@@ -220,13 +228,23 @@ impl Engine {
                     }
                 } else if crate::http::is_retryable_http_status(response.status as i64) {
                     self.requeue_stats(events);
-                    self.host.error("Error sending stats batch");
+                    self.host.error(format_stats_failure(
+                        "Error sending stats batch",
+                        &destination,
+                        &response.status.to_string(),
+                        elapsed_ms,
+                    ));
                     self.host
                         .debug(format!("Retrying later, response code: {}", response.status));
                 } else {
                     self.stats.in_flight.lock_or_recover().clear();
                     self.persist_stats(false);
-                    self.host.error("Dropping stats batch after permanent error");
+                    self.host.error(format_stats_failure(
+                        "Dropping stats batch after permanent error",
+                        &destination,
+                        &response.status.to_string(),
+                        elapsed_ms,
+                    ));
                     self.host.debug(format!("Response code: {}", response.status));
                 }
             }
@@ -329,6 +347,29 @@ fn backup_path(file: &std::path::Path) -> PathBuf {
     PathBuf::from(format!("{}.bak", file.display()))
 }
 
+/// Safe origin for stats failure logs (PR #990): scheme + host (+ non-default port), no credentials/path/query.
+pub(crate) fn safe_stats_destination(raw_url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return "invalid_url".to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return "invalid_url".to_string();
+    };
+    let host_display = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{host_display}:{port}", parsed.scheme()),
+        None => format!("{}://{host_display}", parsed.scheme()),
+    }
+}
+
+pub(crate) fn format_stats_failure(prefix: &str, destination: &str, status: &str, elapsed_ms: u64) -> String {
+    format!("{prefix} destination={destination} status={status} elapsedMs={elapsed_ms}")
+}
+
 fn write_atomically(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
@@ -348,4 +389,23 @@ fn write_atomically(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 pub(crate) fn assert_send_sync() {
     fn check<T: Send + Sync>() {}
     check::<Arc<Engine>>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_failure_diagnostics_redact_credentials_path_and_query() {
+        assert_eq!(
+            safe_stats_destination("https://user:pw@stats.capgo.app:8443/v1/stats?token=secret#frag"),
+            "https://stats.capgo.app:8443"
+        );
+        assert_eq!(safe_stats_destination("https://[::1]:9443/x"), "https://[::1]:9443");
+        assert_eq!(safe_stats_destination("not a url"), "invalid_url");
+        assert_eq!(
+            format_stats_failure("Stats failed", "https://stats.capgo.app", "503", 42),
+            "Stats failed destination=https://stats.capgo.app status=503 elapsedMs=42"
+        );
+    }
 }

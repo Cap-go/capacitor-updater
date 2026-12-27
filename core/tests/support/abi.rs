@@ -10,8 +10,13 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use capgo_updater_core::ffi::CapgoHostCallbacks;
-use capgo_updater_core::host::{Host, LogLevel, RETAIN_EVENT_KEY};
+use capgo_updater_core::ffi::{
+    CapgoHostCallbacks, CapgoHttpRequest, CapgoHttpSink, CAPGO_HTTP_COMPLETED, CAPGO_HTTP_FAILED,
+    CAPGO_HTTP_UNAVAILABLE,
+};
+use capgo_updater_core::host::{
+    Host, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, LogLevel, RETAIN_EVENT_KEY,
+};
 use serde_json::{json, Value};
 
 type CoreCall = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
@@ -203,6 +208,10 @@ impl AbiEngine {
         self.expect("test.waitForCleanup", json!({}));
     }
 
+    pub fn plugin_check_revert_for_tests(&self) {
+        self.expect("test.pluginCheckRevert", json!({}));
+    }
+
     pub fn fetch_json(&self, url: &str) -> AbiResult<Value> {
         self.call("test.fetchJson", &json!({ "url": url }))
     }
@@ -334,6 +343,80 @@ unsafe extern "C" fn cb_verify(
     verdict
 }
 
+unsafe extern "C" fn cb_http_request(
+    raw: *mut c_void,
+    request: *const CapgoHttpRequest,
+    sink: *const CapgoHttpSink,
+    result_json: *mut *mut c_char,
+) -> i32 {
+    if request.is_null() || sink.is_null() {
+        return CAPGO_HTTP_UNAVAILABLE;
+    }
+    let req = &*request;
+    let sink_ref = &*sink;
+    let headers: Vec<(String, String)> = serde_json::from_str::<Value>(text(req.headers_json))
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|pair| Some((pair.get(0)?.as_str()?.to_string(), pair.get(1)?.as_str()?.to_string())))
+        .collect();
+    let body =
+        (!req.body.is_null() && req.body_length > 0).then(|| std::slice::from_raw_parts(req.body, req.body_length));
+    let path_str = (!req.body_path.is_null()).then(|| text(req.body_path));
+    let body_path = path_str.map(std::path::Path::new);
+    let rust_req = HttpTransportRequest {
+        method: text(req.method),
+        url: text(req.url),
+        headers: &headers,
+        body,
+        timeout: std::time::Duration::from_millis(req.timeout_ms),
+        body_path,
+    };
+    let mut forward = |event: HttpTransportEvent<'_>| -> bool {
+        match event {
+            HttpTransportEvent::Head { status, headers } => {
+                let Some(on_head) = sink_ref.on_head else {
+                    return false;
+                };
+                let hdrs = Value::Array(headers.into_iter().map(|(k, v)| json!([k, v])).collect()).to_string();
+                let c_hdrs = CString::new(hdrs.replace('\0', "")).unwrap_or_default();
+                on_head(sink_ref.handle, i32::from(status), c_hdrs.as_ptr()) == 0
+            }
+            HttpTransportEvent::Data(bytes) => {
+                let Some(on_data) = sink_ref.on_data else {
+                    return false;
+                };
+                on_data(sink_ref.handle, bytes.as_ptr(), bytes.len()) == 0
+            }
+            HttpTransportEvent::Written(total) => {
+                let Some(on_progress) = sink_ref.on_progress else {
+                    return false;
+                };
+                on_progress(sink_ref.handle, total) == 0
+            }
+        }
+    };
+    let outcome = context(raw).http_request(&rust_req, &mut forward);
+    match outcome {
+        HttpTransportOutcome::Unavailable => CAPGO_HTTP_UNAVAILABLE,
+        HttpTransportOutcome::Completed { protocol } => {
+            if !result_json.is_null() {
+                if let Some(protocol) = protocol {
+                    *result_json = owned(&json!({ "protocol": protocol }).to_string());
+                }
+            }
+            CAPGO_HTTP_COMPLETED
+        }
+        HttpTransportOutcome::Failed { kind, message } => {
+            if !result_json.is_null() {
+                *result_json = owned(&json!({ "error": kind, "message": message }).to_string());
+            }
+            CAPGO_HTTP_FAILED
+        }
+    }
+}
+
 /// C callbacks backed by `host`; the engine releases them with `release`.
 pub fn host_callbacks(host: Arc<dyn Host>) -> CapgoHostCallbacks {
     CapgoHostCallbacks {
@@ -347,5 +430,6 @@ pub fn host_callbacks(host: Arc<dyn Host>) -> CapgoHostCallbacks {
         hook: Some(cb_hook),
         release: Some(cb_release),
         verify_server_certificate: Some(cb_verify),
+        http_request: Some(cb_http_request),
     }
 }

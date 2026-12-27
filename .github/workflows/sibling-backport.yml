@@ -1,0 +1,33 @@
+name: Sibling Backport Sync
+
+on:
+  schedule:
+    - cron: '20 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Inspect candidate sibling commits without invoking AI or opening PRs'
+        required: false
+        type: boolean
+        default: false
+      peer_repo:
+        description: 'Optional Cap-go/<repo> filter to sync only one configured peer'
+        required: false
+        type: string
+        default: ''
+      model:
+        description: 'Optional OpenAI model override (defaults to vars.SIBLING_BACKPORT_MODEL or gpt-5.4)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  sync:
+    uses: Cap-go/.github/.github/workflows/sibling-backport.yml@main
+    with:
+      dry_run: ${{ inputs.dry_run || false }}
+      peer_repo: ${{ inputs.peer_repo || '' }}
+      model: ${{ inputs.model || vars.SIBLING_BACKPORT_MODEL || 'gpt-5.4' }}
+    secrets:
+      OPENAI_API_TOKEN: ${{ secrets.OPENAI_API_TOKEN }}
+      PERSONAL_ACCESS_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}

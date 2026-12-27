@@ -26,6 +26,7 @@ const MAX_CENTRAL_DIRECTORY: u64 = 256 * 1024 * 1024;
 struct Entry {
     header_offset: u64,
     compressed_size: u64,
+    uncompressed_size: u64,
     method: u16,
 }
 
@@ -63,6 +64,11 @@ impl ApkIndex {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Uncompressed byte length of `name` recorded in the central directory (works for stored & deflated entries).
+    pub(crate) fn entry_uncompressed_size(&self, name: &str) -> Option<u64> {
+        self.entries.get(name).map(|entry| entry.uncompressed_size)
     }
 
     /// Runs `f` over the decompressed bytes of `name`; `None` when the entry is
@@ -210,7 +216,7 @@ fn parse_central_directory(central: &[u8], prefix: &str) -> io::Result<HashMap<S
         let flags = u16_at(central, at + 8);
         let method = u16_at(central, at + 10);
         let mut compressed_size = u32_at(central, at + 20) as u64;
-        let uncompressed_size = u32_at(central, at + 24);
+        let mut uncompressed_size = u32_at(central, at + 24) as u64;
         let name_len = u16_at(central, at + 28) as usize;
         let extra_len = u16_at(central, at + 30) as usize;
         let comment_len = u16_at(central, at + 32) as usize;
@@ -230,8 +236,8 @@ fn parse_central_directory(central: &[u8], prefix: &str) -> io::Result<HashMap<S
                 let size = (u16_at(extra, 2) as usize).min(extra.len() - 4);
                 if id == 1 {
                     let mut fields = extra[4..4 + size].chunks_exact(8).map(|chunk| u64_at(chunk, 0));
-                    if uncompressed_size == u32::MAX {
-                        fields.next();
+                    if uncompressed_size == u32::MAX as u64 {
+                        uncompressed_size = fields.next().unwrap_or(uncompressed_size);
                     }
                     if compressed_size == u32::MAX as u64 {
                         compressed_size = fields.next().unwrap_or(compressed_size);
@@ -248,6 +254,7 @@ fn parse_central_directory(central: &[u8], prefix: &str) -> io::Result<HashMap<S
                     Entry {
                         header_offset,
                         compressed_size,
+                        uncompressed_size,
                         method,
                     },
                 );

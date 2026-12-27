@@ -120,20 +120,42 @@ extension CapacitorUpdaterPlugin {
         }
     }
 
-    @objc func notifyAppReady(_ call: CAPPluginCall) { forward(call) }
+    @objc func notifyAppReady(_ call: CAPPluginCall) {
+        if !acceptsHostReadyCall(call) {
+            logger.info("Ignoring notifyAppReady from a page that is no longer current")
+            if case .resolved(let value) = runEngineMethod("current", [:]),
+               let current = value as? [String: Any],
+               let bundle = current["bundle"] as? [String: Any] {
+                call.resolve(["bundle": bundle])
+            } else {
+                call.resolve()
+            }
+            return
+        }
+        var args = (call.options as? [String: Any]) ?? [:]
+        args["hostValidated"] = true
+        dispatchEngineMethod("notifyAppReady", args) { outcome in
+            switch outcome {
+            case .resolved(let value):
+                if let value = value as? [String: Any] {
+                    call.resolve(value)
+                } else {
+                    call.resolve()
+                }
+            case .rejected(let message, let code, let data):
+                call.reject(message, code, nil, data)
+            }
+        }
+    }
+    #if CAPGO_UPDATER_ALLOW_MODIFY_URL
     @objc func setUpdateUrl(_ call: CAPPluginCall) { forward(call) }
     @objc func setStatsUrl(_ call: CAPPluginCall) { forward(call) }
     @objc func setChannelUrl(_ call: CAPPluginCall) { forward(call) }
+    #endif
     @objc func download(_ call: CAPPluginCall) { forward(call) }
     @objc func next(_ call: CAPPluginCall) { forward(call) }
     @objc func set(_ call: CAPPluginCall) { forward(call) }
-    @objc func startPreviewSession(_ call: CAPPluginCall) { forward(call) }
-    @objc func listPreviews(_ call: CAPPluginCall) { forward(call) }
-    @objc func setPreview(_ call: CAPPluginCall) { forward(call) }
     @objc func resetPreview(_ call: CAPPluginCall) { forward(call) }
-    @objc func deletePreview(_ call: CAPPluginCall) { forward(call) }
-    @objc func checkPreviewUpdate(_ call: CAPPluginCall) { forward(call) }
-    @objc func updatePreview(_ call: CAPPluginCall) { forward(call) }
     @objc func delete(_ call: CAPPluginCall) { forward(call) }
     @objc func setBundleError(_ call: CAPPluginCall) { forward(call) }
     @objc func list(_ call: CAPPluginCall) { forward(call) }
@@ -158,11 +180,17 @@ extension CapacitorUpdaterPlugin {
     @objc func isAutoUpdateAvailable(_ call: CAPPluginCall) { forward(call) }
     @objc func getNextBundle(_ call: CAPPluginCall) { forward(call) }
     @objc func getFailedUpdate(_ call: CAPPluginCall) { forward(call) }
+    #if CAPGO_UPDATER_SHAKE_MENU
     @objc func setShakeMenu(_ call: CAPPluginCall) { forward(call) }
+    #endif
     @objc func isShakeMenuEnabled(_ call: CAPPluginCall) { forward(call) }
+    #if CAPGO_UPDATER_SHAKE_MENU
     @objc func setShakeChannelSelector(_ call: CAPPluginCall) { forward(call) }
+    #endif
     @objc func isShakeChannelSelectorEnabled(_ call: CAPPluginCall) { forward(call) }
     @objc func getAppId(_ call: CAPPluginCall) { forward(call) }
+    #if CAPGO_UPDATER_ALLOW_MODIFY_APP_ID
     @objc func setAppId(_ call: CAPPluginCall) { forward(call) }
+    #endif
     @objc func reportWebViewError(_ call: CAPPluginCall) { forward(call) }
 }

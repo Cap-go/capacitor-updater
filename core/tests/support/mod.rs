@@ -28,6 +28,8 @@ pub fn engine_config(dir: &Path, extra: Value) -> Value {
         "bundleRoot": dir.join("versions").to_string_lossy(),
         "storageRoot": dir.to_string_lossy(),
         "cacheDir": dir.join("cache/capgo_downloads").to_string_lossy(),
+        // Local FakeServer uses plain http://; dedicated tests pass httpsOnly: true explicitly.
+        "httpsOnly": false,
     });
     if let (Some(config), Some(extra)) = (config.as_object_mut(), extra.as_object()) {
         for (key, value) in extra {
@@ -169,6 +171,9 @@ pub struct TestHttp {
     engine: Arc<AbiEngine>,
     user_agent: String,
     timeout: Duration,
+    https_only: bool,
+    allow_downgrade: Option<bool>,
+    http3: Option<bool>,
     _dir: tempfile::TempDir,
 }
 
@@ -178,6 +183,7 @@ pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub protocol: Option<String>,
 }
 
 impl HttpResponse {
@@ -204,6 +210,14 @@ impl TestHttp {
         Self::with_engine(engine, dir, user_agent, timeout)
     }
 
+    pub fn strict(host: Arc<dyn Host>, user_agent: &str, timeout: Duration, allow_downgrade: bool) -> Self {
+        let mut client = Self::new(host, user_agent, timeout);
+        client.https_only = true;
+        client.allow_downgrade = Some(allow_downgrade);
+        client.http3 = Some(true);
+        client
+    }
+
     /// A client whose host is the given C callbacks (the engine owns them: `release`).
     pub fn with_callbacks(callbacks: CapgoHostCallbacks, user_agent: &str, timeout: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -217,6 +231,9 @@ impl TestHttp {
             engine,
             user_agent: user_agent.to_string(),
             timeout,
+            https_only: false,
+            allow_downgrade: None,
+            http3: None,
             _dir: dir,
         }
     }
@@ -224,6 +241,13 @@ impl TestHttp {
     fn request(&self, mut input: Value) -> AbiResult<HttpResponse> {
         input["userAgent"] = json!(self.user_agent);
         input["timeoutMs"] = json!(self.timeout.as_millis() as u64);
+        input["httpsOnly"] = json!(self.https_only);
+        if let Some(allow) = self.allow_downgrade {
+            input["allowDowngrade"] = json!(allow);
+        }
+        if let Some(http3) = self.http3 {
+            input["http3"] = json!(http3);
+        }
         let reply = self.engine.call("test.http", &input)?;
         Ok(HttpResponse {
             status: reply["status"].as_u64().expect("status") as u16,
@@ -239,6 +263,7 @@ impl TestHttp {
                 })
                 .collect(),
             body: hex_decode(reply["bodyHex"].as_str().expect("bodyHex")).expect("hex body"),
+            protocol: reply.get("protocol").and_then(Value::as_str).map(str::to_string),
         })
     }
 

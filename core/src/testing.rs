@@ -124,6 +124,60 @@ pub fn call(name: &str, input: &Value) -> CoreResult<Value> {
                 req_bool(input, "plannedDirectUpdate")?,
             )
         }),
+        "builtinMinimum" => {
+            let bundle_version = req_str(input, "bundleVersion")?;
+            let native_version = req_str(input, "nativeVersion")?;
+            let enabled = req_bool(input, "builtinMinimum")?;
+            let cmp = policy::compare_core_version_strings(bundle_version, native_version);
+            let order = match cmp {
+                None => "unparseable",
+                Some(std::cmp::Ordering::Less) => "below",
+                Some(std::cmp::Ordering::Equal) => "same",
+                Some(std::cmp::Ordering::Greater) => "above",
+            };
+            let blocked = enabled && cmp == Some(std::cmp::Ordering::Less);
+            json!({ "order": order, "blocked": blocked })
+        }
+        "httpsOnly" => json!({
+            "allowed": policy::is_url_allowed_by_https_only(
+                req_str(input, "url")?,
+                req_bool(input, "httpsOnly")?,
+            )
+        }),
+        "sessionKeyRequired" => {
+            let public_key_present = req_bool(input, "publicKeyPresent")?;
+            let valid = crypto::is_valid_session_key(opt_str(input, "sessionKey")?);
+            json!({
+                "sessionKeyValid": valid,
+                "required": public_key_present && !valid,
+            })
+        }
+        "ciphertextChecksum" => {
+            let path = Path::new(req_str(input, "tempDir")?).join("ciphertext.bin");
+            fs::write(&path, req_str(input, "content")?.as_bytes()).map_err(|error| CoreError::io("write", error))?;
+            let expected = opt_str(input, "expectedSha256")?.unwrap_or_default();
+            let result = match crypto::verify_ciphertext_checksum(&path, expected) {
+                Ok(()) => "ok",
+                Err(error) if error.code == "missing_ciphertext_checksum" => "missing",
+                Err(error) if error.code == "checksum_fail" => "mismatch",
+                Err(error) => return Err(error),
+            };
+            json!({ "result": result })
+        }
+        "allowSetDefaultChannel" => {
+            let engine = Engine::new(
+                Arc::new(crate::host::MemoryHost::default()),
+                &json!({ "bundleRoot": Path::new(req_str(input, "tempDir")?).join("allow-channel").to_string_lossy() }),
+            )?;
+            let op = req_str(input, "operation")?;
+            let allow = req_bool(input, "allowSetDefaultChannel")?;
+            let res = match op {
+                "set" => engine.set_channel(req_str(input, "channel")?, None, allow, ""),
+                "unset" => engine.unset_channel(None, "", allow),
+                other => return Err(bad(format!("unknown allowSetDefaultChannel op: {other}"))),
+            };
+            Value::Object(res)
+        }
         "updateResponseKind" => json!({
             "kind": policy::normalized_update_response_kind(opt_str(input, "kind")?)
         }),
@@ -224,9 +278,14 @@ pub fn call(name: &str, input: &Value) -> CoreResult<Value> {
             fs::write(&path, content.repeat(repeat)).map_err(|error| CoreError::io("write", error))?;
             json!({ "checksum": crypto::checksum::sha256_file(&path)? })
         }
-        "decryptChecksum" => json!({
-            "checksum": crypto::decrypt_checksum(str_or_empty(input, "checksum")?, str_or_empty(input, "publicKey")?)?
-        }),
+        "decryptChecksum" => {
+            let res =
+                crypto::decrypt_bundle_checksum(str_or_empty(input, "checksum")?, str_or_empty(input, "publicKey")?)?;
+            match res.ciphertext {
+                Some(ciphertext) => json!({ "checksum": res.plain, "ciphertextChecksum": ciphertext }),
+                None => json!({ "checksum": res.plain }),
+            }
+        }
         // What download.rs runs on a zip: session key, then in-place AES-CBC decryption.
         "decryptFile" => {
             let path = Path::new(req_str(input, "tempDir")?).join("bundle.zip");
@@ -356,6 +415,10 @@ pub(crate) fn engine_call(engine: &Engine, name: &str, input: &Value) -> Option<
             engine.plugin_periodic_tick_for_tests();
             Ok(json!({}))
         }
+        "pluginCheckRevert" => {
+            engine.plugin_check_revert_for_tests();
+            Ok(json!({}))
+        }
         // The launch sweep of download leftovers (normally run by the plugin load flow).
         "cleanupDownloadTempFiles" => {
             engine.cleanup_download_temp_files();
@@ -374,6 +437,13 @@ fn http_request(engine: &Engine, input: &Value) -> CoreResult<Value> {
     };
     let timeout = Duration::from_millis(opt_i64(input, "timeoutMs")?.unwrap_or(10_000).max(1) as u64);
     let client = Http::new(Arc::clone(&engine.host), user_agent, timeout);
+    client.set_https_only(input["httpsOnly"].as_bool().unwrap_or(false));
+    if let Some(allow) = input["allowDowngrade"].as_bool() {
+        client.set_allow_https_to_http_redirect(allow);
+    }
+    if let Some(http3) = input["http3"].as_bool().or_else(|| input["systemHttp"].as_bool()) {
+        client.set_system_http(http3);
+    }
     let url = req_str(input, "url")?;
     let headers_of =
         |headers: &[(String, String)]| -> Value { headers.iter().map(|(name, value)| json!([name, value])).collect() };
@@ -391,6 +461,7 @@ fn http_request(engine: &Engine, input: &Value) -> CoreResult<Value> {
             "status": head.status,
             "headers": headers_of(&head.headers),
             "bodyHex": hex_encode(&body),
+            "protocol": head.protocol,
         }));
     }
     let method = opt_str(input, "method")?.unwrap_or("GET");
@@ -403,5 +474,6 @@ fn http_request(engine: &Engine, input: &Value) -> CoreResult<Value> {
         "status": response.status,
         "headers": headers_of(&response.headers),
         "bodyHex": hex_encode(&response.body),
+        "protocol": response.protocol,
     }))
 }

@@ -95,7 +95,8 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
     bool use_engine_http = cj_get_bool(input, "useEngineHttp", false);
     bool https_only = cj_get_bool(input, "httpsOnly", false);
     bool allow_downgrade = cj_get_bool(input, "allowDowngrade", false);
-    bool http3 = cj_get_bool(input, "http3", true);
+    bool http3 = cj_has(input, "http3") ? cj_get_bool(input, "http3", true)
+                                        : cj_get_bool(input, "systemHttp", true);
     bool owns_client = !use_engine_http;
     cg_http *client = NULL;
     if (use_engine_http) {
@@ -166,6 +167,11 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
 
 bool cg_testing_net(struct cg_engine *engine, const char *name, const cj *input, cj **result, cg_error *err) {
     if (strcmp(name, "http") == 0) return http_request(engine, input, result, err);
+    if (strcmp(name, "pluginCheckRevert") == 0) {
+        cg_plugin_plugin_check_revert_for_tests(engine);
+        *result = cj_obj();
+        return true;
+    }
     return false;
 }
 

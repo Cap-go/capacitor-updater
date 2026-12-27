@@ -122,7 +122,13 @@ fn core_matches_shared_contract() {
             &json!({ "publicKey": pem, "checksum": case["input"]["checksumHex"] }),
             temp,
         )
-        .map(|value| json!({ "decryptedHex": value["checksum"] }));
+        .map(|value| match value.get("ciphertextChecksum") {
+            Some(ciphertext) => json!({
+                "decryptedHex": value["checksum"],
+                "ciphertextHex": ciphertext,
+            }),
+            None => json!({ "decryptedHex": value["checksum"] }),
+        });
         report.check(case["id"].as_str().unwrap(), actual, Some(&case["expect"]), None);
     }
     for case in cases("calcKeyId") {

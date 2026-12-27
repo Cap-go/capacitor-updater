@@ -61,6 +61,8 @@ pub struct Engine {
     pub(crate) plugin: plugin::Plugin,
     /// Set when the host releases the engine: callers waiting for a scheduled download return.
     pub(crate) downloads_detached: std::sync::atomic::AtomicBool,
+    /// Last `version_below_native` rejection message reported (latched per engine instance).
+    pub(crate) last_version_floor_rejection: Mutex<Option<String>>,
     weak: Weak<Engine>,
 }
 
@@ -75,6 +77,8 @@ impl Engine {
         );
         let timeout = Duration::from_millis(config.timeout_ms);
         let allow_downgrade = config.allow_https_to_http_redirect;
+        let https_only = config.https_only;
+        let http3 = config.http3;
         let engine = Arc::new_cyclic(|weak| Self {
             http: Http::new(host.clone(), user_agent, timeout),
             host,
@@ -84,9 +88,12 @@ impl Engine {
             downloads: Mutex::new(Default::default()),
             plugin: plugin::Plugin::default(),
             downloads_detached: Default::default(),
+            last_version_floor_rejection: Mutex::new(None),
             weak: weak.clone(),
         });
         engine.http.set_allow_https_to_http_redirect(allow_downgrade);
+        engine.http.set_https_only(https_only);
+        engine.http.set_system_http(http3);
         Ok(engine)
     }
 
@@ -119,7 +126,7 @@ impl Engine {
 
     /// Applies runtime settings (endpoints, ids, public key, preview session, timeout).
     pub fn configure(&self, value: &Value) -> CoreResult<()> {
-        let (user_agent, timeout, allow_downgrade) = {
+        let (user_agent, timeout, allow_downgrade, https_only, http3) = {
             let mut config = self.config_mut();
             // All or nothing: an invalid public key must not leave half the settings applied.
             let mut updated = config.clone();
@@ -135,11 +142,15 @@ impl Engine {
                 ),
                 Duration::from_millis(config.timeout_ms),
                 allow_downgrade,
+                config.https_only,
+                config.http3,
             )
         };
         self.http.set_user_agent(user_agent);
         self.http.set_timeout(timeout);
         self.http.set_allow_https_to_http_redirect(allow_downgrade);
+        self.http.set_https_only(https_only);
+        self.http.set_system_http(http3);
         Ok(())
     }
 

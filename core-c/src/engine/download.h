@@ -120,6 +120,8 @@ typedef struct {
     /* Emit `updateAvailable` / `downloadFailed` (hosts whose plugin layer reports those
      * events itself pass false). */
     bool emit_events;
+    /* Run transfer directly in-process, bypassing the host scheduleDownload hook. */
+    bool in_process;
 } cg_download_request;
 
 /* DownloadRequest::default(): empty strings, no manifest, every flag false. */
@@ -150,6 +152,7 @@ void cg_download_progress(cg_engine *engine, const char *id, int64_t percent);
 bool cg_download_cancel_download(cg_engine *engine, const char *version);
 bool cg_download_is_downloading(cg_engine *engine, const char *version);
 /* Refuses unencrypted delivery when a public key is configured (session_key_required). */
+bool cg_download_require_encryption_compiled(cg_engine *engine, cg_error *err);
 bool cg_download_require_session_key(cg_engine *engine, const char *session_key, const char *version,
                                      cg_error *err);
 bool cg_download_require_checksum(cg_engine *engine, const char *checksum, const char *version, cg_error *err);

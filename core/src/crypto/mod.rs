@@ -32,22 +32,77 @@ pub fn key_id(public_key: &str) -> String {
     cleaned.chars().take(20).collect()
 }
 
-/// Decrypts a bundle checksum signed with the private key.
+/// Plaintext and ciphertext SHA-256 digests recovered from a signed V4 bundle checksum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleChecksum {
+    /// SHA-256 of the decrypted bundle or file (lowercase hex).
+    pub plain: String,
+    /// SHA-256 of the encrypted bytes as served (lowercase hex). `None` without a public key.
+    pub ciphertext: Option<String>,
+}
+
+/// Size of the signed V4 checksum payload: SHA-256(plaintext) || SHA-256(ciphertext).
+pub const SIGNED_CHECKSUM_PAYLOAD_BYTES: usize = 64;
+pub const CIPHERTEXT_CHECKSUM_MISMATCH: &str =
+    "Checksum verification failed: encrypted bytes do not match the signed checksum";
+pub const MISSING_CIPHERTEXT_CHECKSUM: &str =
+    "Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo CLI.";
+
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Verifies the SHA-256 of encrypted bundle bytes against the signed ciphertext checksum
+/// BEFORE running AES-CBC decryption.
+pub fn verify_ciphertext_checksum(path: &std::path::Path, expected_hex: &str) -> CoreResult<()> {
+    if !is_sha256_hex(expected_hex) {
+        return Err(CoreError::new(
+            "missing_ciphertext_checksum",
+            MISSING_CIPHERTEXT_CHECKSUM,
+        ));
+    }
+    let actual = checksum::sha256_file(path)?;
+    if !expected_hex.eq_ignore_ascii_case(&actual) {
+        return Err(CoreError::new("checksum_fail", CIPHERTEXT_CHECKSUM_MISMATCH));
+    }
+    Ok(())
+}
+
+/// Verifies an already-computed ciphertext SHA-256 digest against the signed ciphertext checksum.
+pub fn verify_ciphertext_digest(actual_hex: &str, expected_hex: &str) -> CoreResult<()> {
+    if !is_sha256_hex(expected_hex) {
+        return Err(CoreError::new(
+            "missing_ciphertext_checksum",
+            MISSING_CIPHERTEXT_CHECKSUM,
+        ));
+    }
+    if !expected_hex.eq_ignore_ascii_case(actual_hex) {
+        return Err(CoreError::new("checksum_fail", CIPHERTEXT_CHECKSUM_MISMATCH));
+    }
+    Ok(())
+}
+
+/// Decrypts a V4 RSA-signed bundle checksum (even-length hex, 256-byte RSA-2048 block,
+/// 64-byte payload: SHA-256(plaintext) || SHA-256(ciphertext)).
 ///
-/// With no public key configured the checksum is returned unchanged. The
-/// encrypted checksum is hex (current CLI) or base64 (legacy CLI) and must be
-/// one RSA-2048 block. Returns lowercase hex (SHA-256, or legacy CRC32).
-pub fn decrypt_checksum(checksum: &str, public_key: &str) -> CoreResult<String> {
+/// With no public key configured the checksum is returned unchanged as `plain` with
+/// `ciphertext: None`. Legacy base64 checksums, odd-length hex, and 32-byte payloads are rejected.
+pub fn decrypt_bundle_checksum(checksum: &str, public_key: &str) -> CoreResult<BundleChecksum> {
     if public_key.is_empty() {
-        return Ok(checksum.to_string());
+        return Ok(BundleChecksum {
+            plain: checksum.to_string(),
+            ciphertext: None,
+        });
     }
-    let encrypted = if is_hex(checksum) {
-        hex_decode(checksum)
-    } else {
-        base64_decode(checksum)
+    if checksum.len() % 2 != 0 || !is_hex(checksum) {
+        return Err(CoreError::new(
+            "invalid_checksum",
+            "Checksum must be even-length hex when encryption is enabled",
+        ));
     }
-    .filter(|bytes| !bytes.is_empty())
-    .ok_or_else(|| CoreError::new("invalid_checksum", "Cannot decode checksum as hex or base64"))?;
+    let encrypted = hex_decode(checksum)
+        .filter(|bytes| !bytes.is_empty())
+        .ok_or_else(|| CoreError::new("invalid_checksum", "Cannot decode checksum as hex"))?;
 
     if encrypted.len() != 256 {
         return Err(CoreError::new(
@@ -60,7 +115,18 @@ pub fn decrypt_checksum(checksum: &str, public_key: &str) -> CoreResult<String> 
     }
     let key = cached_public_key(public_key)?;
     let decrypted = key.public_decrypt(&encrypted)?;
-    Ok(hex_encode(&decrypted))
+    if decrypted.len() != SIGNED_CHECKSUM_PAYLOAD_BYTES {
+        return Err(CoreError::new("invalid_checksum", MISSING_CIPHERTEXT_CHECKSUM));
+    }
+    Ok(BundleChecksum {
+        plain: hex_encode(&decrypted[..32]),
+        ciphertext: Some(hex_encode(&decrypted[32..])),
+    })
+}
+
+/// Convenience wrapper returning only the plaintext SHA-256 hex digest from a V4 signed checksum.
+pub fn decrypt_checksum(checksum: &str, public_key: &str) -> CoreResult<String> {
+    Ok(decrypt_bundle_checksum(checksum, public_key)?.plain)
 }
 
 /// The configured public key parsed once (manifests decrypt one checksum per file).

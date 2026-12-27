@@ -693,9 +693,10 @@ static bool require_manifest_https(cg_engine *engine, const cg_download_request 
 
 bool cg_manifest_download_manifest(cg_engine *engine, const cg_download_request *request, cg_bundle_info *out,
                                    cg_error *err) {
-    if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
-    if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) return false;
     if (!require_manifest_https(engine, request, request->manifest, NULL, err)) return false;
+    if (!cg_store_require_version_not_below_builtin(engine, request->version, err)) return false;
+    if (!cg_download_require_encryption_compiled(engine, err)) return false;
+    if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) return false;
     char *blocked = cg_host_before_download(&engine->host);
     if (blocked) return cg_err_set_own(err, "download_blocked", blocked);
     cg_bundle_info existing;
@@ -1325,6 +1326,11 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
     const char *id = record->id;
     int64_t started_ms = cg_mono_ms();
     size_t entries = cj_is_arr(manifest) ? cj_len(manifest) : 0;
+    if (!cg_download_require_encryption_compiled(engine, err)) {
+        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
+                                      "prepare_or_schedule", err->code, err->code, 0);
+        return false;
+    }
     if (!cg_download_require_session_key(engine, request->session_key, request->version, err)) {
         emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
                                       "prepare_or_schedule", err->code, err->code, 0);

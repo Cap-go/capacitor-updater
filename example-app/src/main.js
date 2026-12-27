@@ -1,5 +1,7 @@
 import './style.css';
+import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
+import { SplashScreen } from '@capacitor/splash-screen';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 
 if (window.__capgoProbe) {
@@ -9,6 +11,8 @@ console.log('[Harness] module boot', window.__capgoProbe ?? null);
 
 const plugin = CapacitorUpdater;
 const platform = Capacitor.getPlatform();
+const isMaestroE2E =
+  import.meta.env.VITE_CAPGO_MAESTRO_BUILD === 'true' || window.__capgoMaestroIsE2E === true;
 const buildLabel = import.meta.env.VITE_CAPGO_APP_LABEL ?? 'manual-build';
 const scenarioId = import.meta.env.VITE_CAPGO_SCENARIO ?? 'manual';
 const directUpdateMode = import.meta.env.VITE_CAPGO_DIRECT_UPDATE ?? 'false';
@@ -79,6 +83,16 @@ const elements = {
   currentBundle: requireElement('current-bundle'),
   currentBundleSource: requireElement('current-bundle-source'),
   debugOutput: requireElement('debug-output'),
+  demoApplyUpdate: requireElement('demo-apply-update'),
+  demoBundleChip: requireElement('demo-bundle-chip'),
+  demoChannelChip: requireElement('demo-channel-chip'),
+  demoCheckUpdate: requireElement('demo-check-update'),
+  demoDownloadUpdate: requireElement('demo-download-update'),
+  demoLastDownload: requireElement('demo-last-download'),
+  demoLatestChip: requireElement('demo-latest-chip'),
+  demoNextBundle: requireElement('demo-next-bundle'),
+  demoNotifyChip: requireElement('demo-notify-chip'),
+  demoReloadApp: requireElement('demo-reload-app'),
   downloadCompleteEventState: requireElement('download-complete-event-state'),
   downloadCompleteEvent: requireElement('download-complete-event'),
   directUpdateMode: requireElement('direct-update-mode'),
@@ -105,12 +119,12 @@ const elements = {
   lastError: requireElement('last-error'),
   latestVersionState: requireElement('latest-version-state'),
   listChannelsState: requireElement('list-channels-state'),
-  majorEvent: requireElement('major-event'),
   nextBundle: requireElement('next-bundle'),
   noNeedUpdateEventState: requireElement('no-need-update-event-state'),
   noNeedUpdateEvent: requireElement('no-need-update-event'),
   notifyStatus: requireElement('notify-status'),
   output: requireElement('plugin-output'),
+  qaToolsDetails: requireElement('qa-tools-details'),
   quickActions: requireElement('quick-actions'),
   quickRunSmokeSequenceButton: requireElement('quick-run-smoke-sequence'),
   refreshButton: requireElement('refresh-state'),
@@ -150,6 +164,7 @@ let refreshStatePromise = null;
 let refreshStateQueued = false;
 let actionInProgress = false;
 let sequenceInProgress = false;
+let smokeSequenceStatus = 'idle';
 let lastTouchLikeActionAt = 0;
 let lastGlobalActionTriggerAt = 0;
 let suppressNonSequenceActionsUntil = 0;
@@ -185,10 +200,10 @@ const quickActionIds = [
   'open-app-store',
   'queue-boot-verify-persisted-config',
 ];
-const smokeSequenceDefaultDelayMs = 150;
-const smokeSequenceMutationDelayMs = 300;
+const smokeSequenceDefaultDelayMs = isMaestroE2E ? 0 : 150;
+const smokeSequenceMutationDelayMs = isMaestroE2E ? 0 : 300;
 const actionTriggerCooldownMs = 250;
-const reloadActionTriggerCooldownMs = 8000;
+const reloadActionTriggerCooldownMs = isMaestroE2E ? 1500 : 8000;
 const smokeSequenceExtendedSettleActionIds = new Set([
   'set-app-id',
   'set-custom-id',
@@ -289,6 +304,23 @@ const smokeSequenceActionIdsByScenario = {
   ],
 };
 
+// One token per WebView page session: a bundle reload in the same WebView keeps it, a new app process starts
+// without it. E2E flows compare it across a background install to prove the app was resumed, not relaunched.
+// Only a 32-hex token is valid: the 'unavailable' fallback never matches, so a flow cannot pass without storage.
+const WEB_SESSION_STORAGE_KEY = 'capgo-e2e-web-session';
+const webSessionId = (() => {
+  try {
+    let id = window.sessionStorage.getItem(WEB_SESSION_STORAGE_KEY);
+    if (!id) {
+      id = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      window.sessionStorage.setItem(WEB_SESSION_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'unavailable';
+  }
+})();
+
 const state = {
   autoUpdateAvailable: 'loading',
   autoUpdateEnabled: 'loading',
@@ -305,7 +337,6 @@ const state = {
     downloadComplete: 'none',
     downloadFailed: 'none',
     flexibleUpdate: 'none',
-    majorAvailable: 'none',
     noNeedUpdate: 'none',
     set: 'none',
     setNext: 'none',
@@ -317,6 +348,7 @@ const state = {
   getChannelResult: null,
   getChannelReadMarker: 'not-run',
   harnessReady: false,
+  runtimeUrlsReady: false,
   lastGetLatestCheck: 'not-run',
   lastListChannelsCheck: 'not-run',
   lastPrivateChannelCheck: 'not-run',
@@ -364,7 +396,8 @@ function getServerBaseUrl() {
 }
 
 function pause(ms) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+  const delayMs = isMaestroE2E ? Math.min(ms, Math.max(0, Math.floor(ms * 0.2))) : ms;
+  return new Promise((resolve) => window.setTimeout(resolve, delayMs));
 }
 
 function getSmokeSequenceDelayMs(actionId) {
@@ -584,16 +617,16 @@ function formatEventMarkerValue(eventName, payload) {
   );
 }
 
+/**
+ * Stores the latest value seen for an updater event type, shown in the event status lines.
+ * @param {string} eventName The updaterEvent type.
+ * @param {object | undefined} payload The updaterEvent data.
+ */
 function recordEventMarker(eventName, payload) {
   const markerValue = formatEventMarkerValue(eventName, payload);
 
   if (eventName === 'breakingAvailable') {
     state.eventMarkers.breakingAvailable = markerValue;
-    return;
-  }
-
-  if (eventName === 'majorAvailable') {
-    state.eventMarkers.majorAvailable = markerValue;
     return;
   }
 
@@ -780,6 +813,22 @@ async function refreshState() {
   }
 }
 
+function publishHarnessMarker(markerId, outcome = 'success') {
+  const marker = `${markerId}:${outcome}`;
+  state.lastActionMarker = marker;
+  state.lastActionResult = marker;
+  state.lastPhase = marker;
+  if (outcome === 'success') {
+    state.lastError = null;
+  }
+  window.localStorage.setItem(lastActionMarkerStorageKey, marker);
+  window.localStorage.setItem(lastActionResultStorageKey, marker);
+  elements.heroResultMarker.textContent = `Marker: ${marker}`;
+  elements.resultMarker.textContent = `M:${marker}`;
+  renderState();
+}
+
+/** Writes the current harness state into the page, including the event status lines Maestro asserts. */
 function renderState() {
   const serverDebug = state.serverDebug?.debug ?? null;
   const lastUpdatePayload = serverDebug?.lastUpdateRequest?.payload ?? {};
@@ -807,7 +856,11 @@ function renderState() {
   elements.noNeedUpdateEventState.textContent = `No need update event: ${state.eventMarkers.noNeedUpdate}`;
   elements.updateFailedEventState.textContent = `Update failed event: ${state.eventMarkers.updateFailed}`;
   elements.actionStatus.textContent = `Status: ${state.lastPhase}`;
-  elements.harnessReady.textContent = `Harness ready: ${state.harnessReady ? 'yes' : 'no'}`;
+  const runtimeUrlsLabel =
+    scenarioId === 'manual-manifest'
+      ? ` | Runtime URLs: ${state.runtimeUrlsReady ? 'ready' : 'pending'}`
+      : '';
+  elements.harnessReady.textContent = `Harness ready: ${state.harnessReady ? 'yes' : 'no'}${runtimeUrlsLabel}`;
   elements.scenarioId.textContent = `Scenario: ${scenarioId}`;
   elements.directUpdateMode.textContent = `Direct update mode: ${directUpdateMode}`;
   elements.serverUrl.textContent = `Server URL: ${serverUrl}`;
@@ -858,11 +911,32 @@ function renderState() {
   elements.downloadFailedEvent.textContent = `downloadFailed event: ${state.eventMarkers.downloadFailed}`;
   elements.noNeedUpdateEvent.textContent = `noNeedUpdate event: ${state.eventMarkers.noNeedUpdate}`;
   elements.breakingEvent.textContent = `breakingAvailable event: ${state.eventMarkers.breakingAvailable}`;
-  elements.majorEvent.textContent = `majorAvailable event: ${state.eventMarkers.majorAvailable}`;
   elements.flexibleUpdateEvent.textContent = `flexible update event: ${state.eventMarkers.flexibleUpdate}`;
+
+  const notifyReady = String(state.notifyStatus ?? '').toLowerCase();
+  const notifyChipClass =
+    notifyReady.includes('yes') || notifyReady.includes('ready') || notifyReady.includes('ok')
+      ? 'status-chip status-chip-ok'
+      : notifyReady.includes('fail') || notifyReady.includes('error')
+        ? 'status-chip status-chip-warn'
+        : 'status-chip status-chip-pending';
+  elements.demoNotifyChip.className = notifyChipClass;
+  elements.demoNotifyChip.textContent = `App ready: ${state.notifyStatus}`;
+  elements.demoChannelChip.textContent = `Channel: ${state.getChannelResult?.channel ?? 'none'}`;
+  elements.demoBundleChip.textContent = `Active bundle: ${getBundleVersion(state.currentBundle)}`;
+  elements.demoLatestChip.textContent = `Server latest: ${state.lastLatest?.version ?? 'none'}`;
+  elements.demoNextBundle.textContent = `Queued next bundle: ${getBundleVersion(state.nextBundle)}`;
+  elements.demoLastDownload.textContent = `Last download: ${state.lastDownload}`;
+  renderDemoActionButtons();
+
+  // Web session comes first: Maestro's copyTextFrom keeps only the first 512 characters of an iOS element,
+  // and the full summary is longer than that.
   elements.e2eSummary.textContent =
+    `Web session: ${webSessionId} | ` +
+    `Smoke sequence: ${smokeSequenceStatus} | ` +
+    `Action marker: ${state.lastActionMarker} | ` +
     `M:${state.lastActionMarker} | ` +
-    `Harness: ${state.harnessReady ? 'ready' : 'pending'} | ` +
+    `Harness: ${state.harnessReady ? 'ready' : 'pending'}${runtimeUrlsLabel} | ` +
     `Build label: ${buildLabel} | ` +
     `Scenario: ${scenarioId} | ` +
     `Direct update mode: ${directUpdateMode} | ` +
@@ -903,6 +977,7 @@ function renderState() {
   window.localStorage.setItem(lastPhaseStorageKey, state.lastPhase);
 
   logHarnessState(harnessSnapshot);
+  syncContentOffsetForBanner();
 }
 
 function resetScrollPosition() {
@@ -920,7 +995,11 @@ function resetScrollPosition() {
   window.setTimeout(scrollToTop, 500);
 }
 
-async function waitForCondition(check, timeoutMs = 45000, intervalMs = 500) {
+async function waitForCondition(
+  check,
+  timeoutMs = 45000,
+  intervalMs = isMaestroE2E ? 150 : 500,
+) {
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
@@ -1037,6 +1116,29 @@ async function getLatestInactiveBundleOrThrow() {
   }
 
   return latestInactive;
+}
+
+async function getBundleForSetBundleErrorTest() {
+  if (!allowManualBundleError) {
+    const pickDownloadedBundle = () =>
+      [...(state.bundles ?? [])]
+        .filter((bundle) => bundle?.id && bundle.id !== 'builtin')
+        .sort(sortBundlesByDownloadDate)[0] ?? null;
+
+    let bundle = pickDownloadedBundle();
+    if (!bundle) {
+      await refreshState();
+      bundle = pickDownloadedBundle();
+    }
+
+    if (!bundle?.id) {
+      throw new Error('No downloaded bundle is available for setBundleError guard test.');
+    }
+
+    return bundle;
+  }
+
+  return getLatestInactiveBundleOrThrow();
 }
 
 function formatResult(result) {
@@ -1390,44 +1492,96 @@ async function fetchJson(url, options = {}) {
   }
 }
 
-async function resetServerRelease() {
-  const endpoint = createServerEndpoint('/api/control/reset');
+async function callServerControl(name, path, marker) {
+  const endpoint = createServerEndpoint(path);
 
   if (!endpoint) {
     throw new Error('Server control endpoint is not available.');
   }
 
   try {
-    console.log('[Harness] resetServerRelease', endpoint);
+    console.log(`[Harness] ${name}`, endpoint);
     await fetchJson(endpoint);
-    await refreshServerState();
-    renderState();
+    publishHarnessMarker(marker, 'success');
+    void refreshServerState()
+      .then(() => {
+        renderState();
+      })
+      .catch((refreshError) => {
+        console.error(`[Harness] ${name} refresh failed`, refreshError);
+      });
     return state.serverDebug;
   } catch (error) {
     const message = error?.message ?? String(error);
-    addEvent('resetServerRelease() failed', { endpoint, message });
+    addEvent(`${name}() failed`, { endpoint, message });
     throw error;
   }
 }
 
-async function advanceServerRelease() {
-  const endpoint = createServerEndpoint('/api/control/advance');
+function resetServerRelease() {
+  return callServerControl('resetServerRelease', '/api/control/reset', 'reset');
+}
 
-  if (!endpoint) {
-    throw new Error('Server control endpoint is not available.');
+async function purgeDownloadedBundlesAfterServerReset() {
+  if (!scenarioId.includes('manifest')) {
+    return;
   }
 
-  try {
-    console.log('[Harness] advanceServerRelease', endpoint);
-    await fetchJson(endpoint);
-    await refreshServerState();
-    renderState();
-    return state.serverDebug;
-  } catch (error) {
-    const message = error?.message ?? String(error);
-    addEvent('advanceServerRelease() failed', { endpoint, message });
-    throw error;
+  await refreshState();
+
+  const activeBundleId = state.currentBundle?.id;
+  const nextBundleId = state.nextBundle?.id;
+  const hasActiveDownloadedBundle = activeBundleId && activeBundleId !== 'builtin';
+  const hasQueuedBundle = Boolean(nextBundleId);
+
+  if (hasActiveDownloadedBundle || hasQueuedBundle) {
+    try {
+      await plugin.reset();
+    } catch (error) {
+      throw new Error(
+        `purgeDownloadedBundlesAfterServerReset: reset to builtin before purge failed: ${error?.message ?? String(error)}`,
+      );
+    }
+    await refreshState();
   }
+
+  let purgePasses = 0;
+  while (purgePasses < 20) {
+    purgePasses += 1;
+    await refreshState();
+    const inactive = getLatestInactiveBundle(state.bundles ?? []);
+    if (!inactive?.id) {
+      break;
+    }
+    try {
+      await plugin.delete({ id: inactive.id });
+    } catch (error) {
+      throw new Error(
+        `purgeDownloadedBundlesAfterServerReset: delete ${inactive.id} failed: ${error?.message ?? String(error)}`,
+      );
+    }
+  }
+
+  const listResult = await plugin.list();
+  const remaining = (listResult?.bundles ?? []).filter(
+    (bundle) => bundle?.id && bundle.id !== 'builtin',
+  );
+  if (remaining.length > 0) {
+    const blockedIds = remaining.map((bundle) => bundle.id).join(', ');
+    throw new Error(
+      `purgeDownloadedBundlesAfterServerReset: ${remaining.length} bundle(s) still on disk (${blockedIds}). Reset to builtin or clear next before server reset.`,
+    );
+  }
+
+  state.lastDownloadedBundleId = null;
+  state.lastDownloadedBundleVersion = null;
+  void refreshState().catch((refreshError) => {
+    console.error('[Harness] purgeDownloadedBundlesAfterServerReset refresh failed', refreshError);
+  });
+}
+
+function advanceServerRelease() {
+  return callServerControl('advanceServerRelease', '/api/control/advance', 'advance');
 }
 
 async function verifyPersistedRuntimeConfig(options = {}) {
@@ -2222,7 +2376,12 @@ const actions = [
     description: 'Reset the fake OTA server back to the first release for this scenario.',
     showWhen: () => serverUrl.startsWith('http'),
     markerId: 'reset',
-    run: async () => resetServerRelease(),
+    skipRefresh: true,
+    run: async () => {
+      const serverDebug = await resetServerRelease();
+      await purgeDownloadedBundlesAfterServerReset();
+      return serverDebug;
+    },
   },
   {
     id: 'advance-server-release',
@@ -2232,6 +2391,7 @@ const actions = [
     description: 'Move the fake OTA server to the next release in the scenario.',
     showWhen: () => serverUrl.startsWith('http'),
     markerId: 'advance',
+    skipRefresh: true,
     run: async () => advanceServerRelease(),
   },
   {
@@ -2528,13 +2688,14 @@ const actions = [
     quickButtonLabel: 'Quick mark bundle error',
     description: 'Mark the newest inactive bundle as failed in manual mode.',
     showWhen: () => serverUrl.startsWith('http'),
+    skipRefresh: true,
     markerId: 'bundle',
     successMarker: (result) =>
       result?.outcome === 'expected-rejection'
         ? 'Action marker: bundle:expected-rejection'
         : 'Action marker: bundle:success',
     run: async () => {
-      const bundle = await getLatestInactiveBundleOrThrow();
+      const bundle = await getBundleForSetBundleErrorTest();
 
       if (!allowManualBundleError) {
         return expectConfiguredRejection(
@@ -2636,6 +2797,13 @@ function getActionTriggerCooldown(action) {
   return action.reloadsApp ? reloadActionTriggerCooldownMs : actionTriggerCooldownMs;
 }
 
+async function waitForPendingRefresh(label) {
+  if (!refreshStatePromise) {
+    return;
+  }
+  await withTimeout(label, () => refreshStatePromise, 20000);
+}
+
 async function runAction(action, values, options = {}) {
   const skipRefresh = options.skipRefresh ?? action.skipRefresh ?? false;
   const actionMarker = actionMarkers.get(action.id);
@@ -2643,6 +2811,10 @@ async function runAction(action, values, options = {}) {
   const actionTriggerCooldown = getActionTriggerCooldown(action);
   actionInProgress = true;
   suppressActionTriggersUntil = Date.now() + actionTriggerCooldown;
+  // A previous action's background refresh must not land after this action's markers.
+  if (!skipRefresh) {
+    await waitForPendingRefresh(`pending refreshState before ${action.id}`);
+  }
   state.lastAction = action.label;
   state.lastActionMarker = `${actionMarkerId}:${action.reloadsApp ? 'reloading' : 'running'}`;
   state.lastActionResult = `${action.id}:running`;
@@ -2658,6 +2830,7 @@ async function runAction(action, values, options = {}) {
   if (actionMarker) {
     actionMarker.textContent = `Action marker: ${actionMarkerId}:${action.reloadsApp ? 'reloading' : 'running'}`;
   }
+  renderState();
 
   try {
     const result = await action.run(values ?? {});
@@ -2680,9 +2853,6 @@ async function runAction(action, values, options = {}) {
       return result;
     }
 
-    if (!skipRefresh) {
-      await refreshState();
-    }
     state.lastActionMarker = `${actionMarkerId}:${actionOutcome}`;
     state.lastActionResult = `${action.id}:${actionOutcome}`;
     state.lastPhase = `${action.id}:${actionOutcome}`;
@@ -2697,6 +2867,11 @@ async function runAction(action, values, options = {}) {
           : `Action marker: ${actionMarkerId}:${actionOutcome}`;
     }
     renderState();
+    if (!skipRefresh) {
+      void refreshState().catch((refreshError) => {
+        console.error(`Post-action refresh failed for ${action.id}`, refreshError);
+      });
+    }
     return result;
   } catch (error) {
     const message = error?.message ?? String(error);
@@ -2717,6 +2892,7 @@ async function runAction(action, values, options = {}) {
   } finally {
     actionInProgress = false;
     suppressActionTriggersUntil = Date.now() + actionTriggerCooldown;
+    renderDemoActionButtons();
   }
 }
 
@@ -2726,9 +2902,10 @@ async function runSmokeSequence() {
   }
 
   const sequenceActions = getSmokeSequenceActions();
-  suppressNonSequenceActionsUntil = Date.now() + 1500;
+  suppressNonSequenceActionsUntil = Date.now() + (isMaestroE2E ? 200 : 1500);
 
   smokeSequencePromise = (async () => {
+    smokeSequenceStatus = 'running';
     elements.sequenceStatus.textContent = 'Sequence: running';
     elements.resultMarker.textContent = 'M:smoke-sequence:running';
     elements.output.textContent = 'Running smoke test sequence...';
@@ -2736,18 +2913,6 @@ async function runSmokeSequence() {
     elements.quickRunSmokeSequenceButton.disabled = true;
     state.sequenceRuns += 1;
     sequenceInProgress = true;
-
-    if (refreshStatePromise) {
-      try {
-        await withTimeout(
-          'pending refreshState before smoke sequence',
-          () => refreshStatePromise,
-          10000,
-        );
-      } catch (error) {
-        console.warn('Continuing smoke sequence after refresh wait timeout', error);
-      }
-    }
 
     state.lastAction = 'Smoke test sequence';
     state.lastActionMarker = 'smoke-sequence:running';
@@ -2760,6 +2925,8 @@ async function runSmokeSequence() {
     renderState();
 
     try {
+      await waitForCondition(() => !actionInProgress, 20000, 100);
+      await waitForPendingRefresh('pending refreshState before smoke sequence');
       for (const action of sequenceActions) {
         state.lastPhase = `smoke-sequence:next:${action.id}`;
         renderState();
@@ -2768,7 +2935,7 @@ async function runSmokeSequence() {
         await withTimeout(
           `smoke action ${action.id}`,
           () => runAction(action, values, { skipRefresh: true }),
-          action.smokeTimeoutMs ?? 45000,
+          action.smokeTimeoutMs ?? (isMaestroE2E ? 25000 : 45000),
         );
         await pause(getSmokeSequenceDelayMs(action.id));
       }
@@ -2781,6 +2948,7 @@ async function runSmokeSequence() {
       window.localStorage.setItem(lastActionStorageKey, state.lastAction);
       window.localStorage.setItem(lastActionMarkerStorageKey, state.lastActionMarker);
       window.localStorage.setItem(lastActionResultStorageKey, state.lastActionResult);
+      smokeSequenceStatus = 'success';
       elements.sequenceStatus.textContent = 'Sequence: success';
       elements.resultMarker.textContent = 'M:smoke-sequence:success';
       renderState();
@@ -2800,6 +2968,7 @@ async function runSmokeSequence() {
       window.localStorage.setItem(lastActionStorageKey, state.lastAction);
       window.localStorage.setItem(lastActionMarkerStorageKey, state.lastActionMarker);
       window.localStorage.setItem(lastActionResultStorageKey, state.lastActionResult);
+      smokeSequenceStatus = 'error';
       elements.sequenceStatus.textContent = 'Sequence: error';
       elements.resultMarker.textContent = `M:${state.lastActionResult}`;
       elements.output.textContent = `Error: ${failureSummary}`;
@@ -2812,6 +2981,7 @@ async function runSmokeSequence() {
       elements.runSmokeSequenceButton.disabled = false;
       elements.quickRunSmokeSequenceButton.disabled = false;
       smokeSequencePromise = null;
+      renderDemoActionButtons();
     }
   })();
 
@@ -3026,54 +3196,288 @@ function renderQuickActions() {
   });
 }
 
+function triggerQuickAction(actionId) {
+  const action = getActionById(actionId);
+  if (action.showWhen && !action.showWhen()) {
+    elements.output.textContent = `${action.label} is not available in this configuration.`;
+    return;
+  }
+  const values = Object.fromEntries(
+    (action.inputs || []).map((input) => [input.name, input.value || '']),
+  );
+  void runAction(action, values).catch((error) => {
+    console.error(`Demo action ${actionId} failed`, error);
+  });
+}
+
+function syncContentOffsetForBanner() {
+  const bannerHeight = elements.e2eSummary.getBoundingClientRect().height;
+  const offset = Math.ceil(bannerHeight + 20);
+  document.documentElement.style.setProperty('--content-offset-top', `${offset}px`);
+}
+
+function renderDemoActionButtons() {
+  const demoBusy = actionInProgress || sequenceInProgress;
+  for (const button of [
+    elements.demoCheckUpdate,
+    elements.demoDownloadUpdate,
+    elements.demoApplyUpdate,
+    elements.demoReloadApp,
+  ]) {
+    button.disabled = demoBusy;
+    button.setAttribute('aria-busy', demoBusy ? 'true' : 'false');
+  }
+}
+
+const maestroPinnedActionIdsByScenario = {
+  'manual-zip-config-guards': [
+    'get-latest',
+    'reset-server-release',
+    'download-latest-bundle',
+    'set-bundle-error',
+  ],
+  'manual-manifest': [
+    'set-runtime-urls',
+    'reset-server-release',
+    'download-latest-bundle',
+    'queue-last-downloaded-bundle',
+    'reload-app',
+  ],
+};
+
+function configureQaToolsPanel() {
+  const panel = elements.qaToolsDetails;
+  const openOnNative = platform !== 'web';
+
+  panel.classList.toggle('qa-tools-native-open', openOnNative);
+}
+
+function clearElementChildren(element) {
+  while (element.firstChild) {
+    element.removeChild(element.firstChild);
+  }
+}
+
+function scrollHarnessElementIntoView(element) {
+  if (!element) {
+    return false;
+  }
+
+  element.scrollIntoView({
+    block: 'center',
+    inline: 'nearest',
+    behavior: isMaestroE2E ? 'instant' : 'smooth',
+  });
+  return true;
+}
+
+function focusQuickAction(actionId) {
+  return scrollHarnessElementIntoView(document.getElementById(`quick-action-${actionId}`));
+}
+
+function focusByVisibleText(label) {
+  const nodes = document.querySelectorAll('button, [role="button"]');
+
+  for (const node of nodes) {
+    if ((node.textContent ?? '').trim().includes(label)) {
+      return scrollHarnessElementIntoView(node);
+    }
+  }
+
+  return false;
+}
+
+async function handleMaestroDeepLink(rawUrl) {
+  if (import.meta.env.VITE_CAPGO_MAESTRO_BUILD !== 'true' || !rawUrl?.startsWith('capgo-maestro://')) {
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return;
+  }
+
+  const route = parsed.host;
+  const value = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+
+  if (route === 'action' && value) {
+    focusQuickAction(value);
+    return;
+  }
+
+  if (route === 'focus-text' && value) {
+    focusByVisibleText(value);
+    return;
+  }
+
+  if (route === 'harness' && value === 'smoke-sequence') {
+    scrollHarnessElementIntoView(elements.quickRunSmokeSequenceButton);
+    return;
+  }
+
+  if (route === 'run' && value === 'smoke-sequence') {
+    await runSmokeSequence();
+    return;
+  }
+
+  if (route === 'run' && value === 'refresh-state') {
+    await refreshState();
+  }
+}
+
+async function attachMaestroDeepLinks() {
+  if (import.meta.env.VITE_CAPGO_MAESTRO_BUILD !== 'true' || !Capacitor.isPluginAvailable('App')) {
+    return;
+  }
+
+  try {
+    await App.addListener('appUrlOpen', ({ url }) => {
+      void handleMaestroDeepLink(url).catch((error) => console.error('Maestro deep link failed', error));
+    });
+    const launch = await App.getLaunchUrl();
+    if (launch?.url) {
+      await handleMaestroDeepLink(launch.url);
+    }
+  } catch (error) {
+    console.error('Maestro deep links unavailable', error);
+  }
+}
+
+function pinMaestroQuickActions() {
+  if (platform === 'web') {
+    return;
+  }
+
+  const host = document.getElementById('maestro-pinned-actions');
+  if (!host) {
+    return;
+  }
+
+  clearElementChildren(host);
+  const smokeWrap = document.createElement('div');
+  smokeWrap.className = 'maestro-pinned-smoke';
+  smokeWrap.appendChild(elements.quickRunSmokeSequenceButton);
+  host.appendChild(smokeWrap);
+
+  const pinIds = maestroPinnedActionIdsByScenario[scenarioId] ?? [];
+  for (const actionId of pinIds) {
+    const button = document.getElementById(`quick-action-${actionId}`);
+    if (button) {
+      host.appendChild(button);
+    }
+  }
+}
+
+async function ensureManualManifestRuntimeUrls() {
+  if (scenarioId !== 'manual-manifest' || !serverUrl.startsWith('http')) {
+    return;
+  }
+
+  if (!allowModifyUrl) {
+    state.runtimeUrlsReady = true;
+    renderState();
+    return;
+  }
+
+  const runtimeUrlsAction = getActionById('set-runtime-urls');
+  for (let attempt = 1; attempt <= 12; attempt += 1) {
+    try {
+      await runAction(runtimeUrlsAction, {}, { skipRefresh: true });
+      state.runtimeUrlsReady = true;
+      publishHarnessMarker('set-runtime-urls', 'success');
+      renderState();
+      return;
+    } catch (error) {
+      console.error(`Bootstrap set-runtime-urls attempt ${attempt} failed`, error);
+      await pause(attempt <= 4 ? 500 : 1500);
+    }
+  }
+
+  publishHarnessMarker('set-runtime-urls', 'error');
+  renderState();
+}
+
+function bindDemoActions() {
+  bindActionButton(elements.demoCheckUpdate, () => {
+    if (shouldIgnoreActionTrigger() || shouldIgnoreNonSequenceActionTrigger()) {
+      return;
+    }
+    triggerQuickAction('get-latest');
+  });
+
+  bindActionButton(elements.demoDownloadUpdate, () => {
+    if (shouldIgnoreActionTrigger() || shouldIgnoreNonSequenceActionTrigger()) {
+      return;
+    }
+    triggerQuickAction('download-latest-bundle');
+  });
+
+  bindActionButton(elements.demoApplyUpdate, () => {
+    if (shouldIgnoreActionTrigger() || shouldIgnoreNonSequenceActionTrigger()) {
+      return;
+    }
+    triggerQuickAction('set-last-downloaded-bundle');
+  });
+
+  bindActionButton(elements.demoReloadApp, () => {
+    if (shouldIgnoreActionTrigger() || shouldIgnoreNonSequenceActionTrigger()) {
+      return;
+    }
+    triggerQuickAction('reload-app');
+  });
+}
+
+/** Subscribes once to the single updaterEvent listener and routes each event type to the harness UI. */
 async function attachListeners() {
   if (listenersAttached) {
     return;
   }
 
-  const listenerDefinitions = [
-    { eventName: 'appReady', label: 'App ready event', refreshAfter: true },
-    { eventName: 'appReloaded', label: 'App reloaded event', refreshAfter: true },
-    { eventName: 'breakingAvailable', label: 'Breaking update event', refreshAfter: false },
-    { eventName: 'channelPrivate', label: 'Channel private event', refreshAfter: false },
-    { eventName: 'download', label: 'Download progress', refreshAfter: false },
-    { eventName: 'downloadComplete', label: 'Download complete', refreshAfter: true },
-    { eventName: 'downloadFailed', label: 'Download failed', refreshAfter: true },
-    { eventName: 'majorAvailable', label: 'Major update event', refreshAfter: false },
-    { eventName: 'noNeedUpdate', label: 'No need update event', refreshAfter: false },
-    {
-      eventName: 'onFlexibleUpdateStateChange',
-      label: 'Flexible update event',
-      refreshAfter: false,
-    },
-    { eventName: 'set', label: 'Set event', refreshAfter: true },
-    { eventName: 'setNext', label: 'Set next event', refreshAfter: true },
-    { eventName: 'updateAvailable', label: 'Update available event', refreshAfter: false },
-    { eventName: 'updateFailed', label: 'Update failed event', refreshAfter: true },
-  ];
+  // Since 9.0.0 every plugin event arrives through the single updaterEvent listener as { type, data }.
+  const eventDefinitions = {
+    appReady: { label: 'App ready event', refreshAfter: true },
+    appReloaded: { label: 'App reloaded event', refreshAfter: true },
+    breakingAvailable: { label: 'Breaking update event', refreshAfter: false },
+    channelPrivate: { label: 'Channel private event', refreshAfter: false },
+    download: { label: 'Download progress', refreshAfter: false },
+    downloadComplete: { label: 'Download complete', refreshAfter: true },
+    downloadFailed: { label: 'Download failed', refreshAfter: true },
+    noNeedUpdate: { label: 'No need update event', refreshAfter: false },
+    onFlexibleUpdateStateChange: { label: 'Flexible update event', refreshAfter: false },
+    set: { label: 'Set event', refreshAfter: true },
+    setNext: { label: 'Set next event', refreshAfter: true },
+    updateAvailable: { label: 'Update available event', refreshAfter: isMaestroE2E },
+    updateFailed: { label: 'Update failed event', refreshAfter: true },
+  };
 
-  await Promise.all(
-    listenerDefinitions.map(({ eventName, label, refreshAfter }) =>
-      plugin.addListener(eventName, async (payload) => {
-        recordEventMarker(eventName, payload);
+  await plugin.addListener('updaterEvent', async (event) => {
+    const eventName = event?.type;
+    const payload = event?.data;
+    const definition = eventDefinitions[eventName];
+    if (!definition) {
+      // The harness UI only tracks the event types above (for example it ignores updateCheckResult).
+      return;
+    }
 
-        if (eventName === 'downloadComplete') {
-          state.lastDownload = getBundleVersion(payload?.bundle ?? payload);
-        }
+    recordEventMarker(eventName, payload);
 
-        if (eventName === 'updateFailed') {
-          state.failedUpdate = payload;
-        }
+    if (eventName === 'downloadComplete') {
+      state.lastDownload = getBundleVersion(payload?.bundle ?? payload);
+    }
 
-        addEvent(label, payload);
-        renderState();
+    if (eventName === 'updateFailed') {
+      state.failedUpdate = payload;
+    }
 
-        if (refreshAfter) {
-          await refreshState();
-        }
-      }),
-    ),
-  );
+    addEvent(definition.label, payload);
+    renderState();
+
+    if (definition.refreshAfter) {
+      await refreshState();
+    }
+  });
 
   listenersAttached = true;
 }
@@ -3084,14 +3488,20 @@ function startStateRefreshWatchers() {
       await refreshState();
     }
 
-    window.setTimeout(() => {
-      void pollState();
-    }, 5000);
+    window.setTimeout(
+      () => {
+        void pollState();
+      },
+      isMaestroE2E ? 1000 : 5000,
+    );
   };
 
-  window.setTimeout(() => {
-    void pollState();
-  }, 5000);
+  window.setTimeout(
+    () => {
+      void pollState();
+    },
+    isMaestroE2E ? 1000 : 5000,
+  );
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && !actionInProgress && !sequenceInProgress) {
@@ -3113,9 +3523,19 @@ async function bootstrap() {
   if ('scrollRestoration' in window.history) {
     window.history.scrollRestoration = 'manual';
   }
+  if (isMaestroE2E && platform !== 'web') {
+    void SplashScreen.hide({ fadeOutDuration: 0 });
+  }
+  document.body.classList.add(`platform-${platform}`);
+  if (isMaestroE2E) {
+    document.documentElement.classList.add('maestro-e2e');
+  }
   resetScrollPosition();
+  configureQaToolsPanel();
   renderQuickActions();
+  pinMaestroQuickActions();
   renderActions();
+  bindDemoActions();
   renderState();
   await attachListeners();
 
@@ -3151,7 +3571,31 @@ async function bootstrap() {
   const bootActionIds = bootActionFromStorage !== 'none' ? [bootActionFromStorage] : [];
   startStateRefreshWatchers();
   if (bootActionIds.length) {
-    await pause(platform === 'ios' ? 500 : 100);
+    if (serverUrl.startsWith('http')) {
+      await refreshServerState().catch(() => {});
+      // Android native requests can work even when the WebView cannot fetch server debug.
+      // Let the queued action validate them using its native-only fallback.
+      if (platform !== 'android' && !state.serverDebug?.debug) {
+        await waitForCondition(
+          async () => {
+            try {
+              await refreshServerState();
+              return Boolean(state.serverDebug?.debug);
+            } catch {
+              return false;
+            }
+          },
+          isMaestroE2E ? 15000 : 45000,
+          isMaestroE2E ? 100 : 500,
+        );
+      }
+    } else {
+      await waitForCondition(
+        () => (state.notifyStatus ?? '').startsWith('ok'),
+        45000,
+        isMaestroE2E ? 200 : 500,
+      );
+    }
   }
   for (const bootActionId of bootActionIds) {
     try {
@@ -3161,10 +3605,13 @@ async function bootstrap() {
       break;
     }
   }
+  await ensureManualManifestRuntimeUrls();
   if (!state.harnessReady) {
     state.harnessReady = true;
     renderState();
   }
+
+  await attachMaestroDeepLinks();
 }
 
 bindActionButton(elements.refreshButton, () => {

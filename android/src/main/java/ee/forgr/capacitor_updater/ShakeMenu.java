@@ -25,7 +25,7 @@ import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-public class ShakeMenu implements ShakeDetector.Listener, ThreeFingerPinchDetector.Listener {
+public class ShakeMenu implements ShakeDetector.Listener, ThreeFingerPinchDetector.Listener, ShakeMenuController {
 
     private interface PreviewMenuAction {
         boolean run();
@@ -53,8 +53,10 @@ public class ShakeMenu implements ShakeDetector.Listener, ThreeFingerPinchDetect
             this.pinchDetector.start(activity);
         } else {
             SensorManager sensorManager = (SensorManager) activity.getSystemService(Activity.SENSOR_SERVICE);
-            this.shakeDetector = new ShakeDetector(this);
-            this.shakeDetector.start(sensorManager);
+            if (sensorManager != null) {
+                this.shakeDetector = new ShakeDetector(this);
+                this.shakeDetector.start(sensorManager);
+            }
         }
     }
 
@@ -699,6 +701,21 @@ public class ShakeMenu implements ShakeDetector.Listener, ThreeFingerPinchDetect
     private boolean canUseUi() {
         final Activity current = this.activity;
         return current != null && !current.isFinishing() && !current.isDestroyed();
+    }
+
+    boolean isActivityValid() {
+        return canUseUi();
+    }
+
+    void safeDismiss(Dialog dialog) {
+        dismissQuietly(dialog);
+    }
+
+    static String formatTruncationHint(int shownCount, int totalCount) {
+        if (totalCount > shownCount) {
+            return "Showing " + shownCount + " of " + totalCount + " — type to filter";
+        }
+        return null;
     }
 
     /** Runs {@code work} on the UI thread while the activity is alive; a failure is logged and ends the menu. */

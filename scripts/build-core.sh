@@ -19,8 +19,10 @@ C_CORE_DIR="$ROOT_DIR/core-c"
 CORE_IMPL="${CAPGO_CORE_IMPL:-rust}"
 LIB_NAME="capgo_updater_core"
 FRAMEWORK_NAME="CapgoUpdaterCore"
-ANDROID_MIN_SDK="${ANDROID_MIN_SDK:-24}"
-IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}"
+ANDROID_MIN_SDK="${ANDROID_MIN_SDK:-26}"
+IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-16.0}"
+# Link dynamically against the platform system zlib (-lz) instead of compiling vendored zlib C sources.
+export LIBZ_SYS_STATIC=0
 
 # Prefer rustup's cargo over a system cargo so cross targets resolve.
 if [[ -d "$HOME/.cargo/bin" ]]; then
@@ -61,6 +63,7 @@ build_android() {
   rm -rf "$out"
   (
     cd "$CORE_DIR"
+    export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--icf=safe"
     cargo ndk \
       -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 \
       --platform "$ANDROID_MIN_SDK" \

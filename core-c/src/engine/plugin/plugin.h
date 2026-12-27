@@ -120,6 +120,7 @@ typedef struct {
     bool https_only;
     bool builtin_minimum;
     bool http3;
+    bool encryption_compiled;
     bool persist_custom_id;
     bool persist_modify_url;
     bool allow_set_default_channel;
@@ -139,7 +140,7 @@ typedef struct {
     char *no_backup_dir;
     /* `_reload` waits for `notifyAppReady` (Android) or returns once the path is applied (iOS). */
     bool reload_waits_for_app_ready;
-    /* Minimum rollback delay while the current bundle is not yet confirmed. */
+    /* Minimum rollback delay while the current bundle is not yet confirmed (0 = honor appReadyTimeout, PR #1019). */
     uint64_t pending_bundle_min_timeout_ms;
     /* Report crashes from session markers (iOS). */
     bool track_unclean_exits;
@@ -207,6 +208,8 @@ typedef struct {
     /* Option<CycleDownload>: the bundle the running update cycle downloads. */
     bool has_cycle_download;
     cg_cycle_download cycle_download;
+    /* PR #986: bundle id currently being rolled back by check_revert. */
+    char *rolling_back_bundle_id;
 } cg_plugin_state;
 
 /* last_notified_stat_percent helpers (call with state_lock held). */
@@ -352,6 +355,8 @@ void cg_plugin_plugin_foreground_for_tests(cg_engine *engine);
 void cg_plugin_plugin_periodic_tick_for_tests(cg_engine *engine);
 void cg_plugin_wait_for_cleanup_for_tests(cg_engine *engine);
 void cg_plugin_plugin_terminate_for_tests(cg_engine *engine);
+void cg_plugin_plugin_check_revert_for_tests(cg_engine *engine);
+cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *err);
 
 /* Runs lifecycle work off the caller's thread, one task at a time in call order, on a
  * "lifecycle" thread holding a weak reference (upgraded per task). drop_ctx (may be NULL)

@@ -340,6 +340,62 @@ impl Engine {
         }
     }
 
+    fn set_default_channel_from_set_channel(&self, persist_key: Option<&str>, value: Option<&str>) {
+        if persist_key.is_some_and(|key| !key.is_empty()) {
+            self.host
+                .kv_set(super::plugin::keys::DEFAULT_CHANNEL_FROM_SET_CHANNEL, value);
+        }
+    }
+
+    fn persist_default_channel_from_response(
+        &self,
+        persist_key: Option<&str>,
+        config_default_channel: &str,
+        channel: Option<&str>,
+        status: Option<&str>,
+    ) {
+        let Some(channel_name) = channel
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && *c != crate::bundle::ID_BUILTIN)
+        else {
+            return;
+        };
+        if status == Some("default") {
+            // Do NOT persist status="default". If a stale non-setChannel override matches, clear it.
+            let persisted = persist_key
+                .filter(|k| !k.is_empty())
+                .and_then(|k| self.host.kv_get(k, None))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let from_set_channel = self
+                .host
+                .kv_get(super::plugin::keys::DEFAULT_CHANNEL_FROM_SET_CHANNEL, None)
+                .is_some_and(|v| v == "true");
+            if persisted.as_deref() == Some(channel_name) && !from_set_channel {
+                self.config_mut().default_channel = config_default_channel.to_string();
+                self.persist_default_channel(persist_key, None);
+                self.set_default_channel_from_set_channel(persist_key, None);
+                self.host.info(format!(
+                    "defaultChannel cleared stale getChannel() fallback: {channel_name}"
+                ));
+            }
+            return;
+        }
+        let current_channel = self.config().default_channel.clone();
+        let preserve_marker = self
+            .host
+            .kv_get(super::plugin::keys::DEFAULT_CHANNEL_FROM_SET_CHANNEL, None)
+            .is_some_and(|v| v == "true")
+            && channel_name == current_channel;
+        self.config_mut().default_channel = channel_name.to_string();
+        self.persist_default_channel(persist_key, Some(channel_name));
+        if !preserve_marker {
+            self.set_default_channel_from_set_channel(persist_key, Some("false"));
+        }
+        self.host
+            .info(format!("defaultChannel synchronized from getChannel(): {channel_name}"));
+    }
+
     pub fn unset_channel(
         &self,
         persist_key: Option<&str>,
@@ -352,6 +408,7 @@ impl Engine {
             return error_map("disabled_by_config", "unsetChannel is disabled by configuration");
         }
         self.persist_default_channel(persist_key, None);
+        self.set_default_channel_from_set_channel(persist_key, None);
         self.config_mut().default_channel = config_default_channel.to_string();
         self.host.info(format!(
             "Persisted defaultChannel cleared, reverted to config value: {config_default_channel}"
@@ -389,17 +446,23 @@ impl Engine {
         }
         if res.get("unset").and_then(Value::as_bool) == Some(true) {
             self.persist_default_channel(persist_key, None);
+            self.set_default_channel_from_set_channel(persist_key, None);
             self.config_mut().default_channel = config_default_channel.to_string();
             self.host.info("Public channel requested, channel override removed");
         } else {
             self.config_mut().default_channel = channel.to_string();
             self.persist_default_channel(persist_key, Some(channel));
+            self.set_default_channel_from_set_channel(persist_key, Some("true"));
             self.host.info(format!("defaultChannel persisted locally: {channel}"));
         }
         res
     }
 
     pub fn get_channel(&self, persist_key: Option<&str>) -> Json {
+        self.get_channel_with_config_default(persist_key, "")
+    }
+
+    pub fn get_channel_with_config_default(&self, persist_key: Option<&str>, config_default_channel: &str) -> Json {
         if self.is_remote_blocked() {
             return self.remote_blocked_error();
         }
@@ -448,14 +511,12 @@ impl Engine {
             );
             return ret;
         }
-        if let Some(channel) = object.get("channel").and_then(Value::as_str).map(str::trim) {
-            if !channel.is_empty() && channel != crate::bundle::ID_BUILTIN {
-                self.config_mut().default_channel = channel.to_string();
-                self.persist_default_channel(persist_key, Some(channel));
-                self.host
-                    .info(format!("defaultChannel synchronized from getChannel(): {channel}"));
-            }
-        }
+        self.persist_default_channel_from_response(
+            persist_key,
+            config_default_channel,
+            object.get("channel").and_then(Value::as_str),
+            object.get("status").and_then(Value::as_str),
+        );
         object
     }
 
@@ -632,6 +693,7 @@ impl Engine {
             status: head.status,
             headers: head.headers,
             body,
+            protocol: head.protocol,
         };
         let json = response.json().unwrap_or(Value::Null);
         if !response.is_success() {

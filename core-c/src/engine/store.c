@@ -804,6 +804,46 @@ void cg_store_reset_incomplete_retry(cg_engine *engine, const char *version) {
     free(rep_key);
 }
 
+void cg_store_mark_integrity_blocked_version(cg_engine *engine, const char *version) {
+    if (!version || !*version) return;
+    char *key = retry_scoped_key(engine, "capgo_integrity_blocked_version_", version);
+    cg_host_kv_set(&engine->host, key, "true");
+    free(key);
+}
+
+bool cg_store_is_integrity_blocked_version(cg_engine *engine, const char *version) {
+    if (!version || !*version) return false;
+    char *key = retry_scoped_key(engine, "capgo_integrity_blocked_version_", version);
+    char *raw = kv(engine, key);
+    free(key);
+    bool flag = raw && strcmp(raw, "true") == 0;
+    free(raw);
+    return flag;
+}
+
+void cg_store_clear_incomplete_download_retry_state(cg_engine *engine, const char *bundle_id, const char *version) {
+    if (bundle_id && *bundle_id) {
+        cg_store_clear_interrupted_bundle(engine, bundle_id);
+        char *rep_key = cg_fmt("capgo_incomplete_fail_reported_%s", bundle_id);
+        cg_host_kv_set(&engine->host, rep_key, NULL);
+        free(rep_key);
+    }
+    if (version && *version) {
+        char *count_key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
+        char *res_key = retry_scoped_key(engine, "capgo_incomplete_retry_reserved_", version);
+        char *rec_key = retry_scoped_key(engine, "capgo_recovered_failure_", version);
+        char *pend_key = retry_scoped_key(engine, "capgo_incomplete_retry_charge_attempt_", version);
+        cg_host_kv_set(&engine->host, count_key, NULL);
+        cg_host_kv_set(&engine->host, res_key, NULL);
+        cg_host_kv_set(&engine->host, rec_key, NULL);
+        cg_host_kv_set(&engine->host, pend_key, NULL);
+        free(count_key);
+        free(res_key);
+        free(rec_key);
+        free(pend_key);
+    }
+}
+
 void cg_store_mark_interrupted_bundle(cg_engine *engine, const char *bundle_id) {
     if (!bundle_id || !*bundle_id) return;
     char *key = cg_fmt("capgo_interrupted_download_bundle_%s", bundle_id);
@@ -900,7 +940,7 @@ void cg_store_reconcile_interrupted_downloads(cg_engine *engine) {
         if (in_flight) continue;
         cg_store_mark_interrupted_bundle(engine, id);
         cg_store_set_bundle_status(engine, id, CG_BUNDLE_ERROR);
-        char *rep_key = retry_scoped_key(engine, "capgo_incomplete_fail_reported_", version);
+        char *rep_key = cg_fmt("capgo_incomplete_fail_reported_%s", id);
         char *reported_raw = kv(engine, rep_key);
         bool reported = reported_raw && strcmp(reported_raw, "true") == 0;
         free(reported_raw);

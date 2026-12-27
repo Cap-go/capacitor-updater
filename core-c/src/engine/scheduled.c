@@ -253,6 +253,7 @@ static cj *job_settings(cg_engine *engine) {
         "httpsOnly", cj_bool(config->https_only),                         //
         "builtinMinimum", cj_bool(config->builtin_minimum),               //
         "http3", cj_bool(config->http3),                                  //
+        "encryptionCompiled", cj_bool(config->encryption_compiled),       //
         "timeoutMs", cj_u64(config->timeout_ms),                          //
         "publicKey", cj_str(config->public_key),                          //
         NULL);

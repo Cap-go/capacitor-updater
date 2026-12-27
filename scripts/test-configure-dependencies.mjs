@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_FEATURE_FLAGS,
+  configureDependencies,
+  readFeatureFlags,
+} from './configure-dependencies.mjs';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+function makeTempFixture() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'capgo-updater-configure-'));
+  fs.mkdirSync(path.join(tmpDir, 'android'), { recursive: true });
+  fs.copyFileSync(path.join(repoRoot, 'Package.swift'), path.join(tmpDir, 'Package.swift'));
+  fs.copyFileSync(
+    path.join(repoRoot, 'CapgoCapacitorUpdater.podspec'),
+    path.join(tmpDir, 'CapgoCapacitorUpdater.podspec'),
+  );
+  fs.copyFileSync(
+    path.join(repoRoot, 'android', 'gradle.properties'),
+    path.join(tmpDir, 'android', 'gradle.properties'),
+  );
+  return tmpDir;
+}
+
+function testReadFeatureFlags() {
+  assert.deepEqual(readFeatureFlags(undefined), DEFAULT_FEATURE_FLAGS);
+  assert.deepEqual(readFeatureFlags(''), DEFAULT_FEATURE_FLAGS);
+  assert.deepEqual(readFeatureFlags('{}'), DEFAULT_FEATURE_FLAGS);
+
+  assert.deepEqual(
+    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { shakeMenu: true } } })),
+    {
+      shakeMenu: true,
+      preview: false,
+      allowModifyUrl: false,
+      allowModifyAppId: false,
+      autoSplashscreen: false,
+      encryption: false,
+    },
+  );
+
+  assert.deepEqual(
+    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { allowShakeChannelSelector: true } } })),
+    {
+      shakeMenu: true,
+      preview: false,
+      allowModifyUrl: false,
+      allowModifyAppId: false,
+      autoSplashscreen: false,
+      encryption: false,
+    },
+  );
+
+  // allowPreview implies shakeMenu so testers can exit a preview session
+  assert.deepEqual(
+    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { allowPreview: true } } })),
+    {
+      shakeMenu: true,
+      preview: true,
+      allowModifyUrl: false,
+      allowModifyAppId: false,
+      autoSplashscreen: false,
+      encryption: false,
+    },
+  );
+
+  assert.deepEqual(
+    readFeatureFlags(
+      JSON.stringify({
+        plugins: { CapacitorUpdater: { allowModifyUrl: true, allowModifyAppId: true } },
+      }),
+    ),
+    {
+      shakeMenu: false,
+      preview: false,
+      allowModifyUrl: true,
+      allowModifyAppId: true,
+      autoSplashscreen: false,
+      encryption: false,
+    },
+  );
+
+  assert.deepEqual(
+    readFeatureFlags(
+      JSON.stringify({
+        plugins: {
+          CapacitorUpdater: {
+            autoSplashscreen: true,
+            publicKey: '-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----',
+          },
+        },
+      }),
+    ),
+    {
+      shakeMenu: false,
+      preview: false,
+      allowModifyUrl: false,
+      allowModifyAppId: false,
+      autoSplashscreen: true,
+      encryption: true,
+    },
+  );
+
+  assert.deepEqual(
+    readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { publicKey: '   ' } } })),
+    DEFAULT_FEATURE_FLAGS,
+  );
+
+  assert.throws(() => readFeatureFlags('{not-json'), /CAPACITOR_CONFIG is not valid JSON/);
+  assert.throws(
+    () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { shakeMenu: 'true' } } })),
+    /CapacitorUpdater\.shakeMenu must be a boolean/,
+  );
+  assert.throws(
+    () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { allowPreview: 1 } } })),
+    /CapacitorUpdater\.allowPreview must be a boolean/,
+  );
+  assert.throws(
+    () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { autoSplashscreen: 'true' } } })),
+    /CapacitorUpdater\.autoSplashscreen must be a boolean/,
+  );
+  assert.throws(
+    () => readFeatureFlags(JSON.stringify({ plugins: { CapacitorUpdater: { publicKey: true } } })),
+    /CapacitorUpdater\.publicKey must be a string/,
+  );
+}
+
+function testCheckedInDefaults() {
+  const pkg = fs.readFileSync(path.join(repoRoot, 'Package.swift'), 'utf8');
+  assert.match(pkg, /"Info\.plist"/);
+  assert.match(pkg, /"PreviewSession\.swift"/);
+  assert.match(pkg, /"ShakeMenu\.swift"/);
+  assert.match(pkg, /"WKWebView\+CapgoObjcBridge\.swift"/);
+  assert.match(pkg, /\.copy\("PrivacyInfo\.xcprivacy"\)/);
+  assert.match(pkg, /\.linkedLibrary\("z"\)/);
+  assert.doesNotMatch(pkg, /CAPGO_UPDATER_SHAKE_MENU/);
+  assert.doesNotMatch(pkg, /CAPGO_UPDATER_PREVIEW/);
+  assert.doesNotMatch(pkg, /CAPGO_UPDATER_ALLOW_MODIFY_URL/);
+  assert.doesNotMatch(pkg, /CAPGO_UPDATER_ALLOW_MODIFY_APP_ID/);
+  assert.doesNotMatch(pkg, /CAPGO_UPDATER_AUTO_SPLASHSCREEN/);
+  assert.doesNotMatch(pkg, /CAPGO_UPDATER_ENCRYPTION/);
+
+  const podspec = fs.readFileSync(path.join(repoRoot, 'CapgoCapacitorUpdater.podspec'), 'utf8');
+  assert.match(podspec, /PreviewSession\.swift/);
+  assert.match(podspec, /ShakeMenu\.swift/);
+  assert.match(podspec, /WKWebView\+CapgoObjcBridge\.swift/);
+  assert.doesNotMatch(podspec, /CAPGO_UPDATER_SHAKE_MENU/);
+  assert.doesNotMatch(podspec, /CAPGO_UPDATER_PREVIEW/);
+  assert.doesNotMatch(podspec, /CAPGO_UPDATER_AUTO_SPLASHSCREEN/);
+  assert.doesNotMatch(podspec, /CAPGO_UPDATER_ENCRYPTION/);
+
+  const gradleProps = fs.readFileSync(path.join(repoRoot, 'android', 'gradle.properties'), 'utf8');
+  assert.match(gradleProps, /capgoUpdater\.shakeMenu\.include=false/);
+}
+
+function testConfigureRoundTrip() {
+  const tmpDir = makeTempFixture();
+  try {
+    // Default run should be a no-op on checked-in defaults
+    assert.deepEqual(configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS), []);
+
+    // Web platform should never modify native files
+    assert.deepEqual(
+      configureDependencies(
+        tmpDir,
+        {
+          shakeMenu: true,
+          preview: true,
+          allowModifyUrl: true,
+          allowModifyAppId: true,
+          autoSplashscreen: true,
+          encryption: true,
+        },
+        'web',
+      ),
+      [],
+    );
+
+    // Enable shakeMenu only on iOS
+    const wroteIos = configureDependencies(
+      tmpDir,
+      {
+        shakeMenu: true,
+        preview: false,
+        allowModifyUrl: false,
+        allowModifyAppId: false,
+        autoSplashscreen: false,
+        encryption: false,
+      },
+      'ios',
+    );
+    assert.deepEqual(wroteIos, ['Package.swift', 'CapgoCapacitorUpdater.podspec']);
+
+    const pkgShakeOnly = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
+    assert.match(pkgShakeOnly, /"PreviewSession\.swift"/);
+    assert.doesNotMatch(pkgShakeOnly, /"ShakeMenu\.swift"/);
+    assert.match(pkgShakeOnly, /"WKWebView\+CapgoObjcBridge\.swift"/);
+    assert.match(pkgShakeOnly, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
+    assert.match(pkgShakeOnly, /\.linkedLibrary\("z"\)/);
+    assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_PREVIEW/);
+    assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_AUTO_SPLASHSCREEN/);
+    assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_ENCRYPTION/);
+
+    const gradleUnchanged = fs.readFileSync(path.join(tmpDir, 'android', 'gradle.properties'), 'utf8');
+    assert.match(gradleUnchanged, /capgoUpdater\.shakeMenu\.include=false/);
+
+    // Enable all features across all platforms
+    const allFlags = {
+      shakeMenu: true,
+      preview: true,
+      allowModifyUrl: true,
+      allowModifyAppId: true,
+      autoSplashscreen: true,
+      encryption: true,
+    };
+    const wroteAll = configureDependencies(tmpDir, allFlags);
+    assert.deepEqual(wroteAll, ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties']);
+
+    const pkgAll = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
+    assert.match(pkgAll, /exclude: \[\s*"Info\.plist",\s*\],/);
+    assert.match(pkgAll, /\.copy\("PrivacyInfo\.xcprivacy"\)/);
+    assert.doesNotMatch(pkgAll, /"PreviewSession\.swift"/);
+    assert.doesNotMatch(pkgAll, /"ShakeMenu\.swift"/);
+    assert.doesNotMatch(pkgAll, /"WKWebView\+CapgoObjcBridge\.swift"/);
+    assert.match(pkgAll, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
+    assert.match(pkgAll, /\.define\("CAPGO_UPDATER_PREVIEW"\)/);
+    assert.match(pkgAll, /\.define\("CAPGO_UPDATER_ALLOW_MODIFY_URL"\)/);
+    assert.match(pkgAll, /\.define\("CAPGO_UPDATER_ALLOW_MODIFY_APP_ID"\)/);
+    assert.match(pkgAll, /\.define\("CAPGO_UPDATER_AUTO_SPLASHSCREEN"\)/);
+    assert.match(pkgAll, /\.define\("CAPGO_UPDATER_ENCRYPTION"\)/);
+    assert.match(pkgAll, /\],\n\s*\/\/ capgo-updater-features:end\n\s*linkerSettings:/);
+
+    const podspecAll = fs.readFileSync(path.join(tmpDir, 'CapgoCapacitorUpdater.podspec'), 'utf8');
+    assert.match(podspecAll, /s\.exclude_files = \[\]/);
+    assert.match(
+      podspecAll,
+      /SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '\$\(inherited\) CAPGO_UPDATER_SHAKE_MENU CAPGO_UPDATER_PREVIEW CAPGO_UPDATER_ALLOW_MODIFY_URL CAPGO_UPDATER_ALLOW_MODIFY_APP_ID CAPGO_UPDATER_AUTO_SPLASHSCREEN CAPGO_UPDATER_ENCRYPTION'/,
+    );
+
+    const gradleAll = fs.readFileSync(path.join(tmpDir, 'android', 'gradle.properties'), 'utf8');
+    assert.match(gradleAll, /capgoUpdater\.shakeMenu\.include=true/);
+
+    // Re-running with same flags is idempotent
+    assert.deepEqual(configureDependencies(tmpDir, allFlags), []);
+
+    // Reset back to defaults
+    const wroteReset = configureDependencies(tmpDir, DEFAULT_FEATURE_FLAGS);
+    assert.deepEqual(wroteReset, ['Package.swift', 'CapgoCapacitorUpdater.podspec', 'android/gradle.properties']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+testReadFeatureFlags();
+testCheckedInDefaults();
+testConfigureRoundTrip();
+console.log('configure-dependencies tests OK.');

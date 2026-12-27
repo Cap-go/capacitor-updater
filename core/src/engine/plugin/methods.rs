@@ -139,6 +139,11 @@ impl Engine {
         let Some(url) = string_arg(args, "url") else {
             return Err(Rejection::new(format!("{method} called without url")));
         };
+        if !crate::policy::is_url_allowed_by_https_only(url, self.config().https_only) {
+            let message = crate::policy::https_only_message(url);
+            self.host.error(&message);
+            return Err(Rejection::new(message));
+        }
         if self.plugin_config().persist_modify_url {
             self.kv_write(key, Some(url));
         }
@@ -210,7 +215,10 @@ impl Engine {
         let empty = Value::Object(Default::default());
         let args = if args.is_object() { args } else { &empty };
         match name {
-            "notifyAppReady" => Ok(self.notify_app_ready(args.get("loadGeneration").and_then(Value::as_i64))),
+            "notifyAppReady" => Ok(self.notify_app_ready(
+                args.get("loadGeneration").and_then(Value::as_i64),
+                bool_arg(args, "hostValidated").unwrap_or(false),
+            )),
             "setUpdateUrl" => self.set_url(args, "setUpdateUrl", keys::UPDATE_URL, "updateUrl"),
             "setStatsUrl" => self.set_url(args, "setStatsUrl", keys::STATS_URL, "statsUrl"),
             "setChannelUrl" => self.set_url(args, "setChannelUrl", keys::CHANNEL_URL, "channelUrl"),

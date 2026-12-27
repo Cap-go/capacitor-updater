@@ -21,6 +21,8 @@
 #include "crypto/checksum.h"
 #include "crypto/crypto.h"
 #include "crypto/rsa.h"
+#include "engine/backend.h"
+#include "engine/engine_api.h"
 #include "http.h"
 #include "paths.h"
 #include "policy.h"
@@ -214,6 +216,33 @@ static cj *contract_policy(const char *name, const cj *input, cg_error *err, boo
         if (!req_str(input, "mode", &mode, err) || !req_bool(input, "plannedDirectUpdate", &planned, err))
             return NULL;
         return cj_objv("consume", cj_bool(cg_policy_should_consume_on_launch_direct_update(mode, planned)), NULL);
+    }
+    if (strcmp(name, "allowSetDefaultChannel") == 0) {
+        const char *op, *temp_dir;
+        bool allow;
+        if (!req_str(input, "operation", &op, err) || !req_bool(input, "allowSetDefaultChannel", &allow, err) ||
+            !req_str(input, "tempDir", &temp_dir, err))
+            return NULL;
+        char *bundle_root = path_join(temp_dir, "allow-channel");
+        cj *cfg = cj_objv("bundleRoot", cj_str_own(bundle_root), NULL);
+        char *cfg_json = cj_print(cfg);
+        cj_free(cfg);
+        CapgoHostCallbacks empty_cb = {0};
+        cg_engine *engine = cg_engine_create(cfg_json, &empty_cb, err);
+        free(cfg_json);
+        if (!engine) return NULL;
+        cj *res = NULL;
+        if (strcmp(op, "set") == 0) {
+            const char *channel;
+            if (req_str(input, "channel", &channel, err))
+                res = cg_backend_set_channel(engine, channel, NULL, allow, "");
+        } else if (strcmp(op, "unset") == 0) {
+            res = cg_backend_unset_channel(engine, NULL, "", allow);
+        } else {
+            cg_err_invalid_input(err, "unknown allowSetDefaultChannel op: %s", op);
+        }
+        cg_engine_free_handle(engine);
+        return res;
     }
     if (strcmp(name, "updateResponseKind") == 0) {
         const char *kind;
@@ -476,8 +505,12 @@ static cj *contract_crypto(const char *name, const cj *input, cg_error *err, boo
         const char *checksum, *public_key;
         if (!str_or_empty(input, "checksum", &checksum, err) || !str_or_empty(input, "publicKey", &public_key, err))
             return NULL;
-        char *decrypted = cg_crypto_decrypt_checksum(checksum, public_key, err);
-        return decrypted ? cj_objv("checksum", cj_str_own(decrypted), NULL) : NULL;
+        cg_bundle_checksum parsed = {0};
+        if (!cg_crypto_decrypt_bundle_checksum(checksum, public_key, &parsed, err)) return NULL;
+        cj *out = cj_objv("checksum", cj_str(parsed.plain), NULL);
+        if (parsed.ciphertext) cj_set(out, "ciphertextChecksum", cj_str(parsed.ciphertext));
+        cg_bundle_checksum_clear(&parsed);
+        return out;
     }
     if (strcmp(name, "decryptBundleChecksum") == 0) {
         const char *checksum, *public_key;

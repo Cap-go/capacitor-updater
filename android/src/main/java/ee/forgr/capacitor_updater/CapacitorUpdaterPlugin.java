@@ -36,6 +36,7 @@ import com.getcapacitor.PluginResult;
 import com.getcapacitor.WebViewListener;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.plugin.WebView;
+import com.getcapacitor.util.JSONUtils;
 import com.google.android.gms.tasks.Task;
 // Play Store In-App Updates
 import com.google.android.play.core.appupdate.AppUpdateInfo;
@@ -46,13 +47,20 @@ import com.google.android.play.core.install.InstallStateUpdatedListener;
 import com.google.android.play.core.install.model.AppUpdateType;
 import com.google.android.play.core.install.model.InstallStatus;
 import com.google.android.play.core.install.model.UpdateAvailability;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -77,7 +85,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final long PREVIEW_TRANSITION_LOADER_TIMEOUT_MS = 60000L;
     private static final long MAIN_THREAD_TIMEOUT_SECONDS = 10;
 
-    private final String pluginVersion = "8.52.1";
+    static final String UPDATER_EVENT = "updaterEvent";
+    private static final Set<String> RETAINED_WHEN_HELD_EVENTS = Collections.singleton("appReloaded");
+    private static final long PAGE_TRANSITION_HOLD_TIMEOUT_MS = 2500L;
+    private static final AtomicBoolean INSTANCE_LOADED = new AtomicBoolean(false);
+
+    static boolean isInstanceLoaded() {
+        return INSTANCE_LOADED.get();
+    }
+
+    private final String pluginVersion = "9.1.9";
 
     private Logger logger;
     // Cleared (and the Rust engine freed) in handleOnDestroy.
@@ -86,11 +103,29 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     /** JavaScript engine methods run in call order; network / reload methods are detached from the lane. */
     private final EngineMethodLanes methodLanes = new EngineMethodLanes();
+    private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
+    private WebViewListener pageTransitionListener;
+    private volatile boolean pageTransitionListenerInstalled = false;
+    private volatile boolean pageTransitionListenerPosted = false;
+    private NativeUpdatePrompt nativeUpdatePrompt;
+
+    private static final class HeldPluginEvent {
+
+        final String eventName;
+        final JSObject data;
+        final boolean retainUntilConsumed;
+
+        HeldPluginEvent(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
+            this.eventName = eventName;
+            this.data = data;
+            this.retainUntilConsumed = retainUntilConsumed;
+        }
+    }
 
     volatile boolean shakeMenuEnabled = false;
     volatile boolean shakeChannelSelectorEnabled = false;
     volatile String shakeMenuGesture = SHAKE_MENU_GESTURE_SHAKE;
-    private ShakeMenu shakeMenu;
+    private ShakeMenuController shakeMenu;
     /** Progress of the running shake-menu channel switch ({@code shakeMenuProgress} hook). */
     volatile java.util.function.Consumer<String> shakeMenuProgressListener;
 
@@ -114,7 +149,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private AppUpdateManager appUpdateManager;
     private PluginCall pendingAppUpdateCall;
     private AppUpdateInfo cachedAppUpdateInfo;
-    private static final int APP_UPDATE_REQUEST_CODE = 9001;
+    static final int APP_UPDATE_REQUEST_CODE = 9001;
     private InstallStateUpdatedListener installStateUpdatedListener;
 
     private static final class FireAndForgetPluginCall extends PluginCall {
@@ -165,7 +200,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final String versionCode = getVersionCode(packageInfo);
 
         String appId = this.getContext().getPackageName();
-        appId = CapConfig.loadDefault(this.getActivity()).getString("appId", appId);
+        appId = getRootConfigString(this.getContext(), "appId", appId);
         appId = this.getConfig().getString("appId", appId);
         if (appId == null || appId.isEmpty()) {
             // Fail loudly, like every previous version: the updater must not run without an app. On Capacitor 8
@@ -197,15 +232,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final JSONObject identity;
         final JSONObject loadInput;
         try {
-            identity =
-                new JSONObject()
-                    .put("appId", appId)
-                    .put("pluginVersion", this.pluginVersion)
-                    .put("versionBuild", versionName)
-                    .put("versionCode", versionCode)
-                    .put("versionOs", Build.VERSION.RELEASE)
-                    // Persists across reinstalls
-                    .put("deviceId", DeviceIdHelper.getOrCreateDeviceId(this.getContext(), prefs));
+            identity = new JSONObject()
+                .put("appId", appId)
+                .put("pluginVersion", this.pluginVersion)
+                .put("versionBuild", versionName)
+                .put("versionCode", versionCode)
+                .put("versionOs", Build.VERSION.RELEASE)
+                // Persists across reinstalls
+                .put("deviceId", DeviceIdHelper.getOrCreateDeviceId(this.getContext(), prefs));
             loadInput = new JSONObject()
                 .put("config", this.getConfig().getConfigJSON())
                 .put("native", this.nativeInfo(versionName, versionCode));
@@ -220,6 +254,48 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         // Scheduled downloads (WorkManager jobs) of this process now run on this engine.
         CapgoEngineHolder.setPluginEngine(this.engine);
+        INSTANCE_LOADED.set(true);
+        this.nativeUpdatePrompt = new NativeUpdatePrompt(
+            this.getConfig(),
+            prefs,
+            logger,
+            new NativeUpdatePrompt.NativeUpdatePromptHost() {
+                @Override
+                public Activity getActivity() {
+                    return CapacitorUpdaterPlugin.this.getActivity();
+                }
+
+                @Override
+                public String getNativeBuildVersion() {
+                    return versionName;
+                }
+
+                @Override
+                public AppUpdateManager getAppUpdateManager() {
+                    try {
+                        return CapacitorUpdaterPlugin.this.getAppUpdateManager();
+                    } catch (final Exception e) {
+                        return null;
+                    }
+                }
+
+                @Override
+                public AppUpdateInfo getCachedAppUpdateInfo() {
+                    return cachedAppUpdateInfo;
+                }
+
+                @Override
+                public void setCachedAppUpdateInfo(final AppUpdateInfo info) {
+                    cachedAppUpdateInfo = info;
+                }
+
+                @Override
+                public String getPackageNameForStore() {
+                    final Context ctx = CapacitorUpdaterPlugin.this.getContext();
+                    return ctx == null ? "" : ctx.getPackageName();
+                }
+            }
+        );
         logger.info("appId: " + result.optString("appId", appId));
         try {
             this.methodLanes.setDetachedMethods(this.engine.callArray("detachedPluginMethods", null));
@@ -227,6 +303,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.error("Engine detachedPluginMethods failed: " + e.getMessage());
         }
 
+        this.installPageTransitionListener();
         this.installWebViewStatsReporter();
 
         // On Android 14+ (API 34+), topActivity in RecentTaskInfo returns null due to
@@ -320,6 +397,24 @@ public class CapacitorUpdaterPlugin extends Plugin {
             info.put("launchUrl", intent.getData().toString());
         }
         return info;
+    }
+
+    static String getRootConfigString(final Context context, final String key, final String defaultValue) {
+        if (context == null) {
+            return defaultValue;
+        }
+        try (InputStream input = context.getAssets().open("capacitor.config.json")) {
+            final ByteArrayOutputStream output = new ByteArrayOutputStream();
+            final byte[] buffer = new byte[4096];
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                output.write(buffer, 0, read);
+            }
+            final String json = output.toString(StandardCharsets.UTF_8.name());
+            return JSONUtils.getString(new JSONObject(json), key, defaultValue);
+        } catch (final IOException | JSONException e) {
+            return defaultValue;
+        }
     }
 
     private PackageInfo getCurrentPackageInfo() throws PackageManager.NameNotFoundException {
@@ -675,6 +770,88 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     // ---- events and hooks ------------------------------------------------------------------------
 
+    static JSObject updaterEventPayload(final String eventName, final JSObject data) {
+        final JSObject payload = new JSObject();
+        payload.put("type", eventName);
+        payload.put("data", data != null ? data : new JSObject());
+        return payload;
+    }
+
+    /** Emits {@code eventName} as an updaterEvent without retaining it. See the three-argument overload. */
+    @Override
+    protected void notifyListeners(final String eventName, final JSObject data) {
+        // Capacitor replays retained events through this overload. A replay held during a page
+        // transition goes back to the retained queue, ahead of events emitted during the hold, so
+        // the next page's listener receives them in their original order.
+        this.pageTransitionEvents.offerReplayOrDeliver(
+            new HeldPluginEvent(eventName, data, true),
+            (event) -> this.deliverPluginEvent(eventName, data, false),
+            this::deliverHeldPluginEvent
+        );
+    }
+
+    /**
+     * Every plugin event reaches JavaScript as a single updaterEvent with { type, data }.
+     * Avoid double-wrapping when Capacitor replays retained updaterEvent payloads.
+     */
+    @Override
+    protected void notifyListeners(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
+        final boolean retainWhenHeld = retainUntilConsumed || RETAINED_WHEN_HELD_EVENTS.contains(eventName);
+        this.pageTransitionEvents.offerOrDeliver(
+            new HeldPluginEvent(eventName, data, retainWhenHeld),
+            (event) -> this.deliverPluginEvent(eventName, data, retainUntilConsumed),
+            this::deliverHeldPluginEvent
+        );
+    }
+
+    private void deliverPluginEvent(final String eventName, final JSObject data, final boolean retainUntilConsumed) {
+        if (UPDATER_EVENT.equals(eventName)) {
+            super.notifyListeners(eventName, data, retainUntilConsumed);
+            return;
+        }
+        super.notifyListeners(UPDATER_EVENT, updaterEventPayload(eventName, data), retainUntilConsumed);
+    }
+
+    private void deliverHeldPluginEvent(final HeldPluginEvent event) {
+        this.deliverPluginEvent(event.eventName, event.data, event.retainUntilConsumed);
+    }
+
+    private void installPageTransitionListener() {
+        if (this.bridge == null || this.pageTransitionListenerPosted) {
+            return;
+        }
+        this.pageTransitionListenerPosted = true;
+        this.runOnMain(() -> {
+            if (this.bridge == null || this.pageTransitionListener != null) {
+                return;
+            }
+            this.pageTransitionListener = new WebViewListener() {
+                @Override
+                public void onPageStarted(final android.webkit.WebView webView) {
+                    if (pageTransitionEvents.pageStarted()) {
+                        mainHandler.post(() -> pageTransitionEvents.cleanupDone(CapacitorUpdaterPlugin.this::deliverHeldPluginEvent));
+                    }
+                }
+            };
+            this.bridge.addWebViewListener(this.pageTransitionListener);
+            this.pageTransitionListenerInstalled = true;
+        });
+    }
+
+    private long holdPluginTrafficForPageTransition(final LongConsumer onBarrierReached) {
+        if ((!this.pageTransitionListenerInstalled && !this.pageTransitionListenerPosted) || this.bridge == null) {
+            return PageTransitionEventGate.NO_HOLD;
+        }
+        final long hold = this.pageTransitionEvents.hold(PAGE_TRANSITION_HOLD_TIMEOUT_MS);
+        this.bridge.execute(() -> {
+            if (onBarrierReached != null) {
+                onBarrierReached.accept(hold);
+            }
+            this.pageTransitionEvents.awaitRelease(hold, this::deliverHeldPluginEvent);
+        });
+        return hold;
+    }
+
     void forwardEvent(final String event, final String payloadJson) {
         if ("statsSent".equals(event)) {
             return;
@@ -685,6 +862,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
         } catch (final JSONException e) {
             logger.error("Invalid payload for event " + event + ": " + e.getMessage());
             return;
+        }
+        if ("updateCheckResult".equals(event) && this.nativeUpdatePrompt != null) {
+            this.nativeUpdatePrompt.maybeShowForUpdateBlock(payload);
         }
         // The engine flags the events kept for listeners registered after they fired.
         final boolean retain = payload.optBoolean(RETAIN_EVENT_KEY, false);
@@ -816,6 +996,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                   })
                 : null;
 
+            final long hold = this.holdPluginTrafficForPageTransition(null);
             if (currentUrl != null) {
                 if (usingBuiltin) {
                     bridge.getLocalServer().hostAssets(path);
@@ -826,12 +1007,28 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     final URL appUrl = new URL(bridge.getAppUrl());
                     final URL finalUrl = new URL(appUrl.getProtocol(), appUrl.getHost(), appUrl.getPort(), currentUrl.getPath());
                     webView.post(() -> {
-                        webView.loadUrl(finalUrl.toString());
-                        if (!keepUrlPath) {
-                            webView.clearHistory();
+                        if (hold != PageTransitionEventGate.NO_HOLD) {
+                            this.pageTransitionEvents.admitDispatch(hold, this::deliverHeldPluginEvent);
+                        }
+                        try {
+                            webView.loadUrl(finalUrl.toString());
+                            if (!keepUrlPath) {
+                                webView.clearHistory();
+                            }
+                            if (hold != PageTransitionEventGate.NO_HOLD) {
+                                this.pageTransitionEvents.navigationStarted(hold);
+                            }
+                        } catch (final RuntimeException ex) {
+                            if (hold != PageTransitionEventGate.NO_HOLD) {
+                                this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
+                            }
+                            throw ex;
                         }
                     });
                 } catch (final MalformedURLException e) {
+                    if (hold != PageTransitionEventGate.NO_HOLD) {
+                        this.pageTransitionEvents.releaseUndispatched(hold, this::deliverHeldPluginEvent);
+                    }
                     logger.error("Cannot get finalUrl from capacitor bridge " + e.getMessage());
                     if (usingBuiltin) {
                         bridge.setServerAssetPath(path);
@@ -846,11 +1043,27 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     bridge.setServerBasePath(path);
                 }
                 webView.post(() -> {
-                    if (bridge.getWebView() != null) {
-                        bridge.getWebView().loadUrl(bridge.getAppUrl());
-                        if (!keepUrlPath) {
-                            bridge.getWebView().clearHistory();
+                    if (hold != PageTransitionEventGate.NO_HOLD) {
+                        this.pageTransitionEvents.admitDispatch(hold, this::deliverHeldPluginEvent);
+                    }
+                    final android.webkit.WebView currentWebView = bridge.getWebView();
+                    if (currentWebView != null) {
+                        try {
+                            currentWebView.loadUrl(bridge.getAppUrl());
+                            if (!keepUrlPath) {
+                                currentWebView.clearHistory();
+                            }
+                            if (hold != PageTransitionEventGate.NO_HOLD) {
+                                this.pageTransitionEvents.navigationStarted(hold);
+                            }
+                        } catch (final RuntimeException ex) {
+                            if (hold != PageTransitionEventGate.NO_HOLD) {
+                                this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
+                            }
+                            throw ex;
                         }
+                    } else if (hold != PageTransitionEventGate.NO_HOLD) {
+                        this.pageTransitionEvents.dispatchFailed(hold, this::deliverHeldPluginEvent);
                     }
                 });
             }
@@ -1171,9 +1384,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
         }
-        if (getActivity() instanceof com.getcapacitor.BridgeActivity && this.shakeMenu == null) {
+        if (getActivity() instanceof com.getcapacitor.BridgeActivity && this.shakeMenu == null && ShakeMenuFactory.isSupported()) {
             try {
-                this.shakeMenu = new ShakeMenu(this, (com.getcapacitor.BridgeActivity) getActivity(), logger, gesture);
+                this.shakeMenu = ShakeMenuFactory.create(this, (com.getcapacitor.BridgeActivity) getActivity(), logger, gesture);
                 logger.info("Shake menu initialized with " + gesture + " gesture");
             } catch (final Exception e) {
                 logger.error("Failed to initialize shake menu: " + e.getMessage());
@@ -1407,9 +1620,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     @Override
-    public void handleOnStart() {
+    protected void handleOnStart() {
         try {
-            logger.info("handleOnStart: onActivityStarted " + getActivity().getClass().getName());
+            final Activity activity = getActivity();
+            logger.info("handleOnStart: onActivityStarted " + (activity == null ? "null" : activity.getClass().getName()));
             // On Android < 14, use activity lifecycle for foreground detection
             // On Android 14+, ProcessLifecycleOwner handles this via AppLifecycleObserver
             if (!this.isProcessLifecycleObserverActive()) {
@@ -1468,7 +1682,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
         try {
-            logger.info("onActivityDestroyed " + getActivity().getClass().getName());
+            final Activity destroyedActivity = getActivity();
+            logger.info("onActivityDestroyed " + (destroyedActivity == null ? "null" : destroyedActivity.getClass().getName()));
             // 'kill' delay conditions; onDestroy is not reliable, the engine also checks at the next launch.
             this.engineCall("appTerminate");
             if (shakeMenu != null) {
@@ -1493,9 +1708,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 bridge.removeWebViewListener(webViewStatsListener);
                 webViewStatsListener = null;
             }
+            if (pageTransitionListener != null && bridge != null) {
+                bridge.removeWebViewListener(pageTransitionListener);
+                pageTransitionListener = null;
+                pageTransitionListenerInstalled = false;
+                pageTransitionListenerPosted = false;
+            }
         } catch (final Exception e) {
             logger.error("Failed to run handleOnDestroy: " + e.getMessage());
         }
+        INSTANCE_LOADED.set(false);
         this.releaseEngine();
     }
 

@@ -9,8 +9,82 @@ import Capacitor
 import UIKit
 import WebKit
 
-/// WebView side of the engine hooks: serving a bundle, stamping the page
-/// generation for `notifyAppReady`, the keep-URL-path flag and the preview notice.
+/// Forwards `WKNavigationDelegate` callbacks to Capacitor's handler while letting the
+/// updater observe navigation commits without injecting scripts (App Store Guideline 2.5.2).
+final class CapgoNavigationCommitProxy: NSObject, WKNavigationDelegate {
+    weak var target: WebViewDelegationHandler?
+    var onDidCommit: ((WKNavigation?) -> Void)?
+    var onDidFail: ((WKNavigation?) -> Void)?
+    var onDidTerminate: (() -> Void)?
+
+    init(
+        target: WebViewDelegationHandler?,
+        onDidCommit: @escaping (WKNavigation?) -> Void,
+        onDidFail: @escaping (WKNavigation?) -> Void,
+        onDidTerminate: (() -> Void)? = nil
+    ) {
+        self.target = target
+        self.onDidCommit = onDidCommit
+        self.onDidFail = onDidFail
+        self.onDidTerminate = onDidTerminate
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        target?.webView(webView, didStartProvisionalNavigation: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        let delegate: WKNavigationDelegate? = target
+        delegate?.webView?(webView, didCommit: navigation)
+        onDidCommit?(navigation)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let target, navigationAction.request.url != nil else {
+            decisionHandler(.cancel)
+            return
+        }
+        target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        target?.webView(webView, didFinish: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        onDidFail?(navigation)
+        target?.webView(webView, didFail: navigation, withError: error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        onDidFail?(navigation)
+        target?.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        onDidTerminate?()
+        target?.webViewWebContentProcessDidTerminate(webView)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let target else {
+            completionHandler(.rejectProtectionSpace, nil)
+            return
+        }
+        target.webView(webView, didReceive: challenge, completionHandler: completionHandler)
+    }
+}
+
+/// WebView side of the engine hooks: serving bundles, navigation-commit readiness validation
+/// (App Store Guideline 2.5.2 compliant — no script injection), keep-URL-path events, and alerts.
 extension CapacitorUpdaterPlugin {
     var builtinFolder: URL {
         (Bundle.main.resourceURL ?? Bundle.main.bundleURL).appendingPathComponent("public")
@@ -35,12 +109,94 @@ extension CapacitorUpdaterPlugin {
             dest = builtinFolder
         }
         logger.info("Initial load \(id)")
-        // The view controller does not work during the initial load state.
         bridge.setServerBasePath(dest.path)
         return true
     }
 
-    /// `applyBundle` hook: stamps the page generation and points the WebView at the bundle.
+    func installNavigationTrackingIfNeeded(webView: WKWebView?) {
+        guard let webView else { return }
+        if let proxy = navigationCommitProxy, webView.navigationDelegate === proxy {
+            invalidateNavigationKvoObservers()
+            return
+        }
+        if let handler = webView.navigationDelegate as? WebViewDelegationHandler {
+            invalidateNavigationKvoObservers()
+            let proxy = CapgoNavigationCommitProxy(
+                target: handler,
+                onDidCommit: { [weak self] _ in
+                    self?.markNavigationCommitted()
+                },
+                onDidFail: { [weak self] _ in
+                    self?.markNavigationFailed()
+                },
+                onDidTerminate: { [weak self] in
+                    guard let self else { return }
+                    self.webViewStatsReporter?.reportWebViewContentProcessTerminated(using: self)
+                }
+            )
+            navigationCommitProxy = proxy
+            webView.navigationDelegate = proxy
+            return
+        }
+        if observedWebView !== webView || kvoIsLoadingObservation == nil {
+            invalidateNavigationKvoObservers()
+            observedWebView = webView
+            kvoIsLoadingObservation = webView.observe(\.isLoading, options: [.old, .new]) { [weak self] view, change in
+                guard let self else { return }
+                if change.oldValue == true && change.newValue == false && !view.isLoading {
+                    self.markNavigationCommitted()
+                }
+            }
+        }
+    }
+
+    func invalidateNavigationKvoObservers() {
+        kvoIsLoadingObservation?.invalidate()
+        kvoIsLoadingObservation = nil
+        observedWebView = nil
+    }
+
+    private func markReloadStarted() {
+        readyStateLock.lock()
+        awaitingReloadCommit = true
+        reloadStartedAtWallMs = Date().timeIntervalSince1970 * 1000.0
+        reloadStartedAtMonoMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        readyStateLock.unlock()
+    }
+
+    private func markNavigationCommitted() {
+        readyStateLock.lock()
+        awaitingReloadCommit = false
+        readyStateLock.unlock()
+    }
+
+    private func markNavigationFailed() {
+        readyStateLock.lock()
+        awaitingReloadCommit = false
+        readyStateLock.unlock()
+    }
+
+    /// Rejects `notifyAppReady` from a page loaded before the latest reload commit (using
+    /// `pageToken` / `pageOriginMs` and commit tracking instead of injected scripts).
+    func acceptsHostReadyCall(_ call: CAPPluginCall) -> Bool {
+        readyStateLock.lock()
+        defer { readyStateLock.unlock() }
+        if awaitingReloadCommit {
+            return false
+        }
+        if let token = call.getString("pageToken"), !token.isEmpty {
+            if stalePageTokens.contains(token) {
+                return false
+            }
+            if let pageOriginMs = call.getDouble("pageOriginMs"), reloadStartedAtWallMs > 0, pageOriginMs < reloadStartedAtWallMs - 10 {
+                stalePageTokens.insert(token)
+                return false
+            }
+        }
+        return true
+    }
+
+    /// `applyBundle` hook: starts navigation tracking and points the WebView at the bundle.
     func applyBundle(_ payload: [String: Any]) -> [String: Any] {
         guard let viewController = self.bridge?.viewController as? CAPBridgeViewController else {
             logger.error("Cannot get viewController")
@@ -50,7 +206,8 @@ extension CapacitorUpdaterPlugin {
             logger.error("Cannot get capBridge")
             return ["ok": false]
         }
-        let guarded = stampReadyGeneration(payload["readyScript"] as? String ?? "", webView: viewController.webView)
+        installNavigationTrackingIfNeeded(webView: viewController.webView)
+        markReloadStarted()
         let dest = bundleFolder(path: payload["path"] as? String ?? "", isBuiltin: payload["isBuiltin"] as? Bool ?? false)
         if keepUrlPathAfterReload {
             if let currentURL = viewController.webView?.url {
@@ -72,45 +229,14 @@ extension CapacitorUpdaterPlugin {
         } else {
             viewController.setServerBasePath(path: dest.path)
         }
-        return ["ok": true, "guard": guarded]
-    }
-
-    /// Makes the next document report its generation with notifyAppReady (`script` is the
-    /// engine's `readyScript`); false without a webview or a script.
-    func stampReadyGeneration(_ script: String, webView: WKWebView?) -> Bool {
-        guard let webView else {
-            logger.warn("Cannot stamp notifyAppReady generation without a webview")
-            return false
-        }
-        guard !script.isEmpty else {
-            return false
-        }
-        let userScript = WKUserScript(
-            source: script,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
-        )
-        webView.configuration.userContentController.addUserScript(userScript)
-        return true
+        return ["ok": true, "guard": false]
     }
 
     func syncKeepUrlPathFlag(enabled: Bool) {
-        let script: String
-        if enabled {
-            script = "(function(){ try { localStorage.setItem('\(keepUrlPathFlagKey)', '1'); } catch (err) {} window.__capgoKeepUrlPathAfterReload = true; var evt; try { evt = new CustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }); } catch (e) { evt = document.createEvent('CustomEvent'); evt.initCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', false, false, { enabled: true }); } window.dispatchEvent(evt); })();"
-        } else {
-            script = "(function(){ try { localStorage.removeItem('\(keepUrlPathFlagKey)'); } catch (err) {} delete window.__capgoKeepUrlPathAfterReload; var evt; try { evt = new CustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: false } }); } catch (e) { evt = document.createEvent('CustomEvent'); evt.initCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', false, false, { enabled: false }); } window.dispatchEvent(evt); })();"
-        }
+        let data = enabled ? "{\"detail\":{\"enabled\":true}}" : "{\"detail\":{\"enabled\":false}}"
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, let webView = self.bridge?.webView else {
-                return
-            }
-            if self.keepUrlPathFlagLastValue != enabled {
-                let userScript = WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true)
-                webView.configuration.userContentController.addUserScript(userScript)
-                self.keepUrlPathFlagLastValue = enabled
-            }
-            webView.evaluateJavaScript(script, completionHandler: nil)
+            self?.notifyInternalListenersOnMain(Self.keepUrlPathInternalEvent, data: ["enabled": enabled])
+            self?.bridge?.triggerWindowJSEvent(eventName: "CapacitorUpdaterKeepUrlPathAfterReload", data: data)
         }
     }
 

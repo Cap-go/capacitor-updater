@@ -138,9 +138,11 @@ void cg_http_set_allow_https_to_http_redirect(cg_http *http, bool allow);
 /* Defaults to true in cg_http_new. When true, non-HTTPS URLs and redirects are rejected
  * (overriding allow_https_to_http_redirect). */
 void cg_http_set_https_only(cg_http *http, bool enabled);
-/* Defaults to true in cg_http_new. Controls host "httpRequest" HTTP/3 hook dispatch on
- * single-stream HTTPS downloads. */
+/* Defaults to true in cg_http_new. Controls host http_request (HTTP/3) dispatch on
+ * single-stream ZIP downloads and API requests; parallel manifest downloads stay HTTP/1.1. */
 void cg_http_set_http3(cg_http *http, bool enabled);
+/* Alias for cg_http_set_http3 matching Rust Http::set_system_http. */
+void cg_http_set_system_http(cg_http *http, bool enabled);
 size_t cg_http_tls_resumed_count(cg_http *http);
 size_t cg_http_tls_cache_entries(cg_http *http);
 

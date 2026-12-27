@@ -4,6 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#if CAPGO_UPDATER_SHAKE_MENU
 import UIKit
 import Capacitor
 
@@ -88,30 +89,6 @@ final class ThreeFingerPinchGestureRecognizer: UIGestureRecognizer {
             result + hypot(point.x - centerPoint.x, point.y - centerPoint.y)
         }
         return totalDistance / CGFloat(points.count)
-    }
-}
-
-extension UIApplication {
-    public class func topViewController(_ base: UIViewController? = nil) -> UIViewController? {
-        let resolvedBase = base ?? keyWindowRootViewController
-        if let nav = resolvedBase as? UINavigationController {
-            return topViewController(nav.visibleViewController)
-        }
-        if let tab = resolvedBase as? UITabBarController, let selected = tab.selectedViewController {
-            return topViewController(selected)
-        }
-        if let presented = resolvedBase?.presentedViewController {
-            return topViewController(presented)
-        }
-        return resolvedBase
-    }
-
-    private static var keyWindowRootViewController: UIViewController? {
-        let scenes = shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let foregroundScenes = scenes.filter { $0.activationState == .foregroundActive }
-        let candidates = foregroundScenes.isEmpty ? scenes : foregroundScenes
-        let window = candidates.flatMap(\.windows).first(where: \.isKeyWindow) ?? candidates.first?.windows.first
-        return window?.rootViewController
     }
 }
 
@@ -710,3 +687,4 @@ extension UIWindow {
         }
     }
 }
+#endif

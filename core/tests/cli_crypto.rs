@@ -7,7 +7,10 @@ mod support;
 
 use std::path::{Path, PathBuf};
 
-use capgo_updater_core::crypto::checksum::sha256_hex;
+use capgo_updater_core::crypto::{
+    self,
+    checksum::{self, sha256_hex},
+};
 use capgo_updater_core::text::{hex_decode, hex_encode};
 use serde_json::{json, Value};
 use support::{core, FakeServer, TestEngine};
@@ -123,6 +126,11 @@ fn every_cli_bundle_decrypts_to_its_zip() {
             )
             .unwrap_or_else(|error| panic!("{id}: decrypt checksum: {error}"));
         assert_eq!(expected["checksum"], bundle.sha256.as_str(), "{id}: decrypted checksum");
+        assert_eq!(
+            expected["ciphertextChecksum"],
+            checksum::sha256_hex(&bundle.encrypted).as_str(),
+            "{id}: ciphertext checksum"
+        );
     }
 }
 
@@ -141,7 +149,7 @@ fn engine_download_installs_every_cli_bundle() {
             None => (404, vec![], vec![]),
         }
     });
-    let t = TestEngine::new(json!({ "publicKey": fixture.public_key }));
+    let t = TestEngine::new(json!({ "publicKey": fixture.public_key, "httpsOnly": false }));
 
     for bundle in &fixture.bundles {
         let id = &bundle.id;
@@ -166,4 +174,30 @@ fn engine_download_installs_every_cli_bundle() {
             assert_eq!(&sha256_hex(&content), sha256, "{id}: {path}");
         }
     }
+}
+
+#[test]
+fn tampered_ciphertext_fails_before_aes_decryption() {
+    let fixture = load();
+    let bundle = &fixture.bundles[0];
+    let mut tampered = bundle.encrypted.clone();
+    // Flip a byte in the PKCS#7 padding block: if AES ran first, it would fail with decrypt_fail.
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    let server = FakeServer::start(move |_| (200, vec![], tampered.clone()));
+    let t = TestEngine::new(json!({ "publicKey": fixture.public_key, "httpsOnly": false }));
+    let err = t
+        .engine
+        .call(
+            "download",
+            &json!({
+                "url": format!("{}/tampered.zip", server.url),
+                "version": "1.0.0-tampered",
+                "checksum": bundle.checksum,
+                "sessionKey": bundle.iv_session_key,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "checksum_fail", "got: {err}");
+    assert_eq!(err.message, crypto::CIPHERTEXT_CHECKSUM_MISMATCH);
 }

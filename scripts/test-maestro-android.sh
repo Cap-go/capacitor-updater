@@ -2,6 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/maestro/disable-device-animations.sh
+source "$ROOT_DIR/scripts/maestro/disable-device-animations.sh"
+MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
 APK_PATH="$EXAMPLE_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
 RESULTS_DIR="$ROOT_DIR/maestro-results"
@@ -21,8 +24,6 @@ HOST_SERVER_URL="${CAPGO_MAESTRO_HOST_BASE_URL:-http://127.0.0.1:${HOST_SERVER_P
 DEVICE_SERVER_URL="${CAPGO_MAESTRO_DEVICE_BASE_URL:-http://127.0.0.1:${HOST_SERVER_PORT}}"
 EMULATOR_BOOT_TIMEOUT_SECONDS="${CAPGO_MAESTRO_EMULATOR_BOOT_TIMEOUT_SECONDS:-180}"
 MAESTRO_TIMEOUT_SECONDS="${CAPGO_MAESTRO_TIMEOUT_SECONDS:-600}"
-# Reserve the hard-stop grace within the ten-minute command budget.
-if (( MAESTRO_TIMEOUT_SECONDS > 595 )); then MAESTRO_TIMEOUT_SECONDS=595; fi
 MAESTRO_DRIVER_STARTUP_TIMEOUT="${MAESTRO_DRIVER_STARTUP_TIMEOUT:-180000}"
 MAESTRO_CLI_NO_ANALYTICS="${MAESTRO_CLI_NO_ANALYTICS:-1}"
 MAESTRO_JAVA_TOOL_OPTIONS="${CAPGO_MAESTRO_JAVA_TOOL_OPTIONS:--Djava.net.preferIPv4Stack=true}"
@@ -48,6 +49,7 @@ else
 fi
 
 cleanup() {
+  restore_android_animation_settings
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -57,6 +59,8 @@ cleanup() {
 }
 
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 wait_for_emulator_boot() {
   local sys_boot_completed=""
@@ -299,16 +303,6 @@ stabilize_android_after_install() {
   return 0
 }
 
-# Crash / native load errors of the example app, for CI diagnostics.
-dump_android_failure_logs() {
-  echo "---- logcat (errors and Capgo/Capacitor lines) ----" >&2
-  adb logcat -d -v time 2>/dev/null \
-    | grep -E " E/| F/|AndroidRuntime|DEBUG|CapgoUpdater|Capacitor|capgo|UnsatisfiedLink|dlopen" \
-    | tail -n 150 >&2 || true
-  echo "---- end logcat ----" >&2
-  return 0
-}
-
 wait_for_example_app_ui() {
   local attempt=1
   local hierarchy=""
@@ -331,7 +325,6 @@ wait_for_example_app_ui() {
     done
 
     echo "Example app UI did not appear on Android launch attempt ${attempt}; restarting the app." >&2
-    dump_android_failure_logs
     adb shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
     wait_for_android_package_service || true
     sleep 2
@@ -358,7 +351,7 @@ install_apk_with_retries() {
 
     if [[ $status -ne 0 ]]; then
       :
-    elif adb install -r "$APK_PATH"; then
+    elif adb install -r -g "$APK_PATH"; then
       return 0
     else
       status=$?
@@ -421,16 +414,8 @@ run_maestro_test_with_retries() {
     set +e
     MAESTRO_CLI_NO_ANALYTICS="$MAESTRO_CLI_NO_ANALYTICS" \
       MAESTRO_DRIVER_STARTUP_TIMEOUT="$MAESTRO_DRIVER_STARTUP_TIMEOUT" \
-      "$TIMEOUT_CMD" --foreground --kill-after=5s "${MAESTRO_TIMEOUT_SECONDS}s" \
-      maestro test \
-      "$FLOW_PATH" \
-      --platform android \
-      --udid "$ANDROID_DEVICE_ID" \
-      --format junit \
-      --output "$RESULTS_DIR/junit.xml" \
-      --debug-output "$RESULTS_DIR/debug" \
-      --flatten-debug-output \
-      --test-output-dir "$RESULTS_DIR/artifacts" 2>&1 | tee "$output_file"
+      python3 "$ROOT_DIR/scripts/maestro/run-maestro.py" \
+      "$MAESTRO_TIMEOUT_SECONDS" "$SCENARIO_ID" "$ANDROID_DEVICE_ID" 2>&1 | tee "$output_file"
     command_status=${PIPESTATUS[0]}
     set -e
 
@@ -439,7 +424,7 @@ run_maestro_test_with_retries() {
       return 0
     fi
 
-    if [[ $attempt -lt $MAESTRO_TEST_RETRIES ]] && { [[ $command_status -eq 124 || $command_status -eq 137 ]] || grep -Eq "$FLOW_RETRY_PATTERN" "$output_file"; }; then
+    if [[ $attempt -lt $MAESTRO_TEST_RETRIES ]] && { [[ $command_status -eq 124 ]] || grep -Eq "$FLOW_RETRY_PATTERN" "$output_file"; }; then
       echo "Retrying Android Maestro smoke after driver/bootstrap failure." >&2
       rm -f "$output_file"
       attempt=$((attempt + 1))
@@ -521,9 +506,7 @@ if [[ -z "$ANDROID_DEVICE_ID" || "$ANDROID_DEVICE_ID" == "unknown" ]]; then
 fi
 
 wait_for_android_package_service || true
-adb shell settings put global window_animation_scale 0 || true
-adb shell settings put global transition_animation_scale 0 || true
-adb shell settings put global animator_duration_scale 0 || true
+disable_android_emulator_animations
 adb shell input keyevent 82 || true
 configure_server_routing
 prepare_example_app_for_maestro

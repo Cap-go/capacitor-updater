@@ -477,11 +477,17 @@ impl Engine {
     }
 
     pub(crate) fn method_get_channel(&self) -> MethodResult {
-        let result = self.get_channel(Some(keys::DEFAULT_CHANNEL));
+        let before = self.kv_text(keys::DEFAULT_CHANNEL);
+        let config_default = self.plugin_config().default_channel;
+        let result = self.get_channel_with_config_default(Some(keys::DEFAULT_CHANNEL), &config_default);
         if result.contains_key("error") {
             return Err(self.channel_error(&result, "GETCHANNEL_FAILED"));
         }
-        self.persist_channel_state_after("getChannel");
+        let after = self.kv_text(keys::DEFAULT_CHANNEL);
+        let status = result.get("status").and_then(Value::as_str);
+        if status != Some("default") || before != after {
+            self.persist_channel_state_after("getChannel");
+        }
         // Every server field; allowSet defaults to true when the server omits it.
         let mut result = result;
         if !result.get("allowSet").is_some_and(Value::is_boolean) {

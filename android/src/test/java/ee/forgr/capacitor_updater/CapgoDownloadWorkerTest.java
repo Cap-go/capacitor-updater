@@ -105,7 +105,7 @@ public class CapgoDownloadWorkerTest {
             "pluginLoad",
             CapgoCore.input(
                 "config",
-                CapgoCore.input("autoUpdate", false, "statsUrl", ""),
+                CapgoCore.input("autoUpdate", false, "statsUrl", "", "httpsOnly", false),
                 "native",
                 CapgoCore.input(
                     "versionName",
@@ -358,11 +358,25 @@ public class CapgoDownloadWorkerTest {
     }
 
     @Test
-    public void aDroppedDownloadIsRetriedAndResumed() throws Exception {
+    public void aSingleDroppedDownloadRecoversInlineAndResumes() throws Exception {
         this.truncateNext.set(1);
         final Future<JSONObject> call = this.download(sha256(this.bundle));
         final WorkInfo job = this.awaitJob();
-        // The run failed with a network error: WorkManager backs off and keeps the job.
+        // Bounded fast inline retries recover a single transient drop without WorkManager backoff.
+        assertEquals(WorkInfo.State.SUCCEEDED, this.runJob(job).getState());
+        final JSONObject result = call.get(10, TimeUnit.SECONDS);
+        assertEquals(result.toString(), "pending", result.getJSONObject("resolve").getString("status"));
+        assertEquals(2, this.ranges.size());
+        assertEquals("", this.ranges.get(0));
+        assertTrue(this.ranges.toString(), this.ranges.get(1).startsWith("bytes=") && !this.ranges.get(1).equals("bytes=0-"));
+    }
+
+    @Test
+    public void aDroppedDownloadIsRetriedAndResumed() throws Exception {
+        // Exhaust all 3 fast inline attempts so WorkManager backs off and keeps the job.
+        this.truncateNext.set(3);
+        final Future<JSONObject> call = this.download(sha256(this.bundle));
+        final WorkInfo job = this.awaitJob();
         final WorkInfo retrying = this.runJob(job);
         assertEquals(WorkInfo.State.ENQUEUED, retrying.getState());
         assertEquals(1, retrying.getRunAttemptCount());
@@ -376,9 +390,9 @@ public class CapgoDownloadWorkerTest {
         assertEquals(ListenableWorker.Result.success(), rerun.doWork());
         final JSONObject result = call.get(10, TimeUnit.SECONDS);
         assertEquals(result.toString(), "pending", result.getJSONObject("resolve").getString("status"));
-        assertEquals(2, this.ranges.size());
+        assertEquals(4, this.ranges.size());
         assertEquals("", this.ranges.get(0));
-        assertTrue(this.ranges.toString(), this.ranges.get(1).startsWith("bytes=") && !this.ranges.get(1).equals("bytes=0-"));
+        assertTrue(this.ranges.toString(), this.ranges.get(3).startsWith("bytes=") && !this.ranges.get(3).equals("bytes=0-"));
     }
 
     @Test

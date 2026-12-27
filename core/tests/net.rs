@@ -15,6 +15,19 @@ fn http() -> TestHttp {
 }
 
 #[test]
+fn https_only_defaults_to_true_and_blocks_http() {
+    let strict = TestHttp::strict(
+        Arc::new(MemoryHost::default()),
+        "CapacitorUpdater/test",
+        Duration::from_secs(5),
+        true,
+    );
+    let err = strict.get("http://127.0.0.1:1/").unwrap_err();
+    assert_eq!(err.code, "insecure_redirect");
+    assert_eq!(err.message, "httpsOnly is enabled and http://127.0.0.1:1/ is not https");
+}
+
+#[test]
 fn plain_http_round_trip_sends_user_agent_and_returns_non_2xx() {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let port = server.server_addr().to_ip().unwrap().port();

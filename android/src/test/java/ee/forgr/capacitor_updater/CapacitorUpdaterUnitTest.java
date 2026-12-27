@@ -377,4 +377,36 @@ public class CapacitorUpdaterUnitTest {
         assertEquals("", CapgoUpdater.installSourceForInstallerPackage(" "));
         assertEquals("", CapgoUpdater.installSourceForInstallerPackage("com.example.sideload"));
     }
+
+    @Test
+    public void updaterEventPayloadWrapsTypeAndData() {
+        final com.getcapacitor.JSObject data = new com.getcapacitor.JSObject();
+        data.put("percent", 42);
+        final com.getcapacitor.JSObject wrapped = CapacitorUpdaterPlugin.updaterEventPayload("download", data);
+        assertEquals("download", wrapped.getString("type"));
+        assertEquals(42, wrapped.getJSObject("data").getInteger("percent").intValue());
+        final com.getcapacitor.JSObject empty = CapacitorUpdaterPlugin.updaterEventPayload("appReloaded", null);
+        assertEquals("appReloaded", empty.getString("type"));
+        assertNotNull(empty.getJSObject("data"));
+    }
+
+    @Test
+    public void pluginVersionMatchesPackageJson() throws Exception {
+        final String pkg = new String(
+            java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("../package.json")),
+            java.nio.charset.StandardCharsets.UTF_8
+        );
+        final String expected = new org.json.JSONObject(pkg).getString("version");
+        final String source = new String(
+            java.nio.file.Files.readAllBytes(
+                java.nio.file.Paths.get("src/main/java/ee/forgr/capacitor_updater/CapacitorUpdaterPlugin.java")
+            ),
+            java.nio.charset.StandardCharsets.UTF_8
+        );
+        final java.util.regex.Matcher matcher = java.util.regex.Pattern.compile(
+            "private final String pluginVersion = \"([^\"]+)\";"
+        ).matcher(source);
+        assertTrue(matcher.find());
+        assertEquals(expected, matcher.group(1));
+    }
 }
