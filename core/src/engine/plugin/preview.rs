@@ -580,15 +580,25 @@ impl Engine {
             return Ok(self.reload_without_waiting());
         }
         let next = self.download_preview_payload(&payload)?;
-        if !self.set_bundle(next.id()) {
+        let Some(attempt) = self.set_bundle_for_reload(next.id(), false) else {
             return Err(CoreError::new(
                 "set_failed",
                 "Downloaded preview bundle cannot be applied",
             ));
+        };
+        if !self.reload_without_waiting() {
+            self.restore_failed_set_activation(next.id(), &attempt, "Preview refresh reload failed", false);
+            return Ok(false);
         }
-        self.record_preview_bundle(&next, Some(current.id()));
-        self.emit_set_event(&next);
-        Ok(self.reload_without_waiting())
+        if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != attempt.active_generation {
+            self.host
+                .info("Preview refresh reload superseded by a newer bundle activation");
+            return Ok(false);
+        }
+        let bundle = self.get_bundle_info(Some(next.id()));
+        self.record_preview_bundle(&bundle, Some(current.id()));
+        self.emit_set_event(&bundle);
+        Ok(true)
     }
 
     fn download_preview_payload(&self, payload: &Value) -> Result<BundleInfo, CoreError> {
@@ -820,22 +830,39 @@ impl Engine {
             return Err(Rejection::new(format!("Preview {id} is not available locally")));
         };
         self.preview_loader(true, reason);
+        let was_preview_enabled = self.plugin_state().preview_session_enabled;
+        let cleanup_unactivated_fallback = || {
+            if !was_preview_enabled && !self.plugin_state().preview_session_enabled {
+                self.restore_preview_previous_default_channel();
+                self.clear_preview_session_preferences();
+            }
+        };
         if !self.prepare_preview_fallback_if_needed() {
             self.preview_loader(false, &format!("{reason}-fallback-failed"));
             return Err(Rejection::new("Could not save current bundle as preview fallback"));
         }
-        if !self.set_bundle(id) {
+        let Some(attempt) = self.set_bundle_for_reload(id, false) else {
+            cleanup_unactivated_fallback();
             self.preview_loader(false, &format!("{reason}-failed"));
             return Err(Rejection::new(format!("Preview {id} cannot be applied")));
+        };
+        if !self.reload_without_waiting() {
+            self.restore_failed_set_activation(id, &attempt, "Preview reload failed", false);
+            cleanup_unactivated_fallback();
+            self.preview_loader(false, &format!("{reason}-reload-failed"));
+            return Err(Rejection::new(format!("Reload failed after setting preview {id}")));
+        }
+        if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != attempt.active_generation {
+            cleanup_unactivated_fallback();
+            self.preview_loader(false, &format!("{reason}-superseded"));
+            return Err(Rejection::new(
+                "Preview activation was superseded by another activation",
+            ));
         }
         let bundle = self.get_bundle_info(Some(id));
         self.update_current_preview_metadata_from(&preview);
         self.activate_preview_session_state();
         self.record_preview_bundle(&bundle, None);
-        if !self.reload_without_waiting() {
-            self.preview_loader(false, &format!("{reason}-reload-failed"));
-            return Err(Rejection::new(format!("Reload failed after setting preview {id}")));
-        }
         self.emit_set_event(&bundle);
         self.show_preview_notice_if_needed();
         Ok(())
@@ -938,26 +965,37 @@ impl Engine {
         let next = self.download_preview_payload(&payload)?;
         let preview_active = self.plugin_state().preview_session_enabled;
         let was_active = preview_active && self.current_bundle().id() == id;
-        if was_active && !self.set_bundle(next.id()) {
-            return Err(CoreError::new(
-                "set_failed",
-                "Downloaded preview bundle cannot be applied",
-            ));
-        }
-        let saved = self.record_preview_bundle(&next, Some(id));
-        if was_active {
+        let (saved, bundle) = if was_active {
+            let Some(attempt) = self.set_bundle_for_reload(next.id(), false) else {
+                return Err(CoreError::new(
+                    "set_failed",
+                    "Downloaded preview bundle cannot be applied",
+                ));
+            };
             if !self.reload_without_waiting() {
+                self.restore_failed_set_activation(next.id(), &attempt, "Preview update reload failed", false);
                 return Err(CoreError::new("reload_failed", "Reload failed after updating preview"));
             }
-            self.emit_set_event(&next);
+            if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != attempt.active_generation {
+                return Err(CoreError::new(
+                    "reload_superseded",
+                    "Preview update reload was superseded by a newer bundle activation",
+                ));
+            }
+            let bundle = self.get_bundle_info(Some(next.id()));
+            let saved = self.record_preview_bundle(&bundle, Some(id));
+            self.emit_set_event(&bundle);
             self.show_preview_notice_if_needed();
-        }
+            (saved, bundle)
+        } else {
+            (self.record_preview_bundle(&next, Some(id)), next)
+        };
         Ok(json!({
             "preview": saved,
             "latestVersion": version,
             "upToDate": false,
             "updated": true,
-            "bundle": next.to_js(),
+            "bundle": bundle.to_js(),
         }))
     }
 }

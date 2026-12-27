@@ -160,7 +160,8 @@ typedef struct {
 void cg_set_bundle_attempt_clear(cg_set_bundle_attempt *attempt);
 bool cg_store_set_bundle(cg_engine *engine, const char *id);
 bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint64_t *gen_out);
-bool cg_store_set_bundle_for_reload(cg_engine *engine, const char *id, cg_set_bundle_attempt *out);
+bool cg_store_set_bundle_for_reload(cg_engine *engine, const char *id, bool clear_next_if_current,
+                                    cg_set_bundle_attempt *out);
 bool cg_store_can_set(cg_engine *engine, const cg_bundle_info *bundle);
 bool cg_store_stage_pending_reload(cg_engine *engine, const cg_bundle_info *bundle);
 bool cg_store_stage_pending_reload_with_generation(cg_engine *engine, const cg_bundle_info *bundle, uint64_t *gen_out);

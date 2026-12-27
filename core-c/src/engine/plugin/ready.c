@@ -549,7 +549,7 @@ bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *pr
 }
 
 bool cg_ready_restore_failed_set_activation(cg_engine *engine, const cg_set_bundle_attempt *attempt,
-                                            const char *context) {
+                                            const char *context, bool recheck_app_ready) {
     cg_lock(&engine->plugin.next_bundle_lock);
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_lock(&engine->active_bundle_lock);
@@ -597,7 +597,7 @@ bool cg_ready_restore_failed_set_activation(cg_engine *engine, const cg_set_bund
         cg_ready_restore_live_bundle(engine);
         bool in_background = cg_plugin_lock_state(engine)->in_background;
         cg_plugin_unlock_state(engine);
-        if (atomic_load(&engine->active_bundle_generation) == restored_gen && !in_background) {
+        if (recheck_app_ready && atomic_load(&engine->active_bundle_generation) == restored_gen && !in_background) {
             cg_ready_check_app_ready(engine, cg_ready_app_ready_check_timeout(engine));
         }
     } else {
@@ -677,33 +677,30 @@ bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *
     bool ok = false;
     cg_set_bundle_attempt attempt = {0};
     cg_bundle_info bundle = {0};
-    if (!cg_store_set_bundle_for_reload(engine, id, &attempt)) {
+    if (!cg_store_set_bundle_for_reload(engine, id, true, &attempt)) {
         cg_rejection_newf(rejection, "Update failed, id %s does not exist.", id);
         goto done;
     }
-    cg_store_get_bundle_info(engine, id, &bundle);
     bool preview = cg_plugin_lock_state(engine)->preview_session_enabled;
     cg_plugin_unlock_state(engine);
     bool reloaded = preview ? cg_ready_reload_without_waiting(engine) : cg_ready_reload_app(engine);
     if (!reloaded) {
         (void)cg_ready_restore_failed_set_activation(
-            engine, &attempt, preview ? "Set preview bundle reload failed" : "Set bundle reload failed");
+            engine, &attempt, preview ? "Set preview bundle reload failed" : "Set bundle reload failed", !preview);
         cg_rejection_newf(rejection,
                           preview ? "Reload failed after setting preview bundle %s"
                                   : "Reload failed after setting bundle %s",
                           id);
-        cg_bundle_info_clear(&bundle);
         goto done;
     }
-    if (atomic_load(&engine->active_bundle_generation) != attempt.active_generation) {
-        cg_info(&engine->host, "Set bundle reload superseded by a newer bundle activation");
-        cg_rejection_new(rejection, "Reload superseded by a newer bundle activation");
-        cg_bundle_info_clear(&bundle);
-        goto done;
+    cg_store_get_bundle_info(engine, id, &bundle);
+    if (atomic_load(&engine->active_bundle_generation) == attempt.active_generation) {
+        bool still_preview = preview && cg_plugin_lock_state(engine)->preview_session_enabled;
+        if (preview) cg_plugin_unlock_state(engine);
+        if (still_preview) cj_free(cg_preview_record_preview_bundle(engine, &bundle, NULL));
+        cg_plugin_emit_set_event(engine, &bundle);
+        cg_preview_show_preview_notice_if_needed(engine);
     }
-    if (preview) cj_free(cg_preview_record_preview_bundle(engine, &bundle, NULL));
-    cg_plugin_emit_set_event(engine, &bundle);
-    cg_preview_show_preview_notice_if_needed(engine);
     *out = bundle;
     ok = true;
 done:

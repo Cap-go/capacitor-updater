@@ -646,14 +646,15 @@ static void requeue_stats(cg_engine *engine, cg_queued_events *events) {
         return;
     }
     cg_engine *live_owner = NULL;
-    cg_engine_weak *stale_weak = NULL;
+    bool other_owner = false;
     bool handed_over = false;
     bool stopped_now = false;
     cg_stats_dir_coord *coord = coord_lock(engine, NULL);
     if (coord) {
-        if (coord->owner_id != 0 && coord->owner_id != stats->owner_id)
-            live_owner = coord_live_owner_locked(coord, &stale_weak);
-        if (live_owner) {
+        if (coord->owner_id != 0 && coord->owner_id != stats->owner_id) {
+            /* Keep coord->owner_id intact if upgrade fails: a dying owner in shutdown_stats drains coord->handover. */
+            other_owner = true;
+            live_owner = cg_engine_upgrade(coord->owner);
             cg_lock(&stats->in_flight_lock);
             stopped_now = atomic_load(&stats->stopped);
             if (!stopped_now) cg_queued_events_clear(&stats->in_flight);
@@ -670,11 +671,12 @@ static void requeue_stats(cg_engine *engine, cg_queued_events *events) {
         }
         coord_unlock_and_release(coord);
     }
-    cg_engine_weak_release(stale_weak);
-    if (live_owner) {
+    if (other_owner) {
         cg_queued_events_clear(events);
-        if (handed_over) drain_handed_over_stats(live_owner);
-        cg_engine_release(live_owner);
+        if (live_owner) {
+            if (handed_over) drain_handed_over_stats(live_owner);
+            cg_engine_release(live_owner);
+        }
         return;
     }
     cg_lock(&stats->queue_lock);
@@ -806,11 +808,15 @@ void cg_stats_persist_stats(cg_engine *engine, bool force) {
     cg_stats_dir_coord *coord = coord_lock(engine, &file);
     if (!coord) return;
     cg_engine *live_owner = NULL;
-    cg_engine_weak *stale_weak = NULL;
-    if (coord->owner_id != 0 && coord->owner_id != stats->owner_id)
-        live_owner = coord_live_owner_locked(coord, &stale_weak);
-    bool skip = (atomic_load(&stats->stopped) && !force) || live_owner != NULL ||
-                (coord->owner_id == 0 && atomic_load(&stats->participated_in_ownership));
+    bool participated = atomic_load(&stats->participated_in_ownership);
+    bool skip = (atomic_load(&stats->stopped) && !force);
+    if (!skip && coord->owner_id != 0 && coord->owner_id != stats->owner_id) {
+        /* Do not clear coord->owner_id if upgrade fails while owner is inside shutdown_stats. */
+        live_owner = cg_engine_upgrade(coord->owner);
+        skip = live_owner != NULL || participated;
+    } else if (!skip && coord->owner_id == 0 && participated) {
+        skip = true;
+    }
     char *write_error = NULL;
     if (!skip) {
         if (coord->owner_id == stats->owner_id) (void)drain_coord_handover_to_queue_locked(engine, coord);
@@ -824,7 +830,6 @@ void cg_stats_persist_stats(cg_engine *engine, bool force) {
         cj_free(snapshot);
     }
     coord_unlock_and_release(coord);
-    cg_engine_weak_release(stale_weak);
     cg_engine_release(live_owner);
     free(file);
     if (write_error) {
@@ -914,7 +919,6 @@ void cg_stats_shutdown_stats(cg_engine *engine) {
     }
     cg_engine *handover_owner = NULL;
     cg_engine_weak *old_owner_weak = NULL;
-    cg_engine_weak *stale_weak = NULL;
     char *write_error = NULL;
     bool pushed_handover = false;
     if (coord->owner_id == stats->owner_id) {
@@ -929,12 +933,14 @@ void cg_stats_shutdown_stats(cg_engine *engine) {
         coord->restored_from_disk = false;
         cj_free(unsent);
         unsent = NULL;
-    } else if (coord->owner_id != 0 && (handover_owner = coord_live_owner_locked(coord, &stale_weak)) != NULL) {
-        /* Push into coord->handover under coord->lock so owner's concurrent shutdown cannot drop events. */
+    } else if (coord->owner_id != 0) {
+        /* Push into coord->handover under coord->lock without clearing coord->owner_id so an owner
+         * currently inside engine_drop/shutdown_stats still drains it into the final disk write. */
         if (cj_len(unsent) > 0) {
             handover_push_locked(coord, unsent);
             pushed_handover = true;
         }
+        handover_owner = cg_engine_upgrade(coord->owner);
         cj_free(unsent);
         unsent = NULL;
     } else if (atomic_load(&stats->participated_in_ownership)) {
@@ -967,7 +973,6 @@ void cg_stats_shutdown_stats(cg_engine *engine) {
     }
     coord_unlock_and_release(coord);
     cg_engine_weak_release(old_owner_weak);
-    cg_engine_weak_release(stale_weak);
     free(file);
     if (handover_owner) {
         if (pushed_handover) drain_handed_over_stats(handover_owner);

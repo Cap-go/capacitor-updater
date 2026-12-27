@@ -6743,3 +6743,590 @@ fn stats_ownership_headless_close_after_ui_exit_preserves_or_merges_disk() {
         assert!(on_disk.contains(&"update_check_error".to_string()), "{on_disk:?}");
     }
 }
+
+#[test]
+fn set_preview_reload_failure_restores_state_and_superseding_skips_stale_restore() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,
+    };
+
+    // Subcase A: reload failure restores previous current, target status, appId, preview mode, and clears liveBundle.
+    {
+        let p = Plugin::load(json!({
+            "appId": "app.live.orig",
+            "autoUpdate": false,
+            "allowPreview": true,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }));
+        let live_id = "live000001";
+        let prev_id = "prev000001";
+        p.t.install_bundle(live_id, "1.0.1", "success");
+        p.t.install_bundle(prev_id, "2.0.0-preview", "success");
+        p.resolve("set", json!({ "id": live_id }));
+        p.resolve("notifyAppReady", json!({ "loadGeneration": p.last_generation() }));
+        assert_eq!(p.current()["id"], live_id);
+
+        // Register prev000001 in PREVIEW_SESSIONS with its own appId, then leave preview back to live000001.
+        p.resolve(
+            "startPreviewSession",
+            json!({ "appId": "app.preview.alt", "name": "Preview 1" }),
+        );
+        p.resolve("set", json!({ "id": prev_id }));
+        p.resolve("resetPreview", json!({}));
+        // Restore prev000001's stored status to "success" so we verify failed setPreview restores it.
+        p.t.call(
+            "bundleSave",
+            json!({ "id": prev_id, "bundle": { "id": prev_id, "version": "2.0.0-preview", "downloaded": "2024-01-01T00:00:00.000Z", "checksum": "abc", "status": "success" } }),
+        );
+        assert_eq!(p.current()["id"], live_id);
+        assert_eq!(p.t.call("previewSessionActive", json!({}))["active"], false);
+
+        // Fail reload on setPreview.
+        p.t.host.reply_to_hook("applyBundle", json!({ "ok": false }));
+        let err = p.reject("setPreview", json!({ "id": prev_id }));
+        assert!(
+            err["message"].as_str().unwrap_or_default().contains("Reload failed"),
+            "{err}"
+        );
+        assert_eq!(p.current()["id"], live_id);
+        assert_eq!(p.t.call("previewSessionActive", json!({}))["active"], false);
+        let prev_bundle = p.resolve("list", json!({ "raw": true }))["bundles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == prev_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(prev_bundle["status"], "success", "{prev_bundle}");
+        let previews = p.resolve("listPreviews", json!({}));
+        assert!(
+            previews.get("liveBundle").is_none() || previews["liveBundle"].is_null(),
+            "{previews}"
+        );
+
+        let req_before = p.backend.server.requests.lock().unwrap().len();
+        let _ = p.method("getLatest", json!({}));
+        let latest_req = p
+            .backend
+            .server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(req_before)
+            .find(|req| req.url.starts_with("/updates"))
+            .cloned()
+            .expect("getLatest should hit /updates");
+        assert_eq!(latest_req.json()["app_id"], "app.live.orig");
+    }
+
+    // Subcase B: superseding set() during setPreview's in-flight reload prevents stale restore or preview activation.
+    for reload_ok in [false, true] {
+        struct SupersedingPreviewHost {
+            inner: Arc<MemoryHost>,
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            reload_ok: bool,
+        }
+
+        impl Host for SupersedingPreviewHost {
+            fn log(&self, level: capgo_updater_core::host::LogLevel, message: &str) {
+                self.inner.log(level, message);
+            }
+            fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+                self.inner.kv_get(key, default)
+            }
+            fn kv_set(&self, key: &str, value: Option<&str>) {
+                self.inner.kv_set(key, value);
+            }
+            fn kv_keys(&self) -> Vec<String> {
+                self.inner.kv_keys()
+            }
+            fn emit(&self, event: &str, payload: &Value) {
+                self.inner.emit(event, payload);
+            }
+            fn emit_retained(&self, event: &str, payload: &Value) {
+                self.inner.emit_retained(event, payload);
+            }
+            fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+                if name == "applyBundle" && payload["path"].as_str().unwrap_or_default().ends_with("prev000001") {
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                        if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        return Some(json!({ "ok": self.reload_ok }));
+                    }
+                }
+                self.inner.hook(name, payload)
+            }
+            fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+                self.inner.cleartext_permitted(host)
+            }
+            fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+                self.inner.proxy_for_url(url)
+            }
+            fn will_switch_bundle(&self, path: &str) {
+                self.inner.will_switch_bundle(path);
+            }
+            fn cancel_version_download(&self, version: &str) -> bool {
+                self.inner.cancel_version_download(version)
+            }
+            fn before_download(&self) -> Result<(), String> {
+                self.inner.before_download()
+            }
+            fn cancel_all_downloads(&self) {
+                self.inner.cancel_all_downloads();
+            }
+            fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+                self.inner.send_stats(action, version_name, old_version_name)
+            }
+            fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+                self.inner.verify_server_certificate(chain, server_name)
+            }
+            fn http_request(
+                &self,
+                request: &HttpTransportRequest<'_>,
+                sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+            ) -> HttpTransportOutcome {
+                self.inner.http_request(request, sink)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let inner = Arc::new(MemoryHost::default());
+        inner.reply_to_hook("applyBundle", json!({ "ok": true }));
+        inner.reply_to_hook("previewNotice", json!({ "shown": true }));
+        let host = Arc::new(SupersedingPreviewHost {
+            inner: inner.clone(),
+            entered_tx: Mutex::new(None),
+            release_rx: Mutex::new(None),
+            reload_ok,
+        });
+        let engine = AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.live.orig",
+                "pluginVersion": "8.0.0",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "14",
+                "deviceId": "device-1",
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap();
+        let backend = Backend::start();
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "appId": "app.live.orig",
+                        "autoUpdate": false,
+                        "allowPreview": true,
+                        "resetWhenUpdate": false,
+                        "autoDeleteFailed": false,
+                        "httpsOnly": false,
+                        "updateUrl": format!("{}/updates", backend.server.url),
+                        "statsUrl": format!("{}/stats", backend.server.url),
+                        "channelUrl": format!("{}/channel_self", backend.server.url),
+                    },
+                    "native": { "versionName": "1.0.0", "versionCode": "10", "noBackupDir": root.join("nobackup").to_string_lossy(), "trackUncleanExits": false },
+                }),
+            )
+            .unwrap();
+        engine
+            .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+            .unwrap();
+
+        for (id, version) in [
+            ("live000001", "1.0.1"),
+            ("prev000001", "2.0.0-preview"),
+            ("newer00002", "3.0.0"),
+        ] {
+            let bundle_dir = root.join("versions").join(id);
+            std::fs::create_dir_all(&bundle_dir).unwrap();
+            std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+            engine
+                .call(
+                    "bundleSave",
+                    &json!({ "id": id, "bundle": { "id": id, "version": version, "downloaded": "2024-01-01T00:00:00.000Z", "checksum": "abc", "status": "success" } }),
+                )
+                .unwrap();
+        }
+        engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "set", "args": { "id": "live000001" } }),
+            )
+            .unwrap();
+        engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "startPreviewSession", "args": { "appId": "app.preview.alt" } }),
+            )
+            .unwrap();
+        engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "set", "args": { "id": "prev000001" } }),
+            )
+            .unwrap();
+        engine
+            .call("pluginMethod", &json!({ "name": "resetPreview", "args": {} }))
+            .unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *host.entered_tx.lock().unwrap() = Some(entered_tx);
+        *host.release_rx.lock().unwrap() = Some(release_rx);
+
+        let worker_engine = engine.clone();
+        let preview_call = std::thread::spawn(move || {
+            worker_engine
+                .call(
+                    "pluginMethod",
+                    &json!({ "name": "setPreview", "args": { "id": "prev000001" } }),
+                )
+                .unwrap()
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let set_res = engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "set", "args": { "id": "newer00002" } }),
+            )
+            .unwrap();
+        assert!(set_res.get("resolve").is_some(), "superseding set failed: {set_res}");
+        let _ = release_tx.send(());
+
+        let preview_res = preview_call.join().unwrap();
+        assert!(
+            preview_res.get("reject").is_some(),
+            "reload_ok={reload_ok}: superseded setPreview must reject, got {preview_res}"
+        );
+        assert_eq!(
+            engine.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+            "newer00002",
+            "reload_ok={reload_ok}"
+        );
+        assert_eq!(
+            engine.call("previewSessionActive", &json!({})).unwrap()["active"],
+            false,
+            "reload_ok={reload_ok}"
+        );
+        let previews = engine
+            .call("pluginMethod", &json!({ "name": "listPreviews", "args": {} }))
+            .unwrap()["resolve"]
+            .clone();
+        assert!(
+            previews.get("liveBundle").is_none() || previews["liveBundle"].is_null(),
+            "reload_ok={reload_ok}: {previews}"
+        );
+    }
+}
+
+#[test]
+fn set_and_update_preview_reload_failure_restores_previous_state() {
+    // Subcase A: set() reload failure restores previous current and target status without emitting `set`.
+    {
+        let p = Plugin::load(json!({
+            "autoUpdate": false,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }));
+        let live_id = "live000001";
+        let cand_id = "cand000002";
+        p.t.install_bundle(live_id, "1.0.1", "success");
+        p.t.install_bundle(cand_id, "2.0.0", "success");
+        p.resolve("set", json!({ "id": live_id }));
+        p.resolve("notifyAppReady", json!({ "loadGeneration": p.last_generation() }));
+        assert_eq!(p.current()["id"], live_id);
+
+        let set_events_before = p.events("set").len();
+        p.t.host.reply_to_hook("applyBundle", json!({ "ok": false }));
+        let err = p.reject("set", json!({ "id": cand_id }));
+        assert!(
+            err["message"].as_str().unwrap_or_default().contains("Reload failed"),
+            "{err}"
+        );
+        assert_eq!(p.current()["id"], live_id);
+        let cand_bundle = p.resolve("list", json!({ "raw": true }))["bundles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == cand_id)
+            .cloned()
+            .unwrap();
+        assert_eq!(cand_bundle["status"], "success", "{cand_bundle}");
+        assert_eq!(p.events("set").len(), set_events_before);
+    }
+
+    // Subcase B: updatePreview() reload failure on an active preview restores previous preview and downloaded status.
+    {
+        let next_zip = web_bundle("preview-3.1.0");
+        let next_checksum = sha256(&next_zip);
+        let next_zip_srv = next_zip.clone();
+        let payload_server_url = Arc::new(Mutex::new(String::new()));
+        let payload_server_url_srv = payload_server_url.clone();
+        let payload_server = FakeServer::start(move |req| match req.url.as_str() {
+            "/preview.json" => {
+                let base = payload_server_url_srv.lock().unwrap().clone();
+                FakeServer::json(
+                    200,
+                    json!({
+                        "version": "3.1.0-preview",
+                        "url": format!("{base}/preview.zip"),
+                        "checksum": next_checksum,
+                    }),
+                )
+            }
+            "/preview.zip" => (200, vec![], next_zip_srv.clone()),
+            _ => (404, vec![], vec![]),
+        });
+        *payload_server_url.lock().unwrap() = payload_server.url.clone();
+
+        let p = Plugin::load(json!({
+            "autoUpdate": false,
+            "allowPreview": true,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }));
+        let prev_id = "prev000001";
+        p.t.install_bundle(prev_id, "3.0.0-preview", "success");
+        p.resolve(
+            "startPreviewSession",
+            json!({
+                "name": "PR 99",
+                "payloadUrl": format!("{}/preview.json", payload_server.url),
+            }),
+        );
+        p.resolve("set", json!({ "id": prev_id }));
+        assert_eq!(p.current()["id"], prev_id);
+        assert_eq!(p.t.call("previewSessionActive", json!({}))["active"], true);
+
+        p.t.host.reply_to_hook("applyBundle", json!({ "ok": false }));
+        let err = p.reject("updatePreview", json!({ "id": prev_id }));
+        assert!(
+            err["message"].as_str().unwrap_or_default().contains("Reload failed"),
+            "{err}"
+        );
+        assert_eq!(p.current()["id"], prev_id);
+        assert_eq!(p.t.call("previewSessionActive", json!({}))["active"], true);
+        let previews = p.resolve("listPreviews", json!({}));
+        assert_eq!(previews["current"]["id"], prev_id, "{previews}");
+        let downloaded = p.resolve("list", json!({ "raw": true }))["bundles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["version"] == "3.1.0-preview")
+            .cloned()
+            .expect("downloaded preview bundle missing");
+        assert_eq!(downloaded["status"], "pending", "{downloaded}");
+    }
+}
+
+#[test]
+fn stats_ownership_unloaded_scheduled_worker_preserves_ui_pending_stats_on_503() {
+    let zip = web_bundle("sched-stats-9.88.1");
+    let checksum = sha256(&zip);
+    let zip_srv = zip.clone();
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_srv = url_holder.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => {
+            let base = url_holder_srv.lock().unwrap().clone();
+            FakeServer::json(
+                200,
+                json!({
+                    "version": "9.88.1",
+                    "url": format!("{base}/sched.zip"),
+                    "checksum": checksum,
+                }),
+            )
+        }
+        "/sched.zip" => (200, vec![], zip_srv.clone()),
+        "/stats" => FakeServer::json(503, json!({})),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stats_file = root.join("capgo_pending_stats.json");
+    let stats_url = format!("{}/stats", server.url);
+    let update_url = format!("{}/updates", server.url);
+    let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+    host.reply_to_hook("scheduleDownload", json!({ "scheduled": true }));
+    host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    host.reply_to_hook("previewNotice", json!({ "shown": true }));
+
+    let ui = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-sched-stats");
+    ui.call(
+        "pluginLoad",
+        &json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "resetWhenUpdate": false,
+                "autoDeleteFailed": false,
+                "updateUrl": update_url,
+                "statsUrl": stats_url,
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "20",
+                "noBackupDir": root.join("nobackup").to_string_lossy(),
+                "trackUncleanExits": false,
+            },
+        }),
+    )
+    .unwrap();
+    ui.call("statsSend", &json!({ "action": "ui_persisted_before_worker" }))
+        .unwrap();
+    ui.call("appForeground", &json!({})).unwrap();
+    let mut job_id = String::new();
+    wait_until("scheduled download job", || {
+        if let Some(id) = host
+            .hooks_named("scheduleDownload")
+            .last()
+            .and_then(|hook| hook["id"].as_str())
+        {
+            let job_path = root.join("capgo_download_jobs").join(format!("{id}.json"));
+            if job_path.exists() {
+                job_id = id.to_string();
+                return true;
+            }
+        }
+        false
+    });
+    ui.call("detachScheduledDownloads", &json!({})).unwrap();
+    ui.call("statsShutdown", &json!({})).unwrap();
+    drop(ui);
+
+    let before_worker = read_stats_actions_from_disk(&stats_file);
+    assert!(
+        before_worker.contains(&"ui_persisted_before_worker".to_string()),
+        "{before_worker:?}"
+    );
+
+    let worker = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-sched-stats");
+    let reply = worker.call("runScheduledDownload", &json!({ "id": job_id })).unwrap();
+    assert_eq!(reply["result"], "success", "{reply}");
+    worker.call("statsShutdown", &json!({})).unwrap();
+    drop(worker);
+
+    let after_worker = read_stats_actions_from_disk(&stats_file);
+    assert!(
+        after_worker.contains(&"ui_persisted_before_worker".to_string()),
+        "{after_worker:?}"
+    );
+    assert!(
+        after_worker.contains(&"download_complete".to_string()),
+        "{after_worker:?}"
+    );
+}
+
+#[test]
+fn stats_ownership_concurrent_ui_and_headless_shutdown_loses_zero_events() {
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({ "error": "no_new_version_available", "kind": "up_to_date" }),
+        ),
+        "/stats" => FakeServer::json(503, json!({})),
+        _ => (404, vec![], vec![]),
+    });
+    let stats_url = format!("{}/stats", server.url);
+    let update_url = format!("{}/updates", server.url);
+
+    for iter in 0..64 {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stats_file = root.join("capgo_pending_stats.json");
+        let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+        let device_id = format!("dev-race-{iter}");
+
+        let ui = make_shared_stats_engine(host.clone(), root, &stats_url, &device_id);
+        ui.call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "resetWhenUpdate": false,
+                    "autoDeleteFailed": false,
+                    "updateUrl": update_url,
+                    "statsUrl": stats_url,
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "20",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+        let ui_action = format!("ui_event_{iter}");
+        ui.call("statsSend", &json!({ "action": ui_action })).unwrap();
+
+        let headless = make_shared_stats_engine(host.clone(), root, &stats_url, &device_id);
+        let _ = headless
+            .call(
+                "headlessUpdateCheck",
+                &json!({
+                    "config": {
+                        "autoUpdate": "atBackground",
+                        "httpsOnly": false,
+                        "updateUrl": update_url,
+                        "statsUrl": stats_url,
+                    },
+                    "native": { "versionName": "1.0.0", "versionCode": "20" },
+                }),
+            )
+            .unwrap();
+        let hl_action = format!("hl_event_{iter}");
+        headless.call("statsSend", &json!({ "action": hl_action })).unwrap();
+
+        let explicit_shutdown = iter % 2 == 0;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+        let t_ui = std::thread::spawn(move || {
+            b1.wait();
+            if explicit_shutdown {
+                ui.call("statsShutdown", &json!({})).unwrap();
+            }
+            drop(ui);
+        });
+        let t_hl = std::thread::spawn(move || {
+            b2.wait();
+            if explicit_shutdown {
+                headless.call("statsShutdown", &json!({})).unwrap();
+            }
+            drop(headless);
+        });
+        t_ui.join().unwrap();
+        t_hl.join().unwrap();
+
+        let on_disk = read_stats_actions_from_disk(&stats_file);
+        assert!(
+            on_disk.contains(&ui_action),
+            "iter {iter} (explicit={explicit_shutdown}) missing {ui_action}: {on_disk:?}"
+        );
+        assert!(
+            on_disk.contains(&hl_action),
+            "iter {iter} (explicit={explicit_shutdown}) missing {hl_action}: {on_disk:?}"
+        );
+    }
+}

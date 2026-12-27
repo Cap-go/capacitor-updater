@@ -1129,6 +1129,115 @@ public class CapacitorUpdaterUnitTest {
         }
     }
 
+    @Test
+    public void staleWaitingApplyBundleRetryIsSkippedAfterNewerReloadNavigates() throws Exception {
+        final Deque<Runnable> mainQueue = new ArrayDeque<>();
+        final Deque<Runnable> bridgeQueue = new ArrayDeque<>();
+        final List<Runnable> posted = new ArrayList<>();
+        final List<Runnable> delayedPosted = new ArrayList<>();
+        final List<WebViewListener> listeners = new ArrayList<>();
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class, (handler, context) ->
+                when(handler.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                    mainQueue.add(invocation.getArgument(0));
+                    return true;
+                })
+            )
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+
+            final RecordingPlugin plugin = new RecordingPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final android.webkit.WebView webView = mock(android.webkit.WebView.class);
+            final WebViewLocalServer localServer = mock(WebViewLocalServer.class);
+
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((invocation) -> {
+                listeners.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .addWebViewListener(any(WebViewListener.class));
+            doAnswer((invocation) -> {
+                bridgeQueue.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                posted.add(invocation.getArgument(0));
+                return true;
+            });
+            when(webView.postDelayed(any(Runnable.class), anyLong())).thenAnswer((invocation) -> {
+                delayedPosted.add(invocation.getArgument(0));
+                return true;
+            });
+
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.installPageTransitionListener();
+            while (!mainQueue.isEmpty()) {
+                mainQueue.removeFirst().run();
+            }
+            assertEquals(1, listeners.size());
+            final WebViewListener pageListener = listeners.get(0);
+
+            assertTrue(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"/data/versions/first\",\"isBuiltin\":false,\"readyGeneration\":1}")
+                ).getBoolean("ok")
+            );
+            assertTrue(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"/data/versions/second\",\"isBuiltin\":false,\"readyGeneration\":2}")
+                ).getBoolean("ok")
+            );
+
+            // Reload 1 dispatches; Reload 2 waits and schedules a delayed retry.
+            posted.remove(0).run();
+            verify(localServer).hostFiles("/data/versions/first");
+            verify(webView, times(1)).loadUrl("https://localhost");
+
+            posted.remove(0).run();
+            assertEquals(1, delayedPosted.size());
+            verify(localServer, never()).hostFiles("/data/versions/second");
+
+            // Page 1 starts, then Reload 3 arrives and dispatches before Reload 2's retry fires.
+            pageListener.onPageStarted(webView);
+            while (!mainQueue.isEmpty()) {
+                mainQueue.removeFirst().run();
+            }
+            assertTrue(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"/data/versions/third\",\"isBuiltin\":false,\"readyGeneration\":3}")
+                ).getBoolean("ok")
+            );
+            posted.remove(0).run();
+            verify(localServer).hostFiles("/data/versions/third");
+            verify(webView, times(2)).loadUrl("https://localhost");
+
+            // Reload 2's stale retry runs after Reload 3 navigated and must be skipped cleanly.
+            delayedPosted.remove(0).run();
+            verify(localServer, never()).hostFiles("/data/versions/second");
+            verify(webView, times(2)).loadUrl("https://localhost");
+
+            pageListener.onPageStarted(webView);
+            while (!mainQueue.isEmpty()) {
+                mainQueue.removeFirst().run();
+            }
+            final long startMs = System.currentTimeMillis();
+            while (!bridgeQueue.isEmpty()) {
+                bridgeQueue.removeFirst().run();
+            }
+            assertTrue(System.currentTimeMillis() - startMs < 500L);
+        }
+    }
+
     private static void deleteRecursively(final File file) {
         final File[] children = file.listFiles();
         if (children != null) {

@@ -366,6 +366,7 @@ impl Engine {
                 publish(id, Scheduled::Settled(Err(error.clone())));
                 return failure_reply(&error);
             }
+            self.restore_pending_stats_for_headless();
         }
         let record = self.get_bundle_info(Some(id));
         if !record.is_downloading() || record.version_name() != request.version {

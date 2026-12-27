@@ -37,6 +37,16 @@ pub struct ResetState {
     pub next_bundle_id: Option<String>,
 }
 
+/// Snapshot captured atomically when activating a bundle for reload so a failed
+/// reload can restore the prior pointers and bundle status if still owner.
+#[derive(Debug, Clone)]
+pub(crate) struct SetBundleAttempt {
+    pub previous_state: ResetState,
+    pub previous_status: BundleStatus,
+    pub queue_generation: u64,
+    pub active_generation: u64,
+}
+
 /// 10 random `[0-9A-Za-z]` characters (bundle ids, temp folder names).
 pub fn random_id() -> String {
     use ring::rand::SecureRandom;
@@ -265,18 +275,24 @@ impl Engine {
         self.get_bundle_info(Some(&self.current_bundle_id()))
     }
 
+    /// Writes `keys.server_path` and increments `active_bundle_generation` while the caller
+    /// already holds `active_bundle_lock`. Must not invoke host callbacks under lock.
+    fn set_current_bundle_path_locked(&self, path: &str) -> u64 {
+        let key = self.config().keys.server_path.clone();
+        self.kv_put(&key, Some(path));
+        self.active_bundle_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
     fn set_current_bundle_path(&self, path: &str) -> u64 {
         self.host.will_switch_bundle(path);
-        let key = self.config().keys.server_path.clone();
         let generation = {
             let _guard = self
                 .active_bundle_lock
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            self.kv_put(&key, Some(path));
-            self.active_bundle_generation
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                + 1
+            self.set_current_bundle_path_locked(path)
         };
         self.host.info(format!(
             "Current bundle set to: {}",
@@ -583,6 +599,166 @@ impl Engine {
     }
 
     // ---- set / reset -------------------------------------------------------------------
+
+    pub(crate) fn set_bundle_for_reload(&self, id: &str, clear_next_if_current: bool) -> Option<SetBundleAttempt> {
+        let bundle = self.get_bundle_info(Some(id));
+        if bundle.is_builtin() {
+            let builtin_path = self.builtin_path();
+            self.host.debug("reset: false");
+            let (attempt, previous_name) = {
+                let _next_guard = self
+                    .plugin
+                    .next_bundle_lock
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let storage_lock = self.storage_lock();
+                let _storage_guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                let _active_guard = self
+                    .active_bundle_lock
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let previous_state = self.capture_reset_state();
+                let previous_status = self.get_bundle_info(Some(ID_BUILTIN)).status();
+                let previous_name = self.current_bundle().version_name().to_string();
+                let queue_generation = self
+                    .plugin
+                    .next_bundle_generation
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                self.reset_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let active_generation = self.set_current_bundle_path_locked(&builtin_path);
+                self.set_fallback_bundle(None);
+                if clear_next_if_current {
+                    self.clear_next_bundle_locked();
+                }
+                (
+                    SetBundleAttempt {
+                        previous_state,
+                        previous_status,
+                        queue_generation,
+                        active_generation,
+                    },
+                    previous_name,
+                )
+            };
+            self.host.will_switch_bundle(&builtin_path);
+            self.host.info(format!(
+                "Current bundle set to: {}",
+                if builtin_path.is_empty() {
+                    ID_BUILTIN
+                } else {
+                    &builtin_path
+                }
+            ));
+            if clear_next_if_current {
+                self.finalize_reset_transition(&previous_name, false);
+            } else {
+                let current = self.current_bundle().version_name().to_string();
+                self.send_stats("reset", Some(&current), Some(&previous_name), None);
+            }
+            return Some(attempt);
+        }
+        let dir = match self.bundle_directory(id) {
+            Ok(dir) => dir,
+            Err(error) => {
+                self.host.error("Invalid bundle id");
+                self.host.debug(format!("Bundle ID: {id}, Error: {}", error.message));
+                self.set_bundle_status(id, BundleStatus::Error);
+                self.send_stats("set_fail", Some(bundle.version_name()), None, None);
+                return None;
+            }
+        };
+        let target_path = dir.to_string_lossy().to_string();
+        self.host.info(format!("Setting next active bundle: {id}"));
+        enum SetReloadOutcome {
+            Activated {
+                attempt: SetBundleAttempt,
+                version: String,
+                previous: String,
+            },
+            BelowFloor {
+                version: String,
+                report_stats: bool,
+            },
+            Failed {
+                version: String,
+            },
+        }
+        let outcome = {
+            let _next_guard = self
+                .plugin
+                .next_bundle_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let storage_lock = self.storage_lock();
+            let _storage_guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let _active_guard = self
+                .active_bundle_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let live = self.get_bundle_info(Some(id));
+            if !live.is_deleting() && !live.is_deleted() && self.bundle_exists(id) {
+                match self.check_version_not_below_builtin_no_stats(live.version_name()) {
+                    Err((_, report_stats)) => SetReloadOutcome::BelowFloor {
+                        version: live.version_name().to_string(),
+                        report_stats,
+                    },
+                    Ok(()) => {
+                        let previous_state = self.capture_reset_state();
+                        let previous_status = live.status();
+                        let queue_generation = self
+                            .plugin
+                            .next_bundle_generation
+                            .load(std::sync::atomic::Ordering::SeqCst);
+                        let previous = self.current_bundle().version_name().to_string();
+                        let active_generation = self.set_current_bundle_path_locked(&target_path);
+                        self.set_bundle_status(id, BundleStatus::Pending);
+                        if clear_next_if_current && self.next_bundle().is_some_and(|next| next.id() == id) {
+                            self.clear_next_bundle_locked();
+                        }
+                        SetReloadOutcome::Activated {
+                            attempt: SetBundleAttempt {
+                                previous_state,
+                                previous_status,
+                                queue_generation,
+                                active_generation,
+                            },
+                            version: live.version_name().to_string(),
+                            previous,
+                        }
+                    }
+                }
+            } else {
+                if !live.is_deleting() && !live.is_deleted() {
+                    self.set_bundle_status(id, BundleStatus::Error);
+                }
+                SetReloadOutcome::Failed {
+                    version: live.version_name().to_string(),
+                }
+            }
+        };
+        match outcome {
+            SetReloadOutcome::Activated {
+                attempt,
+                version,
+                previous,
+            } => {
+                self.host.will_switch_bundle(&target_path);
+                self.host.info(format!("Current bundle set to: {target_path}"));
+                self.send_stats("set", Some(&version), Some(&previous), None);
+                Some(attempt)
+            }
+            SetReloadOutcome::BelowFloor { version, report_stats } => {
+                if report_stats {
+                    self.send_stats("version_below_native", Some(&version), None, None);
+                }
+                None
+            }
+            SetReloadOutcome::Failed { version } => {
+                self.send_stats("set_fail", Some(&version), None, None);
+                None
+            }
+        }
+    }
 
     pub fn set_bundle(&self, id: &str) -> bool {
         self.set_bundle_with_generation(id).is_some()
