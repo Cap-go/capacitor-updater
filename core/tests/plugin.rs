@@ -7288,6 +7288,7 @@ fn peer_engine_activation_during_apply_bundle_prevents_stale_restore() {
             }),
         )
         .unwrap();
+    engine_a.wait_for_cleanup_for_tests();
     for (id, version) in [("cand000001", "2.0.0"), ("peer000002", "3.0.0")] {
         let bundle_dir = root.join("versions").join(id);
         std::fs::create_dir_all(&bundle_dir).unwrap();
@@ -7475,6 +7476,7 @@ fn reentering_next_from_host_log_and_will_switch_bundle_does_not_deadlock() {
             }),
         )
         .unwrap();
+    engine.wait_for_cleanup_for_tests();
     for (id, version) in [
         ("curr000001", "1.0.1"),
         ("swnext0001", "2.0.0"),
@@ -8026,5 +8028,117 @@ fn direct_update_timeout_with_reload_waits_for_app_ready_rolls_back_without_requ
         .find(|b| b["version"] == "9.77.1")
         .cloned()
         .expect("downloaded bundle missing from list");
+    assert_eq!(failed["status"], "error", "{failed}");
+}
+
+#[test]
+fn direct_update_timeout_to_confirmed_bundle_restores_previous_live_bundle() {
+    let p = Plugin::load_with(
+        json!({
+            "autoUpdate": "always",
+            "appReadyTimeout": 250,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }),
+        json!({
+            "reloadWaitsForAppReady": true,
+            "pendingBundleMinAppReadyTimeoutMs": 250,
+        }),
+    );
+    let live_id = "live000001";
+    p.t.install_bundle(live_id, "1.0.1", "success");
+    let live_engine = p.t.engine.clone();
+    let reloads_before = p.events("appReloaded").len();
+    let set_live = std::thread::spawn(move || {
+        live_engine
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": live_id } }))
+            .unwrap()
+    });
+    wait_until("appReloaded for live bundle", || {
+        p.events("appReloaded").len() > reloads_before
+    });
+    p.resolve("notifyAppReady", json!({ "loadGeneration": p.last_generation() }));
+    assert!(set_live.join().unwrap().get("resolve").is_some());
+    assert_eq!(p.current()["id"], live_id);
+
+    let v2_zip = web_bundle("reused-v2");
+    let v2_checksum = sha256(&v2_zip);
+    let reused_id = "reused0002";
+    let reused_dir = p.t.root().join("versions").join(reused_id);
+    std::fs::create_dir_all(&reused_dir).unwrap();
+    std::fs::write(reused_dir.join("index.html"), "<html>reused-v2</html>").unwrap();
+    p.t.call(
+        "bundleSave",
+        json!({
+            "id": reused_id,
+            "bundle": {
+                "id": reused_id,
+                "version": "9.78.1",
+                "downloaded": "2024-01-01T00:00:00.000Z",
+                "checksum": v2_checksum,
+                "status": "success",
+            },
+        }),
+    );
+    p.backend.offer("9.78.1", v2_zip);
+    p.foreground();
+
+    wait_until("Finish Download Tasks ended", || {
+        p.t.host.hooks.lock().unwrap().iter().any(|(name, payload)| {
+            name == "backgroundTask" && payload["name"] == "Finish Download Tasks" && payload["action"] == "end"
+        })
+    });
+    assert_eq!(p.current()["id"], live_id);
+}
+
+#[test]
+fn reset_use_pending_bundle_timeout_rolls_back_to_confirmed_live_bundle() {
+    let p = Plugin::load_with(
+        json!({
+            "autoUpdate": false,
+            "appReadyTimeout": 250,
+            "resetWhenUpdate": false,
+            "autoDeleteFailed": false,
+        }),
+        json!({
+            "reloadWaitsForAppReady": true,
+            "pendingBundleMinAppReadyTimeoutMs": 250,
+        }),
+    );
+    let live_id = "live000001";
+    p.t.install_bundle(live_id, "1.0.1", "success");
+    let live_engine = p.t.engine.clone();
+    let reloads_before = p.events("appReloaded").len();
+    let set_live = std::thread::spawn(move || {
+        live_engine
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": live_id } }))
+            .unwrap()
+    });
+    wait_until("appReloaded for live bundle", || {
+        p.events("appReloaded").len() > reloads_before
+    });
+    p.resolve("notifyAppReady", json!({ "loadGeneration": p.last_generation() }));
+    assert!(set_live.join().unwrap().get("resolve").is_some());
+    assert_eq!(p.current()["id"], live_id);
+
+    let pend_id = "pend000002";
+    p.t.install_bundle(pend_id, "2.0.0", "pending");
+    p.resolve("next", json!({ "id": pend_id }));
+    let err = p.reject("reset", json!({ "usePendingBundle": true }));
+    assert!(!err.is_null(), "{err}");
+    wait_until("rollback to confirmed live bundle", || {
+        p.current()["id"] == live_id && !p.events("updateFailed").is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(p.current()["id"], live_id);
+    assert_eq!(p.events("updateFailed").len(), 1);
+    assert_eq!(p.resolve("getNextBundle", json!({})), Value::Null);
+    let failed = p.resolve("list", json!({ "raw": true }))["bundles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == pend_id)
+        .cloned()
+        .expect("pending bundle missing from list");
     assert_eq!(failed["status"], "error", "{failed}");
 }
