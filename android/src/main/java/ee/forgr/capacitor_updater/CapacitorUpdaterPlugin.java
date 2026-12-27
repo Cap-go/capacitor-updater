@@ -5888,12 +5888,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private String capturePreviewNextBundleId() {
         final String captured = this.implementation.captureNextBundleId();
         if (captured != null) {
-            return captured.isEmpty() ? null : captured;
-        }
-        final BundleInfo previousNext = this.implementation.getNextBundle();
-        final String rawNextId = previousNext == null ? null : previousNext.getId();
-        if (rawNextId != null && !rawNextId.isEmpty()) {
-            return rawNextId;
+            if (!captured.isEmpty()) {
+                return captured;
+            }
+        } else {
+            final BundleInfo previousNext = this.implementation.getNextBundle();
+            final String rawNextId = previousNext == null ? null : previousNext.getId();
+            if (rawNextId != null && !rawNextId.isEmpty()) {
+                return rawNextId;
+            }
         }
         if (this.prefs != null && this.prefs.getBoolean(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY, false)) {
             final String pendingRecoveryId = this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null);
@@ -6054,7 +6057,6 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 } else {
                     localEditor.putString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, previousNextId);
                 }
-                localEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
                 localEditor.putString(PREVIEW_PREVIOUS_APP_ID_PREF_KEY, this.implementation.appId);
                 if (this.prefs != null && this.prefs.contains(DEFAULT_CHANNEL_PREF_KEY)) {
                     localEditor.putString(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY, this.prefs.getString(DEFAULT_CHANNEL_PREF_KEY, ""));

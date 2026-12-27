@@ -1473,6 +1473,33 @@ public class HttpsOnlyBuiltinMinimumTest {
         recoverPending.invoke(plugin);
         assertNotNull(updater.getNextBundle());
         assertEquals(validC.getId(), updater.getNextBundle().getId());
+
+        // (d) Starting a new preview while recovery is pending preserves the saved recovery bundle ID across prepare and activation.
+        assertTrue(updater.set(updater.getBundleInfo(BundleInfo.ID_BUILTIN)));
+        assertTrue(updater.setNextBundle(validA.getId()));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertTrue(updater.setNextBundle(validB.getId()));
+        int[] failedCommitsD = { 0 };
+        failNextVersionCommitOnce(updater, plugin, realPrefs, false, failedCommitsD);
+        try {
+            endPreview.invoke(plugin, false);
+        } finally {
+            updater.prefs = realPrefs;
+            prefsField.set(plugin, realPrefs);
+        }
+        assertEquals(1, failedCommitsD[0]);
+        assertNull(updater.getNextBundle());
+        assertTrue(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        assertEquals(validA.getId(), realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
+        assertEquals(true, preparePreview.invoke(plugin));
+        activatePreview.invoke(plugin);
+        assertFalse(realPrefs.getBoolean("CapacitorUpdater.previewNextBundleRestorePending", false));
+        assertEquals(validA.getId(), realPrefs.getString("CapacitorUpdater.previewPreviousNextBundle", null));
+        assertTrue(updater.setNextBundle(validB.getId()));
+        endPreview.invoke(plugin, false);
+        assertNotNull("Second preview exit must restore pending recovery bundle validA", updater.getNextBundle());
+        assertEquals(validA.getId(), updater.getNextBundle().getId());
     }
 
     /** Overlapping shake-menu switch or startPreviewSession during setPreview reload must reuse the pre-preview queue. */
