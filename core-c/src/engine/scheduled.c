@@ -278,7 +278,9 @@ bool cg_scheduled_job_has_manifest(cg_engine *engine, const char *id) {
 
 static void remove_job(cg_engine *engine, const char *id) {
     char *path = job_path(engine, id);
+    cg_lock(&jobs_lock);
     unlink(path);
+    cg_unlock(&jobs_lock);
     free(path);
 }
 
@@ -555,6 +557,14 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
         cg_download_request_clear(&request);
         return reply;
     }
+    char *attempted_path = NULL;
+    char *attempted_text = NULL;
+    if (!had_prior_attempt && cj_is_obj(job)) {
+        cj_set(job, "attempted", cj_bool(true));
+        attempted_text = cj_print(job);
+        attempted_path = job_path(engine, id);
+    }
+    cj_free(job);
     cg_cancel *cancel = cg_cancel_new();
     {
         /* Never let two overlapping attempts of the same job share `temp_{id}.tmp`. */
@@ -567,7 +577,8 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
             int64_t cur = cg_mono_ms();
             if (cur >= deadline) {
                 cg_unlock(&jobs_lock);
-                cj_free(job);
+                free(attempted_path);
+                free(attempted_text);
                 free(root);
                 cg_cancel_release(cancel);
                 cg_bundle_info_clear(&record);
@@ -586,19 +597,15 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
         entry->cancel = cg_cancel_retain(cancel);
         entry->next = running;
         running = entry;
+        if (attempted_path && attempted_text && cg_fsutil_exists(attempted_path)) {
+            cg_error write_err = CG_ERROR_INIT;
+            (void)cg_fsutil_write_atomically(attempted_path, attempted_text, strlen(attempted_text), &write_err);
+            cg_err_clear(&write_err);
+        }
         cg_unlock(&jobs_lock);
     }
-    if (!had_prior_attempt && cj_is_obj(job)) {
-        cj_set(job, "attempted", cj_bool(true));
-        char *text = cj_print(job);
-        char *path = job_path(engine, id);
-        cg_error write_err = CG_ERROR_INIT;
-        (void)cg_fsutil_write_atomically(path, text, strlen(text), &write_err);
-        cg_err_clear(&write_err);
-        free(path);
-        free(text);
-    }
-    cj_free(job);
+    free(attempted_path);
+    free(attempted_text);
     cg_download_register_existing_token(engine, id, request.version, cancel);
     cg_bundle_info installed;
     cg_error error = CG_ERROR_INIT;

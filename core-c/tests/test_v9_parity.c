@@ -5765,6 +5765,10 @@ typedef enum {
     DL_MODE_SILENT = 1,
     DL_MODE_SLOW_REDIRECT = 2,
     DL_MODE_KEEPALIVE = 3,
+    DL_MODE_KEEPALIVE_THEN_SILENT = 4,
+    DL_MODE_SLOW_HEADERS = 5,
+    DL_MODE_SLOW_CHUNK_LINE = 6,
+    DL_MODE_HUGE_CHUNK_LINE = 7,
 } deadline_srv_mode;
 
 typedef struct {
@@ -5831,6 +5835,57 @@ static void *deadline_srv_main(void *ctx) {
                                     "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n%s", blen,
                                     body);
                 (void)send(client, resp, (size_t)rlen, 0);
+            }
+        } else if (srv->mode == DL_MODE_KEEPALIVE_THEN_SILENT) {
+            while (!atomic_load(&srv->stop) && read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                int idx = atomic_fetch_add(&srv->requests_served, 1) + 1;
+                if (idx == 1) {
+                    static const char RESP[] =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\nok1";
+                    (void)send(client, RESP, strlen(RESP), 0);
+                } else {
+                    sleep_interruptible_ms(2000, &srv->stop);
+                    break;
+                }
+            }
+        } else if (srv->mode == DL_MODE_SLOW_HEADERS) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char RESP[] =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Slow: abcdefghijklmnopqrstuvwxyz\r\n"
+                    "Connection: close\r\n\r\nok";
+                size_t len = strlen(RESP);
+                for (size_t i = 0; i < len && !atomic_load(&srv->stop); i++) {
+                    if (send(client, RESP + i, 1, 0) <= 0) break;
+                    sleep_interruptible_ms(srv->interval_ms, &srv->stop);
+                }
+            }
+        } else if (srv->mode == DL_MODE_SLOW_CHUNK_LINE) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char HEAD[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                static const char CHUNK_LINE[] = "2;ext=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nok\r\n0\r\n\r\n";
+                if (send(client, HEAD, strlen(HEAD), 0) > 0) {
+                    size_t len = strlen(CHUNK_LINE);
+                    for (size_t i = 0; i < len && !atomic_load(&srv->stop); i++) {
+                        if (send(client, CHUNK_LINE + i, 1, 0) <= 0) break;
+                        sleep_interruptible_ms(srv->interval_ms, &srv->stop);
+                    }
+                }
+            }
+        } else if (srv->mode == DL_MODE_HUGE_CHUNK_LINE) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                static const char HEAD[] =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2;";
+                static const char TAIL[] = "\r\nok\r\n0\r\n\r\n";
+                if (send(client, HEAD, strlen(HEAD), 0) > 0) {
+                    char pad[9000];
+                    memset(pad, 'a', sizeof pad);
+                    (void)send(client, pad, sizeof pad, 0);
+                    (void)send(client, TAIL, strlen(TAIL), 0);
+                }
             }
         } else if (srv->mode == DL_MODE_SLOW_REDIRECT) {
             if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
@@ -6038,6 +6093,101 @@ static bool test_42_http_overall_resource_deadline(void) {
     CHECK(k1_ok && k2_ok && accepts == 1 && served == 2,
           "keep-alive connection must be reused without stale deadline (k1=%d k2=%d accepts=%d served=%d)", k1_ok,
           k2_ok, accepts, served);
+
+    /* 6(a). Silent reused keep-alive connection must time out at idle, not overall deadline. */
+    deadline_http_server s6;
+    pthread_t th6;
+    uint16_t p6 = 0;
+    CHECK(start_deadline_srv(&s6, &th6, &p6, DL_MODE_KEEPALIVE_THEN_SILENT, 0, 0, 0),
+          "start keepalive-then-silent server");
+    char *u6 = cg_fmt("http://127.0.0.1:%u/kas", (unsigned)p6);
+    cj *ka1 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u6), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(150),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    bool ka1_ok = cj_get_bool(ka1, "ok", false) &&
+                  streq(cj_get_str(cj_get(ka1, "value"), "bodyHex"), "6f6b31");
+    cj_free(ka1);
+    t0 = mono_ms();
+    cj *ka2 = engine_call_take(eng, "test.http",
+                               cj_objv("url", cj_str(u6), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(150),
+                                       "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                       cj_bool(false), NULL));
+    int64_t e6 = mono_ms() - t0;
+    int ka_accepts = atomic_load(&s6.accepts);
+    int ka_served = atomic_load(&s6.requests_served);
+    stop_deadline_srv(&s6, th6);
+    free(u6);
+    char *ka2_txt = cj_print(ka2);
+    bool ok6 = ka1_ok && ka_accepts == 1 && ka_served == 2 && !cj_get_bool(ka2, "ok", true) && ka2_txt &&
+               strstr(ka2_txt, "timeout") != NULL &&
+               strstr(ka2_txt, "Request exceeded overall resource timeout") == NULL && e6 < 1500;
+    free(ka2_txt);
+    cj_free(ka2);
+    CHECK(ok6,
+          "silent reused keep-alive connection must hit idle timeout (ka1=%d accepts=%d served=%d elapsed=%" PRId64
+          " ms)",
+          ka1_ok, ka_accepts, ka_served, e6);
+
+    /* 7(b). Slow 1-byte-at-a-time response headers fail at overall deadline. */
+    deadline_http_server s7;
+    pthread_t th7;
+    uint16_t p7 = 0;
+    CHECK(start_deadline_srv(&s7, &th7, &p7, DL_MODE_SLOW_HEADERS, 25, 0, 0), "start slow-headers server");
+    char *u7 = cg_fmt("http://127.0.0.1:%u/slowhdr", (unsigned)p7);
+    t0 = mono_ms();
+    cj *r7 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u7), "download", cj_bool(false), "timeoutMs", cj_u64(2000),
+                                      "resourceTimeoutMs", cj_u64(250), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    int64_t e7 = mono_ms() - t0;
+    stop_deadline_srv(&s7, th7);
+    free(u7);
+    char *r7_txt = cj_print(r7);
+    bool ok7 = !cj_get_bool(r7, "ok", true) && r7_txt && strstr(r7_txt, "timeout") != NULL &&
+               strstr(r7_txt, "Request exceeded overall resource timeout") != NULL && e7 < 1500;
+    free(r7_txt);
+    cj_free(r7);
+    CHECK(ok7, "slow 1-byte headers must hit overall deadline (elapsed=%" PRId64 " ms)", e7);
+
+    /* 8(c). Slow 1-byte-at-a-time chunk-size line fails at overall deadline. */
+    deadline_http_server s8;
+    pthread_t th8;
+    uint16_t p8 = 0;
+    CHECK(start_deadline_srv(&s8, &th8, &p8, DL_MODE_SLOW_CHUNK_LINE, 25, 0, 0), "start slow-chunk-line server");
+    char *u8 = cg_fmt("http://127.0.0.1:%u/slowchunk", (unsigned)p8);
+    t0 = mono_ms();
+    cj *r8 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u8), "download", cj_bool(false), "timeoutMs", cj_u64(2000),
+                                      "resourceTimeoutMs", cj_u64(250), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    int64_t e8 = mono_ms() - t0;
+    stop_deadline_srv(&s8, th8);
+    free(u8);
+    char *r8_txt = cj_print(r8);
+    bool ok8 = !cj_get_bool(r8, "ok", true) && r8_txt && strstr(r8_txt, "timeout") != NULL &&
+               strstr(r8_txt, "Request exceeded overall resource timeout") != NULL && e8 < 1500;
+    free(r8_txt);
+    cj_free(r8);
+    CHECK(ok8, "slow 1-byte chunk-size line must hit overall deadline (elapsed=%" PRId64 " ms)", e8);
+
+    /* 9(d). Oversized chunk-size line (> 8192 bytes) fails cleanly with chunk decoding error. */
+    deadline_http_server s9;
+    pthread_t th9;
+    uint16_t p9 = 0;
+    CHECK(start_deadline_srv(&s9, &th9, &p9, DL_MODE_HUGE_CHUNK_LINE, 0, 0, 0), "start huge-chunk-line server");
+    char *u9 = cg_fmt("http://127.0.0.1:%u/hugechunk", (unsigned)p9);
+    cj *r9 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u9), "download", cj_bool(false), "timeoutMs", cj_u64(2000),
+                                      "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    stop_deadline_srv(&s9, th9);
+    free(u9);
+    char *r9_txt = cj_print(r9);
+    bool ok9 = !cj_get_bool(r9, "ok", true) && r9_txt && strstr(r9_txt, "Error while decoding chunks") != NULL;
+    free(r9_txt);
+    cj_free(r9);
+    CHECK(ok9, "oversized chunk-size line must fail with chunk decoding error");
 
     capgo_engine_free(eng);
     rm_tree_shell(dir);

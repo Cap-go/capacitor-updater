@@ -1040,6 +1040,10 @@ static bool read_line(net_conn *conn, const char *context, cg_buf *line, net_io_
     size_t total = 0;
     bool newline = false;
     while (!newline && total < MAX_HEADER_SIZE + 1) {
+        if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+            return net_io_set(io, NET_IO_TIMED_OUT, "Network Error: Error encountered in %s: %s", context,
+                              RESOURCE_TIMEOUT_MESSAGE);
+        }
         if (conn->pos == conn->len) {
             long read = conn_read_raw(conn, conn->buf, CONN_BUFFER, io);
             if (read < 0) {
@@ -1263,17 +1267,32 @@ static long chunk_error(net_io_error *io) {
 
 /* ureq chunked Decoder. */
 static long read_chunked(net_response *response, uint8_t *buffer, size_t len, net_io_error *io) {
+    enum { MAX_CHUNK_LINE_BYTES = 8192 };
     net_conn *conn = response->conn;
+    if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+        net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+        return -1;
+    }
     if (!response->chunk_open) {
         cg_buf size_text = {0};
         bool extension = false;
+        size_t line_bytes = 0;
         for (;;) {
+            if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+                cg_buf_free(&size_text);
+                net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+                return -1;
+            }
             int byte = conn_byte(conn, io);
             if (byte < 0) {
                 cg_buf_free(&size_text);
                 return byte == -2 ? -1 : chunk_error(io);
             }
             if (byte == '\r') break;
+            if (++line_bytes > MAX_CHUNK_LINE_BYTES) {
+                cg_buf_free(&size_text);
+                return chunk_error(io);
+            }
             if (byte == ';') {
                 extension = true;
                 break;
@@ -1282,13 +1301,27 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
         }
         if (extension) {
             for (;;) {
+                if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+                    cg_buf_free(&size_text);
+                    net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+                    return -1;
+                }
                 int byte = conn_byte(conn, io);
                 if (byte < 0) {
                     cg_buf_free(&size_text);
                     return byte == -2 ? -1 : chunk_error(io);
                 }
                 if (byte == '\r') break;
+                if (++line_bytes > MAX_CHUNK_LINE_BYTES) {
+                    cg_buf_free(&size_text);
+                    return chunk_error(io);
+                }
             }
+        }
+        if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+            cg_buf_free(&size_text);
+            net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+            return -1;
         }
         net_io_error ignored = {0};
         int line_feed = conn_byte(conn, &ignored);
@@ -1317,6 +1350,10 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
         if (size == 0) {
             /* read_end: "\r\n", or the end of the stream. */
             for (int i = 0; i < 2; i++) {
+                if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+                    net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+                    return -1;
+                }
                 net_io_error end_error = {0};
                 int byte = conn_byte(conn, &end_error);
                 if (byte == -2 && end_error.kind == NET_IO_TIMED_OUT) {
@@ -1337,9 +1374,17 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
         response->chunk_open = true;
         response->chunk_left = size;
     }
+    if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+        net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+        return -1;
+    }
     size_t want = len < response->chunk_left ? len : (size_t)response->chunk_left;
     long read = conn_read(conn, buffer, want, io);
     if (read < 0) return -1;
+    if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+        net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+        return -1;
+    }
     /* ureq: a stream ending inside a chunk reads as the end of the body. */
     if (read == 0) {
         response->finished = true;
@@ -1349,10 +1394,19 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
     }
     response->chunk_left -= (uint64_t)read;
     if (response->chunk_left == 0) {
+        if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+            net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+            return -1;
+        }
         net_io_error ignored = {0};
         int cr = conn_byte(conn, &ignored);
         if (cr == -2 && ignored.kind == NET_IO_TIMED_OUT) {
             *io = ignored;
+            return -1;
+        }
+        if (cr == '\r' && conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+            net_io_clear(&ignored);
+            net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
             return -1;
         }
         int lf = cr == '\r' ? conn_byte(conn, &ignored) : -1;

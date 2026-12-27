@@ -331,7 +331,11 @@ static cj *method_set_custom_id(cg_engine *engine, const cj *args, cg_rejection 
         cg_err_clear(&err);
         return NULL;
     }
-    if (PLUGIN_FLAG(engine, persist_custom_id)) cg_plugin_kv_write(engine, CG_KEY_CUSTOM_ID, *custom_id ? custom_id : NULL);
+    if (!*custom_id) {
+        cg_plugin_kv_write(engine, CG_KEY_CUSTOM_ID, NULL);
+    } else if (PLUGIN_FLAG(engine, persist_custom_id)) {
+        cg_plugin_kv_write(engine, CG_KEY_CUSTOM_ID, custom_id);
+    }
     return cj_null();
 }
 
