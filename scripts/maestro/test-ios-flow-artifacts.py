@@ -1130,7 +1130,8 @@ run_edge_case_once edge-direct-network-drop
                     '47 3 FitnessWidget\n48 1 FitnessWidget\n49 3 Fitness\n50 3 HealthBalance\n'
                     '51 3 HealthMentalHeal\n52 1 HealthMentalHeal\n'
                     '53 3 assetsd\n54 1 assetsd\n55 3 triald\n56 1 triald\n'
-                    '57 3 AegirPoster\n58 1 AegirPoster\n59 3 nanotimekitcompa\n60 1 nanotimekitcompa')
+                    '57 3 AegirPoster\n58 1 AegirPoster\n59 3 nanotimekitcompa\n60 1 nanotimekitcompa\n'
+                    '61 3 WatchEnrollmentS\n62 1 WatchEnrollmentS\n63 3 WatchEnrollment')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1146,8 +1147,8 @@ run_edge_case_once edge-direct-network-drop
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 14, 20, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59)]
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 14, 20, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61)])
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)

@@ -23,7 +23,7 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     # Calendar, wallpaper and watch assets can load before bootstatus returns.
-    "MobileCal", "AegirPoster", "nanotimekitcompa",
+    "MobileCal", "AegirPoster", "nanotimekitcompa", "WatchEnrollmentS",
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
     "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit",
 ))
