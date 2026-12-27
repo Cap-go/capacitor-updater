@@ -486,3 +486,36 @@ fn concurrent_delete_and_set_or_stage_never_leaves_current_pointing_at_deleted_b
         }
     }
 }
+
+#[test]
+fn restore_reset_state_falls_back_to_builtin_when_saved_bundle_deleted() {
+    let t = TestEngine::new(json!({}));
+    t.install_bundle("BUNDLEAAAA", "1.0.1", "pending");
+    t.install_bundle("BUNDLEBBBB", "1.0.2", "success");
+    assert_eq!(t.call("bundleSet", json!({ "id": "BUNDLEAAAA" }))["set"], true);
+    assert_eq!(t.call("bundleSetNext", json!({ "id": "BUNDLEAAAA" }))["set"], true);
+    t.call(
+        "bundleSetSuccess",
+        json!({ "id": "BUNDLEAAAA", "autoDeletePrevious": false }),
+    );
+    let state = t.call("bundleCaptureResetState", json!({}));
+    assert!(state["currentBundlePath"].as_str().unwrap().ends_with("BUNDLEAAAA"));
+    assert_eq!(state["fallbackBundleId"], "BUNDLEAAAA");
+    assert_eq!(state["nextBundleId"], "BUNDLEAAAA");
+
+    assert_eq!(t.call("bundleSet", json!({ "id": "BUNDLEBBBB" }))["set"], true);
+    t.call("bundleSetNext", json!({ "id": serde_json::Value::Null }));
+    assert_eq!(
+        t.call(
+            "bundleDelete",
+            json!({ "id": "BUNDLEAAAA", "removeInfo": true, "cancelActiveDownload": false }),
+        )["deleted"],
+        true
+    );
+
+    t.call("bundleRestoreResetState", state);
+    assert_eq!(t.call("bundleCurrent", json!({}))["isBuiltin"], true);
+    assert_eq!(t.call("bundleCurrent", json!({}))["id"], "builtin");
+    assert_eq!(t.kv("pastVersion").as_deref(), Some("builtin"));
+    assert!(t.call("bundleNext", json!({})).is_null());
+}

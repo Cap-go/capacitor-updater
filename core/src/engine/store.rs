@@ -689,20 +689,37 @@ impl Engine {
     }
 
     pub(crate) fn restore_reset_state_locked(&self, state: &ResetState) -> u64 {
-        let path = if state.current_bundle_path.trim().is_empty() {
-            self.builtin_path()
+        let builtin = self.builtin_path();
+        let trimmed = state.current_bundle_path.trim();
+        let path = if trimmed.is_empty() || trimmed == builtin || trimmed == "public" {
+            builtin.clone()
         } else {
-            state.current_bundle_path.clone()
+            let candidate_id = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            if self.bundle_exists(candidate_id) {
+                state.current_bundle_path.clone()
+            } else {
+                self.host.warn(format!(
+                    "Saved bundle {candidate_id} is no longer available during restore; falling back to builtin"
+                ));
+                builtin.clone()
+            }
         };
         let keys = self.config().keys.clone();
         self.kv_put(&keys.server_path, Some(&path));
-        let fallback = if state.fallback_bundle_id.is_empty() {
-            ID_BUILTIN
+        let fallback = if !state.fallback_bundle_id.is_empty()
+            && state.fallback_bundle_id != ID_BUILTIN
+            && self.bundle_exists(&state.fallback_bundle_id)
+        {
+            state.fallback_bundle_id.as_str()
         } else {
-            &state.fallback_bundle_id
+            ID_BUILTIN
         };
         self.kv_put(&keys.fallback, Some(fallback));
-        match state.next_bundle_id.as_deref().filter(|next| !next.is_empty()) {
+        match state
+            .next_bundle_id
+            .as_deref()
+            .filter(|next| !next.is_empty() && (*next == ID_BUILTIN || self.bundle_exists(next)))
+        {
             Some(next) => self.kv_put(&keys.next, Some(next)),
             None => self.kv_put(&keys.next, None),
         }
@@ -712,6 +729,8 @@ impl Engine {
     }
 
     pub fn restore_reset_state(&self, state: &ResetState) {
+        let storage_lock = self.storage_lock();
+        let _storage_guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
         let _guard = self
             .active_bundle_lock
             .lock()

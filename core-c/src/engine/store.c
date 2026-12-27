@@ -1177,33 +1177,34 @@ void cg_store_capture_reset_state(cg_engine *engine, cg_reset_state *out) {
 
 uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, const cg_reset_state *state) {
     char *builtin = builtin_path(engine);
-    const char *raw_path = cg_or_empty(state->current_bundle_path);
+    char *trimmed = cg_trim(cg_or_empty(state->current_bundle_path));
     char *path = NULL;
-    if (trimmed_empty(raw_path) || strcmp(raw_path, builtin) == 0 || strcmp(raw_path, "public") == 0) {
+    if (!*trimmed || strcmp(trimmed, builtin) == 0 || strcmp(trimmed, "public") == 0) {
         path = cg_strdup(builtin);
     } else {
-        size_t len = strlen(raw_path);
-        while (len > 0 && raw_path[len - 1] == '/') len--;
-        const char *start = raw_path;
+        size_t len = strlen(trimmed);
+        while (len > 0 && trimmed[len - 1] == '/') len--;
+        const char *start = trimmed;
         for (size_t i = len; i > 0; i--) {
-            if (raw_path[i - 1] == '/') {
-                start = raw_path + i;
+            if (trimmed[i - 1] == '/') {
+                start = trimmed + i;
                 break;
             }
         }
-        size_t id_len = (size_t)((raw_path + len) - start);
+        size_t id_len = (size_t)((trimmed + len) - start);
         char *candidate_id = id_len > 0 ? cg_strndup(start, id_len) : NULL;
         if (candidate_id && strcmp(candidate_id, CG_BUNDLE_ID_BUILTIN) != 0 &&
             cg_store_bundle_exists(engine, candidate_id)) {
-            path = cg_strdup(raw_path);
+            path = cg_strdup(trimmed);
         } else {
             cg_warn(&engine->host,
-                    "Previous bundle '%s' no longer exists during reset restore; falling back to builtin",
-                    candidate_id ? candidate_id : raw_path);
+                    "Saved bundle %s is no longer available during restore; falling back to builtin",
+                    candidate_id ? candidate_id : trimmed);
             path = cg_strdup(builtin);
         }
         free(candidate_id);
     }
+    free(trimmed);
     KV_PUT_KEY(engine, keys.server_path, path);
     free(path);
     free(builtin);

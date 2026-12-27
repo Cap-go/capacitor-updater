@@ -1725,8 +1725,10 @@ fn scheduled_adoption_enforces_and_charges_incomplete_retry_cap() {
     assert_eq!(t_reg.kv("capgo_incomplete_retry_count_3.3.0").as_deref(), Some("3"));
     let hits_after_first = *zip_hits.lock().unwrap();
     assert!(hits_after_first >= 2);
-    t_reg.host.events.lock().unwrap().clear();
-    t_reg.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }));
+    wait_for("second triggerUpdateCheck queued", Duration::from_secs(5), || {
+        t_reg.host.events.lock().unwrap().clear();
+        t_reg.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }))["resolve"]["status"] == "queued"
+    });
     wait_for("registry-only capped abort", Duration::from_secs(5), || {
         !t_reg.host.events_named("downloadFailed").is_empty()
     });
