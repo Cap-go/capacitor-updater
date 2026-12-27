@@ -748,6 +748,7 @@ fn is_framing_header(raw_name: &[u8]) -> bool {
 fn parse_headers(reader: &mut BufReader<HttpStream>, deadline: Instant) -> io::Result<Vec<(String, String)>> {
     let mut headers = Vec::new();
     let mut line_count = 0usize;
+    let mut last_was_framing = false;
     loop {
         let Some(raw) = read_header_line(reader, deadline, MAX_HEADER_LINE_BYTES)? else {
             return Err(io::Error::new(
@@ -762,14 +763,23 @@ fn parse_headers(reader: &mut BufReader<HttpStream>, deadline: Instant) -> io::R
         if line_count > MAX_HEADER_COUNT {
             return Err(io::Error::new(ErrorKind::InvalidData, "Too many HTTP response headers"));
         }
+        if matches!(raw.first(), Some(b' ' | b'\t')) {
+            if last_was_framing {
+                return Err(io::Error::new(ErrorKind::InvalidData, "Folded HTTP framing header"));
+            }
+            continue;
+        }
+        last_was_framing = false;
         let Some(colon) = raw.iter().position(|&b| b == b':') else {
-            // Folded continuation or header without ':': skip while still counting toward the cap.
+            // Header line without ':': skip while still counting toward the cap.
             continue;
         };
         let raw_name = &raw[..colon];
         let raw_value = &raw[colon + 1..];
+        let is_framing = is_framing_header(raw_name);
+        last_was_framing = is_framing;
         if raw_name.is_empty() || !raw_name.iter().copied().all(is_tchar) {
-            if is_framing_header(raw_name) {
+            if is_framing {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "Invalid HTTP framing header name",
@@ -783,7 +793,7 @@ fn parse_headers(reader: &mut BufReader<HttpStream>, deadline: Instant) -> io::R
         let value = match (value_ok, std::str::from_utf8(trimmed_value)) {
             (true, Ok(value)) => value,
             _ => {
-                if name == "content-length" || name == "transfer-encoding" {
+                if is_framing {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "Invalid HTTP framing header value",

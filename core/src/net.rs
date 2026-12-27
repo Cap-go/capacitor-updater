@@ -1337,12 +1337,33 @@ mod tests {
                 "/bad-utf8-te",
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\xe3\r\nConnection: close\r\n\r\n",
             ),
+            (
+                "/folded-te-multi",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip,\r\n chunked\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "/folded-te-empty",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "/folded-cl",
+                b"HTTP/1.1 200 OK\r\nContent-Length:\r\n 5\r\nConnection: close\r\n\r\nhello",
+            ),
         ];
         let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, path, _stop| {
             let body = match path {
                 "/space-cl" => &b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\nConnection: close\r\n\r\nhello"[..],
                 "/bad-utf8-cl" => &b"HTTP/1.1 200 OK\r\nContent-Length: 5\xe3\r\nConnection: close\r\n\r\nhello"[..],
-                _ => &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\xe3\r\nConnection: close\r\n\r\n"[..],
+                "/bad-utf8-te" => {
+                    &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\xe3\r\nConnection: close\r\n\r\n"[..]
+                }
+                "/folded-te-multi" => {
+                    &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip,\r\n chunked\r\nConnection: close\r\n\r\n"[..]
+                }
+                "/folded-te-empty" => {
+                    &b"HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\nConnection: close\r\n\r\n"[..]
+                }
+                _ => &b"HTTP/1.1 200 OK\r\nContent-Length:\r\n 5\r\nConnection: close\r\n\r\nhello"[..],
             };
             let _ = stream.write_all(body);
             let _ = stream.flush();
