@@ -1060,6 +1060,86 @@ fn native_version_delay_orders_prerelease_numbers_numerically() {
     assert!(stored.contains("beta.11"), "beta.10 has not reached beta.11: {stored}");
 }
 
+#[test]
+fn or_condition_mode_persists_handles_invalid_and_clears_on_cancel() {
+    let p = Plugin::load(json!({ "autoUpdate": false }));
+    p.resolve(
+        "setMultiDelay",
+        json!({
+            "conditionMode": "or",
+            "delayConditions": [
+                { "kind": "background", "value": "invalid-number" },
+                { "kind": "kill" },
+                { "kind": "date", "value": "2999-01-01T00:00:00Z" }
+            ]
+        }),
+    );
+    assert_eq!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").as_deref(), Some("or"));
+    // An invalid background entry in OR mode must drop itself without canceling valid sibling delays.
+    p.t.engine.plugin_foreground_for_tests();
+    let remaining = p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").unwrap();
+    assert!(!remaining.contains("invalid-number"), "{remaining}");
+    assert!(remaining.contains("kill"), "{remaining}");
+    assert!(remaining.contains("2999-01-01"), "{remaining}");
+    assert_eq!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").as_deref(), Some("or"));
+
+    // Persisted OR mode survives a relaunch and cancels all remaining conditions when kill fires.
+    let relaunched = p.relaunch();
+    relaunched.call("appTerminate", &json!({})).unwrap();
+    assert!(p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").is_none());
+    assert!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").is_none());
+
+    // cancelDelay also clears DELAY_CONDITION_MODE; unknown modes default to "and".
+    p.resolve(
+        "setMultiDelay",
+        json!({
+            "conditionMode": "bogus",
+            "delayConditions": [{ "kind": "kill" }]
+        }),
+    );
+    assert_eq!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").as_deref(), Some("and"));
+    p.resolve("cancelDelay", json!({}));
+    assert!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").is_none());
+}
+
+#[test]
+fn background_delay_preserved_when_background_timestamp_missing_or_zero() {
+    let p = Plugin::load(json!({ "autoUpdate": false }));
+    p.resolve(
+        "setMultiDelay",
+        json!({ "delayConditions": [{ "kind": "background", "value": "0" }] }),
+    );
+    // Missing timestamp on cold launch preserves background delay.
+    p.t.host.kv_set("BACKGROUND_TIMESTAMP_KEY_CAPGO", None);
+    p.t.engine.plugin_foreground_for_tests();
+    assert!(p
+        .t
+        .kv("DELAY_CONDITION_PREFERENCES_CAPGO")
+        .is_some_and(|raw| raw.contains("background")));
+
+    // After app termination sets timestamp to 0, foreground must still preserve the delay.
+    p.t.engine.plugin_terminate_for_tests();
+    p.t.engine.plugin_foreground_for_tests();
+    assert!(p
+        .t
+        .kv("DELAY_CONDITION_PREFERENCES_CAPGO")
+        .is_some_and(|raw| raw.contains("background")));
+}
+
+#[test]
+fn set_and_reload_preserve_version_below_native_code() {
+    let p = Plugin::load_with(json!({ "autoUpdate": false }), json!({ "versionName": "2.0.0" }));
+    p.t.call("configure", json!({ "versionBuild": "2.0.0" }));
+    p.t.install_bundle("older00001", "1.5.0", "pending");
+
+    let set_res = p.method("set", json!({ "id": "older00001" }));
+    assert_eq!(set_res["reject"]["code"], "VERSION_BELOW_NATIVE", "{set_res}");
+
+    p.resolve("next", json!({ "id": "older00001" }));
+    let reload_res = p.method("reload", json!({}));
+    assert_eq!(reload_res["reject"]["code"], "VERSION_BELOW_NATIVE", "{reload_res}");
+}
+
 // ---- readiness and rollback ---------------------------------------------------------------------
 
 #[test]

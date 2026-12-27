@@ -98,17 +98,26 @@ impl DownloadRequest {
     }
 }
 
+/// Extracts a 3-digit HTTP status following `"Unexpected response code: "` or `"HTTP error: "` anywhere in `message`.
+pub(crate) fn extract_http_status_code(message: &str) -> Option<i64> {
+    let rest = ["Unexpected response code: ", "HTTP error: "]
+        .iter()
+        .find_map(|prefix| message.find(prefix).map(|idx| &message[idx + prefix.len()..]))?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[..3].iter().all(u8::is_ascii_digit) {
+        rest[..3].parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
 /// Transfer failures a later attempt can fix: no network, timeouts, truncated bodies and
 /// 5xx / 408 / 429 answers. Everything else (checksum, decryption, 4xx, invalid manifest,
 /// disk space) is definitive.
 pub(crate) fn is_retryable_download_error(error: &CoreError) -> bool {
     match error.code {
         "network_error" | "timeout" | "incomplete_download" => true,
-        "http_error" => error
-            .message
-            .strip_prefix("HTTP error: ")
-            .and_then(|status| status.trim().parse::<i64>().ok())
-            .is_some_and(crate::http::is_retryable_http_status),
+        "http_error" => extract_http_status_code(&error.message).is_some_and(crate::http::is_retryable_http_status),
         _ => false,
     }
 }
@@ -118,11 +127,7 @@ pub(crate) fn is_retryable_download_error(error: &CoreError) -> bool {
 pub(crate) fn is_inline_retryable_transfer_error(error: &CoreError) -> bool {
     match error.code {
         "network_error" | "timeout" | "incomplete_download" => true,
-        "http_error" | "download_manifest_file_fail" => error
-            .message
-            .strip_prefix("HTTP error: ")
-            .or_else(|| error.message.strip_prefix("Unexpected response code: "))
-            .and_then(|status| status.trim().parse::<i64>().ok())
+        "http_error" | "download_manifest_file_fail" => extract_http_status_code(&error.message)
             .is_some_and(|status| status == 408 || (500..=599).contains(&status)),
         _ => false,
     }
@@ -176,29 +181,113 @@ impl Cancel {
     }
 }
 
+/// In-flight download entry tracked by bundle id, version, and cancel token.
+#[derive(Clone)]
+pub(crate) struct ActiveDownload {
+    pub(crate) id: String,
+    pub(crate) version: String,
+    pub(crate) cancel: Cancel,
+}
+
 impl Engine {
     pub(crate) fn progress(&self, id: &str, percent: i64) {
         self.notify_download(id, percent.clamp(0, 100));
     }
 
-    /// Cancels an in-flight download of `version` (returns whether one was running).
+    pub(crate) fn register_download_token(&self, id: &str, version: &str) -> Cancel {
+        let token = Cancel::default();
+        self.register_existing_download_token(id, version, &token);
+        token
+    }
+
+    pub(crate) fn register_existing_download_token(&self, id: &str, version: &str, token: &Cancel) {
+        self.downloads.lock_or_recover().push(ActiveDownload {
+            id: id.to_string(),
+            version: version.to_string(),
+            cancel: token.clone(),
+        });
+    }
+
+    /// Removes this download's token only and wakes waiters waiting for it to unwind.
+    pub(crate) fn unregister_download_token(&self, token: &Cancel) {
+        let mut downloads = self.downloads.lock_or_recover();
+        downloads.retain(|entry| !Arc::ptr_eq(&entry.cancel.0, &token.0));
+        drop(downloads);
+        self.downloads_changed.notify_all();
+    }
+
+    /// Cancels all in-flight downloads of `version` (returns whether any was running).
     pub fn cancel_download(&self, version: &str) -> bool {
-        match self.downloads.lock_or_recover().get(version) {
-            Some(tokens) if !tokens.is_empty() => {
-                for token in tokens {
-                    token.0.store(true, Ordering::SeqCst);
-                }
-                true
+        let downloads = self.downloads.lock_or_recover();
+        let mut matched = false;
+        for entry in downloads.iter() {
+            if entry.version == version {
+                entry.cancel.0.store(true, Ordering::SeqCst);
+                matched = true;
             }
-            _ => false,
+        }
+        matched
+    }
+
+    /// Cancels all in-flight downloads of bundle `id` only (returns whether any was running).
+    pub(crate) fn cancel_bundle_download_tokens(&self, id: &str) -> bool {
+        let downloads = self.downloads.lock_or_recover();
+        let mut matched = false;
+        for entry in downloads.iter() {
+            if entry.id == id {
+                entry.cancel.0.store(true, Ordering::SeqCst);
+                matched = true;
+            }
+        }
+        matched
+    }
+
+    /// Signals every in-flight download in this engine to stop (used on reset transitions).
+    pub(crate) fn cancel_all_in_process_downloads(&self) {
+        let downloads = self.downloads.lock_or_recover();
+        for entry in downloads.iter() {
+            entry.cancel.0.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn is_downloading(&self, version: &str) -> bool {
         self.downloads
             .lock_or_recover()
-            .get(version)
-            .is_some_and(|tokens| !tokens.is_empty())
+            .iter()
+            .any(|entry| entry.version == version)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_bundle_downloading(&self, id: &str) -> bool {
+        self.downloads.lock_or_recover().iter().any(|entry| entry.id == id)
+    }
+
+    pub(crate) fn has_other_in_process_download_for_version(&self, version: &str, exclude_id: &str) -> bool {
+        self.downloads
+            .lock_or_recover()
+            .iter()
+            .any(|entry| entry.version == version && entry.id != exclude_id)
+    }
+
+    /// Waits (bounded) for all in-process downloads of bundle `id` to unregister.
+    pub(crate) fn wait_for_in_process_bundle_download(&self, id: &str, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut downloads = self.downloads.lock_or_recover();
+        while downloads.iter().any(|entry| entry.id == id) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, result) = self
+                .downloads_changed
+                .wait_timeout(downloads, deadline - now)
+                .unwrap_or_else(|poison| poison.into_inner());
+            downloads = guard;
+            if result.timed_out() && downloads.iter().any(|entry| entry.id == id) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Refuses unencrypted delivery when a public key is configured.
@@ -354,7 +443,7 @@ impl Engine {
         info
     }
 
-    /// Marks a download failed: ERROR record, `downloadFailed` event, `download_fail` stat.
+    /// Marks a download failed: ERROR record (only if still DOWNLOADING), `downloadFailed` event, `download_fail` stat.
     pub(crate) fn fail_download(&self, record: &BundleInfo, error: &CoreError, emit_events: bool) {
         self.host.error(format!("Download failed: {}", error.message));
         if matches!(
@@ -369,7 +458,12 @@ impl Engine {
         ) {
             self.mark_integrity_blocked_version(record.version_name());
         }
-        self.save_bundle_info(record.id(), Some(&record.with_status(BundleStatus::Error)));
+        {
+            let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            if self.get_bundle_info(Some(record.id())).is_downloading() {
+                self.save_bundle_info(record.id(), Some(&record.with_status(BundleStatus::Error)));
+            }
+        }
         self.forget_download_progress(record.id());
         // Callers that report failures themselves (plugin methods, the update cycle)
         // send the event and the stat once.
@@ -382,18 +476,41 @@ impl Engine {
         }
     }
 
-    /// Final step shared by zip and manifest downloads.
-    pub(crate) fn finish_install(&self, record: &BundleInfo, checksum: &str, request: &DownloadRequest) -> BundleInfo {
-        let mut installed = BundleInfo::new(
-            record.id(),
-            record.version.clone(),
-            BundleStatus::Pending,
-            iso8601_now(),
-            checksum,
-        );
-        installed.link = record.link.clone();
-        installed.comment = record.comment.clone();
-        self.save_bundle_info(record.id(), Some(&installed));
+    /// Final step shared by zip and manifest downloads, serialized with delete/reset.
+    pub(crate) fn finish_install(
+        &self,
+        record: &BundleInfo,
+        checksum: &str,
+        request: &DownloadRequest,
+        cancel: &Cancel,
+        start_reset_epoch: u64,
+    ) -> CoreResult<BundleInfo> {
+        let installed = {
+            let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            if cancel.is_cancelled()
+                || self.reset_epoch.load(Ordering::SeqCst) != start_reset_epoch
+                || !self.get_bundle_info(Some(record.id())).is_downloading()
+            {
+                if let Ok(dir) = self.bundle_directory(record.id()) {
+                    let _ = remove_path(&dir);
+                }
+                return Err(CoreError::new("download_stopped", "Download cancelled"));
+            }
+            let mut installed = BundleInfo::new(
+                record.id(),
+                record.version.clone(),
+                BundleStatus::Pending,
+                iso8601_now(),
+                checksum,
+            );
+            installed.link = record.link.clone();
+            installed.comment = record.comment.clone();
+            self.save_bundle_info(record.id(), Some(&installed));
+            if request.set_next && !self.config().preview_session && !request.direct_update {
+                self.set_next_bundle(Some(record.id()));
+            }
+            installed
+        };
         self.progress(record.id(), 100);
         if request.emit_events {
             self.host
@@ -406,11 +523,9 @@ impl Engine {
             } else if request.direct_update {
                 self.host
                     .emit("directUpdateFinish", &json!({ "bundle": installed.to_raw() }));
-            } else {
-                self.set_next_bundle(Some(record.id()));
             }
         }
-        installed
+        Ok(installed)
     }
 
     /// Downloads, verifies and installs a zip bundle. Blocking.
@@ -429,7 +544,8 @@ impl Engine {
     /// host's job scheduler when it takes the job (Android WorkManager), else in-process.
     /// Failures leave an ERROR record (see [`Engine::settle_download`]).
     pub(crate) fn run_download(&self, request: &DownloadRequest, record: &BundleInfo) -> CoreResult<BundleInfo> {
-        let cancel = self.register_download_token(&request.version);
+        let start_reset_epoch = self.reset_epoch.load(Ordering::SeqCst);
+        let cancel = self.register_download_token(record.id(), &request.version);
         let scheduled = if request.in_process {
             None
         } else {
@@ -438,11 +554,11 @@ impl Engine {
         let result = match scheduled {
             Some(scheduled) => self.scheduled_result(request, record, scheduled),
             None => {
-                let result = self.transfer_and_install(request, record, &cancel, false);
+                let result = self.transfer_and_install(request, record, &cancel, false, start_reset_epoch);
                 self.settle_download(request, record, result)
             }
         };
-        self.unregister_download_token(&request.version, &cancel);
+        self.unregister_download_token(&cancel);
         result
     }
 
@@ -455,10 +571,13 @@ impl Engine {
         record: &BundleInfo,
         cancel: &Cancel,
         resumable: bool,
+        start_reset_epoch: u64,
     ) -> CoreResult<BundleInfo> {
         match &request.manifest {
-            Some(manifest) => self.download_manifest_inner(request, manifest, record, cancel, resumable),
-            None => self.download_zip_inner(request, record, cancel, resumable),
+            Some(manifest) => {
+                self.download_manifest_inner(request, manifest, record, cancel, resumable, start_reset_epoch)
+            }
+            None => self.download_zip_inner(request, record, cancel, resumable, start_reset_epoch),
         }
     }
 
@@ -491,6 +610,7 @@ impl Engine {
         record: &BundleInfo,
         cancel: &Cancel,
         resumable: bool,
+        start_reset_epoch: u64,
     ) -> CoreResult<BundleInfo> {
         let id = record.id().to_string();
         self.run_pre_download_gates(request)?;
@@ -543,7 +663,15 @@ impl Engine {
                 return Err(error);
             }
         };
-        let finalized = self.finish_zip_download(request, record, &temp, streamed_hash, encrypted, cancel);
+        let finalized = self.finish_zip_download(
+            request,
+            record,
+            &temp,
+            streamed_hash,
+            encrypted,
+            cancel,
+            start_reset_epoch,
+        );
         if let Err(error) = &finalized {
             // The transfer succeeded but the bundle could not be finalized
             // (decrypt, checksum, unzip, move or install).
@@ -556,6 +684,7 @@ impl Engine {
 
     /// Everything after a successful zip transfer: verification (V4 ciphertext before AES),
     /// extraction and install.
+    #[allow(clippy::too_many_arguments)]
     fn finish_zip_download(
         &self,
         request: &DownloadRequest,
@@ -564,6 +693,7 @@ impl Engine {
         streamed_hash: Option<String>,
         encrypted: bool,
         cancel: &Cancel,
+        start_reset_epoch: u64,
     ) -> CoreResult<BundleInfo> {
         let id = record.id().to_string();
         let storage = self.config().storage_root.clone();
@@ -630,7 +760,7 @@ impl Engine {
             return Err(error);
         }
         self.progress(&id, 91);
-        let installed = self.finish_install(record, &checksum, request);
+        let installed = self.finish_install(record, &checksum, request, cancel, start_reset_epoch)?;
         if let Some(engine) = self.weak_self().upgrade() {
             self.spawn("delta-cache", move || engine.populate_delta_cache(&id));
         }

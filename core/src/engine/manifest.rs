@@ -498,6 +498,7 @@ impl Engine {
         record: &BundleInfo,
         cancel: &Cancel,
         resumable: bool,
+        start_reset_epoch: u64,
     ) -> CoreResult<BundleInfo> {
         let id = record.id().to_string();
         let started = std::time::Instant::now();
@@ -612,7 +613,7 @@ impl Engine {
         );
         self.progress(&id, 71);
         self.progress(&id, 91);
-        Ok(self.finish_install(record, "", request))
+        self.finish_install(record, "", request, cancel, start_reset_epoch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -674,7 +675,7 @@ impl Engine {
                         super::download::is_inline_retryable_transfer_error(&error)
                     } else {
                         super::download::is_retryable_download_error(&error)
-                            && !error.message.ends_with("Unexpected response code: 429")
+                            && super::download::extract_http_status_code(&error.message) != Some(429)
                     };
                     if !can_retry {
                         return Err(error);
@@ -820,7 +821,7 @@ impl Engine {
                 // The partial stays for the next attempt; the code says it can succeed later.
                 self.send_stats("download_manifest_file_fail", Some(&stat_name), None, None);
                 let code = if status.is_some() {
-                    "network_error"
+                    "http_error"
                 } else {
                     super::download::net_error_code(&error)
                 };
@@ -1000,37 +1001,14 @@ fn extract_http_status(message: &str) -> Option<String> {
     (status.len() >= 3 && status.as_bytes()[..3].iter().all(u8::is_ascii_digit)).then(|| status[..3].to_string())
 }
 
-impl Engine {
-    pub(crate) fn register_download_token(&self, version: &str) -> Cancel {
-        let token = Cancel::default();
-        self.downloads
-            .lock()
-            .unwrap()
-            .entry(version.to_string())
-            .or_default()
-            .push(token.clone());
-        token
-    }
-
-    /// Removes this download's token only (another download of the version may still run).
-    pub(crate) fn unregister_download_token(&self, version: &str, token: &Cancel) {
-        let mut downloads = self.downloads.lock_or_recover();
-        if let Some(tokens) = downloads.get_mut(version) {
-            tokens.retain(|other| !std::sync::Arc::ptr_eq(&other.0, &token.0));
-            if tokens.is_empty() {
-                downloads.remove(version);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod token_tests {
     use crate::engine::Engine;
     use crate::host::MemoryHost;
     use serde_json::json;
 
-    /// Two downloads of one version: finishing one keeps the other cancellable.
+    /// Two downloads of one version: finishing one keeps the other cancellable, and
+    /// cancelling one bundle id does not cancel the sibling bundle of the same version.
     #[test]
     fn overlapping_downloads_keep_their_own_tokens() {
         let dir = tempfile::tempdir().unwrap();
@@ -1039,14 +1017,18 @@ mod token_tests {
             &json!({ "bundleRoot": dir.path().join("versions").to_string_lossy() }),
         )
         .unwrap();
-        let first = engine.register_download_token("2.0.0");
-        let second = engine.register_download_token("2.0.0");
-        engine.unregister_download_token("2.0.0", &first);
+        let first = engine.register_download_token("id-1", "2.0.0");
+        let second = engine.register_download_token("id-2", "2.0.0");
+        assert!(engine.cancel_bundle_download_tokens("id-1"));
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        engine.unregister_download_token(&first);
         assert!(engine.is_downloading("2.0.0"));
+        assert!(!engine.is_bundle_downloading("id-1"));
+        assert!(engine.is_bundle_downloading("id-2"));
         assert!(engine.cancel_download("2.0.0"));
         assert!(second.is_cancelled());
-        assert!(!first.is_cancelled());
-        engine.unregister_download_token("2.0.0", &second);
+        engine.unregister_download_token(&second);
         assert!(!engine.is_downloading("2.0.0"));
     }
 

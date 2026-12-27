@@ -36,7 +36,6 @@ import org.json.JSONObject;
 public class HeadlessUpdateWorker extends Worker {
 
     static final String UNIQUE_WORK_NAME = "capacitor_updater_headless_update_check";
-    private static final String PLUGIN_VERSION = "9.1.9";
 
     public HeadlessUpdateWorker(@NonNull final Context context, @NonNull final WorkerParameters params) {
         super(context, params);
@@ -108,7 +107,7 @@ public class HeadlessUpdateWorker extends Worker {
         try {
             identity = new JSONObject()
                 .put("appId", appId)
-                .put("pluginVersion", PLUGIN_VERSION)
+                .put("pluginVersion", CapacitorUpdaterPlugin.PLUGIN_VERSION)
                 .put("versionBuild", versionName == null ? "" : versionName)
                 .put("versionCode", versionCode)
                 .put("versionOs", Build.VERSION.RELEASE)

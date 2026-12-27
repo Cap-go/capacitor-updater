@@ -320,7 +320,16 @@ impl Engine {
     }
 
     /// Stores conditions; `background` without a value means "0 ms".
-    pub(crate) fn set_multi_delay(&self, conditions: &[Value]) -> bool {
+    pub(crate) fn set_multi_delay(&self, conditions: &[Value], condition_mode: Option<&str>) -> bool {
+        let mode = match condition_mode {
+            Some("or") => "or",
+            Some("and") | None => "and",
+            Some(other) => {
+                self.host
+                    .warn(format!("Invalid delay conditionMode '{other}', defaulting to 'and'"));
+                "and"
+            }
+        };
         let normalized: Vec<Value> = conditions
             .iter()
             .map(|condition| {
@@ -338,14 +347,20 @@ impl Engine {
             })
             .collect();
         self.kv_write(keys::DELAY_CONDITIONS, Some(&Value::Array(normalized).to_string()));
+        self.kv_write(keys::DELAY_CONDITION_MODE, Some(mode));
         self.host.info("Delay update saved");
         true
     }
 
     pub(crate) fn cancel_delay(&self, source: &str) -> bool {
         self.kv_write(keys::DELAY_CONDITIONS, None);
+        self.kv_write(keys::DELAY_CONDITION_MODE, None);
         self.host.info(format!("All delays canceled from {source}"));
         true
+    }
+
+    fn is_or_condition_mode(&self) -> bool {
+        self.kv_text(keys::DELAY_CONDITION_MODE).as_deref() == Some("or")
     }
 
     pub(crate) fn set_background_timestamp(&self, timestamp: i64) {
@@ -362,71 +377,134 @@ impl Engine {
             .unwrap_or(0)
     }
 
-    /// Drops the conditions satisfied by `source`; keeps the rest.
+    /// Evaluates delay conditions against `source` in AND or OR mode.
     pub(crate) fn check_cancel_delay(&self, source: DelaySource) {
         let conditions = self.delay_conditions();
         if conditions.is_empty() {
             return;
         }
+        let use_or_mode = self.is_or_condition_mode();
+        let conditions_len = conditions.len();
         let native = NativeVersion::parse(&self.plugin_config().native_version);
         let now = super::now_ms();
         let mut kept = Vec::new();
+        let mut any_met = false;
         for (index, condition) in conditions.into_iter().enumerate() {
             let value = condition.value.clone().unwrap_or_default();
-            let keep = match condition.kind.as_str() {
+            let (met, keep) = match condition.kind.as_str() {
                 "background" => {
                     if source == DelaySource::Foreground {
-                        let delta = (now - self.background_timestamp()).max(0);
-                        let limit: i64 = value.trim().parse().unwrap_or_else(|_| {
-                            self.host.warn(format!(
-                                "Background condition (value: {value}) had an invalid value at index {index}. We will likely remove it."
-                            ));
-                            0
-                        });
-                        delta <= limit
+                        let trimmed = value.trim();
+                        let parsed = if trimmed.is_empty() {
+                            Some(0)
+                        } else {
+                            trimmed.parse::<i64>().ok().filter(|&v| v >= 0)
+                        };
+                        match parsed {
+                            None => {
+                                self.host.warn(format!(
+                                    "Background condition (value: {value}) had an invalid value at index {index}. We will likely remove it."
+                                ));
+                                (false, false)
+                            }
+                            Some(limit) => {
+                                let backgrounded_at = self.background_timestamp();
+                                if backgrounded_at <= 0 {
+                                    (false, true)
+                                } else {
+                                    let delta = (now - backgrounded_at).max(0);
+                                    let met = delta > limit;
+                                    (met, !met)
+                                }
+                            }
+                        }
                     } else {
-                        true
+                        (false, true)
                     }
                 }
-                "kill" => source != DelaySource::Killed,
+                "kill" => {
+                    if source == DelaySource::Killed {
+                        (true, false)
+                    } else {
+                        (false, true)
+                    }
+                }
                 "date" => {
                     if value.is_empty() {
                         self.host.error(format!(
                             "Date delay (value: {value}) condition removed due to empty value at index {index}"
                         ));
-                        false
+                        (false, false)
                     } else {
                         match is_date_passed(&value, now) {
-                            Some(passed) => !passed,
+                            Some(passed) => (passed, !passed),
                             None => {
                                 self.host.error(format!(
                                     "Date delay (value: {value}) condition removed due to parsing issue at index {index}"
                                 ));
-                                false
+                                (false, false)
                             }
                         }
                     }
                 }
-                "nativeVersion" => match (NativeVersion::parse(&value), &native) {
-                    (Some(limit), Some(current)) => current < &limit,
-                    _ => {
+                "nativeVersion" => {
+                    if value.trim().is_empty() {
                         self.host.error(format!(
-                            "Native version delay (value: {value}) condition removed due to parsing issue at index {index}"
+                            "Native version delay (value: {value}) condition removed due to empty value at index {index}"
                         ));
-                        false
+                        (false, false)
+                    } else {
+                        match (NativeVersion::parse(&value), &native) {
+                            (Some(limit), Some(current)) => {
+                                let met = current >= &limit;
+                                (met, !met)
+                            }
+                            _ => {
+                                self.host.error(format!(
+                                    "Native version delay (value: {value}) condition removed due to parsing issue at index {index}"
+                                ));
+                                (false, false)
+                            }
+                        }
                     }
-                },
-                _ => false,
+                }
+                _ => {
+                    self.host.error(format!(
+                        "Unknown delay condition kind: {} at index {index}",
+                        condition.kind
+                    ));
+                    (false, false)
+                }
             };
-            self.host.info(format!(
-                "{} delay (value: {value}) {} at index {index} (source: {})",
-                condition.kind,
-                if keep { "kept" } else { "removed" },
-                source.name()
-            ));
+            if !use_or_mode {
+                self.host.info(format!(
+                    "{} delay (value: {value}) {} at index {index} (source: {})",
+                    condition.kind,
+                    if keep { "kept" } else { "removed" },
+                    source.name()
+                ));
+            }
+            if met {
+                any_met = true;
+            }
             if keep {
                 kept.push(condition);
             }
+        }
+        if use_or_mode {
+            if any_met {
+                self.host.info(format!(
+                    "Delay condition met in OR mode (source: {}), canceling delay",
+                    source.name()
+                ));
+                self.cancel_delay("checkCancelDelay");
+            } else if kept.is_empty() {
+                self.cancel_delay("checkCancelDelay");
+            } else if kept.len() != conditions_len {
+                let stored: Vec<Value> = kept.iter().map(DelayCondition::to_json).collect();
+                self.kv_write(keys::DELAY_CONDITIONS, Some(&Value::Array(stored).to_string()));
+            }
+            return;
         }
         if kept.is_empty() {
             self.cancel_delay("checkCancelDelay");

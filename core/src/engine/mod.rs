@@ -54,9 +54,11 @@ pub struct Engine {
     config: RwLock<Arc<EngineConfig>>,
     pub(crate) stats: stats::StatsState,
     pub(crate) delete_lock: Mutex<()>,
-    /// In-flight downloads per version (the same version can download twice at once,
-    /// e.g. `download()` overlapping the update cycle).
-    pub(crate) downloads: Mutex<std::collections::HashMap<String, Vec<download::Cancel>>>,
+    /// Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving.
+    pub(crate) reset_epoch: std::sync::atomic::AtomicU64,
+    /// In-flight downloads tracked by bundle id, version, and cancel token.
+    pub(crate) downloads: Mutex<Vec<download::ActiveDownload>>,
+    pub(crate) downloads_changed: std::sync::Condvar,
     pub(crate) plugin: plugin::Plugin,
     /// Set when the host releases the engine: callers waiting for a scheduled download return.
     pub(crate) downloads_detached: std::sync::atomic::AtomicBool,
@@ -84,7 +86,9 @@ impl Engine {
             config: RwLock::new(Arc::new(config)),
             stats: stats::StatsState::default(),
             delete_lock: Mutex::new(()),
-            downloads: Mutex::new(Default::default()),
+            reset_epoch: std::sync::atomic::AtomicU64::new(0),
+            downloads: Mutex::new(Vec::new()),
+            downloads_changed: std::sync::Condvar::new(),
             plugin: plugin::Plugin::default(),
             downloads_detached: Default::default(),
             last_version_floor_rejection: Mutex::new(None),

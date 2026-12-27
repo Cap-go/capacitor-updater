@@ -1375,6 +1375,11 @@ impl Engine {
             self.host.error(&msg);
             return Ok(json!({ "status": "failed", "error": "https_only", "message": msg }));
         }
+        let stored_native = self.stored_native_build_version();
+        if !stored_native.is_empty() && !plugin_cfg.native_build.is_empty() && stored_native != plugin_cfg.native_build
+        {
+            return Ok(json!({ "status": "native_update_pending" }));
+        }
 
         let response = self.get_latest(Some(&update_url), None, None);
         if response.contains_key("error") || response.contains_key("kind") {
@@ -1407,12 +1412,21 @@ impl Engine {
             return Ok(json!({ "status": "up_to_date" }));
         }
         if latest_version == ID_BUILTIN {
-            if apply_current && plugin_cfg.should_set_next_bundle() {
+            let can_apply_now = self
+                .hook(super::hooks::CAN_APPLY_HEADLESS, json!({}))
+                .and_then(|value| value.get("allowed").and_then(Value::as_bool))
+                .unwrap_or(apply_current);
+            let apply_now = can_apply_now && !self.has_delay_conditions();
+            if apply_now && plugin_cfg.should_set_next_bundle() {
                 self.reset(false);
             } else if plugin_cfg.should_set_next_bundle() {
                 self.set_next_bundle(Some(ID_BUILTIN));
             }
-            return Ok(json!({ "status": "updated", "version": ID_BUILTIN }));
+            return Ok(json!({
+                "status": "updated",
+                "version": ID_BUILTIN,
+                "applied": apply_now && plugin_cfg.should_set_next_bundle(),
+            }));
         }
         let url = text(&response, "url").unwrap_or_default();
         let manifest = response.get("manifest").and_then(Value::as_array).cloned();
@@ -1457,6 +1471,19 @@ impl Engine {
         let next = if is_reusable {
             existing.unwrap()
         } else {
+            let existing_id = existing.as_ref().map(|b| b.id().to_string()).unwrap_or_default();
+            let live_download = self.is_downloading(&latest_version)
+                || self.has_pending_job_for_version(&latest_version)
+                || self
+                    .hook(
+                        super::hooks::HAS_LIVE_DOWNLOAD,
+                        json!({ "version": latest_version, "bundleId": existing_id }),
+                    )
+                    .and_then(|value| value.get("active").and_then(Value::as_bool))
+                    .unwrap_or(false);
+            if live_download {
+                return Ok(json!({ "status": "skipped", "reason": "download_in_progress" }));
+            }
             let retry_count = self.incomplete_download_retry_count(&latest_version);
             let integrity_blocked = self.is_integrity_blocked_version(&latest_version);
             let bundle_on_disk = existing.as_ref().is_some_and(|b| self.bundle_exists(b.id()));
@@ -1525,8 +1552,13 @@ impl Engine {
             }
         };
 
+        let can_apply_now = self
+            .hook(super::hooks::CAN_APPLY_HEADLESS, json!({}))
+            .and_then(|value| value.get("allowed").and_then(Value::as_bool))
+            .unwrap_or(apply_current);
+        let apply_now = can_apply_now && !self.has_delay_conditions();
         if plugin_cfg.should_set_next_bundle() {
-            if apply_current {
+            if apply_now {
                 self.set_bundle(next.id());
             } else {
                 self.set_next_bundle(Some(next.id()));
@@ -1537,7 +1569,7 @@ impl Engine {
             "status": "updated",
             "version": latest_version,
             "bundleId": next.id(),
-            "applied": apply_current && plugin_cfg.should_set_next_bundle(),
+            "applied": apply_now && plugin_cfg.should_set_next_bundle(),
         }))
     }
 

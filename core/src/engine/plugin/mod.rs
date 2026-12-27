@@ -76,6 +76,13 @@ pub mod hooks {
     pub const SCHEDULE_DOWNLOAD: &str = "scheduleDownload";
     /// `{url}` -> `{type:"http"|"direct", host, port}`: the system proxy for a request.
     pub const PROXY_FOR_URL: &str = "proxyForUrl";
+    /// `{ id, version }` -> `{ ok }`: cancel the platform job of bundle `id` only and wait until
+    /// it stops (so sibling downloads of the same version keep running).
+    pub const CANCEL_BUNDLE_DOWNLOAD: &str = "cancelBundleDownload";
+    /// `{}` -> `{ allowed }`: whether a headless update check may swap the active bundle now.
+    pub const CAN_APPLY_HEADLESS: &str = "canApplyHeadless";
+    /// `{ version, bundleId }` -> `{ active }`: whether another live download owns `version`.
+    pub const HAS_LIVE_DOWNLOAD: &str = "hasLiveDownload";
     /// `{}`: the detached plugin method running on this thread is about to wait (network,
     /// `notifyAppReady`): the host's method lane may run the next calls. Hosts keep the lane
     /// until this hook or the method's return, so methods take effect in call order.
@@ -116,6 +123,7 @@ pub mod keys {
     pub const LAST_VERSION_BUILD: &str = "CapacitorUpdater.lastVersionBuild";
     pub const LAST_VERSION_CODE: &str = "CapacitorUpdater.lastVersionCode";
     pub const DELAY_CONDITIONS: &str = "DELAY_CONDITION_PREFERENCES_CAPGO";
+    pub const DELAY_CONDITION_MODE: &str = "DELAY_CONDITION_MODE_PREFERENCES_CAPGO";
     pub const BACKGROUND_TIMESTAMP: &str = "BACKGROUND_TIMESTAMP_KEY_CAPGO";
     /// Files in the host's no-backup directory.
     pub const INSTALL_MARKER_FILE: &str = "CapacitorUpdater.defaultChannelInstallMarker";
@@ -681,6 +689,14 @@ impl Rejection {
         Self {
             message: message.into(),
             code: None,
+            data: None,
+        }
+    }
+
+    pub fn with_code(message: impl Into<String>, code: &str) -> Self {
+        Self {
+            message: message.into(),
+            code: Some(code.to_string()),
             data: None,
         }
     }
