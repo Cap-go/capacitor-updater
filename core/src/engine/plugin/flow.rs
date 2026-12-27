@@ -178,8 +178,7 @@ impl Engine {
         let native_build_changed = !stored_build.is_empty() && stored_build != native_build;
 
         self.prepare_default_channel(native_build_changed);
-        self.claim_stats_ownership();
-        self.restore_pending_stats();
+        self.claim_stats_ownership_and_restore();
         if config.persist_custom_id {
             if let Some(custom_id) = self.kv_text(keys::CUSTOM_ID).filter(|value| !value.is_empty()) {
                 self.config_mut().custom_id = custom_id;
@@ -574,19 +573,22 @@ impl Engine {
             self.host.info("Update delayed until delay conditions met");
             return InstallAttempt::NoWork;
         }
-        let (current, next, previous_state, reload_queue_gen, _before_active_gen) = {
+        let (current, next, previous_state, reload_queue_gen, _before_active) = {
+            let storage_coord = self.storage_coord();
             let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+            let _storage_guard = storage_coord.lock.lock_or_recover();
+            let _active_guard = self.active_bundle_lock.lock_or_recover();
             let next_gen = self
                 .plugin
                 .next_bundle_generation
                 .load(std::sync::atomic::Ordering::SeqCst);
             let active_gen = self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst);
             (
-                self.current_bundle(),
-                self.next_bundle(),
+                self.current_bundle_quiet(),
+                self.next_bundle_quiet(),
                 self.capture_reset_state(),
                 next_gen,
-                active_gen,
+                (active_gen, storage_coord.current_rev()),
             )
         };
         let Some(next) = next else {
@@ -603,29 +605,29 @@ impl Engine {
         }
         let previous_name = current.version_name().to_string();
         let previous_next_status = next.status();
-        let staged_active_gen = if next.is_builtin() {
+        let staged_active = if next.is_builtin() {
             Some(self.prepare_reset_state_for_transition_with_generation())
         } else {
             let staged = self.stage_pending_reload_with_generation(&next);
             if staged.is_some() {
-                let storage_lock = self.storage_lock();
-                let _guard = storage_lock.lock_or_recover();
-                let live = self.get_bundle_info(Some(next.id()));
+                let storage_coord = self.storage_coord();
+                let _guard = storage_coord.lock.lock_or_recover();
+                let live = self.get_bundle_info_quiet(Some(next.id()));
                 if !live.is_deleting() && !live.is_deleted() {
-                    self.set_bundle_status(next.id(), crate::bundle::BundleStatus::Pending);
+                    self.set_bundle_status_quiet(next.id(), crate::bundle::BundleStatus::Pending);
                 }
             }
             staged
         };
-        let Some(staged_active_gen) = staged_active_gen else {
+        let Some(staged_active) = staged_active else {
             if !next.is_builtin() {
                 let failed_version = {
-                    let storage_lock = self.storage_lock();
-                    let _guard = storage_lock.lock_or_recover();
-                    let live = self.get_bundle_info(Some(next.id()));
-                    if !self.bundle_exists(next.id()) {
+                    let storage_coord = self.storage_coord();
+                    let _guard = storage_coord.lock.lock_or_recover();
+                    let live = self.get_bundle_info_quiet(Some(next.id()));
+                    if !self.bundle_exists_quiet(next.id()) {
                         if !live.is_deleting() && !live.is_deleted() {
-                            self.set_bundle_status(next.id(), crate::bundle::BundleStatus::Error);
+                            self.set_bundle_status_quiet(next.id(), crate::bundle::BundleStatus::Error);
                         }
                         Some(live.version_name().to_string())
                     } else {
@@ -644,7 +646,7 @@ impl Engine {
             };
         };
         if self.reload_app() {
-            if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
+            if self.current_activation_tokens() != staged_active {
                 self.host
                     .info("Background install reload superseded by a newer bundle activation");
                 return InstallAttempt::NoWork;
@@ -662,15 +664,15 @@ impl Engine {
             let restored = self.restore_if_still_owner(
                 &previous_state,
                 reload_queue_gen,
-                staged_active_gen,
+                staged_active,
                 "Background install reload failed",
             );
             if restored && !next.is_builtin() {
-                let storage_lock = self.storage_lock();
-                let _guard = storage_lock.lock_or_recover();
-                let live = self.get_bundle_info(Some(next.id()));
+                let storage_coord = self.storage_coord();
+                let _guard = storage_coord.lock.lock_or_recover();
+                let live = self.get_bundle_info_quiet(Some(next.id()));
                 if !live.is_deleting() && !live.is_deleted() && !live.is_error() {
-                    self.set_bundle_status(next.id(), previous_next_status);
+                    self.set_bundle_status_quiet(next.id(), previous_next_status);
                 }
             }
             self.host
@@ -911,19 +913,17 @@ impl Engine {
             }
             let version = info.version_name().to_string();
             let should_report = {
-                let storage_lock = self.storage_lock();
-                let _guard = storage_lock.lock_or_recover();
+                let storage_coord = self.storage_coord();
+                let _guard = storage_coord.lock.lock_or_recover();
                 if self.is_bundle_downloading(info.id()) || self.is_downloading(&version) {
                     continue;
                 }
-                let fresh = self.get_bundle_info(Some(info.id()));
+                let fresh = self.get_bundle_info_quiet(Some(info.id()));
                 if !fresh.is_downloading() {
                     continue;
                 }
-                self.host
-                    .warn(format!("Reconciling interrupted download bundle: {}", info.id()));
                 self.mark_interrupted_download_bundle(info.id());
-                self.save_bundle_info(info.id(), Some(&fresh.with_status(crate::bundle::BundleStatus::Error)));
+                self.save_bundle_info_quiet(info.id(), Some(&fresh.with_status(crate::bundle::BundleStatus::Error)));
                 let reported_key = format!("{}{}", keys::INCOMPLETE_FAIL_REPORTED_PREFIX, info.id());
                 if !self.kv_flag(&reported_key).unwrap_or(false) {
                     self.kv_write_flag(&reported_key, true);
@@ -932,6 +932,8 @@ impl Engine {
                     false
                 }
             };
+            self.host
+                .warn(format!("Reconciling interrupted download bundle: {}", info.id()));
             if should_report {
                 self.send_stats("download_fail", Some(&version), None, None);
             }
@@ -1576,44 +1578,58 @@ impl Engine {
                 self.end_update_cycle(end);
                 return;
             }
-            if self.apply_downloaded_bundle(next) {
-                self.emit_set_event(next);
-                let end = CycleEnd::new("update installed", latest_version, next, false, planned);
-                self.end_update_cycle(end);
-            } else {
-                match self.queue_next_preserving_app(next, cycle_queue_gen) {
-                    QueueNextOutcome::Queued => {
-                        self.emit_bundle_event("updateAvailable", next);
-                        let live = self.current_bundle();
-                        let end = CycleEnd::new(
-                            "Direct update reload failed, update will install next background",
-                            latest_version,
-                            &live,
-                            false,
-                            planned,
-                        );
-                        self.end_update_cycle(end);
-                    }
-                    QueueNextOutcome::PreservedAppQueue | QueueNextOutcome::AlreadyActive => {
-                        let live = self.current_bundle();
-                        let end = CycleEnd::new(
-                            "Direct update reload failed, update will install next background",
-                            latest_version,
-                            &live,
-                            false,
-                            planned,
-                        );
-                        self.end_update_cycle(end);
-                    }
-                    QueueNextOutcome::Failed => {
-                        let end = CycleEnd::new(
-                            "Direct update reload failed, and next bundle could not be queued",
-                            latest_version,
-                            current,
-                            true,
-                            planned,
-                        );
-                        self.end_update_cycle(end);
+            match self.apply_downloaded_bundle(next) {
+                super::ready::DirectApplyOutcome::Applied => {
+                    self.emit_set_event(next);
+                    let end = CycleEnd::new("update installed", latest_version, next, false, planned);
+                    self.end_update_cycle(end);
+                }
+                super::ready::DirectApplyOutcome::DeferredToWatchdog => {
+                    let live = self.current_bundle();
+                    let end = CycleEnd::new(
+                        "Direct update reload did not confirm in time",
+                        latest_version,
+                        &live,
+                        false,
+                        planned,
+                    );
+                    self.end_update_cycle(end);
+                }
+                super::ready::DirectApplyOutcome::HostRejected => {
+                    match self.queue_next_preserving_app(next, cycle_queue_gen) {
+                        QueueNextOutcome::Queued => {
+                            self.emit_bundle_event("updateAvailable", next);
+                            let live = self.current_bundle();
+                            let end = CycleEnd::new(
+                                "Direct update reload failed, update will install next background",
+                                latest_version,
+                                &live,
+                                false,
+                                planned,
+                            );
+                            self.end_update_cycle(end);
+                        }
+                        QueueNextOutcome::PreservedAppQueue | QueueNextOutcome::AlreadyActive => {
+                            let live = self.current_bundle();
+                            let end = CycleEnd::new(
+                                "Direct update reload failed, update will install next background",
+                                latest_version,
+                                &live,
+                                false,
+                                planned,
+                            );
+                            self.end_update_cycle(end);
+                        }
+                        QueueNextOutcome::Failed => {
+                            let end = CycleEnd::new(
+                                "Direct update reload failed, and next bundle could not be queued",
+                                latest_version,
+                                current,
+                                true,
+                                planned,
+                            );
+                            self.end_update_cycle(end);
+                        }
                     }
                 }
             }
@@ -1685,12 +1701,12 @@ impl Engine {
             Set(crate::engine::store::SetNextLocked),
         }
         let result = {
+            let storage_coord = self.storage_coord();
             let _guard = self.plugin.next_bundle_lock.lock_or_recover();
-            let storage_lock = self.storage_lock();
-            let _storage_guard = storage_lock.lock_or_recover();
-            if self.current_bundle().id() == bundle.id() {
+            let _storage_guard = storage_coord.lock.lock_or_recover();
+            if self.current_bundle_quiet().id() == bundle.id() {
                 LockedQueueResult::AlreadyActive
-            } else if !bundle.is_builtin() && self.get_bundle_info(Some(bundle.id())).is_error() {
+            } else if !bundle.is_builtin() && self.get_bundle_info_quiet(Some(bundle.id())).is_error() {
                 LockedQueueResult::Failed
             } else {
                 let preserved = if self
@@ -1699,7 +1715,7 @@ impl Engine {
                     .load(std::sync::atomic::Ordering::SeqCst)
                     != expected_gen
                 {
-                    self.next_bundle()
+                    self.next_bundle_quiet()
                         .filter(|b| b.id() != bundle.id())
                         .and_then(|existing| {
                             let config = self.config();
@@ -1710,7 +1726,7 @@ impl Engine {
                                 || (!existing.is_error()
                                     && !existing.is_deleted()
                                     && !existing.is_deleting()
-                                    && self.bundle_exists(existing.id())
+                                    && self.bundle_exists_quiet(existing.id())
                                     && above_floor);
                             installable.then(|| existing.id().to_string())
                         })

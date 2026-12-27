@@ -590,7 +590,7 @@ impl Engine {
             self.restore_failed_set_activation(next.id(), &attempt, "Preview refresh reload failed", false);
             return Ok(false);
         }
-        if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != attempt.active_generation {
+        if self.current_activation_tokens() != (attempt.active_generation, attempt.storage_activation_rev) {
             self.host
                 .info("Preview refresh reload superseded by a newer bundle activation");
             return Ok(false);
@@ -852,7 +852,7 @@ impl Engine {
             self.preview_loader(false, &format!("{reason}-reload-failed"));
             return Err(Rejection::new(format!("Reload failed after setting preview {id}")));
         }
-        if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != attempt.active_generation {
+        if self.current_activation_tokens() != (attempt.active_generation, attempt.storage_activation_rev) {
             cleanup_unactivated_fallback();
             self.preview_loader(false, &format!("{reason}-superseded"));
             return Err(Rejection::new(
@@ -976,7 +976,7 @@ impl Engine {
                 self.restore_failed_set_activation(next.id(), &attempt, "Preview update reload failed", false);
                 return Err(CoreError::new("reload_failed", "Reload failed after updating preview"));
             }
-            if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != attempt.active_generation {
+            if self.current_activation_tokens() != (attempt.active_generation, attempt.storage_activation_rev) {
                 return Err(CoreError::new(
                     "reload_superseded",
                     "Preview update reload was superseded by a newer bundle activation",

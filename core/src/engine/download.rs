@@ -203,6 +203,11 @@ fn in_process_downloads() -> &'static InProcessDownloads {
     IN_PROCESS_DOWNLOADS.get_or_init(InProcessDownloads::default)
 }
 
+pub(crate) enum VersionFloorCheck {
+    Allowed { unparseable_debug: Option<String> },
+    BelowBuiltin { error: CoreError, report_stats: bool },
+}
+
 impl Engine {
     pub(crate) fn progress(&self, id: &str, percent: i64) {
         self.notify_download(id, percent.clamp(0, 100));
@@ -426,9 +431,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Checks `builtinMinimum` without sending stats (safe while holding `storage_lock`).
-    /// Returns `report_stats == true` when the caller must emit `"version_below_native"` after releasing locks.
-    pub(crate) fn check_version_not_below_builtin_no_stats(&self, version: &str) -> Result<(), (CoreError, bool)> {
+    /// Outcome of checking `builtinMinimum` without invoking host callbacks.
+    /// Call [`Self::finish_version_floor_check`] after releasing any locks.
+    pub(crate) fn check_version_not_below_builtin_no_stats(&self, version: &str) -> VersionFloorCheck {
         let (builtin_minimum, native_version, stats_available) = {
             let config = self.config();
             (
@@ -439,20 +444,22 @@ impl Engine {
         };
         if !builtin_minimum {
             *self.last_version_floor_rejection.lock_or_recover() = None;
-            return Ok(());
+            return VersionFloorCheck::Allowed {
+                unparseable_debug: None,
+            };
         }
         match crate::policy::compare_core_version_strings(version, &native_version) {
             None => {
                 *self.last_version_floor_rejection.lock_or_recover() = None;
-                self.host.debug(format!(
-                    "builtinMinimum skipped: cannot parse bundle version '{version}' or native version '{native_version}'"
-                ));
-                Ok(())
+                VersionFloorCheck::Allowed {
+                    unparseable_debug: Some(format!(
+                        "builtinMinimum skipped: cannot parse bundle version '{version}' or native version '{native_version}'"
+                    )),
+                }
             }
             Some(std::cmp::Ordering::Less) => {
                 let message =
                     format!("Bundle version {version} is below native version {native_version} (builtinMinimum)");
-                self.host.error(&message);
                 let mut latched = self.last_version_floor_rejection.lock_or_recover();
                 let report_stats = if latched.as_deref() != Some(message.as_str()) && stats_available {
                     *latched = Some(message.clone());
@@ -460,25 +467,40 @@ impl Engine {
                 } else {
                     false
                 };
-                Err((CoreError::new("version_below_native", message), report_stats))
+                VersionFloorCheck::BelowBuiltin {
+                    error: CoreError::new("version_below_native", message),
+                    report_stats,
+                }
             }
             Some(_) => {
                 *self.last_version_floor_rejection.lock_or_recover() = None;
-                Ok(())
+                VersionFloorCheck::Allowed {
+                    unparseable_debug: None,
+                }
             }
         }
     }
 
-    pub(crate) fn require_version_not_below_builtin(&self, version: &str) -> CoreResult<()> {
-        match self.check_version_not_below_builtin_no_stats(version) {
-            Ok(()) => Ok(()),
-            Err((error, report_stats)) => {
+    pub(crate) fn finish_version_floor_check(&self, version: &str, check: VersionFloorCheck) -> CoreResult<()> {
+        match check {
+            VersionFloorCheck::Allowed { unparseable_debug } => {
+                if let Some(debug) = unparseable_debug {
+                    self.host.debug(debug);
+                }
+                Ok(())
+            }
+            VersionFloorCheck::BelowBuiltin { error, report_stats } => {
+                self.host.error(&error.message);
                 if report_stats {
                     self.send_stats("version_below_native", Some(version), None, None);
                 }
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn require_version_not_below_builtin(&self, version: &str) -> CoreResult<()> {
+        self.finish_version_floor_check(version, self.check_version_not_below_builtin_no_stats(version))
     }
 
     pub(crate) fn run_pre_download_gates(&self, request: &DownloadRequest) -> CoreResult<()> {
@@ -548,10 +570,10 @@ impl Engine {
             self.mark_integrity_blocked_version(record.version_name());
         }
         {
-            let storage_lock = self.storage_lock();
-            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
-            if self.get_bundle_info(Some(record.id())).is_downloading() {
-                self.save_bundle_info(record.id(), Some(&record.with_status(BundleStatus::Error)));
+            let storage_coord = self.storage_coord();
+            let _guard = storage_coord.lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            if self.get_bundle_info_quiet(Some(record.id())).is_downloading() {
+                self.save_bundle_info_quiet(record.id(), Some(&record.with_status(BundleStatus::Error)));
             }
         }
         self.forget_download_progress(record.id());
@@ -576,11 +598,11 @@ impl Engine {
         start_reset_epoch: u64,
     ) -> CoreResult<BundleInfo> {
         let (installed, next_outcome) = {
-            let storage_lock = self.storage_lock();
-            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let storage_coord = self.storage_coord();
+            let _guard = storage_coord.lock.lock().unwrap_or_else(|poison| poison.into_inner());
             if cancel.is_cancelled()
                 || self.reset_epoch.load(Ordering::SeqCst) != start_reset_epoch
-                || !self.get_bundle_info(Some(record.id())).is_downloading()
+                || !self.get_bundle_info_quiet(Some(record.id())).is_downloading()
             {
                 if let Ok(dir) = self.bundle_directory(record.id()) {
                     let _ = remove_path(&dir);
@@ -596,7 +618,7 @@ impl Engine {
             );
             installed.link = record.link.clone();
             installed.comment = record.comment.clone();
-            self.save_bundle_info(record.id(), Some(&installed));
+            self.save_bundle_info_quiet(record.id(), Some(&installed));
             let next_outcome = if request.set_next && !self.config().preview_session && !request.direct_update {
                 Some(self.set_next_bundle_locked(record.id()))
             } else {
@@ -604,13 +626,8 @@ impl Engine {
             };
             (installed, next_outcome)
         };
-        if let Some(super::store::SetNextLocked::Updated {
-            bundle,
-            current_version,
-        }) = next_outcome
-        {
-            self.send_stats("set_next", Some(bundle.version_name()), Some(&current_version), None);
-            self.host.emit("setNext", &json!({ "bundle": bundle.to_js() }));
+        if let Some(outcome) = next_outcome {
+            self.finish_set_next_bundle(outcome);
         }
         self.progress(record.id(), 100);
         if request.emit_events {

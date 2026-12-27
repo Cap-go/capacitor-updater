@@ -73,3 +73,6 @@ opt-level = 3
 # Test-only: RSA key generation (rsa dev-dependency) is very slow unoptimized.
 [profile.dev.package.num-bigint-dig]
 opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3

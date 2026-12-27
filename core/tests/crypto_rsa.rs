@@ -213,9 +213,9 @@ fn public_op_matches_big_integer_reference_on_random_values() {
 /// Node `privateEncrypt` (PKCS#1 v1.5 type 1) output from real random keys round-trips.
 #[test]
 fn public_decrypt_recovers_private_encrypt_output_from_random_keys() {
-    use rand::{Rng, RngCore};
+    use rand::{Rng, RngCore, SeedableRng};
     use rsa::traits::PublicKeyParts;
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x4341_5047_4f52_5341);
     for bits in [1024usize, 2048, 4096] {
         let private = rsa::RsaPrivateKey::new(&mut rng, bits).unwrap();
         let public = private.to_public_key();
