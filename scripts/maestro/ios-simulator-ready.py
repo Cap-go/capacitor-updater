@@ -397,7 +397,10 @@ def sample_preflight(device, required, worker):
             next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
             # A fast isolated read can be followed by another run of slow
             # pairs. Only a fast pair or a double stall resets the counter.
-            if slow_pairs and slow_pairs % 3 == 0 and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+            # A missed final confirmation after two fast pairs can mark a
+            # renewed guest stall. Check spawn alone before adding UI traffic
+            # again. Double stalls already have their own UI recovery path.
+            if slow_pairs and (streak >= required or slow_pairs % 3 == 0) and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
                 next_scan = wait_for_preference_recovery(device, next_scan)
             surge_start = None
             recovering = True
