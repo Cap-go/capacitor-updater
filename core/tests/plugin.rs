@@ -4694,3 +4694,234 @@ fn foreground_rearms_splash_timeout_when_holding_background_splash_without_activ
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn background_trigger_update_check_rearms_splash_timeout_on_foreground() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let held_server = FakeServer::start(move |req| {
+        let path = req.url.split('?').next().unwrap_or_default();
+        if path == "/updates" {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            return FakeServer::json(
+                200,
+                json!({ "error": "no_new_version_available", "kind": "up_to_date" }),
+            );
+        }
+        FakeServer::json(200, json!({ "ok": true }))
+    });
+
+    let p = Plugin::load(json!({
+        "autoUpdate": "always",
+        "autoSplashscreen": true,
+        "autoSplashscreenTimeout": 500,
+        "updateUrl": format!("{}/updates", held_server.url),
+    }));
+    p.background();
+    assert_eq!(p.resolve("triggerUpdateCheck", json!({}))["status"], "queued");
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let hides_before_fg =
+        p.t.host
+            .hooks_named("splash")
+            .iter()
+            .filter(|payload| payload["action"] == "hide")
+            .count();
+    p.foreground();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !p
+        .t
+        .host
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, line)| line.contains("autoSplashscreen timeout reached, hiding splashscreen"))
+        || p.t
+            .host
+            .hooks_named("splash")
+            .iter()
+            .filter(|payload| payload["action"] == "hide")
+            .count()
+            <= hides_before_fg
+    {
+        assert!(
+            Instant::now() < deadline,
+            "splash timeout did not fire after returning foreground: logs={:?}, hooks={:?}",
+            p.t.host.logs.lock().unwrap(),
+            p.t.host.hooks_named("splash")
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = release_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while p
+        .t
+        .host
+        .hooks_named("backgroundTask")
+        .iter()
+        .filter(|h| h["name"] == "Finish Download Tasks" && h["action"] == "end")
+        .count()
+        < 1
+    {
+        assert!(Instant::now() < deadline, "held update check did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn failed_reload_restore_falls_back_to_builtin_when_previous_bundle_deleted() {
+    use capgo_updater_core::host::{LogLevel, MemoryHost};
+
+    struct DeletePrevAndFailHost {
+        inner: MemoryHost,
+        staged_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        deleted_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Host for DeletePrevAndFailHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" && payload["path"].as_str().unwrap_or_default().ends_with("BUNDLEBBBB") {
+                if let Some(tx) = self.staged_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.deleted_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                return Some(json!({ "ok": false, "guard": false }));
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let (staged_tx, staged_rx) = std::sync::mpsc::channel::<()>();
+    let (deleted_tx, deleted_rx) = std::sync::mpsc::channel::<()>();
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(DeletePrevAndFailHost {
+        inner: MemoryHost::default(),
+        staged_tx: Mutex::new(Some(staged_tx)),
+        deleted_rx: Mutex::new(Some(deleted_rx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-restore-fallback",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 1000,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    for (id, ver, status) in [("BUNDLEAAAA", "1.5.0", "success"), ("BUNDLEBBBB", "2.0.0", "pending")] {
+        let bdir = dir.path().join("versions").join(id);
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("index.html"), b"<html>ok</html>").unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": ver,
+                        "downloaded": "2026-01-01T00:00:00.000Z",
+                        "checksum": "",
+                        "status": status,
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    engine.call("bundleSet", &json!({ "id": "BUNDLEAAAA" })).unwrap();
+    engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "next", "args": { "id": "BUNDLEBBBB" } }),
+        )
+        .unwrap();
+
+    let engine_reload = engine.clone();
+    let reload_handle = std::thread::spawn(move || {
+        engine_reload
+            .call("pluginMethod", &json!({ "name": "reload", "args": {} }))
+            .unwrap()
+    });
+
+    staged_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(engine.call("bundleCurrent", &json!({})).unwrap()["id"], "BUNDLEBBBB");
+    assert_eq!(
+        engine
+            .call(
+                "bundleDelete",
+                &json!({ "id": "BUNDLEAAAA", "removeInfo": true, "cancelActiveDownload": false }),
+            )
+            .unwrap()["deleted"],
+        true
+    );
+    let _ = deleted_tx.send(());
+
+    let reload_res = reload_handle.join().unwrap();
+    assert!(
+        reload_res.get("reject").is_some(),
+        "expected reload rejection: {reload_res}"
+    );
+    assert_eq!(engine.call("bundleCurrent", &json!({})).unwrap()["id"], "builtin");
+    assert_eq!(engine.call("bundleCurrent", &json!({})).unwrap()["isBuiltin"], true);
+    assert!(
+        host.inner.logs.lock().unwrap().iter().any(|(_, line)| {
+            line.contains("Saved bundle BUNDLEAAAA is no longer available during restore; falling back to builtin")
+        }),
+        "missing fallback warning in logs: {:?}",
+        host.inner.logs.lock().unwrap()
+    );
+}

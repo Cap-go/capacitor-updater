@@ -408,6 +408,8 @@ impl Engine {
         expected_active_gen: u64,
     ) -> Option<u64> {
         let _next_guard = self.plugin.next_bundle_lock.lock_or_recover();
+        let storage_lock = self.storage_lock();
+        let _storage_guard = storage_lock.lock_or_recover();
         let _active_guard = self.active_bundle_lock.lock_or_recover();
         if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != expected_active_gen {
             return None;
@@ -794,7 +796,11 @@ impl Engine {
         let (timeout, generation) = {
             let mut state = self.plugin_state();
             let timeout = state.config.auto_splashscreen_timeout_ms;
-            if timeout == 0 || state.splash_timer_active || state.in_background || state.auto_splashscreen_timed_out {
+            if timeout == 0 || state.splash_timer_active || state.auto_splashscreen_timed_out {
+                return;
+            }
+            if state.in_background {
+                state.background_splash_shown = true;
                 return;
             }
             state.splash_timer_active = true;
@@ -834,7 +840,7 @@ impl Engine {
     pub(crate) fn show_splashscreen(&self) {
         {
             let mut state = self.plugin_state();
-            state.background_splash_shown = false;
+            state.background_splash_shown = state.in_background;
             state.auto_splashscreen_timed_out = false;
             state.splash_timer_active = false;
             self.plugin
