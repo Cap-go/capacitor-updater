@@ -19,13 +19,13 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | frozenset((
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
-    "HealthBalanceWid", "FitnessWidget",
+    "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
     "AMDEngagementExt",
     "MobileCal", "PeopleWidget_iOS",
-    "com.apple.MapKit", "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
+    "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
@@ -154,10 +154,13 @@ def drain_boot_surge(started, *, after_ui_recovery=False):
         # The hosted 300s foreground wait leaves 60s outside the 240s
         # boot supervisor. Charge excess selection time to idle time only.
         selection = int(os.environ.get("CAPGO_IOS_SELECTION_SECONDS", "0"))
-        # A long boot can leave less than a full sampling window. Keep
-        # the last minute for actual probes, even if selection was fast.
-        remaining = int(os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS", "120"))
-        window = min(60 - max(0, selection - 60), remaining - 60)
+        # A 168 s boot left 72 s, and the first readback still missed
+        # confirmation. Reserve 90 s for probes and readbacks by cutting
+        # only optional idle time. Unbudgeted callers keep the full window.
+        window = 60 - max(0, selection - 60)
+        remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
+        if remaining is not None:
+            window = min(window, int(remaining) - 90)
         while time.monotonic() - started < window - interval:
             time.sleep(interval)
             current, baseline, _ = os.getloadavg()

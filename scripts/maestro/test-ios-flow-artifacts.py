@@ -1128,7 +1128,7 @@ run_edge_case_once edge-direct-network-drop
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20, 38, 40, 43, 45, 47)])
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20, 36, 38, 40, 43, 45, 47)])
             expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
@@ -1152,9 +1152,9 @@ run_edge_case_once edge-direct-network-drop
                 drain(0)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
 
-    def test_long_boot_leaves_the_final_minute_for_readiness(self):
+    def test_long_boot_reserves_time_for_probes_and_confirmation(self):
         drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']
-        for remaining, pauses in [(17, 0), (60, 0), (72, 1), (120, 9)]:
+        for remaining, pauses in [(17, 0), (60, 0), (72, 0), (90, 0), (102, 1), (120, 4), (150, 9)]:
             clock = mock.Mock()
             clock.monotonic.side_effect = lambda: 2.41 + 6 * clock.sleep.call_count
             with self.subTest(remaining=remaining), mock.patch.dict(drain.__globals__, time=clock), mock.patch.dict(
