@@ -377,6 +377,14 @@ def wait_for_preflight(device, required):
         return sample_preflight(device, required, worker)
 
 
+def should_isolate_guest(slow_pairs, streak, required):
+    # Double stalls reset slow_pairs and already have a UI recovery path.
+    if not slow_pairs or os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
+        return False
+    # Isolate a missed final confirmation or every third consecutive miss.
+    return streak >= required or slow_pairs % 3 == 0
+
+
 def sample_preflight(device, required, worker):
     # A first fast response after a stall can be transient.
     streak = 0
@@ -397,10 +405,7 @@ def sample_preflight(device, required, worker):
             next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
             # A fast isolated read can be followed by another run of slow
             # pairs. Only a fast pair or a double stall resets the counter.
-            # A missed final confirmation after two fast pairs can mark a
-            # renewed guest stall. Check spawn alone before adding UI traffic
-            # again. Double stalls already have their own UI recovery path.
-            if slow_pairs and (streak >= required or slow_pairs % 3 == 0) and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+            if should_isolate_guest(slow_pairs, streak, required):
                 next_scan = wait_for_preference_recovery(device, next_scan)
             surge_start = None
             recovering = True
