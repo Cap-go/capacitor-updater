@@ -1092,7 +1092,8 @@ run_edge_case_once edge-direct-network-drop
                     '22 1 NewsTag\n23 1 CalendarWidgetEx\n24 1 BatteriesAvocado\n'
                     '25 3 SpringBoard\n26 3 PosterBoard\n27 3 chronod\n28 3 extensionkitserv\n'
                     '29 3 AMDEngagementExt\n30 1 AMDEngagementExt\n31 3 AMDEngagementEx\n32 1 WeatherWidget\n'
-                    '33 3 SleepWidgetExten\n34 1 SleepWidgetExten\n35 3 SleepWidget')
+                    '33 3 SleepWidgetExten\n34 1 SleepWidgetExten\n35 3 SleepWidget\n'
+                    '36 3 com.apple.MapKit\n37 1 com.apple.MapKit\n38 3 NewsToday2\n39 1 NewsToday2')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1109,7 +1110,7 @@ run_edge_case_once edge-direct-network-drop
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Only simulator engagement and diagnostics (4, 5), never host copies (2, 8).
             self.assertEqual(background.call_args_list, [mock.call(4), mock.call(5), mock.call(14), mock.call(20)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33)]
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
@@ -1274,6 +1275,17 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(wait('device', 2), 14)
         self.assertEqual(starts, [10, 10, 12, 14])
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1.25), mock.call(1.5)])
+
+    def test_hosted_near_misses_keep_recovery_cadence_without_counting_as_ready(self):
+        pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
+        clock = mock.Mock()
+        with mock.patch.dict(pace.__globals__, time=clock), mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            for elapsed, pause in [(0.5, 1.5), (0.65, 1.35), (1, 2), (1.25, 1.75)]:
+                with self.subTest(elapsed=elapsed):
+                    clock.monotonic.return_value = elapsed
+                    self.assertEqual(pace(False, 2, True, 2, 0), 3)
+                    clock.sleep.assert_called_once_with(pause)
+                    clock.sleep.reset_mock()
 
     def test_slow_pairs_credit_probe_time_but_preserve_a_quiet_stage(self):
         pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']

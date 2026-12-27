@@ -17,7 +17,7 @@ BACKGROUND_SERVICES = HEALTH_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
     "amsengagementd", "AMDEngagementExt", "diagnosticd", "mobileassetd",
     "MobileCal", "PeopleWidget_iOS", "STExtractionServ",
-    "NewsTag", "CalendarWidgetEx", "BatteriesAvocado", "SleepWidgetExten",
+    "com.apple.MapKit", "NewsToday2", "NewsTag", "CalendarWidgetEx", "BatteriesAvocado", "SleepWidgetExten",
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
@@ -261,6 +261,11 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
 def pace_recovery_sample(started, interval):
     # Space sample starts while guaranteeing a quiet stage after each reply.
     elapsed = time.monotonic() - started
+    # Hosted pairs between 500 ms and 1 s miss the stricter write gate
+    # but still fit one stage. Sample at the fast recovery cadence without
+    # crediting the miss toward the streak or extending the boot deadline.
+    if preference_stage_limit() <= elapsed < HOSTED_STAGE_LIMIT:
+        interval = min(interval, 2 * HOSTED_STAGE_LIMIT)
     time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
 
 
