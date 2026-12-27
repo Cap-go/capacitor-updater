@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use super::ready::ReloadOutcome;
 use super::{hooks, keys, normalized_optional, MethodResult, Rejection};
 use crate::bundle::{BundleInfo, ID_BUILTIN};
 use crate::engine::Engine;
@@ -419,31 +420,55 @@ impl Engine {
         None
     }
 
-    fn reset_to_preview_fallback(&self) -> bool {
-        let Some(fallback) = self.resolve_preview_fallback("leave preview") else {
-            return false;
-        };
-        let previous_state = self.capture_reset_state();
-        let previous_name = self.current_bundle().version_name().to_string();
+    fn reset_to_preview_fallback(&self) -> Option<(u64, u64)> {
+        let fallback = self.resolve_preview_fallback("leave preview")?;
         self.host.info(format!(
             "Resetting to preview fallback bundle: {}",
             fallback.version_name()
         ));
-        if self.stage_preview_fallback_reload(&fallback) && self.reload_without_waiting() {
-            self.finalize_reset_transition(&previous_name, false);
-            self.emit_set_event(&fallback);
-            return true;
+        let staged = self.stage_preview_fallback_reload_atomic(&fallback)?;
+        match self.reload_without_waiting_for(Some(staged.active_tokens)) {
+            ReloadOutcome::Reloaded => {
+                if self.current_activation_tokens() != staged.active_tokens {
+                    self.host
+                        .info("Preview fallback reload superseded by a newer bundle activation");
+                    return None;
+                }
+                self.finalize_reset_transition(&staged.previous_name, false);
+                if self.current_activation_tokens() != staged.active_tokens {
+                    self.host
+                        .info("Preview fallback reload superseded by a newer bundle activation");
+                    return None;
+                }
+                self.emit_set_event(&fallback);
+                Some(staged.active_tokens)
+            }
+            ReloadOutcome::HostRejected | ReloadOutcome::AppReadyNotReceived => {
+                self.restore_if_still_owner(
+                    &staged.previous_state,
+                    staged.queue_generation,
+                    staged.active_tokens,
+                    "Preview fallback reload failed",
+                );
+                None
+            }
+            ReloadOutcome::Superseded => {
+                self.host
+                    .info("Preview fallback reload superseded by a newer bundle activation");
+                None
+            }
         }
-        self.restore_reset_state(&previous_state);
-        self.restore_live_bundle();
-        false
     }
 
     /// `resetPreview()` and the shake menu "leave preview" action.
     pub(crate) fn leave_preview_session(&self) -> bool {
         self.preview_loader(true, "leave-preview-session");
-        if !self.reset_to_preview_fallback() {
+        let Some(active_tokens) = self.reset_to_preview_fallback() else {
             self.preview_loader(false, "leave-preview-session-failed");
+            return false;
+        };
+        if self.current_activation_tokens() != active_tokens {
+            self.preview_loader(false, "leave-preview-session-superseded");
             return false;
         }
         self.end_preview_session(true);
@@ -515,19 +540,40 @@ impl Engine {
             self.preview_loader(false, "incoming-preview-deeplink-failed");
             return false;
         };
-        let previous_state = self.capture_reset_state();
-        if !self.stage_preview_fallback_reload(&fallback) {
+        let Some(staged) = self.stage_preview_fallback_reload_atomic(&fallback) else {
             self.host.error("Could not stage preview fallback bundle");
             self.clear_incoming_preview_transition();
             self.preview_loader(false, "incoming-preview-deeplink-failed");
             return false;
-        }
-        if !self.reload_without_waiting() {
-            self.restore_reset_state(&previous_state);
-            self.restore_live_bundle();
-            self.clear_incoming_preview_transition();
-            self.preview_loader(false, "incoming-preview-deeplink-reload-failed");
-            return false;
+        };
+        match self.reload_without_waiting_for(Some(staged.active_tokens)) {
+            ReloadOutcome::Reloaded => {
+                if self.current_activation_tokens() != staged.active_tokens {
+                    self.host
+                        .info("Incoming preview deeplink reload superseded by a newer bundle activation");
+                    self.clear_incoming_preview_transition();
+                    self.preview_loader(false, "incoming-preview-deeplink-superseded");
+                    return false;
+                }
+            }
+            ReloadOutcome::HostRejected | ReloadOutcome::AppReadyNotReceived => {
+                self.restore_if_still_owner(
+                    &staged.previous_state,
+                    staged.queue_generation,
+                    staged.active_tokens,
+                    "Incoming preview deeplink reload failed",
+                );
+                self.clear_incoming_preview_transition();
+                self.preview_loader(false, "incoming-preview-deeplink-reload-failed");
+                return false;
+            }
+            ReloadOutcome::Superseded => {
+                self.host
+                    .info("Incoming preview deeplink reload superseded by a newer bundle activation");
+                self.clear_incoming_preview_transition();
+                self.preview_loader(false, "incoming-preview-deeplink-superseded");
+                return false;
+            }
         }
         self.end_preview_session(true);
         // Keep the guard until the fallback had a chance to confirm itself.
@@ -591,14 +637,24 @@ impl Engine {
                 "Downloaded preview bundle cannot be applied",
             ));
         };
-        if !self.reload_without_waiting() {
-            self.restore_failed_set_activation(next.id(), &attempt, "Preview refresh reload failed", false);
-            return Ok(false);
-        }
-        if self.current_activation_tokens() != (attempt.active_generation, attempt.storage_activation_rev) {
-            self.host
-                .info("Preview refresh reload superseded by a newer bundle activation");
-            return Ok(false);
+        let attempt_tokens = (attempt.active_generation, attempt.storage_activation_rev);
+        match self.reload_without_waiting_for(Some(attempt_tokens)) {
+            ReloadOutcome::Reloaded => {
+                if self.current_activation_tokens() != attempt_tokens {
+                    self.host
+                        .info("Preview refresh reload superseded by a newer bundle activation");
+                    return Ok(false);
+                }
+            }
+            ReloadOutcome::HostRejected | ReloadOutcome::AppReadyNotReceived => {
+                self.restore_failed_set_activation(next.id(), &attempt, "Preview refresh reload failed", false);
+                return Ok(false);
+            }
+            ReloadOutcome::Superseded => {
+                self.host
+                    .info("Preview refresh reload superseded by a newer bundle activation");
+                return Ok(false);
+            }
         }
         let bundle = self.get_bundle_info(Some(next.id()));
         self.record_preview_bundle(&bundle, Some(current.id()));
@@ -851,18 +907,30 @@ impl Engine {
             self.preview_loader(false, &format!("{reason}-failed"));
             return Err(Rejection::new(format!("Preview {id} cannot be applied")));
         };
-        if !self.reload_without_waiting() {
-            self.restore_failed_set_activation(id, &attempt, "Preview reload failed", !was_preview_enabled);
-            cleanup_unactivated_fallback();
-            self.preview_loader(false, &format!("{reason}-reload-failed"));
-            return Err(Rejection::new(format!("Reload failed after setting preview {id}")));
-        }
-        if self.current_activation_tokens() != (attempt.active_generation, attempt.storage_activation_rev) {
-            cleanup_unactivated_fallback();
-            self.preview_loader(false, &format!("{reason}-superseded"));
-            return Err(Rejection::new(
-                "Preview activation was superseded by another activation",
-            ));
+        let attempt_tokens = (attempt.active_generation, attempt.storage_activation_rev);
+        match self.reload_without_waiting_for(Some(attempt_tokens)) {
+            ReloadOutcome::Reloaded => {
+                if self.current_activation_tokens() != attempt_tokens {
+                    cleanup_unactivated_fallback();
+                    self.preview_loader(false, &format!("{reason}-superseded"));
+                    return Err(Rejection::new(
+                        "Preview activation was superseded by another activation",
+                    ));
+                }
+            }
+            ReloadOutcome::HostRejected | ReloadOutcome::AppReadyNotReceived => {
+                self.restore_failed_set_activation(id, &attempt, "Preview reload failed", !was_preview_enabled);
+                cleanup_unactivated_fallback();
+                self.preview_loader(false, &format!("{reason}-reload-failed"));
+                return Err(Rejection::new(format!("Reload failed after setting preview {id}")));
+            }
+            ReloadOutcome::Superseded => {
+                cleanup_unactivated_fallback();
+                self.preview_loader(false, &format!("{reason}-superseded"));
+                return Err(Rejection::new(
+                    "Preview activation was superseded by another activation",
+                ));
+            }
         }
         let bundle = self.get_bundle_info(Some(id));
         self.update_current_preview_metadata_from(&preview);
@@ -977,15 +1045,26 @@ impl Engine {
                     "Downloaded preview bundle cannot be applied",
                 ));
             };
-            if !self.reload_without_waiting() {
-                self.restore_failed_set_activation(next.id(), &attempt, "Preview update reload failed", false);
-                return Err(CoreError::new("reload_failed", "Reload failed after updating preview"));
-            }
-            if self.current_activation_tokens() != (attempt.active_generation, attempt.storage_activation_rev) {
-                return Err(CoreError::new(
-                    "reload_superseded",
-                    "Preview update reload was superseded by a newer bundle activation",
-                ));
+            let attempt_tokens = (attempt.active_generation, attempt.storage_activation_rev);
+            match self.reload_without_waiting_for(Some(attempt_tokens)) {
+                ReloadOutcome::Reloaded => {
+                    if self.current_activation_tokens() != attempt_tokens {
+                        return Err(CoreError::new(
+                            "reload_superseded",
+                            "Preview update reload was superseded by a newer bundle activation",
+                        ));
+                    }
+                }
+                ReloadOutcome::HostRejected | ReloadOutcome::AppReadyNotReceived => {
+                    self.restore_failed_set_activation(next.id(), &attempt, "Preview update reload failed", false);
+                    return Err(CoreError::new("reload_failed", "Reload failed after updating preview"));
+                }
+                ReloadOutcome::Superseded => {
+                    return Err(CoreError::new(
+                        "reload_superseded",
+                        "Preview update reload was superseded by a newer bundle activation",
+                    ));
+                }
             }
             let bundle = self.get_bundle_info(Some(next.id()));
             let saved = self.record_preview_bundle(&bundle, Some(id));
