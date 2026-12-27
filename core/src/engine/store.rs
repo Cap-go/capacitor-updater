@@ -59,6 +59,14 @@ pub(crate) struct StagedTransition {
     pub previous_target_status: BundleStatus,
 }
 
+/// Outcome of staging a reset transition under `next_bundle_lock -> storage_coord.lock -> active_bundle_lock`.
+#[derive(Debug, Clone)]
+pub(crate) enum ResetStageOutcome {
+    Staged(StagedTransition),
+    Superseded,
+    Failed,
+}
+
 /// Pure KV changes computed under `plugin.confirmation`, applied to host/logs/threads after unlocking.
 pub(crate) struct SetSuccessPlan {
     version_name: String,
@@ -1269,7 +1277,11 @@ impl Engine {
         let _ = self.prepare_reset_transition_atomic();
     }
 
-    fn prepare_reset_transition_atomic_inner(&self, clear_all_next: bool) -> StagedTransition {
+    fn prepare_reset_transition_atomic_inner(
+        &self,
+        clear_all_next: bool,
+        expected_active: Option<(u64, u64)>,
+    ) -> Option<StagedTransition> {
         let builtin_path = self.builtin_path();
         let storage_coord = self.storage_coord();
         let staged = {
@@ -1283,6 +1295,12 @@ impl Engine {
                 .active_bundle_lock
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            if expected_active.is_some_and(|(active_gen, storage_rev)| {
+                self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != active_gen
+                    || storage_coord.current_rev() != storage_rev
+            }) {
+                return None;
+            }
             let previous_state = self.capture_reset_state();
             let previous_name = self.current_bundle_quiet().version_name().to_string();
             let queue_generation = self
@@ -1312,16 +1330,42 @@ impl Engine {
                 &builtin_path
             }
         ));
-        staged
+        Some(staged)
     }
 
     pub(crate) fn prepare_reset_transition_atomic(&self) -> StagedTransition {
-        self.prepare_reset_transition_atomic_inner(true)
+        self.prepare_reset_transition_atomic_inner(true, None)
+            .expect("unconditional reset transition cannot be superseded")
+    }
+
+    pub(crate) fn prepare_reset_transition_atomic_if(
+        &self,
+        expected_active: Option<(u64, u64)>,
+    ) -> Option<StagedTransition> {
+        self.prepare_reset_transition_atomic_inner(true, expected_active)
     }
 
     pub(crate) fn stage_reset_to_bundle_atomic(&self, id: &str, clear_all_next: bool) -> Option<StagedTransition> {
+        match self.stage_reset_to_bundle_atomic_if(id, clear_all_next, None) {
+            ResetStageOutcome::Staged(staged) => Some(staged),
+            ResetStageOutcome::Superseded | ResetStageOutcome::Failed => None,
+        }
+    }
+
+    pub(crate) fn stage_reset_to_bundle_atomic_if(
+        &self,
+        id: &str,
+        clear_all_next: bool,
+        expected_active: Option<(u64, u64)>,
+    ) -> ResetStageOutcome {
+        if expected_active.is_some_and(|expected| self.current_activation_tokens() != expected) {
+            return ResetStageOutcome::Superseded;
+        }
         if id == ID_BUILTIN {
-            return Some(self.prepare_reset_transition_atomic_inner(clear_all_next));
+            return match self.prepare_reset_transition_atomic_inner(clear_all_next, expected_active) {
+                Some(staged) => ResetStageOutcome::Staged(staged),
+                None => ResetStageOutcome::Superseded,
+            };
         }
         let dir = match self.bundle_directory(id) {
             Ok(dir) => dir,
@@ -1331,17 +1375,18 @@ impl Engine {
                 self.host.debug(format!("Bundle ID: {id}, Error: {}", error.message));
                 self.set_bundle_status(id, BundleStatus::Error);
                 self.send_stats("set_fail", Some(&version), None, None);
-                return None;
+                return ResetStageOutcome::Failed;
             }
         };
         let target_path = dir.to_string_lossy().to_string();
         self.host.info(format!("Setting next active bundle: {id}"));
-        enum ResetStageOutcome {
+        enum InnerResetOutcome {
             Staged {
                 staged: StagedTransition,
                 version: String,
                 floor_debug: Option<String>,
             },
+            Superseded,
             BelowFloor {
                 version: String,
                 check: super::download::VersionFloorCheck,
@@ -1362,52 +1407,61 @@ impl Engine {
                 .active_bundle_lock
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let live = self.get_bundle_info_quiet(Some(id));
-            if !live.is_deleting() && !live.is_deleted() && self.bundle_exists_quiet(id) {
-                match self.check_version_not_below_builtin_no_stats(live.version_name()) {
-                    check @ super::download::VersionFloorCheck::BelowBuiltin { .. } => ResetStageOutcome::BelowFloor {
-                        version: live.version_name().to_string(),
-                        check,
-                    },
-                    super::download::VersionFloorCheck::Allowed { unparseable_debug } => {
-                        let previous_state = self.capture_reset_state();
-                        let previous_name = self.current_bundle_quiet().version_name().to_string();
-                        let queue_generation = self
-                            .plugin
-                            .next_bundle_generation
-                            .load(std::sync::atomic::Ordering::SeqCst);
-                        let previous_target_status = live.status();
-                        self.reset_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let active_tokens = self.set_current_bundle_path_locked(&storage_coord, &target_path);
-                        self.set_bundle_status_quiet(id, BundleStatus::Pending);
-                        self.preserve_fallback_for_watchdog_locked(&previous_state, id);
-                        if clear_all_next || self.next_bundle_quiet().is_some_and(|queued| queued.id() == id) {
-                            self.clear_next_bundle_locked();
+            if expected_active.is_some_and(|(active_gen, storage_rev)| {
+                self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != active_gen
+                    || storage_coord.current_rev() != storage_rev
+            }) {
+                InnerResetOutcome::Superseded
+            } else {
+                let live = self.get_bundle_info_quiet(Some(id));
+                if !live.is_deleting() && !live.is_deleted() && self.bundle_exists_quiet(id) {
+                    match self.check_version_not_below_builtin_no_stats(live.version_name()) {
+                        check @ super::download::VersionFloorCheck::BelowBuiltin { .. } => {
+                            InnerResetOutcome::BelowFloor {
+                                version: live.version_name().to_string(),
+                                check,
+                            }
                         }
-                        ResetStageOutcome::Staged {
-                            staged: StagedTransition {
-                                previous_state,
-                                previous_name,
-                                queue_generation,
-                                active_tokens,
-                                previous_target_status,
-                            },
-                            version: live.version_name().to_string(),
-                            floor_debug: unparseable_debug,
+                        super::download::VersionFloorCheck::Allowed { unparseable_debug } => {
+                            let previous_state = self.capture_reset_state();
+                            let previous_name = self.current_bundle_quiet().version_name().to_string();
+                            let queue_generation = self
+                                .plugin
+                                .next_bundle_generation
+                                .load(std::sync::atomic::Ordering::SeqCst);
+                            let previous_target_status = live.status();
+                            self.reset_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let active_tokens = self.set_current_bundle_path_locked(&storage_coord, &target_path);
+                            self.set_bundle_status_quiet(id, BundleStatus::Pending);
+                            self.preserve_fallback_for_watchdog_locked(&previous_state, id);
+                            if clear_all_next || self.next_bundle_quiet().is_some_and(|queued| queued.id() == id) {
+                                self.clear_next_bundle_locked();
+                            }
+                            InnerResetOutcome::Staged {
+                                staged: StagedTransition {
+                                    previous_state,
+                                    previous_name,
+                                    queue_generation,
+                                    active_tokens,
+                                    previous_target_status,
+                                },
+                                version: live.version_name().to_string(),
+                                floor_debug: unparseable_debug,
+                            }
                         }
                     }
-                }
-            } else {
-                if !live.is_deleting() && !live.is_deleted() {
-                    self.set_bundle_status_quiet(id, BundleStatus::Error);
-                }
-                ResetStageOutcome::Failed {
-                    version: live.version_name().to_string(),
+                } else {
+                    if !live.is_deleting() && !live.is_deleted() {
+                        self.set_bundle_status_quiet(id, BundleStatus::Error);
+                    }
+                    InnerResetOutcome::Failed {
+                        version: live.version_name().to_string(),
+                    }
                 }
             }
         };
         match outcome {
-            ResetStageOutcome::Staged {
+            InnerResetOutcome::Staged {
                 staged,
                 version,
                 floor_debug,
@@ -1418,15 +1472,16 @@ impl Engine {
                 self.host.will_switch_bundle(&target_path);
                 self.host.info(format!("Current bundle set to: {target_path}"));
                 self.send_stats("set", Some(&version), Some(&staged.previous_name), None);
-                Some(staged)
+                ResetStageOutcome::Staged(staged)
             }
-            ResetStageOutcome::BelowFloor { version, check } => {
+            InnerResetOutcome::Superseded => ResetStageOutcome::Superseded,
+            InnerResetOutcome::BelowFloor { version, check } => {
                 let _ = self.finish_version_floor_check(&version, check);
-                None
+                ResetStageOutcome::Failed
             }
-            ResetStageOutcome::Failed { version } => {
+            InnerResetOutcome::Failed { version } => {
                 self.send_stats("set_fail", Some(&version), None, None);
-                None
+                ResetStageOutcome::Failed
             }
         }
     }

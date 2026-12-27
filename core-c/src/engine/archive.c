@@ -927,7 +927,7 @@ static char *check_declared_entries(int fd, uint64_t len) {
     if (end >= 0) {
         uint64_t entries = le16(tail + end + 10);
         uint64_t cd_size = le32(tail + end + 12);
-        if ((entries == 0xFFFF || cd_size == 0xFFFFFFFFu) && end >= 20 && le32(tail + end - 20) == SIG_LOCATOR) {
+        if (end >= 20 && le32(tail + end - 20) == SIG_LOCATOR) {
             uint64_t offset = le64(tail + end - 12);
             if (sat_add(offset, 48) <= len) {
                 uint8_t record[48];
@@ -937,8 +937,10 @@ static char *check_declared_entries(int fd, uint64_t len) {
                     return got < 0 ? cg_io_message(errno) : cg_strdup("failed to fill whole buffer");
                 }
                 if (le32(record) == SIG_EOCD64) {
-                    if (entries == 0xFFFF) entries = le64(record + 32);
-                    if (cd_size == 0xFFFFFFFFu) cd_size = le64(record + 40);
+                    uint64_t z64_entries = le64(record + 32);
+                    uint64_t z64_cd_size = le64(record + 40);
+                    entries = entries == 0xFFFF ? z64_entries : (z64_entries > entries ? z64_entries : entries);
+                    cd_size = cd_size == 0xFFFFFFFFu ? z64_cd_size : (z64_cd_size > cd_size ? z64_cd_size : cd_size);
                 }
             }
         }

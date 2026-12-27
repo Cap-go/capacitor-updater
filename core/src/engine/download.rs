@@ -514,19 +514,25 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn should_drop_record_and_refund_disk_space(&self, error: &CoreError) -> bool {
+        error.code == "insufficient_disk_space" && (self.is_ios() || error.pre_request_refusal)
+    }
+
     pub(crate) fn check_disk_space(&self, needed: u64, version: &str) -> CoreResult<()> {
         let root = self.config().storage_root.clone();
-        match fsutil::available_space(&root) {
+        match self.available_space_for(&root) {
             Some(free) if free < needed.saturating_mul(2) => {
                 self.host.error(format!(
                     "Insufficient disk space: {free} bytes free, {} needed",
                     needed.saturating_mul(2)
                 ));
-                self.send_stats("insufficient_disk_space", Some(version), None, None);
-                Err(CoreError::new(
-                    "insufficient_disk_space",
-                    "Insufficient disk space for download",
-                ))
+                if !self.is_ios() {
+                    self.send_stats("insufficient_disk_space", Some(version), None, None);
+                }
+                Err(
+                    CoreError::new("insufficient_disk_space", "Insufficient disk space for download")
+                        .with_pre_request_refusal(),
+                )
             }
             Some(_) => Ok(()),
             None => {
@@ -569,11 +575,22 @@ impl Engine {
         ) {
             self.mark_integrity_blocked_version(record.version_name());
         }
+        let suppress_ios_disk_space = self.is_ios() && error.code == "insufficient_disk_space";
+        let drop_record = self.should_drop_record_and_refund_disk_space(error);
         {
             let storage_coord = self.storage_coord();
             let _guard = storage_coord.lock.lock().unwrap_or_else(|poison| poison.into_inner());
             if self.get_bundle_info_quiet(Some(record.id())).is_downloading() {
-                self.save_bundle_info_quiet(record.id(), Some(&record.with_status(BundleStatus::Error)));
+                if drop_record {
+                    self.save_bundle_info_quiet(record.id(), None);
+                } else {
+                    self.save_bundle_info_quiet(record.id(), Some(&record.with_status(BundleStatus::Error)));
+                }
+            }
+        }
+        if drop_record {
+            if let Ok(dir) = self.bundle_directory(record.id()) {
+                let _ = remove_path(&dir);
             }
         }
         self.forget_download_progress(record.id());
@@ -584,7 +601,9 @@ impl Engine {
                 "downloadFailed",
                 &json!({ "version": record.version_name(), "error": error.code }),
             );
-            self.send_stats("download_fail", Some(record.version_name()), None, None);
+            if !suppress_ios_disk_space {
+                self.send_stats("download_fail", Some(record.version_name()), None, None);
+            }
         }
     }
 
@@ -816,7 +835,7 @@ impl Engine {
         if let Err(error) = &finalized {
             // The transfer succeeded but the bundle could not be finalized
             // (decrypt, checksum, unzip, move or install).
-            if error.code != "download_stopped" {
+            if error.code != "download_stopped" && !(self.is_ios() && error.code == "insufficient_disk_space") {
                 self.send_stats("finish_download_fail", Some(&request.version), None, None);
             }
         }
@@ -864,9 +883,11 @@ impl Engine {
         let extract_dir = storage.join(format!("{TEMP_UNZIP_PREFIX}{}", random_id()));
         self.progress(&id, 75);
         let mut last = 75;
-        let extracted = archive::extract_zip(
+        let extracted = archive::extract_zip_with_budget(
             temp,
             &extract_dir,
+            archive::MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+            self.free_space_override_for_tests(),
             &mut |done, total| {
                 let percent = 75 + (done * 15 / total.max(1)) as i64;
                 if percent != last {
@@ -879,10 +900,13 @@ impl Engine {
         cleanup(&[temp]);
         if let Err(error) = extracted {
             let _ = remove_path(&extract_dir);
+            let is_disk_space = matches!(error, ExtractError::InsufficientDiskSpace(_));
             if let Some(stat) = error.stat() {
-                self.send_stats(stat, Some(&request.version), None, None);
+                if !(self.is_ios() && is_disk_space) {
+                    self.send_stats(stat, Some(&request.version), None, None);
+                }
             }
-            if matches!(error, ExtractError::InsufficientDiskSpace(_)) {
+            if is_disk_space {
                 return Err(CoreError::new("insufficient_disk_space", error.message()));
             }
             if error != ExtractError::Cancelled {
@@ -1087,7 +1111,7 @@ impl Engine {
                     expected_total = head
                         .content_length
                         .map(|length| if append { length + offset } else { length });
-                    if let (Some(total), Some(free)) = (expected_total, fsutil::available_space(temp)) {
+                    if let (Some(total), Some(free)) = (expected_total, self.available_space_for(temp)) {
                         if free < total.saturating_mul(2) {
                             return Err(NetError {
                                 kind: crate::net::NetErrorKind::Io,
@@ -1164,7 +1188,9 @@ impl Engine {
             Ok(_) => {}
             Err(error) => {
                 if error.message == "insufficient_disk_space" {
-                    self.send_stats("insufficient_disk_space", Some(version), None, None);
+                    if !self.is_ios() {
+                        self.send_stats("insufficient_disk_space", Some(version), None, None);
+                    }
                     return Err((
                         CoreError::new("insufficient_disk_space", "Insufficient disk space for download"),
                         false,
@@ -1340,5 +1366,106 @@ pub(crate) fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
                 out.push(path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::MemoryHost;
+    use std::fs::File;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    #[test]
+    fn ios_suppresses_disk_space_stats_and_drops_downloading_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(MemoryHost::default());
+        let ios = Engine::new(
+            host,
+            &json!({
+                "platform": "ios",
+                "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                "storageRoot": dir.path().to_string_lossy(),
+                "cacheDir": dir.path().join("cache").to_string_lossy(),
+                "statsUrl": "http://127.0.0.1:1/stats",
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap();
+        *ios.free_space_override.lock().unwrap() = Some(100);
+        let ios_pre_err = ios.check_disk_space(1024, "2.0.0").unwrap_err();
+        assert_eq!(ios_pre_err.code, "insufficient_disk_space");
+        assert!(ios_pre_err.pre_request_refusal);
+
+        let zip_path = dir.path().join("temp_test.tmp");
+        let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        writer
+            .start_file("index.html", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&[b'x'; 200]).unwrap();
+        writer.finish().unwrap();
+        let checksum = crypto::checksum::sha256_file(&zip_path).unwrap();
+        let record = ios.new_download_record("2.0.0");
+        let request = DownloadRequest {
+            url: "http://127.0.0.1/b.zip".into(),
+            version: "2.0.0".into(),
+            checksum,
+            emit_events: true,
+            in_process: true,
+            ..Default::default()
+        };
+        let cancel = Cancel::default();
+        let res = ios.finish_zip_download(&request, &record, &zip_path, None, false, &cancel, 0);
+        let extract_err = res.as_ref().unwrap_err();
+        assert_eq!(extract_err.code, "insufficient_disk_space");
+        assert!(!extract_err.pre_request_refusal);
+        let _ = ios.settle_download(&request, &record, res);
+        assert!(!ios.has_stored_bundle_info(record.id()));
+        let ios_actions: Vec<String> = ios
+            .stats
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.event["action"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            ios_actions.iter().all(|action| !matches!(
+                action.as_str(),
+                "insufficient_disk_space" | "finish_download_fail" | "download_fail"
+            )),
+            "unexpected iOS disk-space stats: {ios_actions:?}"
+        );
+
+        let android_host = Arc::new(MemoryHost::default());
+        let android = Engine::new(
+            android_host,
+            &json!({
+                "platform": "android",
+                "bundleRoot": dir.path().join("versions-a").to_string_lossy(),
+                "storageRoot": dir.path().to_string_lossy(),
+                "cacheDir": dir.path().join("cache-a").to_string_lossy(),
+                "statsUrl": "http://127.0.0.1:1/stats",
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap();
+        *android.free_space_override.lock().unwrap() = Some(100);
+        let android_pre_err = android.check_disk_space(1024, "2.0.0").unwrap_err();
+        assert_eq!(android_pre_err.code, "insufficient_disk_space");
+        assert!(android_pre_err.pre_request_refusal);
+        let android_actions: Vec<String> = android
+            .stats
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.event["action"].as_str().map(str::to_string))
+            .collect();
+        assert!(
+            android_actions.iter().any(|action| action == "insufficient_disk_space"),
+            "expected Android insufficient_disk_space stat: {android_actions:?}"
+        );
     }
 }

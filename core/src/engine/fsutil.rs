@@ -83,10 +83,23 @@ pub fn write_atomically(destination: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Maximum uncompressed size accepted for a single manifest file (512 MiB).
+pub(crate) const MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Streams `reader` into `destination` (temp + rename) and returns its SHA-256.
 /// With `expected`, the file is only put in place when the hash matches
 /// (case-insensitive); otherwise `Ok(None)` is returned and nothing is written.
 pub fn write_verified(reader: &mut dyn Read, destination: &Path, expected: Option<&str>) -> io::Result<Option<String>> {
+    write_verified_limited(reader, destination, expected, u64::MAX)
+}
+
+/// Same as [`write_verified`], failing with `InvalidData` once more than `max_bytes` are read.
+pub fn write_verified_limited(
+    reader: &mut dyn Read,
+    destination: &Path,
+    expected: Option<&str>,
+    max_bytes: u64,
+) -> io::Result<Option<String>> {
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("destination has no parent"))?;
@@ -96,10 +109,18 @@ pub fn write_verified(reader: &mut dyn Read, destination: &Path, expected: Optio
         let mut output = File::create(&temp)?;
         let mut hasher = Context::new(&SHA256);
         let mut buffer = vec![0u8; IO_BUFFER_BYTES];
+        let mut written: u64 = 0;
         loop {
             let read = reader.read(&mut buffer)?;
             if read == 0 {
                 break;
+            }
+            written = written.saturating_add(read as u64);
+            if written > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("File size exceeds maximum allowed ({max_bytes} bytes)"),
+                ));
             }
             hasher.update(&buffer[..read]);
             output.write_all(&buffer[..read])?;

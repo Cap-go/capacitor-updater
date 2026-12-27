@@ -212,6 +212,10 @@ impl AbiEngine {
         self.expect("test.pluginCheckRevert", json!({}));
     }
 
+    pub fn set_free_space_override_for_tests(&self, free_bytes: Option<u64>) {
+        self.expect("test.setFreeSpaceOverride", json!({ "bytes": free_bytes }));
+    }
+
     pub fn fetch_json(&self, url: &str) -> AbiResult<Value> {
         self.call("test.fetchJson", &json!({ "url": url }))
     }

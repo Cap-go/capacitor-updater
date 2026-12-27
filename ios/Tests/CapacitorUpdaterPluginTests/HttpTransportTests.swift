@@ -126,6 +126,44 @@ final class HttpTransportTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 3.0)
     }
 
+    func testConcurrentFirstRequestsShareOneSession() {
+        let transport = CapgoHttpTransport()
+        defer { transport.invalidate() }
+        let count = 8
+        let targetURL = url("/hello")
+        let ready = DispatchSemaphore(value: 0)
+        let start = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "test.concurrent.transport", attributes: .concurrent)
+        let resultsLock = NSLock()
+        var failures: [String] = []
+
+        for index in 0..<count {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                let probe = TransportProbe()
+                ready.signal()
+                start.wait()
+                let outcome = probe.run(url: targetURL, transport: transport)
+                let body = String(bytes: probe.body, encoding: .utf8)
+                if outcome.code != CAPGO_HTTP_COMPLETED || probe.status != 200 || body != "hello" {
+                    resultsLock.lock()
+                    failures.append("req \(index): code=\(outcome.code) status=\(String(describing: probe.status)) body=\(String(describing: body)) reply=\(outcome.reply)")
+                    resultsLock.unlock()
+                }
+            }
+        }
+        for _ in 0..<count {
+            ready.wait()
+        }
+        for _ in 0..<count {
+            start.signal()
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        XCTAssertTrue(failures.isEmpty, failures.joined(separator: "\n"))
+    }
+
     func testRefusedConnectionsAndBadUrlsMapToEngineKinds() {
         let refused = TransportProbe().run(url: "http://localhost:1/")
         XCTAssertEqual(refused.code, CAPGO_HTTP_FAILED)
@@ -285,18 +323,20 @@ private final class TransportProbe {
         headers: [[String]] = [],
         body: Data? = nil,
         timeoutMs: UInt64 = 10_000,
-        bodyPath: String? = nil
+        bodyPath: String? = nil,
+        transport: CapgoHttpTransport? = nil
     ) -> (code: Int32, reply: [String: Any]) {
         let headersJson = CapgoCore.jsonString(headers) ?? "[]"
         var sink = makeSink()
         var result: UnsafeMutablePointer<CChar>?
+        var directReply: [String: Any]?
         let bodyBytes = body.map { [UInt8]($0) }
         let code: Int32 = method.withCString { method in
             url.withCString { url in
                 headersJson.withCString { headersJson in
                     withOptionalCString(bodyPath) { path in
                         (bodyBytes ?? []).withUnsafeBufferPointer { bytes in
-                            var request = CapgoHttpRequest(
+                            let request = CapgoHttpRequest(
                                 method: method,
                                 url: url,
                                 headers_json: headersJson,
@@ -305,13 +345,19 @@ private final class TransportProbe {
                                 timeout_ms: timeoutMs,
                                 body_path: path
                             )
-                            return CapgoHttpTransport.callback(nil, &request, &sink, &result)
+                            if let transport {
+                                let (code, reply) = transport.perform(request, sink)
+                                directReply = reply
+                                return code
+                            }
+                            var mutableRequest = request
+                            return CapgoHttpTransport.callback(nil, &mutableRequest, &sink, &result)
                         }
                     }
                 }
             }
         }
-        var reply: [String: Any] = [:]
+        var reply: [String: Any] = directReply ?? [:]
         if let result {
             reply = (try? JSONSerialization.jsonObject(with: Data(bytes: result, count: strlen(result)))) as? [String: Any] ?? [:]
             free(result)

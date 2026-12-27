@@ -425,6 +425,11 @@ pub(crate) fn engine_call(engine: &Engine, name: &str, input: &Value) -> Option<
             engine.cleanup_download_temp_files();
             Ok(json!({}))
         }
+        "setFreeSpaceOverride" => {
+            let bytes = input.get("bytes").and_then(Value::as_u64);
+            engine.set_free_space_override_for_tests(bytes);
+            Ok(json!({}))
+        }
         // One request with a fresh client (no pooled connection or TLS session).
         "http" => http_request(engine, input),
         _ => return None,

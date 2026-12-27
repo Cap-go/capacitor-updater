@@ -91,6 +91,10 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Maximum number of entries accepted in a single archive.
+pub(crate) const MAX_ZIP_ENTRY_COUNT: usize = 50_000;
+/// Maximum central directory size accepted in a single archive (32 MiB).
+pub(crate) const MAX_ZIP_CENTRAL_DIRECTORY_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum total uncompressed size accepted across all entries in a single archive (1 GiB).
 pub(crate) const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 /// Read buffer around the archive: large sequential reads for inflate.
@@ -135,16 +139,33 @@ fn check_declared_entries(file: &mut File) -> io::Result<()> {
         return Ok(());
     };
     let mut entries = u64::from(u16::from_le_bytes([tail[end + 10], tail[end + 11]]));
+    let mut cd_size = u64::from(u32::from_le_bytes([
+        tail[end + 12],
+        tail[end + 13],
+        tail[end + 14],
+        tail[end + 15],
+    ]));
     // zip64: the locator just before the end record points at the zip64 end record.
-    if entries == u64::from(u16::MAX) && end >= 20 && tail[end - 20..end - 16] == [0x50, 0x4b, 0x06, 0x07] {
+    if end >= 20 && tail[end - 20..end - 16] == [0x50, 0x4b, 0x06, 0x07] {
         let offset = u64::from_le_bytes(tail[end - 12..end - 4].try_into().unwrap_or_default());
-        if offset.saturating_add(40) <= len {
-            let mut record = [0u8; 40];
+        if offset.saturating_add(48) <= len {
+            let mut record = [0u8; 48];
             file.seek(SeekFrom::Start(offset))?;
             file.read_exact(&mut record)?;
             file.seek(SeekFrom::Start(0))?;
             if record[..4] == [0x50, 0x4b, 0x06, 0x06] {
-                entries = u64::from_le_bytes(record[32..40].try_into().unwrap_or_default());
+                let z64_entries = u64::from_le_bytes(record[32..40].try_into().unwrap_or_default());
+                let z64_cd_size = u64::from_le_bytes(record[40..48].try_into().unwrap_or_default());
+                entries = if entries == u64::from(u16::MAX) {
+                    z64_entries
+                } else {
+                    entries.max(z64_entries)
+                };
+                cd_size = if cd_size == u64::from(u32::MAX) {
+                    z64_cd_size
+                } else {
+                    cd_size.max(z64_cd_size)
+                };
             }
         }
     }
@@ -152,6 +173,20 @@ fn check_declared_entries(file: &mut File) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("archive declares {entries} entries, more than its size can hold"),
+        ));
+    }
+    if entries > MAX_ZIP_ENTRY_COUNT as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Archive entry count ({entries}) exceeds maximum allowed ({MAX_ZIP_ENTRY_COUNT})"),
+        ));
+    }
+    if cd_size > MAX_ZIP_CENTRAL_DIRECTORY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Archive central directory size ({cd_size} bytes) exceeds maximum allowed ({MAX_ZIP_CENTRAL_DIRECTORY_BYTES} bytes)"
+            ),
         ));
     }
     Ok(())
@@ -273,6 +308,11 @@ pub(crate) fn extract_zip_with_budget(
     };
     let mut archive = open_archive(zip_path)?;
     let total = archive.len();
+    if total > MAX_ZIP_ENTRY_COUNT {
+        return Err(ExtractError::Failed(format!(
+            "Archive entry count ({total}) exceeds maximum allowed ({MAX_ZIP_ENTRY_COUNT})"
+        )));
+    }
     let mut total_uncompressed: u64 = 0;
     for index in 0..total {
         if cancelled() {
