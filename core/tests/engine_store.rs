@@ -321,3 +321,168 @@ fn ios_layout_uses_empty_builtin_path() {
     t.call("bundleReset", json!({}));
     assert_eq!(t.kv("serverBasePath").unwrap(), "");
 }
+
+#[test]
+fn deleting_bundle_cannot_be_staged_activated_or_queued_and_retains_status() {
+    let t = TestEngine::new(json!({}));
+    t.host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    t.call(
+        "pluginLoad",
+        json!({
+            "config": {
+                "autoUpdate": false,
+                "statsUrl": "",
+                "httpsOnly": false,
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": t.root().join("nobackup").to_string_lossy(),
+            },
+        }),
+    );
+    t.engine.wait_for_cleanup_for_tests();
+    t.install_bundle("DEL0000001", "2.0.0", "deleting");
+
+    assert_eq!(t.call("bundleSet", json!({ "id": "DEL0000001" }))["set"], false);
+    assert_eq!(t.call("bundleCurrent", json!({}))["id"], "builtin");
+    assert_eq!(t.call("bundleGet", json!({ "id": "DEL0000001" }))["status"], "deleting");
+
+    assert_eq!(t.call("bundleSetNext", json!({ "id": "DEL0000001" }))["set"], false);
+    assert!(t.call("bundleNext", json!({})).is_null());
+    assert_eq!(t.call("bundleGet", json!({ "id": "DEL0000001" }))["status"], "deleting");
+
+    // Seed nextVersion directly to exercise stage_pending_reload_with_generation via reload().
+    t.host
+        .store
+        .lock()
+        .unwrap()
+        .insert("nextVersion".into(), "DEL0000001".into());
+    let reload_res = t.call("pluginMethod", json!({ "name": "reload", "args": {} }));
+    assert!(reload_res.get("reject").is_some(), "expected rejection: {reload_res}");
+    assert_eq!(t.call("bundleCurrent", json!({}))["id"], "builtin");
+    assert_eq!(t.call("bundleGet", json!({ "id": "DEL0000001" }))["status"], "deleting");
+}
+
+#[test]
+fn concurrent_delete_and_set_or_stage_never_leaves_current_pointing_at_deleted_bundle() {
+    use std::sync::{Arc, Barrier};
+
+    let t = TestEngine::new(json!({}));
+    t.host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    t.call(
+        "pluginLoad",
+        json!({
+            "config": {
+                "autoUpdate": false,
+                "statsUrl": "",
+                "httpsOnly": false,
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": t.root().join("nobackup").to_string_lossy(),
+            },
+        }),
+    );
+    t.engine.wait_for_cleanup_for_tests();
+
+    // Phase A: bundleSet vs bundleDelete must be mutually exclusive under storage_lock.
+    for i in 0..16 {
+        let id = format!("SETRAC{i:04}");
+        let dir = t.install_bundle(&id, &format!("2.{i}.0"), "pending");
+        let barrier = Arc::new(Barrier::new(2));
+
+        let e_set = t.engine.clone();
+        let b_set = barrier.clone();
+        let id_set = id.clone();
+        let h_set = std::thread::spawn(move || {
+            b_set.wait();
+            e_set.call("bundleSet", &json!({ "id": id_set })).unwrap()["set"]
+                .as_bool()
+                .unwrap()
+        });
+
+        let e_del = t.engine.clone();
+        let b_del = barrier;
+        let id_del = id.clone();
+        let h_del = std::thread::spawn(move || {
+            b_del.wait();
+            e_del
+                .call(
+                    "bundleDelete",
+                    &json!({ "id": id_del, "removeInfo": true, "cancelActiveDownload": true }),
+                )
+                .unwrap()["deleted"]
+                .as_bool()
+                .unwrap()
+        });
+
+        let set_ok = h_set.join().unwrap();
+        let del_ok = h_del.join().unwrap();
+        assert_ne!(set_ok, del_ok, "iter {i}: set_ok={set_ok}, del_ok={del_ok}");
+
+        let cur = t.call("bundleCurrent", json!({}))["id"].as_str().unwrap().to_string();
+        if cur == id {
+            assert!(set_ok && !del_ok, "iter {i}: set_ok={set_ok}, del_ok={del_ok}");
+            assert!(dir.join("index.html").exists(), "iter {i}: active dir deleted");
+            t.call("bundleReset", json!({}));
+        } else {
+            assert_eq!(cur, "builtin", "iter {i}");
+            assert!(!set_ok && del_ok, "iter {i}: set_ok={set_ok}, del_ok={del_ok}");
+            assert!(!dir.exists(), "iter {i}: deleted dir still exists");
+        }
+    }
+
+    // Phase B: reload (stage_pending_reload) vs clearing next + bundleDelete.
+    for i in 0..16 {
+        let id = format!("STGRAC{i:04}");
+        let dir = t.install_bundle(&id, &format!("3.{i}.0"), "pending");
+        assert_eq!(t.call("bundleSetNext", json!({ "id": id }))["set"], true);
+        let barrier = Arc::new(Barrier::new(2));
+
+        let e_rel = t.engine.clone();
+        let b_rel = barrier.clone();
+        let h_rel = std::thread::spawn(move || {
+            b_rel.wait();
+            let _ = e_rel.call("pluginMethod", &json!({ "name": "reload", "args": {} }));
+        });
+
+        let e_del = t.engine.clone();
+        let b_del = barrier;
+        let id_del = id.clone();
+        let h_del = std::thread::spawn(move || {
+            b_del.wait();
+            let _ = e_del.call("bundleSetNext", &json!({ "id": serde_json::Value::Null }));
+            e_del
+                .call(
+                    "bundleDelete",
+                    &json!({ "id": id_del, "removeInfo": true, "cancelActiveDownload": true }),
+                )
+                .unwrap()["deleted"]
+                .as_bool()
+                .unwrap()
+        });
+
+        h_rel.join().unwrap();
+        let del_ok = h_del.join().unwrap();
+        let cur = t.call("bundleCurrent", json!({}))["id"].as_str().unwrap().to_string();
+        if cur == id {
+            assert!(!del_ok, "iter {i}: active staged bundle must not be deleted");
+            assert!(dir.join("index.html").exists(), "iter {i}: active dir deleted");
+            t.call("bundleReset", json!({}));
+        } else {
+            assert_eq!(cur, "builtin", "iter {i}");
+            if del_ok {
+                assert!(!dir.exists(), "iter {i}: deleted dir still exists");
+            } else {
+                assert!(dir.join("index.html").exists(), "iter {i}: surviving dir intact");
+                t.call("bundleSetNext", json!({ "id": serde_json::Value::Null }));
+                t.call(
+                    "bundleDelete",
+                    json!({ "id": id, "removeInfo": true, "cancelActiveDownload": true }),
+                );
+            }
+        }
+    }
+}

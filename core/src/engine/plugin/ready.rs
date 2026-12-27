@@ -814,18 +814,13 @@ impl Engine {
             let Some(engine) = Engine::sleep_unless_dropped(&weak, Duration::from_millis(timeout)) else {
                 return;
             };
-            let matched = {
+            {
                 let mut state = engine.plugin_state();
-                if engine.plugin.splash_timer.load(std::sync::atomic::Ordering::SeqCst) == generation {
-                    state.splash_timer_active = false;
-                    state.auto_splashscreen_timed_out = true;
-                    true
-                } else {
-                    false
+                if engine.plugin.splash_timer.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                    return;
                 }
-            };
-            if !matched {
-                return;
+                state.splash_timer_active = false;
+                state.auto_splashscreen_timed_out = true;
             }
             engine
                 .host
@@ -843,8 +838,8 @@ impl Engine {
     pub(crate) fn show_splashscreen(&self) {
         {
             let mut state = self.plugin_state();
-            state.auto_splashscreen_timed_out = false;
             state.background_splash_shown = false;
+            state.auto_splashscreen_timed_out = false;
             state.splash_timer_active = false;
             self.plugin
                 .splash_timer

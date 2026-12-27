@@ -20,6 +20,15 @@ pub const TEMP_UNZIP_PREFIX: &str = "capgo_unzip_";
 const DELETE_PACE: Duration = Duration::from_millis(75);
 const ID_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
+pub(crate) enum SetNextLocked {
+    Rejected,
+    AlreadyCurrent,
+    Updated {
+        bundle: BundleInfo,
+        current_version: String,
+    },
+}
+
 /// Snapshot of the pointers a reset rewrites, restorable if the reload fails.
 #[derive(Debug, Clone)]
 pub struct ResetState {
@@ -344,28 +353,50 @@ impl Engine {
         true
     }
 
+    pub(crate) fn set_next_bundle_locked(&self, next: &str) -> SetNextLocked {
+        let key = self.config().keys.next.clone();
+        let bundle = self.get_bundle_info(Some(next));
+        if !bundle.is_builtin() && (bundle.is_deleting() || bundle.is_deleted() || !self.bundle_exists(next)) {
+            return SetNextLocked::Rejected;
+        }
+        if next == self.current_bundle_id() && bundle.status() == BundleStatus::Success {
+            self.host.info(format!(
+                "Bundle {next} is already the current successful bundle. Skip next()."
+            ));
+            return SetNextLocked::AlreadyCurrent;
+        }
+        self.kv_put(&key, Some(next));
+        self.set_bundle_status(next, BundleStatus::Pending);
+        let current_version = self.current_bundle().version_name().to_string();
+        SetNextLocked::Updated {
+            bundle,
+            current_version,
+        }
+    }
+
     pub fn set_next_bundle(&self, next: Option<&str>) -> bool {
         let key = self.config().keys.next.clone();
         let Some(next) = next else {
             self.kv_put(&key, None);
             return true;
         };
-        let bundle = self.get_bundle_info(Some(next));
-        if !bundle.is_builtin() && !self.bundle_exists(next) {
-            return false;
+        let outcome = {
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            self.set_next_bundle_locked(next)
+        };
+        match outcome {
+            SetNextLocked::Rejected => false,
+            SetNextLocked::AlreadyCurrent => true,
+            SetNextLocked::Updated {
+                bundle,
+                current_version,
+            } => {
+                self.send_stats("set_next", Some(bundle.version_name()), Some(&current_version), None);
+                self.host.emit("setNext", &json!({ "bundle": bundle.to_js() }));
+                true
+            }
         }
-        if next == self.current_bundle_id() && bundle.status() == BundleStatus::Success {
-            self.host.info(format!(
-                "Bundle {next} is already the current successful bundle. Skip next()."
-            ));
-            return true;
-        }
-        self.kv_put(&key, Some(next));
-        self.set_bundle_status(next, BundleStatus::Pending);
-        let current = self.current_bundle().version_name().to_string();
-        self.send_stats("set_next", Some(bundle.version_name()), Some(&current), None);
-        self.host.emit("setNext", &json!({ "bundle": bundle.to_js() }));
-        true
     }
 
     // ---- delete ------------------------------------------------------------------------
@@ -413,6 +444,11 @@ impl Engine {
     /// Deletes a bundle folder. Marks the record DELETING first so a kill mid-delete
     /// resumes on next launch; only drops the record once the folder is gone.
     pub fn delete_bundle(&self, id: &str, remove_info: bool, cancel_active_download: bool) -> bool {
+        let protected = |bundle: Option<BundleInfo>| {
+            bundle.is_some_and(|bundle| {
+                !bundle.is_deleted() && !bundle.is_error() && !bundle.is_deleting() && bundle.id() == id
+            })
+        };
         let (dir, deleted) = {
             let storage_lock = self.storage_lock();
             let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -430,11 +466,6 @@ impl Engine {
                 self.host.debug(format!("Bundle ID: {id}"));
                 return false;
             }
-            let protected = |bundle: Option<BundleInfo>| {
-                bundle.is_some_and(|bundle| {
-                    !bundle.is_deleted() && !bundle.is_error() && !bundle.is_deleting() && bundle.id() == id
-                })
-            };
             if protected(self.preview_fallback_bundle()) {
                 self.host.error("Cannot delete the preview fallback bundle");
                 self.host.debug(format!("Bundle ID: {id}"));
@@ -463,32 +494,43 @@ impl Engine {
             self.host.error("Failed to cancel active download before delete");
             return false;
         }
-        let storage_lock = self.storage_lock();
-        let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        if dir.exists() {
-            if let Err(error) = remove_path(&dir) {
-                self.host.error("Failed to delete bundle folder, will retry later");
-                self.host.debug(format!("Bundle ID: {id}, Error: {error}"));
+        {
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            if self.current_bundle_id() == id
+                || protected(self.preview_fallback_bundle())
+                || protected(self.next_bundle())
+            {
+                self.host
+                    .error("Bundle became protected before delete completed, aborting delete");
+                self.host.debug(format!("Bundle ID: {id}"));
                 return false;
             }
-        }
-        if dir.exists() {
-            self.host
-                .error("Bundle folder still present after delete, will retry later");
-            return false;
-        }
-        let finalized = if remove_info {
-            self.save_bundle_info(id, None)
-        } else {
-            self.save_bundle_info(id, Some(&deleted.with_status(BundleStatus::Deleted)))
-        };
-        if !finalized {
-            self.host
-                .error("Failed to finalize delete registry update, will retry later");
-            return false;
+            if dir.exists() {
+                if let Err(error) = remove_path(&dir) {
+                    self.host.error("Failed to delete bundle folder, will retry later");
+                    self.host.debug(format!("Bundle ID: {id}, Error: {error}"));
+                    return false;
+                }
+            }
+            if dir.exists() {
+                self.host
+                    .error("Bundle folder still present after delete, will retry later");
+                return false;
+            }
+            let finalized = if remove_info {
+                self.save_bundle_info(id, None)
+            } else {
+                self.save_bundle_info(id, Some(&deleted.with_status(BundleStatus::Deleted)))
+            };
+            if !finalized {
+                self.host
+                    .error("Failed to finalize delete registry update, will retry later");
+                return false;
+            }
+            self.dequeue_pending_delete(id);
         }
         self.send_stats("delete", Some(deleted.version_name()), None, None);
-        self.dequeue_pending_delete(id);
         self.host.info("Bundle deleted and confirmed gone");
         self.host.debug(format!("Bundle ID: {id}"));
         true
@@ -538,23 +580,62 @@ impl Engine {
             }
         };
         self.host.info(format!("Setting next active bundle: {id}"));
-        if self.bundle_exists(id) {
-            if self.require_version_not_below_builtin(bundle.version_name()).is_err() {
-                return None;
-            }
-            let previous = self.current_bundle().version_name().to_string();
-            let generation = self.set_current_bundle_path(&dir.to_string_lossy());
-            self.set_bundle_status(id, BundleStatus::Pending);
-            // PR #948: clear `next` once this bundle is activated by set().
-            if self.next_bundle().is_some_and(|next| next.id() == id) {
-                self.set_next_bundle(None);
-            }
-            self.send_stats("set", Some(bundle.version_name()), Some(&previous), None);
-            return Some(generation);
+        enum SetOutcome {
+            Activated {
+                generation: u64,
+                version: String,
+                previous: String,
+            },
+            BelowFloor,
+            Failed {
+                version: String,
+            },
         }
-        self.set_bundle_status(id, BundleStatus::Error);
-        self.send_stats("set_fail", Some(bundle.version_name()), None, None);
-        None
+        let outcome = {
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let live = self.get_bundle_info(Some(id));
+            if !live.is_deleting() && !live.is_deleted() && self.bundle_exists(id) {
+                if self.require_version_not_below_builtin(live.version_name()).is_err() {
+                    SetOutcome::BelowFloor
+                } else {
+                    let previous = self.current_bundle().version_name().to_string();
+                    let generation = self.set_current_bundle_path(&dir.to_string_lossy());
+                    self.set_bundle_status(id, BundleStatus::Pending);
+                    // PR #948: clear `next` once this bundle is activated by set().
+                    if self.next_bundle().is_some_and(|next| next.id() == id) {
+                        self.kv_put(&self.config().keys.next, None);
+                    }
+                    SetOutcome::Activated {
+                        generation,
+                        version: live.version_name().to_string(),
+                        previous,
+                    }
+                }
+            } else {
+                if !live.is_deleting() && !live.is_deleted() {
+                    self.set_bundle_status(id, BundleStatus::Error);
+                }
+                SetOutcome::Failed {
+                    version: live.version_name().to_string(),
+                }
+            }
+        };
+        match outcome {
+            SetOutcome::Activated {
+                generation,
+                version,
+                previous,
+            } => {
+                self.send_stats("set", Some(&version), Some(&previous), None);
+                Some(generation)
+            }
+            SetOutcome::BelowFloor => None,
+            SetOutcome::Failed { version } => {
+                self.send_stats("set_fail", Some(&version), None, None);
+                None
+            }
+        }
     }
 
     pub fn can_set(&self, bundle: &BundleInfo) -> bool {
@@ -566,16 +647,20 @@ impl Engine {
     }
 
     pub(crate) fn stage_pending_reload_with_generation(&self, bundle: &BundleInfo) -> Option<u64> {
-        if bundle.is_builtin() || !self.bundle_exists(bundle.id()) {
+        if bundle.is_builtin() {
+            return None;
+        }
+        let dir = self.bundle_directory(bundle.id()).ok()?;
+        let storage_lock = self.storage_lock();
+        let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        let live = self.get_bundle_info(Some(bundle.id()));
+        if live.is_deleting() || live.is_deleted() || !self.bundle_exists(bundle.id()) {
             return None;
         }
         if self.require_version_not_below_builtin(bundle.version_name()).is_err() {
             return None;
         }
-        match self.bundle_directory(bundle.id()) {
-            Ok(dir) => Some(self.set_current_bundle_path(&dir.to_string_lossy())),
-            Err(_) => None,
-        }
+        Some(self.set_current_bundle_path(&dir.to_string_lossy()))
     }
 
     pub fn stage_preview_fallback_reload(&self, bundle: &BundleInfo) -> bool {
