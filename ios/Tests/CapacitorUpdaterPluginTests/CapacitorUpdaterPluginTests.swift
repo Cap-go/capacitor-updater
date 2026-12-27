@@ -199,7 +199,19 @@ class CapacitorUpdaterTests: XCTestCase {
 
     func testEngineMethodsCoverEveryRegisteredMethod() throws {
         let engine = try XCTUnwrap(implementation.engine())
-        let engineMethods = Set(try XCTUnwrap(engine.callValue("pluginMethods") as? [String]))
+        var engineMethods = Set(try XCTUnwrap(engine.callValue("pluginMethods") as? [String]))
+        #if !CAPGO_UPDATER_ALLOW_MODIFY_URL
+        engineMethods.subtract(["setUpdateUrl", "setStatsUrl", "setChannelUrl"])
+        #endif
+        #if !CAPGO_UPDATER_ALLOW_MODIFY_APP_ID
+        engineMethods.remove("setAppId")
+        #endif
+        #if !CAPGO_UPDATER_PREVIEW
+        engineMethods.subtract(["startPreviewSession", "listPreviews", "setPreview", "deletePreview", "checkPreviewUpdate", "updatePreview"])
+        #endif
+        #if !CAPGO_UPDATER_SHAKE_MENU
+        engineMethods.subtract(["setShakeMenu", "setShakeChannelSelector"])
+        #endif
         let native: Set<String> = [
             "getAppUpdateInfo", "openAppStore", "performImmediateUpdate", "startFlexibleUpdate", "completeFlexibleUpdate"
         ]
@@ -208,6 +220,15 @@ class CapacitorUpdaterTests: XCTestCase {
         for name in engineMethods {
             XCTAssertTrue(plugin.responds(to: Selector("\(name):")), "\(name) is not exposed to Capacitor")
         }
+    }
+
+    func testUpdaterEventWrapsPayloadAndPreservesRetention() {
+        let wrapped = CapacitorUpdaterPlugin.updaterEventPayload(eventName: "appReady", data: ["status": "ok"])
+        XCTAssertEqual(wrapped["type"] as? String, "appReady")
+        XCTAssertEqual((wrapped["data"] as? [String: Any])?["status"] as? String, "ok")
+        let empty = CapacitorUpdaterPlugin.updaterEventPayload(eventName: "appReloaded", data: nil)
+        XCTAssertEqual(empty["type"] as? String, "appReloaded")
+        XCTAssertNotNil(empty["data"] as? [String: Any])
     }
 
     func testShakeMenuSettersReachTheHostHook() throws {

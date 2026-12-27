@@ -470,9 +470,15 @@ impl Engine {
         let bundle = self.get_bundle_info(Some(id));
         self.host
             .emit("download", &json!({ "percent": percent, "bundle": bundle.to_js() }));
+        let attempt_meta = crate::engine::download::attempt_id_meta(id);
         if percent >= 100 {
             self.emit_bundle_event("downloadComplete", &bundle);
-            self.send_stats("download_complete", Some(bundle.version_name()), None, None);
+            self.send_stats(
+                "download_complete",
+                Some(bundle.version_name()),
+                None,
+                Some(&attempt_meta),
+            );
             self.plugin_state().last_notified_stat_percent.remove(id);
             return;
         }
@@ -492,7 +498,12 @@ impl Engine {
             }
         };
         if should_send {
-            self.send_stats(&format!("download_{bucket}"), Some(bundle.version_name()), None, None);
+            self.send_stats(
+                &format!("download_{bucket}"),
+                Some(bundle.version_name()),
+                None,
+                Some(&attempt_meta),
+            );
         }
     }
 

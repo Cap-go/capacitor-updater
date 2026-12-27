@@ -136,11 +136,11 @@ impl Plugin {
             .entry("channelUrl")
             .or_insert(json!(format!("{}/channel_self", backend.server.url)));
         object.entry("appReadyTimeout").or_insert(json!(1000));
+        object.entry("httpsOnly").or_insert(json!(false));
         let mut native_info = json!({
             "versionName": "1.0.0",
             "versionCode": "10",
             "noBackupDir": t.root().join("nobackup").to_string_lossy(),
-            // Tests use short readiness windows; the 30 s pending-bundle minimum has its own test.
             "pendingBundleMinAppReadyTimeoutMs": 0,
         });
         for (key, value) in native.as_object().unwrap() {
@@ -354,7 +354,8 @@ fn download_operation_waits_for_the_launch_cleanup() {
         .lock()
         .unwrap()
         .insert("LatestNativeBuildVersion".into(), "9".into());
-    let config = json!({ "autoUpdate": false, "updateUrl": format!("{}/updates", backend.server.url) });
+    let config =
+        json!({ "autoUpdate": false, "httpsOnly": false, "updateUrl": format!("{}/updates", backend.server.url) });
     let native = json!({ "versionName": "1.0.0", "versionCode": "10", "noBackupDir": t.root().join("nobackup").to_string_lossy() });
     t.call("pluginLoad", json!({ "config": config, "native": native }));
     t.call(
@@ -521,6 +522,7 @@ impl Plugin {
                         "updateUrl": format!("{url}/updates"),
                         "statsUrl": format!("{url}/stats"),
                         "channelUrl": format!("{url}/channel_self"),
+                        "httpsOnly": false,
                         "appReadyTimeout": 1000,
                     },
                     "native": { "versionName": "1.0.0", "versionCode": "10", "noBackupDir": root.join("nobackup").to_string_lossy() },
@@ -835,7 +837,7 @@ fn breaking_flag_with_a_failed_check_emits_both_events() {
     p.foreground();
     p.wait_for_event("appReady", 1);
     assert_eq!(p.events("breakingAvailable")[0]["version"], "3.0.0");
-    assert_eq!(p.events("majorAvailable")[0]["version"], "3.0.0");
+    assert!(p.events("majorAvailable").is_empty());
     assert_eq!(p.events("downloadFailed").len(), 1);
 }
 
@@ -847,7 +849,7 @@ fn breaking_update_emits_both_events() {
     p.foreground();
     p.wait_for_event("appReady", 1);
     assert_eq!(p.events("breakingAvailable")[0]["version"], "3.0.0");
-    assert_eq!(p.events("majorAvailable")[0]["version"], "3.0.0");
+    assert!(p.events("majorAvailable").is_empty());
     assert!(p.events("downloadFailed").is_empty());
 }
 
@@ -1106,10 +1108,9 @@ fn app_launch_timeout_is_sent_once_per_launch_and_never_after_ready() {
     assert!(stat_events(&p, "app_launch_ready").is_empty());
 }
 
-/// An unconfirmed bundle gets at least 30 s on both platforms (no host override), even with a
-/// short appReadyTimeout: a slow first load is not rolled back.
+/// PR #1019: pending bundles honor appReadyTimeout directly without a 30 s floor.
 #[test]
-fn pending_bundle_gets_the_shared_minimum_before_rollback() {
+fn pending_bundle_honors_app_ready_timeout_by_default() {
     let p = Plugin::load_with(
         json!({ "autoUpdate": false, "appReadyTimeout": 1000 }),
         json!({ "pendingBundleMinAppReadyTimeoutMs": null }),
@@ -1117,20 +1118,18 @@ fn pending_bundle_gets_the_shared_minimum_before_rollback() {
     let id = "abcdefghij";
     p.t.install_bundle(id, "2.0.0", "pending");
     p.resolve("set", json!({ "id": id }));
-    wait_until("the 30 s readiness check", || {
+    wait_until("the 1 s readiness check", || {
         p.t.host
             .logs
             .lock()
             .unwrap()
             .iter()
-            .any(|(_, message)| message == "Wait for 30000 ms, then check for notifyAppReady")
+            .any(|(_, message)| message == "Wait for 1000 ms, then check for notifyAppReady")
     });
-    std::thread::sleep(Duration::from_millis(1200));
-    assert!(p.events("updateFailed").is_empty(), "still inside the 30 s window");
-    assert_eq!(p.current()["id"], id);
-    let generation = p.t.host.hooks_named("applyBundle").last().unwrap()["readyGeneration"].clone();
-    p.resolve("notifyAppReady", json!({ "loadGeneration": generation }));
-    assert_eq!(p.current()["status"], "success");
+    wait_until("rollback after appReadyTimeout", || {
+        !p.events("updateFailed").is_empty()
+    });
+    assert_eq!(p.current()["id"], "builtin");
 }
 
 /// notifyAppReady arriving while the rollback check runs (after it saw the bundle
@@ -1610,7 +1609,7 @@ fn native_version_change_is_reported_until_acknowledged() {
     let p = Plugin::load(json!({ "autoUpdate": false }));
     let native = json!({ "versionName": "1.0.0", "versionCode": "11", "noBackupDir": p.t.root().join("nobackup").to_string_lossy() });
     p.t.call("configure", json!({ "versionCode": "11" }));
-    p.t.call("pluginLoad", json!({ "config": { "autoUpdate": false, "statsUrl": format!("{}/stats", p.backend.server.url) }, "native": native }));
+    p.t.call("pluginLoad", json!({ "config": { "autoUpdate": false, "httpsOnly": false, "statsUrl": format!("{}/stats", p.backend.server.url) }, "native": native }));
     let actions = p.stats_actions();
     assert!(
         actions.contains(&"native_app_version_changed".to_string()),
@@ -1771,7 +1770,7 @@ fn get_latest_method_rejections_and_breaking_events() {
     *p.backend.latest.lock().unwrap() = json!({ "message": "store_update_required", "version": "3.0.0" });
     assert_eq!(p.reject("getLatest", json!({}))["message"], "store_update_required");
     assert_eq!(p.events("breakingAvailable")[0]["version"], "3.0.0");
-    assert_eq!(p.events("majorAvailable")[0]["version"], "3.0.0");
+    assert!(p.events("majorAvailable").is_empty());
     *p.backend.latest.lock().unwrap() = json!({ "error": "no_new_version_available", "kind": "up_to_date" });
     let up_to_date = p.resolve("getLatest", json!({}));
     assert_eq!(up_to_date["kind"], "up_to_date");
@@ -1792,7 +1791,7 @@ fn get_latest_method_rejections_and_breaking_events() {
     assert_eq!(blocked["comment"], "note");
     assert_eq!(blocked["data"]["k"], "v");
     assert_eq!(p.events("breakingAvailable")[1]["version"], "1.0.0");
-    assert_eq!(p.events("majorAvailable")[1]["version"], "1.0.0");
+    assert!(p.events("majorAvailable").is_empty());
     *p.backend.latest.lock().unwrap() = json!({ "error": "boom", "breaking": true, "version": "4.0.0" });
     assert_eq!(p.reject("getLatest", json!({}))["message"], "boom");
     assert_eq!(p.events("breakingAvailable")[2]["version"], "4.0.0");
@@ -1852,7 +1851,8 @@ fn os_update_and_app_exits_are_reported_once() {
             { "reason": 6, "timestamp": 1000 }
         ],
     });
-    let config = json!({ "autoUpdate": false, "statsUrl": format!("{}/stats", p.backend.server.url) });
+    let config =
+        json!({ "autoUpdate": false, "httpsOnly": false, "statsUrl": format!("{}/stats", p.backend.server.url) });
     p.t.call("pluginLoad", json!({ "config": config, "native": native }));
     // The OS snapshot is persisted once the server acknowledged the event.
     p.stats_actions();

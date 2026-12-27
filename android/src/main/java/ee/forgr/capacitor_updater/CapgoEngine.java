@@ -12,7 +12,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Java handle on a Rust updater engine ({@code core/src/engine}). Thread-safe. */
-final class CapgoEngine {
+final class CapgoEngine implements AutoCloseable {
 
     // Native calls hold the read lock; close() takes the write lock, so the Rust engine is
     // never freed while a call still uses it.
@@ -91,7 +91,8 @@ final class CapgoEngine {
     }
 
     /** Frees the Rust engine once no call is running. Later calls fail with a {@link CapgoCore.Failure}. */
-    void close() {
+    @Override
+    public void close() {
         this.lock.writeLock().lock();
         try {
             if (this.handle != 0) {

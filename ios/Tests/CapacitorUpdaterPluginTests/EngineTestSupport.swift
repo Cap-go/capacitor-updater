@@ -3,9 +3,12 @@ import Foundation
 
 /// Manifest entry as sent to the engine (`file_name`, `file_hash`, `download_url`).
 struct ManifestEntry {
+    // Wire-format keys sent to the Rust engine.
+    // swiftlint:disable identifier_name
     let file_name: String?
     let file_hash: String?
     let download_url: String?
+    // swiftlint:enable identifier_name
 
     var dict: [String: Any] {
         var dict: [String: Any] = [:]

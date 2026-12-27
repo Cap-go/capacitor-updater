@@ -127,7 +127,7 @@ jobs:
               '',
               `Requested by @${actor}.`,
               '',
-              `This run will publish the PR head to the \`beta\` npm tag.`,
+              `This run will publish the PR head to the \`pr\` npm tag.`,
               '',
               `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
             ].join('\n');
@@ -313,7 +313,7 @@ jobs:
       - name: Setup Node.js for npm publish
         uses: actions/setup-node@v7
         with:
-          node-version: 24.x
+          node-version: 26.x
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install npm CLI for staged publishing
@@ -324,7 +324,7 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           npm --version
-          npm stage publish --tag beta --provenance --access public --ignore-scripts
+          npm stage publish --tag pr --provenance --access public --ignore-scripts
 
 
       - name: Request stage approval
@@ -361,7 +361,7 @@ jobs:
               '',
               'Latest beta:',
               '```sh',
-              `bun add ${packageName}@beta`,
+              `bun add ${packageName}@pr`,
               `bun add ${packageName}@${version}`,
               '```',
               '',

@@ -166,7 +166,7 @@ public class EngineHostTest {
 
     @Test
     public void updateCycleEmitsEventsFromEngineThreads() throws Exception {
-        this.load(CapgoCore.input("updateUrl", "http://127.0.0.1:1/updates", "statsUrl", "", "appReadyTimeout", 1000));
+        this.load(CapgoCore.input("updateUrl", "http://127.0.0.1:1/updates", "statsUrl", "", "httpsOnly", false, "appReadyTimeout", 1000));
         method("notifyAppReady", new JSONObject());
         this.engine.call("appForeground", null);
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);

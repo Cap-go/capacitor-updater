@@ -72,6 +72,8 @@ captures
 .externalNativeBuild
 node_modules/
 package-lock.json
+native-contract-tests/cli-fresh/
+__pycache__/
 
 # Rust updater core build outputs (scripts/build-core.sh)
 core/target

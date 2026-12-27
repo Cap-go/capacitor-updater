@@ -79,7 +79,9 @@ impl TlsServer {
 }
 
 fn http(host: Arc<dyn Host>) -> Http {
-    Http::new(host, "CapacitorUpdater/test".into(), Duration::from_secs(5))
+    let http = Http::new(host, "CapacitorUpdater/test".into(), Duration::from_secs(5));
+    http.set_https_only(false);
+    http
 }
 
 fn memory_host(verdict: Option<Result<(), String>>) -> Arc<MemoryHost> {
@@ -194,6 +196,7 @@ fn c_host(state: &CallbackState, with_verifier: bool) -> Arc<dyn Host> {
         hook: None,
         release: None,
         verify_server_certificate: if with_verifier { Some(verify) } else { None },
+        http_request: None,
     })
 }
 

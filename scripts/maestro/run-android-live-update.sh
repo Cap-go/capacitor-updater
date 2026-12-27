@@ -3,6 +3,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/maestro/disable-device-animations.sh
+source "$ROOT_DIR/scripts/maestro/disable-device-animations.sh"
+MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
 ARTIFACT_DIR="$ROOT_DIR/.maestro-artifacts"
 HOST_SERVER_PORT="${CAPGO_MAESTRO_PORT:-3192}"
 HOST_SERVER_URL="${CAPGO_MAESTRO_HOST_BASE_URL:-http://127.0.0.1:${HOST_SERVER_PORT}}"
@@ -11,6 +14,7 @@ APP_ID="app.capgo.updater"
 APP_ACTIVITY="${CAPGO_MAESTRO_ANDROID_ACTIVITY:-app.capgo.updater/.MainActivity}"
 APP_READY_TITLE="@capgo/capacitor-updater"
 APP_READY_ACTION="Run notifyAppReady"
+BUILTIN_BUNDLE_SOURCE_LABEL="Current bundle source: builtin"
 APK_PATH="$ROOT_DIR/example-app/android/app/build/outputs/apk/debug/app-debug.apk"
 SCENARIO_SELECTION="${1:-all}"
 ACTIVE_SCENARIO_ID=""
@@ -20,7 +24,7 @@ SKIP_BUNDLE_BUILD="${CAPGO_MAESTRO_SKIP_BUNDLE_BUILD:-0}"
 FLOW_RETRY_PATTERN="TcpForwarder.waitFor|allocateForwarder|TimeoutException|Android driver did not start up in time|UNAVAILABLE: io exception|UNAVAILABLE: Network closed|DEADLINE_EXCEEDED|waiting_for_connection|device offline|device .* not found|host:transport:emulator|Connection refused|Broken pipe|Failure calling service package|Can.t find service: package|Can.t find service: settings|Cannot access system provider: 'settings'|No service published for: input|UiAutomation not connected|INTERNAL: UiAutomation|No visible element found: id: quick-action|Could not find a visible element matching selector: id: quick-action"
 MAESTRO_CLI_NO_ANALYTICS="${MAESTRO_CLI_NO_ANALYTICS:-1}"
 MAESTRO_DRIVER_STARTUP_TIMEOUT_VALUE="${MAESTRO_DRIVER_STARTUP_TIMEOUT:-300000}"
-MAESTRO_FLOW_TIMEOUT_SECONDS="${MAESTRO_FLOW_TIMEOUT_SECONDS:-900}"
+MAESTRO_FLOW_TIMEOUT_SECONDS="${MAESTRO_FLOW_TIMEOUT_SECONDS:-600}"
 MAESTRO_FLOW_RETRIES="${CAPGO_MAESTRO_FLOW_RETRIES:-3}"
 MAESTRO_JAVA_TOOL_OPTIONS="${CAPGO_MAESTRO_JAVA_TOOL_OPTIONS:--Djava.net.preferIPv4Stack=true}"
 APP_BACKGROUND_SETTLE_SECONDS="${CAPGO_MAESTRO_BACKGROUND_SETTLE_SECONDS:-3}"
@@ -33,12 +37,26 @@ DIRECT_UPDATE_BACKGROUND_SETTLE_SECONDS="${CAPGO_MAESTRO_DIRECT_UPDATE_BACKGROUN
 ADB_COMMAND_TIMEOUT_SECONDS="${CAPGO_MAESTRO_ADB_COMMAND_TIMEOUT_SECONDS:-20}"
 ADB_INSTALL_TIMEOUT_SECONDS="${CAPGO_MAESTRO_ADB_INSTALL_TIMEOUT_SECONDS:-180}"
 TIMEOUT_CMD="$(command -v gtimeout || command -v timeout || true)"
-SCENARIO_SEQUENCE=(deferred always legacy-true at-install on-launch manual-zip manual-zip-config-guards manual-manifest)
+# Every run_adb_command timeout goes through remaining_operation_seconds, which clamps with Bash integer
+# arithmetic, so a fractional value would bypass the deadline.
+for adb_timeout_var in ADB_COMMAND_TIMEOUT_SECONDS ADB_INSTALL_TIMEOUT_SECONDS APP_START_TIMEOUT_SECONDS; do
+  if [[ ! "${!adb_timeout_var}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "CAPGO_MAESTRO_${adb_timeout_var} must be a positive whole number of seconds, got '${!adb_timeout_var}'." >&2
+    exit 1
+  fi
+done
+SCENARIO_SEQUENCE=(deferred always at-install on-launch manual-zip manual-zip-config-guards manual-manifest)
 EDGE_CASE_RETRIES="${CAPGO_MAESTRO_EDGE_CASE_RETRIES:-2}"
 EDGE_CASE_UI_TIMEOUT_SECONDS="${CAPGO_MAESTRO_EDGE_CASE_UI_TIMEOUT_SECONDS:-150}"
 
 # shellcheck source=scripts/maestro/edge-cases.sh
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
+# shellcheck source=scripts/maestro/android-app-liveness.sh
+source "$ROOT_DIR/scripts/maestro/android-app-liveness.sh"
+# shellcheck source=scripts/maestro/android-scroll-gesture.sh
+source "$ROOT_DIR/scripts/maestro/android-scroll-gesture.sh"
+# Set to 1 by waits that expect the app in the foreground the whole time: they return 3 when the process died.
+UI_WAIT_RETURN_ON_APP_EXIT=0
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
 
 if [[ -n "${JAVA_TOOL_OPTIONS:-}" ]]; then
@@ -48,6 +66,7 @@ else
 fi
 
 cleanup() {
+  restore_android_animation_settings
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
   fi
@@ -55,10 +74,61 @@ cleanup() {
   return 0
 }
 
+write_maestro_success_marker() {
+  if [[ -n "${CAPGO_MAESTRO_SUCCESS_MARKER:-}" ]]; then
+    mkdir -p "$(dirname "${CAPGO_MAESTRO_SUCCESS_MARKER}")"
+    : > "${CAPGO_MAESTRO_SUCCESS_MARKER}"
+  fi
+  return 0
+}
+
+# Descendants inherit android_recovery_deadline through Bash function scope, including command substitutions.
+# Zero means the caller is using its ordinary per-operation limits rather than a shared recovery deadline.
+# SECONDS counts whole seconds, so up to one more second may already have passed: allow one second less than the
+# counter shows, so a command can never end after the deadline.
+remaining_operation_seconds() {
+  local requested="$1"
+  if ((${android_recovery_deadline:-0} > 0)); then
+    local remaining=$((android_recovery_deadline - SECONDS - 1))
+    if ((remaining <= 0)); then return 1; fi
+    if ((requested > remaining)); then requested="$remaining"; fi
+  fi
+  echo "$requested"
+}
+
+# Preserve the caller's absolute boundary when starting a nested observation window.
+operation_deadline() {
+  local deadline=$((SECONDS + $1))
+  local inherited_deadline="${android_recovery_deadline:-0}"
+  if ((inherited_deadline > 0 && inherited_deadline < deadline)); then
+    deadline="$inherited_deadline"
+  fi
+  echo "$deadline"
+}
+
+# Bound both the command and every lifecycle sleep by the same inherited deadline.
 run_with_timeout() {
-  local timeout_seconds="$1"
+  local timeout_seconds
+  timeout_seconds="$(remaining_operation_seconds "$1")" || return 124
   shift
+  if ((timeout_seconds <= 0)); then return 124; fi
+  if ((${android_recovery_deadline:-0} > 0)); then
+    # A child ignoring TERM must not keep the recovery running past its deadline.
+    "$TIMEOUT_CMD" --foreground --signal=KILL "${timeout_seconds}s" "$@"
+    return $?
+  fi
   "$TIMEOUT_CMD" --foreground "${timeout_seconds}s" "$@"
+}
+
+# Sleep within the inherited recovery deadline, including fractional settle durations.
+sleep_with_deadline() {
+  local requested_sleep_seconds="$1"
+  if ((${android_recovery_deadline:-0} > 0)); then
+    run_with_timeout 600 sleep "$requested_sleep_seconds" || return 1
+  else
+    sleep "$requested_sleep_seconds" || return 1
+  fi
+  remaining_operation_seconds 0 >/dev/null
 }
 
 run_adb_command() {
@@ -112,6 +182,7 @@ reset_adb_forwarding() {
   return 0
 }
 
+# Restore server routing without restarting any caller-supplied recovery budget.
 configure_server_routing() {
   local attempt=1
   local max_attempts=3
@@ -125,6 +196,7 @@ configure_server_routing() {
   esac
 
   while [[ $attempt -le $max_attempts ]]; do
+    remaining_operation_seconds 0 >/dev/null || return 1
     if run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" reverse "tcp:${HOST_SERVER_PORT}" "tcp:${HOST_SERVER_PORT}" >/dev/null 2>&1; then
       return 0
     fi
@@ -132,7 +204,7 @@ configure_server_routing() {
     if [[ $attempt -lt $max_attempts ]]; then
       echo "adb reverse tcp:${HOST_SERVER_PORT} failed (attempt ${attempt}/${max_attempts}); retrying." >&2
       ensure_android_device || true
-      sleep 2
+      sleep_with_deadline 2 || return 1
     fi
 
     attempt=$((attempt + 1))
@@ -152,6 +224,7 @@ dump_ui_hierarchy() {
   return 0
 }
 
+# Dismiss the Android ANR dialog within the caller's command and sleep budget.
 tap_android_anr_wait_button_if_present() {
   local hierarchy="$1"
   local wait_button_pattern='text="Wait".*bounds="\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\]"'
@@ -163,7 +236,7 @@ tap_android_anr_wait_button_if_present() {
     y=$(((BASH_REMATCH[2] + BASH_REMATCH[4]) / 2))
     echo "Detected Android ANR dialog; tapping Wait." >&2
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input tap "$x" "$y" >/dev/null 2>&1 || true
-    sleep 1
+    sleep_with_deadline 1 || return 1
     return 0
   fi
 
@@ -188,6 +261,7 @@ get_device_screen_size() {
   return 0
 }
 
+# Scroll the state panel within any active observation deadline.
 scroll_page_down() {
   local width=""
   local height=""
@@ -196,14 +270,15 @@ scroll_page_down() {
   local end_y=""
 
   read -r width height <<<"$(get_device_screen_size)"
-  x=$((width / 2))
+  x="$(android_scroll_gesture_x "$width")"
   start_y=$(((height * 4) / 5))
   end_y=$((height / 5))
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input swipe "$x" "$start_y" "$x" "$end_y" 300 >/dev/null 2>&1 || true
-  sleep 1
+  sleep_with_deadline 1 || return 1
   return 0
 }
 
+# Return to the panel top without extending the active observation deadline.
 scroll_page_to_top() {
   local width=""
   local height=""
@@ -213,74 +288,96 @@ scroll_page_to_top() {
   local attempt
 
   read -r width height <<<"$(get_device_screen_size)"
-  x=$((width / 2))
+  x="$(android_scroll_gesture_x "$width")"
   start_y=$((height / 4))
   end_y=$(((height * 4) / 5))
 
   for attempt in 1 2 3 4; do
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input swipe "$x" "$start_y" "$x" "$end_y" 250 >/dev/null 2>&1 || true
-    sleep 1
+    sleep_with_deadline 1 || return 1
   done
 
   return 0
 }
 
+# Retry launch/readiness within the inherited recovery budget, retaining ordinary limits otherwise.
 wait_for_example_app_ui() {
   local attempt=1
   local hierarchy=""
   local deadline=0
 
   while (( attempt <= APP_LAUNCH_RETRIES )); do
+    remaining_operation_seconds 0 >/dev/null || return 1
     hierarchy="$(dump_ui_hierarchy)"
+    remaining_operation_seconds 0 >/dev/null || return 1
     if [[ "$hierarchy" == *"$APP_READY_TITLE"* || "$hierarchy" == *"$APP_READY_ACTION"* ]]; then
       return 0
     fi
 
     if ! launch_android_app; then
       hierarchy="$(dump_ui_hierarchy)"
+      remaining_operation_seconds 0 >/dev/null || return 1
       if [[ "$hierarchy" == *"$APP_READY_TITLE"* || "$hierarchy" == *"$APP_READY_ACTION"* ]]; then
         return 0
       fi
 
       echo "Android app launch attempt ${attempt} failed before the UI became visible." >&2
       wait_for_package_manager || true
-      sleep 2
+      sleep_with_deadline 2 || return 1
       ((attempt += 1))
       continue
     fi
 
-    deadline=$((SECONDS + APP_UI_TIMEOUT_SECONDS))
+    local ui_wait_seconds
+    ui_wait_seconds="$(remaining_operation_seconds "$APP_UI_TIMEOUT_SECONDS")" || return 1
+    deadline=$((SECONDS + ui_wait_seconds))
 
     while (( SECONDS < deadline )); do
       hierarchy="$(dump_ui_hierarchy)"
+      remaining_operation_seconds 0 >/dev/null || return 1
       if tap_android_anr_wait_button_if_present "$hierarchy"; then
-        sleep 2
+        sleep_with_deadline 2 || return 1
         continue
       fi
       if [[ "$hierarchy" == *"$APP_READY_TITLE"* || "$hierarchy" == *"$APP_READY_ACTION"* ]]; then
         return 0
       fi
-      sleep 5
+      sleep_with_deadline 5 || return 1
     done
 
     echo "Example app UI did not appear on Android launch attempt ${attempt}; restarting the app." >&2
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
     wait_for_package_manager || true
-    sleep 2
+    sleep_with_deadline 2 || return 1
     ((attempt += 1))
   done
 
   echo "Example app UI never became visible on Android after ${APP_LAUNCH_RETRIES} attempts." >&2
   return 1
 }
+# Scan only until the deadline; a timely snapshot remains valid if processing finishes later.
+# 0, after printing the crash buffer, when a UI wait that returns on app exit finds the app gone.
+ui_wait_app_exited() {
+  local description="$1"
+
+  if [[ "${UI_WAIT_RETURN_ON_APP_EXIT:-0}" != "1" ]] || ! android_app_exited; then
+    return 1
+  fi
+  print_android_app_crash_log "$description"
+  return 0
+}
 
 wait_for_ui_state_with_timeout() {
   local description="$1"
-  local timeout_seconds="$2"
+  local scan_deadline
+  scan_deadline="$(operation_deadline "$2")"
   shift 2
   local -a fragments=("$@")
-  local deadline=$((SECONDS + timeout_seconds))
+  # The opt-in timeout dump runs under the caller's deadline, not the expired scan window.
+  local caller_deadline="${android_recovery_deadline:-0}"
+  local android_recovery_deadline="$scan_deadline"
   local hierarchy=""
+  local observed_at=0
   local fragment=""
   local found_fragments=""
   local matched=0
@@ -288,12 +385,31 @@ wait_for_ui_state_with_timeout() {
 
   echo "Waiting for UI state: ${description}"
 
-  while ((SECONDS < deadline)); do
-    scroll_page_to_top
+  if ((SECONDS < scan_deadline)); then
+    # Read the current viewport first: a short window may not leave time for the scroll settles.
+    hierarchy="$(dump_ui_hierarchy)"
+    observed_at=$SECONDS
+    if ((observed_at < android_recovery_deadline)); then
+      tap_android_anr_wait_button_if_present "$hierarchy" || true
+      if hierarchy_contains_all_fragments "$hierarchy" "${fragments[@]}"; then
+        echo "Verified UI state: ${description}"
+        return 0
+      fi
+    fi
+    # A dead app leaves the launcher on screen: stop before spending the window on scrolls.
+    if ui_wait_app_exited "$description"; then return 3; fi
+  fi
+
+  while ((SECONDS < android_recovery_deadline)); do
+    # A scroll that hits the deadline ends the scan here, so the timeout report still runs under set -e.
+    scroll_page_to_top || break
     found_fragments=""
 
     for swipe_count in 0 1 2 3 4 5; do
+      if ((SECONDS >= android_recovery_deadline)); then break; fi
       hierarchy="$(dump_ui_hierarchy)"
+      observed_at=$SECONDS
+      if ((observed_at >= android_recovery_deadline)); then break; fi
       tap_android_anr_wait_button_if_present "$hierarchy" || true
 
       for fragment in "${fragments[@]}"; do
@@ -310,19 +426,111 @@ wait_for_ui_state_with_timeout() {
         fi
       done
 
-      if [[ $matched -eq 1 ]]; then
+      if [[ $matched -eq 1 ]] && ((observed_at < android_recovery_deadline)); then
         echo "Verified UI state: ${description}"
         return 0
       fi
 
-      scroll_page_down
+      if ((SECONDS >= android_recovery_deadline)); then break; fi
+      if ui_wait_app_exited "$description"; then return 3; fi
+      scroll_page_down || break 2
     done
 
-    sleep 2
+    if ui_wait_app_exited "$description"; then return 3; fi
+
+    if ((SECONDS >= android_recovery_deadline)); then break; fi
+    sleep_with_deadline 2 || break
   done
 
+  # A scan cut short by its deadline (a stalled dump or swipe) still reports a dead app with its crash log.
+  # The scan window is spent, so this check runs under the caller's deadline, like the timeout dump below.
+  android_recovery_deadline="$caller_deadline"
+  if ui_wait_app_exited "$description"; then return 3; fi
+
   echo "Timed out waiting for UI state: ${description}" >&2
-  dump_ui_hierarchy >&2 || true
+  printf 'Last captured UI hierarchy:\n%s\n' "$hierarchy" >&2
+  if [[ "${CAPGO_MAESTRO_SKIP_UI_HIERARCHY_DUMP_ON_TIMEOUT:-1}" != "1" ]]; then
+    # Zero restores ordinary ADB limits; an expired recovery deadline still skips the dump.
+    android_recovery_deadline="$caller_deadline"
+    dump_ui_hierarchy >&2 || true
+  fi
+  return 1
+}
+
+hierarchy_contains_all_fragments() {
+  local hierarchy="$1"
+  shift
+  local fragment
+  for fragment in "$@"; do
+    if [[ "$hierarchy" != *"$fragment"* ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Returns 0 when activated fragments match, 2 when queued fragments match, 1 on timeout.
+# As with the plain state wait, the snapshot must be observed before the deadline.
+wait_for_activated_or_queued_ui_state() {
+  local description="$1"
+  local scan_deadline
+  scan_deadline="$(operation_deadline "$2")"
+  local activated_fragments_name="$3[@]"
+  local queued_fragments_name="$4[@]"
+  local -a expected_activated_fragments=("${!activated_fragments_name}")
+  local -a expected_queued_fragments=("${!queued_fragments_name}")
+  local android_recovery_deadline="$scan_deadline"
+  local hierarchy=""
+  local observed_at=0
+  local swipe_count=0
+
+  echo "Waiting for activated or queued UI state: ${description}"
+
+  ((SECONDS < scan_deadline)) || return 1
+  # Read the current viewport first: a short window may not leave time for the scroll settles.
+  hierarchy="$(dump_ui_hierarchy)"
+  observed_at=$SECONDS
+  if ((observed_at < android_recovery_deadline)); then
+    tap_android_anr_wait_button_if_present "$hierarchy" || true
+    if hierarchy_contains_all_fragments "$hierarchy" "${expected_activated_fragments[@]}"; then
+      echo "Verified activated UI state: ${description}"
+      return 0
+    fi
+    if hierarchy_contains_all_fragments "$hierarchy" "${expected_queued_fragments[@]}"; then
+      echo "Verified queued UI state: ${description}"
+      return 2
+    fi
+  fi
+
+  while ((SECONDS < android_recovery_deadline)); do
+    # A scroll that hits the deadline ends the scan here, so the timeout report still runs under set -e.
+    scroll_page_to_top || break
+
+    for swipe_count in 0 1 2 3 4 5; do
+      if ((SECONDS >= android_recovery_deadline)); then break; fi
+      hierarchy="$(dump_ui_hierarchy)"
+      observed_at=$SECONDS
+      if ((observed_at >= android_recovery_deadline)); then break; fi
+      tap_android_anr_wait_button_if_present "$hierarchy" || true
+
+      if ((observed_at < android_recovery_deadline)) && hierarchy_contains_all_fragments "$hierarchy" "${expected_activated_fragments[@]}"; then
+        echo "Verified activated UI state: ${description}"
+        return 0
+      fi
+      if ((observed_at < android_recovery_deadline)) && hierarchy_contains_all_fragments "$hierarchy" "${expected_queued_fragments[@]}"; then
+        echo "Verified queued UI state: ${description}"
+        return 2
+      fi
+
+      if ((SECONDS >= android_recovery_deadline)); then break; fi
+      scroll_page_down || break 2
+    done
+
+    if ((SECONDS >= android_recovery_deadline)); then break; fi
+    sleep_with_deadline 2 || break
+  done
+
+  echo "Timed out waiting for activated or queued UI state: ${description}" >&2
   return 1
 }
 
@@ -337,16 +545,28 @@ wait_for_direct_update_ui_state() {
   local description="$1"
   shift
   local -a fragments=("$@")
+  local status=0
 
-  if wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}"; then
+  # Applying a direct update reloads the WebView. When the process dies there (reported as app_crash_native on
+  # the next launch), relaunch right away instead of watching the launcher for the whole settle window.
+  UI_WAIT_RETURN_ON_APP_EXIT=1
+  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}" || status=$?
+  if [[ $status -eq 0 ]]; then
+    UI_WAIT_RETURN_ON_APP_EXIT=0
     return 0
   fi
 
-  echo "Direct update UI did not settle for ${description}; force-stopping and relaunching once." >&2
+  if [[ $status -eq 3 ]]; then
+    echo "App exited before the direct update UI settled for ${description}; relaunching once." >&2
+  else
+    echo "Direct update UI did not settle for ${description}; force-stopping and relaunching once." >&2
+  fi
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell am force-stop "$APP_ID" >/dev/null 2>&1 || true
   relaunch_android_app
-  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}"
-  return 0
+  status=0
+  wait_for_ui_state_with_timeout "$description" "$DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS" "${fragments[@]}" || status=$?
+  UI_WAIT_RETURN_ON_APP_EXIT=0
+  return "$status"
 }
 
 wait_for_at_install_direct_update_ui_state() {
@@ -393,11 +613,13 @@ wait_for_at_install_direct_update_ui_state() {
   return 1
 }
 
+# Routing recovery shares the same device-discovery deadline as the lifecycle transition.
 ensure_android_device() {
   local state=""
   local state_output=""
 
   for _ in $(seq 1 30); do
+    remaining_operation_seconds 0 >/dev/null || return 1
     state_output="$(
       {
         run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" get-state 2>&1 || true
@@ -405,6 +627,7 @@ ensure_android_device() {
     )"
     state="$state_output"
     if [[ "$state" == "device" ]] && run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" devices | awk 'NR > 1 && $2 == "device" { found = 1 } END { exit(found ? 0 : 1) }'; then
+      remaining_operation_seconds 0 >/dev/null || return 1
       return 0
     fi
 
@@ -413,7 +636,7 @@ ensure_android_device() {
       restart_adb_server
     fi
 
-    sleep 2
+    sleep_with_deadline 2 || return 1
   done
 
   echo "No Android emulator/device became available for Maestro." >&2
@@ -535,13 +758,14 @@ force_kill_app() {
   return 0
 }
 
+# Force-stop and relaunch while retaining any caller-supplied absolute deadline.
 cold_launch_app() {
+  local android_recovery_deadline="${1:-${android_recovery_deadline:-0}}"
+  remaining_operation_seconds 0 >/dev/null || return 1
   force_kill_app
-  sleep 1
-  relaunch_android_app
-  return 0
+  sleep_with_deadline 1 || return 1
+  relaunch_android_app "$android_recovery_deadline"
 }
-
 # Recovery can need several lifecycle cycles on Android: a dropped download is retried by
 # WorkManager with backoff (30s+ on emulators), a download killed with the app resumes in a
 # worker nobody observes anymore, and only a later foreground check starts a fresh one. Each
@@ -551,14 +775,19 @@ EDGE_CASE_RECOVERY_CYCLES="${CAPGO_MAESTRO_EDGE_CASE_RECOVERY_CYCLES:-5}"
 EDGE_CASE_RECOVERY_WAIT_SECONDS="${CAPGO_MAESTRO_EDGE_CASE_RECOVERY_WAIT_SECONDS:-45}"
 
 wait_for_edge_recovery() {
-  local description="$1"
-  local cycle_mode="$2"
-  shift 2
+  wait_for_edge_recovery_with_wait_seconds "$EDGE_CASE_RECOVERY_WAIT_SECONDS" "$@"
+}
+
+wait_for_edge_recovery_with_wait_seconds() {
+  local recovery_wait_seconds="$1"
+  local description="$2"
+  local cycle_mode="$3"
+  shift 3
   local cycle=1
 
   while [[ $cycle -le $EDGE_CASE_RECOVERY_CYCLES ]]; do
     if wait_for_ui_state_with_timeout "$description (cycle ${cycle}/${EDGE_CASE_RECOVERY_CYCLES})" \
-      "$EDGE_CASE_RECOVERY_WAIT_SECONDS" "$@"; then
+      "$recovery_wait_seconds" "$@"; then
       return 0
     fi
 
@@ -571,7 +800,102 @@ wait_for_edge_recovery() {
     cycle=$((cycle + 1))
   done
 
-  wait_for_ui_state_with_timeout "$description (final)" "$EDGE_CASE_RECOVERY_WAIT_SECONDS" "$@"
+  wait_for_ui_state_with_timeout "$description (final)" "$recovery_wait_seconds" "$@"
+}
+
+# Deferred recovery can finish the download while the UI still shows the builtin bundle as
+# current with the release queued as next. The generic recovery loop only looks for "current:
+# downloaded", so it backgrounds without seeing the queued state and the final wait times out.
+# Retry lifecycle delivery while the release stays queued, bounded by the caller's absolute deadline.
+wait_for_edge_queued_recovery() {
+  local android_recovery_deadline="$1"
+  shift
+  local recovery_wait_seconds="$1"
+  local description="$2"
+  local cycle_mode="$3"
+  local builtin_label="$4"
+  local builtin_version="$5"
+  local first_release="$6"
+  local app_scenario="$7"
+  local direct_update_line="$8"
+  shift 8
+  local -a activated_fragments=("$@")
+  local -a queued_fragments=(
+    "Build label: $builtin_label"
+    "Scenario: $app_scenario"
+    "$direct_update_line"
+    "$BUILTIN_BUNDLE_SOURCE_LABEL"
+    "Current bundle version: $builtin_version"
+    "Next bundle version: $first_release"
+    "Last completed download: $first_release"
+  )
+  local cycle=1
+  local wait_budget=0
+  local poll_result=0
+
+  recovery_wait_budget_seconds() {
+    local requested="$1"
+    local budget=$((android_recovery_deadline - SECONDS))
+    if ((budget <= 0)); then
+      return 1
+    fi
+    if ((requested > budget)); then
+      echo "$budget"
+    else
+      echo "$requested"
+    fi
+  }
+
+  try_finish_queued_or_activated() {
+    local label="$1"
+    local requested_wait="$2"
+
+    wait_budget="$(recovery_wait_budget_seconds "$requested_wait")" || return 1
+    poll_result=0
+    wait_for_activated_or_queued_ui_state "$label" "$wait_budget" activated_fragments queued_fragments || poll_result=$?
+    if [[ $poll_result -eq 0 ]]; then
+      return 0
+    fi
+    if [[ $poll_result -eq 2 ]]; then
+      recovery_wait_budget_seconds 0 >/dev/null || return 1
+      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$android_recovery_deadline" || return 1
+      wait_budget="$(recovery_wait_budget_seconds "$requested_wait")" || return 1
+      wait_for_ui_state_with_timeout \
+        "${label}: deferred release applies after resume from queued" \
+        "$wait_budget" \
+        "${activated_fragments[@]}"
+      return $?
+    fi
+    return 1
+  }
+
+  while [[ $cycle -le $EDGE_CASE_RECOVERY_CYCLES ]]; do
+    if try_finish_queued_or_activated \
+      "${description} (cycle ${cycle}/${EDGE_CASE_RECOVERY_CYCLES})" \
+      "$recovery_wait_seconds"; then
+      return 0
+    fi
+
+    recovery_wait_budget_seconds 0 >/dev/null || return 1
+    if [[ "$cycle_mode" == "cold-launch" ]]; then
+      cold_launch_app "$android_recovery_deadline" || return 1
+    else
+      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$android_recovery_deadline" || return 1
+    fi
+
+    cycle=$((cycle + 1))
+  done
+
+  if try_finish_queued_or_activated "${description} (final)" "$recovery_wait_seconds"; then
+    return 0
+  fi
+
+  # WorkManager can finish a retry after the last cycle: one more background and resume before giving up.
+  if try_finish_queued_or_activated "${description} (late retry)" "$recovery_wait_seconds"; then
+    return 0
+  fi
+
+  return 1
 }
 
 # run_edge_case_once runs inside an if, where set -e is off, so every step must fail explicitly.
@@ -583,6 +907,7 @@ run_edge_case_once() {
   local first_release=""
   local direct_update_line=""
   local cycle_mode="background"
+  local network_drop_recovery_deadline=0
 
   app_scenario="$(edge_case_app_scenario "$edge_case_id")" || return 1
   IFS=$'\t' read -r builtin_label builtin_version first_release _ <<<"$(load_scenario_config "$app_scenario")"
@@ -609,6 +934,7 @@ run_edge_case_once() {
       wait_for_server_condition "$app_scenario" 'server saw the killed download disconnect' 'downloads.aborted >= 1' 60 || return 1
       set_server_fault "$app_scenario" bundle none || return 1
       relaunch_android_app
+      wait_for_example_app_ui || return 1
       ;;
     edge-network-drop)
       # Bring the network back right away: WorkManager keeps retrying the dropped download in
@@ -621,8 +947,21 @@ run_edge_case_once() {
         "Build label: $builtin_label" \
         "Scenario: $app_scenario" \
         "$direct_update_line" \
-        'Current bundle source: builtin' \
+        "$BUILTIN_BUNDLE_SOURCE_LABEL" \
         "Current bundle version: $builtin_version" || return 1
+      # Deferred updates activate on a background transition after the resumed download queues.
+      # Queueing and activation share the existing recovery budget; neither phase restarts the clock.
+      network_drop_recovery_deadline=$((SECONDS + ${CAPGO_MAESTRO_EDGE_NETWORK_DROP_RECOVERY_WAIT_SECONDS:-90}))
+      android_recovery_deadline="$network_drop_recovery_deadline" wait_for_ui_state_with_timeout \
+        "${edge_case_id}: the resumed download is queued while builtin keeps running" \
+        "$((network_drop_recovery_deadline - SECONDS))" \
+        "Build label: $builtin_label" \
+        "Scenario: $app_scenario" \
+        "$BUILTIN_BUNDLE_SOURCE_LABEL" \
+        "Current bundle version: $builtin_version" \
+        "Next bundle version: $first_release" \
+        "Last completed download: $first_release" || return 1
+      background_and_resume_app "$APP_BACKGROUND_SETTLE_SECONDS" "$network_drop_recovery_deadline" || return 1
       ;;
     *)
       # The failed update must leave the builtin bundle running and usable.
@@ -633,10 +972,16 @@ run_edge_case_once() {
         "Build label: $builtin_label" \
         "Scenario: $app_scenario" \
         "$direct_update_line" \
-        'Current bundle source: builtin' \
+        "$BUILTIN_BUNDLE_SOURCE_LABEL" \
         "Current bundle version: $builtin_version" \
         'Next bundle version: none' || return 1
       assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
+      if [[ "$edge_case_id" == "edge-offline-check" ]]; then
+        # Confirm the interrupted check completed before recovery can emit unrelated error stats.
+        wait_for_server_condition "$app_scenario" \
+          'the interrupted update check reported its failure before recovery' \
+          '(stats.update_check_error ?? 0) >= 1' 30 || return 1
+      fi
       set_server_fault "$app_scenario" bundle none || return 1
       set_server_fault "$app_scenario" update none || return 1
 
@@ -648,14 +993,75 @@ run_edge_case_once() {
       ;;
   esac
 
-  wait_for_edge_recovery \
+  local recovery_cycle_mode="$cycle_mode"
+  local recovery_wait_seconds="$EDGE_CASE_RECOVERY_WAIT_SECONDS"
+  local previous_recovery_cycles="$EDGE_CASE_RECOVERY_CYCLES"
+  if [[ "$edge_case_id" == "edge-kill-download" ]]; then
+    recovery_cycle_mode="cold-launch"
+    recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_KILL_RECOVERY_WAIT_SECONDS:-90}"
+    background_and_resume_app
+  elif [[ "$edge_case_id" == "edge-network-drop" ]]; then
+    if ((SECONDS >= network_drop_recovery_deadline)); then
+      echo "${edge_case_id}: recovery budget exhausted before activation" >&2
+      return 1
+    fi
+  elif [[ "$edge_case_id" == "edge-offline-check" ]]; then
+    recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_OFFLINE_RECOVERY_WAIT_SECONDS:-20}"
+    EDGE_CASE_RECOVERY_CYCLES="${CAPGO_MAESTRO_EDGE_OFFLINE_RECOVERY_CYCLES:-2}"
+  elif [[ "$edge_case_id" == "edge-corrupt-bundle" ]]; then
+    # Worst case is (cycles + 1) * wait = 240s, well inside the 9 minute step timeout
+    # so the success marker is always written before the step deadline.
+    recovery_wait_seconds="${CAPGO_MAESTRO_EDGE_CORRUPT_RECOVERY_WAIT_SECONDS:-60}"
+    EDGE_CASE_RECOVERY_CYCLES="${CAPGO_MAESTRO_EDGE_CORRUPT_RECOVERY_CYCLES:-3}"
+  fi
+
+  local -a recovery_fragments=(
+    "Build label: $first_release"
+    "Scenario: $app_scenario"
+    "$direct_update_line"
+    'Current bundle source: downloaded'
+    "Current bundle version: $first_release"
+  )
+  if [[ "$edge_case_id" == "edge-kill-download" || "$edge_case_id" == "edge-network-drop" || "$edge_case_id" == "edge-offline-check" ]]; then
+    recovery_fragments+=("Notify app ready: ok ($first_release)")
+  fi
+
+  if [[ "$edge_case_id" == "edge-network-drop" ]]; then
+    wait_for_edge_queued_recovery \
+      "$network_drop_recovery_deadline" \
+      "$EDGE_CASE_RECOVERY_WAIT_SECONDS" \
+      "${edge_case_id}: the queued release applies after background" \
+      "$recovery_cycle_mode" \
+      "$builtin_label" \
+      "$builtin_version" \
+      "$first_release" \
+      "$app_scenario" \
+      "$direct_update_line" \
+      "${recovery_fragments[@]}" || return 1
+  elif [[ "$edge_case_id" == "edge-offline-check" ]]; then
+    if ! wait_for_edge_queued_recovery \
+      "$((SECONDS + recovery_wait_seconds * (EDGE_CASE_RECOVERY_CYCLES + 2)))" \
+      "$recovery_wait_seconds" \
+      "${edge_case_id}: the release applies once the network is back" \
+      "$recovery_cycle_mode" \
+      "$builtin_label" \
+      "$builtin_version" \
+      "$first_release" \
+      "$app_scenario" \
+      "$direct_update_line" \
+      "${recovery_fragments[@]}"; then
+      EDGE_CASE_RECOVERY_CYCLES="$previous_recovery_cycles"
+      return 1
+    fi
+  elif ! wait_for_edge_recovery_with_wait_seconds \
+    "$recovery_wait_seconds" \
     "${edge_case_id}: the release applies once the network is back" \
-    "$cycle_mode" \
-    "Build label: $first_release" \
-    "Scenario: $app_scenario" \
-    "$direct_update_line" \
-    'Current bundle source: downloaded' \
-    "Current bundle version: $first_release" || return 1
+    "$recovery_cycle_mode" \
+    "${recovery_fragments[@]}"; then
+    EDGE_CASE_RECOVERY_CYCLES="$previous_recovery_cycles"
+    return 1
+  fi
+  EDGE_CASE_RECOVERY_CYCLES="$previous_recovery_cycles"
 
   assert_edge_case_recovered "$edge_case_id" "$app_scenario" || return 1
 
@@ -663,6 +1069,7 @@ run_edge_case_once() {
     wait_for_server_condition "$app_scenario" 'the dropped download resumed with a Range request' 'downloads.ranged >= 1' 5 || return 1
   fi
 
+  write_maestro_success_marker
   return 0
 }
 
@@ -706,6 +1113,7 @@ run_scenario() {
     echo "=== Running Maestro edge case: $scenario_id ==="
     run_edge_case "$scenario_id"
     echo "=== Completed Maestro edge case: $scenario_id ==="
+    write_maestro_success_marker
     return 0
   fi
 
@@ -723,7 +1131,7 @@ run_scenario() {
         "Build label: $builtin_label" \
         'Scenario: deferred' \
         'Direct update mode: false' \
-        'Current bundle source: builtin' \
+        "$BUILTIN_BUNDLE_SOURCE_LABEL" \
         "Current bundle version: $builtin_version" \
         "Next bundle version: $first_release" \
         "Last completed download: $first_release"
@@ -754,27 +1162,6 @@ run_scenario() {
         "Build label: $second_release" \
         'Scenario: always' \
         'Direct update mode: always' \
-        'Current bundle source: downloaded' \
-        "Current bundle version: $second_release"
-      ;;
-    legacy-true)
-      control_server reset legacy-true
-      prepare_scenario legacy-true
-      run_flow initial-direct-update.yaml
-      wait_for_direct_update_ui_state \
-        "legacy true direct update applies on first launch" \
-        "Build label: $first_release" \
-        'Scenario: legacy-true' \
-        'Direct update mode: true' \
-        'Current bundle source: downloaded' \
-        "Current bundle version: $first_release"
-      control_server advance legacy-true
-      background_and_resume_app
-      wait_for_direct_update_ui_state \
-        "legacy true direct update applies a newer release after resume" \
-        "Build label: $second_release" \
-        'Scenario: legacy-true' \
-        'Direct update mode: true' \
         'Current bundle source: downloaded' \
         "Current bundle version: $second_release"
       ;;
@@ -847,7 +1234,7 @@ run_scenario() {
       ;;
     manual-manifest)
       run_split_manual_scenario manual-manifest run_manual_manifest_split_once
-      assert_server_debug_state manual-manifest '
+      assert_server_debug_state_with_retry manual-manifest '
 const state = JSON.parse(process.argv[1]);
 const scenarioId = process.argv[2];
 const failures = [];
@@ -883,6 +1270,7 @@ if (failures.length) {
   esac
 
   echo "=== Completed Maestro scenario: $scenario_id ==="
+  write_maestro_success_marker
 
   return 0
 }
@@ -947,14 +1335,17 @@ prepare_device_for_maestro() {
   wait_for_android_boot
   wait_for_package_manager
   unlock_android_device
+  disable_android_emulator_animations
   configure_server_routing
   return 0
 }
 
+# Wait for Android services using the remaining shared budget when recovery supplies one.
 wait_for_package_manager() {
   local settings_output=""
 
   for _ in $(seq 1 30); do
+    remaining_operation_seconds 0 >/dev/null || return 1
     settings_output="$(
       {
         run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell settings get global adb_enabled 2>&1 || true
@@ -967,7 +1358,7 @@ wait_for_package_manager() {
       [[ "$settings_output" =~ ^(0|1|null)$ ]]; then
       return 0
     fi
-    sleep 2
+    sleep_with_deadline 2 || return 1
   done
 
   echo "Android package manager and settings provider did not become ready in time for APK installation." >&2
@@ -977,6 +1368,7 @@ wait_for_package_manager() {
   return 1
 }
 
+# Try the activity and fallback launcher with the inherited command budget.
 launch_android_app() {
   if run_adb_command "$APP_START_TIMEOUT_SECONDS" shell am start -n "$APP_ACTIVITY" >/dev/null 2>&1; then
     return 0
@@ -991,30 +1383,59 @@ launch_android_app() {
   return 1
 }
 
+# Once the app is ready, reserve time for the caller to verify the active release.
+settle_after_ready() {
+  if ((android_recovery_deadline > 0 && android_recovery_deadline - SECONDS <= 3)); then
+    remaining_operation_seconds 0 >/dev/null
+    return
+  fi
+  sleep_with_deadline 2
+}
+
+# Relaunch and wait for readiness; shared-deadline recovery never re-enters unbounded device preparation.
 relaunch_android_app() {
-  configure_server_routing
+  local android_recovery_deadline="${1:-${android_recovery_deadline:-0}}"
+  remaining_operation_seconds 0 >/dev/null || return 1
+  if ! configure_server_routing; then
+    # Bounded recovery only re-checks a release the app already downloaded, so it may continue without routing.
+    # An ordinary relaunch may need the host server (the next release), so a routing failure stops it.
+    if ((android_recovery_deadline <= 0)); then return 1; fi
+    echo "Continuing deadline-bound recovery without adb reverse." >&2
+  fi
+  remaining_operation_seconds 0 >/dev/null || return 1
 
   if launch_android_app && wait_for_example_app_ui; then
-    sleep 2
-    return 0
+    settle_after_ready
+    return
   fi
 
+  remaining_operation_seconds 0 >/dev/null || return 1
+  if ((android_recovery_deadline > 0)); then
+    # The device was already running this scenario. Retry its launch without an unbounded boot/preparation path.
+    wait_for_package_manager || return 1
+    launch_android_app || return 1
+    wait_for_example_app_ui || return 1
+    settle_after_ready
+    return
+  fi
   echo "Android relaunch failed; re-preparing the device before retrying." >&2
   prepare_device_for_maestro
   launch_android_app || true
   wait_for_example_app_ui || true
-  sleep 2
+  sleep_with_deadline 2 || return 1
   return 0
 }
 
+# Deliver a background transition and relaunch, optionally under one absolute deadline.
 background_and_resume_app() {
   local settle_seconds="${1:-$APP_BACKGROUND_SETTLE_SECONDS}"
+  local android_recovery_deadline="${2:-${android_recovery_deadline:-0}}"
+  remaining_operation_seconds 0 >/dev/null || return 1
 
   echo "Backgrounding ${APP_ID} and waiting ${settle_seconds}s for Android lifecycle delivery"
   run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
-  sleep "$settle_seconds"
-  relaunch_android_app
-  return 0
+  sleep_with_deadline "$settle_seconds" || return 1
+  relaunch_android_app "$android_recovery_deadline"
 }
 
 install_apk() {
@@ -1029,7 +1450,7 @@ install_apk() {
     output_file="$(mktemp)"
     run_adb_command "$ADB_COMMAND_TIMEOUT_SECONDS" uninstall "$APP_ID" >/dev/null 2>&1 || true
 
-    if run_adb_command "$ADB_INSTALL_TIMEOUT_SECONDS" install -r "$APK_PATH" >"$output_file" 2>&1; then
+    if run_adb_command "$ADB_INSTALL_TIMEOUT_SECONDS" install -r -g "$APK_PATH" >"$output_file" 2>&1; then
       rm -f "$output_file"
       return 0
     fi
@@ -1066,7 +1487,24 @@ assert_server_debug_state() {
 
   server_state="$(curl --silent --show-error --fail "$HOST_SERVER_URL/api/control/state?scenario=$scenario")"
   bun --eval "$assertion_script" "$server_state" "$scenario"
-  return 0
+}
+
+assert_server_debug_state_with_retry() {
+  local scenario="$1"
+  local assertion_script="$2"
+  local attempt=1
+  local max_attempts=5
+
+  while [ "$attempt" -le "$max_attempts" ]; do
+    if assert_server_debug_state "$scenario" "$assertion_script"; then
+      return 0
+    fi
+    if [ "$attempt" -eq "$max_attempts" ]; then
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    sleep 3
+  done
 }
 
 run_flow() {
@@ -1097,12 +1535,12 @@ run_flow() {
       MAESTRO_CLI_NO_ANALYTICS="$MAESTRO_CLI_NO_ANALYTICS" \
         MAESTRO_DRIVER_STARTUP_TIMEOUT="$MAESTRO_DRIVER_STARTUP_TIMEOUT_VALUE" \
         "$TIMEOUT_CMD" --foreground "${MAESTRO_FLOW_TIMEOUT_SECONDS}s" \
-        maestro test "${maestro_args[@]}" "$ROOT_DIR/.maestro/$flow_file" 2>&1 | tee "$output_file"
+        maestro test --config "$MAESTRO_WORKSPACE_CONFIG" "${maestro_args[@]}" "$ROOT_DIR/.maestro/$flow_file" 2>&1 | tee "$output_file"
     else
       MAESTRO_CLI_NO_ANALYTICS="$MAESTRO_CLI_NO_ANALYTICS" \
         MAESTRO_DRIVER_STARTUP_TIMEOUT="$MAESTRO_DRIVER_STARTUP_TIMEOUT_VALUE" \
         "$TIMEOUT_CMD" --foreground "${MAESTRO_FLOW_TIMEOUT_SECONDS}s" \
-        maestro test "$ROOT_DIR/.maestro/$flow_file" 2>&1 | tee "$output_file"
+        maestro test --config "$MAESTRO_WORKSPACE_CONFIG" "$ROOT_DIR/.maestro/$flow_file" 2>&1 | tee "$output_file"
     fi
     command_status=${PIPESTATUS[0]}
     set -e
@@ -1150,8 +1588,8 @@ prepare_scenario() {
 
 mkdir -p "$ARTIFACT_DIR"
 trap cleanup EXIT
-# A cancelled CI job sends INT/TERM: exit so the EXIT trap still saves the logs.
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ -z "$TIMEOUT_CMD" ]]; then
   echo "GNU timeout is required to run Maestro flows. Install coreutils (gtimeout) on macOS or make sure timeout is available." >&2
@@ -1183,7 +1621,9 @@ else
   bun "$ROOT_DIR/scripts/maestro/build-bundles.mjs" "$SCENARIO_SELECTION"
 fi
 stop_stale_fake_server
-bun "$ROOT_DIR/scripts/maestro/fake-capgo-server.mjs" >"$ARTIFACT_DIR/fake-capgo-server.log" 2>&1 &
+# The workflow may rerun this script after a timeout; keep the first attempt's server evidence.
+printf '\n=== Android scenario %s started at %s ===\n' "$SCENARIO_SELECTION" "$(date -u +%FT%TZ)" >>"$ARTIFACT_DIR/fake-capgo-server.log"
+bun "$ROOT_DIR/scripts/maestro/fake-capgo-server.mjs" >>"$ARTIFACT_DIR/fake-capgo-server.log" 2>&1 &
 SERVER_PID=$!
 wait_for_server
 run_selected_scenarios

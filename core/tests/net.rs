@@ -5,11 +5,26 @@ use capgo_updater_core::host::MemoryHost;
 use capgo_updater_core::net::Http;
 
 fn http() -> Http {
-    Http::new(
+    let http = Http::new(
         Arc::new(MemoryHost::default()),
         "CapacitorUpdater/test".into(),
         Duration::from_secs(10),
-    )
+    );
+    http.set_https_only(false);
+    http
+}
+
+#[test]
+fn https_only_defaults_to_true_and_blocks_http() {
+    let strict = Http::new(
+        Arc::new(MemoryHost::default()),
+        "CapacitorUpdater/test".into(),
+        Duration::from_secs(5),
+    );
+    strict.set_allow_https_to_http_redirect(true);
+    let err = strict.get("http://127.0.0.1:1/").unwrap_err();
+    assert_eq!(err.kind, capgo_updater_core::net::NetErrorKind::InsecureRedirect);
+    assert_eq!(err.message, "httpsOnly is enabled and http://127.0.0.1:1/ is not https");
 }
 
 #[test]
@@ -76,6 +91,7 @@ fn cleartext_without_a_policy_answer_is_refused() {
         fn emit(&self, _: &str, _: &serde_json::Value) {}
     }
     let http = Http::new(Arc::new(NoPolicy), "test".into(), Duration::from_secs(5));
+    http.set_https_only(false);
     let error = http.get("http://127.0.0.1:1/").unwrap_err();
     assert!(error.message.contains("Cleartext HTTP traffic"), "{error:?}");
 }

@@ -493,9 +493,16 @@ impl Engine {
         };
         self.host.info(format!("Setting next active bundle: {id}"));
         if self.bundle_exists(id) {
+            if self.require_version_not_below_builtin(bundle.version_name()).is_err() {
+                return false;
+            }
             let previous = self.current_bundle().version_name().to_string();
             self.set_current_bundle_path(&dir.to_string_lossy());
             self.set_bundle_status(id, BundleStatus::Pending);
+            // PR #948: clear `next` once this bundle is activated by set().
+            if self.next_bundle().is_some_and(|next| next.id() == id) {
+                self.set_next_bundle(None);
+            }
             self.send_stats("set", Some(bundle.version_name()), Some(&previous), None);
             return true;
         }
@@ -510,6 +517,9 @@ impl Engine {
 
     pub fn stage_pending_reload(&self, bundle: &BundleInfo) -> bool {
         if bundle.is_builtin() || !self.bundle_exists(bundle.id()) {
+            return false;
+        }
+        if self.require_version_not_below_builtin(bundle.version_name()).is_err() {
             return false;
         }
         match self.bundle_directory(bundle.id()) {

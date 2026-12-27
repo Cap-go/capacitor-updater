@@ -58,8 +58,17 @@ pub struct EngineConfig {
     pub public_key: String,
     pub key_id: String,
     pub preview_session: bool,
-    /// Follow redirects that downgrade HTTPS to HTTP (off by default).
+    /// Follow redirects that downgrade HTTPS to HTTP when `httpsOnly` is false (off by default).
     pub allow_https_to_http_redirect: bool,
+    /// Require `https://` on all update/bundle/manifest/preview URLs and redirect hops (default on).
+    pub https_only: bool,
+    /// Reject bundles whose major.minor.patch is below native `version_build` (default on; false when `allowPreview` is true unless set).
+    pub builtin_minimum: bool,
+    /// Prefer the host network stack (URLSession / HttpEngine HTTP/3) for single-stream ZIP downloads and API calls (default on).
+    pub http3: bool,
+    /// False only on stripped iOS builds without `CAPGO_UPDATER_ENCRYPTION`: keeps `public_key` / `key_id`
+    /// intact (fail-closed) while refusing encrypted bundle processing.
+    pub encryption_compiled: bool,
     pub timeout_ms: u64,
     /// Directory holding one sub-directory per downloaded bundle id.
     pub bundle_root: PathBuf,
@@ -95,6 +104,10 @@ impl EngineConfig {
             platform: text(object, "platform"),
             timeout_ms: object.get("timeoutMs").and_then(Value::as_u64).unwrap_or(20_000),
             is_prod: flag(object, "isProd", true),
+            https_only: true,
+            builtin_minimum: true,
+            http3: true,
+            encryption_compiled: true,
             bundle_root: path("bundleRoot"),
             storage_root: path("storageRoot"),
             stats_dir: path("statsDir"),
@@ -163,6 +176,20 @@ impl EngineConfig {
         }
         if let Some(value) = object.get("allowHttpsToHttpRedirect").and_then(Value::as_bool) {
             self.allow_https_to_http_redirect = value;
+        }
+        if let Some(value) = object.get("httpsOnly").and_then(Value::as_bool) {
+            self.https_only = value;
+        }
+        if let Some(value) = object.get("builtinMinimum").and_then(Value::as_bool) {
+            self.builtin_minimum = value;
+        }
+        if let Some(value) = object.get("http3").and_then(Value::as_bool) {
+            self.http3 = value;
+        } else if let Some(value) = object.get("systemHttp").and_then(Value::as_bool) {
+            self.http3 = value;
+        }
+        if let Some(value) = object.get("encryptionCompiled").and_then(Value::as_bool) {
+            self.encryption_compiled = value;
         }
         if let Some(value) = object.get("timeoutMs").and_then(Value::as_u64) {
             self.timeout_ms = value;

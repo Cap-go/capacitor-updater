@@ -1,6 +1,8 @@
 ext {
     junitVersion = project.hasProperty('junitVersion') ? rootProject.ext.junitVersion : '4.13.2'
-    androidxAppCompatVersion = project.hasProperty('androidxAppCompatVersion') ? rootProject.ext.androidxAppCompatVersion : '1.7.1'
+    androidxAppCompatVersion = project.hasProperty('androidxAppCompatVersion') ? rootProject.ext.androidxAppCompatVersion : '1.8.0'
+    androidxJunitVersion = project.hasProperty('androidxJunitVersion') ? rootProject.ext.androidxJunitVersion : '1.3.0'
+    androidxEspressoCoreVersion = project.hasProperty('androidxEspressoCoreVersion') ? rootProject.ext.androidxEspressoCoreVersion : '3.7.0'
 }
 
 buildscript {
@@ -9,7 +11,7 @@ buildscript {
         mavenCentral()
     }
     dependencies {
-        classpath 'com.android.tools.build:gradle:8.13.0'
+        classpath 'com.android.tools.build:gradle:9.4.1'
     }
 }
 
@@ -17,13 +19,11 @@ apply plugin: 'com.android.library'
 
 android {
     namespace = "ee.forgr.capacitor_updater"
-    compileSdk project.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 36
+    compileSdk = project.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 37
     defaultConfig {
-        minSdkVersion project.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 24
-        targetSdkVersion project.hasProperty('targetSdkVersion') ? rootProject.ext.targetSdkVersion : 36
-        versionCode 1
-        versionName "1.0"
-        consumerProguardFiles "consumer-rules.pro"
+        minSdkVersion project.hasProperty('minSdkVersion') ? rootProject.ext.minSdkVersion : 26
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        consumerProguardFiles 'consumer-rules.pro'
     }
     buildTypes {
         release {
@@ -32,7 +32,34 @@ android {
         }
     }
     lintOptions {
-        abortOnError false
+        abortOnError = false
+    }
+    def localProps = new Properties()
+    def localPropsFile = file('gradle.properties')
+    if (localPropsFile.exists()) {
+        localPropsFile.withInputStream { localProps.load(it) }
+    }
+    def propValue = project.findProperty('capgoUpdater.shakeMenu.include')
+        ?: localProps.getProperty('capgoUpdater.shakeMenu.include')
+    def includeShakeMenu = propValue?.toString()?.toBoolean() ?: false
+    sourceSets {
+        main {
+            if (includeShakeMenu) {
+                java.srcDirs += ['src/shakeMenu/java']
+            } else {
+                java.exclude(
+                    'ee/forgr/capacitor_updater/ShakeMenu.java',
+                    'ee/forgr/capacitor_updater/ShakeDetector.java',
+                    'ee/forgr/capacitor_updater/ThreeFingerPinchDetector.java',
+                )
+                java.srcDirs += ['src/shakeMenuStub/java']
+            }
+        }
+        if (includeShakeMenu) {
+            test {
+                java.srcDirs += ['src/testShakeMenu/java']
+            }
+        }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_21
@@ -44,7 +71,6 @@ repositories {
     google()
     mavenCentral()
 }
-
 
 dependencies {
     def work_version = "2.10.5"
@@ -60,9 +86,12 @@ dependencies {
     implementation 'com.google.android.play:app-update:2.1.0'
     testImplementation "junit:junit:$junitVersion"
     testImplementation "androidx.work:work-testing:$work_version"
-    testImplementation 'org.mockito:mockito-core:5.24.0'
+    testImplementation 'org.mockito:mockito-core:5.25.0'
     testImplementation 'org.json:json:20250517'
-    testImplementation 'org.robolectric:robolectric:4.17'
+    testImplementation 'org.robolectric:robolectric:4.18'
+    testImplementation 'androidx.arch.core:core-testing:2.2.0'
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
 }
 
 // JVM unit tests load the shared Rust core (../core) built for the host machine.
@@ -131,6 +160,7 @@ if (capgoCoreDir.exists()) {
         def cargoHome = System.getenv("CARGO_HOME") ?: "${System.getProperty('user.home')}/.cargo"
         def rustupCargo = new File(cargoHome, "bin/cargo")
         executable rustupCargo.exists() ? rustupCargo.absolutePath : "cargo"
+        environment "LIBZ_SYS_STATIC", "0"
         args "build", "--release", "--locked", "--features", "jni", "--target-dir", "target/host"
         inputs.dir(new File(capgoCoreDir, "src"))
         inputs.file(new File(capgoCoreDir, "Cargo.toml"))

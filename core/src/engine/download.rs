@@ -23,6 +23,9 @@ use crate::net::NetError;
 /// Minimum free space (x2 margin) required before any bundle download.
 const MIN_FREE_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ZIP_ATTEMPTS: u32 = 3;
+/// Fast inline retries for scheduled downloads (250ms, 500ms) on transient transport/408/5xx errors.
+pub(crate) const INLINE_RETRY_BACKOFFS_MS: [u64; 2] = [250, 500];
+const INLINE_RETRY_SLEEP_STEP: Duration = Duration::from_millis(25);
 
 /// What to do with the bundle once it is installed (PENDING).
 #[derive(Debug, Clone, Default)]
@@ -44,6 +47,9 @@ pub struct DownloadRequest {
     /// Emit `updateAvailable` / `downloadFailed` (hosts whose plugin layer
     /// reports those events itself pass `false`).
     pub emit_events: bool,
+    /// Run transfer directly in-process, bypassing the host's `scheduleDownload` hook
+    /// (used by `HeadlessUpdateWorker`, which already runs inside WorkManager).
+    pub in_process: bool,
 }
 
 impl DownloadRequest {
@@ -69,6 +75,7 @@ impl DownloadRequest {
             set_next: input.get("setNext").and_then(Value::as_bool).unwrap_or(false),
             direct_update: input.get("directUpdate").and_then(Value::as_bool).unwrap_or(false),
             emit_events: input.get("emitEvents").and_then(Value::as_bool).unwrap_or(true),
+            in_process: input.get("inProcess").and_then(Value::as_bool).unwrap_or(false),
         })
     }
 
@@ -86,6 +93,7 @@ impl DownloadRequest {
             "setNext": self.set_next,
             "directUpdate": self.direct_update,
             "emitEvents": self.emit_events,
+            "inProcess": self.in_process,
         })
     }
 }
@@ -103,6 +111,35 @@ pub(crate) fn is_retryable_download_error(error: &CoreError) -> bool {
             .is_some_and(crate::http::is_retryable_http_status),
         _ => false,
     }
+}
+
+/// Fast inline retry predicate for scheduled downloads: transient transport failures,
+/// HTTP 408, or HTTP 5xx ONLY (never 429, other 4xx, TLS, redirects, crypto, checksum, IO).
+pub(crate) fn is_inline_retryable_transfer_error(error: &CoreError) -> bool {
+    match error.code {
+        "network_error" | "timeout" | "incomplete_download" => true,
+        "http_error" | "download_manifest_file_fail" => error
+            .message
+            .strip_prefix("HTTP error: ")
+            .or_else(|| error.message.strip_prefix("Unexpected response code: "))
+            .and_then(|status| status.trim().parse::<i64>().ok())
+            .is_some_and(|status| status == 408 || (500..=599).contains(&status)),
+        _ => false,
+    }
+}
+
+/// Sleeps for `delay_ms` in small chunks so cancellation aborts immediately. Returns `false` if cancelled.
+pub(crate) fn sleep_cancelable(delay_ms: u64, cancel: &Cancel) -> bool {
+    let mut remaining = Duration::from_millis(delay_ms);
+    while !remaining.is_zero() {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let step = remaining.min(INLINE_RETRY_SLEEP_STEP);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    !cancel.is_cancelled()
 }
 
 /// Whether a transfer failure can succeed on a later attempt (TLS, invalid URLs, refused
@@ -186,6 +223,91 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn require_encryption_compiled(&self) -> CoreResult<()> {
+        let config = self.config();
+        if !config.public_key.is_empty() && !config.encryption_compiled {
+            let message = "Encryption support is not compiled in; run cap sync with publicKey configured";
+            self.host.error(message);
+            return Err(CoreError::new("encryption_not_enabled", message));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_https_urls(&self, url: &str, manifest: Option<&[Value]>) -> CoreResult<()> {
+        if !self.config().https_only {
+            return Ok(());
+        }
+        match manifest.filter(|entries| !entries.is_empty()) {
+            Some(entries) => {
+                for entry in entries {
+                    let download_url = entry.get("download_url").and_then(Value::as_str).unwrap_or_default();
+                    if !crate::policy::is_https_url(download_url) {
+                        let message = crate::policy::https_only_message(download_url);
+                        self.host.error(&message);
+                        return Err(CoreError::new("https_only", message));
+                    }
+                }
+            }
+            None => {
+                if !crate::policy::is_https_url(url) {
+                    let message = crate::policy::https_only_message(url);
+                    self.host.error(&message);
+                    return Err(CoreError::new("https_only", message));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_version_not_below_builtin(&self, version: &str) -> CoreResult<()> {
+        let config = self.config();
+        if !config.builtin_minimum {
+            *self.last_version_floor_rejection.lock_or_recover() = None;
+            return Ok(());
+        }
+        let native_version = config.version_build.clone();
+        drop(config);
+        match crate::policy::compare_core_version_strings(version, &native_version) {
+            None => {
+                *self.last_version_floor_rejection.lock_or_recover() = None;
+                self.host.debug(format!(
+                    "builtinMinimum skipped: cannot parse bundle version '{version}' or native version '{native_version}'"
+                ));
+                Ok(())
+            }
+            Some(std::cmp::Ordering::Less) => {
+                let message =
+                    format!("Bundle version {version} is below native version {native_version} (builtinMinimum)");
+                self.host.error(&message);
+                let latched = self.last_version_floor_rejection.lock_or_recover();
+                if latched.as_deref() != Some(message.as_str()) {
+                    let stats_available = !self.config().preview_session && !self.config().stats_url.is_empty();
+                    drop(latched);
+                    if stats_available {
+                        self.send_stats("version_below_native", Some(version), None, None);
+                        *self.last_version_floor_rejection.lock_or_recover() = Some(message.clone());
+                    }
+                }
+                Err(CoreError::new("version_below_native", message))
+            }
+            Some(_) => {
+                *self.last_version_floor_rejection.lock_or_recover() = None;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn run_pre_download_gates(&self, request: &DownloadRequest) -> CoreResult<()> {
+        self.require_https_urls(&request.url, request.manifest.as_deref())?;
+        self.require_version_not_below_builtin(&request.version)?;
+        self.require_encryption_compiled()?;
+        self.require_session_key(&request.session_key, &request.version)?;
+        if request.manifest.is_none() {
+            self.require_checksum(&request.checksum, &request.version)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_disk_space(&self, needed: u64, version: &str) -> CoreResult<()> {
         let root = self.config().storage_root.clone();
         match fsutil::available_space(&root) {
@@ -244,6 +366,18 @@ impl Engine {
     /// Marks a download failed: ERROR record, `downloadFailed` event, `download_fail` stat.
     pub(crate) fn fail_download(&self, record: &BundleInfo, error: &CoreError, emit_events: bool) {
         self.host.error(format!("Download failed: {}", error.message));
+        if matches!(
+            error.code,
+            "checksum_fail"
+                | "missing_ciphertext_checksum"
+                | "checksum_required"
+                | "decrypt_fail"
+                | "session_key_required"
+                | "encryption_not_enabled"
+                | "signature_fail"
+        ) {
+            self.mark_integrity_blocked_version(record.version_name());
+        }
         self.save_bundle_info(record.id(), Some(&record.with_status(BundleStatus::Error)));
         self.forget_download_progress(record.id());
         // Callers that report failures themselves (plugin methods, the update cycle)
@@ -290,15 +424,13 @@ impl Engine {
 
     /// Downloads, verifies and installs a zip bundle. Blocking.
     pub fn download_zip(&self, request: &DownloadRequest) -> CoreResult<BundleInfo> {
-        self.require_session_key(&request.session_key, &request.version)?;
-        self.require_checksum(&request.checksum, &request.version)?;
+        self.run_pre_download_gates(request)?;
         self.host
             .before_download()
             .map_err(|message| CoreError::new("download_blocked", message))?;
         self.clear_failed_version(&request.version)?;
         let record = self.start_record(request);
         self.progress(record.id(), 0);
-        self.progress(record.id(), 5);
         self.run_download(request, &record)
     }
 
@@ -307,7 +439,12 @@ impl Engine {
     /// Failures leave an ERROR record (see [`Engine::settle_download`]).
     pub(crate) fn run_download(&self, request: &DownloadRequest, record: &BundleInfo) -> CoreResult<BundleInfo> {
         let cancel = self.register_download_token(&request.version);
-        let result = match self.schedule_download(request, record, &cancel) {
+        let scheduled = if request.in_process {
+            None
+        } else {
+            self.schedule_download(request, record, &cancel)
+        };
+        let result = match scheduled {
             Some(scheduled) => self.scheduled_result(request, record, scheduled),
             None => {
                 let result = self.transfer_and_install(request, record, &cancel, false);
@@ -365,8 +502,10 @@ impl Engine {
         resumable: bool,
     ) -> CoreResult<BundleInfo> {
         let id = record.id().to_string();
+        self.run_pre_download_gates(request)?;
         self.check_disk_space(MIN_FREE_BYTES, &request.version)?;
-        self.send_stats("download_zip_start", Some(&request.version), None, None);
+        let attempt_meta = attempt_id_meta(&id);
+        self.send_stats("download_zip_start", Some(&request.version), None, Some(&attempt_meta));
         let storage = self.config().storage_root.clone();
         fs::create_dir_all(&storage).map_err(|error| CoreError::io("Cannot create updater storage", error))?;
         let temp = storage.join(format!("temp_{id}.tmp"));
@@ -377,25 +516,12 @@ impl Engine {
             }
         };
 
-        // Plain zips are hashed while they download; encrypted ones are decrypted
-        // (and the plaintext hashed) while they download. Resumed transfers fall
-        // back to a pass over the file.
-        let plain = storage.join(format!("temp_{id}.plain"));
-        let encrypted = crypto::is_valid_session_key(Some(&request.session_key));
-        let sink = if encrypted {
-            let public_key = self.config().public_key.clone();
-            match crypto::bundle_session_key(&public_key, &request.session_key) {
-                Ok(Some(session)) => fsutil::StreamSink::Decrypt {
-                    key: session.key,
-                    iv: session.iv,
-                    plain: plain.clone(),
-                },
-                _ => fsutil::StreamSink::None,
-            }
-        } else {
-            fsutil::StreamSink::Hash
-        };
-        let attempts = if resumable { 1 } else { MAX_ZIP_ATTEMPTS };
+        // V4 checksums sign ciphertext SHA-256 for encrypted bundles: always hash the raw
+        // downloaded bytes first, verify ciphertext BEFORE decrypting, then decrypt and
+        // verify plaintext SHA-256. Host HTTP/3 transports write directly to `temp`, so
+        // `streamed_hash` is `None` and we hash the file on disk.
+        let encrypted =
+            !self.config().public_key.is_empty() && crypto::is_valid_session_key(Some(&request.session_key));
         let transfer = self.transfer_zip(
             &request.url,
             &request.version,
@@ -403,8 +529,8 @@ impl Engine {
             &temp,
             &info,
             cancel,
-            sink,
-            attempts,
+            fsutil::StreamSink::Hash,
+            MAX_ZIP_ATTEMPTS,
             resumable,
         );
         let streamed_hash = match transfer {
@@ -419,14 +545,14 @@ impl Engine {
                     && !inconsistent
                     && (is_retryable_download_error(&error) || error.code == "download_stopped")
                 {
-                    cleanup(&[&plain]);
+                    // Keep `temp` & `info` so WorkManager resumes the partial file.
                 } else {
-                    cleanup(&[&info, &temp, &plain]);
+                    cleanup(&[&info, &temp]);
                 }
                 return Err(error);
             }
         };
-        let finalized = self.finish_zip_download(request, record, &temp, &plain, streamed_hash, encrypted, cancel);
+        let finalized = self.finish_zip_download(request, record, &temp, streamed_hash, encrypted, cancel);
         if let Err(error) = &finalized {
             // The transfer succeeded but the bundle could not be finalized
             // (decrypt, checksum, unzip, move or install).
@@ -437,15 +563,13 @@ impl Engine {
         finalized
     }
 
-    /// Everything after a successful zip transfer: decrypted-file move, verification,
+    /// Everything after a successful zip transfer: verification (V4 ciphertext before AES),
     /// extraction and install.
-    #[allow(clippy::too_many_arguments)]
     fn finish_zip_download(
         &self,
         request: &DownloadRequest,
         record: &BundleInfo,
         temp: &Path,
-        plain: &Path,
         streamed_hash: Option<String>,
         encrypted: bool,
         cancel: &Cancel,
@@ -457,21 +581,13 @@ impl Engine {
                 let _ = fs::remove_file(path);
             }
         };
-        // Decrypted while downloading: the plaintext replaces the ciphertext.
-        let streamed_hash = match streamed_hash {
-            Some(hash) if encrypted => match fs::rename(plain, temp) {
-                Ok(()) => Some(hash),
-                Err(_) => {
-                    cleanup(&[temp, plain]);
-                    return Err(CoreError::new("unzip_fail", "Cannot move the decrypted bundle"));
-                }
-            },
-            other => {
-                cleanup(&[plain]);
-                other
-            }
-        };
-        self.send_stats("download_zip_complete", Some(&request.version), None, None);
+        let attempt_meta = attempt_id_meta(&id);
+        self.send_stats(
+            "download_zip_complete",
+            Some(&request.version),
+            None,
+            Some(&attempt_meta),
+        );
         self.progress(&id, 71);
 
         let verified = self.verify_zip(temp, request, streamed_hash, encrypted);
@@ -530,11 +646,8 @@ impl Engine {
         Ok(installed)
     }
 
-    /// Decrypts (when encrypted) and checks the zip against the expected checksum
-    /// before anything is extracted. Returns the SHA-256 of the plain zip.
-    /// `streamed_hash` is the SHA-256 computed while downloading (absent after a
-    /// resume); for an encrypted zip it is the plaintext hash and `zip` already
-    /// holds the plaintext.
+    /// Verifies (V4 ciphertext SHA-256 BEFORE AES decryption) and decrypts an encrypted zip,
+    /// then checks the plaintext SHA-256 before extraction. Returns the SHA-256 of the plain zip.
     fn verify_zip(
         &self,
         zip: &Path,
@@ -543,31 +656,37 @@ impl Engine {
         encrypted: bool,
     ) -> CoreResult<String> {
         let public_key = self.config().public_key.clone();
-        let mut expected = request.checksum.clone();
-        let mut plain_hash = streamed_hash;
-        if encrypted && plain_hash.is_some() {
-            expected = crypto::decrypt_checksum(&request.checksum, &public_key)?;
-        } else if crypto::is_valid_session_key(Some(&request.session_key)) {
-            let decrypted =
-                crypto::bundle_session_key(&public_key, &request.session_key).and_then(|session| match session {
-                    Some(session) => {
-                        crypto::aes_cbc::decrypt_file_in_place_hashed(zip, &session.key, &session.iv).map(Some)
-                    }
-                    None => Ok(None),
-                });
-            // The checksum covers the decrypted zip.
-            plain_hash = decrypted.map_err(|error| {
-                self.send_stats("decrypt_fail", Some(&request.version), None, None);
-                CoreError::new("decrypt_fail", format!("AES file decryption failed: {}", error.message))
-            })?;
-            expected = crypto::decrypt_checksum(&request.checksum, &public_key)?;
-        } else if !public_key.is_empty() {
-            expected = crypto::decrypt_checksum(&request.checksum, &public_key)?;
-        }
-        let actual = match plain_hash {
-            Some(hash) => hash,
-            None => crypto::checksum::sha256_file(zip)?,
-        };
+        let signed = crypto::decrypt_bundle_checksum(&request.checksum, &public_key)?;
+        let expected = signed.plain;
+        let actual =
+            if encrypted || (!public_key.is_empty() && crypto::is_valid_session_key(Some(&request.session_key))) {
+                self.require_encryption_compiled()?;
+                let expected_ciphertext = signed.ciphertext.as_deref().unwrap_or_default();
+                let cipher_check = match streamed_hash.as_deref() {
+                    Some(digest) => crypto::verify_ciphertext_digest(digest, expected_ciphertext),
+                    None => crypto::verify_ciphertext_checksum(zip, expected_ciphertext),
+                };
+                if let Err(error) = cipher_check {
+                    self.host.error(&error.message);
+                    self.send_stats("checksum_fail", Some(&request.version), None, None);
+                    return Err(error);
+                }
+                let session = crypto::bundle_session_key(&public_key, &request.session_key)?.ok_or_else(|| {
+                    CoreError::new(
+                        "session_key_required",
+                        "Session key required when public key is present",
+                    )
+                })?;
+                crypto::aes_cbc::decrypt_file_in_place_hashed(zip, &session.key, &session.iv).map_err(|error| {
+                    self.send_stats("decrypt_fail", Some(&request.version), None, None);
+                    CoreError::new("decrypt_fail", format!("AES file decryption failed: {}", error.message))
+                })?
+            } else {
+                match streamed_hash {
+                    Some(hash) => hash,
+                    None => crypto::checksum::sha256_file(zip)?,
+                }
+            };
         // Exact match, as both native implementations compared the zip checksum.
         if expected != actual {
             self.host.error("Checksum mismatch");
@@ -616,14 +735,29 @@ impl Engine {
                     let _ = fs::remove_file(temp);
                 }
                 Err((error, retryable)) => {
-                    if !retryable || attempt >= attempts || cancel.is_cancelled() {
+                    let can_retry = if resume {
+                        retryable && is_inline_retryable_transfer_error(&error)
+                    } else {
+                        retryable
+                    };
+                    if !can_retry || attempt >= attempts || cancel.is_cancelled() {
                         return Err(error);
                     }
+                    let delay_ms = if resume {
+                        INLINE_RETRY_BACKOFFS_MS
+                            .get((attempt - 1) as usize)
+                            .copied()
+                            .unwrap_or(500)
+                    } else {
+                        500 * u64::from(attempt)
+                    };
                     self.host.warn(format!(
-                        "Download attempt {attempt} failed ({}), retrying",
+                        "Download attempt {attempt} failed ({}), retrying in {delay_ms}ms",
                         error.message
                     ));
-                    std::thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+                    if !sleep_cancelable(delay_ms, cancel) {
+                        return Err(CoreError::new("download_stopped", "Download cancelled"));
+                    }
                 }
             }
         }
@@ -645,12 +779,15 @@ impl Engine {
         } else {
             Vec::new()
         };
-        // Hashed while writing when the whole body comes in this response.
+        // Hashed while writing when the whole body comes in this response. A host transport
+        // appends directly to `temp`: hashed on disk after transfer.
         let mut file: Option<fsutil::BlockWriter> = None;
         let mut written: u64 = 0;
+        let mut base: u64 = 0;
         let mut expected_total: Option<u64> = None;
         let mut offset: u64 = 0;
         let mut last_percent = 0;
+        let mut emitted_one_percent = false;
         let mut plan_status = 0u16;
         let mut content_range = None;
         let mut body_len: Option<u64> = None;
@@ -658,75 +795,99 @@ impl Engine {
             kind: crate::net::NetErrorKind::Io,
             message: "download_stopped".into(),
         };
-        let result = self.http.download(url, &headers, &mut |event| match event {
-            crate::net::Stream::Head(head) => {
-                if !(head.status == 200 || head.status == 206) {
-                    return Err(NetError {
-                        kind: crate::net::NetErrorKind::Network,
-                        message: format!("HTTP error: {}", head.status),
-                    });
-                }
-                let plan = crate::http::plan_zip_resume_write(
-                    head.status as i64,
-                    existing as i64,
-                    head.header("Content-Range"),
-                )
-                .map_err(|code| NetError {
-                    kind: crate::net::NetErrorKind::Network,
-                    message: code.to_string(),
-                })?;
-                plan_status = plan.response_code as u16;
-                offset = plan.write_offset as u64;
-                content_range = head.header("Content-Range").map(str::to_string);
-                body_len = head.content_length;
-                let append = crate::http::should_append_http_body(plan.response_code, existing as i64);
-                expected_total = head
-                    .content_length
-                    .map(|length| if append { length + offset } else { length });
-                if let (Some(total), Some(free)) = (expected_total, fsutil::available_space(temp)) {
-                    if free < total.saturating_mul(2) {
+        let result = self
+            .http
+            .download_to(url, &headers, Some(temp), &mut |event| match event {
+                crate::net::Stream::Head(head) => {
+                    if !(head.status == 200 || head.status == 206) {
                         return Err(NetError {
-                            kind: crate::net::NetErrorKind::Io,
-                            message: "insufficient_disk_space".into(),
+                            kind: crate::net::NetErrorKind::Network,
+                            message: format!("HTTP error: {}", head.status),
                         });
                     }
+                    let plan = crate::http::plan_zip_resume_write(
+                        head.status as i64,
+                        existing as i64,
+                        head.header("Content-Range"),
+                    )
+                    .map_err(|code| NetError {
+                        kind: crate::net::NetErrorKind::Network,
+                        message: code.to_string(),
+                    })?;
+                    plan_status = plan.response_code as u16;
+                    offset = plan.write_offset as u64;
+                    content_range = head.header("Content-Range").map(str::to_string);
+                    body_len = head.content_length;
+                    let append = crate::http::should_append_http_body(plan.response_code, existing as i64);
+                    expected_total = head
+                        .content_length
+                        .map(|length| if append { length + offset } else { length });
+                    if let (Some(total), Some(free)) = (expected_total, fsutil::available_space(temp)) {
+                        if free < total.saturating_mul(2) {
+                            return Err(NetError {
+                                kind: crate::net::NetErrorKind::Io,
+                                message: "insufficient_disk_space".into(),
+                            });
+                        }
+                    }
+                    let handle = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .append(append)
+                        .truncate(!append)
+                        .open(temp)
+                        .map_err(|error| NetError {
+                            kind: crate::net::NetErrorKind::Io,
+                            message: error.to_string(),
+                        })?;
+                    written = if append { existing } else { 0 };
+                    base = written;
+                    if head.body_in_file {
+                        return Ok(());
+                    }
+                    // A resumed body only covers the tail: no streamed result.
+                    let sink = if append { fsutil::StreamSink::None } else { sink.clone() };
+                    file = Some(fsutil::BlockWriter::new(handle, sink));
+                    Ok(())
                 }
-                let handle = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .append(append)
-                    .truncate(!append)
-                    .open(temp)
-                    .map_err(|error| NetError {
+                crate::net::Stream::Chunk(chunk) => {
+                    if cancel.is_cancelled() {
+                        return Err(stopped());
+                    }
+                    let handle = file.as_mut().ok_or_else(stopped)?;
+                    handle.write(chunk).map_err(|error| NetError {
                         kind: crate::net::NetErrorKind::Io,
                         message: error.to_string(),
                     })?;
-                written = if append { existing } else { 0 };
-                // A resumed body only covers the tail: no streamed result.
-                let sink = if append { fsutil::StreamSink::None } else { sink.clone() };
-                file = Some(fsutil::BlockWriter::new(handle, sink));
-                Ok(())
-            }
-            crate::net::Stream::Chunk(chunk) => {
-                if cancel.is_cancelled() {
-                    return Err(stopped());
-                }
-                let handle = file.as_mut().ok_or_else(stopped)?;
-                handle.write(chunk).map_err(|error| NetError {
-                    kind: crate::net::NetErrorKind::Io,
-                    message: error.to_string(),
-                })?;
-                written += chunk.len() as u64;
-                if let Some(total) = expected_total.filter(|total| *total > 0) {
-                    let percent = (((written as f64 / total as f64) * 100.0) as i64).clamp(10, 70);
-                    if percent >= last_percent + 10 {
-                        last_percent = (percent / 10) * 10;
-                        self.progress(id, last_percent);
+                    written += chunk.len() as u64;
+                    if !emitted_one_percent && written > 0 {
+                        emitted_one_percent = true;
+                        self.progress(id, 1);
                     }
+                    if let Some(percent) =
+                        zip_progress_step(written, expected_total, &mut last_percent, &mut emitted_one_percent)
+                    {
+                        self.progress(id, percent);
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        });
+                crate::net::Stream::Written(total) => {
+                    if cancel.is_cancelled() {
+                        return Err(stopped());
+                    }
+                    written = base + total;
+                    if !emitted_one_percent && written > 0 {
+                        emitted_one_percent = true;
+                        self.progress(id, 1);
+                    }
+                    if let Some(percent) =
+                        zip_progress_step(written, expected_total, &mut last_percent, &mut emitted_one_percent)
+                    {
+                        self.progress(id, percent);
+                    }
+                    Ok(())
+                }
+            });
         let streamed_hash = match file.map(fsutil::BlockWriter::finish) {
             Some(Ok(hash)) => hash,
             Some(Err(error)) => {
@@ -854,6 +1015,42 @@ impl Engine {
                 }
             }
         }
+    }
+}
+
+/// Helper returning `{ "attempt_id": id }` metadata map for download stats (PR #1021).
+pub(crate) fn attempt_id_meta(id: &str) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("attempt_id".into(), json!(id));
+    map
+}
+
+/// Zip transfer progress: emits 1% once data begins arriving (never on non-2xx heads),
+/// then 10..=70% in steps of 10.
+fn zip_progress_step(
+    written: u64,
+    expected_total: Option<u64>,
+    last_percent: &mut i64,
+    emitted_one_percent: &mut bool,
+) -> Option<i64> {
+    if written > 0 && !*emitted_one_percent && *last_percent == 0 {
+        *emitted_one_percent = true;
+        if let Some(total) = expected_total.filter(|total| *total > 0) {
+            let percent = (((written as f64 / total as f64) * 100.0) as i64).clamp(1, 70);
+            if percent >= 10 {
+                *last_percent = (percent / 10) * 10;
+                return Some(*last_percent);
+            }
+        }
+        return Some(1);
+    }
+    let total = expected_total.filter(|total| *total > 0)?;
+    let percent = (((written as f64 / total as f64) * 100.0) as i64).clamp(10, 70);
+    if percent >= *last_percent + 10 {
+        *last_percent = (percent / 10) * 10;
+        Some(*last_percent)
+    } else {
+        None
     }
 }
 

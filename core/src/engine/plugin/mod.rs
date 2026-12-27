@@ -43,9 +43,8 @@ pub const DOWNLOAD_STUCK_TIMEOUT: Duration = Duration::from_secs(600);
 const OBSOLETE_DELETE_PACING: Duration = Duration::from_millis(75);
 
 /// Hook names the plugin layer calls on the host ([`crate::host::Host::hook`]).
-/// A bundle that has not confirmed itself yet (`notifyAppReady`) gets at least this long before
-/// it is rolled back, on both platforms: its first load can be slow on a busy or old device.
-pub const PENDING_BUNDLE_MIN_APP_READY_TIMEOUT_MS: u64 = 30_000;
+/// Retries for interrupted auto-update downloads (PR #1024).
+pub const MAX_INCOMPLETE_DOWNLOAD_RETRIES: i64 = 3;
 
 pub mod hooks {
     /// `{ path, isBuiltin, readyGeneration, readyScript }` -> `{ ok, guard? }`: inject `readyScript`
@@ -90,6 +89,14 @@ pub mod keys {
     pub const STATS_URL: &str = "CapacitorUpdater.statsUrl";
     pub const CHANNEL_URL: &str = "CapacitorUpdater.channelUrl";
     pub const DEFAULT_CHANNEL: &str = "CapacitorUpdater.defaultChannel";
+    pub const DEFAULT_CHANNEL_FROM_SET_CHANNEL: &str = "CapacitorUpdater.defaultChannelFromSetChannel";
+    pub const INCOMPLETE_RETRY_COUNT_PREFIX: &str = "capgo_incomplete_retry_count_";
+    pub const RECOVERED_FAILURE_PREFIX: &str = "capgo_recovered_failure_";
+    pub const INCOMPLETE_FAIL_REPORTED_PREFIX: &str = "capgo_incomplete_fail_reported_";
+    pub const INTEGRITY_BLOCKED_VERSION_PREFIX: &str = "capgo_integrity_blocked_version_";
+    pub const INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX: &str = "capgo_interrupted_download_bundle_";
+    pub const INCOMPLETE_RETRY_RESERVATION_PREFIX: &str = "capgo_incomplete_retry_reserved_";
+    pub const RETRY_CHARGE_PENDING_PREFIX: &str = "capgo_incomplete_retry_charge_attempt_";
     pub const PREVIEW_SESSION: &str = "CapacitorUpdater.previewSession";
     pub const PREVIEW_ALERT_PENDING: &str = "CapacitorUpdater.previewSessionAlertPending";
     pub const PREVIEW_SESSIONS: &str = "CapacitorUpdater.previewSessions";
@@ -133,6 +140,10 @@ pub struct PluginConfig {
     pub allow_modify_app_id: bool,
     pub allow_manual_bundle_error: bool,
     pub allow_preview: bool,
+    pub https_only: bool,
+    pub builtin_minimum: bool,
+    pub http3: bool,
+    pub encryption_compiled: bool,
     pub persist_custom_id: bool,
     pub persist_modify_url: bool,
     pub allow_set_default_channel: bool,
@@ -152,7 +163,7 @@ pub struct PluginConfig {
     pub no_backup_dir: std::path::PathBuf,
     /// `_reload` waits for `notifyAppReady` (Android) or returns once the path is applied (iOS).
     pub reload_waits_for_app_ready: bool,
-    /// Minimum rollback delay while the current bundle is not yet confirmed (Android: 30 s).
+    /// Optional floor on rollback delay while the current bundle is not yet confirmed (0 = honor `appReadyTimeout`, PR #1019).
     pub pending_bundle_min_timeout_ms: u64,
     /// Report crashes from session markers (iOS; Android reports ApplicationExitInfo instead).
     pub track_unclean_exits: bool,
@@ -190,7 +201,14 @@ impl PluginConfig {
         let native = native.as_object().unwrap_or(&empty);
         let mut warnings = Vec::new();
 
-        // autoUpdate: boolean (legacy, combined with directUpdate) or a mode string.
+        // v9.0.0 removed `directUpdate`; warn when present and ignore it.
+        if object.contains_key("directUpdate") {
+            warnings.push(
+                "The directUpdate config option was removed in 9.0.0 and is ignored. Use autoUpdate: \"atInstall\", \"onLaunch\" or \"always\" instead."
+                    .to_string(),
+            );
+        }
+        // autoUpdate: boolean or a mode string.
         let configured = match object.get("autoUpdate") {
             Some(Value::String(value)) => Some(value.clone()),
             Some(Value::Bool(value)) => Some(value.to_string()),
@@ -209,25 +227,17 @@ impl PluginConfig {
             other => {
                 let enabled = other.map_or(true, |value| value == "true");
                 if enabled {
-                    let direct = match object.get("directUpdate") {
-                        Some(Value::String(value)) => match value.as_str() {
-                            "true" => policy::AUTO_UPDATE_ALWAYS.to_string(),
-                            "false" | "atInstall" | "onLaunch" | "always" => value.clone(),
-                            other => {
-                                warnings.push(format!(
-                                    "Invalid directUpdate value: \"{other}\". Supported values are: false, true, \"always\", \"atInstall\", \"onLaunch\". Defaulting to \"false\"."
-                                ));
-                                policy::DIRECT_UPDATE_DISABLED.to_string()
-                            }
-                        },
-                        Some(Value::Bool(true)) => policy::AUTO_UPDATE_ALWAYS.to_string(),
-                        _ => policy::DIRECT_UPDATE_DISABLED.to_string(),
-                    };
-                    policy::auto_update_mode_for_legacy_direct_update_mode(&direct).to_string()
+                    policy::AUTO_UPDATE_BACKGROUND.to_string()
                 } else {
                     policy::AUTO_UPDATE_OFF.to_string()
                 }
             }
+        };
+        let allow_preview = object_bool(object, "allowPreview", false);
+        let http3 = if object.contains_key("http3") {
+            object_bool(object, "http3", true)
+        } else {
+            object_bool(object, "systemHttp", true)
         };
         let direct_update_mode = policy::direct_update_mode_for_auto_update_mode(&auto_update_mode).to_string();
         let native_version = native
@@ -253,8 +263,12 @@ impl PluginConfig {
             allow_modify_url: object_bool(object, "allowModifyUrl", false),
             allow_modify_app_id: object_bool(object, "allowModifyAppId", false),
             allow_manual_bundle_error: object_bool(object, "allowManualBundleError", false),
-            allow_preview: object_bool(object, "allowPreview", false),
-            persist_custom_id: object_bool(object, "persistCustomId", false),
+            allow_preview,
+            https_only: object_bool(object, "httpsOnly", true),
+            builtin_minimum: object_bool(object, "builtinMinimum", !allow_preview),
+            http3,
+            encryption_compiled: object_bool(object, "encryptionCompiled", true),
+            persist_custom_id: object_bool(object, "persistCustomId", true),
             persist_modify_url: object_bool(object, "persistModifyUrl", false),
             allow_set_default_channel: object_bool(object, "allowSetDefaultChannel", true),
             persist_default_channel_on_reinstall: object_bool(object, "persistDefaultChannelOnReinstall", true),
@@ -291,7 +305,7 @@ impl PluginConfig {
             pending_bundle_min_timeout_ms: native
                 .get("pendingBundleMinAppReadyTimeoutMs")
                 .and_then(Value::as_u64)
-                .unwrap_or(PENDING_BUNDLE_MIN_APP_READY_TIMEOUT_MS),
+                .unwrap_or(0),
             track_unclean_exits: native
                 .get("trackUncleanExits")
                 .and_then(Value::as_bool)
@@ -350,6 +364,8 @@ pub struct PluginState {
     pub foreground_handled: bool,
     /// The bundle the running update cycle downloads.
     pub cycle_download: Option<CycleDownload>,
+    /// Bundle id currently undergoing rollback to prevent concurrent double-rollback (PR #986).
+    pub rolling_back_bundle_id: Option<String>,
 }
 
 /// Download of the running update cycle.
@@ -600,6 +616,11 @@ impl Engine {
     #[cfg(any(test, feature = "test-support"))]
     pub fn plugin_terminate_for_tests(&self) {
         self.app_terminated();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn plugin_check_revert_for_tests(&self) {
+        self.check_revert();
     }
 
     /// Runs lifecycle work off the caller's thread (hosts call from the UI thread), one task

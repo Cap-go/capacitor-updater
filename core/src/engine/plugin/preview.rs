@@ -558,6 +558,9 @@ impl Engine {
     }
 
     fn refresh_preview_from_payload(&self, url: &str) -> Result<bool, CoreError> {
+        if !crate::policy::is_url_allowed_by_https_only(url, self.config().https_only) {
+            return Err(CoreError::new("https_only", crate::policy::https_only_message(url)));
+        }
         let payload = self.fetch_json(url)?;
         let version = payload
             .get("version")
@@ -610,6 +613,7 @@ impl Engine {
             ));
         }
         let url = if url.is_empty() { NO_ZIP_URL.to_string() } else { url };
+        self.require_https_urls(&url, manifest.as_deref())?;
         let bundle = self.download_bundle(&url, &version, &text("sessionKey"), &text("checksum"), manifest)?;
         if bundle.is_error() {
             return Err(CoreError::new(
@@ -764,6 +768,12 @@ impl Engine {
             self.preview_loader(false, "preview-session-invalid-payload");
             return Err(Rejection::new("Invalid preview payloadUrl"));
         }
+        if let Some(url) = payload_url.as_deref() {
+            if !crate::policy::is_url_allowed_by_https_only(url, self.config().https_only) {
+                self.preview_loader(false, "preview-session-insecure-payload");
+                return Err(Rejection::new(crate::policy::https_only_message(url)));
+            }
+        }
         if !self.prepare_preview_fallback_if_needed() {
             self.preview_loader(false, "preview-session-fallback-failed");
             return Err(Rejection::new("Could not save current bundle as preview fallback"));
@@ -895,6 +905,12 @@ impl Engine {
     }
 
     fn preview_update(&self, id: &str, preview: &Value, payload_url: &str, download: bool) -> Result<Value, CoreError> {
+        if !crate::policy::is_url_allowed_by_https_only(payload_url, self.config().https_only) {
+            return Err(CoreError::new(
+                "https_only",
+                crate::policy::https_only_message(payload_url),
+            ));
+        }
         let payload = self.fetch_json(payload_url)?;
         let version = payload
             .get("version")

@@ -394,8 +394,11 @@ function buildCrypto() {
   const shortIvSession = `${Buffer.alloc(8, 1).toString('base64')}:${encryptedKey.toString('base64')}`;
   const garbageKeySession = `${iv.toString('base64')}:${crypto.randomBytes(256).toString('base64')}`;
 
+  const HASH_CIPHER = sha256Hex(Buffer.from('capgo-a-cipher'));
   const checksumPlain = Buffer.from(HASH_A, 'hex');
-  const checksumCipher = privateEncrypt(checksumPlain);
+  const checksumV4Payload = Buffer.concat([checksumPlain, Buffer.from(HASH_CIPHER, 'hex')]);
+  const checksumV4Cipher = privateEncrypt(checksumV4Payload);
+  const checksumLegacy32 = privateEncrypt(checksumPlain);
   const crcCipher = privateEncrypt(Buffer.from('deadbeef', 'hex'));
 
   const hex = (buffer) => buffer.toString('hex');
@@ -447,9 +450,11 @@ function buildCrypto() {
       expect: { checksum },
     })),
     decryptChecksum: [
-      ['hex-sha256', null, hex(checksumCipher), { checksum: HASH_A }],
-      ['base64-legacy', null, checksumCipher.toString('base64'), { checksum: HASH_A }],
-      ['crc32-payload', null, hex(crcCipher), { checksum: 'deadbeef' }],
+      ['v4-hex', null, hex(checksumV4Cipher), { checksum: HASH_A, ciphertextChecksum: HASH_CIPHER }],
+      ['base64-legacy', null, checksumV4Cipher.toString('base64'), { error: 'invalid_checksum' }],
+      ['odd-length-hex', null, hex(checksumV4Cipher).slice(0, -1), { error: 'invalid_checksum' }],
+      ['plaintext-only-32-bytes', null, hex(checksumLegacy32), { error: 'invalid_checksum' }],
+      ['crc32-payload', null, hex(crcCipher), { error: 'invalid_checksum' }],
       ['no-public-key-passthrough', '', 'not-encrypted', { checksum: 'not-encrypted' }],
       ['wrong-size', null, '00'.repeat(255), { error: 'checksum_not_encrypted' }],
       ['not-rsa-block', null, 'ff'.repeat(256), { error: 'decrypt_failed' }],

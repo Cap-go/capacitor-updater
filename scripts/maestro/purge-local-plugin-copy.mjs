@@ -1,6 +1,9 @@
 import { readdirSync, rmSync } from 'node:fs';
 import { exampleAppDir, repoRoot } from './scenarios.mjs';
 
+// The example app owns the detach step (it is also its postinstall); Maestro prep reuses it.
+export { detachLocalPluginManifest } from '../../example-app/scripts/detach-plugin-manifest.mjs';
+
 /**
  * Bun's file:.. store can keep removed native sources across CI cache restores.
  * Drop cached plugin copies before reinstalling so deleted Swift files are gone.

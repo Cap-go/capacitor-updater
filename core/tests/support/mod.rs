@@ -29,6 +29,8 @@ impl TestEngine {
             "bundleRoot": dir.path().join("versions").to_string_lossy(),
             "storageRoot": dir.path().to_string_lossy(),
             "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+            // Local FakeServer uses plain http://; dedicated tests pass httpsOnly: true explicitly.
+            "httpsOnly": false,
         });
         if let (Some(config), Some(extra)) = (config.as_object_mut(), extra.as_object()) {
             for (key, value) in extra {

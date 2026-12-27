@@ -54,21 +54,39 @@ impl CbcDecryptor {
         if ciphertext.is_empty() {
             return;
         }
-        let mut blocks: Vec<aes::Block> = ciphertext
-            .chunks_exact(BLOCK)
-            .map(aes::Block::clone_from_slice)
-            .collect();
-        self.cipher.decrypt_blocks(&mut blocks);
-        for (plain, cipher_chunk) in blocks.iter().zip(ciphertext.chunks_exact(BLOCK)) {
-            let mut block = [0u8; BLOCK];
-            for i in 0..BLOCK {
-                block[i] = plain[i] ^ self.previous[i];
+        const BATCH_BLOCKS: usize = 256;
+        out.reserve(ciphertext.len());
+        let mut batch = [*aes::Block::from_slice(&[0u8; BLOCK]); BATCH_BLOCKS];
+        let mut plain_batch = [0u8; BATCH_BLOCKS * BLOCK];
+        let mut prev = u128::from_ne_bytes(self.previous);
+        for chunk in ciphertext.chunks(BATCH_BLOCKS * BLOCK) {
+            let count = chunk.len() / BLOCK;
+            for (slot, raw) in batch[..count].iter_mut().zip(chunk.chunks_exact(BLOCK)) {
+                slot.copy_from_slice(raw);
             }
-            self.previous.copy_from_slice(cipher_chunk);
-            if let Some(ready) = self.pending.replace(block) {
+            self.cipher.decrypt_blocks(&mut batch[..count]);
+            for (index, (decrypted, cipher_chunk)) in batch[..count].iter().zip(chunk.chunks_exact(BLOCK)).enumerate() {
+                let plain_arr: [u8; BLOCK] = (*decrypted).into();
+                let cipher_arr: [u8; BLOCK] = cipher_chunk.try_into().expect("full block");
+                let xored = (u128::from_ne_bytes(plain_arr) ^ prev).to_ne_bytes();
+                prev = u128::from_ne_bytes(cipher_arr);
+                let offset = index * BLOCK;
+                plain_batch[offset..offset + BLOCK].copy_from_slice(&xored);
+            }
+            let produced = &plain_batch[..count * BLOCK];
+            // Withhold the last block until finish() validates and strips PKCS#7 padding.
+            let last_start = produced.len() - BLOCK;
+            if let Some(ready) = self
+                .pending
+                .replace(produced[last_start..].try_into().expect("full block"))
+            {
                 out.extend_from_slice(&ready);
             }
+            if last_start > 0 {
+                out.extend_from_slice(&produced[..last_start]);
+            }
         }
+        self.previous = prev.to_ne_bytes();
     }
 
     /// Validates and strips PKCS#7 padding from the final block.

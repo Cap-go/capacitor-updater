@@ -111,6 +111,60 @@ fn run(group: &str, input: &Value, temp: &Path) -> Result<Value, String> {
                 req_bool(input, "plannedDirectUpdate"),
             )
         }),
+        "builtinMinimum" => {
+            let bundle_version = req_str(input, "bundleVersion");
+            let native_version = req_str(input, "nativeVersion");
+            let enabled = req_bool(input, "builtinMinimum");
+            let cmp = policy::compare_core_version_strings(bundle_version, native_version);
+            let order = match cmp {
+                None => "unparseable",
+                Some(std::cmp::Ordering::Less) => "below",
+                Some(std::cmp::Ordering::Equal) => "same",
+                Some(std::cmp::Ordering::Greater) => "above",
+            };
+            let blocked = enabled && cmp == Some(std::cmp::Ordering::Less);
+            json!({ "order": order, "blocked": blocked })
+        }
+        "httpsOnly" => json!({
+            "allowed": policy::is_url_allowed_by_https_only(
+                req_str(input, "url"),
+                req_bool(input, "httpsOnly"),
+            )
+        }),
+        "sessionKeyRequired" => {
+            let public_key_present = req_bool(input, "publicKeyPresent");
+            let valid = crypto::is_valid_session_key(opt_str(input, "sessionKey"));
+            json!({
+                "sessionKeyValid": valid,
+                "required": public_key_present && !valid,
+            })
+        }
+        "ciphertextChecksum" => {
+            let path = write_temp(temp, "ciphertext.bin", req_str(input, "content").as_bytes());
+            let expected = opt_str(input, "expectedSha256").unwrap_or_default();
+            let result = match crypto::verify_ciphertext_checksum(&path, expected) {
+                Ok(()) => "ok",
+                Err(error) if error.code == "missing_ciphertext_checksum" => "missing",
+                Err(error) if error.code == "checksum_fail" => "mismatch",
+                Err(error) => return Err(error.code.to_string()),
+            };
+            json!({ "result": result })
+        }
+        "allowSetDefaultChannel" => {
+            let engine = capgo_updater_core::engine::Engine::new(
+                std::sync::Arc::new(capgo_updater_core::host::MemoryHost::default()),
+                &json!({ "bundleRoot": temp.join("allow-channel").to_string_lossy() }),
+            )
+            .map_err(code)?;
+            let op = req_str(input, "operation");
+            let allow = req_bool(input, "allowSetDefaultChannel");
+            let res = match op {
+                "set" => engine.set_channel(req_str(input, "channel"), None, allow, ""),
+                "unset" => engine.unset_channel(None, "", allow),
+                other => panic!("unknown allowSetDefaultChannel op: {other}"),
+            };
+            Value::Object(res)
+        }
         "updateResponseKind" => json!({
             "kind": policy::normalized_update_response_kind(opt_str(input, "kind"))
         }),
@@ -213,10 +267,15 @@ fn run(group: &str, input: &Value, temp: &Path) -> Result<Value, String> {
             let path = write_temp(temp, "checksum.bin", &content.repeat(repeat));
             json!({ "checksum": crypto::checksum::sha256_file(&path).map_err(code)? })
         }
-        "decryptChecksum" => json!({
-            "checksum": crypto::decrypt_checksum(str_or_empty(input, "checksum"), str_or_empty(input, "publicKey"))
-                .map_err(code)?
-        }),
+        "decryptChecksum" => {
+            let res =
+                crypto::decrypt_bundle_checksum(str_or_empty(input, "checksum"), str_or_empty(input, "publicKey"))
+                    .map_err(code)?;
+            match res.ciphertext {
+                Some(ciphertext) => json!({ "checksum": res.plain, "ciphertextChecksum": ciphertext }),
+                None => json!({ "checksum": res.plain }),
+            }
+        }
         // What download.rs runs on a zip: session key, then in-place AES-CBC decryption.
         "decryptFile" => {
             let path = write_temp(
@@ -310,7 +369,13 @@ fn rust_core_matches_shared_contract() {
             &json!({ "publicKey": pem, "checksum": case["input"]["checksumHex"] }),
             temp,
         )
-        .map(|value| json!({ "decryptedHex": value["checksum"] }));
+        .map(|value| match value.get("ciphertextChecksum") {
+            Some(ciphertext) => json!({
+                "decryptedHex": value["checksum"],
+                "ciphertextHex": ciphertext,
+            }),
+            None => json!({ "decryptedHex": value["checksum"] }),
+        });
         report.check(case["id"].as_str().unwrap(), actual, Some(&case["expect"]), None);
     }
     for case in cases("calcKeyId") {

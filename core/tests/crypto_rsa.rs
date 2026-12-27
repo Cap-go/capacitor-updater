@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use capgo_updater_core::crypto::{self, rsa::unpad_type1, RsaPublicKey};
-use capgo_updater_core::text::{hex_decode, hex_encode};
+use capgo_updater_core::text::hex_decode;
 use rsa::pkcs1::EncodeRsaPublicKey;
 use serde_json::Value;
 
@@ -71,10 +71,13 @@ fn type_one_padding_requires_complete_valid_block() {
 
 #[test]
 fn checksum_key_cache_handles_invalid_keys_rotation_and_concurrent_callers() {
-    let vector = signed_vector();
-    let checksum = hex_encode(&vector.ciphertext);
-    let expected = hex_encode(&vector.plaintext);
-    assert_eq!(crypto::decrypt_checksum(&checksum, &vector.key).unwrap(), expected);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../native-contract-tests/crypto-rsa.json");
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let case = &fixture["decryptChecksum"][0];
+    let key = fixture["publicKeyPem"].as_str().unwrap().to_string();
+    let checksum = case["input"]["checksumHex"].as_str().unwrap().to_string();
+    let expected = case["expect"]["decryptedHex"].as_str().unwrap().to_string();
+    assert_eq!(crypto::decrypt_checksum(&checksum, &key).unwrap(), expected);
     for invalid in ["not-a-public-key", "YWJj"] {
         assert!(RsaPublicKey::from_pem(invalid).is_err(), "{invalid}");
         assert_eq!(
@@ -87,14 +90,14 @@ fn checksum_key_cache_handles_invalid_keys_rotation_and_concurrent_callers() {
     let other_pem = other.to_public_key().to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap();
     assert!(crypto::decrypt_checksum(&checksum, &other_pem).is_err());
     assert_eq!(
-        crypto::decrypt_checksum(&checksum, &vector.key).unwrap(),
+        crypto::decrypt_checksum(&checksum, &key).unwrap(),
         expected,
         "switching keys must not keep the previous key"
     );
 
     std::thread::scope(|scope| {
         for index in 0..32 {
-            let (checksum, expected, key, other_pem) = (&checksum, &expected, &vector.key, &other_pem);
+            let (checksum, expected, key, other_pem) = (&checksum, &expected, &key, &other_pem);
             scope.spawn(move || {
                 for round in 0..4 {
                     if (index + round) % 2 == 0 {
@@ -108,7 +111,7 @@ fn checksum_key_cache_handles_invalid_keys_rotation_and_concurrent_callers() {
     });
 
     // Keys pasted into JSON config sometimes keep literal "\n" sequences.
-    let escaped = vector.key.replace('\n', "\\n");
+    let escaped = key.replace('\n', "\\n");
     assert_eq!(crypto::decrypt_checksum(&checksum, &escaped).unwrap(), expected);
 }
 

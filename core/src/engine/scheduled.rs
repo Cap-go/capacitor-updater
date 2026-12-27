@@ -147,6 +147,10 @@ impl Engine {
             "isProd": config.is_prod,
             "previewSession": config.preview_session,
             "allowHttpsToHttpRedirect": config.allow_https_to_http_redirect,
+            "httpsOnly": config.https_only,
+            "builtinMinimum": config.builtin_minimum,
+            "http3": config.http3,
+            "encryptionCompiled": config.encryption_compiled,
             "timeoutMs": config.timeout_ms,
             "publicKey": config.public_key,
         })

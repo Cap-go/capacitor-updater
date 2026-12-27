@@ -80,8 +80,10 @@ fn session_key() -> String {
 }
 
 fn encrypted_checksum(plain: &[u8]) -> String {
-    let digest = capgo_updater_core::text::hex_decode(&sha256(plain)).unwrap();
-    capgo_updater_core::text::hex_encode(&private_encrypt(&digest))
+    let encrypted = aes_encrypt(plain);
+    let mut payload = capgo_updater_core::text::hex_decode(&sha256(plain)).unwrap();
+    payload.extend_from_slice(&capgo_updater_core::text::hex_decode(&sha256(&encrypted)).unwrap());
+    capgo_updater_core::text::hex_encode(&private_encrypt(&payload))
 }
 
 type Files = Arc<Mutex<Vec<(String, Vec<u8>)>>>;

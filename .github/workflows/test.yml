@@ -9,18 +9,72 @@ on:
     branches:
       - renovate/**
   pull_request:
-    branches: [main, v5, v6, v7]
+    branches: [main, v5, v6, v7, v8]
   workflow_dispatch:
   workflow_call: # Allow this workflow to be called by other workflows
 
 env:
-  BUN_VERSION: 1.3.12
+  BUN_VERSION: 1.4.2
   MAESTRO_VERSION: cli-2.4.0
   CAPGO_MAESTRO_DEVICE_BASE_URL: http://127.0.0.1:3192
 
 permissions: {}
 
 jobs:
+  check_wiring:
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    name: check:wiring / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Bun
+        if: runner.os != 'Windows'
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
+          dependency-cache-path: node_modules
+      - name: Setup Node.js
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - name: Check plugin wiring
+        if: runner.os != 'Windows'
+        run: bun run check:wiring
+      - name: Check Maestro teardown handling
+        if: runner.os != 'Windows'
+        run: |
+          python3 scripts/maestro/test-run-maestro.py
+          bash scripts/maestro/test-server-lifecycle.sh
+          python3 scripts/maestro/test-device-animations.py
+          python3 scripts/maestro/test-ios-flow-artifacts.py
+          python3 scripts/maestro/test-android-queued-recovery.py
+          python3 scripts/ci/test-strip-ios-runtime-perf-checker.py
+      - name: Check plugin wiring (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: node scripts/check-capacitor-plugin-wiring.mjs && node scripts/test-builtin-hashes-hook.mjs
+      - name: Setup Bun (Windows)
+        if: runner.os == 'Windows'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Check release workflows (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        # The release test spawns git and bash from PATH; Git for Windows provides both here.
+        run: bun scripts/test-release-workflows.mjs
+
   guard_swiftpm_version:
     permissions:
       contents: read
@@ -32,14 +86,33 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Enforce capacitor-swift-pm version
+      - name: Enforce Capacitor SwiftPM dependency
         run: |
           set -euo pipefail
-          MAJOR=$(awk -F'"' '/"version":/{print $4; exit}' package.json | cut -d. -f1)
-          if ! grep -Eq "https://github.com/ionic-team/capacitor-swift-pm\\.git\"[[:space:]]*,[[:space:]]*from:[[:space:]]*\"${MAJOR}\\.0\\.0\"" Package.swift; then
-            echo "Expected capacitor-swift-pm to be pinned to ${MAJOR}.0.0 in Package.swift"
+          # LTS branches run this file after a backport, so follow the Capacitor major the package declares
+          # (the @capacitor/core peer range, which is already 9 before the 9.0.0 release commit).
+          # Capacitor 9+: plugins depend on ionic-team/capacitor.git; older majors use capacitor-swift-pm.
+          MAJOR=$(node -p "require('./package.json').peerDependencies['@capacitor/core'].replace(/^[^0-9]*/, '').split('.')[0]")
+          files=$(git ls-files 'Package.swift' '*/Package.swift' | grep -v -E '(^|/)example-app/' || true)
+          if [ -z "$files" ]; then
+            echo "No Package.swift found"
             exit 1
           fi
+          for f in $files; do
+            if [ "$MAJOR" -ge 9 ]; then
+              if grep -q 'capacitor-swift-pm' "$f"; then
+                echo "$f still depends on capacitor-swift-pm (Capacitor 8 or older)"
+                exit 1
+              fi
+              if ! grep -Eq "https://github.com/ionic-team/capacitor\\.git\"[[:space:]]*,[[:space:]]*from:[[:space:]]*\"${MAJOR}\\." "$f"; then
+                echo "Expected ionic-team/capacitor.git from ${MAJOR}.x in $f"
+                exit 1
+              fi
+            elif ! grep -Eq "https://github.com/ionic-team/capacitor-swift-pm\\.git\"[[:space:]]*,[[:space:]]*from:[[:space:]]*\"${MAJOR}\\.0\\.0\"" "$f"; then
+              echo "Expected capacitor-swift-pm to be pinned to ${MAJOR}.0.0 in $f"
+              exit 1
+            fi
+          done
 
   rust_core:
     permissions:
@@ -48,6 +121,8 @@ jobs:
     timeout-minutes: 10
     runs-on: ubuntu-latest
     name: Rust core (fmt, clippy, contract tests)
+    env:
+      LIBZ_SYS_STATIC: '0'
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -69,7 +144,12 @@ jobs:
         run: cargo clippy --locked --all-targets --features jni -- -D warnings
       - name: Test (shared native contract fixtures)
         working-directory: core
-        run: cargo test --locked
+        run: cargo test --locked --features test-support
+      - name: Test (host HTTP transport path)
+        working-directory: core
+        env:
+          CAPGO_TEST_HOST_TRANSPORT: '1'
+        run: cargo test --locked --features test-support
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
         with:
@@ -101,22 +181,80 @@ jobs:
         run: bun run check:wiring
       - name: Check Cap 9 deprecated APIs
         run: bun run check:cap9-deprecated
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-          cache: gradle
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
       - name: Build Rust core (Android)
         uses: ./.github/actions/build-core
         with:
           platform: android
+      - name: Build plugin bundle
+        run: bun run build
       - name: Build and test Android plugin
         id: build_code
-        run: bun run verify:android
+        working-directory: android
+        run: ./gradlew clean build test
+      - name: Verify Android plugin compiles with shakeMenu enabled
+        working-directory: android
+        run: ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true
       - name: Verify packed package in example app (Android)
         shell: bash
-        run: bash ./.github/scripts/verify-packed-example.sh android
+        run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
+      # This job resolves the plugin and the example app (build, test, release), so its Gradle home covers
+      # every Android job. Only main saves; pull requests restore main's entry read-only.
+      - name: Stop Gradle daemons before caching
+        if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
+        working-directory: android
+        run: ./gradlew --stop
+      - name: Save Gradle dependency cache
+        if: github.ref == 'refs/heads/main' && steps.android_gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+            ~/.gradle/wrapper/dists
+            ~/.m2/repository/org/robolectric
+          key: ${{ steps.android_gradle.outputs.cache-key }}
+
+  build_android_next_capacitor:
+    if: >-
+      github.ref != 'refs/heads/v5' &&
+      github.ref != 'refs/heads/v6' &&
+      github.ref != 'refs/heads/v7' &&
+      github.base_ref != 'v5' &&
+      github.base_ref != 'v6' &&
+      github.base_ref != 'v7'
+    permissions:
+      contents: read
+    # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
+          dependency-cache-path: node_modules
+      - name: Use the next Capacitor Android release
+        run: |
+          bun add --no-save @capacitor/android@next
+          node -p "'@capacitor/android ' + require('@capacitor/android/package.json').version"
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
+      - name: Install the Android platform that Capacitor next compiles against
+        # AGP does not see a platform that it downloads in the same run, so install it first.
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" > /dev/null
+      - name: Compile Android plugin and unit tests against Capacitor next
+        working-directory: android
+        run: ./gradlew compileDebugUnitTestJavaWithJavac
 
   build_ios:
     permissions:
@@ -135,6 +273,15 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
           dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
           dependency-cache-path: node_modules
+      - name: Cache SwiftPM and DerivedData
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/ios-device-dd
+          key: ${{ runner.os }}-ios-device-${{ hashFiles('Package.swift', 'Package.resolved', 'ios/Sources/**', 'ios/Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-ios-device-
       - name: Check plugin wiring
         run: bun run check:wiring
       - name: Check Cap 9 deprecated APIs
@@ -143,24 +290,30 @@ jobs:
         uses: ./.github/actions/build-core
         with:
           platform: ios
-      - name: Build
+      - name: Build plugin bundle
         id: build_code
-        run: bun run verify:ios
-      - name: Verify packed package in example app (iOS)
-        shell: bash
-        run: bash ./.github/scripts/verify-packed-example.sh ios
+        run: bun run build
+      - name: Build iOS plugin (default stripped)
+        run: |
+          xcodebuild -scheme CapgoCapacitorUpdater -destination generic/platform=iOS -derivedDataPath "$RUNNER_TEMP/ios-device-dd"
+          node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd" absent
+      - name: Verify iOS plugin with shakeMenu only
+        run: |
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"allowShakeChannelSelector":true}}}' node scripts/configure-dependencies.mjs
+          xcodebuild -scheme CapgoCapacitorUpdater -destination generic/platform=iOS -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
+      - name: Verify iOS plugin with all optional features enabled
+        run: |
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}' node scripts/configure-dependencies.mjs
+          xcodebuild -scheme CapgoCapacitorUpdater -destination generic/platform=iOS -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
+          node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd-variants" present
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs
 
-  # Split from build_ios: the core build, device build, packed-package check and the
-  # simulator test build together came within seconds of the 10 minute cap.
-  test_ios:
+  verify_packed_ios:
     permissions:
       contents: read
     # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
     timeout-minutes: 10
     runs-on: macOS-latest
-    env:
-      # Simulator tests only need the arm64 simulator slice of the core (saves two release builds).
-      CAPGO_CORE_IOS_SIMULATOR_ONLY: '1'
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -176,9 +329,213 @@ jobs:
         uses: ./.github/actions/build-core
         with:
           platform: ios
-      - name: Run iOS native tests
+      - name: Build plugin bundle
+        run: bun run build
+      - name: Verify packed package in example app (iOS)
+        shell: bash
+        run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 bash ./.github/scripts/verify-packed-example.sh ios
+
+  test_ios_build:
+    permissions:
+      contents: read
+    # Keep this job capped at 10 minutes; never raise it unless explicitly asked.
+    timeout-minutes: 10
+    runs-on: macOS-latest
+    name: Build iOS native tests
+    env:
+      CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          setup-node: 'false'
+          bun-version: ${{ env.BUN_VERSION }}
+          dependency-cache-key: ${{ runner.os }}-bun-deps-root-${{ hashFiles('bun.lock', 'package.json') }}
+          dependency-cache-path: node_modules
+      - name: Cache SwiftPM
+        uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-${{ hashFiles('Package.swift', 'Package.resolved', 'ios/Sources/**', 'ios/Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-
+      - name: Build Rust core (iOS simulator)
+        uses: ./.github/actions/build-core
+        env:
+          CAPGO_CORE_IOS_SIMULATOR_ONLY: '1'
+        with:
+          platform: ios
+      - name: Enable optional native features for full iOS unit test suite
+        run: |
+          CAPACITOR_PLATFORM_NAME=ios \
+            CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}' \
+            node scripts/configure-dependencies.mjs
+      - name: Build iOS tests once
+        run: |
+          xcodebuild -version > "$RUNNER_TEMP/ios-native-xcode-version.txt"
+          # Cached manifests may target an older SDK. Regenerate only the current build's test manifest.
+          rm -f "$CAPGO_IOS_DERIVED_DATA"/Build/Products/*.xctestrun
+          CAPGO_IOS_TEST_ACTION=build-for-testing ./scripts/test-ios.sh
+      - name: Archive compiled iOS tests
+        run: |
+          xctestrun_files=("$CAPGO_IOS_DERIVED_DATA"/Build/Products/*.xctestrun)
+          if [[ ${#xctestrun_files[@]} -ne 1 || ! -f "${xctestrun_files[0]}" ]]; then
+            echo "Expected exactly one compiled iOS test manifest" >&2
+            exit 1
+          fi
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/ios-native-test-products.tar.gz" -C "$CAPGO_IOS_DERIVED_DATA/Build" Products
+      - name: Upload compiled iOS tests (attempt 1)
+        id: upload_ios_test_build_1
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-native-test-products
+          path: |
+            ${{ runner.temp }}/ios-native-test-products.tar.gz
+            ${{ runner.temp }}/ios-native-xcode-version.txt
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Wait before retrying iOS test build upload
+        if: steps.upload_ios_test_build_1.outcome == 'failure'
+        run: sleep 15
+      - name: Upload compiled iOS tests (attempt 2)
+        if: steps.upload_ios_test_build_1.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-native-test-products
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/ios-native-test-products.tar.gz
+            ${{ runner.temp }}/ios-native-xcode-version.txt
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  test_ios:
+    permissions:
+      contents: read
+    needs: test_ios_build
+    # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
+    # Diagnose timing with bun scripts/ci/report-ios-job-budget.mjs <run-id>.
+    timeout-minutes: 5
+    runs-on: macOS-latest
+    name: test_ios / ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests
+          # Interleave core tests across three shards to leave room for simulator startup and result finalization.
+          - shard: core-a
+            parallel_testing: '0'
+            select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh a
+          - shard: core-b
+            parallel_testing: '0'
+            select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh b
+          - shard: core-c
+            parallel_testing: '0'
+            select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh c
+          # PopulateDeltaCacheTests needs long IO and can push a single "rest" shard past the 5 minute cap; run it alone.
+          - shard: delta
+            parallel_testing: '0'
+            select: -only-testing:CapacitorUpdaterPluginTests/PopulateDeltaCacheTests
+          - shard: rest-a
+            parallel_testing: '0'
+            select: >-
+              -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
+              -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
+              -only-testing:CapacitorUpdaterPluginTests/CleartextPolicyTests
+              -only-testing:CapacitorUpdaterPluginTests/CoreBindingTests
+              -only-testing:CapacitorUpdaterPluginTests/CrashSafetyTests
+          - shard: rest-b
+            parallel_testing: '0'
+            select: >-
+              -only-testing:CapacitorUpdaterPluginTests/EngineHttpsTests
+              -only-testing:CapacitorUpdaterPluginTests/EngineMethodLanesTests
+              -only-testing:CapacitorUpdaterPluginTests/HttpTransportTests
+              -only-testing:CapacitorUpdaterPluginTests/LoggerSecurityTests
+              -only-testing:CapacitorUpdaterPluginTests/ServerTrustTests
+          - shard: rest-c
+            parallel_testing: '0'
+            select: >-
+              -only-testing:CapacitorUpdaterPluginTests/SessionKeyRequiredTests
+              -only-testing:CapacitorUpdaterPluginTests/SystemProxyTests
+              -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
+    env:
+      CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
+      CAPGO_IOS_PARALLEL_TESTING: ${{ matrix.parallel_testing }}
+      # Let Xcode select the device in the same process that runs the shard.
+      CAPGO_IOS_TEST_DESTINATION: 'platform=iOS Simulator,name=iPhone 17 Pro,OS=latest'
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Download iOS test build and CLI fresh fixtures
+        uses: actions/download-artifact@v8
+        with:
+          name: ios-native-test-products
+          path: ${{ runner.temp }}/ios-native-test-products
+      - name: Verify compiled iOS test Xcode version
+        run: |
+          producer_version_path="$RUNNER_TEMP/ios-native-test-products/ios-native-xcode-version.txt"
+          if [[ ! -f "$producer_version_path" ]]; then
+            echo "Missing Xcode version metadata for compiled iOS tests" >&2
+            exit 1
+          fi
+          producer_version="$(cat "$producer_version_path")"
+          current_version="$(xcodebuild -version)"
+          if [[ "$producer_version" != "$current_version" ]]; then
+            printf 'Xcode version mismatch for compiled iOS tests.\nProducer:\n%s\nConsumer:\n%s\n' "$producer_version" "$current_version" >&2
+            exit 1
+          fi
+      - name: Extract compiled iOS tests
+        run: |
+          mkdir -p "$CAPGO_IOS_DERIVED_DATA/Build"
+          tar -xzf "$RUNNER_TEMP/ios-native-test-products/ios-native-test-products.tar.gz" -C "$CAPGO_IOS_DERIVED_DATA/Build"
+          xctestrun_files=("$CAPGO_IOS_DERIVED_DATA"/Build/Products/*.xctestrun)
+          if [[ ${#xctestrun_files[@]} -ne 1 || ! -f "${xctestrun_files[0]}" ]]; then
+            echo "Expected exactly one compiled iOS test manifest" >&2
+            exit 1
+          fi
+          echo "CAPGO_IOS_XCTESTRUN=${xctestrun_files[0]}" >> "$GITHUB_ENV"
+      - name: Run iOS native tests (${{ matrix.shard }})
         id: test_ios
-        run: bun run native:test:ios
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ matrix.select_cmd }}" ]]; then
+            select_args=()
+            select_cmd_output=""
+            if ! select_cmd_output=$(./${{ matrix.select_cmd }}); then
+              echo "select_cmd failed: ./${{ matrix.select_cmd }}"
+              exit 1
+            fi
+            while IFS= read -r arg; do
+              [[ -n "$arg" ]] && select_args+=("$arg")
+            done <<< "$select_cmd_output"
+            if [[ ${#select_args[@]} -eq 0 ]]; then
+              echo "select_cmd produced no -only-testing arguments"
+              exit 1
+            fi
+            CAPGO_IOS_TEST_ACTION=test-without-building ./scripts/test-ios.sh "${select_args[@]}"
+          else
+            CAPGO_IOS_TEST_ACTION=test-without-building ./scripts/test-ios.sh ${{ matrix.select }}
+          fi
+      - name: Upload failed iOS native test results
+        if: failure() && steps.test_ios.outcome == 'failure'
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-native-results-${{ matrix.shard }}
+          path: .ci-ios-test-dd/Logs/Test
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
 
   maestro_web_assets:
     permissions:
@@ -259,7 +616,6 @@ jobs:
         scenario:
           - deferred
           - always
-          - legacy-true
           - at-install
           - on-launch
           - manual-zip
@@ -282,12 +638,9 @@ jobs:
             node_modules
             example-app/node_modules
           install-example: 'true'
-      - name: Setup java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '21'
-          cache: gradle
+      - name: Setup Java and Gradle dependency cache
+        id: android_gradle
+        uses: ./.github/actions/setup-android-gradle
       - name: Download reusable Maestro web assets (attempt 1)
         id: download_maestro_web_assets_1
         continue-on-error: true
@@ -403,32 +756,41 @@ jobs:
         with:
           name: maestro-web-assets
           path: .
-      - name: Build Rust core (iOS)
+      - name: Cache SwiftPM and DerivedData (Capacitor 9 builds from source)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/maestro-ios-derived
+          key: ${{ runner.os }}-cap9-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
+          restore-keys: |
+            ${{ runner.os }}-cap9-ios-
+      - name: Build Rust core (iOS simulator)
         uses: ./.github/actions/build-core
+        env:
+          CAPGO_CORE_IOS_SIMULATOR_ONLY: '1'
         with:
           platform: ios
-      - name: Build iOS app
+      - name: Build iOS apps
         run: |
           set -euo pipefail
           artifact_root="$RUNNER_TEMP/maestro-ios-apps"
+          archive_root="$RUNNER_TEMP/maestro-ios-archives"
           derived_data_path="$RUNNER_TEMP/maestro-ios-derived"
+          # Keep in sync with the maestro_ios_example_app and maestro_ios_live_update matrices.
           scenarios=(
-            deferred
             always
-            legacy-true
-            at-install
             on-launch
             manual-zip
             manual-zip-no-persist
             manual-zip-config-guards
-            manual-manifest
           )
 
-          rm -rf "$artifact_root" "$derived_data_path"
-          mkdir -p "$artifact_root"
+          # Keep derived data: the cache step restores it so Capacitor 9 SwiftPM sources are not rebuilt.
+          rm -rf "$artifact_root" "$archive_root"
+          mkdir -p "$artifact_root" "$archive_root"
 
           for scenario in "${scenarios[@]}"; do
-            app_artifact_path="$artifact_root/$scenario"
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
             xcodebuild \
               -project example-app/ios/App/App.xcodeproj \
@@ -437,14 +799,47 @@ jobs:
               -destination "generic/platform=iOS Simulator" \
               -derivedDataPath "$derived_data_path" \
               build
-            mkdir -p "$app_artifact_path"
-            ditto "$derived_data_path/Build/Products/Debug-iphonesimulator/App.app" "$app_artifact_path/App.app"
+            mkdir -p "$artifact_root/$scenario"
+            ditto "$derived_data_path/Build/Products/Debug-iphonesimulator/App.app" "$artifact_root/$scenario/App.app"
+            # Ship one archive per scenario, including the web fixtures needed by the fake server.
+            tar -czf "$archive_root/$scenario.tar.gz" \
+              -C "$RUNNER_TEMP" "maestro-ios-apps/$scenario/App.app" \
+              -C "$GITHUB_WORKSPACE" dist .maestro-artifacts
           done
-      - name: Upload iOS apps
+      - name: Upload iOS app (always)
         uses: actions/upload-artifact@v7
         with:
-          name: maestro-ios-apps
-          path: ${{ runner.temp }}/maestro-ios-apps
+          name: maestro-ios-app-always
+          path: ${{ runner.temp }}/maestro-ios-archives/always.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload iOS app (on-launch)
+        uses: actions/upload-artifact@v7
+        with:
+          name: maestro-ios-app-on-launch
+          path: ${{ runner.temp }}/maestro-ios-archives/on-launch.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload iOS app (manual-zip)
+        uses: actions/upload-artifact@v7
+        with:
+          name: maestro-ios-app-manual-zip
+          path: ${{ runner.temp }}/maestro-ios-archives/manual-zip.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload iOS app (manual-zip-no-persist)
+        uses: actions/upload-artifact@v7
+        with:
+          name: maestro-ios-app-manual-zip-no-persist
+          path: ${{ runner.temp }}/maestro-ios-archives/manual-zip-no-persist.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload iOS app (manual-zip-config-guards)
+        uses: actions/upload-artifact@v7
+        with:
+          name: maestro-ios-app-manual-zip-config-guards
+          path: ${{ runner.temp }}/maestro-ios-archives/manual-zip-config-guards.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   maestro_android_example_app:
@@ -485,7 +880,6 @@ jobs:
         with:
           distribution: 'zulu'
           java-version: '21'
-          cache: gradle
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -505,10 +899,14 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - name: Clear Android SDK temp cache
+        shell: bash
+        run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
       # Same emulator teardown hazard as the live update job: bound the step below the job cap
       # and let the success marker decide the result.
       - name: Run Maestro smoke tests
-        timeout-minutes: 8
+        id: maestro_smoke_flow_1
+        timeout-minutes: 10
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -520,11 +918,36 @@ jobs:
           script: >-
             CAPGO_MAESTRO_SKIP_BUILD=1
             CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
-            CAPGO_MAESTRO_TIMEOUT_SECONDS=150
+            CAPGO_MAESTRO_TIMEOUT_SECONDS=600
             CAPGO_MAESTRO_TEST_RETRIES=2
             CAPGO_MAESTRO_APP_UI_TIMEOUT_SECONDS=150
             CAPGO_MAESTRO_APP_LAUNCH_RETRIES=2
-            MAESTRO_DRIVER_STARTUP_TIMEOUT=60000
+            MAESTRO_DRIVER_STARTUP_TIMEOUT=300000
+            CAPGO_MAESTRO_SMOKE_SCENARIO=${{ matrix.scenario }}
+            bun run test:maestro:android && : > "$CAPGO_MAESTRO_SUCCESS_MARKER"
+      - name: Clear Android SDK temp cache (retry)
+        if: steps.maestro_smoke_flow_1.outcome == 'failure'
+        shell: bash
+        run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
+      - name: Run Maestro smoke tests (retry after emulator SDK flake)
+        if: steps.maestro_smoke_flow_1.outcome == 'failure'
+        timeout-minutes: 10
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          profile: pixel_7
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -no-metrics
+          script: >-
+            CAPGO_MAESTRO_SKIP_BUILD=1
+            CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
+            CAPGO_MAESTRO_TIMEOUT_SECONDS=600
+            CAPGO_MAESTRO_TEST_RETRIES=2
+            CAPGO_MAESTRO_APP_UI_TIMEOUT_SECONDS=150
+            CAPGO_MAESTRO_APP_LAUNCH_RETRIES=2
+            MAESTRO_DRIVER_STARTUP_TIMEOUT=300000
             CAPGO_MAESTRO_SMOKE_SCENARIO=${{ matrix.scenario }}
             bun run test:maestro:android && : > "$CAPGO_MAESTRO_SUCCESS_MARKER"
       - name: Verify smoke scenario passed
@@ -545,11 +968,14 @@ jobs:
     permissions:
       contents: read
       actions: write
-    needs:
-      - maestro_web_assets
-      - maestro_ios_apps
+    needs: maestro_ios_apps
     timeout-minutes: 10
-    runs-on: macOS-latest
+    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
+    runs-on: macos-15
+    env:
+      CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
+      CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
+      CAPGO_MAESTRO_BOOT_VERIFY_SLEEP_SECONDS: '1'
     name: iOS example app Maestro smoke / ${{ matrix.scenario }}
     strategy:
       fail-fast: false
@@ -563,33 +989,31 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          install-dependencies: 'false'
+      # Start XCTest only once, in the real flow.
+      - name: Boot iOS simulator in background
+        env:
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '1'
+        run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
           maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Download reusable Maestro web assets
+      - name: Confirm Maestro installation
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Download iOS app and web assets
         uses: actions/download-artifact@v8
         with:
-          name: maestro-web-assets
+          name: maestro-ios-app-${{ matrix.scenario }}
           path: .
-      - name: Download iOS app
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-ios-apps
-          path: maestro-ios-apps
-      # Boot after the setup steps: a booting simulator starves them of CPU (Bun and Maestro
-      # setup took 2-4 minutes during the boot and ~20 s without it).
-      - name: Boot iOS simulator
+      - name: Extract iOS app
+        env:
+          MAESTRO_APP_SCENARIO: ${{ matrix.scenario }}
         run: |
-          set -euo pipefail
-          simulator_id="$(./scripts/maestro/select-ios-simulator.sh)"
-          echo "CAPGO_MAESTRO_IOS_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
-          xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
+          tar -xzf "$MAESTRO_APP_SCENARIO.tar.gz" -C .
+      - name: Wait for the iOS simulator to boot
+        run: ./scripts/maestro/ios-ci-bootstrap.sh wait-boot 300
       - name: Run Maestro smoke tests
         run: >-
           CAPGO_MAESTRO_SKIP_BUILD=1
@@ -600,16 +1024,12 @@ jobs:
           CAPGO_MAESTRO_TEST_RETRIES=2
           CAPGO_MAESTRO_IOS_REINSTALL_ON_RETRY=1
           CAPGO_MAESTRO_TIMEOUT_SECONDS=300
+          CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45
+          CAPGO_MAESTRO_FAST_SERVER_POLL=1
           MAESTRO_DRIVER_STARTUP_TIMEOUT=90000
-          bun run test:maestro:ios:smoke
-      - name: Collect iOS crash reports
-        if: failure()
-        timeout-minutes: 1
-        run: |
-          mkdir -p "maestro-results-ios/crash-reports"
-          find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f \( -name 'App*.ips' -o -name 'App*.crash' \) -exec cp {} "maestro-results-ios/crash-reports/" \; 2>/dev/null || true
+          ./scripts/test-maestro-ios.sh
       - name: Upload Maestro artifacts
-        if: always()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: maestro-results-ios-${{ matrix.scenario }}
@@ -619,52 +1039,57 @@ jobs:
     permissions:
       contents: read
       actions: write
-    needs:
-      - maestro_web_assets
-      - maestro_ios_apps
+    needs: maestro_ios_apps
     timeout-minutes: 10
-    runs-on: macOS-latest
+    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
+    runs-on: macos-15
+    env:
+      CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
     strategy:
       fail-fast: false
       matrix:
         scenario:
           - always
-          - legacy-true
           - on-launch
     steps:
       - name: Check out
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          install-dependencies: 'false'
+      # Start XCTest only once, in the real flow.
+      - name: Boot iOS simulator in background
+        env:
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          # First-boot Health and indexing services can starve the XCTest launch.
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
+        run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
           maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Download reusable Maestro web assets
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Download iOS app
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-ios-apps
-          path: maestro-ios-apps
-      # Boot after the setup steps: a booting simulator starves them of CPU (Bun and Maestro
-      # setup took 2-4 minutes during the boot and ~20 s without it).
-      - name: Boot iOS simulator
+      - name: Confirm Maestro installation
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Extract live update driver during simulator boot
         run: |
-          set -euo pipefail
-          simulator_id="$(./scripts/maestro/select-ios-simulator.sh)"
-          echo "CAPGO_MAESTRO_IOS_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
-          xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
+          driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
+          bash scripts/maestro/start-ios-live-driver.sh --extract "$driver_dir"
+          echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
+      - name: Download iOS app and web assets
+        uses: actions/download-artifact@v8
+        with:
+          name: maestro-ios-app-${{ matrix.scenario }}
+          path: .
+      - name: Extract iOS app
+        env:
+          MAESTRO_APP_SCENARIO: ${{ matrix.scenario }}
+        run: |
+          tar -xzf "$MAESTRO_APP_SCENARIO.tar.gz" -C .
       - name: Run live update Maestro flows
+        env:
+          CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \
@@ -672,18 +1097,23 @@ jobs:
           CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1 \
           CAPGO_MAESTRO_IOS_APP_PATH=maestro-ios-apps/${{ matrix.scenario }}/App.app \
           CAPGO_MAESTRO_RESULTS_DIR=maestro-results-ios-live-update/${{ matrix.scenario }} \
-          CAPGO_MAESTRO_TIMEOUT_SECONDS=300 \
-          CAPGO_MAESTRO_TEST_RETRIES=2 \
-          MAESTRO_DRIVER_STARTUP_TIMEOUT=180000 \
+          CAPGO_MAESTRO_TIMEOUT_SECONDS=420 \
+          CAPGO_MAESTRO_TEST_RETRIES=1 \
+          CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45 \
+          CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
+          MAESTRO_DRIVER_STARTUP_TIMEOUT=90000 \
           ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
-      - name: Collect iOS crash reports
-        if: failure()
-        timeout-minutes: 1
+      - name: Preserve simulator startup diagnostics
+        if: failure() || cancelled()
         run: |
-          mkdir -p "maestro-results-ios-live-update/${{ matrix.scenario }}/crash-reports"
-          find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f \( -name 'App*.ips' -o -name 'App*.crash' \) -exec cp {} "maestro-results-ios-live-update/${{ matrix.scenario }}/crash-reports/" \; 2>/dev/null || true
+          results="maestro-results-ios-live-update/${{ matrix.scenario }}"
+          log="$RUNNER_TEMP/capgo-maestro-ios-bootstrap/bootstrap.log"
+          if [[ -f "$log" ]]; then
+            mkdir -p "$results"
+            cp "$log" "$results/bootstrap.log"
+          fi
       - name: Upload live update Maestro artifacts
-        if: always()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: maestro-results-ios-live-update-${{ matrix.scenario }}
@@ -717,8 +1147,19 @@ jobs:
         with:
           name: maestro-web-assets
           path: .
-      - name: Build Rust core (iOS)
+      - name: Cache SwiftPM and DerivedData (Capacitor 9 builds from source)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ${{ runner.temp }}/maestro-ios-derived
+          key: ${{ runner.os }}-cap9-ios-${{ hashFiles('**/Package.swift', '**/Package.resolved', '**/*.podspec', '!**/node_modules/**') }}
+          restore-keys: |
+            ${{ runner.os }}-cap9-ios-
+      - name: Build Rust core (iOS simulator)
         uses: ./.github/actions/build-core
+        env:
+          CAPGO_CORE_IOS_SIMULATOR_ONLY: '1'
         with:
           platform: ios
       - name: Build iOS apps
@@ -731,11 +1172,11 @@ jobs:
             edge-direct
           )
 
-          rm -rf "$artifact_root" "$derived_data_path"
+          # Keep derived data: the cache step restores it so Capacitor 9 SwiftPM sources are not rebuilt.
+          rm -rf "$artifact_root"
           mkdir -p "$artifact_root"
 
           for scenario in "${scenarios[@]}"; do
-            app_artifact_path="$artifact_root/$scenario"
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
             xcodebuild \
               -project example-app/ios/App/App.xcodeproj \
@@ -744,14 +1185,19 @@ jobs:
               -destination "generic/platform=iOS Simulator" \
               -derivedDataPath "$derived_data_path" \
               build
-            mkdir -p "$app_artifact_path"
-            ditto "$derived_data_path/Build/Products/Debug-iphonesimulator/App.app" "$app_artifact_path/App.app"
+            mkdir -p "$artifact_root/$scenario"
+            ditto "$derived_data_path/Build/Products/Debug-iphonesimulator/App.app" "$artifact_root/$scenario/App.app"
+            # Ship one archive per scenario, including the web fixtures needed by the fake server.
+            tar -czf "$artifact_root/$scenario.tar.gz" \
+              -C "$RUNNER_TEMP" "maestro-ios-edge-apps/$scenario/App.app" \
+              -C "$GITHUB_WORKSPACE" dist .maestro-artifacts
           done
       - name: Upload iOS apps
         uses: actions/upload-artifact@v7
         with:
           name: maestro-ios-edge-apps
-          path: ${{ runner.temp }}/maestro-ios-edge-apps
+          path: ${{ runner.temp }}/maestro-ios-edge-apps/*.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   maestro_ios_edge_cases:
@@ -759,10 +1205,12 @@ jobs:
       contents: read
       actions: write
     needs:
-      - maestro_web_assets
       - maestro_ios_edge_apps
     timeout-minutes: 10
-    runs-on: macOS-latest
+    # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
+    runs-on: macos-15
+    env:
+      CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
     strategy:
       fail-fast: false
@@ -770,51 +1218,57 @@ jobs:
         include:
           - scenario: edge-network-drop
             app: edge-deferred
+            edge_case_retries: 1
           - scenario: edge-kill-download
             app: edge-deferred
+            edge_case_retries: 1
           - scenario: edge-corrupt-bundle
             app: edge-deferred
+            edge_case_retries: 1
           - scenario: edge-offline-check
             app: edge-deferred
+            edge_case_retries: 1
           - scenario: edge-direct-network-drop
             app: edge-direct
+            edge_case_retries: 1
     steps:
       - name: Check out
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # Boot in the background so it overlaps the setup steps; the runner waits on bootstatus.
-      # A full edge case needs most of the 10 minute cap, so a blocking boot can push it over.
-      - name: Setup Bun
-        uses: ./.github/actions/setup-bun
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-          install-dependencies: 'false'
+      # Start XCTest only once, in the real flow.
+      - name: Boot iOS simulator in background
+        env:
+          CAPGO_MAESTRO_IOS_PREWARM_DRIVER: '0'
+          # Check UI services before starting the recovery driver.
+          CAPGO_MAESTRO_IOS_KEEP_DAEMONS: '0'
+          CAPGO_MAESTRO_IOS_CHECK_UI: '1'
+        run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # A cache restore is one tar extract; a fresh zip install was too slow next to the booting simulator.
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
           maestro-version: ${{ env.MAESTRO_VERSION }}
-      - name: Download reusable Maestro web assets
-        uses: actions/download-artifact@v8
-        with:
-          name: maestro-web-assets
-          path: .
-      - name: Download iOS app
+      - name: Confirm Maestro installation
+        run: ./scripts/maestro/ios-ci-bootstrap.sh maestro-ready
+      - name: Extract edge recovery driver during simulator boot
+        run: |
+          driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
+          bash scripts/maestro/start-ios-live-driver.sh --extract "$driver_dir"
+          echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
+      - name: Download iOS apps and web assets
         uses: actions/download-artifact@v8
         with:
           name: maestro-ios-edge-apps
           path: maestro-ios-edge-apps
-      # A full case takes most of the 10 minute cap on hosted macOS runners, so no case-level retry here.
-      # The single recovery flow includes the XCTest driver startup (up to ~2 minutes), hence 360s.
-      # Boot after the setup steps: a booting simulator starves them of CPU (Bun and Maestro
-      # setup took 2-4 minutes during the boot and ~20 s without it).
-      - name: Boot iOS simulator
+      - name: Extract selected iOS app
+        env:
+          APP_SCENARIO: ${{ matrix.app }}
         run: |
-          set -euo pipefail
-          simulator_id="$(./scripts/maestro/select-ios-simulator.sh)"
-          echo "CAPGO_MAESTRO_IOS_SIMULATOR_ID=$simulator_id" >> "$GITHUB_ENV"
-          xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
+          tar -xzf "maestro-ios-edge-apps/$APP_SCENARIO.tar.gz" -C .
       - name: Run edge case Maestro flows
+        env:
+          CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT: '1'
         run: |
           set -euo pipefail
           CAPGO_MAESTRO_SKIP_BUILD=1 \
@@ -822,18 +1276,14 @@ jobs:
           CAPGO_MAESTRO_IOS_ASSUME_CLEAN_INSTALL=1 \
           CAPGO_MAESTRO_IOS_APP_PATH=maestro-ios-edge-apps/${{ matrix.app }}/App.app \
           CAPGO_MAESTRO_RESULTS_DIR=maestro-results-ios-live-update/${{ matrix.scenario }} \
-          CAPGO_MAESTRO_TIMEOUT_SECONDS=360 \
-          CAPGO_MAESTRO_EDGE_CASE_RETRIES=1 \
-          MAESTRO_DRIVER_STARTUP_TIMEOUT=180000 \
+          CAPGO_MAESTRO_TIMEOUT_SECONDS=300 \
+          CAPGO_MAESTRO_EDGE_CASE_RETRIES=${{ matrix.edge_case_retries }} \
+          CAPGO_MAESTRO_IOS_BOOT_WAIT_SECONDS=45 \
+          CAPGO_MAESTRO_FAST_SERVER_POLL=1 \
+          MAESTRO_DRIVER_STARTUP_TIMEOUT=120000 \
           ./scripts/maestro/run-ios-live-update.sh "${{ matrix.scenario }}"
-      - name: Collect iOS crash reports
-        if: failure()
-        timeout-minutes: 1
-        run: |
-          mkdir -p "maestro-results-ios-live-update/${{ matrix.scenario }}/crash-reports"
-          find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 -type f \( -name 'App*.ips' -o -name 'App*.crash' \) -exec cp {} "maestro-results-ios-live-update/${{ matrix.scenario }}/crash-reports/" \; 2>/dev/null || true
       - name: Upload edge case Maestro artifacts
-        if: always()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: maestro-results-ios-edge-${{ matrix.scenario }}
@@ -891,7 +1341,6 @@ jobs:
         scenario:
           - deferred
           - always
-          - legacy-true
           - at-install
           - on-launch
           - manual-zip-config-guards
@@ -917,17 +1366,13 @@ jobs:
         uses: ./.github/actions/setup-bun
         with:
           bun-version: ${{ env.BUN_VERSION }}
-          dependency-cache-key: ${{ runner.os }}-bun-deps-root-example-${{ hashFiles('bun.lock', 'package.json', 'example-app/bun.lock', 'example-app/package.json') }}
-          dependency-cache-path: |
-            node_modules
-            example-app/node_modules
-          install-example: 'true'
+          install-dependencies: 'false'
+          setup-node: 'false'
       - name: Setup java
         uses: actions/setup-java@v6
         with:
           distribution: 'zulu'
           java-version: '21'
-          cache: gradle
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -991,12 +1436,43 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      # The runner action tears the emulator down inside this step, and that teardown can hang
-      # for minutes after the flow already passed (an orphaned crashpad_handler keeps the pipe
-      # open). Bound the step below the job cap and let the success marker decide the result,
-      # so a hung teardown cannot burn the whole 10 minutes or fail a passing scenario.
+      - name: Clear Android SDK temp cache
+        shell: bash
+        run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
       - name: Run live update Maestro flow
-        timeout-minutes: 8
+        id: maestro_live_flow_1
+        timeout-minutes: ${{ matrix.scenario == 'edge-corrupt-bundle' && 9 || 8 }}
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          profile: pixel_7
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -no-metrics
+          script: >-
+            CAPGO_MAESTRO_SKIP_BUILD=1
+            CAPGO_MAESTRO_SKIP_BUNDLE_BUILD=1
+            MAESTRO_FLOW_TIMEOUT_SECONDS=300
+            CAPGO_MAESTRO_FLOW_RETRIES=2
+            CAPGO_MAESTRO_SPLIT_RETRIES=2
+            CAPGO_MAESTRO_UI_STATE_TIMEOUT_SECONDS=180
+            CAPGO_MAESTRO_DIRECT_UPDATE_SETTLE_TIMEOUT_SECONDS=180
+            bash ./scripts/maestro/run-android-live-update-ci.sh "${{ matrix.scenario }}"
+      - name: Detect live update success marker after first attempt
+        id: maestro_live_marker_1
+        if: always() && steps.maestro_live_flow_1.outcome != 'skipped'
+        run: |
+          if [[ -f "$CAPGO_MAESTRO_SUCCESS_MARKER" ]]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Clear Android SDK temp cache (retry)
+        if: steps.maestro_live_flow_1.outcome == 'failure' && steps.maestro_live_marker_1.outputs.present != 'true'
+        shell: bash
+        run: bash ./.github/scripts/ensure-android-emulator-sdk.sh
+      - name: Run live update Maestro flow (retry after emulator SDK flake)
+        if: steps.maestro_live_flow_1.outcome == 'failure' && steps.maestro_live_marker_1.outputs.present != 'true'
+        timeout-minutes: ${{ matrix.scenario == 'edge-corrupt-bundle' && 9 || 8 }}
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
         with:

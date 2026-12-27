@@ -24,66 +24,87 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     public let identifier = "CapacitorUpdaterPlugin"
     public let jsName = "CapacitorUpdater"
-    public let pluginMethods: [CAPPluginMethod] = [
-        CAPPluginMethod(name: "download", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setUpdateUrl", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setStatsUrl", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setChannelUrl", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "set", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "startPreviewSession", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "listPreviews", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setPreview", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "resetPreview", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "deletePreview", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "checkPreviewUpdate", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "updatePreview", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "list", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "delete", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setBundleError", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "reset", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "current", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "reload", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "notifyAppReady", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setMultiDelay", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "cancelDelay", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getLatest", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getMissingBundleFiles", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getBundleDownloadSize", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "triggerUpdateCheck", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setChannel", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "unsetChannel", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "reportWebViewError", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getChannel", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "listChannels", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setCustomId", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getDeviceId", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getPluginVersion", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "next", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "isAutoUpdateEnabled", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getBuiltinVersion", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "isAutoUpdateAvailable", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getNextBundle", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getFailedUpdate", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setShakeMenu", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "isShakeMenuEnabled", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "isShakeChannelSelectorEnabled", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getAppId", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "setAppId", returnType: CAPPluginReturnPromise),
-        // App Store update methods
-        CAPPluginMethod(name: "getAppUpdateInfo", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "openAppStore", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "performImmediateUpdate", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "startFlexibleUpdate", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "completeFlexibleUpdate", returnType: CAPPluginReturnPromise)
-    ]
+    public let pluginMethods: [CAPPluginMethod] = {
+        var methods: [CAPPluginMethod] = [
+            CAPPluginMethod(name: "download", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "set", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "resetPreview", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "list", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "delete", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setBundleError", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "reset", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "current", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "reload", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "notifyAppReady", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setMultiDelay", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "cancelDelay", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getLatest", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getMissingBundleFiles", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getBundleDownloadSize", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "triggerUpdateCheck", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setChannel", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "unsetChannel", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "reportWebViewError", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getChannel", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "listChannels", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setCustomId", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getDeviceId", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getPluginVersion", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "next", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "isAutoUpdateEnabled", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getBuiltinVersion", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "isAutoUpdateAvailable", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getNextBundle", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getFailedUpdate", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "isShakeMenuEnabled", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "isShakeChannelSelectorEnabled", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "getAppId", returnType: CAPPluginReturnPromise),
+            // App Store update methods
+            CAPPluginMethod(name: "getAppUpdateInfo", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "openAppStore", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "performImmediateUpdate", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "startFlexibleUpdate", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "completeFlexibleUpdate", returnType: CAPPluginReturnPromise)
+        ]
+        #if CAPGO_UPDATER_ALLOW_MODIFY_URL
+        methods.append(contentsOf: [
+            CAPPluginMethod(name: "setUpdateUrl", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setStatsUrl", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setChannelUrl", returnType: CAPPluginReturnPromise)
+        ])
+        #endif
+        #if CAPGO_UPDATER_ALLOW_MODIFY_APP_ID
+        methods.append(CAPPluginMethod(name: "setAppId", returnType: CAPPluginReturnPromise))
+        #endif
+        #if CAPGO_UPDATER_PREVIEW
+        methods.append(contentsOf: [
+            CAPPluginMethod(name: "startPreviewSession", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "listPreviews", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setPreview", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "deletePreview", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "checkPreviewUpdate", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "updatePreview", returnType: CAPPluginReturnPromise)
+        ])
+        #endif
+        #if CAPGO_UPDATER_SHAKE_MENU
+        methods.append(contentsOf: [
+            CAPPluginMethod(name: "setShakeMenu", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise)
+        ])
+        #endif
+        return methods
+    }()
     public var implementation = CapgoUpdater()
 
     deinit {
+        invalidateNavigationKvoObservers()
         implementation.shutdown()
     }
 
-    private let pluginVersion: String = "8.52.1"
+    private let pluginVersion: String = "9.1.9"
+    static let updaterEvent = "updaterEvent"
+    static let keepUrlPathInternalEvent = "__capgoKeepUrlPathAfterReload"
+    static let jsLogInternalEvent = "__capgoJSLog"
     static let shakeMenuGestureShake = "shake"
     static let shakeMenuGestureThreeFingerPinch = "threeFingerPinch"
     static let previewLoaderTimeoutMs = 60000
@@ -103,13 +124,24 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     let splashscreenRetryDelayMilliseconds = 100
     let splashscreenMaxRetries = 20
     var splashscreenInvocationToken = 0
-    private var webViewStatsReporter: WebViewStatsReporter?
+    var webViewStatsReporter: WebViewStatsReporter?
+    private var nativeUpdatePromptCoordinator: NativeUpdatePromptCoordinator?
+    var navigationCommitProxy: CapgoNavigationCommitProxy?
+    weak var observedWebView: WKWebView?
+    var kvoIsLoadingObservation: NSKeyValueObservation?
+    let readyStateLock = NSLock()
+    var awaitingReloadCommit = false
+    var reloadStartedAtWallMs: Double = 0
+    var reloadStartedAtMonoMs: Double = 0
+    var stalePageTokens = Set<String>()
     // Mirrors of the engine's shake menu state, pushed through the `shakeMenu` hook.
     public var shakeMenuEnabled = false
     public var shakeChannelSelectorEnabled = false
     public var shakeMenuGesture = CapacitorUpdaterPlugin.shakeMenuGestureShake
+    #if CAPGO_UPDATER_SHAKE_MENU
     var shakeMenuPinchGestureRecognizer: ThreeFingerPinchGestureRecognizer?
     var shakeMenuPinchGestureTriggered = false
+    #endif
     /// Progress of the running shake-menu channel switch (`shakeMenuProgress` hook).
     /// Locked: set from the switch's queue, read on the engine hook thread.
     var shakeMenuProgress: ((String) -> Void)? {
@@ -129,15 +161,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     override public func load() {
         let disableJSLogging = getConfig().getBoolean("disableJSLogging", false)
-        if let webView = self.bridge?.webView, !disableJSLogging {
-            logger.setWebView(webView: webView)
-            logger.info("WebView set successfully for logging")
+        if !disableJSLogging {
+            logger.setJSLogListenerReady(false)
+            logger.setJSLogHandler { [weak self] level, message in
+                self?.notifyInternalListenersOnMain(Self.jsLogInternalEvent, data: ["level": level, "message": message])
+            }
         } else {
-            logger.error("Failed to get webView for logging")
+            logger.setJSLogHandler(nil)
         }
-        let webViewStatsReporter = WebViewStatsReporter()
-        self.webViewStatsReporter = webViewStatsReporter
-        webViewStatsReporter.install(on: self.bridge?.webView)
+        self.webViewStatsReporter = WebViewStatsReporter()
+        installNavigationTrackingIfNeeded(webView: self.bridge?.webView)
         #if targetEnvironment(simulator)
         logger.info("::::: SIMULATOR :::::")
         logger.info("Application directory: \(NSHomeDirectory())")
@@ -157,7 +190,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         implementation.pluginVersion = pluginVersion
         implementation.versionBuild = versionName
         implementation.setLogger(logger)
+        self.nativeUpdatePromptCoordinator = NativeUpdatePromptCoordinator(plugin: self)
         implementation.onEvent = { [weak self] event, payload, retain in
+            if event == "updateCheckResult" {
+                self?.nativeUpdatePromptCoordinator?.maybeShowForUpdateBlock(response: payload)
+            }
             self?.notifyListenersOnMain(event, data: payload, retainUntilConsumed: retain)
         }
         implementation.onHook = { [weak self] name, payload in
@@ -201,8 +238,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("unable to force reload, the plugin might fallback to the builtin version")
         }
         self.registerNotificationObservers()
-        // The launch counts as the first foreground: runs the update check.
-        self.engineOp("appForeground")
+        // PR #1037/#1041: run cold-start update check at userInitiated QoS off the main thread.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.engineOp("appForeground")
+        }
     }
 
     static let fatalLoadErrors: Set<String> = ["missing_app_id", "invalid_public_key"]
@@ -218,6 +257,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.error("Ignoring CapacitorUpdater config \(key): not a JSON value")
             }
         }
+        #if !CAPGO_UPDATER_ENCRYPTION
+        // Keep publicKey intact so the Rust core fails closed with encryption_not_enabled instead of failing open.
+        config["encryptionCompiled"] = false
+        if let publicKey = config["publicKey"] as? String, !publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            logger.error("Encryption requires publicKey to be set in capacitor.config before running cap sync; encrypted updates will fail closed")
+        }
+        #endif
         return config
     }
 
@@ -252,11 +298,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc private func handleOpenURL(notification: NSNotification) {
+        #if CAPGO_UPDATER_PREVIEW
         let rawUrl = (notification.object as? [String: Any])?["url"]
         guard let url = rawUrl as? URL ?? (rawUrl as? NSURL).map({ $0 as URL }) else {
             return
         }
-        engineOp("openUrl", ["url": url.absoluteString])
+        handleOpenURLForPreviewSession(url)
+        #else
+        _ = notification
+        #endif
     }
 
     // MARK: - Engine calls
@@ -307,9 +357,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     // runs addListener / removeListener / removeAllListeners on its own queue, so a listener
     // change racing an event crashed (EXC_BAD_ACCESS in notifyListeners). Both sides now run on
     // main. keepAlive is set before returning: the bridge saves the call right after this returns.
+    private func superAddListener(_ call: CAPPluginCall) {
+        super.addListener(call)
+    }
+
+    private func superRemoveAllListeners(_ call: CAPPluginCall) {
+        super.removeAllListeners(call)
+    }
+
     override public func addListener(_ call: CAPPluginCall) {
         call.keepAlive = true
-        DispatchQueue.main.async { super.addListener(call) }
+        let eventName = call.getString("eventName")
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.superAddListener(call)
+            if eventName == Self.keepUrlPathInternalEvent {
+                self.notifyInternalListenersOnMain(Self.keepUrlPathInternalEvent, data: ["enabled": self.keepUrlPathAfterReload])
+            } else if eventName == Self.jsLogInternalEvent {
+                self.logger.flushBufferedJSLogsAndMarkReady()
+            }
+        }
     }
 
     override public func removeListener(_ call: CAPPluginCall) {
@@ -317,20 +384,53 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     override public func removeAllListeners(_ call: CAPPluginCall) {
-        DispatchQueue.main.async { super.removeAllListeners(call) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.logger.setJSLogListenerReady(false)
+            self.superRemoveAllListeners(call)
+        }
+    }
+}
+
+extension CapacitorUpdaterPlugin {
+    static func updaterEventPayload(eventName: String, data: [String: Any]?) -> [String: Any] {
+        ["type": eventName, "data": data ?? [:]]
     }
 
-    /// Every event this plugin emits goes through the main thread (see addListener).
-    /// Calls already on main stay synchronous.
-    private func notifyListenersOnMain(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool = false) {
+    /// Internal events (`__capgoJSLog`, `__capgoKeepUrlPathAfterReload`) are delivered unwrapped.
+    func notifyInternalListenersOnMain(_ eventName: String, data: [String: Any]?) {
         let notify = {
-            self.notifyListeners(eventName, data: data, retainUntilConsumed: retainUntilConsumed)
+            self.notifyListeners(eventName, data: data, retainUntilConsumed: false)
         }
         if Thread.isMainThread {
             notify()
         } else {
             DispatchQueue.main.async(execute: notify)
         }
+    }
+
+    /// Every public event reaches JS wrapped in `updaterEvent` (`{ type, data }`) with matching retention.
+    func notifyListenersOnMain(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool = false) {
+        let notify = {
+            if eventName == Self.updaterEvent {
+                self.notifyListeners(eventName, data: data, retainUntilConsumed: retainUntilConsumed)
+            } else {
+                self.notifyListeners(
+                    Self.updaterEvent,
+                    data: Self.updaterEventPayload(eventName: eventName, data: data),
+                    retainUntilConsumed: retainUntilConsumed
+                )
+            }
+        }
+        if Thread.isMainThread {
+            notify()
+        } else {
+            DispatchQueue.main.async(execute: notify)
+        }
+    }
+
+    func notifyListenersOnMainForTesting(_ eventName: String, data: [String: Any]?, retainUntilConsumed: Bool = false) {
+        notifyListenersOnMain(eventName, data: data, retainUntilConsumed: retainUntilConsumed)
     }
 
     // MARK: - Engine hooks
@@ -361,7 +461,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.shakeMenuEnabled = payload["enabled"] as? Bool ?? false
                 self.shakeChannelSelectorEnabled = payload["channelSelector"] as? Bool ?? false
                 self.shakeMenuGesture = payload["gesture"] as? String ?? Self.shakeMenuGestureShake
+                #if CAPGO_UPDATER_SHAKE_MENU
                 self.syncShakeMenuGestureRecognizer()
+                #endif
             }
         case "shakeMenuProgress":
             shakeMenuProgress?(payload["message"] as? String ?? "")

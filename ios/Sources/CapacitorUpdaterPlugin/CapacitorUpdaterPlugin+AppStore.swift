@@ -168,4 +168,35 @@ extension CapacitorUpdaterPlugin {
         logger.warn("completeFlexibleUpdate is not supported on iOS.")
         call.reject("Flexible updates are not supported on iOS.", "NOT_SUPPORTED")
     }
+
+    func currentBuildVersionForNativeUpdatePrompt() -> String {
+        implementation.versionBuild
+    }
+
+    func openAppStoreFromNativeUpdatePrompt() {
+        let bundleId = activeAppId()
+        guard let encodedBundleId = bundleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let fallbackUrl = URL(string: "https://apps.apple.com/app/\(encodedBundleId)") else {
+            return
+        }
+        DispatchQueue.global(qos: .background).async {
+            guard let lookupUrl = URL(string: "https://itunes.apple.com/lookup?bundleId=\(bundleId)") else {
+                DispatchQueue.main.async { UIApplication.shared.open(fallbackUrl) }
+                return
+            }
+            URLSession.shared.dataTask(with: lookupUrl) { data, _, _ in
+                let targetUrl: URL
+                if let data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let results = json["results"] as? [[String: Any]],
+                   let trackId = results.first?["trackId"] as? Int,
+                   let appStoreUrl = URL(string: "https://apps.apple.com/app/id\(trackId)") {
+                    targetUrl = appStoreUrl
+                } else {
+                    targetUrl = fallbackUrl
+                }
+                DispatchQueue.main.async { UIApplication.shared.open(targetUrl) }
+            }.resume()
+        }
+    }
 }

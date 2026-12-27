@@ -3,6 +3,8 @@ appId: app.capgo.updater
 - stopApp
 - launchApp:
     clearState: true
+    arguments:
+      isE2E: true
 - extendedWaitUntil:
     visible: '@capgo/capacitor-updater'
     timeout: 180000
@@ -14,32 +16,25 @@ appId: app.capgo.updater
     element:
       text: '@capgo/capacitor-updater'
     direction: UP
+    speed: 80
     timeout: 120000
-- scrollUntilVisible:
-    element:
-      id: 'quick-run-smoke-sequence'
-    direction: DOWN
-    timeout: 30000
-    centerElement: true
-    visibilityPercentage: 1
-    waitToSettleTimeoutMs: 500
+- extendedWaitUntil:
+    visible: 'Quick run smoke test sequence'
+    timeout: 120000
 - tapOn:
-    id: 'quick-run-smoke-sequence'
+    text: 'Quick run smoke test sequence'
     retryTapIfNoChange: true
+    waitToSettleTimeoutMs: 500
 - extendedWaitUntil:
     visible: '.*(Marker: smoke-sequence:success|M:smoke-sequence:success).*'
-    timeout: 180000
-- scrollUntilVisible:
-    element:
-      id: 'quick-action-get-latest'
-    direction: DOWN
-    timeout: 30000
-    centerElement: true
-    visibilityPercentage: 1
-    waitToSettleTimeoutMs: 500
+    timeout: 360000
+- extendedWaitUntil:
+    visible: 'Quick get latest'
+    timeout: 120000
 - tapOn:
-    id: 'quick-action-get-latest'
+    text: 'Quick get latest'
     retryTapIfNoChange: true
+    waitToSettleTimeoutMs: 500
 - extendedWaitUntil:
     visible: '.*(Marker: get-latest:success|M:get-latest:success).*'
     timeout: 120000

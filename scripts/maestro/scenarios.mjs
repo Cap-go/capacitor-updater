@@ -39,6 +39,14 @@ const sharedMutableConfig = {
   CAPGO_PERSIST_MODIFY_URL: 'true',
 };
 
+// Flows that assert a direct install on first launch must not race the 10s default splash
+// deadline on a cold CI simulator. When that deadline expires the plugin correctly queues the
+// bundle as "next" instead, which these flows do not expect. edge-direct keeps the default
+// because its flows exercise the queued path.
+const directInstallConfig = {
+  CAPGO_AUTO_SPLASHSCREEN_TIMEOUT: '60000',
+};
+
 export const scenarios = {
   deferred: {
     id: 'deferred',
@@ -56,21 +64,10 @@ export const scenarios = {
     autoUpdate: true,
     directUpdate: 'always',
     builtinLabel: 'always-builtin',
+    env: directInstallConfig,
     releases: [
       { version: 'always-v1', label: 'always-v1' },
       { version: 'always-v2', label: 'always-v2' },
-    ],
-  },
-  'legacy-true': {
-    id: 'legacy-true',
-    mode: 'auto',
-    delivery: 'zip',
-    autoUpdate: true,
-    directUpdate: 'true',
-    builtinLabel: 'legacy-true-builtin',
-    releases: [
-      { version: 'legacy-true-v1', label: 'legacy-true-v1' },
-      { version: 'legacy-true-v2', label: 'legacy-true-v2' },
     ],
   },
   'at-install': {
@@ -80,6 +77,7 @@ export const scenarios = {
     autoUpdate: true,
     directUpdate: 'atInstall',
     builtinLabel: 'at-install-builtin',
+    env: directInstallConfig,
     releases: [
       { version: 'at-install-v1', label: 'at-install-v1' },
       { version: 'at-install-v2', label: 'at-install-v2' },
@@ -92,6 +90,7 @@ export const scenarios = {
     autoUpdate: true,
     directUpdate: 'onLaunch',
     builtinLabel: 'on-launch-builtin',
+    env: directInstallConfig,
     releases: [
       { version: 'on-launch-v1', label: 'on-launch-v1' },
       { version: 'on-launch-v2', label: 'on-launch-v2' },
@@ -270,6 +269,7 @@ export function createBuildEnv({
     CAPGO_AUTO_UPDATE: String(autoUpdate),
     VITE_CAPGO_APP_LABEL: appLabel,
     VITE_CAPGO_SCENARIO: scenarioId,
+    VITE_CAPGO_MAESTRO_BUILD: 'true',
     VITE_CAPGO_DIRECT_UPDATE: directUpdate,
     VITE_CAPGO_SERVER_URL: updateUrl,
     VITE_CAPGO_ALLOW_MANUAL_BUNDLE_ERROR: mergedEnv.CAPGO_ALLOW_MANUAL_BUNDLE_ERROR ?? 'false',

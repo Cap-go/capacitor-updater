@@ -176,6 +176,31 @@ public class CapgoUpdater {
         }
     }
 
+    /** Creates a headless engine for {@link HeadlessUpdateWorker} without requiring an Activity or plugin load. */
+    static CapgoEngine createHeadlessEngine(
+        final Context context,
+        final SharedPreferences prefs,
+        final JSONObject identity,
+        final String serverPathKey,
+        final Logger logger
+    ) {
+        final CapgoUpdater updater = new CapgoUpdater(
+            context,
+            prefs,
+            logger,
+            new Listener() {
+                @Override
+                public void onEvent(final String event, final String payloadJson) {}
+
+                @Override
+                public String onHook(final String name, final String payloadJson) {
+                    return null;
+                }
+            }
+        );
+        return updater.createEngine(identity, serverPathKey);
+    }
+
     /** {@code scheduleDownload}: the engine's download becomes a WorkManager job. {@code null} keeps it in-process. */
     private String scheduleDownload(final String payloadJson) {
         try {
@@ -280,6 +305,20 @@ public class CapgoUpdater {
         @Override
         void cancelAllDownloads() {
             CapgoDownloadWorker.cancelAll(context);
+        }
+
+        @Override
+        String httpRequest(
+            final String method,
+            final String url,
+            final String headersJson,
+            final byte[] body,
+            final long timeoutMs,
+            final String bodyPath,
+            final long sink
+        ) {
+            // Hybrid HTTP/3 transport: HttpEngine (HTTP/3, HTTP/2) on Android 14+; null below falls back to built-in HTTP/1.1.
+            return CapgoHttpTransport.request(context, method, url, headersJson, body, timeoutMs, bodyPath, sink);
         }
     };
 
