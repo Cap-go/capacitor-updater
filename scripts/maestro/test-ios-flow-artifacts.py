@@ -1230,7 +1230,7 @@ run_edge_case_once edge-direct-network-drop
         ):
             wait('device')
         write.assert_called_once_with('device')
-        self.assertEqual(scans, [15])
+        self.assertEqual(scans, [0, 15])
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
 
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
@@ -1401,8 +1401,10 @@ run_edge_case_once edge-direct-network-drop
     def test_short_boot_window_limits_only_subsecond_isolated_backoff(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         # A slow selection can leave less foreground time than the boot supervisor reports.
-        for remaining, selection, pause in [('70', '0', 1.25), ('90', '60', 2.25),
-                                             ('92', '62', 2.25), ('92', '83', 1.25)]:
+        for remaining, selection, pauses in [
+            ('70', '0', (1, 1, 1, 2, 1, 1)), ('90', '60', (1, 1, 2.25, 2, 2.5, 1)),
+            ('92', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 1, 1)),
+        ]:
             clock = mock.Mock()
             clock.monotonic.return_value = 0
             durations = iter([0.75, 0.75, 0.75, 1, 0.5, 0.375])
@@ -1416,7 +1418,7 @@ run_edge_case_once edge-direct-network-drop
                 CAPGO_IOS_SELECTION_SECONDS=selection
             ), mock.patch.dict(recover.__globals__, time=clock, sample=read):
                 recover('device', None)
-                self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, pause, 2, pause + 0.25, 1)])
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in pauses])
 
     def test_isolated_reads_back_off_under_sustained_load_and_charge_scan_time(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']

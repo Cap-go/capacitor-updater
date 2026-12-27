@@ -362,13 +362,12 @@ def wait_for_preference_recovery(device, next_scan):
             return pause_between_probes(finished, next_scan)
         # Repeated global reads can keep the guest busy throughout recovery.
         # Count each read and scan toward the spacing between starts.
-        # With a short boot window, sample subsecond replies at the paired
-        # confirmation cadence. Keep the full backoff for longer stalls.
+        # In a short window, give subsecond misses the same quiet stage
+        # as slow pairs. Keep the full backoff for longer stalls.
         misses += 1
         pause = HOSTED_STAGE_LIMIT
-        if misses >= 3:
-            interval = 2 * HOSTED_STAGE_LIMIT if elapsed < HOSTED_STAGE_LIMIT and short_probe_window() else MAX_LATENCY
-            pause = max(pause, interval - elapsed)
+        if misses >= 3 and (elapsed >= HOSTED_STAGE_LIMIT or not short_probe_window()):
+            pause = max(pause, MAX_LATENCY - elapsed)
         next_scan = pause_between_probes(finished, next_scan, pause=pause)
 
 
@@ -421,9 +420,9 @@ def wait_for_ui(device):
     started = wait_for_preflight(device, required)
     enable_reduce_motion(device)
     responsive = 1 if responsive_preferences(device, started, hosted) else 0
-    # Widgets can start after preflight. Scan only on prolonged readback
-    # stalls, never between two successful confirmations.
-    next_scan = time.monotonic() + 5 * MAX_LATENCY if hosted and os.environ.get("GITHUB_ACTIONS") == "true" else None
+    # Widgets can start after preflight. Charge the first scan to the
+    # first failed round's pause, never to a successful confirmation.
+    next_scan = time.monotonic() if hosted and os.environ.get("GITHUB_ACTIONS") == "true" else None
     while responsive < required:
         if hosted:
             # A fast read during recovery can still leave the next spawn
