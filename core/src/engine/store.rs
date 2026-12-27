@@ -380,6 +380,22 @@ impl Engine {
         self.kv_put(&key, None);
     }
 
+    pub(crate) fn clear_next_bundle_if_matches(&self, expected_id: &str) -> bool {
+        if expected_id.is_empty() {
+            return false;
+        }
+        let storage_lock = self.storage_lock();
+        let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        if self
+            .next_bundle()
+            .is_some_and(|next| !next.is_unknown() && next.id() == expected_id)
+        {
+            self.clear_next_bundle_locked();
+            return true;
+        }
+        false
+    }
+
     pub fn set_next_bundle(&self, next: Option<&str>) -> bool {
         let key = self.config().keys.next.clone();
         let Some(next) = next else {

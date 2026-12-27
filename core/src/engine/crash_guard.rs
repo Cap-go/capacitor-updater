@@ -304,9 +304,7 @@ impl Engine {
             if self.current_bundle_id() == record.id {
                 self.leave_failed_current_bundle(&record.id);
             }
-            if self.next_bundle().is_some_and(|next| next.id() == record.id) {
-                self.set_next_bundle(None);
-            }
+            self.clear_next_bundle_if_matches(&record.id);
             self.set_bundle_status(&record.id, BundleStatus::Error);
         }
         let action = if record.step == STEP_SET {

@@ -111,6 +111,10 @@ void cg_set_next_outcome_clear(cg_set_next_outcome *outcome);
 void cg_store_set_next_bundle_locked(cg_engine *engine, const char *next, cg_set_next_outcome *out);
 /* Caller holds storage_lock. Clears stored next bundle key. */
 void cg_store_clear_next_bundle_locked(cg_engine *engine);
+/* Finishes cg_store_set_next_bundle_locked OUTSIDE all locks (stats + setNext event + clear). */
+bool cg_store_finish_set_next_bundle(cg_engine *engine, cg_set_next_outcome *outcome);
+/* Clears stored next bundle under storage_lock only when it still equals expected_id. */
+bool cg_store_clear_next_bundle_if_matches(cg_engine *engine, const char *expected_id);
 /* next NULL clears it. */
 bool cg_store_set_next_bundle(cg_engine *engine, const char *next);
 /* Clears stored next bundle when it matches the currently active bundle (PR #948). */

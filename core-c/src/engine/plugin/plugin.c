@@ -258,6 +258,9 @@ void cg_plugin_init(cg_plugin *plugin) {
     atomic_init(&plugin->periodic_started, false);
     cg_mutex_init(&plugin->cycle);
     cg_mutex_init(&plugin->install_lock);
+    plugin->install_active = false;
+    plugin->install_retry_background = false;
+    plugin->install_retry_foreground = false;
     cg_mutex_init(&plugin->next_bundle_lock);
     atomic_init(&plugin->next_bundle_generation, 0);
     cg_mutex_init(&plugin->confirmation);

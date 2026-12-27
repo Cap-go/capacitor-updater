@@ -264,8 +264,11 @@ typedef struct {
     atomic_bool periodic_started;
     /* Serializes starting the update cycle. */
     cg_mutex cycle;
-    /* Serializes `install_next()` across background transitions and download completions. */
+    /* Leaf lock protecting install_next reservation flags (never held across reload/hooks). */
     cg_mutex install_lock;
+    bool install_active;
+    bool install_retry_background;
+    bool install_retry_foreground;
     /* Serializes JS `next()` and update-cycle auto-queueing so explicit `next()` wins. */
     cg_mutex next_bundle_lock;
     atomic_uint_fast64_t next_bundle_generation;

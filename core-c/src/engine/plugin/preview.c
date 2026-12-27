@@ -790,6 +790,10 @@ bool cg_preview_handle_open_url(cg_engine *engine, const char *url) {
 
 /* Rust download_preview_payload: CoreResult<BundleInfo>. */
 static bool download_preview_payload(cg_engine *engine, const cj *payload, cg_bundle_info *out, cg_error *err) {
+    if (cj_str_has_nul(cj_get(payload, "version")))
+        return cg_err_set(err, "invalid_payload", "Preview payload has an invalid version");
+    if (cj_str_has_nul(cj_get(payload, "url")))
+        return cg_err_set(err, "invalid_payload", "Preview payload has an invalid url");
     char *version = cg_trim(cg_or_empty(cj_get_str(payload, "version")));
     if (!*version) {
         free(version);
@@ -822,6 +826,10 @@ static bool download_preview_payload(cg_engine *engine, const cj *payload, cg_bu
 static bool refresh_preview_from_payload(cg_engine *engine, const char *url, bool *reloaded, cg_error *err) {
     cj *payload = cg_backend_fetch_json(engine, url, err);
     if (!payload) return false;
+    if (cj_str_has_nul(cj_get(payload, "version"))) {
+        cj_free(payload);
+        return cg_err_set(err, "invalid_payload", "Preview payload has an invalid version");
+    }
     char *version = cg_trim(cg_or_empty(cj_get_str(payload, "version")));
     if (!*version) {
         free(version);

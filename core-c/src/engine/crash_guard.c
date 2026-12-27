@@ -121,6 +121,11 @@ static bool flag(const cj *value, const char *key) {
     return cj_as_bool(cj_get(value, key), &out) ? out : false;
 }
 
+static const char *clean_text(const cj *value, const char *key) {
+    const cj *field = cj_get(value, key);
+    return cj_str_has_nul(field) ? "" : cj_as_str(field);
+}
+
 static records load(cg_engine *engine) {
     records list = {0};
     char *stored = cg_host_kv_get(&engine->host, CG_KEY_CRASH_GUARD, NULL);
@@ -132,11 +137,11 @@ static records load(cg_engine *engine) {
             const cj *value = cj_value_at(map, i);
             if (!cj_is_obj(value)) continue;
             step_record *record = records_push(&list, cj_key_at(map, i));
-            set_text(&record->step, cj_get_str(value, "step"));
-            set_text(&record->id, cj_get_str(value, "id"));
+            set_text(&record->step, clean_text(value, "step"));
+            set_text(&record->id, clean_text(value, "id"));
             record->attempts = number(value, "attempts");
             record->active = number(value, "active");
-            set_text(&record->process, cj_get_str(value, "process"));
+            set_text(&record->process, clean_text(value, "process"));
             record->pid = number(value, "pid");
             record->background = flag(value, "background");
             record->failed = flag(value, "failed");
@@ -255,11 +260,7 @@ static void trip(cg_engine *engine, const step_record *record) {
         char *current = cg_store_current_bundle_id(engine);
         if (strcmp(current, record->id) == 0) cg_store_leave_failed_current_bundle(engine, record->id);
         free(current);
-        cg_bundle_info next;
-        if (cg_store_next_bundle(engine, &next)) {
-            if (strcmp(cg_bundle_info_id(&next), record->id) == 0) cg_store_set_next_bundle(engine, NULL);
-            cg_bundle_info_clear(&next);
-        }
+        (void)cg_store_clear_next_bundle_if_matches(engine, record->id);
         cg_store_set_bundle_status(engine, record->id, CG_BUNDLE_ERROR);
     }
     const char *action = strcmp(record->step, CG_STEP_SET) == 0 ? "set_fail" : "download_fail";

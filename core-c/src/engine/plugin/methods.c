@@ -257,11 +257,14 @@ static cj *method_next(cg_engine *engine, const cj *args, cg_rejection *rejectio
     cg_info(&engine->host, "Setting next active id %s", id);
     if (has_nul_arg(args, "id"))
         return cg_rejection_newf(rejection, "Set next id failed. Bundle %s does not exist.", id);
-    bool ok = false;
+    cg_set_next_outcome outcome = {0};
     cg_lock(&engine->plugin.next_bundle_lock);
-    ok = cg_store_set_next_bundle(engine, id);
-    if (ok) atomic_fetch_add(&engine->plugin.next_bundle_generation, 1);
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    cg_store_set_next_bundle_locked(engine, id, &outcome);
+    if (outcome.ok) atomic_fetch_add(&engine->plugin.next_bundle_generation, 1);
+    cg_engine_storage_unlock(sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
+    bool ok = cg_store_finish_set_next_bundle(engine, &outcome);
     if (!ok) return cg_rejection_newf(rejection, "Set next id failed. Bundle %s does not exist.", id);
     cg_bundle_info bundle;
     cg_store_get_bundle_info(engine, id, &bundle);

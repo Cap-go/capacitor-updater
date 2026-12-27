@@ -378,7 +378,6 @@ void cg_channel_restore_preview_previous_default_channel(cg_engine *engine) {
         snapshot.channel = NULL;
         break;
     case CG_CHANNEL_SNAPSHOT_INVALIDATED:
-        has_previous = true;
         break;
     case CG_CHANNEL_SNAPSHOT_UNREADABLE:
         cg_host_log(host, CG_WARN, "Default channel preview restore will retry on next launch");
@@ -707,6 +706,11 @@ cj *cg_channel_shake_menu_switch_channel(cg_engine *engine, const char *channel)
         return out;
     }
 
+    const cj *url_val = cj_get(latest, "url");
+    if (cj_str_has_nul(url_val)) {
+        cj_free(latest);
+        return menu_result("error", cg_fmt("Channel set to %s. Update check failed: invalid url.", channel));
+    }
     const char *url = field(latest, "url");
     const cj *manifest = cj_get(latest, "manifest");
     if (!cj_is_arr(manifest) || cj_len(manifest) == 0) manifest = NULL;
@@ -714,6 +718,10 @@ cj *cg_channel_shake_menu_switch_channel(cg_engine *engine, const char *channel)
     if (strcmp(kind, "up_to_date") == 0 || (!*url && !manifest)) {
         cj_free(latest);
         return menu_result("success", cg_fmt("Channel set to %s. Already on latest version.", channel));
+    }
+    if (cj_str_has_nul(cj_get(latest, "version"))) {
+        cj_free(latest);
+        return menu_result("error", cg_fmt("Channel set to %s. Update check failed: invalid version.", channel));
     }
     char *version = cg_strdup(field(latest, "version"));
     if (!*version) {

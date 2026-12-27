@@ -474,6 +474,35 @@ void cg_store_set_next_bundle_locked(cg_engine *engine, const char *next, cg_set
 
 void cg_store_clear_next_bundle_locked(cg_engine *engine) { KV_PUT_KEY(engine, keys.next, NULL); }
 
+bool cg_store_finish_set_next_bundle(cg_engine *engine, cg_set_next_outcome *outcome) {
+    if (outcome->updated) {
+        cg_stats_send_stats(engine, "set_next", cg_bundle_info_version_name(&outcome->bundle),
+                            outcome->current_version, NULL);
+        cj *payload = cj_objv("bundle", cg_bundle_info_to_js(&outcome->bundle), NULL);
+        cg_host_emit(&engine->host, "setNext", payload);
+        cj_free(payload);
+    }
+    bool result = outcome->ok;
+    cg_set_next_outcome_clear(outcome);
+    return result;
+}
+
+bool cg_store_clear_next_bundle_if_matches(cg_engine *engine, const char *expected_id) {
+    if (!expected_id || !*expected_id) return false;
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    cg_bundle_info next;
+    bool cleared = false;
+    if (cg_store_next_bundle(engine, &next)) {
+        if (!cg_bundle_info_is_unknown(&next) && strcmp(cg_bundle_info_id(&next), expected_id) == 0) {
+            cg_store_clear_next_bundle_locked(engine);
+            cleared = true;
+        }
+        cg_bundle_info_clear(&next);
+    }
+    cg_engine_storage_unlock(sl);
+    return cleared;
+}
+
 bool cg_store_set_next_bundle(cg_engine *engine, const char *next) {
     if (!next) {
         KV_PUT_KEY(engine, keys.next, NULL);
@@ -483,16 +512,7 @@ bool cg_store_set_next_bundle(cg_engine *engine, const char *next) {
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_store_set_next_bundle_locked(engine, next, &outcome);
     cg_engine_storage_unlock(sl);
-    if (outcome.updated) {
-        cg_stats_send_stats(engine, "set_next", cg_bundle_info_version_name(&outcome.bundle),
-                            outcome.current_version, NULL);
-        cj *payload = cj_objv("bundle", cg_bundle_info_to_js(&outcome.bundle), NULL);
-        cg_host_emit(&engine->host, "setNext", payload);
-        cj_free(payload);
-    }
-    bool result = outcome.ok;
-    cg_set_next_outcome_clear(&outcome);
-    return result;
+    return cg_store_finish_set_next_bundle(engine, &outcome);
 }
 
 /* ---------------------------------------------------------------- delete */
@@ -717,7 +737,9 @@ static bool can_queue_stats(cg_engine *engine) {
     return ok;
 }
 
-bool cg_store_require_version_not_below_builtin(cg_engine *engine, const char *version, cg_error *err) {
+static bool check_version_not_below_builtin_no_stats(cg_engine *engine, const char *version, cg_error *err,
+                                                     bool *report_stats_out) {
+    if (report_stats_out) *report_stats_out = false;
     cg_engine_config *config = cg_engine_config_snapshot(engine);
     bool enabled = config->builtin_minimum;
     char *native_version = cg_strdup(config->version_build);
@@ -754,7 +776,7 @@ bool cg_store_require_version_not_below_builtin(cg_engine *engine, const char *v
             }
             cg_unlock(&engine->floor_lock);
         }
-        if (report) cg_stats_send_stats(engine, "version_below_native", version, NULL, NULL);
+        if (report_stats_out) *report_stats_out = report;
         free(native_version);
         return cg_err_set_own(err, "version_below_native", message);
     }
@@ -766,22 +788,31 @@ bool cg_store_require_version_not_below_builtin(cg_engine *engine, const char *v
     return true;
 }
 
+bool cg_store_require_version_not_below_builtin(cg_engine *engine, const char *version, cg_error *err) {
+    bool report = false;
+    bool ok = check_version_not_below_builtin_no_stats(engine, version, err, &report);
+    if (!ok && report) cg_stats_send_stats(engine, "version_below_native", version, NULL, NULL);
+    return ok;
+}
+
 bool cg_store_clear_next_bundle_if_current(cg_engine *engine) {
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_bundle_info next;
-    if (!cg_store_next_bundle(engine, &next)) return false;
+    if (!cg_store_next_bundle(engine, &next)) {
+        cg_engine_storage_unlock(sl);
+        return false;
+    }
     cg_bundle_info current;
     cg_store_current_bundle(engine, &current);
     bool same = !cg_bundle_info_is_unknown(&next) && strcmp(cg_bundle_info_id(&next), cg_bundle_info_id(&current)) == 0;
-    char *next_id = cg_strdup(cg_bundle_info_id(&next));
+    char *next_id = same ? cg_strdup(cg_bundle_info_id(&next)) : NULL;
     cg_bundle_info_clear(&next);
     cg_bundle_info_clear(&current);
-    if (!same) {
-        free(next_id);
-        return false;
-    }
+    if (same) cg_store_clear_next_bundle_locked(engine);
+    cg_engine_storage_unlock(sl);
+    if (!same) return false;
     cg_info(&engine->host, "Next bundle %s is already the current bundle. Clearing next.", next_id);
     free(next_id);
-    cg_store_set_next_bundle(engine, NULL);
     return true;
 }
 
@@ -1073,9 +1104,13 @@ bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint
     bool has_previous = false;
     if (!is_tombstone && cg_store_bundle_exists(engine, id)) {
         cg_error floor_err = CG_ERROR_INIT;
-        if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&live), &floor_err)) {
+        bool report_floor_stat = false;
+        if (!check_version_not_below_builtin_no_stats(engine, cg_bundle_info_version_name(&live), &floor_err,
+                                                      &report_floor_stat)) {
             cg_err_clear(&floor_err);
             cg_engine_storage_unlock(sl);
+            if (report_floor_stat)
+                cg_stats_send_stats(engine, "version_below_native", cg_bundle_info_version_name(&live), NULL, NULL);
             cg_bundle_info_clear(&live);
             free(dir);
             return false;
@@ -1130,10 +1165,12 @@ bool cg_store_stage_pending_reload_with_generation(cg_engine *engine, const cg_b
     cg_bundle_info live;
     cg_store_get_bundle_info(engine, id, &live);
     bool ok = false;
+    bool report_floor_stat = false;
     if (!cg_bundle_info_is_deleting(&live) && !cg_bundle_info_is_deleted(&live) &&
         cg_store_bundle_exists(engine, id)) {
         cg_error floor_err = CG_ERROR_INIT;
-        if (cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(bundle), &floor_err)) {
+        if (check_version_not_below_builtin_no_stats(engine, cg_bundle_info_version_name(bundle), &floor_err,
+                                                     &report_floor_stat)) {
             uint64_t generation = set_current_bundle_path(engine, dir);
             if (gen_out) *gen_out = generation;
             ok = true;
@@ -1141,6 +1178,8 @@ bool cg_store_stage_pending_reload_with_generation(cg_engine *engine, const cg_b
         cg_err_clear(&floor_err);
     }
     cg_engine_storage_unlock(sl);
+    if (!ok && report_floor_stat)
+        cg_stats_send_stats(engine, "version_below_native", cg_bundle_info_version_name(bundle), NULL, NULL);
     cg_bundle_info_clear(&live);
     free(dir);
     return ok;
@@ -1340,7 +1379,9 @@ bool cg_store_enforce_startup_version_floor(cg_engine *engine) {
         return false;
     }
     cg_error floor_err = CG_ERROR_INIT;
-    bool ok = cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&current), &floor_err);
+    bool report_floor_stat = false;
+    bool ok = check_version_not_below_builtin_no_stats(engine, cg_bundle_info_version_name(&current), &floor_err,
+                                                       &report_floor_stat);
     cg_err_clear(&floor_err);
     if (ok) {
         cg_bundle_info_clear(&current);
@@ -1365,6 +1406,7 @@ bool cg_store_enforce_startup_version_floor(cg_engine *engine) {
     cg_bundle_info_clear(&after);
     cg_bundle_info_clear(&current);
     cg_engine_storage_unlock(sl);
+    if (report_floor_stat) cg_stats_send_stats(engine, "version_below_native", previous_name, NULL, NULL);
     cg_stats_send_stats(engine, "reset", builtin_name, previous_name, NULL);
     free(builtin_name);
     free(previous_name);
