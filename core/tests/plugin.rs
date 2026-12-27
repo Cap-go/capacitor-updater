@@ -4535,3 +4535,162 @@ fn foreground_hides_background_splash_when_update_url_is_unavailable() {
         "{splash_after_fg:?}"
     );
 }
+
+#[test]
+fn foreground_rearms_splash_timeout_when_holding_background_splash_without_active_timer() {
+    let b2 = web_bundle("rearm-splash-v2");
+    let b2_checksum = sha256(&b2);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let latest = Arc::new(Mutex::new(
+        json!({ "error": "no_new_version_available", "kind": "up_to_date" }),
+    ));
+    let latest_clone = latest.clone();
+    let b2_clone = b2.clone();
+    let server = FakeServer::start(move |req| {
+        let path = req.url.split('?').next().unwrap_or_default();
+        match path {
+            "/updates" => FakeServer::json(200, latest_clone.lock().unwrap().clone()),
+            "/b2.zip" => {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                (200, vec![], b2_clone.clone())
+            }
+            "/stats" => FakeServer::json(200, json!({ "ok": true })),
+            _ => (404, vec![], vec![]),
+        }
+    });
+
+    let t = Plugin::engine();
+    t.host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    t.host.reply_to_hook("previewNotice", json!({ "shown": true }));
+    t.call(
+        "pluginLoad",
+        json!({
+            "config": {
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": format!("{}/stats", server.url),
+                "channelUrl": format!("{}/channel_self", server.url),
+                "autoUpdate": "always",
+                "autoSplashscreen": true,
+                "autoSplashscreenTimeout": 500,
+                "httpsOnly": false,
+                "appReadyTimeout": 5000,
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": t.root().join("nobackup").to_string_lossy(),
+                "pendingBundleMinAppReadyTimeoutMs": 0,
+            },
+        }),
+    );
+    t.engine.wait_for_cleanup_for_tests();
+
+    // Cycle 1 finishes up-to-date and parks send_ready_to_js waiting for notifyAppReady.
+    t.call("appForeground", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t
+        .host
+        .hooks_named("backgroundTask")
+        .iter()
+        .filter(|h| h["name"] == "Finish Download Tasks" && h["action"] == "end")
+        .count()
+        < 1
+    {
+        assert!(Instant::now() < deadline, "cycle 1 did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Cycle 2 starts downloading 2.0.0 and arms its splash timer.
+    *latest.lock().unwrap() = json!({
+        "version": "2.0.0",
+        "url": format!("{}/b2.zip", server.url),
+        "checksum": b2_checksum,
+    });
+    t.call("appBackground", json!({}));
+    t.call("appForeground", json!({}));
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Unblocking cycle 1's parked appReady fires a late hide_splashscreen(), cancelling cycle 2's timer.
+    t.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t.host.events_named("appReady").is_empty()
+        || !t
+            .host
+            .hooks_named("splash")
+            .iter()
+            .any(|payload| payload["action"] == "hide")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "cycle 1 late hide_splashscreen did not fire: events={:?}, hooks={:?}",
+            t.host.events_named("appReady"),
+            t.host.hooks_named("splash")
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !t.host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, line)| line.contains("autoSplashscreen timeout reached")),
+        "splash timeout must not have fired yet"
+    );
+
+    // Backgrounding shows the un-timed background splash; returning while cycle 2 holds launch must re-arm the timeout.
+    t.call("appBackground", json!({}));
+    let hides_before_fg = t
+        .host
+        .hooks_named("splash")
+        .iter()
+        .filter(|payload| payload["action"] == "hide")
+        .count();
+    t.call("appForeground", json!({}));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !t
+        .host
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, line)| line.contains("autoSplashscreen timeout reached"))
+        || t.host
+            .hooks_named("splash")
+            .iter()
+            .filter(|payload| payload["action"] == "hide")
+            .count()
+            <= hides_before_fg
+    {
+        assert!(
+            Instant::now() < deadline,
+            "re-armed splash timeout did not fire and hide splash: logs={:?}, hooks={:?}",
+            t.host.logs.lock().unwrap(),
+            t.host.hooks_named("splash")
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = release_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while t
+        .host
+        .hooks_named("backgroundTask")
+        .iter()
+        .filter(|h| h["name"] == "Finish Download Tasks" && h["action"] == "end")
+        .count()
+        < 2
+    {
+        assert!(Instant::now() < deadline, "cycle 2 did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

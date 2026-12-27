@@ -340,7 +340,12 @@ impl Engine {
             self.host.info("Auto update is disabled");
             self.send_ready_to_js(&current, "disabled");
         }
-        let hide_stale_background_splash = {
+        enum BackgroundSplashAction {
+            None,
+            Hide,
+            ArmTimeout,
+        }
+        let splash_action = {
             let mut state = self.plugin_state();
             if !state.in_background && state.background_splash_shown {
                 state.background_splash_shown = false;
@@ -350,13 +355,21 @@ impl Engine {
                         .cycle_download
                         .as_ref()
                         .is_some_and(|download| download.launch_released);
-                !holding
+                if !holding {
+                    BackgroundSplashAction::Hide
+                } else if !state.splash_timer_active {
+                    BackgroundSplashAction::ArmTimeout
+                } else {
+                    BackgroundSplashAction::None
+                }
             } else {
-                false
+                BackgroundSplashAction::None
             }
         };
-        if hide_stale_background_splash {
-            self.hide_splashscreen();
+        match splash_action {
+            BackgroundSplashAction::Hide => self.hide_splashscreen(),
+            BackgroundSplashAction::ArmTimeout => self.arm_splashscreen_timeout_if_needed(),
+            BackgroundSplashAction::None => {}
         }
         if !self.plugin_state().in_background {
             self.check_app_ready(self.app_ready_check_timeout());
