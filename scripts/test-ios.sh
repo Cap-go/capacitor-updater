@@ -5,9 +5,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 select_test_simulator() (
-  # Avoid the Xcode first-launch shim on cold stripped-upgrade runners.
+  # Avoid the Xcode first-launch shim on cold stripped-upgrade and compiled shard runners.
   # Scope the discovery wrapper and its environment to this subshell.
-  if [[ "${GITHUB_ACTIONS:-}" == true && "${CAPGO_IOS_STRIPPED:-0}" == 1 && "$(command -v xcrun)" == /usr/bin/xcrun ]]; then
+  if [[ "${GITHUB_ACTIONS:-}" == true && ( "${CAPGO_IOS_STRIPPED:-0}" == 1 || -n "${CAPGO_IOS_XCTESTRUN:-}" ) &&
+        "$(command -v xcrun)" == /usr/bin/xcrun ]]; then
     # shellcheck source=scripts/maestro/ios-maestro-env.sh
     source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
     trap 'rm -rf "$IOS_MAESTRO_BIN_DIR"' EXIT
@@ -15,6 +16,11 @@ select_test_simulator() (
   fi
   if [[ "${CAPGO_IOS_STRIPPED:-0}" == 1 && -n "${CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME:-}" ]]; then
     CAPGO_MAESTRO_IOS_FIRST_IPHONE=1 bash "$ROOT_DIR/scripts/maestro/select-ios-simulator.sh"
+  elif [[ "${GITHUB_ACTIONS:-}" == true && -n "${CAPGO_IOS_XCTESTRUN:-}" ]]; then
+    # Keep the first available iPhone runtime, but reduce framebuffer work
+    # during boot and test finalization on the compiled test shards.
+    CAPGO_MAESTRO_IOS_FIRST_IPHONE=1 CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME='' \
+      bash "$ROOT_DIR/scripts/maestro/select-ios-simulator.sh"
   else
     xcrun simctl list devices available | awk -F '[()]' '/iPhone/ && !found {print $2; found=1}'
   fi
