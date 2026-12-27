@@ -123,6 +123,7 @@ impl Engine {
             .app_ready_check
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        let expected_active_gen = self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst);
         self.host.info(format!(
             "Wait for {} ms, then check for notifyAppReady",
             wait.as_millis()
@@ -135,6 +136,16 @@ impl Engine {
             if engine.plugin.app_ready_check.load(std::sync::atomic::Ordering::SeqCst) != generation {
                 return;
             }
+            if engine
+                .active_bundle_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != expected_active_gen
+            {
+                engine
+                    .host
+                    .info("Active bundle changed before notifyAppReady check fired, skipping stale rollback");
+                return;
+            }
             // A backgrounded (or frozen, then thawed) app cannot confirm its page: the next
             // foreground arms a fresh check.
             if engine.plugin_state().in_background {
@@ -143,7 +154,7 @@ impl Engine {
                     .info("App is in background, notifyAppReady check deferred to the next foreground");
                 return;
             }
-            engine.check_revert();
+            engine.check_revert_for_generation(Some(expected_active_gen));
         });
     }
 
@@ -155,7 +166,22 @@ impl Engine {
     }
 
     /// Rolls back the current bundle when `notifyAppReady` never confirmed it.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn check_revert(&self) {
+        self.check_revert_for_generation(None);
+    }
+
+    fn check_revert_for_generation(&self, expected_active_gen: Option<u64>) {
+        let is_superseded = || {
+            expected_active_gen.is_some_and(|expected| {
+                self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != expected
+            })
+        };
+        if is_superseded() {
+            self.host
+                .info("Active bundle changed before notifyAppReady check fired, skipping stale rollback");
+            return;
+        }
         let current = self.current_bundle();
         if current.is_builtin() {
             self.host
@@ -184,6 +210,11 @@ impl Engine {
                 .confirmation
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            if is_superseded() {
+                self.host
+                    .info("Active bundle changed before rollback confirmation, skipping stale rollback");
+                return;
+            }
             // notifyAppReady may have confirmed the bundle, or a concurrent rollback already started (PR #986).
             let latest = self.current_bundle();
             if latest.id() != current.id()
@@ -213,7 +244,12 @@ impl Engine {
             self.send_stats("update_fail", Some(current.version_name()), None, None);
             self.set_error(current.id());
         }
-        self.perform_reset(true, false, true);
+        if is_superseded() {
+            self.host
+                .info("Active bundle changed before rollback reset, skipping stale perform_reset");
+        } else {
+            self.perform_reset(true, false, true);
+        }
         {
             let mut state = self.plugin_state();
             if state.rolling_back_bundle_id.as_deref() == Some(rollback_id.as_str()) {
@@ -633,17 +669,21 @@ impl Engine {
                 self.host.info(format!("Resetting to: {}", fallback.version_name()));
                 let staged_active_gen = self.set_bundle_with_generation(fallback.id());
                 if let Some(staged_active_gen) = staged_active_gen {
-                    if self.reload_app() {
-                        if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen
-                        {
-                            self.host
-                                .info("Reset to fallback bundle superseded by a newer bundle activation");
-                            return false;
-                        }
+                    let reloaded = self.reload_app();
+                    if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
+                        self.host
+                            .info("Reset to fallback bundle superseded by a newer bundle activation");
+                        return false;
+                    }
+                    if reloaded {
                         self.finalize_reset_transition(&previous_name, internal);
                         self.emit_set_event(&fallback);
                         return true;
                     }
+                } else if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != reset_active_gen {
+                    self.host
+                        .info("Reset to fallback bundle superseded by a newer bundle activation");
+                    return false;
                 }
                 if !internal {
                     self.restore_if_still_owner(

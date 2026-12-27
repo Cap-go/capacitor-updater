@@ -3521,3 +3521,344 @@ fn failed_direct_update_reload_does_not_overwrite_concurrent_set_bundle() {
     assert_eq!(current["id"], "chosen0002");
     assert_eq!(current["bundle"]["status"], "success");
 }
+
+#[test]
+fn watchdog_fallback_reset_superseded_by_set_does_not_fall_through_to_builtin() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+
+    struct FallbackResetHost {
+        inner: MemoryHost,
+        apply_paths: Mutex<Vec<String>>,
+        fallback_apply_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        newer_apply_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl Host for FallbackResetHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" {
+                let path = payload["path"].as_str().unwrap_or_default().to_string();
+                self.apply_paths.lock().unwrap().push(path.clone());
+                if path.ends_with("fallback01") {
+                    if let Some(tx) = self.fallback_apply_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                } else if path.ends_with("newer00001") {
+                    if let Some(tx) = self.newer_apply_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+                return Some(json!({ "ok": true, "guard": false }));
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (fallback_apply_tx, fallback_apply_rx) = std::sync::mpsc::channel();
+    let (newer_apply_tx, newer_apply_rx) = std::sync::mpsc::channel();
+    let host = Arc::new(FallbackResetHost {
+        inner: MemoryHost::default(),
+        apply_paths: Mutex::new(Vec::new()),
+        fallback_apply_tx: Mutex::new(Some(fallback_apply_tx)),
+        newer_apply_tx: Mutex::new(Some(newer_apply_tx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "android",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "14",
+            "deviceId": "device-g1",
+            "builtinServerPath": "public",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 1500,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "reloadWaitsForAppReady": true,
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    for (id, ver) in [
+        ("fallback01", "1.5.0"),
+        ("broken0001", "2.0.0"),
+        ("newer00001", "2.1.0"),
+    ] {
+        let bdir = dir.path().join("versions").join(id);
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("index.html"), b"<html>ok</html>").unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": ver,
+                        "downloaded": "2026-01-01T00:00:00.000Z",
+                        "checksum": "",
+                        "status": "pending",
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    // Establish fallback01 as the last successful bundle (pastVersion), then activate broken0001.
+    engine.call("bundleSet", &json!({ "id": "fallback01" })).unwrap();
+    engine
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+    engine.call("bundleSet", &json!({ "id": "broken0001" })).unwrap();
+    engine.call("appForeground", &json!({})).unwrap();
+
+    // Wait for watchdog timeout on broken0001 to enter perform_reset(true, false, true) -> fallback01 reload.
+    fallback_apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.inner.events_named("appReloaded").is_empty() {
+        assert!(Instant::now() < deadline, "watchdog fallback did not emit appReloaded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Activate newer00001 while watchdog fallback wait_for_app_ready is running (cancelling watchdog's timer).
+    std::thread::sleep(Duration::from_millis(500));
+    let set_engine = engine.clone();
+    let set_handle = std::thread::spawn(move || {
+        set_engine.call(
+            "pluginMethod",
+            &json!({ "name": "set", "args": { "id": "newer00001" } }),
+        )
+    });
+    newer_apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let reload_deadline = Instant::now() + Duration::from_secs(5);
+    while host.inner.events_named("appReloaded").len() < 2 {
+        assert!(Instant::now() < reload_deadline, "set() did not emit appReloaded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Wait for watchdog fallback wait_for_app_ready to time out and bail out without resetting to builtin.
+    let superseded_deadline = Instant::now() + Duration::from_secs(5);
+    while !host
+        .inner
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, msg)| msg.contains("Reset to fallback bundle superseded by a newer bundle activation"))
+    {
+        assert!(
+            Instant::now() < superseded_deadline,
+            "expected fallback superseded log: {:?}",
+            host.inner.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    engine
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+    let set_res = set_handle.join().unwrap().unwrap();
+    assert!(set_res.get("resolve").is_some(), "set() rejected: {set_res}");
+
+    let apply_paths = host.apply_paths.lock().unwrap();
+    assert_eq!(apply_paths.len(), 2, "unexpected applyBundle calls: {apply_paths:?}");
+    assert!(apply_paths[0].ends_with("fallback01"), "{apply_paths:?}");
+    assert!(apply_paths[1].ends_with("newer00001"), "{apply_paths:?}");
+    assert!(
+        !host
+            .inner
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, msg)| msg.contains("Resetting to builtin version")),
+        "watchdog must not fall through to builtin reset"
+    );
+    let current = engine.call("bundleCurrent", &json!({})).unwrap();
+    assert_eq!(current["id"], "newer00001");
+    assert_eq!(current["bundle"]["status"], "success");
+}
+
+#[test]
+fn stale_check_app_ready_timer_skips_rollback_while_new_set_is_in_apply_bundle() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+
+    struct BlockingApplyHost {
+        inner: MemoryHost,
+        in_apply_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_apply_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Host for BlockingApplyHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" {
+                let path = payload["path"].as_str().unwrap_or_default();
+                if path.ends_with("new0000002") {
+                    if let Some(tx) = self.in_apply_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_apply_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                return Some(json!({ "ok": true, "guard": false }));
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (in_apply_tx, in_apply_rx) = std::sync::mpsc::channel();
+    let (release_apply_tx, release_apply_rx) = std::sync::mpsc::channel();
+    let host = Arc::new(BlockingApplyHost {
+        inner: MemoryHost::default(),
+        in_apply_tx: Mutex::new(Some(in_apply_tx)),
+        release_apply_rx: Mutex::new(Some(release_apply_rx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-g2",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 1000,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    for (id, ver) in [("old0000001", "1.5.0"), ("new0000002", "2.0.0")] {
+        let bdir = dir.path().join("versions").join(id);
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("index.html"), b"<html>ok</html>").unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": ver,
+                        "downloaded": "2026-01-01T00:00:00.000Z",
+                        "checksum": "",
+                        "status": "pending",
+                    }
+                }),
+            )
+            .unwrap();
+    }
+    engine.call("bundleSet", &json!({ "id": "old0000001" })).unwrap();
+    engine.call("appForeground", &json!({})).unwrap();
+
+    // Start set(new0000002) and hold it inside applyBundle before set() re-arms check_app_ready.
+    let set_engine = engine.clone();
+    let set_handle = std::thread::spawn(move || {
+        set_engine.call(
+            "pluginMethod",
+            &json!({ "name": "set", "args": { "id": "new0000002" } }),
+        )
+    });
+    in_apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Wait for old0000001's 1s timer to wake up and skip because active_bundle_generation changed.
+    let skip_deadline = Instant::now() + Duration::from_secs(5);
+    while !host.inner.logs.lock().unwrap().iter().any(|(_, msg)| {
+        msg.contains("Active bundle changed before notifyAppReady check fired, skipping stale rollback")
+    }) {
+        assert!(
+            Instant::now() < skip_deadline,
+            "expected stale check_app_ready skip log: {:?}",
+            host.inner.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = release_apply_tx.send(());
+    let set_res = set_handle.join().unwrap().unwrap();
+    assert!(set_res.get("resolve").is_some(), "set() rejected: {set_res}");
+    engine
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+
+    let current = engine.call("bundleCurrent", &json!({})).unwrap();
+    assert_eq!(current["id"], "new0000002");
+    assert_eq!(current["bundle"]["status"], "success");
+    assert_eq!(
+        engine.call("bundleGet", &json!({ "id": "new0000002" })).unwrap()["status"],
+        "success"
+    );
+    assert!(host.inner.events_named("updateFailed").is_empty());
+}
