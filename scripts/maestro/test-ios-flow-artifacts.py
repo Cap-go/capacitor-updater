@@ -1361,6 +1361,23 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(events, ['pair'] * 3 + ['read', 'scan', 'read', 'read', 'read'] + ['pair'] * 3)
 
+    def test_hosted_recovery_repeats_until_a_fast_pair_resets_the_counter(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        pairs = mock.Mock(side_effect=[False] * 7 + [True, False, False, True, True, True])
+        isolated = []
+
+        def recover(device, next_scan):
+            isolated.append(pairs.call_count)
+            return next_scan
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+            wait_for_preference_recovery=recover, pace_recovery_sample=mock.Mock()
+        ):
+            wait('device', 2)
+        self.assertEqual(isolated, [3, 6])
+        self.assertEqual(pairs.call_count, 13)
+
     def test_sustained_hosted_misses_keep_quiet_stage_and_reset_before_confirmation(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         clock = mock.Mock()

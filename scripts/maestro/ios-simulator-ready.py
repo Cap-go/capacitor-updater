@@ -340,7 +340,9 @@ def sample_preflight(device, required, worker):
             # timeout or repeated slow pairs. Confirm recovery before writing.
             needs_confirmation = needs_confirmation or ready is None or slow_pairs >= 2
             next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
-            if slow_pairs == 3 and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+            # A fast isolated read can be followed by another run of slow
+            # pairs. Only a fast pair or a double stall resets the counter.
+            if slow_pairs and slow_pairs % 3 == 0 and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
                 next_scan = wait_for_preference_recovery(device, next_scan)
             surge_start = None
             recovering = True
