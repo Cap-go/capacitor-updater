@@ -592,6 +592,37 @@ run_scenario legacy-true
                 self.assertIn('launch 5', result.stdout)
                 self.assertIn('cli 4', result.stdout)
 
+    def test_post_install_check_is_charged_before_launch(self):
+        fixture = FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow') + r"""
+unset SECONDS
+SECONDS=0
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_LIVE_DRIVER_READY=1
+RUNNER_ENVIRONMENT=github-hosted
+install_after_driver=1
+reinstall_example_app() { echo install; SECONDS=2; }
+run_ios_cancellable() {
+  echo "$*"
+  SECONDS=5
+  return "$TEST_END"
+}
+launch_example_app() { echo "launch $1"; SECONDS=6; }
+run_with_timeout() { echo "cli $1"; }
+run_flow legacy-true-first-release fake-flow
+"""
+        for status in (0, 124):
+            result = self.run_shell(fixture, ending=str(status))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertIn('install\n8 startup env CAPGO_IOS_RUNNER_ENVIRONMENT=github-hosted python3 -u '
+                          '/fixture/scripts/maestro/ios-simulator-ready.py --before-launch fake-device', result.stdout)
+            if status:
+                self.assertNotIn('launch 5', result.stdout)
+                self.assertNotIn('cli ', result.stdout)
+            else:
+                self.assertIn('launch 5', result.stdout)
+                self.assertIn('cli 4', result.stdout)
+
     def test_direct_launch_shares_driver_and_cli_budget(self):
         fixture = (FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver')
                    + runner_function('start_live_driver') + runner_function('run_flow') + r"""
@@ -1236,6 +1267,17 @@ run_edge_case_once edge-direct-network-drop
         ):
             wait('device')
         self.assertEqual(events, ['write', 'read', 'read'] + ['read', 'ui'] * 5)
+
+    def test_before_launch_rechecks_without_writing(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        wait = module['wait_before_launch']
+        check = mock.Mock(side_effect=[True, False, True, True])
+        write = mock.Mock()
+        with mock.patch.dict(wait.__globals__, confirm_readback=check, enable_reduce_motion=write,
+                             time=mock.Mock(monotonic=lambda: 0), deprioritize_simulator_background_services=mock.Mock()):
+            wait('device')
+        write.assert_not_called()
+        self.assertEqual(check.call_args_list, [mock.call('device', True)] * 4)
 
     def test_stalled_readbacks_scan_without_rewriting_or_delaying_confirmation(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']

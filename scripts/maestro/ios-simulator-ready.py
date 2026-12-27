@@ -432,6 +432,18 @@ def wait_for_ui(device):
     started = wait_for_preflight(device, required)
     enable_reduce_motion(device)
     responsive = 1 if responsive_preferences(device, started, hosted) else 0
+    wait_for_confirmations(device, hosted, required, responsive)
+
+
+def wait_before_launch(device):
+    # XCTest and app installation can outlast the initial readiness signal.
+    # Check the existing setting without writing or launching the app.
+    deprioritize_simulator_background_services(BACKGROUND_SERVICES | DRIVER_BACKGROUND_SERVICES)
+    responsive = int(confirm_readback(device, True))
+    wait_for_confirmations(device, True, 2, responsive)
+
+
+def wait_for_confirmations(device, hosted, required, responsive):
     # Widgets can start after preflight. Charge the first scan to the
     # first failed round's pause, never to a successful confirmation.
     next_scan = time.monotonic() if hosted and os.environ.get("GITHUB_ACTIONS") == "true" else None
@@ -480,7 +492,8 @@ if __name__ == "__main__":
         scan_during_driver_startup()
         sys.exit(0)
     boot = len(sys.argv) == 3 and sys.argv[1] == "--boot-status"
-    if not boot and len(sys.argv) != 2:
+    before_launch = len(sys.argv) == 3 and sys.argv[1] == "--before-launch"
+    if not (boot or before_launch) and len(sys.argv) != 2:
         sys.exit(INVALID_DEVICE)
     try:
         device_id = uuid.UUID(sys.argv[-1])
@@ -494,4 +507,7 @@ if __name__ == "__main__":
     if boot:
         sys.exit(wait_for_boot(device))
     SIMCTL = probe_command()
-    wait_for_ui(device)
+    if before_launch:
+        wait_before_launch(device)
+    else:
+        wait_for_ui(device)

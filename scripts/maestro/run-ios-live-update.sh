@@ -539,6 +539,15 @@ run_flow() {
       install_after_driver=0
       flow_timeout=$((flow_timeout - (SECONDS - install_start)))
       (( flow_timeout > 0 )) || return 124
+      # Both installs can leave WebKit competing with first-boot services.
+      # Recheck before starting the updater's non-repeatable launch window.
+      if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+        local check_start=$SECONDS
+        run_ios_cancellable "$flow_timeout" startup env CAPGO_IOS_RUNNER_ENVIRONMENT=github-hosted python3 -u \
+          "$ROOT_DIR/scripts/maestro/ios-simulator-ready.py" --before-launch "$SIMULATOR_ID" || return $?
+        flow_timeout=$((flow_timeout - (SECONDS - check_start)))
+        (( flow_timeout > 0 )) || return 124
+      fi
     fi
     # Fresh direct-update installs need no privacy grants. Start the update
     # after XCTest is ready and charge prelaunch to the same budget.
