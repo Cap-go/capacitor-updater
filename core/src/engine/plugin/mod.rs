@@ -439,8 +439,8 @@ pub struct Plugin {
     /// Leaf reservation serializing `install_next()` without holding a mutex across hooks or reloads.
     install_state: Mutex<InstallReservation>,
     /// Serializes JS `next()` and update-cycle auto-queueing so explicit `next()` wins.
-    next_bundle_lock: Mutex<()>,
-    next_bundle_generation: AtomicU64,
+    pub(crate) next_bundle_lock: Mutex<()>,
+    pub(crate) next_bundle_generation: AtomicU64,
     /// Serializes `notifyAppReady` confirming the current bundle with the rollback
     /// check failing it: a confirmation never loses against a concurrent rollback.
     confirmation: Mutex<()>,

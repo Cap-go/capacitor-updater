@@ -35,8 +35,8 @@ static NEXT_STATS_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 struct StatsDirState {
     owner_id: u64,
     owner: Weak<Engine>,
-    owner_is_plugin: bool,
     restored_from_disk: bool,
+    handover: Vec<Value>,
 }
 
 type StatsCoordinatorMap = HashMap<PathBuf, Arc<Mutex<StatsDirState>>>;
@@ -47,6 +47,31 @@ fn stats_coordinators() -> &'static Mutex<StatsCoordinatorMap> {
     STATS_COORDINATORS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn append_capped_events(target: &mut Vec<Value>, events: impl IntoIterator<Item = Value>) {
+    for event in events.into_iter().filter(Value::is_object) {
+        target.push(event);
+    }
+    let overflow = target.len().saturating_sub(MAX_PENDING_STATS);
+    if overflow > 0 {
+        target.drain(..overflow);
+    }
+}
+
+fn push_capped_queued_events(queue: &mut Vec<QueuedEvent>, events: impl IntoIterator<Item = Value>) -> bool {
+    let mut added = false;
+    for event in events.into_iter().filter(Value::is_object) {
+        while queue.len() >= MAX_PENDING_STATS {
+            queue.remove(0);
+        }
+        queue.push(QueuedEvent {
+            event,
+            callback_id: None,
+        });
+        added = true;
+    }
+    added
+}
+
 fn prune_stats_coordinator(dir: &Path, coord: &Arc<Mutex<StatsDirState>>) {
     let mut table = stats_coordinators().lock_or_recover();
     let should_remove = table.get(dir).is_some_and(|existing| {
@@ -54,7 +79,7 @@ fn prune_stats_coordinator(dir: &Path, coord: &Arc<Mutex<StatsDirState>>) {
             && Arc::strong_count(existing) == 2
             && existing
                 .try_lock()
-                .is_ok_and(|state| state.owner_id == 0 && !state.restored_from_disk)
+                .is_ok_and(|state| state.owner_id == 0 && !state.restored_from_disk && state.handover.is_empty())
     });
     if should_remove {
         table.remove(dir);
@@ -125,9 +150,9 @@ impl Engine {
             let mut table = stats_coordinators().lock_or_recover();
             table.retain(|_, existing| {
                 !(Arc::strong_count(existing) == 1
-                    && existing
-                        .try_lock()
-                        .is_ok_and(|state| state.owner_id == 0 && !state.restored_from_disk))
+                    && existing.try_lock().is_ok_and(|state| {
+                        state.owner_id == 0 && !state.restored_from_disk && state.handover.is_empty()
+                    }))
             });
             table
                 .entry(dir.clone())
@@ -146,19 +171,39 @@ impl Engine {
             if self.stats.stopped.load(Ordering::SeqCst) {
                 return;
             }
-            let before = queue.len();
-            for event in events.into_iter().filter(Value::is_object) {
-                while queue.len() >= MAX_PENDING_STATS {
-                    queue.remove(0);
-                }
-                queue.push(QueuedEvent {
-                    event,
-                    callback_id: None,
-                });
-            }
-            queue.len() > before || !queue.is_empty()
+            push_capped_queued_events(&mut queue, events) || !queue.is_empty()
         };
         if adopted_any {
+            self.stats.unsaved.store(true, Ordering::SeqCst);
+            self.ensure_stats_timer();
+            self.persist_stats(false);
+        }
+    }
+
+    fn drain_handed_over_stats(&self) {
+        if self.stats.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some((_dir, _file, coord)) = self.stats_dir_coordinator() else {
+            return;
+        };
+        let drained = {
+            let mut state = coord.lock_or_recover();
+            if state.owner_id != self.stats.owner_id
+                || self.stats.stopped.load(Ordering::SeqCst)
+                || state.handover.is_empty()
+            {
+                false
+            } else {
+                let mut queue = self.stats.queue.lock_or_recover();
+                if self.stats.stopped.load(Ordering::SeqCst) {
+                    false
+                } else {
+                    push_capped_queued_events(&mut queue, state.handover.drain(..))
+                }
+            }
+        };
+        if drained {
             self.stats.unsaved.store(true, Ordering::SeqCst);
             self.ensure_stats_timer();
             self.persist_stats(false);
@@ -192,9 +237,9 @@ impl Engine {
                     prev_owner = Some(prev);
                 }
             }
+            append_capped_events(&mut adopted, state.handover.drain(..));
             state.owner_id = self.stats.owner_id;
             state.owner = self.weak_self();
-            state.owner_is_plugin = true;
             // Preserve `restored_from_disk` so a subsequent `restore_pending_stats` never double-restores.
             (prev_owner, adopted)
         };
@@ -212,15 +257,14 @@ impl Engine {
         let Some((_dir, file, coord)) = self.stats_dir_coordinator() else {
             return;
         };
-        let (live_owner, result) = {
+        let (live_owner, result, handed_over) = {
             let mut state = coord.lock_or_recover();
             if state.owner_id != 0 && state.owner_id != self.stats.owner_id {
                 if let Some(live) = state.owner.upgrade() {
-                    (Some(live), None)
+                    (Some(live), None, Vec::new())
                 } else {
                     state.owner_id = self.stats.owner_id;
                     state.owner = self.weak_self();
-                    state.owner_is_plugin = false;
                     let result = if state.restored_from_disk {
                         None
                     } else {
@@ -230,12 +274,12 @@ impl Engine {
                         }
                         Some(parsed)
                     };
-                    (None, result)
+                    let handed_over = std::mem::take(&mut state.handover);
+                    (None, result, handed_over)
                 }
             } else {
                 state.owner_id = self.stats.owner_id;
                 state.owner = self.weak_self();
-                state.owner_is_plugin = false;
                 let result = if state.restored_from_disk {
                     None
                 } else {
@@ -245,11 +289,15 @@ impl Engine {
                     }
                     Some(parsed)
                 };
-                (None, result)
+                let handed_over = std::mem::take(&mut state.handover);
+                (None, result, handed_over)
             }
         };
         drop(live_owner);
         self.apply_restored_stats(result);
+        if !handed_over.is_empty() {
+            self.adopt_pending_stats(handed_over);
+        }
     }
 
     fn apply_restored_stats(&self, result: Option<Result<Vec<Value>, &'static str>>) {
@@ -482,19 +530,21 @@ impl Engine {
         if self.stats.stopped.load(Ordering::SeqCst) || events.is_empty() {
             return;
         }
-        let live_owner = self.stats_dir_coordinator().and_then(|(_dir, _file, coord)| {
-            let state = coord.lock_or_recover();
+        let handed_over = self.stats_dir_coordinator().and_then(|(_dir, _file, coord)| {
+            let mut state = coord.lock_or_recover();
             if state.owner_id != 0 && state.owner_id != self.stats.owner_id {
-                state.owner.upgrade()
+                append_capped_events(&mut state.handover, events.iter().map(|queued| queued.event.clone()));
+                Some(state.owner.upgrade())
             } else {
                 None
             }
         });
-        if let Some(live_owner) = live_owner {
+        if let Some(live_owner) = handed_over {
             self.stats.in_flight.lock_or_recover().clear();
-            let values: Vec<Value> = events.into_iter().map(|queued| queued.event).collect();
-            live_owner.adopt_pending_stats(values);
-            drop(live_owner);
+            if let Some(live_owner) = live_owner {
+                live_owner.drain_handed_over_stats();
+                drop(live_owner);
+            }
             return;
         }
         {
@@ -516,22 +566,24 @@ impl Engine {
             return;
         };
         let (live_owner, write_error) = {
-            let state = coord.lock_or_recover();
+            let mut state = coord.lock_or_recover();
             if self.stats.stopped.load(Ordering::SeqCst) && !force {
                 return;
             }
-            if state.owner_id != 0 && state.owner_id != self.stats.owner_id {
+            if state.owner_id == self.stats.owner_id {
+                (None, self.write_stats_snapshot_locked(&file, Some(&mut state.handover)))
+            } else if state.owner_id != 0 {
                 if let Some(live) = state.owner.upgrade() {
                     (Some(live), None)
                 } else if self.stats.participated_in_ownership.load(Ordering::SeqCst) {
                     (None, None)
                 } else {
-                    (None, self.write_stats_snapshot_locked(&file))
+                    (None, self.write_stats_snapshot_locked(&file, None))
                 }
-            } else if state.owner_id == 0 && self.stats.participated_in_ownership.load(Ordering::SeqCst) {
+            } else if self.stats.participated_in_ownership.load(Ordering::SeqCst) {
                 (None, None)
             } else {
-                (None, self.write_stats_snapshot_locked(&file))
+                (None, self.write_stats_snapshot_locked(&file, None))
             }
         };
         drop(live_owner);
@@ -543,10 +595,15 @@ impl Engine {
         }
     }
 
-    fn write_stats_snapshot_locked(&self, file: &Path) -> Option<std::io::Error> {
+    fn write_stats_snapshot_locked(&self, file: &Path, handover: Option<&mut Vec<Value>>) -> Option<std::io::Error> {
         self.stats.unsaved.store(false, Ordering::SeqCst);
         let events: Vec<Value> = {
-            let queue = self.stats.queue.lock_or_recover();
+            let mut queue = self.stats.queue.lock_or_recover();
+            if let Some(handover) = handover {
+                if !handover.is_empty() {
+                    push_capped_queued_events(&mut queue, handover.drain(..));
+                }
+            }
             let in_flight = self.stats.in_flight.lock_or_recover();
             let combined: Vec<Value> = in_flight
                 .iter()
@@ -611,60 +668,45 @@ impl Engine {
         let (live_owner, write_error, should_prune) = {
             let mut state = coord.lock_or_recover();
             if state.owner_id == self.stats.owner_id {
+                let mut combined = unsent;
+                append_capped_events(&mut combined, state.handover.drain(..));
                 self.stats.unsaved.store(false, Ordering::SeqCst);
-                let bytes = Value::Array(unsent.clone()).to_string();
+                let bytes = Value::Array(combined).to_string();
                 let err = write_atomically(&file, bytes.as_bytes()).err();
                 state.owner_id = 0;
                 state.owner = Weak::new();
-                state.owner_is_plugin = false;
                 state.restored_from_disk = false;
-                (None, err, true)
+                (None, err, state.handover.is_empty())
             } else if state.owner_id != 0 {
-                if let Some(live) = state.owner.upgrade() {
-                    (Some(live), None, false)
-                } else if self.stats.participated_in_ownership.load(Ordering::SeqCst) {
-                    let err = if unsent.is_empty() {
-                        None
-                    } else {
-                        let mut merged = read_pending_stats_file(&file).unwrap_or_default();
-                        merged.extend(unsent.iter().cloned());
-                        let overflow = merged.len().saturating_sub(MAX_PENDING_STATS);
-                        merged.drain(..overflow);
-                        let bytes = Value::Array(merged).to_string();
-                        write_atomically(&file, bytes.as_bytes()).err()
-                    };
-                    (None, err, false)
-                } else {
-                    self.stats.unsaved.store(false, Ordering::SeqCst);
-                    let bytes = Value::Array(unsent.clone()).to_string();
-                    (None, write_atomically(&file, bytes.as_bytes()).err(), false)
-                }
+                append_capped_events(&mut state.handover, unsent);
+                let live = state.owner.upgrade();
+                (live, None, false)
             } else if self.stats.participated_in_ownership.load(Ordering::SeqCst) {
-                let err = if unsent.is_empty() {
+                let mut to_append = std::mem::take(&mut state.handover);
+                append_capped_events(&mut to_append, unsent);
+                let err = if to_append.is_empty() {
                     None
                 } else {
                     let mut merged = read_pending_stats_file(&file).unwrap_or_default();
-                    merged.extend(unsent.iter().cloned());
-                    let overflow = merged.len().saturating_sub(MAX_PENDING_STATS);
-                    merged.drain(..overflow);
+                    append_capped_events(&mut merged, to_append);
                     let bytes = Value::Array(merged).to_string();
                     write_atomically(&file, bytes.as_bytes()).err()
                 };
-                (None, err, !state.restored_from_disk)
+                (None, err, !state.restored_from_disk && state.handover.is_empty())
             } else {
+                let mut combined = std::mem::take(&mut state.handover);
+                append_capped_events(&mut combined, unsent);
                 self.stats.unsaved.store(false, Ordering::SeqCst);
-                let bytes = Value::Array(unsent.clone()).to_string();
+                let bytes = Value::Array(combined).to_string();
                 (
                     None,
                     write_atomically(&file, bytes.as_bytes()).err(),
-                    !state.restored_from_disk,
+                    !state.restored_from_disk && state.handover.is_empty(),
                 )
             }
         };
         if let Some(live_owner) = live_owner {
-            if !unsent.is_empty() {
-                live_owner.adopt_pending_stats(unsent);
-            }
+            live_owner.drain_handed_over_stats();
             drop(live_owner);
         }
         if let Some(error) = write_error {

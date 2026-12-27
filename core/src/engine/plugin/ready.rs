@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::{hooks, keys};
-use crate::bundle::{BundleInfo, BundleStatus};
+use crate::bundle::{BundleInfo, BundleStatus, ID_BUILTIN};
 use crate::engine::Engine;
 use crate::host::HostLog;
 
@@ -532,6 +532,76 @@ impl Engine {
         false
     }
 
+    fn restore_bundle_status_after_failed_activation(&self, id: &str, previous_status: BundleStatus) {
+        if id == ID_BUILTIN || previous_status == BundleStatus::Pending {
+            return;
+        }
+        let live = self.get_bundle_info(Some(id));
+        if live.status() == BundleStatus::Pending {
+            self.set_bundle_status(id, previous_status);
+        }
+    }
+
+    pub(crate) fn restore_failed_set_activation(
+        &self,
+        id: &str,
+        attempt: &crate::engine::store::SetBundleAttempt,
+        context: &str,
+        recheck_app_ready: bool,
+    ) -> bool {
+        let restored_gen = {
+            let _next_guard = self.plugin.next_bundle_lock.lock_or_recover();
+            let storage_lock = self.storage_lock();
+            let _storage_guard = storage_lock.lock_or_recover();
+            let _active_guard = self.active_bundle_lock.lock_or_recover();
+            if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != attempt.active_generation {
+                None
+            } else {
+                let mut restored = attempt.previous_state.clone();
+                let live_next = self.capture_reset_state().next_bundle_id;
+                if self
+                    .plugin
+                    .next_bundle_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != attempt.queue_generation
+                    || live_next
+                        .as_deref()
+                        .is_some_and(|live| attempt.previous_state.next_bundle_id.as_deref() != Some(live))
+                {
+                    restored.next_bundle_id = live_next;
+                }
+                let restored_gen = self.restore_reset_state_locked(&restored);
+                self.restore_bundle_status_after_failed_activation(id, attempt.previous_status);
+                Some(restored_gen)
+            }
+        };
+        match restored_gen {
+            Some(restored_gen) => {
+                if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen {
+                    self.restore_live_bundle();
+                    let in_background = self.plugin_state().in_background;
+                    if recheck_app_ready
+                        && !in_background
+                        && self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == restored_gen
+                    {
+                        self.check_app_ready(self.app_ready_check_timeout());
+                    }
+                } else {
+                    self.host.info(format!(
+                        "{context}: skipping live bundle restore because a newer bundle activation superseded it"
+                    ));
+                }
+                true
+            }
+            None => {
+                self.host.info(format!(
+                    "{context}: skipping restore because a newer bundle activation superseded it"
+                ));
+                false
+            }
+        }
+    }
+
     /// `set(id)` from JavaScript: switch and reload.
     pub(crate) fn set_and_reload(&self, id: &str) -> Result<BundleInfo, super::Rejection> {
         self.host.info(format!("Setting active bundle {id}"));
@@ -540,24 +610,32 @@ impl Engine {
             self.require_version_not_below_builtin(candidate.version_name())
                 .map_err(|error| super::Rejection::with_code(error.message, "VERSION_BELOW_NATIVE"))?;
         }
-        if !self.set_bundle(id) {
+        let Some(attempt) = self.set_bundle_for_reload(id, true) else {
             return Err(super::Rejection::new(format!("Update failed, id {id} does not exist.")));
+        };
+        let is_preview = self.plugin_state().preview_session_enabled;
+        let reloaded = if is_preview {
+            self.reload_without_waiting()
+        } else {
+            self.reload_app()
+        };
+        if !reloaded {
+            self.restore_failed_set_activation(id, &attempt, "Set reload failed", !is_preview);
+            let message = if is_preview {
+                format!("Reload failed after setting preview bundle {id}")
+            } else {
+                format!("Reload failed after setting bundle {id}")
+            };
+            return Err(super::Rejection::new(message));
         }
         let bundle = self.get_bundle_info(Some(id));
-        if self.plugin_state().preview_session_enabled {
-            self.record_preview_bundle(&bundle, None);
-            if !self.reload_without_waiting() {
-                return Err(super::Rejection::new(format!(
-                    "Reload failed after setting preview bundle {id}"
-                )));
+        if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) == attempt.active_generation {
+            if is_preview && self.plugin_state().preview_session_enabled {
+                self.record_preview_bundle(&bundle, None);
             }
-        } else if !self.reload_app() {
-            return Err(super::Rejection::new(format!(
-                "Reload failed after setting bundle {id}"
-            )));
+            self.emit_set_event(&bundle);
+            self.show_preview_notice_if_needed();
         }
-        self.emit_set_event(&bundle);
-        self.show_preview_notice_if_needed();
         Ok(bundle)
     }
 

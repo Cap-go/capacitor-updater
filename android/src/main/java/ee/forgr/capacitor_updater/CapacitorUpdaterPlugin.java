@@ -60,6 +60,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
 import java.util.regex.Matcher;
@@ -119,6 +120,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     /** JavaScript engine methods run in call order; network / reload methods are detached from the lane. */
     final EngineMethodLanes methodLanes = new EngineMethodLanes();
     private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
+    private final AtomicLong reloadSequence = new AtomicLong();
+    private final AtomicLong newestNavigatedReload = new AtomicLong();
     private WebViewListener pageTransitionListener;
     private volatile boolean pageTransitionListenerInstalled = false;
     private volatile boolean pageTransitionListenerPosted = false;
@@ -1079,9 +1082,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final String finalTargetUrl = targetUrl;
 
             final long hold = this.holdPluginTrafficForPageTransition(null);
+            final long reloadNumber = this.reloadSequence.incrementAndGet();
             final AtomicReference<Runnable> dispatchRef = new AtomicReference<>();
             dispatchRef.set(() -> {
-                if (this.destroyed) {
+                if (this.destroyed || this.newestNavigatedReload.get() > reloadNumber) {
                     if (hold != PageTransitionEventGate.NO_HOLD) {
                         this.pageTransitionEvents.releaseUndispatched(hold, this::deliverHeldPluginEvent);
                     }
@@ -1100,7 +1104,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         this.pageTransitionEvents.admitDispatch(hold, this::deliverHeldPluginEvent) ==
                         PageTransitionEventGate.Admission.WAIT
                     ) {
-                        currentWebView.postDelayed(dispatchRef.get(), PAGE_TRANSITION_DISPATCH_RETRY_MS);
+                        if (!currentWebView.postDelayed(dispatchRef.get(), PAGE_TRANSITION_DISPATCH_RETRY_MS)) {
+                            this.pageTransitionEvents.releaseUndispatched(hold, this::deliverHeldPluginEvent);
+                        }
                         return;
                     }
                 }
@@ -1141,6 +1147,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         }
                     }
                     currentWebView.loadUrl(finalTargetUrl);
+                    this.newestNavigatedReload.accumulateAndGet(reloadNumber, Math::max);
                     if (!keepUrlPath) {
                         currentWebView.clearHistory();
                     }
