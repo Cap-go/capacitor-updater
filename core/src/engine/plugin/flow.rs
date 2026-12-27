@@ -1065,7 +1065,11 @@ impl Engine {
             return;
         }
         let url = text(&response, "url").unwrap_or_default();
-        let manifest = response.get("manifest").and_then(Value::as_array).cloned();
+        let manifest = response
+            .get("manifest")
+            .and_then(Value::as_array)
+            .filter(|entries| !entries.is_empty())
+            .cloned();
         if manifest.is_none() && !is_http_url(&url) {
             self.host.error("Error no url or wrong format");
             let end = CycleEnd::new("Error no url or wrong format", &latest_version, &current, true, planned);
@@ -1782,7 +1786,11 @@ impl Engine {
             }));
         }
         let url = text(&response, "url").unwrap_or_default();
-        let manifest = response.get("manifest").and_then(Value::as_array).cloned();
+        let manifest = response
+            .get("manifest")
+            .and_then(Value::as_array)
+            .filter(|entries| !entries.is_empty())
+            .cloned();
         if manifest.is_none() && !is_http_url(&url) {
             return Ok(json!({ "status": "failed", "error": "invalid_url" }));
         }

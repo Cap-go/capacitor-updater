@@ -395,6 +395,8 @@ impl Engine {
         previous_next_id: Option<&str>,
     ) {
         let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+        let storage_lock = self.storage_lock();
+        let _storage_guard = storage_lock.lock_or_recover();
         let live_next = self.next_bundle();
         let live_next_id = live_next.as_ref().map(|queued| queued.id());
         let unchanged = self
@@ -404,7 +406,7 @@ impl Engine {
             == expected_gen
             && live_next_id == previous_next_id;
         if live_next_id == Some(installed_id) || unchanged {
-            self.set_next_bundle(None);
+            self.clear_next_bundle_locked();
         }
     }
 

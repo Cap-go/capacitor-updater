@@ -350,6 +350,12 @@ impl Engine {
         }
     }
 
+    /// Clears `keys.next` while the caller already holds `storage_lock`.
+    pub(crate) fn clear_next_bundle_locked(&self) {
+        let key = self.config().keys.next.clone();
+        self.kv_put(&key, None);
+    }
+
     pub fn set_next_bundle(&self, next: Option<&str>) -> bool {
         let key = self.config().keys.next.clone();
         let Some(next) = next else {

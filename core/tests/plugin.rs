@@ -5303,3 +5303,43 @@ fn queued_bundle_installs_on_foreground_for_direct_update_modes_after_delay_clea
     assert_eq!(p_android.current()["id"], "QUEUEDAN01");
     assert!(p_android.resolve("getNextBundle", json!({})).is_null());
 }
+
+#[test]
+fn empty_manifest_array_in_update_cycle_downloads_zip_or_fails_invalid_url() {
+    // Case A: empty manifest array with valid ZIP url downloads the ZIP.
+    let bundle = web_bundle("empty-manifest-cycle");
+    let p = Plugin::load(json!({ "autoUpdate": "always" }));
+    *p.backend.latest.lock().unwrap() = json!({
+        "version": "2.0.0",
+        "url": format!("{}/b.zip", p.backend.server.url),
+        "checksum": sha256(&bundle),
+        "manifest": [],
+    });
+    *p.backend.bundle.lock().unwrap() = bundle;
+    p.foreground();
+    let sets = p.wait_for_event("set", 1);
+    assert_eq!(sets[0]["bundle"]["version"], "2.0.0");
+    assert_eq!(p.current()["version"], "2.0.0");
+
+    // Case B: empty manifest array without valid url fails with invalid URL error.
+    let p2 = Plugin::load(json!({ "autoUpdate": "always" }));
+    *p2.backend.latest.lock().unwrap() = json!({
+        "version": "3.0.0",
+        "url": "",
+        "manifest": [],
+    });
+    p2.foreground();
+    let failed = p2.wait_for_event("downloadFailed", 1);
+    assert_eq!(failed[0]["version"], "3.0.0");
+    assert!(
+        p2.t.host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, line)| line.contains("Error no url or wrong format")),
+        "expected invalid URL log, got: {:?}",
+        p2.t.host.logs.lock().unwrap()
+    );
+    assert_eq!(p2.current()["id"], "builtin");
+}
