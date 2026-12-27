@@ -265,14 +265,14 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     return next_scan
 
 
-def pace_recovery_sample(started, interval):
+def pace_recovery_sample(started, interval, *, slow_pairs=0):
     # Space sample starts while guaranteeing a quiet stage after each reply.
     elapsed = time.monotonic() - started
-    # Hosted pairs between 500 ms and 1 s miss the stricter write gate
-    # but still fit one stage. Sample at the fast recovery cadence without
-    # crediting the miss toward the streak or extending the boot deadline.
-    if preference_stage_limit() <= elapsed < HOSTED_STAGE_LIMIT:
-        interval = min(interval, 2 * HOSTED_STAGE_LIMIT)
+    # Repeated subsecond misses can consume the whole boot budget in
+    # pauses. After three misses, keep just the quiet stage for these
+    # replies. Preserve full backoff for stalls and spacing for successes.
+    if slow_pairs and preference_stage_limit() <= elapsed < HOSTED_STAGE_LIMIT:
+        interval = min(interval, 2 * HOSTED_STAGE_LIMIT) if slow_pairs <= 3 else HOSTED_STAGE_LIMIT
     time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
 
 
@@ -285,7 +285,7 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
         # A slow pair already spaces out requests. Keep one quiet stage
         # after it, but do not add a full probe budget to a near-timeout.
         interval = min(slow_pairs * HOSTED_STAGE_LIMIT, MAX_LATENCY)
-        pace_recovery_sample(started, interval)
+        pace_recovery_sample(started, interval, slow_pairs=slow_pairs)
     return slow_pairs
 
 

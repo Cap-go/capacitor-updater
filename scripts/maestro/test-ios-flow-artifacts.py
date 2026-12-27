@@ -1315,6 +1315,27 @@ run_edge_case_once edge-direct-network-drop
                     clock.sleep.assert_called_once_with(pause)
                     clock.sleep.reset_mock()
 
+    def test_sustained_hosted_misses_keep_quiet_stage_and_reset_before_confirmation(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        # A long run of marginal replies must still require three fast pairs.
+        durations = iter([0.75] * 5 + [1.25, 0.25, 0.75, 0.75, 0.25, 0.25, 0.25])
+
+        def pair(*_):
+            elapsed = next(durations)
+            clock.monotonic.return_value += elapsed
+            return elapsed < 0.5
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), time=clock
+        ):
+            wait('device', 2)
+        self.assertEqual(list(durations), [])
+        self.assertEqual(clock.sleep.call_args_list, [
+            mock.call(n) for n in (1.25, 1.25, 1, 1, 1.75, 1.75, 1, 1.25, 1.75, 1.75)
+        ])
+
     def test_slow_pairs_credit_probe_time_but_preserve_a_quiet_stage(self):
         pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
         clock = mock.Mock()
