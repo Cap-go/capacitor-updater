@@ -1243,6 +1243,13 @@ fn download_completing_while_backgrounded_installs_without_second_background() {
     assert_eq!(t.host.events_named("set")[0]["bundle"]["version"], "2.0.0");
     assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "2.0.0");
     // R2: applyBundle must run before the "Finish Download Tasks" background task ends.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !t.host.hooks.lock().unwrap().iter().any(|(name, payload)| {
+        name == "backgroundTask" && payload["name"] == "Finish Download Tasks" && payload["action"] == "end"
+    }) {
+        assert!(Instant::now() < deadline, "Finish Download Tasks end hook missing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let hooks = t.host.hooks.lock().unwrap();
     let apply_idx = hooks
         .iter()
@@ -5034,4 +5041,237 @@ fn background_install_next_failure_restores_state_and_status_unless_superseded()
         "missing superseded restore log: {:?}",
         p3.t.host.logs.lock().unwrap()
     );
+}
+
+#[test]
+fn auto_update_next_during_background_reload_is_preserved_on_success_and_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let wait_install_next_end = |p: &Plugin| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !p
+            .t
+            .host
+            .hooks_named("backgroundTask")
+            .iter()
+            .any(|h| h["name"] == "CapgoInstallNext" && h["action"] == "end")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "CapgoInstallNext did not finish: {:?}",
+                p.t.host.logs.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    for apply_ok in [true, false] {
+        let p = Plugin::load(json!({ "autoUpdate": false }));
+        p.use_bundle("PREVBUND01", "1.5.0");
+        p.t.install_bundle("NEXTBUND02", "2.0.0", "pending");
+        p.resolve("next", json!({ "id": "NEXTBUND02" }));
+        p.t.install_bundle("AUTOBUND03", "3.0.0", "pending");
+        p.t.host.reply_to_hook("applyBundle", json!({ "ok": apply_ok }));
+
+        let weak = Arc::downgrade(&p.t.engine);
+        let fired = Arc::new(AtomicBool::new(false));
+        *p.t.host.on_log.lock().unwrap() = Some(Arc::new(move |msg: &str| {
+            if msg.contains("Reloading:") && msg.ends_with("NEXTBUND02") && !fired.swap(true, Ordering::SeqCst) {
+                if let Some(engine) = weak.upgrade() {
+                    let _ = engine.call("bundleSetNext", &json!({ "id": "AUTOBUND03" }));
+                }
+            }
+        }));
+
+        p.background();
+        wait_install_next_end(&p);
+        let expected_current = if apply_ok { "NEXTBUND02" } else { "PREVBUND01" };
+        assert_eq!(
+            p.t.call("bundleCurrent", json!({}))["id"],
+            expected_current,
+            "apply_ok={apply_ok}"
+        );
+        assert_eq!(
+            p.t.call("bundleNext", json!({}))["id"],
+            "AUTOBUND03",
+            "apply_ok={apply_ok}: auto-update bundle queued mid-reload must be preserved"
+        );
+    }
+}
+
+#[test]
+fn background_install_marks_missing_next_error_with_set_fail_and_preserves_floor_rejected_next() {
+    let wait_install_next_count = |p: &Plugin, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p
+            .t
+            .host
+            .hooks_named("backgroundTask")
+            .iter()
+            .filter(|h| h["name"] == "CapgoInstallNext" && h["action"] == "end")
+            .count()
+            < count
+        {
+            assert!(
+                Instant::now() < deadline,
+                "CapgoInstallNext #{count} did not finish: {:?}",
+                p.t.host.logs.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Missing directory: mark error, emit set_fail once, skip on next background.
+    let p = Plugin::load(json!({ "autoUpdate": false }));
+    let missing_dir = p.t.install_bundle("MISSING001", "2.0.0", "pending");
+    p.resolve("next", json!({ "id": "MISSING001" }));
+    std::fs::remove_dir_all(&missing_dir).unwrap();
+
+    p.background();
+    wait_install_next_count(&p, 1);
+    assert_eq!(p.t.call("bundleGet", json!({ "id": "MISSING001" }))["status"], "error");
+    assert_eq!(
+        p.stats_actions().iter().filter(|a| a.as_str() == "set_fail").count(),
+        1,
+        "expected exactly one set_fail stat"
+    );
+
+    p.foreground();
+    p.background();
+    wait_install_next_count(&p, 2);
+    assert_eq!(
+        p.stats_actions().iter().filter(|a| a.as_str() == "set_fail").count(),
+        1,
+        "errored next bundle must be skipped on subsequent background without extra set_fail"
+    );
+
+    // builtinMinimum rejection (folder still exists): keep status pending and emit no set_fail.
+    let t_floor = TestEngine::new(json!({ "platform": "ios", "builtinServerPath": "", "versionBuild": "2.0.0" }));
+    let p_floor = Plugin::launch(
+        t_floor,
+        Backend::start(),
+        json!({ "autoUpdate": false }),
+        json!({ "versionName": "2.0.0" }),
+    );
+    p_floor.resolve("notifyAppReady", json!({}));
+    p_floor.t.install_bundle("BELOWFLR01", "1.5.0", "pending");
+    assert_eq!(
+        p_floor.t.call("bundleSetNext", json!({ "id": "BELOWFLR01" }))["set"],
+        true
+    );
+
+    p_floor.background();
+    wait_install_next_count(&p_floor, 1);
+    assert_eq!(
+        p_floor.t.call("bundleGet", json!({ "id": "BELOWFLR01" }))["status"],
+        "pending"
+    );
+    assert_eq!(p_floor.t.call("bundleCurrent", json!({}))["id"], "builtin");
+    assert!(
+        !p_floor.stats_actions().iter().any(|a| a == "set_fail"),
+        "builtinMinimum rejection must not emit set_fail"
+    );
+}
+
+#[test]
+fn queued_bundle_installs_on_foreground_for_direct_update_modes_after_delay_clears() {
+    let wait_task_end = |p: &Plugin, name: &str, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p
+            .t
+            .host
+            .hooks_named("backgroundTask")
+            .iter()
+            .filter(|h| h["name"] == name && h["action"] == "end")
+            .count()
+            < count
+        {
+            assert!(
+                Instant::now() < deadline,
+                "{name} #{count} did not finish: {:?}",
+                p.t.host.logs.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // Parts (a) & (b): onLaunch mode with consumed launch eligibility and a short background delay.
+    let p = Plugin::load(json!({ "autoUpdate": "onLaunch" }));
+    p.backend.offer("2.0.0", web_bundle("on-launch-v2"));
+    p.foreground();
+    p.wait_for_event("set", 1);
+    p.resolve("notifyAppReady", json!({ "loadGeneration": p.last_generation() }));
+    p.wait_for_event("appReady", 1);
+    wait_task_end(&p, "Finish Download Tasks", 1);
+
+    p.resolve(
+        "setMultiDelay",
+        json!({ "delayConditions": [{ "kind": "background", "value": "600" }] }),
+    );
+    p.backend.offer("3.0.0", web_bundle("on-launch-v3"));
+    p.background();
+    wait_task_end(&p, "CapgoInstallNext", 1);
+    p.foreground();
+    wait_task_end(&p, "Finish Download Tasks", 2);
+    assert_eq!(p.current()["version"], "2.0.0");
+    assert_eq!(p.resolve("getNextBundle", json!({}))["version"], "3.0.0");
+
+    // (a) Returning to foreground before the background delay elapses keeps the bundle queued.
+    p.background();
+    wait_task_end(&p, "CapgoInstallNext", 2);
+    p.foreground();
+    wait_task_end(&p, "Finish Download Tasks", 3);
+    assert_eq!(p.current()["version"], "2.0.0");
+    assert_eq!(p.resolve("getNextBundle", json!({}))["version"], "3.0.0");
+
+    // (b) Returning to foreground after the delay elapses cancels it and installs immediately.
+    p.background();
+    wait_task_end(&p, "CapgoInstallNext", 3);
+    assert_eq!(p.current()["version"], "2.0.0");
+    std::thread::sleep(Duration::from_millis(750));
+    p.foreground();
+    let sets = p.wait_for_event("set", 2);
+    assert_eq!(sets[1]["bundle"]["version"], "3.0.0");
+    assert_eq!(p.current()["version"], "3.0.0");
+    assert!(p.resolve("getNextBundle", json!({})).is_null());
+
+    // (c1) atBackground mode does not install queued bundles on foreground.
+    let p_bg = Plugin::load(json!({ "autoUpdate": "atBackground" }));
+    p_bg.t.install_bundle("QUEUEDBG01", "2.0.0", "pending");
+    p_bg.resolve("next", json!({ "id": "QUEUEDBG01" }));
+    p_bg.foreground();
+    wait_task_end(&p_bg, "Finish Download Tasks", 1);
+    assert_eq!(p_bg.current()["id"], "builtin");
+    assert_eq!(p_bg.resolve("getNextBundle", json!({}))["id"], "QUEUEDBG01");
+    assert!(p_bg.events("set").is_empty());
+
+    // (c2) Preview session does not install queued bundles on foreground even with autoUpdate: "always".
+    let p_prev = Plugin::load(json!({ "autoUpdate": "always", "allowPreview": true }));
+    p_prev.resolve("startPreviewSession", json!({}));
+    p_prev.t.install_bundle("QUEUEDPR01", "2.0.0", "pending");
+    assert_eq!(
+        p_prev.t.call("bundleSetNext", json!({ "id": "QUEUEDPR01" }))["set"],
+        true
+    );
+    p_prev.foreground();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !p_prev
+        .t
+        .host
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, line)| line.contains("Wait for 1000 ms, then check for notifyAppReady"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "preview foreground transition did not finish: {:?}",
+            p_prev.t.host.logs.lock().unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(p_prev.current()["id"], "builtin");
+    assert_eq!(p_prev.t.call("bundleNext", json!({}))["id"], "QUEUEDPR01");
+    assert!(p_prev.events("set").is_empty());
 }
