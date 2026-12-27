@@ -404,9 +404,13 @@ static bool apk_copy_if_matches(const char *apk, const builtin_hash_table *table
          * wait: cg_fsutil_write_verified with expected==NULL writes atomically and computes hash,
          * so reuse write_verified(reader, target, NULL, &written, &ignored) -> single pass! */
         if (verdict == 1) {
-            copied = cg_fsutil_write_verified(reader, target, NULL, &written, &ignored) && written;
+            copied = cg_fsutil_write_verified_limited(reader, target, NULL, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
+                                                      &written, &ignored) &&
+                     written;
         } else {
-            copied = cg_fsutil_write_verified(reader, target, hash, &written, &ignored) && written;
+            copied = cg_fsutil_write_verified_limited(reader, target, hash, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
+                                                      &written, &ignored) &&
+                     written;
         }
         free(written);
         cg_err_clear(&ignored);
@@ -597,6 +601,7 @@ static bool reusable(const char *path, const char *hash) {
     if (!path) return false;
     struct stat st;
     bool is_file = stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    if (is_file && (uint64_t)st.st_size > CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) return false;
     return cg_paths_is_reusable_cache_file(hash, is_file, is_file ? (int64_t)st.st_size : -1);
 }
 
@@ -1052,7 +1057,8 @@ static int write_target(pool *p, const task *t, const char *partial, const char 
             return -2;
         }
         free(plain_hash);
-        ok = cg_brotli_decode_file(work, t->target, t->hash, &written, io);
+        ok = cg_brotli_decode_file_limited(work, t->target, t->hash, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES, &written,
+                                           io);
         unlink(work);
         free(work);
     } else if (session) {
@@ -1065,7 +1071,8 @@ static int write_target(pool *p, const task *t, const char *partial, const char 
             return -2;
         }
         cg_reader *reader = cbc_reader_new(fd, session);
-        ok = cg_fsutil_write_verified(reader, t->target, t->hash, &written, io);
+        ok = cg_fsutil_write_verified_limited(reader, t->target, t->hash, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
+                                              &written, io);
         cg_reader_free(reader);
         if (!ok && cg_err_is(io, CG_IO_INVALID_DATA)) {
             decrypt_failed(p, t, partial, cg_or_empty(io->message), err);
@@ -1074,8 +1081,19 @@ static int write_target(pool *p, const task *t, const char *partial, const char 
         }
     } else if (t->brotli) {
         free(streamed_hash);
-        ok = cg_brotli_decode_file(partial, t->target, t->hash, &written, io);
+        ok = cg_brotli_decode_file_limited(partial, t->target, t->hash, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
+                                           &written, io);
     } else if (streamed_hash) {
+        struct stat partial_st;
+        if (stat(partial, &partial_st) == 0 &&
+            (uint64_t)partial_st.st_size > CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+            free(streamed_hash);
+            char *msg = cg_fmt("Manifest file exceeds maximum allowed size (%llu bytes)",
+                               (unsigned long long)CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES);
+            cg_fsutil_io_error(io, CG_IO_FILE_TOO_LARGE, msg);
+            free(msg);
+            return -1;
+        }
         /* Plain file hashed while downloading: move it in place, no second pass. */
         if (cg_eq_nocase(streamed_hash, t->hash)) {
             ok = rename(partial, t->target) == 0;
@@ -1093,7 +1111,8 @@ static int write_target(pool *p, const task *t, const char *partial, const char 
         cg_reader *reader = cg_fsutil_file_reader(partial, io);
         ok = reader != NULL;
         if (reader) {
-            ok = cg_fsutil_write_verified(reader, t->target, t->hash, &written, io);
+            ok = cg_fsutil_write_verified_limited(reader, t->target, t->hash, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
+                                                  &written, io);
             cg_reader_free(reader);
         }
     }
@@ -1204,6 +1223,7 @@ static bool download_manifest_file_once(pool *p, const task *t, cg_error *err) {
             cg_err_set(err, "brotli_fail", "Brotli process failed for %s: %s", t->file_name,
                        cg_or_empty(io.message));
         } else {
+            if (cg_err_is(&io, CG_IO_FILE_TOO_LARGE)) unlink(partial);
             /* Destination I/O error: the downloaded payload stays resumable (like the previous
              * Android plugin, which dropped it only on checksum, decrypt or brotli failures). */
             file_fail(p, t, cg_fmt("Failed to write %s: %s", t->file_name, cg_or_empty(io.message)), err);
@@ -1339,8 +1359,10 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
     uint64_t needed = (uint64_t)entries * PER_FILE_ESTIMATE;
     if (!cg_download_check_disk_space(engine, needed > MIN_FREE_BYTES ? needed : MIN_FREE_BYTES, request->version,
                                       err)) {
-        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
-                                      "prepare_or_schedule", err->code, err->code, 0);
+        if (!cg_download_is_ios(engine)) {
+            emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 0, 0, NULL,
+                                          "prepare_or_schedule", err->code, err->code, 0);
+        }
         return false;
     }
     char *destination = cg_store_bundle_directory(engine, id, err);

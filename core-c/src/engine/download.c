@@ -492,10 +492,30 @@ bool cg_download_require_checksum(cg_engine *engine, const char *checksum, const
     return true;
 }
 
+bool cg_download_is_ios(cg_engine *engine) {
+    char *platform = CG_CONFIG_DUP(engine, platform);
+    bool ios = cg_eq_nocase(platform, "ios");
+    free(platform);
+    return ios;
+}
+
+static bool engine_available_space(cg_engine *engine, const char *path, uint64_t *out) {
+#ifdef CAPGO_TEST_SUPPORT
+    int64_t override_bytes = atomic_load(&engine->test_free_space_override);
+    if (override_bytes >= 0) {
+        *out = (uint64_t)override_bytes;
+        return true;
+    }
+#else
+    (void)engine;
+#endif
+    return cg_fsutil_available_space(path, out);
+}
+
 bool cg_download_check_disk_space(cg_engine *engine, uint64_t needed, const char *version, cg_error *err) {
     char *root = CG_CONFIG_DUP(engine, storage_root);
     uint64_t free_bytes = 0;
-    bool known = cg_fsutil_available_space(root, &free_bytes);
+    bool known = engine_available_space(engine, root, &free_bytes);
     free(root);
     uint64_t wanted = needed > UINT64_MAX / 2 ? UINT64_MAX : needed * 2;
     if (!known) {
@@ -505,7 +525,7 @@ bool cg_download_check_disk_space(cg_engine *engine, uint64_t needed, const char
     if (free_bytes < wanted) {
         cg_error_log(&engine->host, "Insufficient disk space: %" PRIu64 " bytes free, %" PRIu64 " needed", free_bytes,
                      wanted);
-        stat_version(engine, "insufficient_disk_space", version);
+        if (!cg_download_is_ios(engine)) stat_version(engine, "insufficient_disk_space", version);
         return cg_err_set(err, "insufficient_disk_space", "Insufficient disk space for download");
     }
     return true;
@@ -529,6 +549,7 @@ static bool clear_failed_version(cg_engine *engine, const char *version, cg_erro
 void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, const cg_error *error,
                                bool emit_events) {
     cg_error_log(&engine->host, "Download failed: %s", cg_or_empty(error->message));
+    bool ios_disk_space = cg_download_is_ios(engine) && error && cg_err_is(error, "insufficient_disk_space");
     if (error && error->code &&
         (strcmp(error->code, "checksum_fail") == 0 || strcmp(error->code, "missing_ciphertext_checksum") == 0 ||
          strcmp(error->code, "checksum_required") == 0 || strcmp(error->code, "decrypt_fail") == 0 ||
@@ -542,9 +563,18 @@ void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, 
     bool still_downloading = cg_bundle_info_is_downloading(&current);
     cg_bundle_info_clear(&current);
     if (still_downloading) {
-        cg_bundle_info *failed = cg_bundle_info_with_status(record, CG_BUNDLE_ERROR);
-        cg_store_save_bundle_info_locked(engine, record->id, failed);
-        cg_bundle_info_free(failed);
+        if (ios_disk_space) {
+            (void)cg_store_save_bundle_info_locked(engine, record->id, NULL);
+            cg_error ignored = CG_ERROR_INIT;
+            char *dir = cg_store_bundle_directory(engine, record->id, &ignored);
+            if (dir) cg_store_remove_path(dir, &ignored);
+            cg_err_clear(&ignored);
+            free(dir);
+        } else {
+            cg_bundle_info *failed = cg_bundle_info_with_status(record, CG_BUNDLE_ERROR);
+            cg_store_save_bundle_info_locked(engine, record->id, failed);
+            cg_bundle_info_free(failed);
+        }
     }
     cg_engine_storage_unlock(sl);
     cg_telemetry_forget_download_progress(engine, record->id);
@@ -555,7 +585,7 @@ void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, 
                               cj_str(cg_or_empty(error->code)), NULL);
         cg_host_emit(&engine->host, "downloadFailed", payload);
         cj_free(payload);
-        stat_version(engine, "download_fail", cg_bundle_info_version_name(record));
+        if (!ios_disk_space) stat_version(engine, "download_fail", cg_bundle_info_version_name(record));
     }
 }
 
@@ -759,7 +789,7 @@ static bool zip_head(zip_transfer *t, const cg_net_stream_head *head, cg_net_err
     t->has_expected_total = head->has_content_length;
     t->expected_total = append ? head->content_length + t->offset : head->content_length;
     uint64_t free_bytes;
-    if (t->has_expected_total && cg_fsutil_available_space(t->temp, &free_bytes)) {
+    if (t->has_expected_total && engine_available_space(t->engine, t->temp, &free_bytes)) {
         uint64_t wanted = t->expected_total > UINT64_MAX / 2 ? UINT64_MAX : t->expected_total * 2;
         if (free_bytes < wanted) return cg_net_error_set(err, CG_NET_IO, "insufficient_disk_space");
     }
@@ -861,7 +891,7 @@ static bool transfer_zip_once(cg_engine *engine, const char *url, const char *ve
         free(t.content_range);
         const char *message = cg_or_empty(net.message);
         if (strcmp(message, "insufficient_disk_space") == 0) {
-            stat_version(engine, "insufficient_disk_space", version);
+            if (!cg_download_is_ios(engine)) stat_version(engine, "insufficient_disk_space", version);
             cg_err_set(err, "insufficient_disk_space", "Insufficient disk space for download");
             *retryable = false;
         } else if (strcmp(message, "download_stopped") == 0) {
@@ -1107,17 +1137,28 @@ static bool finish_zip_download(cg_engine *engine, const cg_download_request *re
     cg_download_progress(engine, id, 75);
     extract_ctx ctx = {.engine = engine, .id = id, .last = 75, .cancel = cancel};
     cg_extract_error extract_error = CG_EXTRACT_ERROR_INIT;
+    bool has_free_override = false;
+    uint64_t free_override = 0;
+#ifdef CAPGO_TEST_SUPPORT
+    int64_t raw_override = atomic_load(&engine->test_free_space_override);
+    if (raw_override >= 0) {
+        has_free_override = true;
+        free_override = (uint64_t)raw_override;
+    }
+#endif
     bool extracted =
-        cg_archive_extract_zip(temp, extract_dir, extract_progress, extract_cancelled, &ctx, &extract_error);
+        cg_archive_extract_zip_with_budget(temp, extract_dir, MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES, has_free_override,
+                                           free_override, extract_progress, extract_cancelled, &ctx, &extract_error);
     unlink(temp);
     cg_error ignored = CG_ERROR_INIT;
     if (!extracted) {
         cg_store_remove_path(extract_dir, &ignored);
         cg_err_clear(&ignored);
-        const char *stat = cg_extract_error_stat(&extract_error);
-        if (stat) stat_version(engine, stat, request->version);
         bool cancelled = extract_error.kind == CG_EXTRACT_CANCELLED;
         bool insufficient_space = extract_error.kind == CG_EXTRACT_INSUFFICIENT_DISK_SPACE;
+        bool suppress_disk_stat = insufficient_space && cg_download_is_ios(engine);
+        const char *stat = cg_extract_error_stat(&extract_error);
+        if (stat && !suppress_disk_stat) stat_version(engine, stat, request->version);
         if (!cancelled && !insufficient_space) stat_version(engine, "unzip_fail", request->version);
         const char *code = cancelled            ? "download_stopped"
                            : insufficient_space ? "insufficient_disk_space"
@@ -1201,7 +1242,8 @@ static bool download_zip_inner(cg_engine *engine, const cg_download_request *req
                                  start_reset_epoch, out, &error);
         /* The transfer succeeded but the bundle could not be finalized (decrypt, checksum, unzip,
          * move or install). */
-        if (!ok && !cg_err_is(&error, "download_stopped"))
+        if (!ok && !cg_err_is(&error, "download_stopped") &&
+            !(cg_err_is(&error, "insufficient_disk_space") && cg_download_is_ios(engine)))
             stat_version(engine, "finish_download_fail", request->version);
     } else {
         /* A scheduled job keeps a consistent partial file: its next attempt resumes it. */

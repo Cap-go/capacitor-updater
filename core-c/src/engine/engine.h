@@ -78,6 +78,8 @@ struct cg_engine {
 #ifdef CAPGO_TEST_SUPPORT
     /* Optional delay (ms) in engine_drop before cg_stats_shutdown_stats for teardown-race tests. */
     atomic_int_least64_t test_drop_delay_ms;
+    /* Optional free-space override (bytes) for deterministic disk-space tests; disabled when < 0. */
+    atomic_int_least64_t test_free_space_override;
 #endif
 };
 

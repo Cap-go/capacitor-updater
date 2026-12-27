@@ -64,6 +64,8 @@ cg_reload_outcome cg_ready_reload_without_waiting_for(cg_engine *engine, bool ha
                                                       uint64_t expected_active_gen, uint64_t expected_storage_rev);
 bool cg_ready_reload_without_waiting(cg_engine *engine);
 cg_direct_apply_outcome cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *bundle);
+bool cg_ready_should_restore_after_reload_failure(cg_engine *engine, cg_reload_outcome outcome,
+                                                  const cg_bundle_info *attempted);
 void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id,
                                       const char *previous_next_id);
 bool cg_ready_restore_if_still_owner_with_status(cg_engine *engine, const cg_reset_state *previous,
@@ -81,6 +83,9 @@ bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *
 /* Result<(), Rejection>: false with *rejection set. */
 bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection);
 bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use_pending_bundle, bool internal);
+bool cg_ready_perform_reset_for_tokens(cg_engine *engine, bool to_last_successful, bool use_pending_bundle,
+                                       bool internal, bool has_expected, uint64_t expected_active_gen,
+                                       uint64_t expected_storage_rev);
 /* `notifyAppReady`; reported_generation NULL = None. Owned. */
 cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generation, bool host_validated);
 /* `getFailedUpdate`. Owned. */

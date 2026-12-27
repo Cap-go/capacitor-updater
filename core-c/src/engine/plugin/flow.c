@@ -560,11 +560,15 @@ static bool install_next_once(cg_engine *engine, bool require_background, char *
             cg_ready_clear_next_if_unchanged(engine, initial_queue_gen, next.id, initial_next_id);
             installed = true;
         } else {
+            if (cg_ready_should_restore_after_reload_failure(engine, outcome, &next)) {
+                (void)cg_ready_restore_if_still_owner_with_status(
+                    engine, &staged.previous_state, staged.queue_generation, staged.active_gen, staged.storage_rev,
+                    !is_builtin ? next.id : NULL, !is_builtin && staged.had_previous_status, staged.previous_status,
+                    "Background install reload failed");
+            } else {
+                cg_ready_clear_next_if_unchanged(engine, initial_queue_gen, next.id, initial_next_id);
+            }
             cg_error_log(&engine->host, "Update to bundle: %s Failed!", cg_bundle_info_version_name(&next));
-            (void)cg_ready_restore_if_still_owner_with_status(
-                engine, &staged.previous_state, staged.queue_generation, staged.active_gen, staged.storage_rev,
-                !is_builtin ? next.id : NULL, !is_builtin && staged.had_previous_status, staged.previous_status,
-                "Background install reload failed");
         }
     }
     if (guarded) cg_crash_guard_end_native_step(engine, cg_crash_guard_step_version(&next));
@@ -964,6 +968,10 @@ static void update_to_builtin(cg_engine *engine, const cg_bundle_info *current, 
 static void install_downloaded(cg_engine *engine, const cg_bundle_info *next, const cg_bundle_info *current,
                                const char *latest_version, bool planned, uint64_t cycle_queue_gen);
 
+static void decrement_incomplete_download_retry_count(cg_engine *engine, const char *version) {
+    cg_store_refund_incomplete_retry(engine, version);
+}
+
 /* The download step of run_update_cycle (the `_ =>` arm). true with *next set; false when the
  * cycle already ended. */
 static bool download_latest(cg_engine *engine, const cj *response, const char *url, const char *latest_version,
@@ -1029,8 +1037,9 @@ static bool download_latest(cg_engine *engine, const cj *response, const char *u
         }
         if (has_existing) cg_bundle_info_clear(&existing);
     }
-    if (retry_charged && !ok && cg_err_is(&error, "download_detached")) {
-        cg_store_refund_incomplete_retry(engine, latest_version);
+    bool ios_disk_space = !ok && cg_download_is_ios(engine) && cg_err_is(&error, "insufficient_disk_space");
+    if (retry_charged && !ok && (cg_err_is(&error, "download_detached") || ios_disk_space)) {
+        decrement_incomplete_download_retry_count(engine, latest_version);
     }
     if (ok) {
         *next = result;
@@ -1052,7 +1061,7 @@ static bool download_latest(cg_engine *engine, const cj *response, const char *u
     else if (cg_err_is(&error, "checksum_fail") || cg_err_is(&error, "missing_ciphertext_checksum"))
         message = "Error checksum";
     else if (cg_err_is(&error, "encryption_not_enabled")) message = cg_or_empty(error.message);
-    else if (cg_err_is(&error, "https_only") || cg_err_is(&error, "version_below_native")) {
+    else if (cg_err_is(&error, "https_only") || cg_err_is(&error, "version_below_native") || ios_disk_space) {
         message = cg_or_empty(error.message);
         send_stats = false;
     }
@@ -1270,6 +1279,7 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
         bool is_retry = has_existing && (cg_bundle_info_is_error(&existing) || cg_bundle_info_is_downloading(&existing) ||
                                          cg_bundle_info_is_deleted(&existing) || cg_bundle_info_is_deleting(&existing) ||
                                          !existing_on_disk);
+        int retry_before = cg_store_incomplete_retry_count(engine, latest_version);
         if (!cg_store_charge_incomplete_retry(engine, latest_version, is_retry)) {
             const char *abort_msg = "Incomplete download retry limit reached. Aborting update.";
             cg_error_log(host, "%s", abort_msg);
@@ -1277,8 +1287,9 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
             cg_flow_end_update_cycle(engine, &end);
             goto done;
         }
+        bool retry_charged = cg_store_incomplete_retry_count(engine, latest_version) > retry_before;
         if (!download_latest(engine, response, url, latest_version, session_key, planned, &existing, has_existing,
-                             is_retry, &next)) {
+                             retry_charged, &next)) {
             goto done;
         }
     }
@@ -1895,13 +1906,15 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
             if (has_existing) cg_bundle_info_clear(&existing);
             goto done_latest;
         }
+        int retry_before = cg_store_incomplete_retry_count(engine, latest_version);
+        if (!cg_store_charge_incomplete_retry(engine, latest_version, has_existing)) {
+            out = cj_objv("status", cj_str("failed"), "error", cj_str("retry_limit_reached"), "message",
+                          cj_str("Incomplete download retry limit reached or bundle is blocked"), NULL);
+            if (has_existing) cg_bundle_info_clear(&existing);
+            goto done_latest;
+        }
+        bool retry_charged = cg_store_incomplete_retry_count(engine, latest_version) > retry_before;
         if (has_existing) {
-            if (!cg_store_charge_incomplete_retry(engine, latest_version, true)) {
-                out = cj_objv("status", cj_str("failed"), "error", cj_str("retry_limit_reached"), "message",
-                              cj_str("Incomplete download retry limit reached or bundle is blocked"), NULL);
-                cg_bundle_info_clear(&existing);
-                goto done_latest;
-            }
             (void)cg_store_clear_next_bundle_if_matches(engine, existing.id);
             cg_store_delete_bundle(engine, existing.id, true, true);
         }
@@ -1919,8 +1932,14 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
                                    : cg_download_download_zip(engine, &request, &next, &gate);
         cg_download_request_clear(&request);
         if (!ok) {
-            cg_stats_send_stats(engine, "download_fail", latest_version, NULL, NULL);
-            cg_stats_flush_stats(engine);
+            bool ios_disk_space = cg_download_is_ios(engine) && cg_err_is(&gate, "insufficient_disk_space");
+            if (retry_charged && ios_disk_space) {
+                decrement_incomplete_download_retry_count(engine, latest_version);
+            }
+            if (!ios_disk_space) {
+                cg_stats_send_stats(engine, "download_fail", latest_version, NULL, NULL);
+                cg_stats_flush_stats(engine);
+            }
             out = cj_objv("status", cj_str("failed"), "error", cj_str(cg_or_empty(gate.code)), "message",
                           cj_str(cg_or_empty(gate.message)), NULL);
             cg_err_clear(&gate);

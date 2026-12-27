@@ -93,8 +93,8 @@ cg_reader *cg_brotli_reader(cg_reader *inner, size_t buffer_size) {
     return &reader->base;
 }
 
-bool cg_brotli_decode_file(const char *source, const char *target, const char *expected, char **hash,
-                           cg_error *err) {
+bool cg_brotli_decode_file_limited(const char *source, const char *target, const char *expected, uint64_t max_bytes,
+                                   char **hash, cg_error *err) {
     *hash = NULL;
     struct stat st;
     if (stat(source, &st) != 0) return cg_fsutil_os_error(err, errno);
@@ -122,6 +122,14 @@ bool cg_brotli_decode_file(const char *source, const char *target, const char *e
         reader = cg_fsutil_empty_reader();
     } else if (bytes_len > 3 && last == 0x03 && has_head &&
                (memcmp(head, empty_stream, 3) == 0 || memcmp(head, stored_header, 3) == 0)) {
+        if (bytes_len - 4 > max_bytes) {
+            close(fd);
+            char *msg = cg_fmt("Decompressed manifest file exceeds maximum allowed size (%llu bytes)",
+                               (unsigned long long)max_bytes);
+            bool failed = cg_fsutil_io_error(err, CG_IO_FILE_TOO_LARGE, msg);
+            free(msg);
+            return failed;
+        }
         if (lseek(fd, 3, SEEK_SET) < 0) {
             bool failed = cg_fsutil_os_error(err, errno);
             close(fd);
@@ -136,7 +144,12 @@ bool cg_brotli_decode_file(const char *source, const char *target, const char *e
         }
         reader = cg_brotli_reader(cg_fsutil_fd_reader(fd, true, UINT64_MAX), CG_IO_BUFFER_BYTES);
     }
-    bool ok = cg_fsutil_write_verified(reader, target, expected, hash, err);
+    bool ok = cg_fsutil_write_verified_limited(reader, target, expected, max_bytes, hash, err);
     cg_reader_free(reader);
     return ok;
+}
+
+bool cg_brotli_decode_file(const char *source, const char *target, const char *expected, char **hash,
+                           cg_error *err) {
+    return cg_brotli_decode_file_limited(source, target, expected, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES, hash, err);
 }

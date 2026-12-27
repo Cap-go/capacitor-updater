@@ -221,7 +221,9 @@ static cj *method_download(cg_engine *engine, const cj *args, cg_rejection *reje
     cj *payload = cj_objv("version", cj_str(version), NULL);
     cg_host_emit(&engine->host, "downloadFailed", payload);
     cj_free(payload);
-    cg_stats_send_stats(engine, "download_fail", version, NULL, NULL);
+    if (!(cg_download_is_ios(engine) && cg_err_is(&err, "insufficient_disk_space"))) {
+        cg_stats_send_stats(engine, "download_fail", version, NULL, NULL);
+    }
     cg_rejection_newf(rejection, "Failed to download from: %s - %s", url, cg_or_empty(err.message));
     cg_err_clear(&err);
     return NULL;

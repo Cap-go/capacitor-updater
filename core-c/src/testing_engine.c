@@ -57,6 +57,15 @@ bool cg_testing_engine(struct cg_engine *engine, const char *name, const cj *inp
         (void)cj_as_i64(cj_get(input, "ms"), &ms);
         atomic_store(&engine->test_drop_delay_ms, ms > 0 ? ms : 0);
         *result = cj_obj();
+    } else if (strcmp(name, "setFreeSpaceOverride") == 0) {
+        const cj *val = cj_get(input, "bytes");
+        int64_t bytes = -1;
+        if (val && !cj_is_null(val) && cj_as_i64(val, &bytes) && bytes >= 0) {
+            atomic_store(&engine->test_free_space_override, bytes);
+        } else {
+            atomic_store(&engine->test_free_space_override, -1);
+        }
+        *result = cj_obj();
     } else {
         return false;
     }

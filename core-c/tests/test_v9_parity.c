@@ -312,6 +312,11 @@ typedef struct mock_host {
     const char *reenter_ready_log_match;
     CapgoEngine *reenter_ready_engine;
     atomic_bool reenter_ready_done;
+    const char *fg_log_trigger;
+    CapgoEngine *fg_log_engine;
+    atomic_bool fg_log_done;
+    const char *delay_log_match;
+    int delay_log_us;
     atomic_int apply_bundle_calls;
 } mock_host;
 
@@ -335,6 +340,8 @@ static void mh_log(void *ctx, int level, const char *msg) {
     CapgoEngine *peer_eng = NULL;
     const char *peer_id = NULL;
     CapgoEngine *ready_eng = NULL;
+    CapgoEngine *fg_eng = NULL;
+    int delay_us = 0;
     pthread_mutex_lock(&h->lock);
     cj_push(h->logs, cj_objv("level", cj_i64(level), "message", cj_str(msg), NULL));
     if (h->reenter_log_engine && h->reenter_log_next_id) {
@@ -357,7 +364,22 @@ static void mh_log(void *ctx, int level, const char *msg) {
         h->reenter_ready_engine = NULL;
         h->reenter_ready_log_match = NULL;
     }
+    if (h->fg_log_engine && h->fg_log_trigger && msg && strstr(msg, h->fg_log_trigger) != NULL) {
+        fg_eng = h->fg_log_engine;
+        h->fg_log_engine = NULL;
+        h->fg_log_trigger = NULL;
+    }
+    if (h->delay_log_match && h->delay_log_us > 0 && msg && strstr(msg, h->delay_log_match) != NULL) {
+        delay_us = h->delay_log_us;
+        h->delay_log_match = NULL;
+        h->delay_log_us = 0;
+    }
     pthread_mutex_unlock(&h->lock);
+    if (delay_us > 0) usleep((useconds_t)delay_us);
+    if (fg_eng) {
+        cj_free(engine_call(fg_eng, "appForeground", NULL));
+        atomic_store(&h->fg_log_done, true);
+    }
     if (peer_eng && peer_id) {
         cj_free(engine_call_take(peer_eng, "bundleSet", cj_objv("id", cj_str(peer_id), NULL)));
     }
@@ -1086,6 +1108,10 @@ static bool test_1_contracts_and_v4_cli_crypto(void) {
         CHECK(enc_bytes != NULL && enc_len > 0, "read %s", enc_name);
 
         mock_server *srv = server_start();
+        if (!srv) {
+            free(enc_bytes);
+            CHECK(false, "start mock server for cli-v4");
+        }
         server_push_reply(srv, 200, "Content-Type: application/octet-stream\r\n", enc_bytes, enc_len);
         char *dir = make_subdir("cli-v4");
         mock_host *h = mock_host_new();
@@ -1246,6 +1272,7 @@ static bool test_2_builtin_minimum(void) {
 
 static bool test_3_https_only(void) {
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for https-only");
     server_push_reply(srv, 302, "Location: http://127.0.0.1:9/downgrade.zip\r\n", "", 0);
     char *dir = make_subdir("https-only");
     mock_host *h = mock_host_new();
@@ -1321,6 +1348,7 @@ static bool test_3_https_only(void) {
 
 static bool test_4_updater_event_and_update_check_error(void) {
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for events");
     server_push_reply(srv, 502, "Content-Type: application/json\r\n", "{\"message\":\"bad gateway\"}", 25);
     char *dir = make_subdir("events");
     mock_host *h = mock_host_new();
@@ -1404,6 +1432,7 @@ static bool test_5_set_clears_next(void) {
 
 static bool test_6_get_channel_default_tracking(void) {
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for get-channel");
     server_push_str(srv, 200, "Content-Type: application/json\r\n",
                     "{\"channel\":\"stale-def\",\"status\":\"default\"}");
     server_push_str(srv, 200, "Content-Type: application/json\r\n",
@@ -1470,6 +1499,7 @@ static bool test_6_get_channel_default_tracking(void) {
 
 static bool test_7_manifest_failure_summary(void) {
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for manifest failure");
     server_push_reply(srv, 500, "Content-Type: text/plain\r\n", "boom", 4);
     char *dir = make_subdir("mf-fail");
     mock_host *h = mock_host_new();
@@ -1521,6 +1551,7 @@ static bool test_7_manifest_failure_summary(void) {
 static bool test_8_interrupted_retry_and_9_progress_stats(void) {
     /* 1% ZIP progress + safe stats destination logging */
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for progress stats");
     const char *html = "<h1>big</h1>";
     zip_entry_spec big_specs[2];
     size_t pad_len = 1536 * 1024;
@@ -1687,6 +1718,11 @@ static bool test_11_scheduled_inline_503_recovery(void) {
     char *zsha = sha256_of_bytes(zbytes, zlen);
 
     mock_server *srv = server_start();
+    if (!srv) {
+        free(zsha);
+        free(zbytes);
+        CHECK(false, "start mock server for sched-503");
+    }
     server_push_str(srv, 503, "", "busy");
     server_push_str(srv, 503, "", "busy");
     server_push_reply(srv, 200, "Content-Type: application/zip\r\n", zbytes, zlen);
@@ -1740,6 +1776,10 @@ static bool test_11_scheduled_inline_503_recovery(void) {
     const char *mcontent = "console.log('ok');";
     char *msha = sha256_of_bytes((const uint8_t *)mcontent, strlen(mcontent));
     mock_server *msrv = server_start();
+    if (!msrv) {
+        free(msha);
+        CHECK(false, "start mock server for sched-503 manifest");
+    }
     server_push_str(msrv, 503, "", "busy");
     server_push_str(msrv, 503, "", "busy");
     server_push_str(msrv, 200, "Content-Type: application/javascript\r\n", mcontent);
@@ -1782,6 +1822,7 @@ static bool test_11_scheduled_inline_503_recovery(void) {
 
     /* 429 must NOT inline-retry */
     mock_server *srv429 = server_start();
+    CHECK(srv429 != NULL, "start mock server for sched-429");
     server_push_str(srv429, 429, "Retry-After: 60\r\n", "slow down");
     cj *rec429 = cj_objv("id", cj_str("job-429"), "bundle",
                          cj_objv("id", cj_str("job-429"), "version", cj_str("6.0.0"), "status",
@@ -2844,6 +2885,7 @@ static cj *make_headless_input(const char *update_url, const char *public_key, b
 
 static bool test_21_embedded_nul_crash_guard_and_preview(void) {
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for nul crash guard");
     char *dl_url = cg_fmt("http://127.0.0.1:%u/b.zip", (unsigned)srv->port);
     char *update_url = cg_fmt("http://127.0.0.1:%u/latest", (unsigned)srv->port);
     char *reply = cg_fmt("{\"version\":\"2.0.0\",\"url\":\"%s\"}", dl_url);
@@ -2964,6 +3006,7 @@ static bool test_21_embedded_nul_crash_guard_and_preview(void) {
 
 static bool test_22_headless_preview_apply_default_and_crash_guard_order(void) {
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for headless preview");
     srv->repeat_last = false;
     char *update_url = cg_fmt("http://127.0.0.1:%u/latest", (unsigned)srv->port);
 
@@ -3259,6 +3302,7 @@ static bool test_25_crash_guard_embedded_nul_id_no_alias(void) {
 
 static bool test_26_embedded_nul_version_not_builtin(void) {
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for nul version");
     static const char REPLY[] = "{\"version\":\"builtin\\u0000evil\",\"url\":\"https://example.com/b.zip\"}";
     server_push_str(srv, 200, "Content-Type: application/json\r\n", REPLY);
     char *update_url = cg_fmt("http://127.0.0.1:%u/latest", (unsigned)srv->port);
@@ -3991,6 +4035,7 @@ static bool test_32_stats_stopped_claimant_early_worker_and_atomic_claim(void) {
 static bool test_33_preview_update_nul_version_and_reload_ready_timeout(void) {
     /* (a) checkPreviewUpdate & updatePreview reject embedded-NUL version before trim/compare. */
     mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for preview update");
     static const char NUL_REPLY[] = "{\"version\":\"3.0.0\\u0000evil\",\"url\":\"https://example.com/p.zip\"}";
     server_push_str(srv, 200, "Content-Type: application/json\r\n", NUL_REPLY);
     server_push_str(srv, 200, "Content-Type: application/json\r\n", NUL_REPLY);
@@ -4779,6 +4824,10 @@ static bool test_39_zip_uncompressed_budget_and_disk_space(void) {
     /* 5. End-to-end download of single-entry > 1 GiB ZIP fails with unzip_fail and records stat. */
     char *single_sha = sha256_of_bytes(single_bytes, single_len);
     mock_server *srv = server_start();
+    if (!srv) {
+        free(single_sha);
+        goto cleanup;
+    }
     server_push_reply(srv, 200, "Content-Type: application/zip\r\n", single_bytes, single_len);
     char *dl_url = cg_fmt("http://127.0.0.1:%u/big.zip", (unsigned)srv->port);
     char *dl_dir = make_subdir("zip-budget-dl");
@@ -4830,6 +4879,554 @@ cleanup:
     rm_tree_shell(dir);
     free(dir);
     CHECK(ok, "zip uncompressed budget and pre-extraction disk-space checks passed");
+    return true;
+}
+
+static size_t host_stat_count(mock_host *h) {
+    pthread_mutex_lock(&h->lock);
+    size_t n = cj_len(h->stats);
+    pthread_mutex_unlock(&h->lock);
+    return n;
+}
+
+static bool host_has_stat(mock_host *h, const char *action) {
+    bool found = false;
+    pthread_mutex_lock(&h->lock);
+    for (size_t i = 0; i < cj_len(h->stats); i++) {
+        if (streq(cj_get_str(cj_at(h->stats, i), "action"), action)) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
+    return found;
+}
+
+static bool host_has_event_named(mock_host *h, const char *name) {
+    bool found = false;
+    pthread_mutex_lock(&h->lock);
+    for (size_t i = 0; i < cj_len(h->events); i++) {
+        if (streq(cj_get_str(cj_at(h->events, i), "event"), name)) {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
+    return found;
+}
+
+static size_t host_log_count_containing(mock_host *h, const char *needle) {
+    size_t n = 0;
+    pthread_mutex_lock(&h->lock);
+    for (size_t i = 0; i < cj_len(h->logs); i++) {
+        const char *m = cj_get_str(cj_at(h->logs, i), "message");
+        if (m && strstr(m, needle)) n++;
+    }
+    pthread_mutex_unlock(&h->lock);
+    return n;
+}
+
+static bool wait_for_log_count(mock_host *h, const char *needle, size_t target, int max_ms) {
+    for (int elapsed = 0; elapsed <= max_ms; elapsed += 10) {
+        if (host_log_count_containing(h, needle) >= target) return true;
+        usleep(10000);
+    }
+    return host_log_count_containing(h, needle) >= target;
+}
+
+static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
+    static const uint8_t empty[1] = {0};
+    const char *html = "<html>ok</html>";
+    zip_entry_spec ok_spec = {"index.html", (const uint8_t *)html, strlen(html), 0};
+    size_t ok_zip_len = 0, big_zip_len = 0;
+    uint8_t *ok_zip = build_zip(&ok_spec, 1, &ok_zip_len);
+    char *ok_sha = sha256_of_bytes(ok_zip, ok_zip_len);
+    /* 60 MiB declared uncompressed size: passes 50 MiB (100 MiB wanted) pre-download check at 105 MiB free,
+     * then fails pre-extraction check (120 MiB needed > 105 MiB free). */
+    zip_declared_spec big_spec = {"big.bin", empty, 0, 60u * 1024u * 1024u};
+    uint8_t *big_zip = build_zip_declared(&big_spec, 1, &big_zip_len);
+    char *big_sha = sha256_of_bytes(big_zip, big_zip_len);
+
+    mock_server *srv = server_start();
+    if (!srv) {
+        free(ok_zip);
+        free(ok_sha);
+        free(big_zip);
+        free(big_sha);
+        CHECK(false, "start mock server for test_40");
+    }
+
+    char *dir = make_subdir("ios-disk-privacy");
+    mock_host *h = mock_host_new();
+    h->apply_ok = true;
+    char *update_url = cg_fmt("http://127.0.0.1:%u/updates", (unsigned)srv->port);
+    char *big_url = cg_fmt("http://127.0.0.1:%u/big.zip", (unsigned)srv->port);
+    char *ok_url = cg_fmt("http://127.0.0.1:%u/ok.zip", (unsigned)srv->port);
+    char *mf_url = cg_fmt("http://127.0.0.1:%u/app.js", (unsigned)srv->port);
+    cj *extra = cj_objv("platform", cj_str("iOS"), "httpsOnly", cj_bool(false), "statsUrl",
+                        cj_str("http://127.0.0.1:9/stats"), "updateUrl", cj_str(update_url), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+
+    cj *load_in = cj_objv("config",
+                          cj_objv("autoUpdate", cj_str("atBackground"), "directUpdate", cj_bool(false),
+                                  "httpsOnly", cj_bool(false), "updateUrl", cj_str(update_url), "statsUrl",
+                                  cj_str("http://127.0.0.1:9/stats"), NULL),
+                          "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL),
+                          NULL);
+    cj_free(engine_call(eng, "pluginLoad", load_in));
+    cj_free(load_in);
+    cj_free(engine_call(eng, "test.waitForCleanup", NULL));
+
+    /* 1. Pre-download low space for ZIP + manifest + manual pluginMethod("download"): 0 off-device stats. */
+    cj_free(engine_call_take(eng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(1024), NULL)));
+    cj *z_err = engine_call_take(eng, "download",
+                                 cj_objv("url", cj_str(ok_url), "version", cj_str("2.0.0"), "checksum",
+                                         cj_str(ok_sha), NULL));
+    bool zip_pre_ok = !cj_get_bool(z_err, "ok", true) &&
+                      streq(cj_get_str(cj_get(z_err, "error"), "code"), "insufficient_disk_space");
+    cj_free(z_err);
+
+    cj *mf = cj_arrv(cj_objv("file_name", cj_str("app.js"), "download_url", cj_str(mf_url), "file_hash",
+                             cj_str("0000000000000000000000000000000000000000000000000000000000000000"), NULL),
+                     CJ_END);
+    cj *m_err = engine_call_take(eng, "download",
+                                 cj_objv("url", cj_str(ok_url), "version", cj_str("2.0.1"), "manifest", mf, NULL));
+    bool mf_pre_ok = !cj_get_bool(m_err, "ok", true) &&
+                     streq(cj_get_str(cj_get(m_err, "error"), "code"), "insufficient_disk_space");
+    cj_free(m_err);
+
+    cj *pm_err = engine_call_take(
+        eng, "pluginMethod",
+        cj_objv("name", cj_str("download"), "args",
+                cj_objv("url", cj_str(ok_url), "version", cj_str("2.0.2"), "checksum", cj_str(ok_sha), NULL), NULL));
+    bool pm_ok = cj_get_str(cj_get(cj_get(pm_err, "value"), "reject"), "message") != NULL;
+    cj_free(pm_err);
+    bool step1_no_hook_stats = host_stat_count(h) == 0;
+    bool step1_no_dl_stats = count_stat_action_eng(eng, h, "insufficient_disk_space") == 0 &&
+                             count_stat_action_eng(eng, h, "download_fail") == 0 &&
+                             count_stat_action_eng(eng, h, "finish_download_fail") == 0 &&
+                             count_stat_action_eng(eng, h, "download_manifest_file_fail") == 0 &&
+                             count_stat_action_eng(eng, h, "download_zip_start") == 0;
+
+    /* 2. Headless check under extraction low space: 0 off-device stats, no DOWNLOADING/ERROR record, retry refunded. */
+    const uint64_t mid_free = 105ull * 1024u * 1024u;
+    cj_free(engine_call_take(eng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(mid_free), NULL)));
+    mh_kv_set(h, "capgo_incomplete_retry_reserved_2.1.0", "true");
+    char *reply_big = cg_fmt("{\"version\":\"2.1.0\",\"url\":\"%s\",\"checksum\":\"%s\"}", big_url, big_sha);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_big);
+    server_push_reply(srv, 200, "Content-Type: application/zip\r\n", big_zip, big_zip_len);
+    cj *hl_in = cj_objv("config",
+                        cj_objv("autoUpdate", cj_str("atBackground"), "httpsOnly", cj_bool(false), "updateUrl",
+                                cj_str(update_url), "statsUrl", cj_str("http://127.0.0.1:9/stats"), NULL),
+                        "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj *hl_res = engine_call(eng, "headlessUpdateCheck", hl_in);
+    cj_free(hl_in);
+    bool hl_ok = cj_get_bool(hl_res, "ok", false) &&
+                 streq(cj_get_str(cj_get(hl_res, "value"), "error"), "insufficient_disk_space");
+    cj_free(hl_res);
+    cj *hl_list = engine_call_take(eng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
+    bool hl_no_record = cj_get_bool(hl_list, "ok", false) && cj_len(cj_get(hl_list, "value")) == 0;
+    cj_free(hl_list);
+    char *hl_retry_raw = mh_kv_get(h, "capgo_incomplete_retry_count_2.1.0");
+    bool hl_retry_refunded = hl_retry_raw == NULL;
+    free(hl_retry_raw);
+
+    /* 3. Foreground auto-update: 4 consecutive extraction refusals, then space freed -> 5th installs ok. */
+    mh_kv_set(h, "capgo_incomplete_retry_count_2.1.0", "2");
+    mh_kv_set(h, "capgo_incomplete_retry_reserved_2.1.0", "true");
+    bool fg_refused_ok = true;
+    for (int i = 0; i < 4; i++) {
+        size_t before_done = host_log_count_containing(h, "endBackGroundTaskWithNotif");
+        server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_big);
+        server_push_reply(srv, 200, "Content-Type: application/zip\r\n", big_zip, big_zip_len);
+        cj_free(engine_call(eng, "test.pluginForeground", NULL));
+        if (!wait_for_log_count(h, "endBackGroundTaskWithNotif", before_done + 1, 3000)) fg_refused_ok = false;
+        cj *raw_list = engine_call_take(eng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
+        if (!cj_get_bool(raw_list, "ok", false) || cj_len(cj_get(raw_list, "value")) != 0) fg_refused_ok = false;
+        cj_free(raw_list);
+    }
+    free(reply_big);
+    char *retry_raw = mh_kv_get(h, "capgo_incomplete_retry_count_2.1.0");
+    bool fg_retry_refunded = streq(retry_raw, "2");
+    free(retry_raw);
+    int ds_insufficient = count_stat_action_eng(eng, h, "insufficient_disk_space");
+    int ds_finish_fail = count_stat_action_eng(eng, h, "finish_download_fail");
+    int ds_dl_fail = count_stat_action_eng(eng, h, "download_fail");
+    int ds_mf_fail = count_stat_action_eng(eng, h, "download_manifest_file_fail");
+    int ds_unzip_fail = count_stat_action_eng(eng, h, "unzip_fail");
+
+    /* Now free disk space and serve real valid ZIP for 2.1.0 -> must succeed cleanly. */
+    cj_free(engine_call_take(eng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_null(), NULL)));
+    size_t before_install_done = host_log_count_containing(h, "endBackGroundTaskWithNotif");
+    char *reply_ok = cg_fmt("{\"version\":\"2.1.0\",\"url\":\"%s\",\"checksum\":\"%s\"}", ok_url, ok_sha);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_ok);
+    server_push_reply(srv, 200, "Content-Type: application/zip\r\n", ok_zip, ok_zip_len);
+    free(reply_ok);
+    cj_free(engine_call(eng, "test.pluginForeground", NULL));
+    bool install_done = wait_for_log_count(h, "endBackGroundTaskWithNotif", before_install_done + 1, 3000);
+    cj *after_list = engine_call_take(eng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
+    const cj *bundles = cj_get(after_list, "value");
+    bool installed_ok = install_done && cj_get_bool(after_list, "ok", false) && cj_len(bundles) == 1 &&
+                        streq(cj_get_str(cj_at(bundles, 0), "version"), "2.1.0") &&
+                        streq(cj_get_str(cj_at(bundles, 0), "status"), "pending");
+    cj_free(after_list);
+
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+
+    /* 4. Android must keep sending insufficient_disk_space stat. */
+    char *adir = make_subdir("android-disk-stat");
+    mock_host *ah = mock_host_new();
+    cj *aextra = cj_objv("platform", cj_str("android"), "httpsOnly", cj_bool(false), "statsUrl",
+                         cj_str("http://127.0.0.1:9/stats"), NULL);
+    CapgoEngine *aeng = make_engine(adir, ah, aextra);
+    cj_free(aextra);
+    cj_free(engine_call_take(aeng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(1024), NULL)));
+    cj *a_err = engine_call_take(aeng, "download",
+                                 cj_objv("url", cj_str(ok_url), "version", cj_str("3.0.0"), "checksum",
+                                         cj_str(ok_sha), NULL));
+    bool android_err_ok = !cj_get_bool(a_err, "ok", true) &&
+                          streq(cj_get_str(cj_get(a_err, "error"), "code"), "insufficient_disk_space");
+    cj_free(a_err);
+    bool android_stat_ok = host_has_stat(ah, "insufficient_disk_space");
+    capgo_engine_free(aeng);
+    rm_tree_shell(adir);
+    free(adir);
+
+    free(update_url);
+    free(big_url);
+    free(ok_url);
+    free(mf_url);
+    server_stop(srv);
+    free(ok_zip);
+    free(ok_sha);
+    free(big_zip);
+    free(big_sha);
+
+    CHECK(zip_pre_ok && mf_pre_ok && pm_ok && hl_ok,
+          "iOS low-space refusals succeeded (zip=%d mf=%d pm=%d hl=%d)", zip_pre_ok, mf_pre_ok, pm_ok, hl_ok);
+    CHECK(step1_no_hook_stats && step1_no_dl_stats && ds_insufficient == 0 && ds_finish_fail == 0 &&
+              ds_dl_fail == 0 && ds_mf_fail == 0 && ds_unzip_fail == 0,
+          "iOS E174.1 must send 0 disk-space-derived stats (s1h=%d s1d=%d ins=%d fin=%d dl=%d mf=%d uz=%d)",
+          step1_no_hook_stats, step1_no_dl_stats, ds_insufficient, ds_finish_fail, ds_dl_fail, ds_mf_fail,
+          ds_unzip_fail);
+    CHECK(hl_no_record && hl_retry_refunded && fg_refused_ok && fg_retry_refunded && installed_ok,
+          "iOS drops DOWNLOADING record, refunds retry, and installs after freeing space (hln=%d hlr=%d ref=%d "
+          "fgr=%d inst=%d)",
+          hl_no_record, hl_retry_refunded, fg_refused_ok, fg_retry_refunded, installed_ok);
+    CHECK(android_err_ok && android_stat_ok,
+          "Android keeps insufficient_disk_space stat (err=%d stat=%d)", android_err_ok, android_stat_ok);
+    return true;
+}
+
+static uint8_t *build_many_empty_zip(size_t count, size_t *out_len) {
+    cg_buf out = {0};
+    cg_buf cd = {0};
+    cg_buf_reserve(&out, count * 38u);
+    cg_buf_reserve(&cd, count * 54u + 22u);
+    for (size_t i = 0; i < count; i++) {
+        char name[16];
+        int nlen_i = snprintf(name, sizeof name, "f%05zu", i);
+        size_t nlen = (size_t)nlen_i;
+        uint32_t local_off = (uint32_t)out.len;
+        buf_u32_le(&out, 0x04034b50u);
+        buf_u16_le(&out, 20);
+        buf_u16_le(&out, 0);
+        buf_u16_le(&out, 0);
+        buf_u16_le(&out, 0);
+        buf_u16_le(&out, 0);
+        buf_u32_le(&out, 0);
+        buf_u32_le(&out, 0);
+        buf_u32_le(&out, 0);
+        buf_u16_le(&out, (uint16_t)nlen);
+        buf_u16_le(&out, 0);
+        cg_buf_put(&out, name, nlen);
+
+        buf_u32_le(&cd, 0x02014b50u);
+        buf_u16_le(&cd, 20);
+        buf_u16_le(&cd, 20);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u32_le(&cd, 0);
+        buf_u32_le(&cd, 0);
+        buf_u32_le(&cd, 0);
+        buf_u16_le(&cd, (uint16_t)nlen);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u16_le(&cd, 0);
+        buf_u32_le(&cd, 0);
+        buf_u32_le(&cd, local_off);
+        cg_buf_put(&cd, name, nlen);
+    }
+    uint32_t cd_off = (uint32_t)out.len;
+    uint32_t cd_size = (uint32_t)cd.len;
+    cg_buf_put(&out, cd.data, cd.len);
+    cg_buf_free(&cd);
+    buf_u32_le(&out, 0x06054b50u);
+    buf_u16_le(&out, 0);
+    buf_u16_le(&out, 0);
+    buf_u16_le(&out, (uint16_t)count);
+    buf_u16_le(&out, (uint16_t)count);
+    buf_u32_le(&out, cd_size);
+    buf_u32_le(&out, cd_off);
+    buf_u16_le(&out, 0);
+    *out_len = out.len;
+    return (uint8_t *)cg_buf_take(&out);
+}
+
+static bool test_41_zip_entry_limit_and_brotli_size_limit(void) {
+    char *dir = make_subdir("zip-brotli-limits");
+    char *zip_path = cg_fmt("%s/50001.zip", dir);
+    char *dest = cg_fmt("%s/out", dir);
+    size_t zlen = 0;
+    uint8_t *zbytes = build_many_empty_zip(50001u, &zlen);
+    bool wrote_zip = zbytes && write_all_file(zip_path, zbytes, zlen);
+    free(zbytes);
+    if (!wrote_zip) {
+        free(zip_path);
+        free(dest);
+        rm_tree_shell(dir);
+        free(dir);
+        CHECK(false, "write 50001-entry ZIP");
+    }
+
+    cj *zin = cj_objv("zip", cj_str(zip_path), "destination", cj_str(dest), "report", cj_bool(true), NULL);
+    cj *zr = core_call("extractZip", zin);
+    cj_free(zin);
+    const cj *zerr = cj_get(cj_get(zr, "value"), "error");
+    const char *zmsg = cj_get_str(zerr, "message");
+    bool zip_ok = cj_get_bool(zr, "ok", false) && streq(cj_get_str(zerr, "code"), "failed") && zmsg &&
+                  strstr(zmsg, "Archive entry count (50001) exceeds maximum allowed (50000)") != NULL &&
+                  dir_missing_or_empty(dest);
+    cj_free(zr);
+    free(zip_path);
+    free(dest);
+
+    /* Brotli stored-wrapper shortcut (0x0b 0x02 0x80 + 128 bytes + 0x03). */
+    char *stored_br = cg_fmt("%s/stored.br", dir);
+    char *stored_out_fail = cg_fmt("%s/stored-fail.bin", dir);
+    char *stored_out_ok = cg_fmt("%s/stored-ok.bin", dir);
+    uint8_t raw[128];
+    memset(raw, 'B', sizeof raw);
+    char *raw_sha = sha256_of_bytes(raw, sizeof raw);
+    uint8_t stored[3 + 128 + 1];
+    stored[0] = 0x0b;
+    stored[1] = 0x02;
+    stored[2] = 0x80;
+    memcpy(stored + 3, raw, sizeof raw);
+    stored[sizeof stored - 1] = 0x03;
+    write_all_file(stored_br, stored, sizeof stored);
+
+    cj *b1 = cj_objv("source", cj_str(stored_br), "target", cj_str(stored_out_fail), "expected", cj_str(raw_sha),
+                     "maxBytes", cj_u64(64), NULL);
+    cj *br1 = core_call("decodeBrotli", b1);
+    cj_free(b1);
+    struct stat st;
+    bool stored_fail_ok = !cj_get_bool(br1, "ok", true) &&
+                          streq(cj_get_str(cj_get(br1, "error"), "code"), "file_too_large") &&
+                          lstat(stored_out_fail, &st) != 0;
+    cj_free(br1);
+
+    cj *b2 = cj_objv("source", cj_str(stored_br), "target", cj_str(stored_out_ok), "expected", cj_str(raw_sha),
+                     "maxBytes", cj_u64(128), NULL);
+    cj *br2 = core_call("decodeBrotli", b2);
+    cj_free(b2);
+    bool stored_pass_ok = cj_get_bool(br2, "ok", false) &&
+                          streq(cj_get_str(cj_get(br2, "value"), "hash"), raw_sha) &&
+                          stat(stored_out_ok, &st) == 0 && st.st_size == 128;
+    cj_free(br2);
+    free(raw_sha);
+    free(stored_br);
+    free(stored_out_fail);
+    free(stored_out_ok);
+
+    /* Real compressed Brotli stream (26 bytes -> 128 bytes "CapgoBrotliLimit" * 8). */
+    static const uint8_t COMP_BR[] = {0x1f, 0x7f, 0x00, 0x00, 0xc4, 0x6d, 0x6c, 0x7f, 0xbb, 0x9d, 0xd3, 0x0a, 0xa1,
+                                      0x30, 0xc2, 0x48, 0x30, 0x06, 0x55, 0xd4, 0xb5, 0xf0, 0xf2, 0x30, 0xb9, 0x34};
+    static const char COMP_SHA[] = "0edd30090a8994d0b3736ef96b2dd868528f8b3ab297a9628e446539a1d7148d";
+    char *comp_br = cg_fmt("%s/comp.br", dir);
+    char *comp_out_fail = cg_fmt("%s/comp-fail.bin", dir);
+    char *comp_out_ok = cg_fmt("%s/comp-ok.bin", dir);
+    write_all_file(comp_br, COMP_BR, sizeof COMP_BR);
+
+    cj *c1 = cj_objv("source", cj_str(comp_br), "target", cj_str(comp_out_fail), "expected", cj_str(COMP_SHA),
+                     "maxBytes", cj_u64(64), NULL);
+    cj *cr1 = core_call("decodeBrotli", c1);
+    cj_free(c1);
+    bool comp_fail_ok = !cj_get_bool(cr1, "ok", true) &&
+                        streq(cj_get_str(cj_get(cr1, "error"), "code"), "file_too_large") &&
+                        lstat(comp_out_fail, &st) != 0;
+    cj_free(cr1);
+
+    cj *c2 = cj_objv("source", cj_str(comp_br), "target", cj_str(comp_out_ok), "expected", cj_str(COMP_SHA),
+                     "maxBytes", cj_u64(128), NULL);
+    cj *cr2 = core_call("decodeBrotli", c2);
+    cj_free(c2);
+    bool comp_pass_ok = cj_get_bool(cr2, "ok", false) &&
+                        streq(cj_get_str(cj_get(cr2, "value"), "hash"), COMP_SHA) &&
+                        stat(comp_out_ok, &st) == 0 && st.st_size == 128;
+    cj_free(cr2);
+    free(comp_br);
+    free(comp_out_fail);
+    free(comp_out_ok);
+
+    rm_tree_shell(dir);
+    free(dir);
+    CHECK(zip_ok, "50001-entry ZIP rejected before creating destination");
+    CHECK(stored_fail_ok && stored_pass_ok, "Brotli stored-wrapper limit enforced (fail=%d pass=%d)",
+          stored_fail_ok, stored_pass_ok);
+    CHECK(comp_fail_ok && comp_pass_ok, "Brotli real compressed limit enforced (fail=%d pass=%d)", comp_fail_ok,
+          comp_pass_ok);
+    return true;
+}
+
+static bool test_42_plain_reload_watchdog_reset_and_bg_install_races(void) {
+    /* (a) Plain reload (empty next) vs peer activated inside applyBundle, past appReadyTimeout. */
+    bool a_ok = true;
+    for (int apply_ok = 0; apply_ok <= 1 && a_ok; apply_ok++) {
+        char *dir = make_subdir(apply_ok ? "plain-reload-ok" : "plain-reload-fail");
+        mock_host *h = mock_host_new();
+        h->free_on_release = false;
+        h->apply_ok = true;
+        CapgoEngine *ea = make_engine(dir, h, NULL);
+        CapgoEngine *eb = make_engine(dir, h, NULL);
+        seed_saved_bundle(ea, dir, "live000001", "1.0.1", "success");
+        seed_saved_bundle(ea, dir, "peer000002", "2.0.0", "pending");
+        cj_free(engine_call_take(ea, "bundleSet", cj_objv("id", cj_str("live000001"), NULL)));
+        cj_free(engine_call_take(
+            ea, "pluginLoad",
+            cj_objv("config",
+                    cj_objv("autoUpdate", cj_bool(false), "appReadyTimeout", cj_u64(1000), "statsUrl", cj_str(""),
+                            NULL),
+                    "native",
+                    cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"),
+                            "pendingBundleMinAppReadyTimeoutMs", cj_u64(1000), NULL),
+                    NULL)));
+        cj_free(engine_call(ea, "test.waitForCleanup", NULL));
+        pthread_mutex_lock(&h->lock);
+        h->apply_ok = apply_ok != 0;
+        h->peer_activate_engine = eb;
+        h->peer_activate_id = "peer000002";
+        h->peer_trigger_suffix = "live000001";
+        pthread_mutex_unlock(&h->lock);
+        cj_free(engine_call_take(ea, "pluginMethod", cj_objv("name", cj_str("reload"), "args", cj_obj(), NULL)));
+        usleep(1350000);
+        cj *cur = engine_call(ea, "bundleCurrent", NULL);
+        bool keep_peer = streq(cj_get_str(cj_get(cur, "value"), "id"), "peer000002");
+        cj_free(cur);
+        bool no_fail = !host_has_event_named(h, "updateFailed");
+        a_ok = keep_peer && no_fail;
+        capgo_engine_free(ea);
+        h->free_on_release = true;
+        capgo_engine_free(eb);
+        rm_tree_shell(dir);
+        free(dir);
+    }
+    CHECK(a_ok, "plain reload superseded inside applyBundle must not roll back peer");
+
+    /* (b) Watchdog reset vs peer activated inside "Resetting to:" log. */
+    char *dir_b = make_subdir("watchdog-reset-peer");
+    mock_host *hb = mock_host_new();
+    hb->free_on_release = false;
+    hb->apply_ok = true;
+    CapgoEngine *ea_b = make_engine(dir_b, hb, NULL);
+    CapgoEngine *eb_b = make_engine(dir_b, hb, NULL);
+    seed_saved_bundle(ea_b, dir_b, "fb00000001", "1.0.1", "success");
+    seed_saved_bundle(ea_b, dir_b, "cand000001", "2.0.0", "pending");
+    seed_saved_bundle(ea_b, dir_b, "peer000002", "3.0.0", "pending");
+    cj_free(engine_call_take(ea_b, "bundleSet", cj_objv("id", cj_str("fb00000001"), NULL)));
+    cj_free(engine_call_take(
+        ea_b, "pluginLoad",
+        cj_objv("config",
+                cj_objv("autoUpdate", cj_bool(false), "appReadyTimeout", cj_u64(1000), "statsUrl", cj_str(""), NULL),
+                "native",
+                cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"),
+                        "pendingBundleMinAppReadyTimeoutMs", cj_u64(1000), NULL),
+                NULL)));
+    cj_free(engine_call(ea_b, "test.waitForCleanup", NULL));
+    cj_free(engine_call_take(ea_b, "pluginMethod",
+                             cj_objv("name", cj_str("notifyAppReady"), "args", cj_obj(), NULL)));
+    pthread_mutex_lock(&hb->lock);
+    hb->peer_log_trigger = "Resetting to:";
+    hb->peer_log_engine = eb_b;
+    hb->peer_log_id = "peer000002";
+    pthread_mutex_unlock(&hb->lock);
+    cj_free(engine_call_take(ea_b, "pluginMethod",
+                             cj_objv("name", cj_str("set"), "args", cj_objv("id", cj_str("cand000001"), NULL), NULL)));
+    bool trig_left = true;
+    for (int i = 0; i < 125; i++) {
+        pthread_mutex_lock(&hb->lock);
+        trig_left = hb->peer_log_trigger != NULL;
+        pthread_mutex_unlock(&hb->lock);
+        if (!trig_left) break;
+        usleep(20000);
+    }
+    if (!trig_left) usleep(150000);
+    cj *cur_b = engine_call(ea_b, "bundleCurrent", NULL);
+    char *cur_b_str = cj_print(cur_b);
+    bool b_ok = !trig_left && streq(cj_get_str(cj_get(cur_b, "value"), "id"), "peer000002");
+    cj_free(cur_b);
+    capgo_engine_free(ea_b);
+    hb->free_on_release = true;
+    capgo_engine_free(eb_b);
+    rm_tree_shell(dir_b);
+    free(dir_b);
+    if (!b_ok) fprintf(stderr, "test_42b diag: cur=%s trig_left=%d\n", cur_b_str, trig_left);
+    free(cur_b_str);
+    CHECK(b_ok, "watchdog reset superseded inside 'Resetting to:' must not overwrite peer");
+
+    /* (c) Background install returning to foreground during staging with reloadWaitsForAppReady. */
+    char *dir_c = make_subdir("bg-install-fg-staging");
+    mock_host *hc = mock_host_new();
+    hc->apply_ok = true;
+    CapgoEngine *ec = make_engine(dir_c, hc, NULL);
+    seed_saved_bundle(ec, dir_c, "live000001", "1.0.1", "success");
+    seed_saved_bundle(ec, dir_c, "cand000002", "2.0.0", "pending");
+    cj_free(engine_call_take(ec, "bundleSet", cj_objv("id", cj_str("live000001"), NULL)));
+    cj_free(engine_call_take(
+        ec, "pluginLoad",
+        cj_objv("config",
+                cj_objv("autoUpdate", cj_bool(false), "appReadyTimeout", cj_u64(1000), "autoDeleteFailed",
+                        cj_bool(false), "statsUrl", cj_str(""), NULL),
+                "native",
+                cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), "reloadWaitsForAppReady",
+                        cj_bool(true), "pendingBundleMinAppReadyTimeoutMs", cj_u64(1000), NULL),
+                NULL)));
+    cj_free(engine_call(ec, "test.waitForCleanup", NULL));
+    cj_free(engine_call_take(ec, "pluginMethod",
+                             cj_objv("name", cj_str("notifyAppReady"), "args", cj_obj(), NULL)));
+    cj_free(engine_call_take(ec, "bundleSetNext", cj_objv("id", cj_str("cand000002"), NULL)));
+    pthread_mutex_lock(&hc->lock);
+    hc->fg_log_trigger = "Current bundle set to:";
+    hc->fg_log_engine = ec;
+    hc->delay_log_match = "Current bundle is:";
+    hc->delay_log_us = 250000;
+    pthread_mutex_unlock(&hc->lock);
+    cj_free(engine_call(ec, "appBackground", NULL));
+    bool c_done = false, c_live = false, c_next_null = false;
+    for (int i = 0; i < 175; i++) {
+        c_done = atomic_load(&hc->fg_log_done) && host_has_event_named(hc, "updateFailed");
+        cj *cur_c = engine_call(ec, "bundleCurrent", NULL);
+        c_live = streq(cj_get_str(cj_get(cur_c, "value"), "id"), "live000001");
+        cj_free(cur_c);
+        cj *nxt_c = engine_call_take(ec, "pluginMethod",
+                                     cj_objv("name", cj_str("getNextBundle"), "args", cj_obj(), NULL));
+        c_next_null = cj_get_bool(nxt_c, "ok", false) && cj_is_null(cj_get(cj_get(nxt_c, "value"), "resolve"));
+        cj_free(nxt_c);
+        if (c_done && c_live && c_next_null) break;
+        usleep(20000);
+    }
+    capgo_engine_free(ec);
+    rm_tree_shell(dir_c);
+    free(dir_c);
+    CHECK(c_done && c_live && c_next_null,
+          "bg install entering foreground during staging fires updateFailed and clears next (done=%d live=%d next=%d)",
+          c_done, c_live, c_next_null);
     return true;
 }
 
@@ -4894,6 +5491,10 @@ int main(int argc, char **argv) {
         {"37_stats_dying_owner_strong_zero_no_duplicate", test_37_stats_dying_owner_strong_zero_no_duplicate},
         {"38_notify_app_ready_and_rollback_log_reentry", test_38_notify_app_ready_and_rollback_log_reentry},
         {"39_zip_uncompressed_budget_and_disk_space", test_39_zip_uncompressed_budget_and_disk_space},
+        {"40_ios_disk_space_privacy_and_retry_refund", test_40_ios_disk_space_privacy_and_retry_refund},
+        {"41_zip_entry_limit_and_brotli_size_limit", test_41_zip_entry_limit_and_brotli_size_limit},
+        {"42_plain_reload_watchdog_reset_and_bg_install_races",
+         test_42_plain_reload_watchdog_reset_and_bg_install_races},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

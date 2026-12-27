@@ -11,6 +11,7 @@
 
 #include "engine/archive.h"
 #include "engine/backend.h"
+#include "engine/brotli_stream.h"
 #include "testing.h"
 
 bool cg_testing_archive(const char *name, const cj *input, cj **result, cg_error *err);
@@ -96,6 +97,24 @@ bool cg_testing_archive(const char *name, const cj *input, cj **result, cg_error
             cg_err_set(err, code, "%s", cg_or_empty(error.detail));
         }
         cg_extract_error_clear(&error);
+        return true;
+    }
+    if (strcmp(name, "decodeBrotli") == 0) {
+        const char *source = req_str(input, "source", err);
+        const char *target = source ? req_str(input, "target", err) : NULL;
+        if (!target) return true;
+        const cj *expected_val = cj_get(input, "expected");
+        const char *expected = cj_is_str(expected_val) ? cj_as_str(expected_val) : NULL;
+        bool has_max = false;
+        uint64_t max_bytes = CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES;
+        if (!opt_u64(input, "maxBytes", &has_max, &max_bytes, err)) return true;
+        if (!has_max) max_bytes = CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES;
+        char *hash = NULL;
+        if (cg_brotli_decode_file_limited(source, target, expected, max_bytes, &hash, err)) {
+            *result = cj_objv("hash", hash ? cj_str_own(hash) : cj_null(), NULL);
+        } else {
+            free(hash);
+        }
         return true;
     }
     if (strcmp(name, "installExtracted") == 0) {

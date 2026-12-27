@@ -854,6 +854,11 @@ static bool read_central_directory(zfile *f, const cd_end *end, zip_entry **out,
     if (relative + end->archive_offset < relative) return zinvalid(e, "Invalid central directory size or offset");
     uint64_t directory_start = relative + end->archive_offset;
     if (disk != disk_cd) return zunsupported(e, "Support for multi-disk files is not implemented");
+    if (files > MAX_ZIP_ENTRY_COUNT) {
+        return zerr_set(e, false,
+                        cg_fmt("Archive entry count (%llu) exceeds maximum allowed (%u)",
+                               (unsigned long long)files, (unsigned)MAX_ZIP_ENTRY_COUNT));
+    }
     zip_entry *entries = NULL;
     size_t len = 0, cap = 0;
     strmap names = {0};
@@ -927,6 +932,9 @@ static char *check_declared_entries(int fd, uint64_t len) {
         }
         if (sat_mul(entries, MIN_CENTRAL_RECORD) > len)
             message = cg_fmt("archive declares %llu entries, more than its size can hold", (unsigned long long)entries);
+        else if (entries > MAX_ZIP_ENTRY_COUNT)
+            message = cg_fmt("Archive entry count (%llu) exceeds maximum allowed (%u)", (unsigned long long)entries,
+                             (unsigned)MAX_ZIP_ENTRY_COUNT);
     }
     free(tail);
     return message;
@@ -1476,6 +1484,13 @@ bool cg_archive_extract_zip_with_budget(const char *zip_path, const char *destin
         set_failed(error, zip_path, open_message);
         free(open_message);
         return false;
+    }
+    if (za.count > MAX_ZIP_ENTRY_COUNT) {
+        size_t count = za.count;
+        zip_close(&za);
+        return set_error(error, CG_EXTRACT_FAILED,
+                         cg_fmt("Archive entry count (%llu) exceeds maximum allowed (%u)",
+                                (unsigned long long)count, (unsigned)MAX_ZIP_ENTRY_COUNT));
     }
     uint64_t total_uncompressed = 0;
     for (size_t i = 0; i < za.count; i++) {

@@ -170,6 +170,7 @@ bool cg_download_require_encryption_compiled(cg_engine *engine, cg_error *err);
 bool cg_download_require_session_key(cg_engine *engine, const char *session_key, const char *version,
                                      cg_error *err);
 bool cg_download_require_checksum(cg_engine *engine, const char *checksum, const char *version, cg_error *err);
+bool cg_download_is_ios(cg_engine *engine);
 bool cg_download_check_disk_space(cg_engine *engine, uint64_t needed, const char *version, cg_error *err);
 /* Marks a download failed: ERROR record (only if still DOWNLOADING), `downloadFailed` event and `download_fail` stat. */
 void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, const cg_error *error,

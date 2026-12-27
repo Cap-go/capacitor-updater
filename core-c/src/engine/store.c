@@ -1627,12 +1627,23 @@ void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state
     }
 }
 
-static void prepare_reset_transition_atomic_inner(cg_engine *engine, bool clear_all_next, cg_staged_transition *out) {
+static cg_reset_stage_status prepare_reset_transition_atomic_inner(cg_engine *engine, bool clear_all_next,
+                                                                   bool has_expected, uint64_t expected_active_gen,
+                                                                   uint64_t expected_storage_rev,
+                                                                   cg_staged_transition *out) {
     if (out) memset(out, 0, sizeof *out);
     char *path = builtin_path(engine);
     cg_lock(&engine->plugin.next_bundle_lock);
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_lock(&engine->active_bundle_lock);
+    if (has_expected && (atomic_load(&engine->active_bundle_generation) != expected_active_gen ||
+                         cg_storage_lock_activation_rev(sl) != expected_storage_rev)) {
+        cg_unlock(&engine->active_bundle_lock);
+        cg_engine_storage_unlock(sl);
+        cg_unlock(&engine->plugin.next_bundle_lock);
+        free(path);
+        return CG_RESET_STAGE_SUPERSEDED;
+    }
     if (out) capture_staged_previous_locked(engine, out);
     atomic_fetch_add(&engine->reset_epoch, 1);
     uint64_t storage_rev = 0;
@@ -1657,10 +1668,19 @@ static void prepare_reset_transition_atomic_inner(cg_engine *engine, bool clear_
     cg_host_will_switch_bundle(&engine->host, path);
     cg_info(&engine->host, "Current bundle set to: %s", *path ? path : CG_BUNDLE_ID_BUILTIN);
     free(path);
+    return CG_RESET_STAGE_STAGED;
+}
+
+cg_reset_stage_status cg_store_prepare_reset_transition_atomic_if(cg_engine *engine, bool has_expected,
+                                                                uint64_t expected_active_gen,
+                                                                uint64_t expected_storage_rev,
+                                                                cg_staged_transition *out) {
+    return prepare_reset_transition_atomic_inner(engine, true, has_expected, expected_active_gen, expected_storage_rev,
+                                                 out);
 }
 
 void cg_store_prepare_reset_transition_atomic(cg_engine *engine, cg_staged_transition *out) {
-    prepare_reset_transition_atomic_inner(engine, true, out);
+    (void)cg_store_prepare_reset_transition_atomic_if(engine, false, 0, 0, out);
 }
 
 uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine, uint64_t *storage_rev_out) {
@@ -1676,13 +1696,16 @@ void cg_store_prepare_reset_state_for_transition(cg_engine *engine) {
     (void)cg_store_prepare_reset_state_for_transition_with_generation(engine, NULL);
 }
 
-bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target_id, bool clear_all_next,
-                                           cg_staged_transition *out) {
+cg_reset_stage_status cg_store_stage_reset_to_bundle_atomic_if(cg_engine *engine, const char *target_id,
+                                                               bool clear_all_next, bool has_expected,
+                                                               uint64_t expected_active_gen,
+                                                               uint64_t expected_storage_rev,
+                                                               cg_staged_transition *out) {
     if (out) memset(out, 0, sizeof *out);
-    if (!target_id || !*target_id) return false;
+    if (!target_id || !*target_id) return CG_RESET_STAGE_FAILED;
     if (strcmp(target_id, CG_BUNDLE_ID_BUILTIN) == 0) {
-        prepare_reset_transition_atomic_inner(engine, clear_all_next, out);
-        return true;
+        return prepare_reset_transition_atomic_inner(engine, clear_all_next, has_expected, expected_active_gen,
+                                                     expected_storage_rev, out);
     }
     cg_error err = CG_ERROR_INIT;
     char *dir = cg_store_bundle_directory(engine, target_id, &err);
@@ -1690,11 +1713,19 @@ bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target
         cg_error_log(&engine->host, "Invalid bundle id");
         cg_debug(&engine->host, "Bundle ID: %s, Error: %s", target_id, cg_or_empty(err.message));
         cg_err_clear(&err);
-        return false;
+        return CG_RESET_STAGE_FAILED;
     }
     cg_lock(&engine->plugin.next_bundle_lock);
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_lock(&engine->active_bundle_lock);
+    if (has_expected && (atomic_load(&engine->active_bundle_generation) != expected_active_gen ||
+                         cg_storage_lock_activation_rev(sl) != expected_storage_rev)) {
+        cg_unlock(&engine->active_bundle_lock);
+        cg_engine_storage_unlock(sl);
+        cg_unlock(&engine->plugin.next_bundle_lock);
+        free(dir);
+        return CG_RESET_STAGE_SUPERSEDED;
+    }
     cg_bundle_info live;
     get_bundle_info_quiet(engine, target_id, &live);
     bool is_tombstone = cg_bundle_info_is_deleting(&live) || cg_bundle_info_is_deleted(&live);
@@ -1767,7 +1798,13 @@ bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target
     free(previous_name);
     cg_bundle_info_clear(&live);
     free(dir);
-    return ok;
+    return ok ? CG_RESET_STAGE_STAGED : CG_RESET_STAGE_FAILED;
+}
+
+bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target_id, bool clear_all_next,
+                                           cg_staged_transition *out) {
+    return cg_store_stage_reset_to_bundle_atomic_if(engine, target_id, clear_all_next, false, 0, 0, out) ==
+           CG_RESET_STAGE_STAGED;
 }
 
 void cg_store_preserve_fallback_for_watchdog(cg_engine *engine, const cg_reset_state *previous_state,

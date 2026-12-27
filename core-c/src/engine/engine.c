@@ -119,6 +119,7 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     atomic_init(&engine->downloads_detached, false);
 #ifdef CAPGO_TEST_SUPPORT
     atomic_init(&engine->test_drop_delay_ms, 0);
+    atomic_init(&engine->test_free_space_override, -1);
 #endif
 #ifdef __ANDROID__
     if (!atomic_exchange(&descriptors_reserved, true)) cg_spawn("fdtable", reserve_descriptors, NULL);

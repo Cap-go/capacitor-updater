@@ -347,7 +347,8 @@ static void check_revert_for_generation(cg_engine *engine, bool has_expected_gen
     if (active_gen_superseded(engine, has_expected_gen, expected_active_gen, expected_storage_rev)) {
         cg_info(host, "Active bundle changed before rollback reset, skipping stale perform_reset");
     } else {
-        cg_ready_perform_reset(engine, true, false, true);
+        (void)cg_ready_perform_reset_for_tokens(engine, true, false, true, has_expected_gen, expected_active_gen,
+                                                expected_storage_rev);
     }
     {
         cg_plugin_state *state = cg_plugin_lock_state(engine);
@@ -452,6 +453,11 @@ static void emit_app_reloaded(cg_engine *engine) {
 
 cg_reload_outcome cg_ready_reload_app_outcome_for(cg_engine *engine, bool has_expected, uint64_t expected_active_gen,
                                                   uint64_t expected_storage_rev) {
+    if (!has_expected) {
+        expected_active_gen = atomic_load(&engine->active_bundle_generation);
+        expected_storage_rev = cg_engine_storage_activation_rev(engine);
+        has_expected = true;
+    }
     if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev))
         return CG_RELOAD_SUPERSEDED;
     cg_plugin_config config;
@@ -514,6 +520,11 @@ bool cg_ready_reload_app(cg_engine *engine) {
 
 cg_reload_outcome cg_ready_reload_without_waiting_for(cg_engine *engine, bool has_expected,
                                                       uint64_t expected_active_gen, uint64_t expected_storage_rev) {
+    if (!has_expected) {
+        expected_active_gen = atomic_load(&engine->active_bundle_generation);
+        expected_storage_rev = cg_engine_storage_activation_rev(engine);
+        has_expected = true;
+    }
     if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev))
         return CG_RELOAD_SUPERSEDED;
     if (!cg_ready_apply_current_bundle(engine))
@@ -715,8 +726,8 @@ bool cg_ready_restore_failed_set_activation(cg_engine *engine, const cg_set_bund
     return true;
 }
 
-static bool should_restore_after_reload_failure(cg_engine *engine, cg_reload_outcome outcome,
-                                                const cg_bundle_info *attempted) {
+bool cg_ready_should_restore_after_reload_failure(cg_engine *engine, cg_reload_outcome outcome,
+                                                  const cg_bundle_info *attempted) {
     if (outcome == CG_RELOAD_SUPERSEDED) return false;
     if (outcome != CG_RELOAD_APP_READY_NOT_RECEIVED || cg_bundle_info_is_builtin(attempted) ||
         cg_plugin_is_preview_state_active(engine))
@@ -751,7 +762,7 @@ cg_direct_apply_outcome cg_ready_apply_downloaded_bundle(cg_engine *engine, cons
                    !activation_matches(engine, staged.active_gen, staged.storage_rev)) {
             cg_info(&engine->host, "Direct update reload superseded by a newer bundle activation; skipping restore");
             result = CG_DIRECT_APPLY_SUPERSEDED;
-        } else if (!should_restore_after_reload_failure(engine, outcome, bundle)) {
+        } else if (!cg_ready_should_restore_after_reload_failure(engine, outcome, bundle)) {
             (void)cg_store_clear_next_bundle_if_matches(engine, bundle->id);
             cg_error_log(&engine->host, "Direct update reload did not confirm in time after staging bundle: %s",
                          bundle->id);
@@ -805,7 +816,7 @@ bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *
         goto done;
     }
     if (outcome != CG_RELOAD_OK) {
-        if (should_restore_after_reload_failure(engine, outcome, &target)) {
+        if (cg_ready_should_restore_after_reload_failure(engine, outcome, &target)) {
             (void)cg_ready_restore_failed_set_activation(
                 engine, &attempt, preview ? "Set preview bundle reload failed" : "Set bundle reload failed", !preview);
         }
@@ -890,7 +901,7 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
                 cg_ready_clear_next_if_unchanged(engine, initial_queue_gen, next.id, initial_next_id);
                 cg_preview_show_preview_notice_if_needed(engine);
                 ok = true;
-            } else if (!should_restore_after_reload_failure(engine, outcome, &next)) {
+            } else if (!cg_ready_should_restore_after_reload_failure(engine, outcome, &next)) {
                 cg_ready_clear_next_if_unchanged(engine, initial_queue_gen, next.id, initial_next_id);
                 cg_rejection_newf(rejection, "Reload failed after applying pending bundle: %s",
                                   cg_bundle_info_version_name(&next));
@@ -921,6 +932,12 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
 }
 
 bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use_pending_bundle, bool internal) {
+    return cg_ready_perform_reset_for_tokens(engine, to_last_successful, use_pending_bundle, internal, false, 0, 0);
+}
+
+bool cg_ready_perform_reset_for_tokens(cg_engine *engine, bool to_last_successful, bool use_pending_bundle,
+                                       bool internal, bool has_expected, uint64_t expected_active_gen,
+                                       uint64_t expected_storage_rev) {
     cg_host *host = &engine->host;
     cg_bundle_info fallback, pending;
     cg_store_fallback_bundle(engine, &fallback);
@@ -951,8 +968,15 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
             cg_info(host, "Resetting to pending bundle: %s", cg_bundle_info_version_name(&pending));
             bool is_builtin = cg_bundle_info_is_builtin(&pending);
             cg_staged_transition staged = {0};
-            bool has_staged = cg_store_stage_reset_to_bundle_atomic(engine, pending.id, false, &staged);
-            if (has_staged) {
+            cg_reset_stage_status stage_status = cg_store_stage_reset_to_bundle_atomic_if(
+                engine, pending.id, false, has_expected, expected_active_gen, expected_storage_rev, &staged);
+            if (stage_status == CG_RESET_STAGE_SUPERSEDED) {
+                cg_info(host, "Reset to pending bundle superseded by a newer bundle activation");
+                cg_staged_transition_clear(&staged);
+                result = false;
+                goto done;
+            }
+            if (stage_status == CG_RESET_STAGE_STAGED) {
                 cg_reload_outcome outcome =
                     cg_ready_reload_app_outcome_for(engine, true, staged.active_gen, staged.storage_rev);
                 if (outcome == CG_RELOAD_SUPERSEDED ||
@@ -975,7 +999,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                         watchdog_handled = cg_bundle_info_status(&latest) == CG_BUNDLE_ERROR;
                         cg_bundle_info_clear(&latest);
                     }
-                    if (should_restore_after_reload_failure(engine, outcome, &pending) && !watchdog_handled) {
+                    if (cg_ready_should_restore_after_reload_failure(engine, outcome, &pending) && !watchdog_handled) {
                         (void)cg_ready_restore_if_still_owner_with_status(
                             engine, &staged.previous_state, staged.queue_generation, staged.active_gen,
                             staged.storage_rev, !is_builtin ? pending.id : NULL,
@@ -1001,8 +1025,15 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
         if (allowed) {
             cg_info(host, "Resetting to: %s", cg_bundle_info_version_name(&fallback));
             cg_staged_transition staged = {0};
-            bool has_staged = cg_store_stage_reset_to_bundle_atomic(engine, fallback.id, true, &staged);
-            if (has_staged) {
+            cg_reset_stage_status stage_status = cg_store_stage_reset_to_bundle_atomic_if(
+                engine, fallback.id, true, has_expected, expected_active_gen, expected_storage_rev, &staged);
+            if (stage_status == CG_RESET_STAGE_SUPERSEDED) {
+                cg_info(host, "Reset to fallback bundle superseded by a newer bundle activation");
+                cg_staged_transition_clear(&staged);
+                result = false;
+                goto done;
+            }
+            if (stage_status == CG_RESET_STAGE_STAGED) {
                 cg_reload_outcome outcome =
                     cg_ready_reload_app_outcome_for(engine, true, staged.active_gen, staged.storage_rev);
                 if (outcome == CG_RELOAD_SUPERSEDED ||
@@ -1020,7 +1051,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                     goto done;
                 }
                 if (!internal) {
-                    if (should_restore_after_reload_failure(engine, outcome, &fallback)) {
+                    if (cg_ready_should_restore_after_reload_failure(engine, outcome, &fallback)) {
                         (void)cg_ready_restore_if_still_owner_with_status(
                             engine, &staged.previous_state, staged.queue_generation, staged.active_gen,
                             staged.storage_rev, fallback.id, staged.had_previous_status, staged.previous_status,
@@ -1028,6 +1059,10 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                     }
                     cg_staged_transition_clear(&staged);
                     goto done;
+                }
+                if (has_expected) {
+                    expected_active_gen = staged.active_gen;
+                    expected_storage_rev = staged.storage_rev;
                 }
             } else if (!internal) {
                 cg_staged_transition_clear(&staged);
@@ -1041,7 +1076,14 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
     }
 
     cg_staged_transition staged = {0};
-    cg_store_prepare_reset_transition_atomic(engine, &staged);
+    cg_reset_stage_status builtin_stage = cg_store_prepare_reset_transition_atomic_if(
+        engine, has_expected, expected_active_gen, expected_storage_rev, &staged);
+    if (builtin_stage == CG_RESET_STAGE_SUPERSEDED) {
+        cg_info(host, "Reset to builtin superseded by a newer bundle activation");
+        cg_staged_transition_clear(&staged);
+        result = false;
+        goto done;
+    }
     cg_info(host, "Resetting to builtin version");
     cg_reload_outcome outcome = cg_ready_reload_app_outcome_for(engine, true, staged.active_gen, staged.storage_rev);
     if (outcome == CG_RELOAD_SUPERSEDED ||

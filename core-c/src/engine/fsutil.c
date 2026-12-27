@@ -652,8 +652,8 @@ static char *sha256_finish_hex(mbedtls_sha256_context *context) {
     return cg_fsutil_hex(digest, sizeof digest);
 }
 
-bool cg_fsutil_write_verified(cg_reader *reader, const char *destination, const char *expected, char **hash,
-                              cg_error *err) {
+bool cg_fsutil_write_verified_limited(cg_reader *reader, const char *destination, const char *expected,
+                                      uint64_t max_bytes, char **hash, cg_error *err) {
     *hash = NULL;
     char *parent = prepare_parent(destination, err);
     if (!parent) return false;
@@ -668,6 +668,7 @@ bool cg_fsutil_write_verified(cg_reader *reader, const char *destination, const 
         mbedtls_sha256_init(&context);
         mbedtls_sha256_starts(&context, 0);
         uint8_t *buffer = cg_malloc(CG_IO_BUFFER_BYTES);
+        uint64_t written = 0;
         while (true) {
             ptrdiff_t n = cg_reader_read(reader, buffer, CG_IO_BUFFER_BYTES, err);
             if (n < 0) {
@@ -675,6 +676,14 @@ bool cg_fsutil_write_verified(cg_reader *reader, const char *destination, const 
                 break;
             }
             if (n == 0) break;
+            if ((uint64_t)n > max_bytes || written > max_bytes - (uint64_t)n) {
+                char *msg = cg_fmt("Decompressed manifest file exceeds maximum allowed size (%llu bytes)",
+                                   (unsigned long long)max_bytes);
+                ok = cg_fsutil_io_error(err, CG_IO_FILE_TOO_LARGE, msg);
+                free(msg);
+                break;
+            }
+            written += (uint64_t)n;
             mbedtls_sha256_update(&context, buffer, (size_t)n);
             if (!cg_fsutil_write_all(fd, buffer, (size_t)n)) {
                 ok = cg_fsutil_os_error(err, cg_errno_get());
@@ -697,6 +706,11 @@ bool cg_fsutil_write_verified(cg_reader *reader, const char *destination, const 
     unlink(temp);
     free(temp);
     return ok;
+}
+
+bool cg_fsutil_write_verified(cg_reader *reader, const char *destination, const char *expected, char **hash,
+                              cg_error *err) {
+    return cg_fsutil_write_verified_limited(reader, destination, expected, UINT64_MAX, hash, err);
 }
 
 char *cg_fsutil_sha256_reader(cg_reader *reader, cg_error *err) {

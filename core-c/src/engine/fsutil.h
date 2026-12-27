@@ -31,6 +31,8 @@
 #define CG_IO_INVALID_DATA "invalid_data"
 #define CG_IO_INVALID_INPUT "invalid_input"
 #define CG_IO_UNEXPECTED_EOF "unexpected_eof"
+#define CG_IO_FILE_TOO_LARGE "file_too_large"
+#define CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES (512ULL * 1024ULL * 1024ULL)
 
 /* Sets an OS error (errno): code CG_IO_NOT_FOUND for ENOENT, CG_IO_OTHER otherwise. Returns false. */
 bool cg_fsutil_os_error(cg_error *err, int errnum);
@@ -137,6 +139,11 @@ bool cg_fsutil_write_atomically(const char *destination, const void *data, size_
  * (malloc'd lowercase hex). With `expected`, the file is only put in place when the hash
  * matches (case-insensitive); otherwise *hash is NULL (Rust Ok(None)) and nothing is written.
  * false with *err on I/O errors (reader errors are passed through). */
+/* Streams reader into destination (temp + rename) up to max_bytes and returns true with its
+ * SHA-256 in *hash (malloc'd lowercase hex). Fails with CG_IO_FILE_TOO_LARGE when output would
+ * exceed max_bytes (temp file removed, destination untouched). */
+bool cg_fsutil_write_verified_limited(cg_reader *reader, const char *destination, const char *expected,
+                                      uint64_t max_bytes, char **hash, cg_error *err);
 bool cg_fsutil_write_verified(cg_reader *reader, const char *destination, const char *expected, char **hash,
                               cg_error *err);
 /* SHA-256 (lowercase hex, malloc'd) of a reader, NULL with *err. */
