@@ -504,6 +504,7 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
     cg_plugin_unlock_state(engine);
     if (!loaded) atomic_store(&engine->stats.participated_in_ownership, true);
     cj *job = read_job(engine, id);
+    bool had_prior_attempt = cj_is_obj(job) && cj_get_bool(job, "attempted", false);
     const cj *raw = cj_is_obj(job) ? cj_get(job, "request") : NULL;
     cg_download_request request;
     bool parsed = false;
@@ -539,11 +540,11 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
         cg_err_clear(&error);
         cg_stats_restore_pending_stats_for_headless(engine);
     }
-    cj_free(job);
     cg_bundle_info record;
     cg_store_get_bundle_info(engine, id, &record);
     if (!cg_bundle_info_is_downloading(&record) || strcmp(cg_bundle_info_version_name(&record), request.version) != 0) {
         cg_info(&engine->host, "Scheduled download %s is obsolete (bundle deleted or settled)", id);
+        cj_free(job);
         discard_job(engine, id);
         cg_error error = CG_ERROR_INIT;
         cg_err_set(&error, "download_obsolete", "Scheduled download no longer exists");
@@ -566,6 +567,7 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
             int64_t cur = cg_mono_ms();
             if (cur >= deadline) {
                 cg_unlock(&jobs_lock);
+                cj_free(job);
                 free(root);
                 cg_cancel_release(cancel);
                 cg_bundle_info_clear(&record);
@@ -586,11 +588,23 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
         running = entry;
         cg_unlock(&jobs_lock);
     }
+    if (!had_prior_attempt && cj_is_obj(job)) {
+        cj_set(job, "attempted", cj_bool(true));
+        char *text = cj_print(job);
+        char *path = job_path(engine, id);
+        cg_error write_err = CG_ERROR_INIT;
+        (void)cg_fsutil_write_atomically(path, text, strlen(text), &write_err);
+        cg_err_clear(&write_err);
+        free(path);
+        free(text);
+    }
+    cj_free(job);
     cg_download_register_existing_token(engine, id, request.version, cancel);
     cg_bundle_info installed;
     cg_error error = CG_ERROR_INIT;
     bool ok = cg_download_transfer_and_install(engine, &request, &record, cancel, true, start_reset_epoch,
                                                &installed, &error);
+    if (!ok && had_prior_attempt) error.pre_request_refusal = false;
     cg_lock(&jobs_lock);
     running_job **slot = find_running(id);
     if (*slot && (*slot)->cancel == cancel) {

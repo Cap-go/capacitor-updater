@@ -318,6 +318,8 @@ typedef struct mock_host {
     const char *delay_log_match;
     int delay_log_us;
     atomic_int apply_bundle_calls;
+    bool schedule_accept;
+    char *last_scheduled_id;
 } mock_host;
 
 static mock_host *mock_host_new(void) {
@@ -577,6 +579,13 @@ static char *mh_hook(void *ctx, const char *name, const char *payload_json) {
         cj_free(payload);
         return cg_strdup("{\"error\":{\"kind\":\"network\",\"message\":\"simulated failure\"}}");
     }
+    if (strcmp(name, "scheduleDownload") == 0 && h->schedule_accept) {
+        const char *sid = cj_get_str(payload, "id");
+        if (sid) cg_replace(&h->last_scheduled_id, cg_strdup(sid));
+        pthread_mutex_unlock(&h->lock);
+        cj_free(payload);
+        return cg_strdup("{\"scheduled\":true}");
+    }
     pthread_mutex_unlock(&h->lock);
     cj_free(payload);
     return NULL;
@@ -592,6 +601,7 @@ static void mh_release(void *ctx) {
     free(h->stats_file);
     cj_free(h->hooks_seen);
     free(h->http_hook_body);
+    free(h->last_scheduled_id);
     pthread_mutex_destroy(&h->lock);
     free(h);
 }
@@ -807,6 +817,8 @@ typedef struct {
     size_t body_len;
     bool chunked;
     size_t chunk_size;
+    bool has_declared_length;
+    uint64_t declared_length;
 } http_reply;
 
 typedef struct {
@@ -816,7 +828,7 @@ typedef struct {
     bool started;
     atomic_bool stop;
     pthread_mutex_t lock;
-    http_reply replies[16];
+    http_reply replies[64];
     size_t reply_count;
     size_t next_reply;
     atomic_int hits;
@@ -831,12 +843,26 @@ static void reply_clear(http_reply *r) {
 
 static void server_push_reply(mock_server *s, uint16_t status, const char *headers, const void *body, size_t len) {
     pthread_mutex_lock(&s->lock);
-    http_reply *r = &s->replies[s->reply_count++];
-    r->status = status;
-    r->headers = headers ? cg_strdup(headers) : cg_strdup("");
-    r->body = len ? cg_malloc(len) : NULL;
-    if (len) memcpy(r->body, body, len);
-    r->body_len = len;
+    if (s->reply_count < 64) {
+        http_reply *r = &s->replies[s->reply_count++];
+        r->status = status;
+        r->headers = headers ? cg_strdup(headers) : cg_strdup("");
+        r->body = len ? cg_malloc(len) : NULL;
+        if (len) memcpy(r->body, body, len);
+        r->body_len = len;
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void server_push_declared_length(mock_server *s, uint16_t status, uint64_t declared_len) {
+    pthread_mutex_lock(&s->lock);
+    if (s->reply_count < 64) {
+        http_reply *r = &s->replies[s->reply_count++];
+        r->status = status;
+        r->headers = cg_strdup("");
+        r->has_declared_length = true;
+        r->declared_length = declared_len;
+    }
     pthread_mutex_unlock(&s->lock);
 }
 
@@ -905,6 +931,8 @@ static void *server_loop(void *arg) {
             if (r.body_len) memcpy(r.body, s->replies[idx].body, r.body_len);
             r.chunked = s->replies[idx].chunked;
             r.chunk_size = s->replies[idx].chunk_size;
+            r.has_declared_length = s->replies[idx].has_declared_length;
+            r.declared_length = s->replies[idx].declared_length;
         } else {
             r.status = 404;
             r.headers = cg_strdup("");
@@ -926,6 +954,11 @@ static void *server_loop(void *arg) {
                 (void)send(fd, "\r\n", 2, 0);
             }
             (void)send(fd, "0\r\n\r\n", 5, 0);
+        } else if (r.has_declared_length) {
+            int hl = snprintf(head, sizeof head,
+                              "HTTP/1.1 %u Status\r\nContent-Length: %llu\r\nConnection: close\r\n%s\r\n",
+                              (unsigned)r.status, (unsigned long long)r.declared_length, r.headers);
+            (void)send(fd, head, (size_t)hl, 0);
         } else {
             int hl = snprintf(head, sizeof head,
                               "HTTP/1.1 %u Status\r\nContent-Length: %zu\r\nConnection: close\r\n%s\r\n",
@@ -5093,26 +5126,43 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
     cj_free(a_err);
     bool android_stat_ok = host_has_stat(ah, "insufficient_disk_space");
 
+    /* 4(a). Android pre-request headless refusals send stats, drop DOWNLOADING, and refund retry count. */
     mh_kv_set(ah, "capgo_incomplete_retry_count_3.0.1", "2");
-    mh_kv_set(ah, "capgo_incomplete_retry_reserved_3.0.1", "true");
     char *reply_a1 = cg_fmt("{\"version\":\"3.0.1\",\"url\":\"%s\",\"checksum\":\"%s\"}", ok_url, ok_sha);
-    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_a1);
-    free(reply_a1);
     cj *ahl_in = cj_objv("config",
                          cj_objv("autoUpdate", cj_str("atBackground"), "httpsOnly", cj_bool(false), "updateUrl",
                                  cj_str(update_url), "statsUrl", cj_str("http://127.0.0.1:9/stats"), NULL),
                          "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
-    cj *ahl1 = engine_call(aeng, "headlessUpdateCheck", ahl_in);
-    bool a_pre_err = cj_get_bool(ahl1, "ok", false) &&
-                     streq(cj_get_str(cj_get(ahl1, "value"), "error"), "insufficient_disk_space");
-    cj_free(ahl1);
+    bool a_pre_err = true, a_pre_dropped = true, a_pre_refunded = true;
+    for (int i = 0; i < 3; i++) {
+        cj_free(engine_call_take(
+            aeng, "bundleSave",
+            cj_objv("id", cj_str("errahl0001"), "bundle",
+                    cj_objv("id", cj_str("errahl0001"), "version", cj_str("3.0.1"), "downloaded",
+                            cj_str("2024-01-01T00:00:00.000Z"), "checksum", cj_str("abc"), "status", cj_str("error"),
+                            NULL),
+                    NULL)));
+        server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_a1);
+        cj *ahl1 = engine_call(aeng, "headlessUpdateCheck", ahl_in);
+        if (!cj_get_bool(ahl1, "ok", false) ||
+            !streq(cj_get_str(cj_get(ahl1, "value"), "error"), "insufficient_disk_space")) {
+            a_pre_err = false;
+        }
+        cj_free(ahl1);
+        cj *al1 = engine_call_take(aeng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
+        const cj *ab1 = cj_get(al1, "value");
+        if (!cj_get_bool(al1, "ok", false)) a_pre_dropped = false;
+        for (size_t j = 0; j < cj_len(ab1); j++) {
+            const char *st = cj_get_str(cj_at(ab1, j), "status");
+            if (streq(st, "error") || streq(st, "downloading")) a_pre_dropped = false;
+        }
+        cj_free(al1);
+        char *a_retry_raw = mh_kv_get(ah, "capgo_incomplete_retry_count_3.0.1");
+        if (!streq(a_retry_raw, "2")) a_pre_refunded = false;
+        free(a_retry_raw);
+    }
+    free(reply_a1);
     bool a_pre_stats = host_has_stat(ah, "insufficient_disk_space") && host_has_stat(ah, "download_fail");
-    cj *al1 = engine_call_take(aeng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
-    bool a_pre_dropped = cj_get_bool(al1, "ok", false) && cj_len(cj_get(al1, "value")) == 0;
-    cj_free(al1);
-    char *a_retry_raw = mh_kv_get(ah, "capgo_incomplete_retry_count_3.0.1");
-    bool a_pre_refunded = streq(a_retry_raw, "2");
-    free(a_retry_raw);
 
     cj_free(engine_call_take(aeng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(mid_free), NULL)));
     char *reply_a2 = cg_fmt("{\"version\":\"3.0.2\",\"url\":\"%s\",\"checksum\":\"%s\"}", big_url, big_sha);
@@ -5134,6 +5184,159 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
     capgo_engine_free(aeng);
     rm_tree_shell(adir);
     free(adir);
+
+    /* 4(b). Android post-headers Content-Length refusal keeps ERROR, keeps retry charge, hits 3-retry cap. */
+    mock_server *csrv = server_start();
+    CHECK(csrv != NULL, "start mock server for test_40b");
+    char *cdir = make_subdir("android-cl-disk");
+    mock_host *ch = mock_host_new();
+    char *c_update_url = cg_fmt("http://127.0.0.1:%u/updates", (unsigned)csrv->port);
+    char *c_huge_url = cg_fmt("http://127.0.0.1:%u/huge.zip", (unsigned)csrv->port);
+    cj *cextra = cj_objv("platform", cj_str("android"), "httpsOnly", cj_bool(false), "statsUrl",
+                         cj_str("http://127.0.0.1:9/stats"), "updateUrl", cj_str(c_update_url), NULL);
+    CapgoEngine *ceng = make_engine(cdir, ch, cextra);
+    cj_free(cextra);
+    cj_free(engine_call_take(ceng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(mid_free), NULL)));
+    cj_free(engine_call_take(
+        ceng, "bundleSave",
+        cj_objv("id", cj_str("erracl0001"), "bundle",
+                cj_objv("id", cj_str("erracl0001"), "version", cj_str("3.0.3"), "downloaded",
+                        cj_str("2024-01-01T00:00:00.000Z"), "checksum", cj_str("abc"), "status", cj_str("error"),
+                        NULL),
+                NULL)));
+    cj *chl_in = cj_objv("config",
+                         cj_objv("autoUpdate", cj_str("atBackground"), "httpsOnly", cj_bool(false), "updateUrl",
+                                 cj_str(c_update_url), "statsUrl", cj_str("http://127.0.0.1:9/stats"), NULL),
+                         "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    char *reply_c = cg_fmt("{\"version\":\"3.0.3\",\"url\":\"%s\",\"checksum\":\"%s\"}", c_huge_url, ok_sha);
+    bool cl_refusals_ok = true;
+    for (int i = 0; i < 3; i++) {
+        server_push_str(csrv, 200, "Content-Type: application/json\r\n", reply_c);
+        server_push_declared_length(csrv, 200, 200ull * 1024u * 1024u);
+        cj *cr = engine_call(ceng, "headlessUpdateCheck", chl_in);
+        if (!cj_get_bool(cr, "ok", false) ||
+            !streq(cj_get_str(cj_get(cr, "value"), "error"), "insufficient_disk_space")) {
+            cl_refusals_ok = false;
+        }
+        cj_free(cr);
+        cj *clist = engine_call_take(ceng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
+        const cj *cb = cj_get(clist, "value");
+        bool has_err = false;
+        for (size_t j = 0; j < cj_len(cb); j++) {
+            if (streq(cj_get_str(cj_at(cb, j), "version"), "3.0.3") &&
+                streq(cj_get_str(cj_at(cb, j), "status"), "error")) {
+                has_err = true;
+            }
+        }
+        if (!has_err) cl_refusals_ok = false;
+        cj_free(clist);
+    }
+    char *cl_retry_raw = mh_kv_get(ch, "capgo_incomplete_retry_count_3.0.3");
+    bool cl_retry_charged = streq(cl_retry_raw, "3");
+    free(cl_retry_raw);
+    server_push_str(csrv, 200, "Content-Type: application/json\r\n", reply_c);
+    cj *cr4 = engine_call(ceng, "headlessUpdateCheck", chl_in);
+    bool cl_capped = cj_get_bool(cr4, "ok", false) &&
+                     streq(cj_get_str(cj_get(cr4, "value"), "error"), "retry_limit_reached");
+    cj_free(cr4);
+    cj_free(chl_in);
+    free(reply_c);
+    free(c_update_url);
+    free(c_huge_url);
+    capgo_engine_free(ceng);
+    server_stop(csrv);
+    rm_tree_shell(cdir);
+    free(cdir);
+
+    /* 4(c). Scheduled job: run 1 HTTP 503 retry -> run 2 low disk space clears pre_request_refusal. */
+    mock_server *ssrv = server_start();
+    CHECK(ssrv != NULL, "start mock server for test_40c");
+    char *sdir = make_subdir("android-sched-disk");
+    mock_host *sh = mock_host_new();
+    sh->apply_ok = true;
+    sh->schedule_accept = true;
+    char *s_update_url = cg_fmt("http://127.0.0.1:%u/updates", (unsigned)ssrv->port);
+    char *s_zip_url = cg_fmt("http://127.0.0.1:%u/sched.zip", (unsigned)ssrv->port);
+    cj *sextra = cj_objv("platform", cj_str("android"), "httpsOnly", cj_bool(false), "statsUrl",
+                         cj_str("http://127.0.0.1:9/stats"), "updateUrl", cj_str(s_update_url), NULL);
+    CapgoEngine *seng = make_engine(sdir, sh, sextra);
+    cj_free(sextra);
+    cj *sload = cj_objv("config",
+                        cj_objv("autoUpdate", cj_str("atBackground"), "httpsOnly", cj_bool(false), "updateUrl",
+                                cj_str(s_update_url), "statsUrl", cj_str("http://127.0.0.1:9/stats"), NULL),
+                        "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj_free(engine_call(seng, "pluginLoad", sload));
+    cj_free(sload);
+    cj_free(engine_call(seng, "test.waitForCleanup", NULL));
+    cj_free(engine_call_take(
+        seng, "bundleSave",
+        cj_objv("id", cj_str("errasc0001"), "bundle",
+                cj_objv("id", cj_str("errasc0001"), "version", cj_str("3.0.4"), "downloaded",
+                        cj_str("2024-01-01T00:00:00.000Z"), "checksum", cj_str("abc"), "status", cj_str("error"),
+                        NULL),
+                NULL)));
+    mh_kv_set(sh, "capgo_incomplete_retry_count_3.0.4", "2");
+    char *reply_s = cg_fmt("{\"version\":\"3.0.4\",\"url\":\"%s\",\"checksum\":\"%s\"}", s_zip_url, ok_sha);
+    size_t s_before_done = host_log_count_containing(sh, "endBackGroundTaskWithNotif");
+    server_push_str(ssrv, 200, "Content-Type: application/json\r\n", reply_s);
+    server_push_str(ssrv, 503, "", "");
+    server_push_str(ssrv, 503, "", "");
+    server_push_str(ssrv, 503, "", "");
+    cj_free(engine_call(seng, "test.pluginForeground", NULL));
+    char *sid = NULL;
+    for (int i = 0; i < 300; i++) {
+        pthread_mutex_lock(&sh->lock);
+        if (sh->last_scheduled_id) sid = cg_strdup(sh->last_scheduled_id);
+        pthread_mutex_unlock(&sh->lock);
+        if (sid) break;
+        usleep(10000);
+    }
+    bool sched_run1_ok = false, sched_run2_ok = false, sched_err_state = false, sched_capped = false;
+    if (sid) {
+        cj *sr1 = engine_call_take(seng, "runScheduledDownload", cj_objv("id", cj_str(sid), NULL));
+        sched_run1_ok = cj_get_bool(sr1, "ok", false) && streq(cj_get_str(cj_get(sr1, "value"), "result"), "retry");
+        cj_free(sr1);
+
+        cj_free(engine_call_take(seng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(1024), NULL)));
+        cj *sr2 = engine_call_take(seng, "runScheduledDownload", cj_objv("id", cj_str(sid), NULL));
+        sched_run2_ok = cj_get_bool(sr2, "ok", false) &&
+                        streq(cj_get_str(cj_get(sr2, "value"), "result"), "failure") &&
+                        streq(cj_get_str(cj_get(cj_get(sr2, "value"), "error"), "code"), "insufficient_disk_space");
+        cj_free(sr2);
+
+        bool s_done1 = wait_for_log_count(sh, "endBackGroundTaskWithNotif", s_before_done + 1, 3000);
+        cj *sb = engine_call_take(seng, "bundleGet", cj_objv("id", cj_str(sid), NULL));
+        char *s_retry_raw = mh_kv_get(sh, "capgo_incomplete_retry_count_3.0.4");
+        sched_err_state = s_done1 && cj_get_bool(sb, "ok", false) &&
+                          streq(cj_get_str(cj_get(sb, "value"), "status"), "error") && streq(s_retry_raw, "3");
+        free(s_retry_raw);
+        cj_free(sb);
+
+        cj_free(engine_call_take(seng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_null(), NULL)));
+        size_t s_before_done2 = host_log_count_containing(sh, "endBackGroundTaskWithNotif");
+        server_push_str(ssrv, 200, "Content-Type: application/json\r\n", reply_s);
+        cj_free(engine_call(seng, "test.pluginForeground", NULL));
+        bool s_done2 = wait_for_log_count(sh, "endBackGroundTaskWithNotif", s_before_done2 + 1, 3000);
+        bool no_pending = true;
+        cj *slist = engine_call_take(seng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
+        const cj *sarr = cj_get(slist, "value");
+        for (size_t j = 0; j < cj_len(sarr); j++) {
+            if (streq(cj_get_str(cj_at(sarr, j), "version"), "3.0.4") &&
+                streq(cj_get_str(cj_at(sarr, j), "status"), "pending")) {
+                no_pending = false;
+            }
+        }
+        cj_free(slist);
+        sched_capped = s_done2 && no_pending && has_log_substring(sh, "Aborting update.");
+    }
+    free(sid);
+    free(reply_s);
+    free(s_update_url);
+    free(s_zip_url);
+    capgo_engine_free(seng);
+    server_stop(ssrv);
+    rm_tree_shell(sdir);
+    free(sdir);
 
     free(update_url);
     free(big_url);
@@ -5162,6 +5365,12 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
           "ps=%d pd=%d pr=%d xe=%d xr=%d)",
           android_err_ok, android_stat_ok, a_pre_err, a_pre_stats, a_pre_dropped, a_pre_refunded, a_post_err,
           a_post_error_record);
+    CHECK(cl_refusals_ok && cl_retry_charged && cl_capped,
+          "Android post-headers Content-Length refusal charges retries and caps at 3 (ref=%d chg=%d cap=%d)",
+          cl_refusals_ok, cl_retry_charged, cl_capped);
+    CHECK(sched_run1_ok && sched_run2_ok && sched_err_state && sched_capped,
+          "Scheduled retry clears pre_request_refusal on run 2 low space (r1=%d r2=%d err=%d cap=%d)",
+          sched_run1_ok, sched_run2_ok, sched_err_state, sched_capped);
     return true;
 }
 
