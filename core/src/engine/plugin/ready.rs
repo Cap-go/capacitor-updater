@@ -389,15 +389,22 @@ impl Engine {
         true
     }
 
-    pub(crate) fn clear_next_if_unchanged(&self, expected_gen: u64, installed_id: &str) {
+    pub(crate) fn clear_next_if_unchanged(
+        &self,
+        expected_gen: u64,
+        installed_id: &str,
+        previous_next_id: Option<&str>,
+    ) {
         let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+        let live_next = self.next_bundle();
+        let live_next_id = live_next.as_ref().map(|queued| queued.id());
         let unchanged = self
             .plugin
             .next_bundle_generation
             .load(std::sync::atomic::Ordering::SeqCst)
-            == expected_gen;
-        let still_points_at_installed = self.next_bundle().is_some_and(|queued| queued.id() == installed_id);
-        if unchanged || still_points_at_installed {
+            == expected_gen
+            && live_next_id == previous_next_id;
+        if live_next_id == Some(installed_id) || unchanged {
             self.set_next_bundle(None);
         }
     }
@@ -416,13 +423,17 @@ impl Engine {
             return None;
         }
         let mut restored = previous.clone();
+        let live_next = self.capture_reset_state().next_bundle_id;
         if self
             .plugin
             .next_bundle_generation
             .load(std::sync::atomic::Ordering::SeqCst)
             != expected_next_gen
+            || live_next
+                .as_deref()
+                .is_some_and(|live| previous.next_bundle_id.as_deref() != Some(live))
         {
-            restored.next_bundle_id = self.capture_reset_state().next_bundle_id;
+            restored.next_bundle_id = live_next;
         }
         Some(self.restore_reset_state_locked(&restored))
     }
@@ -501,7 +512,7 @@ impl Engine {
                 return false;
             }
             self.finalize_pending_reload(bundle, &previous_name);
-            self.clear_next_if_unchanged(reload_queue_gen, bundle.id());
+            self.clear_next_if_unchanged(reload_queue_gen, bundle.id(), previous_state.next_bundle_id.as_deref());
             return true;
         }
         self.restore_if_still_owner(
@@ -601,7 +612,7 @@ impl Engine {
                     self.finalize_pending_reload(&next, &previous_name);
                 }
                 self.emit_set_event(&next);
-                self.clear_next_if_unchanged(reload_queue_gen, next.id());
+                self.clear_next_if_unchanged(reload_queue_gen, next.id(), previous_state.next_bundle_id.as_deref());
                 self.show_preview_notice_if_needed();
                 return Ok(());
             }
@@ -666,7 +677,11 @@ impl Engine {
                     }
                     self.finalize_reset_transition(&previous_name, internal);
                     self.emit_set_event(&pending);
-                    self.clear_next_if_unchanged(reload_queue_gen, pending.id());
+                    self.clear_next_if_unchanged(
+                        reload_queue_gen,
+                        pending.id(),
+                        previous_state.next_bundle_id.as_deref(),
+                    );
                     return true;
                 }
             }

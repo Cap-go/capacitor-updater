@@ -322,6 +322,7 @@ impl Engine {
         self.send_stats("app_moved_to_foreground", Some(current.version_name()), None, None);
         self.check_cancel_delay(DelaySource::Foreground);
         self.unset_background_timestamp();
+        self.install_queued_bundle_on_foreground_if_needed();
         if self.is_auto_update_enabled() {
             if self.is_update_cycle_running() {
                 self.host
@@ -444,14 +445,32 @@ impl Engine {
         self.persist_stats(true);
     }
 
+    fn should_install_queued_bundle_on_foreground(&self) -> bool {
+        let config = self.plugin_config();
+        config.auto_update_enabled()
+            && config.auto_update_mode != policy::AUTO_UPDATE_ONLY_DOWNLOAD
+            && matches!(
+                config.direct_update_mode.as_str(),
+                policy::AUTO_UPDATE_ALWAYS | policy::AUTO_UPDATE_LAUNCH
+            )
+    }
+
+    fn install_queued_bundle_on_foreground_if_needed(&self) {
+        if !self.should_install_queued_bundle_on_foreground() {
+            return;
+        }
+        let _install_guard = self.plugin.install_lock.lock_or_recover();
+        let _ = self.install_next_locked(false);
+    }
+
     /// Installs the bundle queued with `next` / `setNext` (at background or after completion while backgrounded).
     pub(crate) fn install_next(&self) {
         let _install_guard = self.plugin.install_lock.lock_or_recover();
-        let _ = self.install_next_locked();
+        let _ = self.install_next_locked(true);
     }
 
-    fn install_next_locked(&self) -> bool {
-        if !self.plugin_state().in_background {
+    fn install_next_locked(&self, require_background: bool) -> bool {
+        if require_background && !self.plugin_state().in_background {
             self.host
                 .info("App returned to foreground, skipping background install");
             return false;
@@ -485,7 +504,7 @@ impl Engine {
             return false;
         }
         self.host.debug(format!("Next bundle is: {}", next.version_name()));
-        if !self.plugin_state().in_background {
+        if require_background && !self.plugin_state().in_background {
             self.host
                 .info("App returned to foreground, skipping background install");
             return false;
@@ -514,6 +533,24 @@ impl Engine {
             staged
         };
         let Some(staged_active_gen) = staged_active_gen else {
+            if !next.is_builtin() {
+                let failed_version = {
+                    let storage_lock = self.storage_lock();
+                    let _guard = storage_lock.lock_or_recover();
+                    let live = self.get_bundle_info(Some(next.id()));
+                    if !self.bundle_exists(next.id()) {
+                        if !live.is_deleting() && !live.is_deleted() {
+                            self.set_bundle_status(next.id(), crate::bundle::BundleStatus::Error);
+                        }
+                        Some(live.version_name().to_string())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(version) = failed_version {
+                    self.send_stats("set_fail", Some(&version), None, None);
+                }
+            }
             self.host
                 .error(format!("Update to bundle: {} Failed!", next.version_name()));
             return false;
@@ -531,7 +568,7 @@ impl Engine {
             }
             self.host.info(format!("Updated to bundle: {}", next.version_name()));
             self.emit_set_event(&next);
-            self.clear_next_if_unchanged(reload_queue_gen, next.id());
+            self.clear_next_if_unchanged(reload_queue_gen, next.id(), previous_state.next_bundle_id.as_deref());
             true
         } else {
             let restored = self.restore_if_still_owner(
@@ -560,7 +597,7 @@ impl Engine {
         if !in_background || self.has_delay_conditions() || self.is_preview_state_active() {
             return false;
         }
-        self.install_next_locked()
+        self.install_next_locked(true)
     }
 
     // ---- direct update decisions -------------------------------------------------------------
