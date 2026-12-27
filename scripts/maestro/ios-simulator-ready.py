@@ -346,6 +346,18 @@ def wait_for_ui(device):
             responsive = 0
 
 
+def wait_for_boot(device):
+    # First-boot services compete with SpringBoard well before bootstatus
+    # returns. Scan while the same child runs under the outer boot deadline.
+    hosted = os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted"
+    with subprocess.Popen([*XCRUN_SIMCTL, "bootstatus", device], stdout=subprocess.DEVNULL) as child:
+        while True:
+            try:
+                return child.wait(timeout=5 * MAX_LATENCY if hosted else None)
+            except subprocess.TimeoutExpired:
+                deprioritize_simulator_background_services()
+
+
 def scan_during_driver_startup():
     # Widgets can first appear after the final boot probe. Use the same
     # spacing as recovery scans, without blocking install or launch.
@@ -363,16 +375,19 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--driver-scan"]:
         scan_during_driver_startup()
         sys.exit(0)
-    if len(sys.argv) != 2:
+    boot = len(sys.argv) == 3 and sys.argv[1] == "--boot-status"
+    if not boot and len(sys.argv) != 2:
         sys.exit(INVALID_DEVICE)
     try:
-        device_id = uuid.UUID(sys.argv[1])
+        device_id = uuid.UUID(sys.argv[-1])
     except ValueError:
         sys.exit(INVALID_DEVICE)
     # UUID accepts alternative spellings. Only admit the hyphenated simctl
     # format and build both command paths from the parsed identifier.
     device = str(device_id).upper()
-    if sys.argv[1].upper() != device:
+    if sys.argv[-1].upper() != device:
         sys.exit(INVALID_DEVICE)
+    if boot:
+        sys.exit(wait_for_boot(device))
     SIMCTL = probe_command()
     wait_for_ui(device)

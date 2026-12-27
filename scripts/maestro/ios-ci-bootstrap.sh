@@ -78,7 +78,11 @@ boot_simulator() (
         echo "[bootstrap] selected simulator booting or booted, keeping its current services" >&2
       }
       # Do not restart a stopped device without the exclusions.
-      xcrun simctl bootstatus "$1" >/dev/null
+      if [[ "${CAPGO_IOS_RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+        python3 -u "$readiness_check" --boot-status "$1"
+      else
+        xcrun simctl bootstatus "$1" >/dev/null
+      fi
     fi
     if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
       echo "[bootstrap] checking UI service after ${SECONDS}s"
