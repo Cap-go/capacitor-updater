@@ -562,6 +562,7 @@ void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, 
 bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record, const char *checksum,
                                 const cg_download_request *request, const cg_cancel *cancel,
                                 uint64_t start_reset_epoch, cg_bundle_info *out, cg_error *err) {
+    cg_set_next_outcome next_outcome = {0};
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_bundle_info current;
     cg_store_get_bundle_info(engine, record->id, &current);
@@ -583,13 +584,18 @@ bool cg_download_finish_install(cg_engine *engine, const cg_bundle_info *record,
     cg_bundle_info_set_link(out, record->link);
     cg_bundle_info_set_comment(out, record->comment);
     cg_store_save_bundle_info(engine, record->id, out);
-    bool queued_next = false;
     if (request->set_next && !CG_CONFIG_FLAG(engine, preview_session) && !request->direct_update) {
-        cg_store_set_next_bundle(engine, record->id);
-        queued_next = true;
+        cg_store_set_next_bundle_locked(engine, record->id, &next_outcome);
     }
     cg_engine_storage_unlock(sl);
-    (void)queued_next;
+    if (next_outcome.updated) {
+        cg_stats_send_stats(engine, "set_next", cg_bundle_info_version_name(&next_outcome.bundle),
+                            next_outcome.current_version, NULL);
+        cj *payload = cj_objv("bundle", cg_bundle_info_to_js(&next_outcome.bundle), NULL);
+        cg_host_emit(&engine->host, "setNext", payload);
+        cj_free(payload);
+    }
+    cg_set_next_outcome_clear(&next_outcome);
     cg_download_progress(engine, record->id, 100);
     if (request->emit_events) {
         cj *payload = cj_objv("bundle", cg_bundle_info_to_js(out), NULL);

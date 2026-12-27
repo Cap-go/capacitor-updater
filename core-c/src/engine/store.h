@@ -96,6 +96,19 @@ bool cg_store_next_bundle(cg_engine *engine, cg_bundle_info *out);
 bool cg_store_preview_fallback_bundle(cg_engine *engine, cg_bundle_info *out);
 /* fallback NULL clears it. */
 bool cg_store_set_preview_fallback_bundle(cg_engine *engine, const char *fallback);
+/* Result of cg_store_set_next_bundle_locked (caller holds storage_lock).
+ * When `updated` is true, caller emits `set_next` stats + `setNext` event AFTER unlocking
+ * storage_lock, then calls cg_set_next_outcome_clear. */
+typedef struct {
+    bool ok;
+    bool updated;
+    cg_bundle_info bundle;
+    char *current_version;
+} cg_set_next_outcome;
+
+void cg_set_next_outcome_clear(cg_set_next_outcome *outcome);
+/* Caller holds storage_lock and `next` is non-NULL. Initializes *out. */
+void cg_store_set_next_bundle_locked(cg_engine *engine, const char *next, cg_set_next_outcome *out);
 /* next NULL clears it. */
 bool cg_store_set_next_bundle(cg_engine *engine, const char *next);
 /* Clears stored next bundle when it matches the currently active bundle (PR #948). */

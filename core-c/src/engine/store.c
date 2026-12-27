@@ -439,50 +439,57 @@ bool cg_store_set_preview_fallback_bundle(cg_engine *engine, const char *fallbac
     return ok;
 }
 
-bool cg_store_set_next_bundle(cg_engine *engine, const char *next) {
-    char *key = CG_CONFIG_DUP(engine, keys.next);
-    if (!next) {
-        kv_put(engine, key, NULL);
-        free(key);
-        return true;
-    }
-    cg_storage_lock *sl = cg_engine_storage_lock(engine);
-    cg_bundle_info bundle;
-    cg_store_get_bundle_info(engine, next, &bundle);
-    bool result = true;
-    bool did_set = false;
-    char *current_version = NULL;
-    if (!cg_bundle_info_is_builtin(&bundle) &&
-        (cg_bundle_info_is_deleting(&bundle) || cg_bundle_info_is_deleted(&bundle) ||
+void cg_set_next_outcome_clear(cg_set_next_outcome *outcome) {
+    if (!outcome) return;
+    cg_bundle_info_clear(&outcome->bundle);
+    free(outcome->current_version);
+    memset(outcome, 0, sizeof(*outcome));
+}
+
+void cg_store_set_next_bundle_locked(cg_engine *engine, const char *next, cg_set_next_outcome *out) {
+    memset(out, 0, sizeof(*out));
+    out->ok = true;
+    cg_store_get_bundle_info(engine, next, &out->bundle);
+    if (!cg_bundle_info_is_builtin(&out->bundle) &&
+        (cg_bundle_info_is_deleting(&out->bundle) || cg_bundle_info_is_deleted(&out->bundle) ||
          !cg_store_bundle_exists(engine, next))) {
-        result = false;
-        goto done;
+        out->ok = false;
+        return;
     }
     char *current_id = cg_store_current_bundle_id(engine);
     bool is_current = strcmp(next, current_id) == 0;
     free(current_id);
-    if (is_current && cg_bundle_info_status(&bundle) == CG_BUNDLE_SUCCESS) {
+    if (is_current && cg_bundle_info_status(&out->bundle) == CG_BUNDLE_SUCCESS) {
         cg_info(&engine->host, "Bundle %s is already the current successful bundle. Skip next().", next);
-        goto done;
+        return;
     }
-    kv_put(engine, key, next);
+    KV_PUT_KEY(engine, keys.next, next);
     cg_store_set_bundle_status(engine, next, CG_BUNDLE_PENDING);
     cg_bundle_info current;
     cg_store_current_bundle(engine, &current);
-    current_version = cg_strdup(cg_bundle_info_version_name(&current));
+    out->current_version = cg_strdup(cg_bundle_info_version_name(&current));
     cg_bundle_info_clear(&current);
-    did_set = true;
-done:
+    out->updated = true;
+}
+
+bool cg_store_set_next_bundle(cg_engine *engine, const char *next) {
+    if (!next) {
+        KV_PUT_KEY(engine, keys.next, NULL);
+        return true;
+    }
+    cg_set_next_outcome outcome = {0};
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    cg_store_set_next_bundle_locked(engine, next, &outcome);
     cg_engine_storage_unlock(sl);
-    if (did_set) {
-        cg_stats_send_stats(engine, "set_next", cg_bundle_info_version_name(&bundle), current_version, NULL);
-        cj *payload = cj_objv("bundle", cg_bundle_info_to_js(&bundle), NULL);
+    if (outcome.updated) {
+        cg_stats_send_stats(engine, "set_next", cg_bundle_info_version_name(&outcome.bundle),
+                            outcome.current_version, NULL);
+        cj *payload = cj_objv("bundle", cg_bundle_info_to_js(&outcome.bundle), NULL);
         cg_host_emit(&engine->host, "setNext", payload);
         cj_free(payload);
     }
-    free(current_version);
-    cg_bundle_info_clear(&bundle);
-    free(key);
+    bool result = outcome.ok;
+    cg_set_next_outcome_clear(&outcome);
     return result;
 }
 
