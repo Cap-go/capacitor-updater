@@ -3205,6 +3205,157 @@ static bool test_26_embedded_nul_version_not_builtin(void) {
     return true;
 }
 
+static void send_stat_action(CapgoEngine *eng, const char *action) {
+    cj *in = cj_objv("action", cj_str(action), "versionName", cj_str("1.0.0"), "metadata",
+                     cj_objv("k", cj_str("v"), NULL), NULL);
+    cj_free(engine_call(eng, "statsSend", in));
+    cj_free(in);
+}
+
+static size_t pending_count(CapgoEngine *eng) {
+    cj *res = engine_call(eng, "statsPendingCount", NULL);
+    uint64_t count = 0;
+    cj_as_u64(cj_get(cj_get(res, "value"), "count"), &count);
+    cj_free(res);
+    return (size_t)count;
+}
+
+static bool file_actions_equal(const char *path, const char *const *expected, size_t expected_len) {
+    cj *arr = load_json_file(path);
+    if (!cj_is_arr(arr) || cj_len(arr) != expected_len) {
+        cj_free(arr);
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < expected_len; i++) {
+        if (!streq(cj_get_str(cj_at(arr, i), "action"), expected[i])) {
+            ok = false;
+            break;
+        }
+    }
+    cj_free(arr);
+    return ok;
+}
+
+static void run_headless_disabled(CapgoEngine *eng) {
+    cj *in = cj_objv("config",
+                     cj_objv("autoUpdate", cj_bool(false), "httpsOnly", cj_bool(false), "statsUrl",
+                             cj_str("http://127.0.0.1:9/stats"), NULL),
+                     "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj_free(engine_call(eng, "headlessUpdateCheck", in));
+    cj_free(in);
+}
+
+static void run_plugin_load_stats(CapgoEngine *eng) {
+    cj *in = cj_objv("config",
+                     cj_objv("autoUpdate", cj_bool(false), "httpsOnly", cj_bool(false), "statsUrl",
+                             cj_str("http://127.0.0.1:9/stats"), NULL),
+                     "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj_free(engine_call(eng, "pluginLoad", in));
+    cj_free(in);
+}
+
+static bool test_27_shared_stats_dir_ownership_and_handover(void) {
+    cj *extra = cj_objv("statsUrl", cj_str("http://127.0.0.1:9/stats"), "httpsOnly", cj_bool(false), NULL);
+
+    /* Scenarios 1 & 2: headless restores [E0] -> UI adopts [E0] + queues [E_fg] -> bg closes empty
+     * -> bg2 opens (no restore), queues [E_bg], and closes (handed over to UI). */
+    char *dir = make_subdir("stats-owner-1");
+    char *path = cg_fmt("%s/capgo_pending_stats.json", dir);
+    const char *seed = "[{\"action\":\"E0\",\"version_name\":\"1.0.0\"}]";
+    CHECK(write_all_file(path, seed, strlen(seed)), "seed E0 pending stats");
+
+    mock_host *h_bg = mock_host_new();
+    mock_host *h_ui = mock_host_new();
+    CapgoEngine *bg = make_engine(dir, h_bg, extra);
+    run_headless_disabled(bg);
+    size_t bg_c0 = pending_count(bg);
+    bool bg_restored = bg_c0 == 1;
+
+    CapgoEngine *ui = make_engine(dir, h_ui, extra);
+    run_plugin_load_stats(ui);
+    cj_free(engine_call(ui, "test.waitForCleanup", NULL));
+    cj_free(engine_call(ui, "statsPersist", NULL));
+    size_t bg_c1 = pending_count(bg);
+    size_t ui_c1 = pending_count(ui);
+    static const char *const EXP_1[] = {"E0", "app_launch_start"};
+    bool adopted_once = bg_c1 == 0 && ui_c1 == 2 && file_actions_equal(path, EXP_1, 2);
+    send_stat_action(ui, "E_fg");
+    cj_free(engine_call(ui, "statsPersist", NULL));
+    capgo_engine_free(bg);
+
+    static const char *const EXP_12[] = {"E0", "app_launch_start", "E_fg"};
+    bool kept_after_bg_close = pending_count(ui) == 3 && file_actions_equal(path, EXP_12, 3);
+
+    mock_host *h_bg2 = mock_host_new();
+    CapgoEngine *bg2 = make_engine(dir, h_bg2, extra);
+    run_headless_disabled(bg2);
+    bool bg2_skipped_restore = pending_count(bg2) == 0;
+    send_stat_action(bg2, "E_bg");
+    capgo_engine_free(bg2);
+
+    static const char *const EXP_123[] = {"E0", "app_launch_start", "E_fg", "E_bg"};
+    bool handover_ok = pending_count(ui) == 4 && file_actions_equal(path, EXP_123, 4);
+    cj_free(engine_call(ui, "statsShutdown", NULL));
+    capgo_engine_free(ui);
+    bool final_ok = file_actions_equal(path, EXP_123, 4);
+    rm_tree_shell(dir);
+    free(dir);
+    free(path);
+
+    /* Scenarios 3 & 4: UI closes first with [app_launch_start, E_fg], then headless closes empty vs with [E_bg]. */
+    char *dir2 = make_subdir("stats-owner-2");
+    char *path2 = cg_fmt("%s/capgo_pending_stats.json", dir2);
+    mock_host *h_ui2 = mock_host_new();
+    mock_host *h_bg3 = mock_host_new();
+    CapgoEngine *ui2 = make_engine(dir2, h_ui2, extra);
+    CapgoEngine *bg3 = make_engine(dir2, h_bg3, extra);
+    run_plugin_load_stats(ui2);
+    cj_free(engine_call(ui2, "test.waitForCleanup", NULL));
+    run_headless_disabled(bg3);
+    send_stat_action(ui2, "E_fg");
+    cj_free(engine_call(ui2, "statsShutdown", NULL));
+    capgo_engine_free(ui2);
+    cj_free(engine_call(bg3, "statsShutdown", NULL));
+    capgo_engine_free(bg3);
+    static const char *const EXP_FG[] = {"app_launch_start", "E_fg"};
+    bool close_empty_ok = file_actions_equal(path2, EXP_FG, 2);
+    rm_tree_shell(dir2);
+    free(dir2);
+    free(path2);
+
+    char *dir3 = make_subdir("stats-owner-3");
+    char *path3 = cg_fmt("%s/capgo_pending_stats.json", dir3);
+    mock_host *h_ui3 = mock_host_new();
+    mock_host *h_bg4 = mock_host_new();
+    CapgoEngine *ui3 = make_engine(dir3, h_ui3, extra);
+    CapgoEngine *bg4 = make_engine(dir3, h_bg4, extra);
+    run_plugin_load_stats(ui3);
+    cj_free(engine_call(ui3, "test.waitForCleanup", NULL));
+    run_headless_disabled(bg4);
+    send_stat_action(ui3, "E_fg");
+    send_stat_action(bg4, "E_bg");
+    cj_free(engine_call(ui3, "statsShutdown", NULL));
+    capgo_engine_free(ui3);
+    cj_free(engine_call(bg4, "statsShutdown", NULL));
+    capgo_engine_free(bg4);
+    static const char *const EXP_MERGED[] = {"app_launch_start", "E_fg", "E_bg"};
+    bool close_merge_ok = file_actions_equal(path3, EXP_MERGED, 3);
+    rm_tree_shell(dir3);
+    free(dir3);
+    free(path3);
+    cj_free(extra);
+
+    CHECK(bg_restored, "headless must restore seeded E0 (got %zu)", bg_c0);
+    CHECK(adopted_once, "UI claim must drain E0 from headless without duplication (bg=%zu ui=%zu)", bg_c1, ui_c1);
+    CHECK(kept_after_bg_close, "headless empty close must preserve UI [E0, E_fg]");
+    CHECK(bg2_skipped_restore, "headless must not double-restore while UI owns stats_dir");
+    CHECK(handover_ok && final_ok, "headless close with E_bg must hand over to UI -> [E0, E_fg, E_bg]");
+    CHECK(close_empty_ok, "UI close [E_fg] then headless empty close must preserve [E_fg]");
+    CHECK(close_merge_ok, "UI close [E_fg] then headless close [E_bg] must merge to [E_fg, E_bg]");
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -3248,6 +3399,7 @@ int main(int argc, char **argv) {
         {"24_callback_reentry_no_deadlock", test_24_callback_reentry_no_deadlock},
         {"25_crash_guard_embedded_nul_id_no_alias", test_25_crash_guard_embedded_nul_id_no_alias},
         {"26_embedded_nul_version_not_builtin", test_26_embedded_nul_version_not_builtin},
+        {"27_shared_stats_dir_ownership_and_handover", test_27_shared_stats_dir_ownership_and_handover},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

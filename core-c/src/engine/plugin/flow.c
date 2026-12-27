@@ -189,6 +189,7 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
     bool native_build_changed = *stored_build && strcmp(stored_build, native_build) != 0;
 
     cg_channel_prepare_default_channel(engine, native_build_changed);
+    cg_stats_claim_ownership(engine);
     cg_stats_restore_pending_stats(engine);
     /* Before anything reads the current bundle: a bundle that crashed the app goes away. */
     cg_crash_guard_account_native_deaths(engine, cj_get(native, "previousExits"));
@@ -1716,7 +1717,7 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
         cg_plugin_config_clear(&plugin_cfg);
         return NULL;
     }
-    cg_stats_restore_pending_stats(engine);
+    cg_stats_restore_pending_stats_for_headless(engine);
 
     cj *out = NULL;
     bool preview_flag = false;

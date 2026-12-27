@@ -9,9 +9,10 @@
  * persisted across launches (`capgo_pending_stats.json`, written by the same 1 s timer, at
  * background and at exit) and retried on transient failures.
  *
- * Lock order: queue_lock before in_flight_lock (requeue / persist take both in that order);
- * persist_lock before both. acks_lock is a leaf. None is held across the network; only
- * persist_lock is held across a host callback (the log of a failed write, as Rust).
+ * Lock order: per-stats_dir coord->lock before queue_lock before in_flight_lock;
+ * stats_dirs_lock and acks_lock are leaf locks. None is held across the network,
+ * cg_engine_release, cg_engine_weak_release, cg_stats_adopt_pending_stats,
+ * ensure_stats_timer, or cg_host_log.
  */
 #ifndef CG_ENGINE_STATS_H
 #define CG_ENGINE_STATS_H
@@ -66,7 +67,8 @@ typedef struct {
     cg_queued_events queue;
     cg_mutex in_flight_lock;
     cg_queued_events in_flight;
-    cg_mutex persist_lock;
+    uint64_t owner_id;
+    atomic_bool participated_in_ownership;
     atomic_bool flush_in_flight;
     atomic_bool stopped;
     atomic_bool timer_started;
@@ -113,19 +115,7 @@ static inline void cg_kv_writes_clear(cg_kv_writes *writes) {
     writes->len = writes->cap = 0;
 }
 
-static inline void cg_stats_state_init(cg_stats_state *state) {
-    cg_mutex_init(&state->queue_lock);
-    cg_mutex_init(&state->in_flight_lock);
-    cg_mutex_init(&state->persist_lock);
-    cg_mutex_init(&state->acks_lock);
-    state->queue = (cg_queued_events){0};
-    state->in_flight = (cg_queued_events){0};
-    atomic_init(&state->flush_in_flight, false);
-    atomic_init(&state->stopped, false);
-    atomic_init(&state->timer_started, false);
-    atomic_init(&state->unsaved, false);
-    state->acks = NULL;
-}
+void cg_stats_state_init(cg_stats_state *state);
 
 /* Frees what is left (after the engine drop ran cg_stats_shutdown_stats). */
 static inline void cg_stats_state_destroy(cg_stats_state *state) {
@@ -140,7 +130,6 @@ static inline void cg_stats_state_destroy(cg_stats_state *state) {
     }
     cg_mutex_destroy(&state->queue_lock);
     cg_mutex_destroy(&state->in_flight_lock);
-    cg_mutex_destroy(&state->persist_lock);
     cg_mutex_destroy(&state->acks_lock);
 }
 
@@ -161,8 +150,15 @@ size_t cg_stats_pending_stats_count(cg_engine *engine);
 void cg_stats_flush_stats(cg_engine *engine);
 /* Writes in-flight + queued events (newest 200) so a kill does not lose them. */
 void cg_stats_persist_stats(cg_engine *engine, bool force);
+/* Claims shared stats_dir ownership for the UI plugin engine, adopting any un-callbacked queued
+ * events from a live previous owner without double-restoring from disk. */
+void cg_stats_claim_ownership(cg_engine *engine);
 /* Restores events persisted by a previous launch. */
 void cg_stats_restore_pending_stats(cg_engine *engine);
+/* Claims provisional ownership for a headless worker when no live owner exists and restores once. */
+void cg_stats_restore_pending_stats_for_headless(cg_engine *engine);
+/* Takes ownership of `events` (JSON array) and appends object items to this engine's queue. */
+void cg_stats_adopt_pending_stats(cg_engine *engine, cj *events);
 /* Stops the stats timer and persists what is left (also the engine's drop). */
 void cg_stats_shutdown_stats(cg_engine *engine);
 
