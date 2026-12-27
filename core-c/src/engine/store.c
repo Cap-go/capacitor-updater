@@ -1326,20 +1326,47 @@ void cg_store_auto_reset(cg_engine *engine, const char *current_native_build_ver
         return;
     }
     free(previous);
-    /* Enforce builtinMinimum on the restored active bundle without deleting retained files. */
+}
+
+bool cg_store_enforce_startup_version_floor(cg_engine *engine) {
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    cg_bundle_info current;
     cg_store_current_bundle(engine, &current);
-    if (!cg_bundle_info_is_builtin(&current)) {
-        cg_error floor_err = CG_ERROR_INIT;
-        if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&current), &floor_err)) {
-            cg_err_clear(&floor_err);
-            cg_store_clear_next_bundle_if_current(engine);
-            char *path = builtin_path(engine);
-            (void)set_current_bundle_path(engine, path);
-            free(path);
-            set_fallback_bundle(engine, NULL);
-        }
+    if (cg_bundle_info_is_builtin(&current)) {
+        cg_bundle_info_clear(&current);
+        cg_engine_storage_unlock(sl);
+        return false;
     }
+    cg_error floor_err = CG_ERROR_INIT;
+    bool ok = cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(&current), &floor_err);
+    cg_err_clear(&floor_err);
+    if (ok) {
+        cg_bundle_info_clear(&current);
+        cg_engine_storage_unlock(sl);
+        return false;
+    }
+    cg_info(&engine->host, "Stored startup bundle is below the native version. Falling back to builtin.");
+    char *previous_name = cg_strdup(cg_bundle_info_version_name(&current));
+    cg_bundle_info next;
+    if (cg_store_next_bundle(engine, &next)) {
+        if (strcmp(cg_bundle_info_id(&next), cg_bundle_info_id(&current)) == 0)
+            KV_PUT_KEY(engine, keys.next, NULL);
+        cg_bundle_info_clear(&next);
+    }
+    char *path = builtin_path(engine);
+    (void)set_current_bundle_path(engine, path);
+    free(path);
+    set_fallback_bundle(engine, NULL);
+    cg_bundle_info after;
+    cg_store_current_bundle(engine, &after);
+    char *builtin_name = cg_strdup(cg_bundle_info_version_name(&after));
+    cg_bundle_info_clear(&after);
     cg_bundle_info_clear(&current);
+    cg_engine_storage_unlock(sl);
+    cg_stats_send_stats(engine, "reset", builtin_name, previous_name, NULL);
+    free(builtin_name);
+    free(previous_name);
+    return true;
 }
 
 typedef struct {

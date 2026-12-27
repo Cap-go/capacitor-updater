@@ -470,7 +470,7 @@ static char *current_version_name(cg_engine *engine) {
     return name;
 }
 
-static void clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id) {
+void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id) {
     cg_lock(&engine->plugin.next_bundle_lock);
     bool unchanged = atomic_load(&engine->plugin.next_bundle_generation) == expected_gen;
     cg_bundle_info queued;
@@ -516,8 +516,8 @@ static bool restore_reset_state_if_active_generation_matches(cg_engine *engine, 
     return true;
 }
 
-static void restore_if_still_owner(cg_engine *engine, const cg_reset_state *previous, uint64_t expected_next_gen,
-                                   uint64_t expected_active_gen, const char *context) {
+bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *previous, uint64_t expected_next_gen,
+                                     uint64_t expected_active_gen, const char *context) {
     uint64_t restored_gen = 0;
     if (restore_reset_state_if_active_generation_matches(engine, previous, expected_next_gen, expected_active_gen,
                                                          &restored_gen)) {
@@ -532,9 +532,10 @@ static void restore_if_still_owner(cg_engine *engine, const cg_reset_state *prev
             cg_info(&engine->host,
                     "%s: skipping live bundle restore because a newer bundle activation superseded it", context);
         }
-    } else {
-        cg_info(&engine->host, "%s: skipping restore because a newer bundle activation superseded it", context);
+        return true;
     }
+    cg_info(&engine->host, "%s: skipping restore because a newer bundle activation superseded it", context);
+    return false;
 }
 
 static void capture_reset_state_with_generations(cg_engine *engine, cg_reset_state *out, uint64_t *next_gen_out,
@@ -574,12 +575,12 @@ bool cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *b
             cg_info(&engine->host, "Direct update reload superseded by a newer bundle activation");
         } else {
             cg_store_finalize_pending_reload(engine, bundle, previous_name);
-            clear_next_if_unchanged(engine, reload_queue_gen, bundle->id);
+            cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, bundle->id);
             ok = true;
         }
     } else {
-        restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
-                               "Direct update reload failed");
+        (void)cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
+                                              "Direct update reload failed");
         cg_error_log(&engine->host, "Direct update reload failed after staging bundle: %s", bundle->id);
     }
     free(previous_name);
@@ -679,8 +680,8 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
         }
         bool ok = false;
         if (!staged) {
-            restore_if_still_owner(engine, &previous_state, reload_queue_gen, pre_stage_active_gen,
-                                   "Pending bundle staging failed");
+            (void)cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen, pre_stage_active_gen,
+                                                  "Pending bundle staging failed");
             cg_rejection_newf(rejection, "Reload failed after applying pending bundle: %s",
                               cg_bundle_info_version_name(&next));
         } else if (cg_ready_reload_app(engine)) {
@@ -691,13 +692,13 @@ bool cg_ready_reload_with_pending(cg_engine *engine, cg_rejection *rejection) {
                 if (cg_bundle_info_is_builtin(&next)) cg_store_finalize_reset_transition(engine, previous_name, false);
                 else cg_store_finalize_pending_reload(engine, &next, previous_name);
                 cg_plugin_emit_set_event(engine, &next);
-                clear_next_if_unchanged(engine, reload_queue_gen, next.id);
+                cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, next.id);
                 cg_preview_show_preview_notice_if_needed(engine);
                 ok = true;
             }
         } else {
-            restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
-                                   "Pending bundle reload failed");
+            (void)cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
+                                                  "Pending bundle reload failed");
             cg_rejection_newf(rejection, "Reload failed after applying pending bundle: %s",
                               cg_bundle_info_version_name(&next));
         }
@@ -763,7 +764,7 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                 }
                 cg_store_finalize_reset_transition(engine, previous_name, internal);
                 cg_plugin_emit_set_event(engine, &pending);
-                clear_next_if_unchanged(engine, reload_queue_gen, pending.id);
+                cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, pending.id);
                 result = true;
             } else {
                 /* PR #986: do not overwrite a concurrent watchdog rollback with the pre-reload state. */
@@ -777,9 +778,9 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                     cg_bundle_info_clear(&latest);
                 }
                 if (!watchdog_handled) {
-                    restore_if_still_owner(engine, &previous_state, reload_queue_gen,
-                                           has_staged ? staged_active_gen : reset_active_gen,
-                                           "Reset to pending bundle failed");
+                    (void)cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen,
+                                                          has_staged ? staged_active_gen : reset_active_gen,
+                                                          "Reset to pending bundle failed");
                 }
             }
         }
@@ -816,9 +817,9 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
                 goto done;
             }
             if (!internal) {
-                restore_if_still_owner(engine, &previous_state, reload_queue_gen,
-                                       has_staged ? staged_active_gen : reset_active_gen,
-                                       "Reset to fallback bundle failed");
+                (void)cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen,
+                                                      has_staged ? staged_active_gen : reset_active_gen,
+                                                      "Reset to fallback bundle failed");
                 goto done;
             }
             cg_warn(host, "Fallback reload failed during internal reset, resetting to builtin instead");
@@ -838,8 +839,8 @@ bool cg_ready_perform_reset(cg_engine *engine, bool to_last_successful, bool use
         cg_store_finalize_reset_transition(engine, previous_name, internal);
         result = true;
     } else if (!internal) {
-        restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
-                               "Reset to builtin failed");
+        (void)cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
+                                              "Reset to builtin failed");
     }
 
 done:

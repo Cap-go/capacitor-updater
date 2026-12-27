@@ -1049,21 +1049,23 @@ static bool test_2_builtin_minimum(void) {
     cj_free(set_env);
     cj_free(set_in);
 
-    /* Force current path to old-id and run bundleAutoReset; active becomes builtin, old-id directory kept! */
+    /* Force current path to old-id and run pluginLoad; startup floor moves active to builtin and keeps files! */
     mh_kv_set(h2, "capgo_bundle_path", bdir);
     mh_kv_set(h2, "capgo_next_bundle", "old-id");
-    cj *ar = cj_objv("currentNativeBuildVersion", cj_str("2.0.0"), "resetWhenNativeVersionChanged", cj_bool(true),
-                     NULL);
-    cj_free(engine_call(eng2, "bundleAutoReset", ar));
-    cj_free(ar);
+    cj *pl = cj_objv("config",
+                     cj_objv("autoUpdate", cj_bool(false), "resetWhenUpdate", cj_bool(false), "builtinMinimum",
+                             cj_bool(true), "statsUrl", cj_str(""), NULL),
+                     "native", cj_objv("versionName", cj_str("2.0.0"), "versionCode", cj_str("20"), NULL), NULL);
+    cj_free(engine_call(eng2, "pluginLoad", pl));
+    cj_free(pl);
     cj *cur = engine_call(eng2, "bundleCurrent", NULL);
-    CHECK(strcmp(cj_get_str(cj_get(cur, "value"), "id"), "builtin") == 0, "autoReset moved active to builtin");
+    CHECK(strcmp(cj_get_str(cj_get(cur, "value"), "id"), "builtin") == 0, "startup floor moved active to builtin");
     cj_free(cur);
     cj *nxt = engine_call(eng2, "bundleNext", NULL);
-    CHECK(cj_is_null(cj_get(nxt, "value")), "autoReset cleared next pointing to rejected bundle");
+    CHECK(cj_is_null(cj_get(nxt, "value")), "startup floor cleared next pointing to rejected bundle");
     cj_free(nxt);
     struct stat st;
-    CHECK(stat(bdir, &st) == 0, "autoReset did NOT delete retained below-native bundle files");
+    CHECK(stat(bdir, &st) == 0, "startup floor did NOT delete retained below-native bundle files");
     free(bdir);
     capgo_engine_free(eng2);
     rm_tree_shell(dir2);

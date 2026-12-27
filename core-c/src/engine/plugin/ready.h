@@ -17,6 +17,7 @@
 #include "bundle.h"
 #include "engine/engine_api.h"
 #include "engine/plugin/plugin.h"
+#include "engine/store.h"
 #include "rt/json.h"
 
 /* The document-start script stamping notifyAppReady calls with `generation`. malloc'd. */
@@ -40,6 +41,9 @@ void cg_ready_restore_live_bundle(cg_engine *engine);
 bool cg_ready_reload_app(cg_engine *engine);
 bool cg_ready_reload_without_waiting(cg_engine *engine);
 bool cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *bundle);
+void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id);
+bool cg_ready_restore_if_still_owner(cg_engine *engine, const cg_reset_state *previous, uint64_t expected_next_gen,
+                                     uint64_t expected_active_gen, const char *context);
 /* Result<BundleInfo, Rejection>: true with *out initialized, false with *rejection set. */
 bool cg_ready_set_and_reload(cg_engine *engine, const char *id, cg_bundle_info *out, cg_rejection *rejection);
 /* Result<(), Rejection>: false with *rejection set. */
