@@ -1144,13 +1144,14 @@ run_edge_case_once edge-direct-network-drop
         snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 Unity2025Poster\n4 2 Unity2025Poster\n'
                     '5 2 SpringBoard\n6 2 PosterBoard\n7 2 MercuryPosterExt\n8 2 OtherPoster\n9 2 diagnosticd\n'
                     '10 1 assistantd\n11 1 assistant_servic\n12 2 assistantd\n13 2 assistant_servic\n'
-                    '14 2 assistant_other\n15 2 MTLCompilerServi')
+                    '14 2 assistant_other\n15 2 MTLCompilerServi\n16 1 MercuryPosterExt')
         lower = mock.Mock()
         with mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
                 mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
                 mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
             adjust(module['BACKGROUND_SERVICES'])
-            self.assertEqual(lower.mock_calls, [mock.call(9, 'diagnosticd'), mock.call(12, 'assistantd')])
+            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
+                                                mock.call(9, 'diagnosticd'), mock.call(12, 'assistantd')])
             lower.reset_mock()
             adjust(module['DRIVER_BACKGROUND_SERVICES'])
             self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),

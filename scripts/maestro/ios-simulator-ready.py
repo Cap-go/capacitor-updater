@@ -18,6 +18,13 @@ HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
 # These stock extensions can start late in boot and relaunch during
 # driver installation. Match only their exact, truncated ps names.
 LATE_WIDGETS = frozenset(("HealthMentalHeal", "HealthMedication", "ShortcutsWidgetE"))
+# Stock wallpaper extensions can compete with both boot and XCTest.
+# Match only observed ps names, never PosterBoard or SpringBoard.
+WALLPAPER_EXTENSIONS = frozenset((
+    "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
+    "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
+    "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
+))
 # Nice alone left Health and asset work competing with preference reads.
 BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
     "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
@@ -28,7 +35,7 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
     "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit",
 ))
-BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
+BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | WALLPAPER_EXTENSIONS | frozenset((
     # assistantd can already be busy during guest preference preflight.
     "assistantd",
     # The engagement extension runs independently of amsengagementd.
@@ -38,11 +45,9 @@ BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
-DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
+DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
     "assistantd", "assistant_servic",
-    "AegirPoster", "nanotimekitcompa", "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
-    "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
-    "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
+    "AegirPoster", "nanotimekitcompa",
 ))
 REDUCE_MOTION = ("com.apple.Accessibility", "ReduceMotionEnabled")
 INVALID_DEVICE = "expected one simulator UUID"
