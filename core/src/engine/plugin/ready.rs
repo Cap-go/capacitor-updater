@@ -521,7 +521,7 @@ impl Engine {
     }
 
     fn should_restore_after_reload_failure(&self, outcome: ReloadOutcome, attempted: &BundleInfo) -> bool {
-        if outcome != ReloadOutcome::AppReadyNotReceived || attempted.is_builtin() {
+        if outcome != ReloadOutcome::AppReadyNotReceived || self.is_preview_state_active() || attempted.is_builtin() {
             return true;
         }
         let live = self.get_bundle_info(Some(attempted.id()));
@@ -824,7 +824,7 @@ impl Engine {
             } else {
                 let staged = self.set_bundle_with_generation(pending.id());
                 if staged.is_some() {
-                    self.preserve_fallback_for_watchdog(&previous_state);
+                    self.preserve_fallback_for_watchdog(&previous_state, pending.id());
                 }
                 staged
             };
@@ -863,7 +863,7 @@ impl Engine {
                 );
             } else {
                 if staged_active.is_some_and(|tok| self.current_activation_tokens() == tok) {
-                    self.preserve_fallback_for_watchdog(&previous_state);
+                    self.preserve_fallback_for_watchdog(&previous_state, pending.id());
                 }
                 self.clear_next_if_unchanged(reload_queue_gen, pending.id(), previous_state.next_bundle_id.as_deref());
             }
@@ -876,7 +876,7 @@ impl Engine {
                 self.host.info(format!("Resetting to: {}", fallback.version_name()));
                 let staged_active = self.set_bundle_with_generation(fallback.id());
                 let reload_outcome = if let Some(staged_active) = staged_active {
-                    self.preserve_fallback_for_watchdog(&previous_state);
+                    self.preserve_fallback_for_watchdog(&previous_state, fallback.id());
                     let outcome = self.reload_app_outcome();
                     if self.current_activation_tokens() != staged_active {
                         self.host

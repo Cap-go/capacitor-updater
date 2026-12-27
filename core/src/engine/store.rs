@@ -1103,8 +1103,8 @@ impl Engine {
         }
     }
 
-    pub(crate) fn preserve_fallback_for_watchdog(&self, state: &ResetState) {
-        let fallback = if state.fallback_bundle_id.is_empty() {
+    pub(crate) fn preserve_fallback_for_watchdog(&self, state: &ResetState, activating_id: &str) {
+        let fallback = if state.fallback_bundle_id.is_empty() || state.fallback_bundle_id == activating_id {
             ID_BUILTIN
         } else {
             state.fallback_bundle_id.as_str()
