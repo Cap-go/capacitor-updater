@@ -290,8 +290,8 @@ jobs:
     timeout-minutes: 5
     runs-on: macos-15
     steps:
-      # Spotlight workers stayed busy with only / disabled. Include the separate
-      # data and mounted runtime volumes before checkout on this disposable VM.
+      # Include the data volume holding the checkout and simulator devices.
+      # Scanning all mounts can stall in mdutil before CoreSimulator starts.
       - &ios_host_indexing
         name: Pause Spotlight indexing on the disposable Mac
         if: runner.environment == 'github-hosted'
@@ -300,7 +300,7 @@ jobs:
           import subprocess
 
           try:
-              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-a', '-i', 'off'], timeout=5, check=True)
+              subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/mdutil', '-i', 'off', '/', '/System/Volumes/Data'], timeout=5, check=True)
           except (OSError, subprocess.SubprocessError) as error:
               print(f'::warning::Could not pause Spotlight indexing: {error}')
           PYTHON
@@ -1009,7 +1009,6 @@ jobs:
       CAPGO_MAESTRO_BOOT_VERIFY_SLEEP_SECONDS: '1'
     name: iOS example app Maestro smoke / ${{ matrix.scenario }}
     strategy:
-      # Allow one cold boot alongside the single edge job.
       max-parallel: 1
       fail-fast: false
       matrix:
@@ -1125,7 +1124,10 @@ jobs:
     permissions:
       contents: read
       actions: write
-    needs: maestro_ios_apps
+    # Avoid overlapping edge and live simulator boots. Edge failures must
+    # not skip live coverage when the live app artifacts are available.
+    needs: [maestro_ios_apps, maestro_ios_edge_cases]
+    if: ${{ !cancelled() && needs.maestro_ios_apps.result == 'success' }}
     timeout-minutes: 10
     # Prefer the same compact simulator as the edge and smoke jobs.
     runs-on: macos-15
@@ -1135,7 +1137,6 @@ jobs:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
     strategy:
-      # Allow one cold boot alongside the single edge job.
       max-parallel: 1
       fail-fast: false
       matrix:
@@ -1303,7 +1304,7 @@ jobs:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
     strategy:
-      # Keep at most two concurrent Maestro boots across edge and live/smoke.
+      # Run one hosted iOS Maestro simulator at a time across all three matrices.
       max-parallel: 1
       fail-fast: false
       matrix:

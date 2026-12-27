@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import http.server
 import io
 import threading
@@ -572,21 +573,61 @@ build_and_install_scenario() { exit 21; }
 run_core_assert() { run_flow "$1" fake-flow; }
 run_ios_driver_startup() { echo driver; SECONDS=2; }
 run_ios_cancellable() {
+  if [[ "$3" == env ]]; then
+    echo "check $*"
+    SECONDS=$((SECONDS + 2))
+    return 0
+  fi
   echo "install $*"
   SECONDS=$((SECONDS + TEST_END))
   if [[ "$TEST_END" == 4 ]]; then return 19; fi
   return 0
 }
-launch_example_app() { echo "launch $1"; SECONDS=6; }
+launch_example_app() { echo "launch $1"; SECONDS=$((SECONDS + 1)); }
 run_with_timeout() { echo "cli $1"; }
 run_scenario legacy-true
 """)
-        for elapsed, status in [(3, 0), (4, 19), (8, 124)]:
-            result = self.run_shell(fixture, ending=str(elapsed))
+        for runner, launch_budget in [('self-hosted', 5), ('github-hosted', 3)]:
+            for elapsed, status in [(3, 0), (4, 19), (8, 124)]:
+                with self.subTest(runner=runner, elapsed=elapsed):
+                    result = self.run_shell(f'RUNNER_ENVIRONMENT={runner}\n' + fixture, ending=str(elapsed))
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(f'driver\nInstalling iOS app without pre-uninstall on clean simulator.\ninstall 8 startup xcrun simctl install fake-device {self.results}', result.stdout)
+                    if status:
+                        self.assertNotIn('check ', result.stdout)
+                        self.assertNotIn('launch ', result.stdout)
+                        self.assertNotIn('cli ', result.stdout)
+                    else:
+                        self.assertEqual(result.stdout.count('check 5 startup env '), int(runner == 'github-hosted'))
+                        self.assertIn(f'\nlaunch {launch_budget}\n', result.stdout)
+                        self.assertIn(f'cli {launch_budget - 1}', result.stdout)
+
+    def test_post_install_check_is_charged_before_launch(self):
+        fixture = FLOW_FIXTURE + runner_function('await_ios_bootstrap_driver') + runner_function('run_flow') + r"""
+unset SECONDS
+SECONDS=0
+ROOT_DIR=/fixture
+CAPGO_MAESTRO_LIVE_DRIVER_DIR=/prepared
+IOS_LIVE_DRIVER_READY=1
+RUNNER_ENVIRONMENT=github-hosted
+install_after_driver=1
+reinstall_example_app() { echo install; SECONDS=2; }
+run_ios_cancellable() {
+  echo "$*"
+  SECONDS=5
+  return "$TEST_END"
+}
+launch_example_app() { echo "launch $1"; SECONDS=6; }
+run_with_timeout() { echo "cli $1"; }
+run_flow legacy-true-first-release fake-flow
+"""
+        for status in (0, 124):
+            result = self.run_shell(fixture, ending=str(status))
             self.assertEqual(result.returncode, status, result.stderr)
-            self.assertIn(f'driver\nInstalling iOS app without pre-uninstall on clean simulator.\ninstall 8 startup xcrun simctl install fake-device {self.results}', result.stdout)
+            self.assertIn('install\n8 startup env CAPGO_IOS_RUNNER_ENVIRONMENT=github-hosted python3 -u '
+                          '/fixture/scripts/maestro/ios-simulator-ready.py --before-launch fake-device', result.stdout)
             if status:
-                self.assertNotIn('launch ', result.stdout)
+                self.assertNotIn('launch 5', result.stdout)
                 self.assertNotIn('cli ', result.stdout)
             else:
                 self.assertIn('launch 5', result.stdout)
@@ -1049,7 +1090,8 @@ run_edge_case_once edge-direct-network-drop
                 child = launch.return_value.__enter__.return_value
                 child.wait.side_effect = waits
                 self.assertEqual(wait('device'), waits[-1])
-                launch.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'device'], stdout=subprocess.DEVNULL)
+                launch.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'device'],
+                                               stdout=None if runner == 'github-hosted' else subprocess.DEVNULL)
                 self.assertEqual(wait.__globals__['deprioritize_simulator_background_services'].call_count, scans)
                 self.assertEqual(child.wait.call_args_list, [mock.call(timeout=15 if runner == 'github-hosted' else None)] * len(waits))
 
@@ -1082,17 +1124,36 @@ run_edge_case_once edge-direct-network-drop
                 self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (5, 6)])
                 self.assertEqual(background.call_args_list, [mock.call(5), mock.call(6)])
 
-    def test_driver_scan_ignores_host_services_and_simulator_ui(self):
+    def test_late_widgets_are_scoped_to_simulator_children_through_driver_startup(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 HealthMedication\n4 2 HealthMedication\n'
+                    '5 1 HealthMentalHeal\n6 2 HealthMentalHeal\n7 1 ShortcutsWidgetE\n8 2 ShortcutsWidgetE\n'
+                    '9 2 Health\n10 2 Shortcuts\n11 2 chronod\n12 2 HealthMedicationX')
+        for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=mock.Mock()) as scope, \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8)])
+                self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8)])
+
+    def test_boot_and_driver_scans_ignore_host_services_and_simulator_ui(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 Unity2025Poster\n4 2 Unity2025Poster\n'
                     '5 2 SpringBoard\n6 2 PosterBoard\n7 2 MercuryPosterExt\n8 2 OtherPoster\n9 2 diagnosticd\n'
                     '10 1 assistantd\n11 1 assistant_servic\n12 2 assistantd\n13 2 assistant_servic\n'
-                    '14 2 assistant_other\n15 2 MTLCompilerServi')
+                    '14 2 assistant_other\n15 2 MTLCompilerServi\n16 1 MercuryPosterExt')
         lower = mock.Mock()
         with mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
                 mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
                 mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            adjust(module['BACKGROUND_SERVICES'])
+            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
+                                                mock.call(9, 'diagnosticd'), mock.call(12, 'assistantd')])
+            lower.reset_mock()
             adjust(module['DRIVER_BACKGROUND_SERVICES'])
             self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
                                                 mock.call(12, 'assistantd'), mock.call(13, 'assistant_servic')])
@@ -1114,7 +1175,10 @@ run_edge_case_once edge-direct-network-drop
                     '43 3 GeneralMapsWidge\n44 1 GeneralMapsWidge\n45 3 HealthBalanceWid\n46 1 HealthBalanceWid\n'
                     '47 3 FitnessWidget\n48 1 FitnessWidget\n49 3 Fitness\n50 3 HealthBalance\n'
                     '51 3 HealthMentalHeal\n52 1 HealthMentalHeal\n'
-                    '53 3 assetsd\n54 1 assetsd\n55 3 triald\n56 1 triald')
+                    '53 3 assetsd\n54 1 assetsd\n55 3 triald\n56 1 triald\n'
+                    '57 3 AegirPoster\n58 1 AegirPoster\n59 3 nanotimekitcompa\n60 1 nanotimekitcompa\n'
+                    '61 3 WatchEnrollmentS\n62 1 WatchEnrollmentS\n63 3 WatchEnrollment\n'
+                    '64 3 searchd\n65 1 searchd\n66 3 searchd_helper')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1130,8 +1194,8 @@ run_edge_case_once edge-direct-network-drop
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20, 36, 38, 40, 43, 45, 47, 51, 53, 55)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55)]
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 14, 20, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)])
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
@@ -1193,6 +1257,44 @@ run_edge_case_once edge-direct-network-drop
             mock.call.ui(), mock.call.read(), mock.call.pause(1), mock.call.ui(), mock.call.read(),
         ])
 
+    def test_hosted_readback_checks_guest_first_and_charges_ui_to_round(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        events = []
+        reads = iter([False, False, True, True, True, True, True])
+        appearances = iter([(0, True), (3, True), (0, False), (0, True), (0, True)])
+
+        def read(*_):
+            events.append('read')
+            return next(reads)
+
+        def appearance(_):
+            events.append('ui')
+            duration, ready = next(appearances)
+            clock.monotonic.return_value += duration
+            return ready
+
+        with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                             GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=lambda _: events.append('write'),
+            time=clock, responsive_appearance=appearance, responsive_preferences=read,
+            deprioritize_simulator_background_services=mock.Mock(),
+        ):
+            wait('device')
+        self.assertEqual(events, ['write', 'read', 'read'] + ['read', 'ui'] * 5)
+
+    def test_before_launch_rechecks_without_writing(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        wait = module['wait_before_launch']
+        check = mock.Mock(side_effect=[True, False, True, True])
+        write = mock.Mock()
+        with mock.patch.dict(wait.__globals__, confirm_readback=check, enable_reduce_motion=write,
+                             time=mock.Mock(monotonic=lambda: 0), deprioritize_simulator_background_services=mock.Mock()):
+            wait('device')
+        write.assert_not_called()
+        self.assertEqual(check.call_args_list, [mock.call('device', True)] * 4)
+
     def test_stalled_readbacks_scan_without_rewriting_or_delaying_confirmation(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui']
         clock = mock.Mock()
@@ -1213,7 +1315,7 @@ run_edge_case_once edge-direct-network-drop
         ):
             wait('device')
         write.assert_called_once_with('device')
-        self.assertEqual(scans, [15])
+        self.assertEqual(scans, [0, 15])
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
 
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
@@ -1381,6 +1483,71 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(events, ['pair'] * 3 + ['read', 'scan', 'read', 'read', 'read'] + ['pair'] * 3)
 
+    def test_short_boot_window_limits_only_subsecond_isolated_backoff(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        # A slow selection can leave less foreground time than the boot supervisor reports.
+        for remaining, selection, pauses in [
+            ('70', '0', (1, 1, 1, 2, 1, 1)), ('90', '60', (1, 1, 2.25, 2, 2.5, 1)),
+            ('92', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 1, 1)),
+        ]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            durations = iter([0.75, 0.75, 0.75, 1, 0.5, 0.375])
+
+            def read(*_):
+                clock.monotonic.return_value += next(durations)
+                return 'ok'
+
+            with self.subTest(remaining=remaining, selection=selection), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining,
+                CAPGO_IOS_SELECTION_SECONDS=selection
+            ), mock.patch.dict(recover.__globals__, time=clock, sample=read):
+                recover('device', None)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in pauses])
+
+    def test_short_window_restores_spacing_during_persistent_guest_stalls(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([0.625] * 5 + [0.875, 0.75, 0.375])
+
+        def read(*_):
+            clock.monotonic.return_value += next(durations)
+            return 'ok'
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='60', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(recover.__globals__, time=clock, sample=read):
+            recover('device', None)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 1, 1, 1, 2.125, 2.25, 1)])
+
+    def test_isolated_reads_back_off_under_sustained_load_and_charge_scan_time(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        starts = []
+        durations = iter([0.75, 0.5, 0.625, 3, 0.375])
+
+        def advance(seconds):
+            clock.monotonic.return_value += seconds
+
+        def read(*_):
+            starts.append(clock.monotonic())
+            elapsed = next(durations)
+            advance(elapsed)
+            return None if elapsed == 3 else 'ok'
+
+        def scan():
+            advance(0.25)
+            return 20
+
+        clock.sleep.side_effect = advance
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='90'), mock.patch.dict(
+            recover.__globals__, time=clock, sample=read, scan_background_services=scan
+        ):
+            self.assertEqual(recover('device', 3), 20)
+        self.assertEqual(starts, [0, 1.75, 3.25, 6.25, 10.25])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2.125, 1, 1)])
+
     def test_hosted_recovery_repeats_until_a_fast_pair_resets_the_counter(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         pairs = mock.Mock(side_effect=[False] * 7 + [True, False, False, True, True, True])
@@ -1397,6 +1564,26 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(isolated, [3, 6])
         self.assertEqual(pairs.call_count, 13)
+
+    def test_missed_final_pair_isolates_guest_before_restarting_full_streak(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        for runner, miss, expected in [('github-hosted', False, [5]), ('github-hosted', None, []),
+                                       ('self-hosted', False, [])]:
+            with self.subTest(runner=runner, miss=miss):
+                pairs = mock.Mock(side_effect=[False, False, True, True, miss, True, True, True])
+                isolated = []
+
+                def recover(device, next_scan):
+                    isolated.append(pairs.call_count)
+                    return next_scan
+
+                with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner), mock.patch.dict(
+                    wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+                    wait_for_preference_recovery=recover, pace_recovery_sample=mock.Mock()
+                ):
+                    wait('device', 2)
+                self.assertEqual(isolated, expected)
+                self.assertEqual(pairs.call_count, 8)
 
     def test_sustained_hosted_misses_keep_quiet_stage_and_reset_before_confirmation(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
@@ -1553,6 +1740,22 @@ run_edge_case_once edge-direct-network-drop
                 self.assertEqual(recover('device', None, True), duration + 15)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(3 - duration)] if duration < 3 else [])
 
+    def test_hosted_ui_recovery_must_fit_the_paired_preference_budget(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_ui_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([0.82, 0.65, 0.5, 0.49])
+
+        def ui(_):
+            clock.monotonic.return_value += next(durations)
+            return True
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            recover.__globals__, time=clock, responsive_appearance=ui
+        ):
+            self.assertEqual(recover('device', 0, 15), 15)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 3)
+
     def test_slow_ui_reply_does_not_resume_spawns_after_double_stall(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['recover_preflight']
         clock = mock.Mock()
@@ -1571,6 +1774,80 @@ run_edge_case_once edge-direct-network-drop
     def test_hosted_preflight_overlaps_only_read_only_probes(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='paired-preflight')
 
+    def test_fast_probe_launch_requires_hosted_backend_and_no_inherited_descriptors(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        options = module['probe_launch_options']
+        command = (module['CORE_SIMCTL'],)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), \
+                mock.patch.object(os, 'listdir', return_value=['0', '1', '2', '3', '4']) as listing, \
+                mock.patch.object(os, 'get_inheritable') as inherited:
+            self.assertEqual(options(command), {})
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            self.assertEqual(options(module['XCRUN_SIMCTL']), {})
+            listing.assert_not_called()
+            inherited.side_effect = [OSError(errno.EBADF, 'closed'), True]
+            self.assertEqual(options(command), {})
+            inherited.side_effect = OSError(errno.EPERM, 'denied')
+            self.assertEqual(options(command), {})
+            inherited.side_effect = [False, OSError(errno.EBADF, 'closed')]
+            self.assertEqual(options(command), {'close_fds': False})
+            listing.side_effect = OSError()
+            self.assertEqual(options(command), {})
+
+    def test_probe_logging_controls_are_local_to_hosted_readers(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        sample = module['sample']
+        with mock.patch.dict(os.environ, {'PATH': '/bin'}, clear=True), mock.patch.dict(
+            sample.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'run', return_value=mock.Mock(stdout='light')) as run:
+            sample('ui', 'device', 'appearance')
+            self.assertIsNone(run.call_args.kwargs['env'])
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            original = os.environ.copy()
+            sample('ui', 'device', 'appearance')
+            self.assertEqual(run.call_args.kwargs['env'], {**original, 'OS_ACTIVITY_MODE': 'disable'})
+            run.return_value.stdout = b'{}'
+            sample('spawn', 'device', 'defaults', 'read', '-g')
+            self.assertEqual(run.call_args.kwargs['env'], {
+                **original, 'OS_ACTIVITY_MODE': 'disable', 'SIMCTL_CHILD_OS_ACTIVITY_MODE': 'disable'
+            })
+            module['enable_reduce_motion']('device')
+            self.assertNotIn('env', run.call_args.kwargs)
+            self.assertEqual(os.environ.copy(), original)
+            os.environ['OS_ACTIVITY_MODE'] = 'debug'
+            self.assertEqual(module['probe_environment']('ui')['OS_ACTIVITY_MODE'], 'debug')
+
+    def test_hosted_preference_probe_narrows_only_after_observing_device_locale(self):
+        sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
+        args = ('spawn', 'device', 'defaults', 'read', '-g')
+        other = ('spawn', 'other', 'defaults', 'read', '-g')
+        domain = b'{\n    AppleLocale = "en_US";\n}'
+        error = subprocess.CalledProcessError(1, 'simctl')
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            sample.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'run', side_effect=[
+            mock.Mock(stdout=b'{\n    AppleLocaleOther = 1;\n}'), mock.Mock(stdout=domain),
+            mock.Mock(stdout=b'en_US'), mock.Mock(stdout=b'{}'), error
+        ]) as run:
+            for request in (args, args, args, other):
+                self.assertEqual(sample(*request), '')
+            with self.assertRaises(subprocess.CalledProcessError):
+                sample(*args)
+        full = ['simctl', *args]
+        narrow = [*full, 'AppleLocale']
+        self.assertEqual([call.args[0] for call in run.call_args_list], [full, full, narrow, ['simctl', *other], narrow])
+        self.assertTrue(all(call.kwargs['check'] for call in run.call_args_list))
+
+    def test_global_probe_waits_for_eof_without_decoding_preferences(self):
+        sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
+        with mock.patch.dict(sample.__globals__, SIMCTL=('simctl',)), mock.patch.object(
+            subprocess, 'run', side_effect=[mock.Mock(stdout=bytes([255])), mock.Mock(stdout='1\n')]
+        ) as run:
+            self.assertEqual(sample('spawn', 'device', 'defaults', 'read', '-g'), '')
+            self.assertEqual(sample('spawn', 'device', 'defaults', 'read', 'com.apple.Accessibility', 'ReduceMotionEnabled'), '1')
+            self.assertEqual([call.kwargs['stdout'] for call in run.call_args_list], [subprocess.PIPE] * 2)
+            self.assertEqual([call.kwargs['text'] for call in run.call_args_list], [False, True])
+
     def test_fast_ui_cannot_authorize_write_after_preference_timeout(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         run = mock.Mock(side_effect=subprocess.TimeoutExpired('xcrun', 3))
@@ -1578,7 +1855,7 @@ run_edge_case_once edge-direct-network-drop
                 mock.patch.object(subprocess, 'run', run), ThreadPoolExecutor(max_workers=1) as worker:
             self.assertIs(ready('device', time.monotonic(), worker), False)
         run.assert_called_once_with(['xcrun', 'simctl', 'spawn', 'device', 'defaults', 'read', '-g'],
-                                    check=True, stdout=subprocess.PIPE, text=True, timeout=3)
+                                    check=True, stdout=subprocess.PIPE, text=False, timeout=3, env=mock.ANY)
 
     def test_fast_ui_waits_for_guest_preferences_before_write(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='slow-preflight')
