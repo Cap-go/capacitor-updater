@@ -80,6 +80,11 @@ def probe_environment(command):
     return env
 
 
+# Only the caller samples guest preferences. The concurrent worker probes UI.
+# Remember key availability for this bootstrap process, never a probe result.
+_devices_with_locale = set()
+
+
 def sample(*args):
     # A late response cannot count. Reap the stale client before sampling
     # again, staying in the supervisor's process group for cancellation.
@@ -88,6 +93,12 @@ def sample(*args):
     # polls for exit in steps of up to 50 ms against a 500 ms gate.
     # Only decode UI and write confirmation values.
     discard = args[-3:] == ("defaults", "read", "-g")
+    # Avoid serializing the entire global domain on every hosted guest
+    # launch. Read a single scalar only if this device reported it first.
+    hosted_read = discard and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted"
+    narrow = hosted_read and args[1] in _devices_with_locale
+    if narrow:
+        args = (*args, "AppleLocale")
     start = time.monotonic()
     try:
         result = subprocess.run(
@@ -101,6 +112,8 @@ def sample(*args):
     print(f"[bootstrap] {args[0]} probe took {elapsed:.2f}s")
     if elapsed >= MAX_LATENCY:
         return None
+    if hosted_read and not narrow and b"\n    AppleLocale = " in result.stdout:
+        _devices_with_locale.add(args[1])
     return "" if discard else result.stdout.strip()
 
 

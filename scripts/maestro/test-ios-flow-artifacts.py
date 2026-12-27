@@ -1660,6 +1660,7 @@ run_edge_case_once edge-direct-network-drop
             original = os.environ.copy()
             sample('ui', 'device', 'appearance')
             self.assertEqual(run.call_args.kwargs['env'], {**original, 'OS_ACTIVITY_MODE': 'disable'})
+            run.return_value.stdout = b'{}'
             sample('spawn', 'device', 'defaults', 'read', '-g')
             self.assertEqual(run.call_args.kwargs['env'], {
                 **original, 'OS_ACTIVITY_MODE': 'disable', 'SIMCTL_CHILD_OS_ACTIVITY_MODE': 'disable'
@@ -1669,6 +1670,27 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(os.environ.copy(), original)
             os.environ['OS_ACTIVITY_MODE'] = 'debug'
             self.assertEqual(module['probe_environment']('ui')['OS_ACTIVITY_MODE'], 'debug')
+
+    def test_hosted_preference_probe_narrows_only_after_observing_device_locale(self):
+        sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
+        args = ('spawn', 'device', 'defaults', 'read', '-g')
+        other = ('spawn', 'other', 'defaults', 'read', '-g')
+        domain = b'{\n    AppleLocale = "en_US";\n}'
+        error = subprocess.CalledProcessError(1, 'simctl')
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            sample.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'run', side_effect=[
+            mock.Mock(stdout=b'{\n    AppleLocaleOther = 1;\n}'), mock.Mock(stdout=domain),
+            mock.Mock(stdout=b'en_US'), mock.Mock(stdout=b'{}'), error
+        ]) as run:
+            for request in (args, args, args, other):
+                self.assertEqual(sample(*request), '')
+            with self.assertRaises(subprocess.CalledProcessError):
+                sample(*args)
+        full = ['simctl', *args]
+        narrow = [*full, 'AppleLocale']
+        self.assertEqual([call.args[0] for call in run.call_args_list], [full, full, narrow, ['simctl', *other], narrow])
+        self.assertTrue(all(call.kwargs['check'] for call in run.call_args_list))
 
     def test_global_probe_waits_for_eof_without_decoding_preferences(self):
         sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
