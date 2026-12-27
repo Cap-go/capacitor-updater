@@ -10089,6 +10089,204 @@ fn ios_insufficient_disk_space_suppresses_stats_and_recovers_after_retries() {
 }
 
 #[test]
+fn android_pre_request_low_disk_space_emits_stats_refunds_retries_and_recovers() {
+    let collect_stats = |server: &FakeServer| -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.url.starts_with("/stats"))
+            .flat_map(|request| {
+                let body = request.json();
+                let events = match body {
+                    Value::Array(events) => events,
+                    other => vec![other],
+                };
+                events
+                    .into_iter()
+                    .filter_map(|event| event["action"].as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    // Part 1: foreground update cycle.
+    let fg_version = "2.0.0-android-fg-disk-space";
+    let fg_t = TestEngine::new(json!({ "platform": "android", "builtinServerPath": "public" }));
+    let fg_backend = Backend::start();
+    fg_backend.offer(fg_version, web_bundle("android-fg-disk-space"));
+    let p = Plugin::launch(
+        fg_t,
+        fg_backend,
+        json!({ "autoUpdate": "atBackground", "directUpdate": false }),
+        json!({}),
+    );
+    p.resolve("notifyAppReady", json!({}));
+    p.t.engine.wait_for_cleanup_for_tests();
+    p.t.call(
+        "bundleSave",
+        json!({
+            "id": "errfg00001",
+            "bundle": {
+                "id": "errfg00001",
+                "version": fg_version,
+                "downloaded": "2024-01-01T00:00:00.000Z",
+                "checksum": "abc",
+                "status": "error",
+            }
+        }),
+    );
+    p.t.engine.set_free_space_override_for_tests(Some(100));
+
+    for attempt in 1..=5 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = p.resolve("triggerUpdateCheck", json!({}))["status"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if status == "queued" {
+                break;
+            }
+            assert_eq!(
+                status, "already_running",
+                "attempt {attempt}: unexpected status {status}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "attempt {attempt}: previous cycle did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        p.wait_for_event("downloadFailed", attempt);
+    }
+
+    let fg_bundles = p.t.call("bundleList", json!({ "raw": true }));
+    let fg_list = fg_bundles.as_array().unwrap();
+    // Note: run_update_cycle re-queries get_bundle_info_by_name (on-disk only) before delete,
+    // so the pre-seeded registry-only errfg00001 remains (causing every attempt to increment
+    // and refund the retry counter), while none of the 5 refused attempts may leave an error
+    // or downloading record behind.
+    assert_eq!(
+        fg_list.len(),
+        1,
+        "unexpected foreground bundle records left behind: {fg_bundles}"
+    );
+    assert_eq!(
+        fg_list[0]["id"], "errfg00001",
+        "unexpected foreground bundle left behind: {fg_bundles}"
+    );
+    let fg_stats = p.stats_actions();
+    assert!(
+        fg_stats
+            .iter()
+            .filter(|a| a.as_str() == "insufficient_disk_space")
+            .count()
+            >= 5,
+        "expected >=5 Android foreground insufficient_disk_space stats: {fg_stats:?}"
+    );
+    assert!(
+        fg_stats.iter().filter(|a| a.as_str() == "download_fail").count() >= 5,
+        "expected >=5 Android foreground download_fail stats: {fg_stats:?}"
+    );
+
+    p.t.engine.set_free_space_override_for_tests(None);
+    let recovery_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = p.resolve("triggerUpdateCheck", json!({}))["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if status == "queued" {
+            break;
+        }
+        assert_eq!(status, "already_running", "recovery: unexpected status {status}");
+        assert!(
+            Instant::now() < recovery_deadline,
+            "recovery: previous cycle did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    p.wait_for_event("updateAvailable", 1);
+    assert_eq!(p.t.call("bundleNext", json!({}))["version"], fg_version);
+
+    // Part 2: headless update check.
+    let hl_version = "2.0.0-android-hl-disk-space";
+    let hl_t = TestEngine::new(json!({ "platform": "android", "builtinServerPath": "public" }));
+    let hl_backend = Backend::start();
+    hl_backend.offer(hl_version, web_bundle("android-hl-disk-space"));
+    hl_t.call(
+        "bundleSave",
+        json!({
+            "id": "errhl00001",
+            "bundle": {
+                "id": "errhl00001",
+                "version": hl_version,
+                "downloaded": "2024-01-01T00:00:00.000Z",
+                "checksum": "abc",
+                "status": "error",
+            }
+        }),
+    );
+    hl_t.engine.set_free_space_override_for_tests(Some(100));
+
+    let hl_config = json!({
+        "autoUpdate": "atBackground",
+        "httpsOnly": false,
+        "updateUrl": format!("{}/updates", hl_backend.server.url),
+        "statsUrl": format!("{}/stats", hl_backend.server.url),
+    });
+    for attempt in 1..=5 {
+        let res = hl_t.call(
+            "headlessUpdateCheck",
+            json!({
+                "config": hl_config,
+                "applyCurrent": false,
+            }),
+        );
+        assert_eq!(res["status"], "failed", "attempt {attempt}: {res}");
+        assert_eq!(res["error"], "insufficient_disk_space", "attempt {attempt}: {res}");
+    }
+
+    let hl_bundles = hl_t.call("bundleList", json!({ "raw": true }));
+    assert!(
+        hl_bundles
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|bundle| bundle["status"] != "error"),
+        "unexpected headless error bundle left behind: {hl_bundles}"
+    );
+    let hl_stats_deadline = Instant::now() + Duration::from_secs(5);
+    while hl_t.engine.pending_stats_count() > 0 && Instant::now() < hl_stats_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let hl_stats = collect_stats(&hl_backend.server);
+    assert!(
+        hl_stats
+            .iter()
+            .filter(|a| a.as_str() == "insufficient_disk_space")
+            .count()
+            >= 5,
+        "expected >=5 Android headless insufficient_disk_space stats: {hl_stats:?}"
+    );
+    assert!(
+        hl_stats.iter().filter(|a| a.as_str() == "download_fail").count() >= 5,
+        "expected >=5 Android headless download_fail stats: {hl_stats:?}"
+    );
+
+    hl_t.engine.set_free_space_override_for_tests(None);
+    let ok = hl_t.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": hl_config,
+            "applyCurrent": false,
+        }),
+    );
+    assert_eq!(ok["status"], "updated", "{ok}");
+    assert_eq!(ok["version"], hl_version, "{ok}");
+}
+
+#[test]
 fn plain_reload_superseded_by_peer_does_not_arm_watchdog_for_peer() {
     use capgo_updater_core::host::{
         HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost,

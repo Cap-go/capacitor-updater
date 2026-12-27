@@ -1398,12 +1398,12 @@ impl Engine {
                         let current = self.current_bundle();
                         let mut end = CycleEnd::new(message, &latest_version, &current, true, planned);
                         end.stat_version = Some(&latest_version);
-                        if self.is_ios() && error.code == "insufficient_disk_space" {
-                            if incremented_retry {
-                                self.decrement_incomplete_download_retry_count(&latest_version);
-                            }
-                            end.send_stats = false;
-                        } else if matches!(error.code, "https_only" | "version_below_native") {
+                        if self.should_drop_record_and_refund_disk_space(&error) && incremented_retry {
+                            self.decrement_incomplete_download_retry_count(&latest_version);
+                        }
+                        if (self.is_ios() && error.code == "insufficient_disk_space")
+                            || matches!(error.code, "https_only" | "version_below_native")
+                        {
                             end.send_stats = false;
                         }
                         self.end_update_cycle(end);
@@ -2061,11 +2061,10 @@ impl Engine {
             match result {
                 Ok(bundle) => bundle,
                 Err(error) => {
-                    if self.is_ios() && error.code == "insufficient_disk_space" {
-                        if incremented_retry {
-                            self.decrement_incomplete_download_retry_count(&latest_version);
-                        }
-                    } else {
+                    if self.should_drop_record_and_refund_disk_space(&error) && incremented_retry {
+                        self.decrement_incomplete_download_retry_count(&latest_version);
+                    }
+                    if !(self.is_ios() && error.code == "insufficient_disk_space") {
                         self.send_stats("download_fail", Some(&latest_version), None, None);
                     }
                     self.flush_stats();

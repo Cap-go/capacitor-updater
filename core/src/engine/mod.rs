@@ -67,7 +67,7 @@ pub struct Engine {
     pub(crate) downloads_detached: std::sync::atomic::AtomicBool,
     /// Last `version_below_native` rejection message reported (latched per engine instance).
     pub(crate) last_version_floor_rejection: Mutex<Option<String>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) free_space_override: Mutex<Option<u64>>,
     weak: Weak<Engine>,
 }
@@ -163,17 +163,25 @@ impl Engine {
     }
 
     pub(crate) fn free_space_override_for_tests(&self) -> Option<u64> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             *self
                 .free_space_override
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             None
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_free_space_override_for_tests(&self, free_bytes: Option<u64>) {
+        *self
+            .free_space_override
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = free_bytes;
     }
 
     pub(crate) fn available_space_for(&self, path: &std::path::Path) -> Option<u64> {
@@ -205,7 +213,7 @@ impl Engine {
             plugin: plugin::Plugin::default(),
             downloads_detached: Default::default(),
             last_version_floor_rejection: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             free_space_override: Mutex::new(None),
             weak: weak.clone(),
         });

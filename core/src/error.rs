@@ -8,6 +8,7 @@ use std::fmt;
 pub struct CoreError {
     pub code: &'static str,
     pub message: String,
+    pub(crate) pre_request_refusal: bool,
 }
 
 impl CoreError {
@@ -15,7 +16,13 @@ impl CoreError {
         Self {
             code,
             message: message.into(),
+            pre_request_refusal: false,
         }
+    }
+
+    pub(crate) fn with_pre_request_refusal(mut self) -> Self {
+        self.pre_request_refusal = true;
+        self
     }
 
     pub fn invalid_input(message: impl Into<String>) -> Self {

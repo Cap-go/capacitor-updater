@@ -514,6 +514,10 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn should_drop_record_and_refund_disk_space(&self, error: &CoreError) -> bool {
+        error.code == "insufficient_disk_space" && (self.is_ios() || error.pre_request_refusal)
+    }
+
     pub(crate) fn check_disk_space(&self, needed: u64, version: &str) -> CoreResult<()> {
         let root = self.config().storage_root.clone();
         match self.available_space_for(&root) {
@@ -525,10 +529,10 @@ impl Engine {
                 if !self.is_ios() {
                     self.send_stats("insufficient_disk_space", Some(version), None, None);
                 }
-                Err(CoreError::new(
-                    "insufficient_disk_space",
-                    "Insufficient disk space for download",
-                ))
+                Err(
+                    CoreError::new("insufficient_disk_space", "Insufficient disk space for download")
+                        .with_pre_request_refusal(),
+                )
             }
             Some(_) => Ok(()),
             None => {
@@ -572,18 +576,19 @@ impl Engine {
             self.mark_integrity_blocked_version(record.version_name());
         }
         let suppress_ios_disk_space = self.is_ios() && error.code == "insufficient_disk_space";
+        let drop_record = self.should_drop_record_and_refund_disk_space(error);
         {
             let storage_coord = self.storage_coord();
             let _guard = storage_coord.lock.lock().unwrap_or_else(|poison| poison.into_inner());
             if self.get_bundle_info_quiet(Some(record.id())).is_downloading() {
-                if suppress_ios_disk_space {
+                if drop_record {
                     self.save_bundle_info_quiet(record.id(), None);
                 } else {
                     self.save_bundle_info_quiet(record.id(), Some(&record.with_status(BundleStatus::Error)));
                 }
             }
         }
-        if suppress_ios_disk_space {
+        if drop_record {
             if let Ok(dir) = self.bundle_directory(record.id()) {
                 let _ = remove_path(&dir);
             }
@@ -1388,10 +1393,9 @@ mod tests {
         )
         .unwrap();
         *ios.free_space_override.lock().unwrap() = Some(100);
-        assert_eq!(
-            ios.check_disk_space(1024, "2.0.0").unwrap_err().code,
-            "insufficient_disk_space"
-        );
+        let ios_pre_err = ios.check_disk_space(1024, "2.0.0").unwrap_err();
+        assert_eq!(ios_pre_err.code, "insufficient_disk_space");
+        assert!(ios_pre_err.pre_request_refusal);
 
         let zip_path = dir.path().join("temp_test.tmp");
         let mut writer = zip::ZipWriter::new(File::create(&zip_path).unwrap());
@@ -1412,7 +1416,9 @@ mod tests {
         };
         let cancel = Cancel::default();
         let res = ios.finish_zip_download(&request, &record, &zip_path, None, false, &cancel, 0);
-        assert_eq!(res.as_ref().unwrap_err().code, "insufficient_disk_space");
+        let extract_err = res.as_ref().unwrap_err();
+        assert_eq!(extract_err.code, "insufficient_disk_space");
+        assert!(!extract_err.pre_request_refusal);
         let _ = ios.settle_download(&request, &record, res);
         assert!(!ios.has_stored_bundle_info(record.id()));
         let ios_actions: Vec<String> = ios
@@ -1445,10 +1451,9 @@ mod tests {
         )
         .unwrap();
         *android.free_space_override.lock().unwrap() = Some(100);
-        assert_eq!(
-            android.check_disk_space(1024, "2.0.0").unwrap_err().code,
-            "insufficient_disk_space"
-        );
+        let android_pre_err = android.check_disk_space(1024, "2.0.0").unwrap_err();
+        assert_eq!(android_pre_err.code, "insufficient_disk_space");
+        assert!(android_pre_err.pre_request_refusal);
         let android_actions: Vec<String> = android
             .stats
             .queue

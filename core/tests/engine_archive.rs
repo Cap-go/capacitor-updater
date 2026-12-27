@@ -587,3 +587,68 @@ fn rejects_archives_exceeding_entry_count_limit_before_extracting() {
     );
     assert!(!out_dir.exists(), "extraction created output directory");
 }
+
+#[test]
+fn rejects_archives_exceeding_central_directory_size_limit_before_extracting() {
+    let t = TestEngine::new(json!({}));
+    let oversized_cd: u64 = 32 * 1024 * 1024 + 1;
+
+    let mut standard_eocd = vec![0u8; 64];
+    standard_eocd.extend(0x0605_4b50u32.to_le_bytes());
+    standard_eocd.extend([0u8; 4]);
+    standard_eocd.extend(1u16.to_le_bytes());
+    standard_eocd.extend(1u16.to_le_bytes());
+    standard_eocd.extend((oversized_cd as u32).to_le_bytes());
+    standard_eocd.extend(0u32.to_le_bytes());
+    standard_eocd.extend(0u16.to_le_bytes());
+
+    let build_zip64 = |eocd_entries: u16| {
+        let mut bytes = vec![0u8; 64];
+        let zip64_end = bytes.len() as u64;
+        bytes.extend(0x0606_4b50u32.to_le_bytes());
+        bytes.extend(44u64.to_le_bytes());
+        bytes.extend([45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(oversized_cd.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(0x0706_4b50u32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(zip64_end.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(0x0605_4b50u32.to_le_bytes());
+        bytes.extend([0u8; 4]);
+        bytes.extend(eocd_entries.to_le_bytes());
+        bytes.extend(eocd_entries.to_le_bytes());
+        bytes.extend(u32::MAX.to_le_bytes());
+        bytes.extend(u32::MAX.to_le_bytes());
+        bytes.extend(0u16.to_le_bytes());
+        bytes
+    };
+
+    let cases = [
+        ("standard-eocd.zip", standard_eocd),
+        ("zip64-sentinel-entries.zip", build_zip64(u16::MAX)),
+        ("zip64-single-entry.zip", build_zip64(1)),
+    ];
+    for (zip_name, bytes) in cases {
+        let zip_path = t.root().join(zip_name);
+        let out_dir = t.root().join(format!("{zip_name}-out"));
+        std::fs::write(&zip_path, bytes).unwrap();
+        let err = t
+            .engine
+            .call(
+                "extractZip",
+                &json!({
+                    "zipPath": zip_path.to_string_lossy(),
+                    "destination": out_dir.to_string_lossy(),
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("Archive central directory size") && err.message.contains("exceeds maximum allowed"),
+            "{zip_name}: unexpected error: {err}"
+        );
+        assert!(!out_dir.exists(), "{zip_name}: extraction created output directory");
+    }
+}
