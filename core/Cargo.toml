@@ -20,7 +20,7 @@ jni = ["dep:jni"]
 # Test helpers (MemoryHost, *_for_tests); enabled for this crate's own tests through the dev-dependency below.
 # MemoryHost verifies TLS chains with rustls-platform-verifier; shipped builds always ask the host
 # (Android TrustManager, iOS SecTrust), so they never link Security.framework bindings.
-test-support = ["dep:rustls-platform-verifier"]
+test-support = ["dep:rustls-platform-verifier", "dep:ureq"]
 
 [dependencies]
 aes = "0.8"
@@ -39,7 +39,7 @@ url = "2"
 idna_adapter = "=1.0.0"
 # No "tls" feature: it compiles in the webpki-roots CA table, which this client never uses;
 # TLS goes through our own rustls config (net.rs RustlsConnector) with platform verification.
-ureq = { version = "2.12", default-features = false }
+ureq = { version = "2.12", default-features = false, optional = true }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 # System zlib (-lz on iOS/Android/macOS/Linux) with LIBZ_SYS_STATIC=0 avoids vendoring C zlib or zlib-rs.
 flate2 = { version = "1", default-features = false, features = ["zlib"] }

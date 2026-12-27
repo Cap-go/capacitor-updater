@@ -7,13 +7,15 @@
 //! its rules there too: it follows redirects itself (count, HTTPS -> HTTP guard),
 //! checks the cleartext policy, caps API bodies and checks every downloaded length.
 //! Without a host transport (or with `systemHttp: false`), plain HTTP/1.1 over
-//! rustls; certificate chains are then verified by the operating system trust store
-//! through the host (Android `X509TrustManager`, iOS `SecTrust`), host names by rustls.
+//! [`crate::net_http1`] and rustls; certificate chains are then verified by the
+//! operating system trust store through the host (Android `X509TrustManager`, iOS
+//! `SecTrust`), host names by rustls.
 
+use crate::net_http1::{remaining_until, ConnPool, Http1Response, ResolvedProxy};
 use crate::sync::{LockRecover, RwLockRecover};
 use std::io::Read;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -28,16 +30,7 @@ const MAX_API_BODY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 /// Maximum total wall-clock duration allowed for any single HTTP request/transfer (10 min).
 pub(crate) const MAX_RESOURCE_TIMEOUT: Duration = Duration::from_secs(600);
-
-fn remaining_until(deadline: std::time::Instant) -> Result<Duration, NetError> {
-    match deadline.checked_duration_since(std::time::Instant::now()) {
-        Some(remaining) if !remaining.is_zero() => Ok(remaining),
-        _ => Err(NetError {
-            kind: NetErrorKind::Timeout,
-            message: "Request exceeded overall resource timeout".into(),
-        }),
-    }
-}
+const DEFAULT_DOWNLOAD_MIN_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetErrorKind {
@@ -121,21 +114,19 @@ impl StreamHead {
 }
 
 pub struct Http {
-    agent: RwLock<ureq::Agent>,
-    /// Bundle transfers: per-read timeout of at least 60 s (large files on slow links).
-    download_agent: RwLock<ureq::Agent>,
+    pool: Arc<ConnPool>,
     tls: Arc<ClientConfig>,
     user_agent: RwLock<String>,
     timeout: RwLock<Duration>,
+    download_min_timeout_ms: std::sync::atomic::AtomicU64,
     resource_timeout_ms: std::sync::atomic::AtomicU64,
     allow_https_to_http_redirect: std::sync::atomic::AtomicBool,
     https_only: std::sync::atomic::AtomicBool,
     host: Arc<dyn Host>,
     /// Cleartext decisions per host name.
     cleartext: Mutex<std::collections::HashMap<String, bool>>,
-    /// Agents for system HTTP proxies (ureq sets the proxy per agent), keyed
-    /// by (download agent, proxy). Rebuilt when the timeout changes.
-    proxied: Mutex<std::collections::HashMap<(bool, HttpProxy), ureq::Agent>>,
+    /// Tracks `(download, proxy)` entries already logged so system proxy usage is logged once.
+    logged_proxies: Mutex<std::collections::HashSet<(bool, HttpProxy)>>,
     /// Send through the host's network stack when it has one (`systemHttp`).
     system_http: std::sync::atomic::AtomicBool,
     /// Last protocol the host transport reported per host name (logged when it changes).
@@ -160,10 +151,10 @@ enum Exchange {
     /// The host transport: the body was already handed over.
     Host(StreamHead),
     /// The engine's own client: the body is still to be read.
-    Own(ureq::Response),
+    Own(Http1Response),
 }
 
-/// Response headers the way the engine's own client reports them (ureq `headers_names`):
+/// Response headers the way the engine's own client reports them:
 /// lower-case names, each with the first value of that name.
 fn normalize_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
@@ -229,46 +220,6 @@ fn classify_io(error: &std::io::Error) -> NetErrorKind {
     }
 }
 
-fn transport_error(error: ureq::Transport) -> NetError {
-    let message = error.to_string();
-    let kind = match error.kind() {
-        ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => NetErrorKind::InvalidUrl,
-        ureq::ErrorKind::Io | ureq::ErrorKind::ConnectionFailed => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("timed out") || lower.contains("timeout") {
-                NetErrorKind::Timeout
-            } else if lower.contains("certificate") || lower.contains("tls") {
-                NetErrorKind::Tls
-            } else {
-                NetErrorKind::Network
-            }
-        }
-        _ => NetErrorKind::Network,
-    };
-    NetError { kind, message }
-}
-
-/// ureq 2.12 (its last 2.x release) panics when it reads a response header line that has no
-/// `:` (`Header::value` slices past the end of the line). Such a response is refused with a
-/// network error instead of unwinding through the engine's threads. The C core skips the line
-/// (core-c/COMPARISON.md, Crash safety).
-fn contain_ureq_panic<T>(work: impl FnOnce() -> Result<T, NetError>) -> Result<T, NetError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
-        Err(NetError {
-            kind: NetErrorKind::Network,
-            message: "Invalid HTTP response header".into(),
-        })
-    })
-}
-
-fn headers_of(response: &ureq::Response) -> Vec<(String, String)> {
-    response
-        .headers_names()
-        .into_iter()
-        .filter_map(|name| response.header(&name).map(|value| (name.clone(), value.to_string())))
-        .collect()
-}
-
 impl Http {
     pub fn new(host: Arc<dyn Host>, user_agent: String, timeout: Duration) -> Self {
         let timeout = if timeout.is_zero() {
@@ -277,20 +228,18 @@ impl Http {
             timeout.min(Duration::from_millis(crate::engine::config::MAX_TIMEOUT_MS))
         };
         let tls = Arc::new(tls_config(host.clone()));
-        let agent = build_agent(tls.clone(), timeout);
-        let download_agent = build_agent(tls.clone(), timeout.max(Duration::from_secs(60)));
         Self {
-            agent: RwLock::new(agent),
-            download_agent: RwLock::new(download_agent),
+            pool: Arc::new(ConnPool::default()),
             tls,
             user_agent: RwLock::new(user_agent),
             timeout: RwLock::new(timeout),
+            download_min_timeout_ms: std::sync::atomic::AtomicU64::new(DEFAULT_DOWNLOAD_MIN_TIMEOUT_MS),
             resource_timeout_ms: std::sync::atomic::AtomicU64::new(0),
             allow_https_to_http_redirect: std::sync::atomic::AtomicBool::new(false),
             https_only: std::sync::atomic::AtomicBool::new(true),
             host,
             cleartext: Mutex::new(std::collections::HashMap::new()),
-            proxied: Mutex::new(std::collections::HashMap::new()),
+            logged_proxies: Mutex::new(std::collections::HashSet::new()),
             system_http: std::sync::atomic::AtomicBool::new(true),
             protocols: Mutex::new(std::collections::HashMap::new()),
         }
@@ -306,15 +255,32 @@ impl Http {
         self.https_only.store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Idle timeout of a host transport request: bundle transfers get at least 60 s,
-    /// like the engine's own download agent.
+    /// Idle timeout of a request: bundle transfers get at least `download_min_timeout_ms`
+    /// (default 60 s).
     fn timeout_for(&self, download: bool) -> Duration {
         let timeout = *self.timeout.read_or_recover();
         if download {
-            timeout.max(Duration::from_secs(60))
+            let floor = Duration::from_millis(
+                self.download_min_timeout_ms
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .min(crate::engine::config::MAX_TIMEOUT_MS),
+            );
+            timeout.max(floor)
         } else {
             timeout
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_download_min_timeout_for_tests(&self, timeout: Option<Duration>) {
+        let ms = match timeout {
+            None => DEFAULT_DOWNLOAD_MIN_TIMEOUT_MS,
+            Some(duration) => u64::try_from(duration.as_millis())
+                .unwrap_or(crate::engine::config::MAX_TIMEOUT_MS)
+                .clamp(1, crate::engine::config::MAX_TIMEOUT_MS),
+        };
+        self.download_min_timeout_ms
+            .store(ms, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn resource_timeout(&self) -> Duration {
@@ -466,44 +432,26 @@ impl Http {
         }
     }
 
-    /// The agent for `url`: through the system HTTP proxy the host reports
-    /// (Android `ProxySelector`, iOS system proxy settings), else direct.
-    fn agent_for(&self, download: bool, url: &str) -> ureq::Agent {
-        let direct = || {
-            if download {
-                self.download_agent.read_or_recover().clone()
-            } else {
-                self.agent.read_or_recover().clone()
+    /// Resolves the HTTP proxy for `url`: host system proxy first (logged once per
+    /// `(download, proxy)` outside locks), then standard environment proxies.
+    fn resolve_proxy(&self, download: bool, url: &str) -> Option<ResolvedProxy> {
+        if let Some(proxy) = self.host.proxy_for_url(url) {
+            let should_log = self.logged_proxies.lock_or_recover().insert((download, proxy.clone()));
+            if should_log {
+                self.host.log(
+                    crate::host::LogLevel::Debug,
+                    &format!("Using system HTTP proxy {}:{}", proxy.host, proxy.port),
+                );
             }
-        };
-        let Some(proxy) = self.host.proxy_for_url(url) else {
-            return direct();
-        };
-        let mut proxied = self.proxied.lock_or_recover();
-        if let Some(agent) = proxied.get(&(download, proxy.clone())) {
-            return agent.clone();
+            return Some(ResolvedProxy {
+                host: proxy.host,
+                port: proxy.port,
+                auth: None,
+            });
         }
-        // ureq parses the proxy `host:port` by splitting on ':', so it gets a placeholder name
-        // that `ProxyResolver` maps to the real host (IPv6 literals included).
-        let Ok(ureq_proxy) = ureq::Proxy::new(format!("http://{PROXY_PLACEHOLDER}:{}", proxy.port)) else {
-            return direct();
-        };
-        let timeout = *self.timeout.read_or_recover();
-        let timeout = if download {
-            timeout.max(Duration::from_secs(60))
-        } else {
-            timeout
-        };
-        self.host.log(
-            crate::host::LogLevel::Debug,
-            &format!("Using system HTTP proxy {}:{}", proxy.host, proxy.port),
-        );
-        let agent = agent_builder(self.tls.clone(), timeout)
-            .proxy(ureq_proxy)
-            .resolver(ProxyResolver(proxy.clone()))
-            .build();
-        proxied.insert((download, proxy), agent.clone());
-        agent
+        url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| crate::net_http1::env_proxy_for_url(&parsed))
     }
 
     /// Plain HTTP must be allowed by the app's own policy (the OS stacks enforce
@@ -560,20 +508,10 @@ impl Http {
             return;
         }
         *current = timeout;
-        *self.agent.write_or_recover() = build_agent(self.tls.clone(), timeout);
-        *self.download_agent.write_or_recover() = build_agent(self.tls.clone(), timeout.max(Duration::from_secs(60)));
-        // `agent_for` reads the timeout while holding `proxied`: release the timeout first
-        // (lock order). Clearing afterwards drops any agent built with the old timeout.
+        // Release timeout lock before clearing pool/logged_proxies (lock order).
         drop(current);
-        self.proxied.lock_or_recover().clear();
-    }
-
-    fn prepare(&self, agent: ureq::Agent, method: &str, url: &str, headers: &[(&str, &str)]) -> ureq::Request {
-        let mut request = agent.request(method, url).set("User-Agent", &self.user_agent());
-        for (name, value) in headers {
-            request = request.set(name, value);
-        }
-        request
+        self.pool.clear();
+        self.logged_proxies.lock_or_recover().clear();
     }
 
     /// Sends a request, following up to 5 redirects. A redirect from HTTPS to
@@ -590,7 +528,7 @@ impl Http {
         headers: &[(&str, &str)],
         body: Option<&[u8]>,
         body_path: Option<&std::path::Path>,
-        deadline: std::time::Instant,
+        deadline: Instant,
         on_event: &mut dyn FnMut(Stream<'_>) -> Result<(), NetError>,
     ) -> Result<Exchange, NetError> {
         crate::host::release_method_lane();
@@ -617,29 +555,27 @@ impl Http {
                 HostHop::Final(head) => return Ok(Exchange::Host(head)),
                 HostHop::Redirect(status, location) => (status, location),
                 HostHop::Unavailable => {
+                    let proxy = self.resolve_proxy(download, &current);
                     let idle = self.timeout_for(download);
-                    let (response, status, location) = contain_ureq_panic(|| {
-                        let mut request = self.prepare(self.agent_for(download, &current), &method, &current, headers);
-                        // In ureq 2.12.1, `request.timeout(d)` overwrites SO_RCVTIMEO/SO_SNDTIMEO
-                        // with `d` rather than min(idle, d). Only apply it when `remaining <= idle`
-                        // so silent-stall idle timeouts stay intact when `remaining > idle`.
-                        if remaining <= idle {
-                            request = request.timeout(remaining);
-                        }
-                        let response = Self::finish(match body {
-                            Some(body) => request.send_bytes(body),
-                            None => request.call(),
-                        })?;
-                        remaining_until(deadline)?;
-                        let status = response.status();
-                        let location = if (300..400).contains(&status) && status != 304 {
-                            response.header("Location").map(str::to_string)
-                        } else {
-                            None
-                        };
-                        Ok((response, status, location))
-                    })?;
-                    let Some(location) = location else {
+                    let user_agent = self.user_agent();
+                    let response = crate::net_http1::request(
+                        &self.pool,
+                        &self.tls,
+                        proxy.as_ref(),
+                        idle,
+                        deadline,
+                        &method,
+                        &current,
+                        &user_agent,
+                        headers,
+                        body,
+                    )?;
+                    remaining_until(deadline)?;
+                    let status = response.status;
+                    if !(300..400).contains(&status) || status == 304 {
+                        return Ok(Exchange::Own(response));
+                    }
+                    let Some(location) = response.header("Location").map(str::to_string) else {
                         return Ok(Exchange::Own(response));
                     };
                     (status, location)
@@ -689,15 +625,6 @@ impl Http {
             .store(allow, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn finish(result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, NetError> {
-        match result {
-            Ok(response) => Ok(response),
-            // Non-2xx responses are still responses; callers decide.
-            Err(ureq::Error::Status(_, response)) => Ok(response),
-            Err(ureq::Error::Transport(transport)) => Err(transport_error(transport)),
-        }
-    }
-
     /// Sends a request and buffers the (API sized) response body.
     pub fn send(
         &self,
@@ -707,7 +634,7 @@ impl Http {
         body: Option<&[u8]>,
     ) -> Result<Response, NetError> {
         // Transparent gzip, as OkHttp and URLSession did for API calls.
-        let deadline = std::time::Instant::now() + self.resource_timeout();
+        let deadline = Instant::now() + self.resource_timeout();
         let headers = with_accept_encoding(headers, "gzip");
         // Host transport: the decoded body arrives in chunks; the cap ends it (like `Read::take`).
         let mut head: Option<StreamHead> = None;
@@ -743,34 +670,31 @@ impl Http {
                 }
             }
         };
+        let status = response.status;
+        let mut headers = response.headers;
+        let gzip = is_gzip(&headers);
         let read_error = |error: std::io::Error| NetError {
             kind: classify_io(&error),
             message: error.to_string(),
         };
-        let (status, mut headers, gzip, mut buffer) = contain_ureq_panic(|| {
-            let status = response.status();
-            let headers = headers_of(&response);
-            let gzip = is_gzip(&headers);
-            let mut reader = response.into_reader();
-            let mut buffer = Vec::new();
-            let mut chunk = [0u8; 16 * 1024];
-            let max_bytes = MAX_API_BODY_BYTES as usize;
-            while buffer.len() < max_bytes {
-                remaining_until(deadline)?;
-                let limit = chunk.len().min(max_bytes - buffer.len());
-                let read = match reader.read(&mut chunk[..limit]) {
-                    Ok(read) => read,
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(read_error(error)),
-                };
-                if read == 0 {
-                    break;
-                }
-                remaining_until(deadline)?;
-                buffer.extend_from_slice(&chunk[..read]);
+        let mut reader = response.body;
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        let max_bytes = MAX_API_BODY_BYTES as usize;
+        while buffer.len() < max_bytes {
+            remaining_until(deadline)?;
+            let limit = chunk.len().min(max_bytes - buffer.len());
+            let read = match reader.read(&mut chunk[..limit]) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(read_error(error)),
+            };
+            if read == 0 {
+                break;
             }
-            Ok((status, headers, gzip, buffer))
-        })?;
+            remaining_until(deadline)?;
+            buffer.extend_from_slice(&chunk[..read]);
+        }
         if gzip {
             // The decoded size is capped too (gzip bomb).
             let mut decoded = Vec::new();
@@ -844,7 +768,7 @@ impl Http {
         handler: &mut dyn FnMut(Stream<'_>) -> Result<(), NetError>,
     ) -> Result<StreamHead, NetError> {
         // Bundle files are stored byte for byte (checksums, Range resume): no content coding.
-        let deadline = std::time::Instant::now() + self.resource_timeout();
+        let deadline = Instant::now() + self.resource_timeout();
         let headers = with_accept_encoding(headers, "identity");
         let response = {
             let mut guarded_handler = |event: Stream<'_>| -> Result<(), NetError> {
@@ -866,20 +790,16 @@ impl Http {
                 Exchange::Own(response) => response,
             }
         };
-        let (head, mut reader) = contain_ureq_panic(|| {
-            let head = StreamHead {
-                status: response.status(),
-                headers: headers_of(&response),
-                content_length: response
-                    .header("Content-Length")
-                    .and_then(|value| value.trim().parse().ok()),
-                body_in_file: false,
-                protocol: Some(OWN_PROTOCOL.into()),
-            };
-            Ok((head, response.into_reader()))
-        })?;
+        let head = StreamHead {
+            status: response.status,
+            headers: response.headers,
+            content_length: response.content_length,
+            body_in_file: false,
+            protocol: Some(OWN_PROTOCOL.into()),
+        };
         remaining_until(deadline)?;
         handler(Stream::Head(&head))?;
+        let mut reader = response.body;
         let mut buffer = vec![0u8; crate::crypto::checksum::IO_BUFFER_BYTES];
         loop {
             remaining_until(deadline)?;
@@ -943,42 +863,6 @@ pub enum Stream<'a> {
     /// Total body bytes the host transport appended to the download file so far
     /// ([`Http::download_to`], heads with `body_in_file`).
     Written(u64),
-}
-
-/// Proxy server name given to ureq; [`ProxyResolver`] resolves it to the real proxy.
-const PROXY_PLACEHOLDER: &str = "capgo-system-proxy";
-
-/// Resolves the proxy of a proxied agent (the only name such an agent resolves:
-/// the target host is sent to the proxy). Host names go through DNS, IPv4 and
-/// IPv6 literals are used as they are.
-struct ProxyResolver(HttpProxy);
-
-impl ureq::Resolver for ProxyResolver {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
-        use std::net::ToSocketAddrs;
-        if netloc.split(':').next() == Some(PROXY_PLACEHOLDER) {
-            (self.0.host.as_str(), self.0.port)
-                .to_socket_addrs()
-                .map(Iterator::collect)
-        } else {
-            netloc.to_socket_addrs().map(Iterator::collect)
-        }
-    }
-}
-
-fn build_agent(tls: Arc<ClientConfig>, timeout: Duration) -> ureq::Agent {
-    agent_builder(tls, timeout).try_proxy_from_env(true).build()
-}
-
-fn agent_builder(tls: Arc<ClientConfig>, timeout: Duration) -> ureq::AgentBuilder {
-    ureq::AgentBuilder::new()
-        .tls_connector(Arc::new(RustlsConnector(tls)))
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        .max_idle_connections(64)
-        .max_idle_connections_per_host(64)
-        .redirects(0)
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -1091,63 +975,6 @@ impl ServerCertVerifier for HostVerifier {
     }
 }
 
-/// TLS for ureq over our own rustls config (ureq's `tls` feature would also
-/// compile in the webpki-roots CA table, which this client never uses).
-struct RustlsConnector(Arc<ClientConfig>);
-
-struct RustlsStream(rustls::StreamOwned<rustls::ClientConnection, Box<dyn ureq::ReadWrite>>);
-
-impl std::fmt::Debug for RustlsStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RustlsStream")
-    }
-}
-
-impl std::io::Read for RustlsStream {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl std::io::Write for RustlsStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-
-impl ureq::ReadWrite for RustlsStream {
-    fn socket(&self) -> Option<&std::net::TcpStream> {
-        self.0.get_ref().socket()
-    }
-}
-
-impl ureq::TlsConnector for RustlsConnector {
-    fn connect(
-        &self,
-        dns_name: &str,
-        mut io: Box<dyn ureq::ReadWrite>,
-    ) -> Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
-        let host = dns_name.trim_start_matches('[').trim_end_matches(']');
-        let name = ServerName::try_from(host.to_string()).map_err(|_| {
-            ureq::Error::from(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid TLS server name {host}"),
-            ))
-        })?;
-        let mut connection = rustls::ClientConnection::new(self.0.clone(), name)
-            .map_err(|error| ureq::Error::from(std::io::Error::other(error)))?;
-        // Handshake now, so certificate errors surface as connection errors.
-        while connection.is_handshaking() {
-            connection.complete_io(&mut io).map_err(ureq::Error::from)?;
-        }
-        Ok(Box::new(RustlsStream(rustls::StreamOwned::new(connection, io))))
-    }
-}
-
 /// Verifies a chain with the OS trust store of the machine running the tests
 /// (what [`crate::host::MemoryHost`] answers); shipped hosts use their own.
 #[cfg(feature = "test-support")]
@@ -1174,6 +1001,9 @@ pub fn platform_verify_for_tests(chain: &[&[u8]], server_name: &str) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Reports one HTTP proxy for every URL.
     struct Proxied;
@@ -1190,50 +1020,6 @@ mod tests {
         fn emit(&self, _event: &str, _payload: &Value) {}
         fn hook(&self, _name: &str, _payload: &Value) -> Option<Value> {
             Some(serde_json::json!({ "type": "http", "host": "127.0.0.1", "port": 3128 }))
-        }
-    }
-
-    /// A server can send thousands of certificates before any trust decision: the host
-    /// (JNI on Android 7: 512 local references at most) never sees more than the cap.
-    #[test]
-    fn huge_certificate_chains_are_refused_before_the_host() {
-        let host = Arc::new(crate::host::MemoryHost::default());
-        let verifier = HostVerifier {
-            host: host.clone(),
-            provider: provider(),
-        };
-        let end_entity = CertificateDer::from(vec![1u8]);
-        let intermediates = vec![CertificateDer::from(vec![2u8]); 3000];
-        let server_name = ServerName::try_from("example.com").unwrap();
-        let verdict = verifier.verify_server_cert(&end_entity, &intermediates, &server_name, &[], UnixTime::now());
-        assert!(verdict.is_err());
-        assert!(host.certificate_requests.lock_or_recover().is_empty());
-    }
-
-    /// `agent_for` reads the timeout under the `proxied` lock, `set_timeout` clears `proxied`:
-    /// they must not take the two locks in opposite orders.
-    #[test]
-    fn proxy_agents_and_timeout_updates_do_not_deadlock() {
-        let http = Arc::new(Http::new(Arc::new(Proxied), "test".into(), Duration::from_secs(5)));
-        let (done, finished) = std::sync::mpsc::channel();
-        for worker in 0..2 {
-            let http = http.clone();
-            let done = done.clone();
-            std::thread::spawn(move || {
-                for round in 0..20_000u64 {
-                    if worker == 0 {
-                        http.set_timeout(Duration::from_secs(1 + round % 2));
-                    } else {
-                        let _ = http.agent_for(round % 2 == 0, "http://updates.invalid/");
-                    }
-                }
-                let _ = done.send(());
-            });
-        }
-        for _ in 0..2 {
-            finished
-                .recv_timeout(Duration::from_secs(30))
-                .expect("set_timeout and agent_for deadlocked");
         }
     }
 
@@ -1257,12 +1043,8 @@ mod tests {
         }
     }
 
-    fn loopback_http(idle: Option<Duration>, resource: Duration) -> Http {
-        let http = Http::new(
-            Arc::new(AllowHttpHost),
-            "test".into(),
-            idle.unwrap_or(Duration::from_secs(20)),
-        );
+    fn loopback_http(idle: Duration, resource: Duration) -> Http {
+        let http = Http::new(Arc::new(AllowHttpHost), "test".into(), idle);
         http.set_https_only(false);
         http.set_system_http(false);
         http.set_resource_timeout_for_tests(Some(resource));
@@ -1270,16 +1052,13 @@ mod tests {
     }
 
     fn start_loopback_server(
-        handler: impl Fn(std::net::TcpStream, &str, &Arc<std::sync::atomic::AtomicBool>) + Send + 'static,
+        handler: impl Fn(TcpStream, &str, &Arc<AtomicBool>) + Send + 'static,
     ) -> (
         String,
-        Arc<std::sync::atomic::AtomicBool>,
+        Arc<AtomicBool>,
         std::net::SocketAddr,
         std::thread::JoinHandle<()>,
     ) {
-        use std::net::TcpListener;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1311,21 +1090,128 @@ mod tests {
         (format!("http://{addr}"), stop, addr, handle)
     }
 
-    fn stop_loopback_server(
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        addr: std::net::SocketAddr,
-        handle: std::thread::JoinHandle<()>,
-    ) {
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::net::TcpStream::connect(addr);
+    fn stop_loopback_server(stop: Arc<AtomicBool>, addr: std::net::SocketAddr, handle: std::thread::JoinHandle<()>) {
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
         let _ = handle.join();
     }
 
+    /// A server can send thousands of certificates before any trust decision: the host
+    /// (JNI on Android 7: 512 local references at most) never sees more than the cap.
     #[test]
-    fn trickle_download_stops_at_overall_resource_timeout() {
-        use std::io::Write;
-        use std::sync::atomic::Ordering;
+    fn huge_certificate_chains_are_refused_before_the_host() {
+        let host = Arc::new(crate::host::MemoryHost::default());
+        let verifier = HostVerifier {
+            host: host.clone(),
+            provider: provider(),
+        };
+        let end_entity = CertificateDer::from(vec![1u8]);
+        let intermediates = vec![CertificateDer::from(vec![2u8]); 3000];
+        let server_name = ServerName::try_from("example.com").unwrap();
+        let verdict = verifier.verify_server_cert(&end_entity, &intermediates, &server_name, &[], UnixTime::now());
+        assert!(verdict.is_err());
+        assert!(host.certificate_requests.lock_or_recover().is_empty());
+    }
 
+    /// `set_timeout` clears `pool` and `logged_proxies` after dropping the timeout write guard;
+    /// concurrent route/pool ops must never deadlock.
+    #[test]
+    fn timeout_updates_and_route_pool_ops_do_not_deadlock() {
+        let http = Arc::new(Http::new(Arc::new(Proxied), "test".into(), Duration::from_secs(5)));
+        let (done, finished) = std::sync::mpsc::channel();
+        for worker in 0..2 {
+            let http = http.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for round in 0..20_000u64 {
+                    if worker == 0 {
+                        http.set_timeout(Duration::from_secs(1 + round % 2));
+                    } else {
+                        let _ = http.resolve_proxy(round % 2 == 0, "http://updates.invalid/");
+                        let _ = http.timeout_for(round % 2 == 0);
+                    }
+                }
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..2 {
+            finished
+                .recv_timeout(Duration::from_secs(30))
+                .expect("set_timeout and resolve_proxy deadlocked");
+        }
+    }
+
+    #[test]
+    fn reused_pooled_keep_alive_going_silent_hits_idle_timeout() {
+        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok");
+            let _ = stream.flush();
+            // Wait for the second request on the same pooled connection, then go silent.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            if stream.read(&mut buf).unwrap_or(0) > 0 {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let http = loopback_http(Duration::from_millis(150), Duration::from_millis(1000));
+        let first = http.get(&format!("{base_url}/one")).unwrap();
+        assert_eq!(first.text(), "ok");
+        let started = Instant::now();
+        let err = http.get(&format!("{base_url}/two")).unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_millis(700), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn slow_one_byte_response_headers_stop_at_overall_resource_timeout() {
+        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
+            let prefix = b"HTTP/1.1 200 OK\r\nX-Slow: ";
+            let _ = stream.write_all(prefix);
+            let _ = stream.flush();
+            while !stop.load(Ordering::SeqCst) {
+                if stream.write_all(b"a").is_err() || stream.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let http = loopback_http(Duration::from_millis(200), Duration::from_millis(500));
+        let started = Instant::now();
+        let err = http.get(&format!("{base_url}/slow-headers")).unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn slow_one_byte_chunk_size_line_stops_at_overall_resource_timeout() {
+        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;ext=");
+            let _ = stream.flush();
+            while !stop.load(Ordering::SeqCst) {
+                if stream.write_all(b"z").is_err() || stream.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let http = loopback_http(Duration::from_millis(200), Duration::from_millis(500));
+        let started = Instant::now();
+        let err = http.get(&format!("{base_url}/slow-chunk")).unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn slow_download_with_idle_below_overall_stops_at_overall_resource_timeout() {
         let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n");
             let chunk = [b'a'; 1024];
@@ -1333,28 +1219,76 @@ mod tests {
                 if stream.write_all(&chunk).is_err() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(40));
             }
         });
-        let http = loopback_http(None, Duration::from_millis(250));
-        let started = std::time::Instant::now();
+        let http = loopback_http(Duration::from_millis(150), Duration::from_millis(450));
+        http.set_download_min_timeout_for_tests(Some(Duration::from_millis(150)));
+        let started = Instant::now();
         let err = http
             .download(&format!("{base_url}/b.zip"), &[], &mut |_| Ok(()))
             .unwrap_err();
         let elapsed = started.elapsed();
         stop_loopback_server(stop, addr, handle);
         assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
     }
 
     #[test]
-    fn trickle_send_with_idle_below_overall_stops_at_overall_resource_timeout() {
-        use std::io::Write;
-        use std::sync::atomic::Ordering;
+    fn multi_hop_redirect_chain_below_idle_stops_at_overall_resource_timeout() {
+        let hop3_hits = Arc::new(AtomicUsize::new(0));
+        let hop3_hits_thread = hop3_hits.clone();
+        let (base_url, stop, addr, handle) = start_loopback_server(move |mut stream, path, _stop| {
+            if path == "/hop1" {
+                std::thread::sleep(Duration::from_millis(180));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if path == "/hop2" {
+                std::thread::sleep(Duration::from_millis(180));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /hop3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else if path == "/hop3" {
+                std::thread::sleep(Duration::from_millis(180));
+                hop3_hits_thread.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        let http = loopback_http(Duration::from_millis(300), Duration::from_millis(450));
+        let started = Instant::now();
+        let err = http.get(&format!("{base_url}/hop1")).unwrap_err();
+        let elapsed = started.elapsed();
+        let hop3_completed_before_timeout = hop3_hits.load(Ordering::SeqCst);
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
+        assert_eq!(hop3_completed_before_timeout, 0);
+    }
 
+    #[test]
+    fn overall_resource_timeout_preserves_shorter_idle_timeout() {
+        let (base_url, stop, addr, handle) = start_loopback_server(|stream, _path, stop| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(stream);
+        });
+        let http = loopback_http(Duration::from_millis(150), Duration::from_secs(5));
+        let started = Instant::now();
+        let err = http.get(&format!("{base_url}/silent")).unwrap_err();
+        let elapsed = started.elapsed();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
+        assert!(elapsed < Duration::from_millis(1000), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn trickle_api_send_stops_at_overall_resource_timeout() {
         let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n");
-            let chunk = [b'b'; 256];
+            let chunk = [b'c'; 256];
             while !stop.load(Ordering::SeqCst) {
                 if stream.write_all(&chunk).is_err() {
                     break;
@@ -1362,84 +1296,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(40));
             }
         });
-        let http = loopback_http(Some(Duration::from_millis(150)), Duration::from_millis(400));
-        let started = std::time::Instant::now();
+        let http = loopback_http(Duration::from_millis(150), Duration::from_millis(450));
+        let started = Instant::now();
         let err = http.get(&format!("{base_url}/api")).unwrap_err();
         let elapsed = started.elapsed();
         stop_loopback_server(stop, addr, handle);
         assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
-    }
-
-    #[test]
-    fn trickle_api_send_stops_at_overall_resource_timeout() {
-        use std::io::Write;
-        use std::sync::atomic::Ordering;
-
-        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, stop| {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n");
-            let chunk = [b'c'; 1024];
-            while !stop.load(Ordering::SeqCst) {
-                if stream.write_all(&chunk).is_err() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        });
-        let http = loopback_http(None, Duration::from_millis(250));
-        let started = std::time::Instant::now();
-        let err = http.get(&format!("{base_url}/api")).unwrap_err();
-        let elapsed = started.elapsed();
-        stop_loopback_server(stop, addr, handle);
-        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
-    }
-
-    #[test]
-    fn overall_resource_timeout_preserves_shorter_idle_timeout() {
-        use std::sync::atomic::Ordering;
-
-        let (base_url, stop, addr, handle) = start_loopback_server(|stream, _path, stop| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            drop(stream);
-        });
-        let http = loopback_http(Some(Duration::from_millis(150)), Duration::from_secs(5));
-        let started = std::time::Instant::now();
-        let err = http.get(&format!("{base_url}/silent")).unwrap_err();
-        let elapsed = started.elapsed();
-        stop_loopback_server(stop, addr, handle);
-        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
         assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
-    }
-
-    #[test]
-    fn redirect_chain_stops_at_overall_resource_timeout_before_next_hop() {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let hop2_hits = Arc::new(AtomicUsize::new(0));
-        let hop2_hits_thread = hop2_hits.clone();
-        let (base_url, stop, addr, handle) = start_loopback_server(move |mut stream, path, _stop| {
-            if path == "/hop1" {
-                std::thread::sleep(Duration::from_millis(350));
-                let _ = stream.write_all(
-                    b"HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            } else if path == "/hop2" {
-                hop2_hits_thread.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-            }
-        });
-        let http = loopback_http(Some(Duration::from_secs(5)), Duration::from_millis(200));
-        let started = std::time::Instant::now();
-        let err = http.get(&format!("{base_url}/hop1")).unwrap_err();
-        let elapsed = started.elapsed();
-        stop_loopback_server(stop, addr, handle);
-        assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
-        assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
-        assert_eq!(hop2_hits.load(Ordering::SeqCst), 0);
     }
 }

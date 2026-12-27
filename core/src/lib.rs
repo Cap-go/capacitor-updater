@@ -25,6 +25,7 @@ pub mod http;
 #[cfg(feature = "jni")]
 pub mod jni;
 pub mod net;
+mod net_http1;
 pub mod paths;
 pub mod policy;
 mod sync;
