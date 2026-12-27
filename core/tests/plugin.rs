@@ -2770,3 +2770,386 @@ fn apply_bundle_carries_the_ready_generation_script() {
     assert!(script.starts_with(&format!("(function(){{window.__CAPGO_READY_GEN={generation};")));
     assert!(script.contains("next.loadGeneration=window.__CAPGO_READY_GEN"));
 }
+
+#[test]
+fn background_cold_launch_defers_rollback_and_session_foreground_until_real_foreground() {
+    let t = Plugin::engine();
+    t.install_bundle("pending001", "2.0.0", "pending");
+    t.call("bundleSet", json!({ "id": "pending001" }));
+    let p = Plugin::launch(
+        t,
+        Backend::start(),
+        json!({ "autoUpdate": false, "appReadyTimeout": 1000 }),
+        json!({ "inBackground": true, "trackUncleanExits": true }),
+    );
+    assert_eq!(
+        p.t.kv("CapacitorUpdater.appSessionForeground").as_deref(),
+        Some("false")
+    );
+
+    // A second launch after a background-only launch must not report unclean_foreground_exit.
+    let second = capgo_updater_core::engine::Engine::new(
+        p.t.host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-bg-check",
+            "builtinServerPath": "",
+            "bundleRoot": p.t.root().join("versions").to_string_lossy(),
+            "storageRoot": p.t.root().to_string_lossy(),
+            "cacheDir": p.t.root().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    second
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "statsUrl": format!("{}/stats", p.backend.server.url),
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": p.t.root().join("nobackup").to_string_lossy(),
+                    "inBackground": true,
+                    "trackUncleanExits": true,
+                },
+            }),
+        )
+        .unwrap();
+    second.wait_for_cleanup_for_tests();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        second.flush_stats();
+        if second.pending_stats_count() == 0 || Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !p.stats_actions().iter().any(|action| action == "app_crash"),
+        "background-only launch must not report app_crash"
+    );
+
+    // Reloading while still in background arms a deferred readiness check that must not roll back.
+    p.resolve("reload", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !p
+        .t
+        .host
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, msg)| msg.contains("App is in background, notifyAppReady check deferred"))
+    {
+        assert!(Instant::now() < deadline, "deferred background check log missing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(p.current()["id"], "pending001");
+
+    // The first real appForeground must not be deduplicated; it marks session foreground and rolls back.
+    let fg_reply = p.t.call("appForeground", json!({}));
+    assert!(
+        fg_reply.get("duplicate").is_none(),
+        "first real appForeground was deduplicated: {fg_reply}"
+    );
+    assert_eq!(p.t.kv("CapacitorUpdater.appSessionForeground").as_deref(), Some("true"));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while p.current()["id"] != "builtin" {
+        assert!(
+            Instant::now() < deadline,
+            "pending bundle did not roll back after real foreground"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn foreground_return_aborts_pending_background_install() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BgPauseHost {
+        inner: MemoryHost,
+        begin_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        end_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        apply_calls: AtomicUsize,
+    }
+
+    impl Host for BgPauseHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" {
+                self.apply_calls.fetch_add(1, Ordering::SeqCst);
+                return Some(json!({ "ok": true }));
+            }
+            if name == "backgroundTask" && payload["name"] == "CapgoInstallNext" {
+                if payload["action"] == "begin" {
+                    if let Some(tx) = self.begin_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                } else if payload["action"] == "end" {
+                    if let Some(tx) = self.end_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (begin_tx, begin_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (end_tx, end_rx) = std::sync::mpsc::channel();
+    let host = Arc::new(BgPauseHost {
+        inner: MemoryHost::default(),
+        begin_tx: Mutex::new(Some(begin_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        end_tx: Mutex::new(Some(end_tx)),
+        apply_calls: AtomicUsize::new(0),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-bg-abort",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": { "autoUpdate": false, "httpsOnly": false, "statsUrl": "" },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    let bdir = dir.path().join("versions").join("queued0001");
+    std::fs::create_dir_all(&bdir).unwrap();
+    std::fs::write(bdir.join("index.html"), b"<html>queued</html>").unwrap();
+    engine
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "queued0001",
+                "bundle": {
+                    "id": "queued0001",
+                    "version": "1.5.0",
+                    "downloaded": "2026-01-01T00:00:00.000Z",
+                    "checksum": "",
+                    "status": "pending",
+                }
+            }),
+        )
+        .unwrap();
+    engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "next", "args": { "id": "queued0001" } }),
+        )
+        .unwrap();
+    engine
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+
+    engine.call("appBackground", &json!({})).unwrap();
+    begin_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Returning to foreground clears in_background synchronously before background_work installs.
+    engine.call("appForeground", &json!({})).unwrap();
+    let _ = release_tx.send(());
+    end_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.inner.events_named("appReady").is_empty() {
+        assert!(Instant::now() < deadline, "appForeground did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.call("bundleCurrent", &json!({})).unwrap()["id"], "builtin");
+    assert_eq!(engine.call("bundleNext", &json!({})).unwrap()["id"], "queued0001");
+}
+
+#[test]
+fn detach_unblocks_waiting_in_process_download_and_skips_install() {
+    use capgo_updater_core::host::MemoryHost;
+
+    let bundle = web_bundle("detach-wait");
+    let checksum = sha256(&bundle);
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let served = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "9.2.0",
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            (200, vec![], served.clone())
+        }
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let shared_host = Arc::new(MemoryHost::default());
+    shared_host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    shared_host.reply_to_hook("canApplyHeadless", json!({ "allowed": false }));
+    let storage_dir = tempfile::tempdir().unwrap();
+    let root = storage_dir.path();
+    let make_engine = || {
+        capgo_updater_core::engine::Engine::new(
+            shared_host.clone(),
+            &json!({
+                "platform": "android",
+                "appId": "app.capgo.test",
+                "pluginVersion": "9.1.9",
+                "versionBuild": "1.0.0",
+                "versionCode": "20",
+                "versionOs": "15",
+                "deviceId": "device-detach",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+            }),
+        )
+        .unwrap()
+    };
+
+    let headless = make_engine();
+    let headless_handle = {
+        let engine = headless.clone();
+        let update_url = format!("{}/updates", server.url);
+        std::thread::spawn(move || {
+            engine.call(
+                "headlessUpdateCheck",
+                &json!({
+                    "config": {
+                        "autoUpdate": "atBackground",
+                        "httpsOnly": false,
+                        "updateUrl": update_url,
+                        "statsUrl": "",
+                    },
+                    "native": { "versionName": "1.0.0", "versionCode": "20" },
+                    "applyCurrent": true,
+                }),
+            )
+        })
+    };
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let foreground = make_engine();
+    foreground
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": "always",
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", server.url),
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "20",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    foreground.wait_for_cleanup_for_tests();
+    foreground
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+    foreground.call("appForeground", &json!({})).unwrap();
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !shared_host
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, msg)| msg.contains("already running in-process, waiting for it"))
+    {
+        assert!(Instant::now() < wait_deadline, "foreground did not start waiting");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let detach_start = Instant::now();
+    foreground.call("detachScheduledDownloads", &json!({})).unwrap();
+    let detach_deadline = Instant::now() + Duration::from_secs(2);
+    while !shared_host.hooks.lock().unwrap().iter().any(|(name, payload)| {
+        name == "backgroundTask" && payload["name"] == "Finish Download Tasks" && payload["action"] == "end"
+    }) {
+        assert!(
+            Instant::now() < detach_deadline,
+            "detached engine did not abort waiting cycle promptly"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(detach_start.elapsed() < Duration::from_secs(2));
+
+    let _ = release_tx.send(());
+    let headless_result = headless_handle.join().unwrap().unwrap();
+    assert_eq!(headless_result["status"], "updated", "{headless_result}");
+    assert_eq!(headless_result["applied"], false, "{headless_result}");
+
+    assert!(shared_host.hooks_named("applyBundle").is_empty());
+    assert!(shared_host.events_named("appReady").is_empty());
+    assert_eq!(foreground.call("bundleCurrent", &json!({})).unwrap()["id"], "builtin");
+}

@@ -598,6 +598,7 @@ impl Engine {
     pub fn detach_scheduled_downloads(&self) {
         self.downloads_detached.store(true, Ordering::SeqCst);
         registry().changed.notify_all();
+        self.notify_in_process_downloads_changed();
     }
 }
 

@@ -408,7 +408,7 @@ impl Engine {
 
     /// Session markers (iOS): a session that was in the foreground and never
     /// reached background/terminate ended in a crash.
-    pub(crate) fn report_previous_unclean_exit_and_start_session(&self) {
+    pub(crate) fn report_previous_unclean_exit_and_start_session(&self, in_foreground: bool) {
         let previous = self.kv_text(APP_SESSION_ID).filter(|id| !id.is_empty());
         let last_reported = self.kv_text(LAST_REPORTED_UNCLEAN_SESSION);
         let was_foreground = self.kv_flag(APP_SESSION_FOREGROUND).unwrap_or(false);
@@ -426,7 +426,7 @@ impl Engine {
         }
         let session = format!("{}-{}", super::super::store::random_id(), super::now_ms());
         self.kv_write(APP_SESSION_ID, Some(&session));
-        self.kv_write_flag(APP_SESSION_FOREGROUND, true);
+        self.kv_write_flag(APP_SESSION_FOREGROUND, in_foreground);
         self.kv_write(APP_SESSION_STARTED_AT, Some(&super::now_ms().to_string()));
     }
 

@@ -379,14 +379,19 @@ impl Engine {
         self.restore_reset_state(&restored);
     }
 
-    /// Stages `bundle`, reloads, finalizes (or restores everything on failure).
-    pub(crate) fn apply_downloaded_bundle(&self, bundle: &BundleInfo) -> bool {
-        let previous_state = self.capture_reset_state();
-        let previous_name = self.current_bundle().version_name().to_string();
-        let reload_queue_gen = self
+    fn capture_reset_state_with_next_generation(&self) -> (crate::engine::store::ResetState, u64) {
+        let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+        let generation = self
             .plugin
             .next_bundle_generation
             .load(std::sync::atomic::Ordering::SeqCst);
+        (self.capture_reset_state(), generation)
+    }
+
+    /// Stages `bundle`, reloads, finalizes (or restores everything on failure).
+    pub(crate) fn apply_downloaded_bundle(&self, bundle: &BundleInfo) -> bool {
+        let (previous_state, reload_queue_gen) = self.capture_reset_state_with_next_generation();
+        let previous_name = self.current_bundle().version_name().to_string();
         if !self.stage_pending_reload(bundle) {
             self.restore_reset_state_preserving_app_next(&previous_state, reload_queue_gen);
             self.host.error(format!(
@@ -449,12 +454,8 @@ impl Engine {
                 self.require_version_not_below_builtin(next.version_name())
                     .map_err(|error| super::Rejection::with_code(error.message, "VERSION_BELOW_NATIVE"))?;
             }
-            let previous_state = self.capture_reset_state();
+            let (previous_state, reload_queue_gen) = self.capture_reset_state_with_next_generation();
             let previous_name = current.version_name().to_string();
-            let reload_queue_gen = self
-                .plugin
-                .next_bundle_generation
-                .load(std::sync::atomic::Ordering::SeqCst);
             self.host.info(format!(
                 "Applying pending bundle before reload: {}",
                 next.version_name()

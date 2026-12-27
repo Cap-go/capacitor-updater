@@ -71,6 +71,7 @@ impl Engine {
         for warning in warnings {
             self.host.error(warning);
         }
+        let launched_in_background = native.get("inBackground").and_then(Value::as_bool).unwrap_or(false);
         let object = config_json.as_object().cloned().unwrap_or_default();
         {
             let mut state = self.plugin_state();
@@ -79,6 +80,8 @@ impl Engine {
             state.shake_channel_selector_enabled = config.allow_shake_channel_selector;
             state.shake_menu_gesture = config.shake_menu_gesture.clone();
             state.launch_started_at_ms = super::now_ms();
+            state.in_background = launched_in_background;
+            state.foreground_handled = false;
             state.loaded = true;
         }
         self.mark_cleanup(false);
@@ -208,7 +211,7 @@ impl Engine {
         }
         self.report_previous_render_process_gone();
         if config.track_unclean_exits {
-            self.report_previous_unclean_exit_and_start_session();
+            self.report_previous_unclean_exit_and_start_session(!launched_in_background);
         }
         if !config.reset_when_update {
             self.persist_native_build_version();
@@ -408,6 +411,11 @@ impl Engine {
     }
 
     fn install_next_locked(&self) -> bool {
+        if !self.plugin_state().in_background {
+            self.host
+                .info("App returned to foreground, skipping background install");
+            return false;
+        }
         if self.block_for_preview() {
             return false;
         }
@@ -423,6 +431,11 @@ impl Engine {
             return false;
         }
         self.host.debug(format!("Next bundle is: {}", next.version_name()));
+        if !self.plugin_state().in_background {
+            self.host
+                .info("App returned to foreground, skipping background install");
+            return false;
+        }
         if self.set_bundle(next.id()) && self.reload_app() {
             self.host.info(format!("Updated to bundle: {}", next.version_name()));
             self.emit_set_event(&next);
@@ -979,6 +992,12 @@ impl Engine {
                 "Download of {latest_version} is already running in-process, waiting for it"
             ));
             self.wait_for_in_process_version_download(&latest_version, super::DOWNLOAD_STUCK_TIMEOUT);
+            if self.downloads_detached.load(std::sync::atomic::Ordering::SeqCst) {
+                self.host
+                    .info("Engine detached while waiting for active download, aborting update cycle");
+                self.clear_update_cycle();
+                return;
+            }
             if self.block_for_preview() {
                 self.clear_update_cycle();
                 return;
