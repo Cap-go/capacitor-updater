@@ -52,6 +52,11 @@ bool cg_testing_engine(struct cg_engine *engine, const char *name, const cj *inp
         /* The launch sweep of download leftovers (normally run by the plugin load flow). */
         cg_download_cleanup_download_temp_files(engine);
         *result = cj_obj();
+    } else if (strcmp(name, "delayDropBeforeStatsShutdown") == 0) {
+        int64_t ms = 0;
+        (void)cj_as_i64(cj_get(input, "ms"), &ms);
+        atomic_store(&engine->test_drop_delay_ms, ms > 0 ? ms : 0);
+        *result = cj_obj();
     } else {
         return false;
     }

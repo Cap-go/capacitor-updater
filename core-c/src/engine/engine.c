@@ -117,6 +117,9 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     cg_mutex_init(&engine->retry_lock);
     cg_plugin_init(&engine->plugin);
     atomic_init(&engine->downloads_detached, false);
+#ifdef CAPGO_TEST_SUPPORT
+    atomic_init(&engine->test_drop_delay_ms, 0);
+#endif
 #ifdef __ANDROID__
     if (!atomic_exchange(&descriptors_reserved, true)) cg_spawn("fdtable", reserve_descriptors, NULL);
 #endif
@@ -125,6 +128,10 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
 
 /* Rust `impl Drop for Engine` followed by the drop of every field. */
 static void engine_drop(cg_engine *engine) {
+#ifdef CAPGO_TEST_SUPPORT
+    int64_t drop_delay_ms = atomic_load(&engine->test_drop_delay_ms);
+    if (drop_delay_ms > 0) cg_sleep_ms(drop_delay_ms);
+#endif
     cg_stats_shutdown_stats(engine);
     cg_plugin_destroy(&engine->plugin);
     cg_mutex_destroy(&engine->retry_lock);

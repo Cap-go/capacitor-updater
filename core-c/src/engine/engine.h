@@ -75,6 +75,10 @@ struct cg_engine {
     cg_plugin plugin;
     /* Set when the host releases the engine: callers waiting for a scheduled download return. */
     atomic_bool downloads_detached;
+#ifdef CAPGO_TEST_SUPPORT
+    /* Optional delay (ms) in engine_drop before cg_stats_shutdown_stats for teardown-race tests. */
+    atomic_int_least64_t test_drop_delay_ms;
+#endif
 };
 
 /* ---- references (Rust Arc / Weak) */

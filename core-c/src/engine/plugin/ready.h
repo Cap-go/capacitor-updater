@@ -31,6 +31,8 @@ void cg_ready_send_ready_to_js(cg_engine *engine, const cg_bundle_info *current,
 /* Duration in ms. */
 int64_t cg_ready_app_ready_check_timeout(cg_engine *engine);
 void cg_ready_check_app_ready(cg_engine *engine, int64_t wait_ms);
+void cg_ready_check_app_ready_for_tokens(cg_engine *engine, int64_t wait_ms, bool has_expected,
+                                         uint64_t expected_active_gen, uint64_t expected_storage_rev);
 void cg_ready_invalidate_app_ready_check(cg_engine *engine);
 void cg_ready_check_revert(cg_engine *engine);
 void cg_ready_disarm_ready_guard(cg_engine *engine, int64_t generation);
@@ -41,6 +43,7 @@ typedef enum {
     CG_RELOAD_OK = 0,
     CG_RELOAD_HOST_REJECTED,
     CG_RELOAD_APP_READY_NOT_RECEIVED,
+    CG_RELOAD_SUPERSEDED,
 } cg_reload_outcome;
 
 /* Result of direct update installation (Rust DirectApplyOutcome). */
@@ -48,12 +51,17 @@ typedef enum {
     CG_DIRECT_APPLY_OK = 0,
     CG_DIRECT_APPLY_HOST_REJECTED,
     CG_DIRECT_APPLY_WATCHDOG,
+    CG_DIRECT_APPLY_SUPERSEDED,
 } cg_direct_apply_outcome;
 
 bool cg_ready_apply_current_bundle(cg_engine *engine);
 void cg_ready_restore_live_bundle(cg_engine *engine);
+cg_reload_outcome cg_ready_reload_app_outcome_for(cg_engine *engine, bool has_expected, uint64_t expected_active_gen,
+                                                  uint64_t expected_storage_rev);
 cg_reload_outcome cg_ready_reload_app_outcome(cg_engine *engine);
 bool cg_ready_reload_app(cg_engine *engine);
+cg_reload_outcome cg_ready_reload_without_waiting_for(cg_engine *engine, bool has_expected,
+                                                      uint64_t expected_active_gen, uint64_t expected_storage_rev);
 bool cg_ready_reload_without_waiting(cg_engine *engine);
 cg_direct_apply_outcome cg_ready_apply_downloaded_bundle(cg_engine *engine, const cg_bundle_info *bundle);
 void cg_ready_clear_next_if_unchanged(cg_engine *engine, uint64_t expected_gen, const char *installed_id,

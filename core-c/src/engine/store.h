@@ -162,6 +162,18 @@ void cg_store_drain_pending_deletes(cg_engine *engine);
 /* ---- set / reset */
 typedef struct {
     cg_reset_state previous_state;
+    char *previous_name;
+    uint64_t queue_generation;
+    uint64_t active_gen;
+    uint64_t storage_rev;
+    bool had_previous_status;
+    cg_bundle_status previous_status;
+} cg_staged_transition;
+
+void cg_staged_transition_clear(cg_staged_transition *staged);
+
+typedef struct {
+    cg_reset_state previous_state;
     uint64_t next_generation;
     uint64_t active_generation;
     uint64_t storage_activation_rev;
@@ -181,7 +193,11 @@ bool cg_store_can_set(cg_engine *engine, const cg_bundle_info *bundle);
 bool cg_store_stage_pending_reload(cg_engine *engine, const cg_bundle_info *bundle);
 bool cg_store_stage_pending_reload_with_generation(cg_engine *engine, const cg_bundle_info *bundle, uint64_t *gen_out,
                                                    uint64_t *storage_rev_out);
+bool cg_store_stage_pending_reload_atomic(cg_engine *engine, const cg_bundle_info *bundle, bool mark_pending,
+                                          cg_staged_transition *out);
 bool cg_store_stage_preview_fallback_reload(cg_engine *engine, const cg_bundle_info *bundle);
+bool cg_store_stage_preview_fallback_reload_atomic(cg_engine *engine, const cg_bundle_info *bundle,
+                                                   cg_staged_transition *out);
 void cg_store_finalize_pending_reload(cg_engine *engine, const cg_bundle_info *bundle,
                                       const char *previous_bundle_name);
 /* *out initialized. */
@@ -194,6 +210,8 @@ uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, struct cg_storag
                                              uint64_t *storage_rev_out, char **warn_out);
 void cg_store_prepare_reset_state_for_transition(cg_engine *engine);
 uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine, uint64_t *storage_rev_out);
+void cg_store_prepare_reset_transition_atomic(cg_engine *engine, cg_staged_transition *out);
+bool cg_store_stage_reset_to_bundle_atomic(cg_engine *engine, const char *target_id, cg_staged_transition *out);
 /* Restores keys.fallback from previous_state (or builtin when empty or equal to activating_id)
  * under storage_lock without host callbacks, so a watchdog rollback still sees the previous fallback. */
 void cg_store_preserve_fallback_for_watchdog(cg_engine *engine, const cg_reset_state *previous_state,
@@ -210,6 +228,18 @@ bool cg_store_enforce_startup_version_floor(cg_engine *engine);
 char *cg_store_stored_native_build_version(cg_engine *engine);
 /* Marks `id` successful and makes it the fallback; optionally deletes the previous fallback
  * on a "delete" thread holding a strong engine reference (Rust `self: &Arc<Self>`). */
+typedef struct {
+    char *loaded_version;
+    bool delete_previous;
+    bool persist_deleting_failed;
+    char *previous_id;
+    char *previous_version;
+} cg_set_success_plan;
+
+void cg_set_success_plan_clear(cg_set_success_plan *plan);
+void cg_store_set_success_quiet_plan(cg_engine *engine, const char *id, bool auto_delete_previous,
+                                     cg_set_success_plan *out);
+void cg_store_finish_set_success(cg_engine *engine, cg_set_success_plan *plan);
 void cg_store_set_success(cg_engine *engine, const char *id, bool auto_delete_previous);
 void cg_store_set_error(cg_engine *engine, const char *id);
 

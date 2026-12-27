@@ -98,7 +98,8 @@ static void coord_unlock_and_release(cg_stats_dir_coord *coord) {
     bool destroy = false;
     cg_lock(&stats_dirs_lock);
     coord->refs--;
-    if (coord->refs == 0 && coord->owner_id == 0 && (!coord->handover || cj_len(coord->handover) == 0)) {
+    if (coord->refs == 0 && coord->owner_id == 0 && !coord->restored_from_disk &&
+        (!coord->handover || cj_len(coord->handover) == 0)) {
         cg_stats_dir_coord **slot = &stats_dirs_head;
         while (*slot && *slot != coord) slot = &(*slot)->next;
         if (*slot == coord) *slot = coord->next;
@@ -113,17 +114,7 @@ static void coord_unlock_and_release(cg_stats_dir_coord *coord) {
     }
 }
 
-/* Caller holds coord->lock. Clears dead ownership (returning dropped weak ref via *stale_weak_out). */
-static cg_engine *coord_live_owner_locked(cg_stats_dir_coord *coord, cg_engine_weak **stale_weak_out) {
-    if (coord->owner_id == 0) return NULL;
-    cg_engine *owner = cg_engine_upgrade(coord->owner);
-    if (owner) return owner;
-    *stale_weak_out = coord->owner;
-    coord->owner = NULL;
-    coord->owner_id = 0;
-    coord->restored_from_disk = false;
-    return NULL;
-}
+/* Caller holds coord->lock. Never clears coord->owner_id/owner/restored_from_disk on NULL upgrade. */
 
 static void trim_json_array_to_newest(cj **arr) {
     if (!arr || !*arr) return;
@@ -746,34 +737,35 @@ void cg_stats_claim_ownership_and_restore(cg_engine *engine) {
     }
     cg_engine *prev_owner = NULL;
     cg_engine_weak *old_weak = NULL;
-    cg_engine_weak *stale_weak = NULL;
     cj *adopted = NULL;
     const char *err_msg = NULL;
     char *backup_to_unlink = NULL;
     size_t restored = 0;
     size_t added_from_handover = 0;
     if (coord->owner_id != stats->owner_id) {
-        prev_owner = coord_live_owner_locked(coord, &stale_weak);
-        if (prev_owner) {
+        if (coord->owner_id != 0) {
             old_weak = coord->owner;
-            adopted = cj_arr();
-            cg_stats_state *pstats = &prev_owner->stats;
-            cg_lock(&pstats->queue_lock);
-            cg_queued_events kept = {0};
-            for (size_t i = 0; i < pstats->queue.len; i++) {
-                cg_queued_event *ev = &pstats->queue.items[i];
-                if (!ev->callback_id) {
-                    if (ev->event) cj_push(adopted, ev->event);
-                    ev->event = NULL;
-                } else {
-                    events_push(&kept, ev->event, ev->callback_id);
-                    ev->event = NULL;
-                    ev->callback_id = NULL;
+            prev_owner = cg_engine_upgrade(coord->owner);
+            if (prev_owner) {
+                adopted = cj_arr();
+                cg_stats_state *pstats = &prev_owner->stats;
+                cg_lock(&pstats->queue_lock);
+                cg_queued_events kept = {0};
+                for (size_t i = 0; i < pstats->queue.len; i++) {
+                    cg_queued_event *ev = &pstats->queue.items[i];
+                    if (!ev->callback_id) {
+                        if (ev->event) cj_push(adopted, ev->event);
+                        ev->event = NULL;
+                    } else {
+                        events_push(&kept, ev->event, ev->callback_id);
+                        ev->event = NULL;
+                        ev->callback_id = NULL;
+                    }
                 }
+                cg_queued_events_clear(&pstats->queue);
+                pstats->queue = kept;
+                cg_unlock(&pstats->queue_lock);
             }
-            cg_queued_events_clear(&pstats->queue);
-            pstats->queue = kept;
-            cg_unlock(&pstats->queue_lock);
         }
         coord->owner_id = stats->owner_id;
         coord->owner = cg_engine_downgrade(engine);
@@ -822,7 +814,6 @@ void cg_stats_claim_ownership_and_restore(cg_engine *engine) {
     cj_free(handed);
     coord_unlock_and_release(coord);
     cg_engine_weak_release(old_weak);
-    cg_engine_weak_release(stale_weak);
     cg_engine_release(prev_owner);
     free(file);
     if (backup_to_unlink) {
@@ -904,12 +895,9 @@ static void restore_pending_stats_impl(cg_engine *engine, bool for_headless) {
     }
     cg_engine *live_owner = NULL;
     cg_engine_weak *old_weak = NULL;
-    cg_engine_weak *stale_weak = NULL;
-    if (coord->owner_id != 0 && coord->owner_id != stats->owner_id)
-        live_owner = coord_live_owner_locked(coord, &stale_weak);
+    if (coord->owner_id != 0 && coord->owner_id != stats->owner_id) live_owner = cg_engine_upgrade(coord->owner);
     if (live_owner) {
         coord_unlock_and_release(coord);
-        cg_engine_weak_release(stale_weak);
         cg_engine_release(live_owner);
         free(file);
         return;
@@ -945,7 +933,6 @@ static void restore_pending_stats_impl(cg_engine *engine, bool for_headless) {
     if (is_owner) handed = drain_coord_handover_to_queue_locked(engine, coord);
     coord_unlock_and_release(coord);
     cg_engine_weak_release(old_weak);
-    cg_engine_weak_release(stale_weak);
     free(file);
     if (backup_to_unlink) {
         unlink(backup_to_unlink);

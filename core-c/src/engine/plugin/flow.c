@@ -476,29 +476,21 @@ static bool install_next_once(cg_engine *engine, bool require_background, char *
         return false;
     }
     cg_bundle_info current, next;
-    cg_reset_state previous_state = {0};
-    uint64_t reload_queue_gen = 0;
-    uint64_t before_active_gen = 0;
-    uint64_t before_storage_rev = 0;
+    char *initial_next_id = NULL;
     cg_lock(&engine->plugin.next_bundle_lock);
     cg_storage_lock *cap_sl = cg_engine_storage_lock(engine);
-    cg_lock(&engine->active_bundle_lock);
-    reload_queue_gen = atomic_load(&engine->plugin.next_bundle_generation);
-    before_active_gen = atomic_load(&engine->active_bundle_generation);
-    before_storage_rev = cg_storage_lock_activation_rev(cap_sl);
-    cg_store_capture_reset_state(engine, &previous_state);
-    cg_unlock(&engine->active_bundle_lock);
+    uint64_t initial_queue_gen = atomic_load(&engine->plugin.next_bundle_generation);
     cg_store_current_bundle_locked(engine, &current);
     bool has_next = cg_store_next_bundle_locked(engine, &next);
+    if (has_next) initial_next_id = cg_strdup(next.id);
     cg_engine_storage_unlock(cap_sl);
     cg_unlock(&engine->plugin.next_bundle_lock);
     if (!has_next) {
-        cg_reset_state_clear(&previous_state);
         cg_bundle_info_clear(&current);
         return false;
     }
     if (cg_bundle_info_is_error(&next) || strcmp(next.id, current.id) == 0) {
-        cg_reset_state_clear(&previous_state);
+        free(initial_next_id);
         cg_bundle_info_clear(&next);
         cg_bundle_info_clear(&current);
         return false;
@@ -509,43 +501,27 @@ static bool install_next_once(cg_engine *engine, bool require_background, char *
         cg_plugin_unlock_state(engine);
         if (!in_background) {
             cg_info(&engine->host, "App returned to foreground, skipping background install");
-            cg_reset_state_clear(&previous_state);
+            free(initial_next_id);
             cg_bundle_info_clear(&next);
             cg_bundle_info_clear(&current);
             return false;
         }
     }
     if (attempted_id_out) *attempted_id_out = cg_strdup(next.id);
-    if (attempted_gen_out) *attempted_gen_out = reload_queue_gen;
+    if (attempted_gen_out) *attempted_gen_out = initial_queue_gen;
     bool is_builtin = cg_bundle_info_is_builtin(&next);
     bool guarded = !is_builtin;
     if (guarded) cg_crash_guard_begin_native_step(engine, CG_STEP_SET, cg_crash_guard_step_version(&next), next.id);
-    uint64_t staged_active_gen = before_active_gen;
-    uint64_t staged_storage_rev = before_storage_rev;
-    bool staged = false;
-    bool have_previous_status = false;
-    cg_bundle_status previous_next_status = CG_BUNDLE_PENDING;
+    cg_staged_transition staged = {0};
+    bool staged_ok;
     if (is_builtin) {
-        staged_active_gen = cg_store_prepare_reset_state_for_transition_with_generation(engine, &staged_storage_rev);
-        staged = true;
+        cg_store_prepare_reset_transition_atomic(engine, &staged);
+        staged_ok = true;
     } else {
-        staged =
-            cg_store_stage_pending_reload_with_generation(engine, &next, &staged_active_gen, &staged_storage_rev);
-        if (staged) {
-            cg_storage_lock *sl = cg_engine_storage_lock(engine);
-            cg_bundle_info live;
-            cg_store_get_bundle_info_locked(engine, next.id, &live);
-            if (!cg_bundle_info_is_deleting(&live) && !cg_bundle_info_is_deleted(&live)) {
-                previous_next_status = cg_bundle_info_status(&live);
-                have_previous_status = true;
-                cg_store_set_bundle_status_locked(engine, next.id, CG_BUNDLE_PENDING);
-            }
-            cg_bundle_info_clear(&live);
-            cg_engine_storage_unlock(sl);
-        }
+        staged_ok = cg_store_stage_pending_reload_atomic(engine, &next, true, &staged);
     }
     bool installed = false;
-    if (!staged) {
+    if (!staged_ok) {
         if (!is_builtin) {
             bool missing = false;
             char *failed_version = NULL;
@@ -567,38 +543,44 @@ static bool install_next_once(cg_engine *engine, bool require_background, char *
             free(failed_version);
         }
         cg_error_log(&engine->host, "Update to bundle: %s Failed!", cg_bundle_info_version_name(&next));
-    } else if (cg_ready_reload_app(engine)) {
-        if (atomic_load(&engine->active_bundle_generation) != staged_active_gen ||
-            cg_engine_storage_activation_rev(engine) != staged_storage_rev) {
+    } else {
+        cg_reload_outcome outcome =
+            cg_ready_reload_app_outcome_for(engine, true, staged.active_gen, staged.storage_rev);
+        if (outcome == CG_RELOAD_SUPERSEDED ||
+            (outcome == CG_RELOAD_OK &&
+             (atomic_load(&engine->active_bundle_generation) != staged.active_gen ||
+              cg_engine_storage_activation_rev(engine) != staged.storage_rev))) {
             cg_info(&engine->host, "Background install reload superseded by a newer bundle activation");
-        } else {
+        } else if (outcome == CG_RELOAD_OK) {
             cg_info(&engine->host, "Updated to bundle: %s", cg_bundle_info_version_name(&next));
             if (is_builtin)
-                cg_store_finalize_reset_transition(engine, cg_bundle_info_version_name(&current), false);
+                cg_store_finalize_reset_transition(engine, staged.previous_name, false);
             else
-                cg_store_finalize_pending_reload(engine, &next, cg_bundle_info_version_name(&current));
+                cg_store_finalize_pending_reload(engine, &next, staged.previous_name);
             cg_plugin_emit_set_event(engine, &next);
-            cg_ready_clear_next_if_unchanged(engine, reload_queue_gen, next.id, previous_state.next_bundle_id);
+            cg_ready_clear_next_if_unchanged(engine, initial_queue_gen, next.id, initial_next_id);
             installed = true;
-        }
-    } else {
-        cg_error_log(&engine->host, "Update to bundle: %s Failed!", cg_bundle_info_version_name(&next));
-        bool restored = cg_ready_restore_if_still_owner(engine, &previous_state, reload_queue_gen, staged_active_gen,
-                                                        staged_storage_rev, "Background install reload failed");
-        if (restored && !is_builtin && have_previous_status) {
-            cg_storage_lock *sl = cg_engine_storage_lock(engine);
-            cg_bundle_info live;
-            cg_store_get_bundle_info_locked(engine, next.id, &live);
-            if (!cg_bundle_info_is_deleting(&live) && !cg_bundle_info_is_deleted(&live) &&
-                !cg_bundle_info_is_error(&live)) {
-                cg_store_set_bundle_status_locked(engine, next.id, previous_next_status);
+        } else {
+            cg_error_log(&engine->host, "Update to bundle: %s Failed!", cg_bundle_info_version_name(&next));
+            bool restored = cg_ready_restore_if_still_owner(engine, &staged.previous_state, staged.queue_generation,
+                                                            staged.active_gen, staged.storage_rev,
+                                                            "Background install reload failed");
+            if (restored && !is_builtin && staged.had_previous_status) {
+                cg_storage_lock *sl = cg_engine_storage_lock(engine);
+                cg_bundle_info live;
+                cg_store_get_bundle_info_locked(engine, next.id, &live);
+                if (!cg_bundle_info_is_deleting(&live) && !cg_bundle_info_is_deleted(&live) &&
+                    !cg_bundle_info_is_error(&live)) {
+                    cg_store_set_bundle_status_locked(engine, next.id, staged.previous_status);
+                }
+                cg_bundle_info_clear(&live);
+                cg_engine_storage_unlock(sl);
             }
-            cg_bundle_info_clear(&live);
-            cg_engine_storage_unlock(sl);
         }
     }
     if (guarded) cg_crash_guard_end_native_step(engine, cg_crash_guard_step_version(&next));
-    cg_reset_state_clear(&previous_state);
+    cg_staged_transition_clear(&staged);
+    free(initial_next_id);
     cg_bundle_info_clear(&next);
     cg_bundle_info_clear(&current);
     return installed;
@@ -1511,6 +1493,13 @@ static void install_downloaded(cg_engine *engine, const cg_bundle_info *next, co
             cg_plugin_emit_set_event(engine, next);
             cg_cycle_end end = cg_flow_cycle_end("update installed", latest_version, next, false, planned);
             cg_flow_end_update_cycle(engine, &end);
+        } else if (apply_outcome == CG_DIRECT_APPLY_SUPERSEDED) {
+            cg_bundle_info live;
+            current_bundle(engine, &live);
+            cg_cycle_end end = cg_flow_cycle_end("Direct update reload superseded by a newer bundle activation",
+                                                 latest_version, &live, false, planned);
+            cg_flow_end_update_cycle(engine, &end);
+            cg_bundle_info_clear(&live);
         } else if (apply_outcome == CG_DIRECT_APPLY_WATCHDOG) {
             cg_bundle_info live;
             current_bundle(engine, &live);
