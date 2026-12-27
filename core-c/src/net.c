@@ -46,6 +46,7 @@
 #define DEFAULT_TIMEOUT_MS 20000u
 #define MAX_TIMEOUT_MS 600000ull
 #define DOWNLOAD_MIN_TIMEOUT_MS 60000u
+#define RESOURCE_TIMEOUT_MESSAGE "Request exceeded overall resource timeout"
 /* ureq: read buffer of the connection, longest header line, most header fields. */
 #define CONN_BUFFER (16 * 1024)
 #define MAX_HEADER_SIZE (100 * 1024)
@@ -99,6 +100,42 @@ void net_io_clear(net_io_error *err) {
     free(err->message);
     err->message = NULL;
     err->kind = NET_IO_OTHER;
+}
+
+static uint64_t now_ms(void) { return (uint64_t)cg_mono_ms(); }
+
+static uint64_t add_deadline_ms(uint64_t base, uint64_t delta) {
+    return delta > UINT64_MAX - base ? UINT64_MAX : base + delta;
+}
+
+static bool deadline_expired(uint64_t deadline_ms, cg_net_error *err) {
+    if (deadline_ms != 0 && now_ms() >= deadline_ms) {
+        cg_net_error_set(err, CG_NET_TIMEOUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+        return true;
+    }
+    return false;
+}
+
+static void set_socket_timeouts(int fd, uint64_t timeout_ms) {
+    if (timeout_ms == 0) timeout_ms = 1;
+    struct timeval tv;
+    tv.tv_sec = (time_t)(timeout_ms / 1000);
+    tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+}
+
+bool net_sock_apply_deadline(int fd, uint64_t idle_ms, uint64_t deadline_ms, net_io_error *err) {
+    uint64_t effective = idle_ms;
+    if (deadline_ms != 0) {
+        uint64_t now = now_ms();
+        if (now >= deadline_ms) return net_io_set(err, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+        uint64_t remaining = deadline_ms - now;
+        if (effective == 0 || remaining < effective) effective = remaining;
+    }
+    if (effective == 0) effective = 1;
+    set_socket_timeouts(fd, effective);
+    return true;
 }
 
 long net_sock_recv(int fd, uint8_t *buffer, size_t len, net_io_error *err) {
@@ -336,8 +373,16 @@ typedef struct net_conn {
     net_tls *tls;
     uint8_t *buf; /* read-ahead (ureq BufReader) */
     size_t pos, len;
+    uint64_t idle_timeout_ms;
+    uint64_t deadline_ms;
     char *pool_key; /* set for direct connections: may go back to the idle pool */
 } net_conn;
+
+static void conn_set_deadline(net_conn *conn, uint64_t idle_timeout_ms, uint64_t deadline_ms) {
+    conn->idle_timeout_ms = idle_timeout_ms;
+    conn->deadline_ms = deadline_ms;
+    if (conn->tls) net_tls_set_deadline(conn->tls, idle_timeout_ms, deadline_ms);
+}
 
 typedef struct {
     char *host;
@@ -349,6 +394,7 @@ struct cg_http {
     cg_mutex lock; /* everything below */
     char *user_agent;
     uint64_t timeout_ms;
+    atomic_uint_least64_t resource_timeout_ms;
     atomic_bool allow_downgrade;
     atomic_bool https_only;
     atomic_bool http3;
@@ -459,6 +505,7 @@ cg_http *cg_http_new(const cg_host *host, const char *user_agent, uint64_t timeo
     http->user_agent = cg_strdup(cg_or_empty(user_agent));
     http->timeout_ms = timeout_ms == 0 ? DEFAULT_TIMEOUT_MS
                                        : (timeout_ms > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : timeout_ms);
+    atomic_init(&http->resource_timeout_ms, 0);
     atomic_init(&http->allow_downgrade, false);
     atomic_init(&http->https_only, true);
     atomic_init(&http->http3, true);
@@ -515,6 +562,17 @@ void cg_http_set_timeout(cg_http *http, uint64_t timeout_ms) {
     net_conn **idle = pool_drain(http, &count);
     cg_unlock(&http->lock);
     close_all(idle, count);
+}
+
+void cg_http_set_resource_timeout_ms(cg_http *http, uint64_t timeout_ms) {
+    if (!http) return;
+    if (timeout_ms > CG_NET_MAX_RESOURCE_TIMEOUT_MS) timeout_ms = CG_NET_MAX_RESOURCE_TIMEOUT_MS;
+    atomic_store(&http->resource_timeout_ms, timeout_ms);
+}
+
+static uint64_t resource_timeout_ms(cg_http *http) {
+    uint64_t configured = http ? atomic_load(&http->resource_timeout_ms) : 0;
+    return configured == 0 ? CG_NET_MAX_RESOURCE_TIMEOUT_MS : configured;
 }
 
 void cg_http_set_allow_https_to_http_redirect(cg_http *http, bool allow) {
@@ -693,16 +751,6 @@ static void route_for(cg_http *http, bool download, const char *url, net_route *
  * connecting
  * ==================================================================================== */
 
-static uint64_t now_ms(void) { return (uint64_t)cg_mono_ms(); }
-
-static void set_socket_timeouts(int fd, uint64_t timeout_ms) {
-    struct timeval tv;
-    tv.tv_sec = (time_t)(timeout_ms / 1000);
-    tv.tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000);
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-}
-
 /* TcpStream::connect_timeout. -1 with *io on failure. */
 static int connect_timeout(const struct addrinfo *address, uint64_t timeout_ms, net_io_error *io) {
     int fd = socket(address->ai_family, SOCK_STREAM, 0);
@@ -809,7 +857,8 @@ static void base64_put(cg_buf *out, const char *text);
 
 /* ureq connect_host: socket to the target or the proxy, timeouts, CONNECT tunnel for HTTPS. */
 static int connect_host(cg_http *http, const net_route *route, bool https, const char *url_text,
-                        const char *hostname, uint16_t port, cg_net_error *err) {
+                        const char *hostname, uint16_t port, uint64_t deadline_ms, cg_net_error *err) {
+    if (deadline_expired(deadline_ms, err)) return -1;
     char *netloc;
     char *name;
     uint16_t connect_port;
@@ -837,20 +886,26 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
         return -1;
     }
     free(netloc);
+    if (deadline_expired(deadline_ms, err)) {
+        freeaddrinfo(addresses);
+        return -1;
+    }
     bool multiple = addresses->ai_next != NULL;
-    uint64_t deadline = now_ms() + route->timeout_ms;
+    uint64_t connect_deadline = add_deadline_ms(now_ms(), route->timeout_ms);
+    if (deadline_ms != 0 && deadline_ms < connect_deadline) connect_deadline = deadline_ms;
     net_io_error io = {0};
     int fd = -1;
     for (struct addrinfo *address = addresses; address; address = address->ai_next) {
         uint64_t now = now_ms();
-        if (now >= deadline) {
-            net_io_set(&io, NET_IO_TIMED_OUT, "timed out reading response");
+        if (now >= connect_deadline) {
+            bool overall = deadline_ms != 0 && now >= deadline_ms;
+            net_io_set(&io, NET_IO_TIMED_OUT, "%s", overall ? RESOURCE_TIMEOUT_MESSAGE : "timed out reading response");
             freeaddrinfo(addresses);
             io_transport_fail(err, url_text, &io);
             net_io_clear(&io);
             return -1;
         }
-        uint64_t timeout = deadline - now;
+        uint64_t timeout = connect_deadline - now;
         if (multiple) timeout /= 2;
         if (timeout == 0) timeout = 1;
         fd = connect_timeout(address, timeout, &io);
@@ -858,14 +913,25 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
     }
     freeaddrinfo(addresses);
     if (fd < 0) {
-        transport_fail(err, UREQ_CONNECTION_FAILED, url_text, "Connect error", io.message ? io.message : "");
+        if ((io.kind == NET_IO_TIMED_OUT || io.kind == NET_IO_WOULD_BLOCK) && deadline_ms != 0 &&
+            now_ms() >= deadline_ms) {
+            net_io_set(&io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+            io_transport_fail(err, url_text, &io);
+        } else {
+            transport_fail(err, UREQ_CONNECTION_FAILED, url_text, "Connect error", io.message ? io.message : "");
+        }
         net_io_clear(&io);
+        return -1;
+    }
+    if (!net_sock_apply_deadline(fd, route->timeout_ms, deadline_ms, &io)) {
+        io_transport_fail(err, url_text, &io);
+        net_io_clear(&io);
+        close(fd);
         return -1;
     }
     net_io_clear(&io);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    set_socket_timeouts(fd, route->timeout_ms);
     if (route->proxy && https) {
         cg_buf connect_request = {0};
         cg_buf_printf(&connect_request,
@@ -878,16 +944,22 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
             cg_buf_puts(&connect_request, "\r\n");
         }
         cg_buf_puts(&connect_request, "\r\n");
-        bool sent = net_sock_send_all(fd, (const uint8_t *)connect_request.data, connect_request.len, &io);
+        bool sent = net_sock_apply_deadline(fd, route->timeout_ms, deadline_ms, &io) &&
+                    net_sock_send_all(fd, (const uint8_t *)connect_request.data, connect_request.len, &io);
         cg_buf_free(&connect_request);
         if (!sent) {
+            if ((io.kind == NET_IO_WOULD_BLOCK || io.kind == NET_IO_TIMED_OUT) && deadline_ms != 0 &&
+                now_ms() >= deadline_ms) {
+                net_io_set(&io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+            }
             io_transport_fail(err, url_text, &io);
             net_io_clear(&io);
             close(fd);
             return -1;
         }
         /* ureq reads the answer through its own buffer: bytes after the head are dropped. */
-        net_conn tunnel = {.fd = fd, .buf = cg_malloc(CONN_BUFFER)};
+        net_conn tunnel = {
+            .fd = fd, .buf = cg_malloc(CONN_BUFFER), .idle_timeout_ms = route->timeout_ms, .deadline_ms = deadline_ms};
         net_response response = {0};
         bool ok = read_head(&tunnel, "GET", url_text, &response, &io, err);
         free(tunnel.buf);
@@ -895,6 +967,10 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
         uint16_t status = response.status;
         response_free(&response);
         if (!ok) {
+            close(fd);
+            return -1;
+        }
+        if (deadline_expired(deadline_ms, err)) {
             close(fd);
             return -1;
         }
@@ -912,10 +988,18 @@ static int connect_host(cg_http *http, const net_route *route, bool https, const
  * reading (ureq DeadlineStream over a BufReader)
  * ==================================================================================== */
 
-/* Raw read; a socket read timeout becomes ureq's "timed out reading response". */
+/* Raw read; a socket read timeout becomes ureq's "timed out reading response" or the overall
+ * resource timeout error when the deadline has elapsed. */
 static long conn_read_raw(net_conn *conn, uint8_t *buffer, size_t len, net_io_error *io) {
+    if (!conn->tls && !net_sock_apply_deadline(conn->fd, conn->idle_timeout_ms, conn->deadline_ms, io)) return -1;
     long read = conn->tls ? net_tls_read(conn->tls, buffer, len, io) : net_sock_recv(conn->fd, buffer, len, io);
-    if (read < 0 && io->kind == NET_IO_WOULD_BLOCK) net_io_set(io, NET_IO_TIMED_OUT, "timed out reading response");
+    if (read < 0 && (io->kind == NET_IO_WOULD_BLOCK || io->kind == NET_IO_TIMED_OUT)) {
+        if (conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms) {
+            net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+        } else if (io->kind == NET_IO_WOULD_BLOCK) {
+            net_io_set(io, NET_IO_TIMED_OUT, "timed out reading response");
+        }
+    }
     return read;
 }
 
@@ -1163,8 +1247,13 @@ static void response_done(net_response *response) {
     net_conn *conn = response->conn;
     response->conn = NULL;
     if (!conn) return;
-    if (response->keep_alive && conn->pool_key && response->http) pool_put(response->http, conn);
-    else conn_close(conn);
+    bool expired = conn->deadline_ms != 0 && now_ms() >= conn->deadline_ms;
+    if (response->keep_alive && conn->pool_key && response->http && !expired) {
+        conn_set_deadline(conn, conn->idle_timeout_ms, 0);
+        pool_put(response->http, conn);
+    } else {
+        conn_close(conn);
+    }
 }
 
 static long chunk_error(net_io_error *io) {
@@ -1203,6 +1292,11 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
         }
         net_io_error ignored = {0};
         int line_feed = conn_byte(conn, &ignored);
+        if (line_feed == -2 && ignored.kind == NET_IO_TIMED_OUT) {
+            cg_buf_free(&size_text);
+            *io = ignored;
+            return -1;
+        }
         net_io_clear(&ignored);
         bool utf8 = cg_utf8_valid(size_text.data ? size_text.data : "", size_text.len);
         char *trimmed = cg_trim(size_text.data ? size_text.data : "");
@@ -1225,6 +1319,10 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
             for (int i = 0; i < 2; i++) {
                 net_io_error end_error = {0};
                 int byte = conn_byte(conn, &end_error);
+                if (byte == -2 && end_error.kind == NET_IO_TIMED_OUT) {
+                    *io = end_error;
+                    return -1;
+                }
                 bool closed = byte == -2 && (end_error.kind == NET_IO_CONNECTION_RESET ||
                                              end_error.kind == NET_IO_CONNECTION_ABORTED);
                 bool failed = byte == -2 && !closed;
@@ -1253,7 +1351,15 @@ static long read_chunked(net_response *response, uint8_t *buffer, size_t len, ne
     if (response->chunk_left == 0) {
         net_io_error ignored = {0};
         int cr = conn_byte(conn, &ignored);
+        if (cr == -2 && ignored.kind == NET_IO_TIMED_OUT) {
+            *io = ignored;
+            return -1;
+        }
         int lf = cr == '\r' ? conn_byte(conn, &ignored) : -1;
+        if (lf == -2 && ignored.kind == NET_IO_TIMED_OUT) {
+            *io = ignored;
+            return -1;
+        }
         net_io_clear(&ignored);
         if (cr != '\r' || lf != '\n') return chunk_error(io);
         response->chunk_open = false;
@@ -1384,20 +1490,30 @@ static bool idempotent(const char *method) {
 }
 
 static bool conn_write(net_conn *conn, const uint8_t *data, size_t len, net_io_error *io) {
-    return conn->tls ? net_tls_write_all(conn->tls, data, len, io) : net_sock_send_all(conn->fd, data, len, io);
+    if (!conn->tls && !net_sock_apply_deadline(conn->fd, conn->idle_timeout_ms, conn->deadline_ms, io)) return false;
+    bool ok = conn->tls ? net_tls_write_all(conn->tls, data, len, io) : net_sock_send_all(conn->fd, data, len, io);
+    if (!ok && (io->kind == NET_IO_WOULD_BLOCK || io->kind == NET_IO_TIMED_OUT) && conn->deadline_ms != 0 &&
+        now_ms() >= conn->deadline_ms) {
+        net_io_set(io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+    }
+    return ok;
 }
 
 /* A new connection (ureq connect_http / connect_https). */
 static net_conn *open_connection(cg_http *http, const net_route *route, bool https, const char *url_text,
-                                 const char *hostname, uint16_t port, const char *pool_key, cg_net_error *err) {
-    int fd = connect_host(http, route, https, url_text, hostname, port, err);
+                                 const char *hostname, uint16_t port, const char *pool_key, uint64_t deadline_ms,
+                                 cg_net_error *err) {
+    int fd = connect_host(http, route, https, url_text, hostname, port, deadline_ms, err);
     if (fd < 0) return NULL;
     net_conn *conn = cg_calloc(1, sizeof *conn);
     conn->fd = fd;
     conn->buf = cg_malloc(CONN_BUFFER);
+    conn->idle_timeout_ms = route->timeout_ms;
+    conn->deadline_ms = deadline_ms;
     if (https) {
         net_io_error io = {0};
-        conn->tls = net_tls_connect(fd, http->host, hostname, port, http->tls_cache, &io);
+        conn->tls = net_tls_connect(fd, http->host, hostname, port, http->tls_cache, route->timeout_ms, deadline_ms,
+                                    &io);
         if (!conn->tls) {
             io_transport_fail(err, url_text, &io);
             net_io_clear(&io);
@@ -1412,7 +1528,7 @@ static net_conn *open_connection(cg_http *http, const net_route *route, bool htt
 /* One request without redirects. On success *response holds the head and the connection. */
 static bool request_once(cg_http *http, const net_route *route, const char *method, const char *url_text,
                          const cg_net_header *extra, size_t extra_count, const uint8_t *body, size_t body_len,
-                         net_response *response, cg_net_error *err) {
+                         uint64_t deadline_ms, net_response *response, cg_net_error *err) {
     /* Request::set: the client's User-Agent, then the caller's headers. */
     req_headers headers = {0};
     headers_set(&headers, "User-Agent", route->user_agent);
@@ -1509,6 +1625,7 @@ static bool request_once(cg_http *http, const net_route *route, const char *meth
     bool use_pooled = pool_key != NULL;
     bool ok = false;
     for (;;) {
+        if (deadline_expired(deadline_ms, err)) break;
         net_conn *conn = NULL;
         bool recycled = false;
         while (use_pooled && (conn = pool_take(http, pool_key))) {
@@ -1519,13 +1636,20 @@ static bool request_once(cg_http *http, const net_route *route, const char *meth
             conn_close(conn);
             conn = NULL;
         }
-        if (!conn) conn = open_connection(http, route, https, shown_url, hostname, port, pool_key, err);
+        if (!conn) conn = open_connection(http, route, https, shown_url, hostname, port, pool_key, deadline_ms, err);
         if (!conn) break;
-        set_socket_timeouts(conn->fd, route->timeout_ms);
+        conn_set_deadline(conn, route->timeout_ms, deadline_ms);
         net_io_error io = {0};
         bool sent = conn_write(conn, (const uint8_t *)prelude.data, prelude.len, &io);
         if (!sent && recycled) {
-            /* The server closed the idle connection: once more on a new one. */
+            bool expired = deadline_ms != 0 && now_ms() >= deadline_ms;
+            /* The server closed the idle connection: once more on a new one unless out of time. */
+            if (expired) {
+                net_io_clear(&io);
+                conn_close(conn);
+                cg_net_error_set(err, CG_NET_TIMEOUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+                break;
+            }
             net_io_clear(&io);
             conn_close(conn);
             use_pooled = false;
@@ -1546,6 +1670,7 @@ static bool request_once(cg_http *http, const net_route *route, const char *meth
             response_free(response);
             conn_close(conn);
             if (closed && retryable && recycled) {
+                if (deadline_expired(deadline_ms, err)) break;
                 cg_net_error_clear(err);
                 use_pooled = false;
                 continue;
@@ -1672,6 +1797,7 @@ typedef enum { HOP_ERROR = 0, HOP_UNAVAILABLE, HOP_REDIRECT, HOP_FINAL } hop_res
 
 typedef struct {
     const char *body_path;
+    uint64_t deadline_ms;
     cg_net_stream_handler handler;
     void *context;
     bool have_head;
@@ -1691,6 +1817,10 @@ static bool hop_violation(hop_state *s, const char *problem) {
 
 static bool hop_sink(void *context, const cg_http_event *event) {
     hop_state *s = context;
+    if (deadline_expired(s->deadline_ms, &s->failure)) {
+        s->failed = true;
+        return false;
+    }
     cg_net_stream stream;
     switch (event->kind) {
     case CG_HTTP_EVENT_HEAD: {
@@ -1739,11 +1869,22 @@ static bool hop_sink(void *context, const cg_http_event *event) {
 /* net.rs host_hop: one hop through the host transport (CapgoHostCallbacks.http_request). */
 static hop_result host_hop(cg_http *http, bool download, bool use_host_http3, const char *method, const char *url,
                            const cg_net_header *headers, size_t header_count, const uint8_t *body, size_t body_len,
-                           const char *body_path, cg_net_stream_handler handler, void *context,
+                           const char *body_path, uint64_t deadline_ms, cg_net_stream_handler handler, void *context,
                            cg_net_stream_head *head_out, uint16_t *status_out, char **location_out,
                            cg_net_error *err) {
     if (!use_host_http3 || !atomic_load(&http->http3) || !host_transport_url(url)) return HOP_UNAVAILABLE;
     if (!http->host || !http->host->cb.http_request) return HOP_UNAVAILABLE;
+    uint64_t hop_timeout_ms = timeout_for(http, download);
+    if (deadline_ms != 0) {
+        uint64_t now = now_ms();
+        if (now >= deadline_ms) {
+            cg_net_error_set(err, CG_NET_TIMEOUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+            return HOP_ERROR;
+        }
+        uint64_t remaining = deadline_ms - now;
+        if (remaining < hop_timeout_ms) hop_timeout_ms = remaining;
+    }
+    if (hop_timeout_ms == 0) hop_timeout_ms = 1;
     char *user_agent = cg_http_get_user_agent(http);
     cj *list = cj_arrv(cj_arrv(cj_str("User-Agent"), cj_str_own(user_agent), CJ_END), CJ_END);
     bool has_accept = false;
@@ -1754,10 +1895,14 @@ static hop_result host_hop(cg_http *http, bool download, bool use_host_http3, co
     if (!has_accept) cj_push(list, cj_arrv(cj_str("Accept"), cj_str("*/*"), CJ_END));
     char *headers_json = cj_print(list);
     cj_free(list);
-    hop_state s = {.body_path = body_path, .handler = handler, .context = context, .failure = CG_NET_ERROR_INIT};
+    hop_state s = {.body_path = body_path,
+                   .deadline_ms = deadline_ms,
+                   .handler = handler,
+                   .context = context,
+                   .failure = CG_NET_ERROR_INIT};
     cg_http_transport_outcome outcome;
-    cg_host_http_request(http->host, method, url, headers_json, body, body_len, timeout_for(http, download), body_path,
-                         hop_sink, &s, &outcome);
+    cg_host_http_request(http->host, method, url, headers_json, body, body_len, hop_timeout_ms, body_path, hop_sink,
+                         &s, &outcome);
     free(headers_json);
     hop_result result = HOP_ERROR;
     if (s.failed) {
@@ -1805,8 +1950,8 @@ typedef struct {
  * when `http3` is enabled; parallel manifest downloads keep built-in HTTP/1.1. */
 static bool exchange(cg_http *http, bool download, bool use_host_http3, const char *method_in, const char *url,
                      const cg_net_header *headers, size_t header_count, const uint8_t *body_in, size_t body_len,
-                     const char *body_path, cg_net_stream_handler handler, void *context, exchange_out *out,
-                     cg_net_error *err) {
+                     const char *body_path, uint64_t deadline_ms, cg_net_stream_handler handler, void *context,
+                     exchange_out *out, cg_net_error *err) {
     memset(out, 0, sizeof *out);
     cg_release_method_lane();
     char *current = cg_strdup(url);
@@ -1814,6 +1959,7 @@ static bool exchange(cg_http *http, bool download, bool use_host_http3, const ch
     const uint8_t *body = body_in;
     bool ok = false;
     for (int hop = 0; hop <= CG_NET_MAX_REDIRECTS; hop++) {
+        if (deadline_expired(deadline_ms, err)) goto done;
         if (atomic_load(&http->https_only) && !cg_policy_is_https_url(current)) {
             cg_net_error_set_own(err, CG_NET_INSECURE_REDIRECT, cg_policy_https_only_message(current));
             goto done;
@@ -1824,10 +1970,14 @@ static bool exchange(cg_http *http, bool download, bool use_host_http3, const ch
         hop_result via_host = HOP_UNAVAILABLE;
         if (handler) {
             via_host = host_hop(http, download, use_host_http3, method, current, headers, header_count, body, body_len,
-                                body_path, handler, context, &out->head, &status, &location, err);
+                                body_path, deadline_ms, handler, context, &out->head, &status, &location, err);
         }
         if (via_host == HOP_ERROR) goto done;
         if (via_host == HOP_FINAL) {
+            if (deadline_expired(deadline_ms, err)) {
+                cg_net_stream_head_clear(&out->head);
+                goto done;
+            }
             out->by_host = true;
             ok = true;
             goto done;
@@ -1835,17 +1985,25 @@ static bool exchange(cg_http *http, bool download, bool use_host_http3, const ch
         if (via_host == HOP_UNAVAILABLE) {
             net_route route;
             route_for(http, download, current, &route);
-            bool sent = request_once(http, &route, method, current, headers, header_count, body, body_len,
+            bool sent = request_once(http, &route, method, current, headers, header_count, body, body_len, deadline_ms,
                                      &out->response, err);
             route_clear(&route);
             if (!sent) goto done;
             status = out->response.status;
             if (status < 300 || status >= 400 || status == 304) {
+                if (deadline_expired(deadline_ms, err)) {
+                    response_free(&out->response);
+                    goto done;
+                }
                 ok = true;
                 goto done;
             }
             const char *found = response_header(&out->response, "Location");
             if (!found) {
+                if (deadline_expired(deadline_ms, err)) {
+                    response_free(&out->response);
+                    goto done;
+                }
                 ok = true;
                 goto done;
             }
@@ -2074,12 +2232,14 @@ bool cg_http_send(cg_http *http, const char *method, const char *url, const cg_n
                   size_t header_count, const uint8_t *body, size_t body_len, cg_net_response *out,
                   cg_net_error *err) {
     memset(out, 0, sizeof *out);
+    uint64_t deadline_ms = add_deadline_ms(now_ms(), resource_timeout_ms(http));
     /* Transparent gzip, as OkHttp and URLSession did for API calls. */
     size_t count;
     cg_net_header *all = with_accept_encoding(headers, header_count, "gzip", &count);
     send_state state = {0};
     exchange_out ex;
-    bool ok = exchange(http, false, true, method, url, all, count, body, body_len, NULL, send_sink, &state, &ex, err);
+    bool ok = exchange(http, false, true, method, url, all, count, body, body_len, NULL, deadline_ms, send_sink,
+                       &state, &ex, err);
     free(all);
     if (!ok || ex.by_host) {
         if (ok) {
@@ -2108,6 +2268,12 @@ bool cg_http_send(cg_http *http, const char *method, const char *url, const cg_n
     cg_buf buffer = {0};
     net_io_error io = {0};
     while (buffer.len < CG_NET_MAX_API_BODY_BYTES) {
+        if (deadline_expired(deadline_ms, err)) {
+            cg_buf_free(&buffer);
+            response_free(&response);
+            cg_net_response_clear(out);
+            return false;
+        }
         size_t want = CG_NET_MAX_API_BODY_BYTES - buffer.len;
         if (want > 64 * 1024) want = 64 * 1024;
         cg_buf_reserve(&buffer, want);
@@ -2115,6 +2281,12 @@ bool cg_http_send(cg_http *http, const char *method, const char *url, const cg_n
         if (read < 0) {
             io_fail(err, &io);
             net_io_clear(&io);
+            cg_buf_free(&buffer);
+            response_free(&response);
+            cg_net_response_clear(out);
+            return false;
+        }
+        if (deadline_expired(deadline_ms, err)) {
             cg_buf_free(&buffer);
             response_free(&response);
             cg_net_response_clear(out);
@@ -2177,12 +2349,13 @@ bool cg_http_download_to(cg_http *http, const char *url, const cg_net_header *he
                          const char *body_path, bool use_host_http3, cg_net_stream_handler handler, void *context,
                          cg_net_stream_head *head_out, cg_net_error *err) {
     if (head_out) memset(head_out, 0, sizeof *head_out);
+    uint64_t deadline_ms = add_deadline_ms(now_ms(), resource_timeout_ms(http));
     /* Bundle files are stored byte for byte (checksums, Range resume): no content coding. */
     size_t count;
     cg_net_header *all = with_accept_encoding(headers, header_count, "identity", &count);
     exchange_out ex;
-    bool ok =
-        exchange(http, true, use_host_http3, "GET", url, all, count, NULL, 0, body_path, handler, context, &ex, err);
+    bool ok = exchange(http, true, use_host_http3, "GET", url, all, count, NULL, 0, body_path, deadline_ms, handler,
+                       context, &ex, err);
     free(all);
     if (!ok) return false;
     if (ex.by_host) {
@@ -2201,6 +2374,11 @@ bool cg_http_download_to(cg_http *http, const char *url, const cg_net_header *he
         free(trimmed);
     }
     head.protocol = cg_strdup(OWN_PROTOCOL);
+    if (deadline_expired(deadline_ms, err)) {
+        response_free(&response);
+        cg_net_stream_head_clear(&head);
+        return false;
+    }
     cg_net_stream event = {.kind = CG_NET_STREAM_HEAD, .head = &head};
     if (!handler(context, &event, err)) {
         response_free(&response);
@@ -2211,18 +2389,36 @@ bool cg_http_download_to(cg_http *http, const char *url, const cg_net_header *he
     net_io_error io = {0};
     bool failed = false;
     while (!failed) {
+        if (deadline_expired(deadline_ms, err)) {
+            ok = false;
+            break;
+        }
         long read = response_read(&response, buffer, CG_IO_BUFFER_BYTES, &io);
         /* Hand over bigger chunks when more data is already there (TLS records, read-ahead); a
          * failure there is reported after the bytes read so far, like the next read would. */
         while (read > 0 && (size_t)read < CG_IO_BUFFER_BYTES && response.conn && response.body != BODY_CHUNKED &&
                conn_buffered(response.conn)) {
+            if (deadline_ms != 0 && now_ms() >= deadline_ms) {
+                net_io_set(&io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+                failed = true;
+                break;
+            }
             long more = response_read(&response, buffer + read, CG_IO_BUFFER_BYTES - (size_t)read, &io);
             if (more < 0) failed = true;
             if (more <= 0) break;
             read += more;
+            if (deadline_ms != 0 && now_ms() >= deadline_ms) {
+                net_io_set(&io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+                failed = true;
+                break;
+            }
         }
         if (read < 0) failed = true;
-        if (read > 0) {
+        if (!failed && deadline_ms != 0 && now_ms() >= deadline_ms) {
+            net_io_set(&io, NET_IO_TIMED_OUT, "%s", RESOURCE_TIMEOUT_MESSAGE);
+            failed = true;
+        }
+        if (read > 0 && !failed) {
             event = (cg_net_stream){.kind = CG_NET_STREAM_CHUNK, .data = buffer, .len = (size_t)read};
             if (!handler(context, &event, err)) {
                 ok = false;
@@ -2232,6 +2428,7 @@ bool cg_http_download_to(cg_http *http, const char *url, const cg_net_header *he
         if (failed) {
             io_fail(err, &io);
             ok = false;
+            break;
         }
         if (read == 0) break;
     }

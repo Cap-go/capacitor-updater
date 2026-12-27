@@ -138,7 +138,7 @@ bool cg_store_require_version_not_below_builtin(cg_engine *engine, const char *v
 /* ---- interrupted download retry accounting (PR #1024) */
 int cg_store_incomplete_retry_count(cg_engine *engine, const char *version);
 void cg_store_reserve_incomplete_retry(cg_engine *engine, const char *version);
-bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bool admitted_retry);
+bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bool admitted_retry, bool *charged_out);
 void cg_store_refund_incomplete_retry(cg_engine *engine, const char *version);
 void cg_store_reset_incomplete_retry(cg_engine *engine, const char *version);
 void cg_store_mark_integrity_blocked_version(cg_engine *engine, const char *version);

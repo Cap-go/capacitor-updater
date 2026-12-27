@@ -66,6 +66,8 @@ struct net_tls_cache {
 
 struct net_tls {
     int fd;
+    uint64_t idle_timeout_ms;
+    uint64_t deadline_ms;
     mbedtls_ssl_context ssl;
     uint8_t *sbuf;
     size_t spos, slen;
@@ -74,6 +76,12 @@ struct net_tls {
     char *cache_key;
     bool verified_by_host;
 };
+
+void net_tls_set_deadline(net_tls *tls, uint64_t idle_timeout_ms, uint64_t deadline_ms) {
+    if (!tls) return;
+    tls->idle_timeout_ms = idle_timeout_ms;
+    tls->deadline_ms = deadline_ms;
+}
 
 net_tls_cache *net_tls_cache_new(void) {
     net_tls_cache *cache = cg_calloc(1, sizeof *cache);
@@ -265,6 +273,8 @@ static int bio_send(void *context, const unsigned char *data, size_t len) {
     net_tls *tls = context;
     if (len > INT_MAX) len = INT_MAX;
     for (;;) {
+        if (!net_sock_apply_deadline(tls->fd, tls->idle_timeout_ms, tls->deadline_ms, &tls->io))
+            return BIO_SEND_FAILED;
 #ifdef MSG_NOSIGNAL
         ssize_t sent = send(tls->fd, data, len, MSG_NOSIGNAL);
 #else
@@ -272,6 +282,11 @@ static int bio_send(void *context, const unsigned char *data, size_t len) {
 #endif
         if (sent >= 0) return (int)sent;
         if (errno == EINTR) continue;
+        if ((errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) && tls->deadline_ms != 0 &&
+            (uint64_t)cg_mono_ms() >= tls->deadline_ms) {
+            net_io_set(&tls->io, NET_IO_TIMED_OUT, "Request exceeded overall resource timeout");
+            return BIO_SEND_FAILED;
+        }
         net_io_errno(&tls->io, errno);
         return BIO_SEND_FAILED;
     }
@@ -282,11 +297,21 @@ static int bio_recv(void *context, unsigned char *buffer, size_t len) {
     if (len > INT_MAX) len = INT_MAX;
     if (tls->spos == tls->slen) {
         tls->spos = tls->slen = 0;
+        if (!net_sock_apply_deadline(tls->fd, tls->idle_timeout_ms, tls->deadline_ms, &tls->io))
+            return BIO_RECV_FAILED;
         if (len >= TLS_SOCKET_BUFFER) {
             long direct = net_sock_recv(tls->fd, buffer, len, &tls->io);
+            if (direct < 0 && (tls->io.kind == NET_IO_WOULD_BLOCK || tls->io.kind == NET_IO_TIMED_OUT) &&
+                tls->deadline_ms != 0 && (uint64_t)cg_mono_ms() >= tls->deadline_ms) {
+                net_io_set(&tls->io, NET_IO_TIMED_OUT, "Request exceeded overall resource timeout");
+            }
             return direct < 0 ? BIO_RECV_FAILED : (int)direct;
         }
         long read = net_sock_recv(tls->fd, tls->sbuf, TLS_SOCKET_BUFFER, &tls->io);
+        if (read < 0 && (tls->io.kind == NET_IO_WOULD_BLOCK || tls->io.kind == NET_IO_TIMED_OUT) &&
+            tls->deadline_ms != 0 && (uint64_t)cg_mono_ms() >= tls->deadline_ms) {
+            net_io_set(&tls->io, NET_IO_TIMED_OUT, "Request exceeded overall resource timeout");
+        }
         if (read <= 0) return read < 0 ? BIO_RECV_FAILED : 0;
         tls->slen = (size_t)read;
     }
@@ -602,7 +627,7 @@ static bool verify_peer(net_tls *tls, const cg_host *host, const char *name, boo
 /* ---- connections */
 
 net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, uint16_t port, net_tls_cache *cache,
-                         net_io_error *err) {
+                         uint64_t idle_timeout_ms, uint64_t deadline_ms, net_io_error *err) {
     pthread_once(&tls_once, tls_init);
     /* ureq passes the URL host; IPv6 literals lose their brackets. */
     const char *start = server_name;
@@ -635,6 +660,8 @@ net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, u
     free(lower_name);
     net_tls *tls = cg_calloc(1, sizeof *tls);
     tls->fd = fd;
+    tls->idle_timeout_ms = idle_timeout_ms;
+    tls->deadline_ms = deadline_ms;
     tls->sbuf = cg_malloc(TLS_SOCKET_BUFFER);
     mbedtls_ssl_init(&tls->ssl);
     int ret = mbedtls_ssl_setup(&tls->ssl, &tls_conf);

@@ -1281,15 +1281,14 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
         bool is_retry = has_existing && (cg_bundle_info_is_error(&existing) || cg_bundle_info_is_downloading(&existing) ||
                                          cg_bundle_info_is_deleted(&existing) || cg_bundle_info_is_deleting(&existing) ||
                                          !existing_on_disk);
-        int retry_before = cg_store_incomplete_retry_count(engine, latest_version);
-        if (!cg_store_charge_incomplete_retry(engine, latest_version, is_retry)) {
+        bool retry_charged = false;
+        if (!cg_store_charge_incomplete_retry(engine, latest_version, is_retry, &retry_charged)) {
             const char *abort_msg = "Incomplete download retry limit reached. Aborting update.";
             cg_error_log(host, "%s", abort_msg);
             cg_cycle_end end = cg_flow_cycle_end(abort_msg, latest_version, &current, true, planned);
             cg_flow_end_update_cycle(engine, &end);
             goto done;
         }
-        bool retry_charged = cg_store_incomplete_retry_count(engine, latest_version) > retry_before;
         if (!download_latest(engine, response, url, latest_version, session_key, planned, &existing, has_existing,
                              retry_charged, &next)) {
             goto done;
@@ -1908,14 +1907,13 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
             if (has_existing) cg_bundle_info_clear(&existing);
             goto done_latest;
         }
-        int retry_before = cg_store_incomplete_retry_count(engine, latest_version);
-        if (!cg_store_charge_incomplete_retry(engine, latest_version, has_existing)) {
+        bool retry_charged = false;
+        if (!cg_store_charge_incomplete_retry(engine, latest_version, has_existing, &retry_charged)) {
             out = cj_objv("status", cj_str("failed"), "error", cj_str("retry_limit_reached"), "message",
                           cj_str("Incomplete download retry limit reached or bundle is blocked"), NULL);
             if (has_existing) cg_bundle_info_clear(&existing);
             goto done_latest;
         }
-        bool retry_charged = cg_store_incomplete_retry_count(engine, latest_version) > retry_before;
         if (has_existing) {
             (void)cg_store_clear_next_bundle_if_matches(engine, existing.id);
             cg_store_delete_bundle(engine, existing.id, true, true);

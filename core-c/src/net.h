@@ -27,6 +27,7 @@
 /* Largest non-download response body accepted (JSON API responses). */
 #define CG_NET_MAX_API_BODY_BYTES (16u * 1024u * 1024u)
 #define CG_NET_MAX_REDIRECTS 5
+#define CG_NET_MAX_RESOURCE_TIMEOUT_MS 600000ull
 
 /* ---- errors (Rust NetError / NetErrorKind) */
 typedef enum {
@@ -134,6 +135,9 @@ void cg_http_set_user_agent(cg_http *http, const char *user_agent);
 char *cg_http_get_user_agent(cg_http *http);
 /* Connect/read/write timeout (0 keeps the 20 s default). Downloads use at least 60 s. */
 void cg_http_set_timeout(cg_http *http, uint64_t timeout_ms);
+/* Overall request deadline across connect, redirects, and body reads (0 = default 600 s;
+ * nonzero clamped to 1..=600000 ms). */
+void cg_http_set_resource_timeout_ms(cg_http *http, uint64_t timeout_ms);
 void cg_http_set_allow_https_to_http_redirect(cg_http *http, bool allow);
 /* Defaults to true in cg_http_new. When true, non-HTTPS URLs and redirects are rejected
  * (overriding allow_https_to_http_redirect). */

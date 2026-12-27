@@ -400,18 +400,8 @@ static bool apk_copy_if_matches(const char *apk, const builtin_hash_table *table
     if (reader) {
         cg_error ignored = CG_ERROR_INIT;
         char *written = NULL;
-        /* When table hash + uncompressed size matched we copy without re-hashing the APK entry;
-         * wait: cg_fsutil_write_verified with expected==NULL writes atomically and computes hash,
-         * so reuse write_verified(reader, target, NULL, &written, &ignored) -> single pass! */
-        if (verdict == 1) {
-            copied = cg_fsutil_write_verified_limited(reader, target, NULL, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
-                                                      &written, &ignored) &&
-                     written;
-        } else {
-            copied = cg_fsutil_write_verified_limited(reader, target, hash, CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
-                                                      &written, &ignored) &&
-                     written;
-        }
+        /* Trusted local builtin APK reuse matches apk_matches, disk builtin reuse, and Rust. */
+        copied = cg_fsutil_write_verified(reader, target, verdict == 1 ? NULL : hash, &written, &ignored) && written;
         free(written);
         cg_err_clear(&ignored);
         cg_reader_free(reader);

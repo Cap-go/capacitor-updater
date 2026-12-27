@@ -92,6 +92,9 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
     if (!opt_i64(input, "timeoutMs", &has_timeout, &timeout_ms, err)) return true;
     if (!has_timeout) timeout_ms = 10000;
     if (timeout_ms < 1) timeout_ms = 1;
+    bool has_resource_timeout;
+    int64_t resource_timeout_ms = 0;
+    if (!opt_i64(input, "resourceTimeoutMs", &has_resource_timeout, &resource_timeout_ms, err)) return true;
     bool use_engine_http = cj_get_bool(input, "useEngineHttp", false);
     bool https_only = cj_get_bool(input, "httpsOnly", false);
     bool allow_downgrade = cj_get_bool(input, "allowDowngrade", false);
@@ -101,6 +104,10 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
     cg_http *client = NULL;
     if (use_engine_http) {
         client = engine->http;
+        if (has_timeout) cg_http_set_timeout(client, (uint64_t)timeout_ms);
+        if (has_resource_timeout) {
+            cg_http_set_resource_timeout_ms(client, resource_timeout_ms <= 0 ? 0 : (uint64_t)resource_timeout_ms);
+        }
         if (cj_has(input, "httpsOnly")) cg_http_set_https_only(client, https_only);
         if (cj_has(input, "allowDowngrade")) cg_http_set_allow_https_to_http_redirect(client, allow_downgrade);
         if (cj_has(input, "http3")) cg_http_set_http3(client, http3);
@@ -108,6 +115,9 @@ static bool http_request(struct cg_engine *engine, const cj *input, cj **result,
         char *user_agent = user_agent_input ? cg_strdup(user_agent_input) : cg_engine_user_agent(engine);
         client = cg_http_new(&engine->host, user_agent, (uint64_t)timeout_ms);
         free(user_agent);
+        if (has_resource_timeout) {
+            cg_http_set_resource_timeout_ms(client, resource_timeout_ms <= 0 ? 0 : (uint64_t)resource_timeout_ms);
+        }
         cg_http_set_https_only(client, https_only);
         cg_http_set_allow_https_to_http_redirect(client, allow_downgrade);
         cg_http_set_http3(client, http3);

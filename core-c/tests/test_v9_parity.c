@@ -20,6 +20,7 @@
 #include <locale.h>
 #include <math.h>
 #include <netinet/in.h>
+#include <poll.h>
 #ifdef __APPLE__
 #include <xlocale.h>
 #endif
@@ -5759,6 +5760,518 @@ static bool test_42_plain_reload_watchdog_reset_and_bg_install_races(void) {
     return true;
 }
 
+typedef enum {
+    DL_MODE_TRICKLE = 0,
+    DL_MODE_SILENT = 1,
+    DL_MODE_SLOW_REDIRECT = 2,
+    DL_MODE_KEEPALIVE = 3,
+} deadline_srv_mode;
+
+typedef struct {
+    int listen_fd;
+    deadline_srv_mode mode;
+    int interval_ms;
+    int body_bytes;
+    int redirect_delay_ms;
+    atomic_bool stop;
+    atomic_int accepts;
+    atomic_int requests_served;
+} deadline_http_server;
+
+static bool read_http_req_head(int fd, char *buf, size_t cap, atomic_bool *stop) {
+    size_t used = 0;
+    while (used < cap - 1 && !atomic_load(stop)) {
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        int ready = poll(&pfd, 1, 50);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (ready == 0) continue;
+        ssize_t n = recv(fd, buf + used, cap - 1 - used, 0);
+        if (n <= 0) return false;
+        used += (size_t)n;
+        buf[used] = '\0';
+        if (strstr(buf, "\r\n\r\n")) return true;
+    }
+    return false;
+}
+
+static void sleep_interruptible_ms(int total_ms, atomic_bool *stop) {
+    int elapsed = 0;
+    while (elapsed < total_ms && !atomic_load(stop)) {
+        int step = total_ms - elapsed;
+        if (step > 20) step = 20;
+        usleep((useconds_t)step * 1000u);
+        elapsed += step;
+    }
+}
+
+static void *deadline_srv_main(void *ctx) {
+    deadline_http_server *srv = ctx;
+    while (!atomic_load(&srv->stop)) {
+        struct pollfd lpfd = {.fd = srv->listen_fd, .events = POLLIN};
+        int lready = poll(&lpfd, 1, 50);
+        if (lready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (lready == 0) continue;
+        int client = accept(srv->listen_fd, NULL, NULL);
+        if (client < 0) break;
+        atomic_fetch_add(&srv->accepts, 1);
+        char req[4096];
+        if (srv->mode == DL_MODE_KEEPALIVE) {
+            while (!atomic_load(&srv->stop) && read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                int idx = atomic_fetch_add(&srv->requests_served, 1) + 1;
+                char body[16];
+                int blen = snprintf(body, sizeof body, "ok%d", idx);
+                char resp[256];
+                int rlen = snprintf(resp, sizeof resp,
+                                    "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n%s", blen,
+                                    body);
+                (void)send(client, resp, (size_t)rlen, 0);
+            }
+        } else if (srv->mode == DL_MODE_SLOW_REDIRECT) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                int idx = atomic_fetch_add(&srv->requests_served, 1) + 1;
+                sleep_interruptible_ms(srv->redirect_delay_ms, &srv->stop);
+                char resp[256];
+                int rlen = 0;
+                if (strstr(req, "GET /hop2 ") != NULL) {
+                    rlen = snprintf(resp, sizeof resp,
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                } else {
+                    rlen = snprintf(resp, sizeof resp,
+                                    "HTTP/1.1 302 Found\r\nLocation: /hop2\r\nContent-Length: 0\r\n"
+                                    "Connection: close\r\n\r\n");
+                }
+                (void)idx;
+                (void)send(client, resp, (size_t)rlen, 0);
+            }
+        } else if (srv->mode == DL_MODE_SILENT) {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                sleep_interruptible_ms(2000, &srv->stop);
+            }
+        } else {
+            if (read_http_req_head(client, req, sizeof req, &srv->stop)) {
+                atomic_fetch_add(&srv->requests_served, 1);
+                char head[128];
+                int hlen = snprintf(head, sizeof head,
+                                    "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+                                    srv->body_bytes);
+                if (send(client, head, (size_t)hlen, 0) > 0) {
+                    for (int i = 0; i < srv->body_bytes && !atomic_load(&srv->stop); i++) {
+                        uint8_t byte = 'x';
+                        ssize_t s = send(client, &byte, 1, 0);
+                        if (s <= 0) break;
+                        sleep_interruptible_ms(srv->interval_ms, &srv->stop);
+                    }
+                }
+            }
+        }
+        close(client);
+    }
+    return NULL;
+}
+
+static bool start_deadline_srv(deadline_http_server *srv, pthread_t *th, uint16_t *port_out, deadline_srv_mode mode,
+                               int interval_ms, int body_bytes, int redirect_delay_ms) {
+    memset(srv, 0, sizeof *srv);
+    srv->listen_fd = -1;
+    srv->mode = mode;
+    srv->interval_ms = interval_ms;
+    srv->body_bytes = body_bytes;
+    srv->redirect_delay_ms = redirect_delay_ms;
+    atomic_init(&srv->stop, false);
+    atomic_init(&srv->accepts, 0);
+    atomic_init(&srv->requests_served, 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return false;
+    }
+    socklen_t alen = sizeof addr;
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        close(fd);
+        return false;
+    }
+    srv->listen_fd = fd;
+    *port_out = ntohs(addr.sin_port);
+    if (pthread_create(th, NULL, deadline_srv_main, srv) != 0) {
+        close(fd);
+        srv->listen_fd = -1;
+        return false;
+    }
+    return true;
+}
+
+static void stop_deadline_srv(deadline_http_server *srv, pthread_t th) {
+    atomic_store(&srv->stop, true);
+    pthread_join(th, NULL);
+    if (srv->listen_fd >= 0) close(srv->listen_fd);
+    srv->listen_fd = -1;
+}
+
+static bool test_42_http_overall_resource_deadline(void) {
+    char *dir = make_subdir("http-deadline");
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+
+    /* 1. Trickle cg_http_download (idle=60s, resource=250ms). */
+    deadline_http_server s1;
+    pthread_t th1;
+    uint16_t p1 = 0;
+    CHECK(start_deadline_srv(&s1, &th1, &p1, DL_MODE_TRICKLE, 30, 200, 0), "start trickle download server");
+    char *u1 = cg_fmt("http://127.0.0.1:%u/dl", (unsigned)p1);
+    int64_t t0 = mono_ms();
+    cj *r1 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u1), "download", cj_bool(true), "timeoutMs", cj_u64(60000),
+                                      "resourceTimeoutMs", cj_u64(250), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    int64_t e1 = mono_ms() - t0;
+    stop_deadline_srv(&s1, th1);
+    free(u1);
+    char *r1_txt = cj_print(r1);
+    bool ok1 = !cj_get_bool(r1, "ok", true) && r1_txt && strstr(r1_txt, "timeout") != NULL &&
+               strstr(r1_txt, "Request exceeded overall resource timeout") != NULL && e1 < 2500;
+    free(r1_txt);
+    cj_free(r1);
+    CHECK(ok1, "trickle download must hit overall deadline (elapsed=%" PRId64 " ms)", e1);
+
+    /* 2. Trickle cg_http_send (idle=150ms, resource=400ms). */
+    deadline_http_server s2;
+    pthread_t th2;
+    uint16_t p2 = 0;
+    CHECK(start_deadline_srv(&s2, &th2, &p2, DL_MODE_TRICKLE, 40, 200, 0), "start trickle send server");
+    char *u2 = cg_fmt("http://127.0.0.1:%u/send", (unsigned)p2);
+    t0 = mono_ms();
+    cj *r2 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u2), "download", cj_bool(false), "timeoutMs", cj_u64(150),
+                                      "resourceTimeoutMs", cj_u64(400), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    int64_t e2 = mono_ms() - t0;
+    stop_deadline_srv(&s2, th2);
+    free(u2);
+    char *r2_txt = cj_print(r2);
+    bool ok2 = !cj_get_bool(r2, "ok", true) && r2_txt && strstr(r2_txt, "timeout") != NULL &&
+               strstr(r2_txt, "Request exceeded overall resource timeout") != NULL && e2 >= 300 && e2 < 2500;
+    free(r2_txt);
+    cj_free(r2);
+    CHECK(ok2, "trickle send must hit overall deadline (elapsed=%" PRId64 " ms)", e2);
+
+    /* 3. Silent idle timeout preservation (idle=150ms, resource=5000ms). */
+    deadline_http_server s3;
+    pthread_t th3;
+    uint16_t p3 = 0;
+    CHECK(start_deadline_srv(&s3, &th3, &p3, DL_MODE_SILENT, 0, 0, 0), "start silent server");
+    char *u3 = cg_fmt("http://127.0.0.1:%u/silent", (unsigned)p3);
+    t0 = mono_ms();
+    cj *r3 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u3), "download", cj_bool(false), "timeoutMs", cj_u64(150),
+                                      "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    int64_t e3 = mono_ms() - t0;
+    stop_deadline_srv(&s3, th3);
+    free(u3);
+    char *r3_txt = cj_print(r3);
+    bool ok3 = !cj_get_bool(r3, "ok", true) && r3_txt && strstr(r3_txt, "timeout") != NULL &&
+               strstr(r3_txt, "Request exceeded overall resource timeout") == NULL && e3 < 1500;
+    free(r3_txt);
+    cj_free(r3);
+    CHECK(ok3, "silent server must hit idle timeout, not overall deadline (elapsed=%" PRId64 " ms)", e3);
+
+    /* 4. Slow redirect exceeding overall deadline (idle=2000ms, resource=250ms, 2 hops x 180ms). */
+    deadline_http_server s4;
+    pthread_t th4;
+    uint16_t p4 = 0;
+    CHECK(start_deadline_srv(&s4, &th4, &p4, DL_MODE_SLOW_REDIRECT, 0, 0, 180), "start redirect server");
+    char *u4 = cg_fmt("http://127.0.0.1:%u/hop1", (unsigned)p4);
+    t0 = mono_ms();
+    cj *r4 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u4), "download", cj_bool(false), "timeoutMs", cj_u64(2000),
+                                      "resourceTimeoutMs", cj_u64(250), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    int64_t e4 = mono_ms() - t0;
+    stop_deadline_srv(&s4, th4);
+    free(u4);
+    char *r4_txt = cj_print(r4);
+    bool ok4 = !cj_get_bool(r4, "ok", true) && r4_txt && strstr(r4_txt, "timeout") != NULL &&
+               strstr(r4_txt, "Request exceeded overall resource timeout") != NULL && e4 < 2000;
+    free(r4_txt);
+    cj_free(r4);
+    CHECK(ok4, "slow redirect must hit overall deadline (elapsed=%" PRId64 " ms)", e4);
+
+    /* 5. Keep-alive pooled connection reuse without stale deadline leakage. */
+    deadline_http_server s5;
+    pthread_t th5;
+    uint16_t p5 = 0;
+    CHECK(start_deadline_srv(&s5, &th5, &p5, DL_MODE_KEEPALIVE, 0, 0, 0), "start keepalive server");
+    char *u5 = cg_fmt("http://127.0.0.1:%u/ka", (unsigned)p5);
+    cj *k1 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u5), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(5000),
+                                      "resourceTimeoutMs", cj_u64(200), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    bool k1_ok = cj_get_bool(k1, "ok", false) &&
+                 streq(cj_get_str(cj_get(k1, "value"), "bodyHex"), "6f6b31");
+    cj_free(k1);
+    usleep(300000);
+    cj *k2 = engine_call_take(eng, "test.http",
+                              cj_objv("url", cj_str(u5), "useEngineHttp", cj_bool(true), "timeoutMs", cj_u64(5000),
+                                      "resourceTimeoutMs", cj_u64(5000), "httpsOnly", cj_bool(false), "http3",
+                                      cj_bool(false), NULL));
+    bool k2_ok = cj_get_bool(k2, "ok", false) &&
+                 streq(cj_get_str(cj_get(k2, "value"), "bodyHex"), "6f6b32");
+    cj_free(k2);
+    int accepts = atomic_load(&s5.accepts);
+    int served = atomic_load(&s5.requests_served);
+    stop_deadline_srv(&s5, th5);
+    free(u5);
+    CHECK(k1_ok && k2_ok && accepts == 1 && served == 2,
+          "keep-alive connection must be reused without stale deadline (k1=%d k2=%d accepts=%d served=%d)", k1_ok,
+          k2_ok, accepts, served);
+
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
+typedef struct {
+    CapgoEngine *eng_charge;
+    CapgoEngine *eng_refund;
+    const char *version;
+    int iterations;
+    bool mode_non_retry;
+    bool ok;
+    int charged_count;
+} retry_race_args;
+
+static void *retry_race_main(void *ctx) {
+    retry_race_args *a = ctx;
+    a->ok = true;
+    a->charged_count = 0;
+    for (int i = 0; i < a->iterations; i++) {
+        if (a->mode_non_retry) {
+            cj *res = engine_call_take(
+                a->eng_charge, "test.chargeIncompleteRetry",
+                cj_objv("version", cj_str(a->version), "admittedRetry", cj_bool(false), NULL));
+            const cj *val = cj_get(res, "value");
+            if (!cj_get_bool(res, "ok", false) || !cj_get_bool(val, "admitted", false) ||
+                cj_get_bool(val, "charged", true)) {
+                a->ok = false;
+            }
+            cj_free(res);
+        } else {
+            cj *res = engine_call_take(
+                a->eng_charge, "test.chargeIncompleteRetry",
+                cj_objv("version", cj_str(a->version), "admittedRetry", cj_bool(true), NULL));
+            const cj *val = cj_get(res, "value");
+            bool admitted = cj_get_bool(val, "admitted", false);
+            bool charged = cj_get_bool(val, "charged", false);
+            if (!cj_get_bool(res, "ok", false) || !admitted || !charged) {
+                a->ok = false;
+            } else {
+                a->charged_count++;
+            }
+            cj_free(res);
+            cj_free(engine_call_take(a->eng_refund, "test.refundIncompleteRetry",
+                                     cj_objv("version", cj_str(a->version), NULL)));
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    CapgoEngine *eng;
+    const char *version;
+    int iterations;
+    int charged_count;
+    bool ok;
+} retry_interleave_args;
+
+static void *retry_charge_only_main(void *ctx) {
+    retry_interleave_args *a = ctx;
+    a->ok = true;
+    a->charged_count = 0;
+    for (int i = 0; i < a->iterations; i++) {
+        cj *res = engine_call_take(a->eng, "test.chargeIncompleteRetry",
+                                   cj_objv("version", cj_str(a->version), "admittedRetry", cj_bool(true), NULL));
+        const cj *val = cj_get(res, "value");
+        if (!cj_get_bool(res, "ok", false)) {
+            a->ok = false;
+        } else if (cj_get_bool(val, "admitted", false) && cj_get_bool(val, "charged", false)) {
+            a->charged_count++;
+        }
+        cj_free(res);
+    }
+    return NULL;
+}
+
+static void *retry_refund_only_main(void *ctx) {
+    retry_interleave_args *a = ctx;
+    a->ok = true;
+    for (int i = 0; i < a->iterations; i++) {
+        cj *res = engine_call_take(a->eng, "test.refundIncompleteRetry", cj_objv("version", cj_str(a->version), NULL));
+        if (!cj_get_bool(res, "ok", false)) a->ok = false;
+        cj_free(res);
+    }
+    return NULL;
+}
+
+static bool test_44_atomic_retry_charge_flag(void) {
+    char *dir = make_subdir("atomic-retry-charge");
+    mock_host *h = mock_host_new();
+    h->free_on_release = false;
+    CapgoEngine *ea = make_engine(dir, h, NULL);
+    CapgoEngine *eb = make_engine(dir, h, NULL);
+
+    /* 1. Single-threaded branch coverage of charged_out. */
+    cj *c0 = engine_call_take(ea, "test.chargeIncompleteRetry",
+                              cj_objv("version", cj_str("4.0.0"), "admittedRetry", cj_bool(false), NULL));
+    int64_t cnt = -1;
+    cj_as_i64(cj_get(cj_get(c0, "value"), "count"), &cnt);
+    bool b0 = cj_get_bool(c0, "ok", false) && cj_get_bool(cj_get(c0, "value"), "admitted", false) &&
+              !cj_get_bool(cj_get(c0, "value"), "charged", true) && cnt == 0;
+    cj_free(c0);
+    CHECK(b0, "unreserved non-retry must be admitted without charging");
+
+    cj_free(engine_call_take(ea, "test.reserveIncompleteRetry", cj_objv("version", cj_str("4.0.0"), NULL)));
+    cj *c1 = engine_call_take(ea, "test.chargeIncompleteRetry",
+                              cj_objv("version", cj_str("4.0.0"), "admittedRetry", cj_bool(false), NULL));
+    cj_as_i64(cj_get(cj_get(c1, "value"), "count"), &cnt);
+    bool b1 = cj_get_bool(c1, "ok", false) && cj_get_bool(cj_get(c1, "value"), "admitted", false) &&
+              cj_get_bool(cj_get(c1, "value"), "charged", false) && cnt == 1;
+    cj_free(c1);
+    CHECK(b1, "reserved non-retry must charge once and set count=1");
+
+    cj *c1b = engine_call_take(ea, "test.chargeIncompleteRetry",
+                               cj_objv("version", cj_str("4.0.0"), "admittedRetry", cj_bool(false), NULL));
+    cj_as_i64(cj_get(cj_get(c1b, "value"), "count"), &cnt);
+    bool b1b = cj_get_bool(c1b, "ok", false) && cj_get_bool(cj_get(c1b, "value"), "admitted", false) &&
+               !cj_get_bool(cj_get(c1b, "value"), "charged", true) && cnt == 1;
+    cj_free(c1b);
+    CHECK(b1b, "repeat unreserved non-retry must not charge");
+
+    cj *c2 = engine_call_take(ea, "test.chargeIncompleteRetry",
+                              cj_objv("version", cj_str("4.0.0"), "admittedRetry", cj_bool(true), NULL));
+    cj_as_i64(cj_get(cj_get(c2, "value"), "count"), &cnt);
+    bool b2 = cj_get_bool(c2, "ok", false) && cj_get_bool(cj_get(c2, "value"), "admitted", false) &&
+              cj_get_bool(cj_get(c2, "value"), "charged", false) && cnt == 2;
+    cj_free(c2);
+    cj *c3 = engine_call_take(ea, "test.chargeIncompleteRetry",
+                              cj_objv("version", cj_str("4.0.0"), "admittedRetry", cj_bool(true), NULL));
+    cj_as_i64(cj_get(cj_get(c3, "value"), "count"), &cnt);
+    bool b3 = cj_get_bool(c3, "ok", false) && cj_get_bool(cj_get(c3, "value"), "admitted", false) &&
+              cj_get_bool(cj_get(c3, "value"), "charged", false) && cnt == 3;
+    cj_free(c3);
+    cj *c4 = engine_call_take(ea, "test.chargeIncompleteRetry",
+                              cj_objv("version", cj_str("4.0.0"), "admittedRetry", cj_bool(true), NULL));
+    cj_as_i64(cj_get(cj_get(c4, "value"), "count"), &cnt);
+    bool b4 = cj_get_bool(c4, "ok", false) && !cj_get_bool(cj_get(c4, "value"), "admitted", true) &&
+              !cj_get_bool(cj_get(c4, "value"), "charged", true) && cnt == 3;
+    cj_free(c4);
+    CHECK(b2 && b3 && b4, "admitted retry must charge to 3 and then reject without charging");
+
+    /* 2. Concurrent charge/refund vs non-retry across peer engines sharing storage_root. */
+    retry_race_args ra = {
+        .eng_charge = ea, .eng_refund = eb, .version = "4.0.1", .iterations = 200, .mode_non_retry = false};
+    retry_race_args rb = {
+        .eng_charge = eb, .eng_refund = ea, .version = "4.0.1", .iterations = 200, .mode_non_retry = true};
+    pthread_t ta, tb;
+    CHECK(pthread_create(&ta, NULL, retry_race_main, &ra) == 0, "spawn retry charge/refund thread");
+    CHECK(pthread_create(&tb, NULL, retry_race_main, &rb) == 0, "spawn non-retry observer thread");
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    char *after_401 = mh_kv_get(h, "capgo_incomplete_retry_count_4.0.1");
+    bool race_ok = ra.ok && rb.ok && ra.charged_count == 200 && after_401 == NULL;
+    free(after_401);
+    CHECK(race_ok, "concurrent charge/refund and non-retry must stay exact (a=%d b=%d charged=%d)", ra.ok, rb.ok,
+          ra.charged_count);
+
+    /* 3. Interleaved charge-only and refund-only on pre-seeded count=1 must never lose updates. */
+    cj_free(engine_call_take(ea, "test.chargeIncompleteRetry",
+                             cj_objv("version", cj_str("4.0.3"), "admittedRetry", cj_bool(true), NULL)));
+    retry_interleave_args ia = {.eng = ea, .version = "4.0.3", .iterations = 100};
+    retry_interleave_args ib = {.eng = eb, .version = "4.0.3", .iterations = 100};
+    CHECK(pthread_create(&ta, NULL, retry_charge_only_main, &ia) == 0, "spawn charge-only thread");
+    CHECK(pthread_create(&tb, NULL, retry_refund_only_main, &ib) == 0, "spawn refund-only thread");
+    pthread_join(ta, NULL);
+    pthread_join(tb, NULL);
+    CHECK(ia.ok && ib.ok && ia.charged_count > 0, "interleaved charge/refund completed (charged=%d)",
+          ia.charged_count);
+
+    /* 4. End-to-end flow.c: uncharged fresh low-disk-space refusal keeps seeded count=2; existing error refunds. */
+    mock_server *srv = server_start();
+    CHECK(srv != NULL, "start mock server for test_44");
+    char *fdir = make_subdir("flow-retry-flag");
+    mock_host *fh = mock_host_new();
+    char *update_url = cg_fmt("http://127.0.0.1:%u/updates", (unsigned)srv->port);
+    char *zip_url = cg_fmt("http://127.0.0.1:%u/bundle.zip", (unsigned)srv->port);
+    cj *fextra = cj_objv("platform", cj_str("android"), "httpsOnly", cj_bool(false), "statsUrl", cj_str(""),
+                         "updateUrl", cj_str(update_url), NULL);
+    CapgoEngine *feng = make_engine(fdir, fh, fextra);
+    cj_free(fextra);
+    cj_free(engine_call_take(feng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(1024), NULL)));
+    pthread_mutex_lock(&fh->lock);
+    cj_set(fh->kv, "capgo_incomplete_retry_count_4.0.2", cj_str("2"));
+    pthread_mutex_unlock(&fh->lock);
+    cj *hl_in = cj_objv("config",
+                        cj_objv("autoUpdate", cj_str("atBackground"), "httpsOnly", cj_bool(false), "updateUrl",
+                                cj_str(update_url), "statsUrl", cj_str(""), NULL),
+                        "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    char *reply = cg_fmt("{\"version\":\"4.0.2\",\"url\":\"%s\",\"checksum\":\"abc\"}", zip_url);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply);
+    cj *fr1 = engine_call(feng, "headlessUpdateCheck", hl_in);
+    char *c_after_fresh = mh_kv_get(fh, "capgo_incomplete_retry_count_4.0.2");
+    bool fresh_unchanged = cj_get_bool(fr1, "ok", false) &&
+                           streq(cj_get_str(cj_get(fr1, "value"), "error"), "insufficient_disk_space") &&
+                           streq(c_after_fresh, "2");
+    free(c_after_fresh);
+    cj_free(fr1);
+
+    cj_free(engine_call_take(
+        feng, "bundleSave",
+        cj_objv("id", cj_str("errat00001"), "bundle",
+                cj_objv("id", cj_str("errat00001"), "version", cj_str("4.0.2"), "downloaded",
+                        cj_str("2024-01-01T00:00:00.000Z"), "checksum", cj_str("abc"), "status", cj_str("error"),
+                        NULL),
+                NULL)));
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply);
+    cj *fr2 = engine_call(feng, "headlessUpdateCheck", hl_in);
+    char *c_after_retry = mh_kv_get(fh, "capgo_incomplete_retry_count_4.0.2");
+    bool retry_refunded = cj_get_bool(fr2, "ok", false) &&
+                          streq(cj_get_str(cj_get(fr2, "value"), "error"), "insufficient_disk_space") &&
+                          streq(c_after_retry, "2");
+    free(c_after_retry);
+    cj_free(fr2);
+    cj_free(hl_in);
+    free(reply);
+    free(update_url);
+    free(zip_url);
+    capgo_engine_free(feng);
+    server_stop(srv);
+    rm_tree_shell(fdir);
+    free(fdir);
+    CHECK(fresh_unchanged && retry_refunded,
+          "flow headlessUpdateCheck must honor charged_out (fresh=%d retry=%d)", fresh_unchanged, retry_refunded);
+
+    capgo_engine_free(ea);
+    h->free_on_release = true;
+    capgo_engine_free(eb);
+    rm_tree_shell(dir);
+    free(dir);
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -5824,6 +6337,8 @@ int main(int argc, char **argv) {
         {"41_zip_entry_limit_and_brotli_size_limit", test_41_zip_entry_limit_and_brotli_size_limit},
         {"42_plain_reload_watchdog_reset_and_bg_install_races",
          test_42_plain_reload_watchdog_reset_and_bg_install_races},
+        {"43_http_overall_resource_deadline", test_42_http_overall_resource_deadline},
+        {"44_atomic_retry_charge_flag", test_44_atomic_retry_charge_flag},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

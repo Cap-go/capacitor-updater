@@ -984,9 +984,13 @@ bool cg_store_clear_next_bundle_if_current(cg_engine *engine) {
 
 int cg_store_incomplete_retry_count(cg_engine *engine, const char *version) {
     if (!version || !*version) return 0;
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    cg_lock(&engine->retry_lock);
     char *key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
     char *raw = kv(engine, key);
     free(key);
+    cg_unlock(&engine->retry_lock);
+    cg_engine_storage_unlock(sl);
     int64_t count = 0;
     if (!raw || !cg_parse_i64(raw, &count) || count < 0) count = 0;
     free(raw);
@@ -995,13 +999,19 @@ int cg_store_incomplete_retry_count(cg_engine *engine, const char *version) {
 
 void cg_store_reserve_incomplete_retry(cg_engine *engine, const char *version) {
     if (!version || !*version) return;
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    cg_lock(&engine->retry_lock);
     char *key = retry_scoped_key(engine, "capgo_incomplete_retry_reserved_", version);
     cg_host_kv_set(&engine->host, key, "true");
     free(key);
+    cg_unlock(&engine->retry_lock);
+    cg_engine_storage_unlock(sl);
 }
 
-bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bool admitted_retry) {
+bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bool admitted_retry, bool *charged_out) {
+    if (charged_out) *charged_out = false;
     if (!version || !*version) return true;
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_lock(&engine->retry_lock);
     char *count_key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
     char *res_key = retry_scoped_key(engine, "capgo_incomplete_retry_reserved_", version);
@@ -1012,6 +1022,7 @@ bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bo
         free(count_key);
         free(res_key);
         cg_unlock(&engine->retry_lock);
+        cg_engine_storage_unlock(sl);
         return true;
     }
     char *count_raw = kv(engine, count_key);
@@ -1022,20 +1033,24 @@ bool cg_store_charge_incomplete_retry(cg_engine *engine, const char *version, bo
         free(count_key);
         free(res_key);
         cg_unlock(&engine->retry_lock);
+        cg_engine_storage_unlock(sl);
         return false;
     }
     char *next_text = cg_fmt("%" PRId64, count + 1);
     cg_host_kv_set(&engine->host, count_key, next_text);
     cg_host_kv_set(&engine->host, res_key, NULL);
+    if (charged_out) *charged_out = true;
     free(next_text);
     free(count_key);
     free(res_key);
     cg_unlock(&engine->retry_lock);
+    cg_engine_storage_unlock(sl);
     return true;
 }
 
 void cg_store_refund_incomplete_retry(cg_engine *engine, const char *version) {
     if (!version || !*version) return;
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
     cg_lock(&engine->retry_lock);
     char *count_key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
     char *count_raw = kv(engine, count_key);
@@ -1050,10 +1065,13 @@ void cg_store_refund_incomplete_retry(cg_engine *engine, const char *version) {
     free(count_raw);
     free(count_key);
     cg_unlock(&engine->retry_lock);
+    cg_engine_storage_unlock(sl);
 }
 
 void cg_store_reset_incomplete_retry(cg_engine *engine, const char *version) {
     if (!version || !*version) return;
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    cg_lock(&engine->retry_lock);
     char *count_key = retry_scoped_key(engine, "capgo_incomplete_retry_count_", version);
     char *res_key = retry_scoped_key(engine, "capgo_incomplete_retry_reserved_", version);
     char *block_key = retry_scoped_key(engine, "capgo_integrity_blocked_version_", version);
@@ -1066,6 +1084,8 @@ void cg_store_reset_incomplete_retry(cg_engine *engine, const char *version) {
     free(res_key);
     free(block_key);
     free(rep_key);
+    cg_unlock(&engine->retry_lock);
+    cg_engine_storage_unlock(sl);
 }
 
 void cg_store_mark_integrity_blocked_version(cg_engine *engine, const char *version) {
@@ -1086,6 +1106,8 @@ bool cg_store_is_integrity_blocked_version(cg_engine *engine, const char *versio
 }
 
 void cg_store_clear_incomplete_download_retry_state(cg_engine *engine, const char *bundle_id, const char *version) {
+    cg_storage_lock *sl = cg_engine_storage_lock(engine);
+    cg_lock(&engine->retry_lock);
     if (bundle_id && *bundle_id) {
         cg_store_clear_interrupted_bundle(engine, bundle_id);
         char *rep_key = cg_fmt("capgo_incomplete_fail_reported_%s", bundle_id);
@@ -1106,6 +1128,8 @@ void cg_store_clear_incomplete_download_retry_state(cg_engine *engine, const cha
         free(rec_key);
         free(pend_key);
     }
+    cg_unlock(&engine->retry_lock);
+    cg_engine_storage_unlock(sl);
 }
 
 void cg_store_mark_interrupted_bundle(cg_engine *engine, const char *bundle_id) {

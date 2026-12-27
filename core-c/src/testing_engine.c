@@ -14,6 +14,7 @@
 #include "engine/download.h"
 #include "engine/engine.h"
 #include "engine/plugin/plugin.h"
+#include "engine/store.h"
 #include "testing.h"
 
 bool cg_testing_engine(struct cg_engine *engine, const char *name, const cj *input, cj **result, cg_error *err);
@@ -66,6 +67,33 @@ bool cg_testing_engine(struct cg_engine *engine, const char *name, const cj *inp
             atomic_store(&engine->test_free_space_override, -1);
         }
         *result = cj_obj();
+    } else if (strcmp(name, "reserveIncompleteRetry") == 0) {
+        const char *version = req_str(input, "version", err);
+        if (version) {
+            cg_store_reserve_incomplete_retry(engine, version);
+            *result = cj_objv("count", cj_i64(cg_store_incomplete_retry_count(engine, version)), NULL);
+        } else {
+            *result = NULL;
+        }
+    } else if (strcmp(name, "chargeIncompleteRetry") == 0) {
+        const char *version = req_str(input, "version", err);
+        if (version) {
+            bool admitted_retry = cj_get_bool(input, "admittedRetry", false);
+            bool charged = false;
+            bool admitted = cg_store_charge_incomplete_retry(engine, version, admitted_retry, &charged);
+            *result = cj_objv("admitted", cj_bool(admitted), "charged", cj_bool(charged), "count",
+                              cj_i64(cg_store_incomplete_retry_count(engine, version)), NULL);
+        } else {
+            *result = NULL;
+        }
+    } else if (strcmp(name, "refundIncompleteRetry") == 0) {
+        const char *version = req_str(input, "version", err);
+        if (version) {
+            cg_store_refund_incomplete_retry(engine, version);
+            *result = cj_objv("count", cj_i64(cg_store_incomplete_retry_count(engine, version)), NULL);
+        } else {
+            *result = NULL;
+        }
     } else {
         return false;
     }

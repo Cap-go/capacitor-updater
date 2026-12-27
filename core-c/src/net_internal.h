@@ -39,6 +39,7 @@ bool net_io_errno(net_io_error *err, int errnum);
 void net_io_clear(net_io_error *err);
 
 /* Blocking socket I/O (timeouts are SO_RCVTIMEO / SO_SNDTIMEO). recv: bytes, 0 at EOF, -1 on error. */
+bool net_sock_apply_deadline(int fd, uint64_t idle_ms, uint64_t deadline_ms, net_io_error *err);
 long net_sock_recv(int fd, uint8_t *buffer, size_t len, net_io_error *err);
 bool net_sock_send_all(int fd, const uint8_t *data, size_t len, net_io_error *err);
 
@@ -58,7 +59,8 @@ size_t net_tls_cache_entry_count(net_tls_cache *cache);
  * may be NULL (disables resumption). NULL with *err (Rust io::Error display) on failure; nothing
  * has been sent but the handshake. */
 net_tls *net_tls_connect(int fd, const cg_host *host, const char *server_name, uint16_t port, net_tls_cache *cache,
-                         net_io_error *err);
+                         uint64_t idle_timeout_ms, uint64_t deadline_ms, net_io_error *err);
+void net_tls_set_deadline(net_tls *tls, uint64_t idle_timeout_ms, uint64_t deadline_ms);
 /* Plaintext read: bytes, 0 at the end of the stream (close_notify), -1 on error. */
 long net_tls_read(net_tls *tls, uint8_t *buffer, size_t len, net_io_error *err);
 bool net_tls_write_all(net_tls *tls, const uint8_t *data, size_t len, net_io_error *err);
