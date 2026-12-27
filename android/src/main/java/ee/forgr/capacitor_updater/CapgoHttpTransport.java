@@ -49,8 +49,17 @@ import org.json.JSONObject;
 final class CapgoHttpTransport {
 
     private static final int READ_BUFFER_BYTES = 64 * 1024;
+    /** Overall cap on a single request's lifetime (matches the 10-minute timeout policy). */
+    static final long MAX_RESOURCE_TIMEOUT_MS = 600_000L;
+    /** Test hook to lower the overall resource timeout without waiting 600 s. */
+    static volatile long resourceTimeoutOverrideMs = 0L;
     /** After a cancel, how long to wait for HttpEngine to confirm it before giving up on the request. */
     private static final long CANCEL_GRACE_MS = 10_000;
+
+    static long effectiveResourceTimeoutMs() {
+        final long override = resourceTimeoutOverrideMs;
+        return override > 0 ? Math.min(MAX_RESOURCE_TIMEOUT_MS, override) : MAX_RESOURCE_TIMEOUT_MS;
+    }
 
     private CapgoHttpTransport() {}
 
@@ -562,9 +571,22 @@ final class CapgoHttpTransport {
                 return failed("network", e.getMessage());
             }
             boolean interrupted = false;
+            final long maxMs = effectiveResourceTimeoutMs();
+            final long overallDeadline = System.currentTimeMillis() + maxMs;
             long cancelDeadline = 0;
             while (!done) {
-                final long wait = cancelDeadline > 0 ? Math.max(1, cancelDeadline - System.currentTimeMillis()) : timeoutMs;
+                final long now = System.currentTimeMillis();
+                if (cancelReason == null && now >= overallDeadline) {
+                    cancel(request, "timeout", "Request exceeded overall resource timeout (" + maxMs + " ms)");
+                    cancelDeadline = now + CANCEL_GRACE_MS;
+                }
+                if (cancelDeadline > 0 && now >= cancelDeadline) {
+                    // HttpEngine never confirmed the cancel: stop waiting for it.
+                    finish(REDIRECT.equals(cancelReason) ? completed(protocol) : failed(cancelReason, cancelMessage));
+                    break;
+                }
+                final long wait =
+                    cancelDeadline > 0 ? Math.max(1, cancelDeadline - now) : Math.min(timeoutMs, Math.max(1, overallDeadline - now));
                 Runnable next;
                 try {
                     next = executor.queue.poll(wait, TimeUnit.MILLISECONDS);
@@ -583,8 +605,12 @@ final class CapgoHttpTransport {
                         cancel(request, "network", e.getMessage());
                     }
                 } else if (cancelReason == null) {
-                    // Idle timeout: nothing moved for timeoutMs.
-                    cancel(request, "timeout", "The request timed out (no progress for " + timeoutMs + " ms)");
+                    if (System.currentTimeMillis() >= overallDeadline) {
+                        cancel(request, "timeout", "Request exceeded overall resource timeout (" + maxMs + " ms)");
+                    } else {
+                        // Idle timeout: nothing moved for timeoutMs.
+                        cancel(request, "timeout", "The request timed out (no progress for " + timeoutMs + " ms)");
+                    }
                 } else if (System.currentTimeMillis() >= cancelDeadline) {
                     // HttpEngine never confirmed the cancel: stop waiting for it.
                     finish(REDIRECT.equals(cancelReason) ? completed(protocol) : failed(cancelReason, cancelMessage));
@@ -642,6 +668,9 @@ final class CapgoHttpTransport {
 
         @Override
         public void onResponseStarted(final UrlRequest request, final UrlResponseInfo info) {
+            if (cancelReason != null) {
+                return;
+            }
             protocol = info.getNegotiatedProtocol();
             learnAltSvc(info);
             if (CapgoCoreNative.httpHead(sink, info.getHttpStatusCode(), headersOf(info)) != 0) {
@@ -662,6 +691,9 @@ final class CapgoHttpTransport {
 
         @Override
         public void onReadCompleted(final UrlRequest request, final UrlResponseInfo info, final ByteBuffer buffer) {
+            if (cancelReason != null) {
+                return;
+            }
             buffer.flip();
             final int status;
             if (file == null) {

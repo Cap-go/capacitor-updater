@@ -17,6 +17,8 @@ pub enum ExtractError {
     PathEscape(String),
     /// A directory could not be created: stat `directory_path_fail`.
     Directory(String),
+    /// Volume does not have enough free space for the declared archive size.
+    InsufficientDiskSpace(String),
     /// Anything else (corrupt archive, CRC mismatch, I/O): stat `unzip_fail`.
     Failed(String),
     Cancelled,
@@ -28,6 +30,7 @@ impl ExtractError {
             ExtractError::WindowsPath(_) => Some("windows_path_fail"),
             ExtractError::PathEscape(_) => Some("canonical_path_fail"),
             ExtractError::Directory(_) => Some("directory_path_fail"),
+            ExtractError::InsufficientDiskSpace(_) => Some("insufficient_disk_space"),
             ExtractError::Failed(_) | ExtractError::Cancelled => None,
         }
     }
@@ -39,7 +42,7 @@ impl ExtractError {
             }
             ExtractError::PathEscape(name) => format!("Unzip failed: entry escapes bundle: {name}"),
             ExtractError::Directory(path) => format!("Failed to ensure directory: {path}"),
-            ExtractError::Failed(message) => message.clone(),
+            ExtractError::InsufficientDiskSpace(message) | ExtractError::Failed(message) => message.clone(),
             ExtractError::Cancelled => "download_stopped".to_string(),
         }
     }
@@ -88,6 +91,8 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Maximum total uncompressed size accepted across all entries in a single archive (1 GiB).
+pub(crate) const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
 /// Read buffer around the archive: large sequential reads for inflate.
 const ARCHIVE_READ_BUFFER: usize = 1024 * 1024;
 /// Longest symlink target accepted (PATH_MAX on Linux and Android).
@@ -165,6 +170,8 @@ fn write_file_entry(
     entry: &FileEntry,
     buffer: &mut [u8],
     zip_path: &Path,
+    total_written: &std::sync::atomic::AtomicU64,
+    max_uncompressed_bytes: u64,
 ) -> Result<(), ExtractError> {
     let failed = |error: &dyn std::fmt::Display| {
         ExtractError::Failed(format!("Failed to unzip {}: {error}", zip_path.display()))
@@ -200,6 +207,26 @@ fn write_file_entry(
                 entry.name
             )));
         }
+        // Defense in depth: bound cumulative extracted bytes across all worker threads.
+        let chunk = read as u64;
+        let mut current = total_written.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(chunk);
+            if next > max_uncompressed_bytes {
+                return Err(ExtractError::Failed(format!(
+                    "Archive extraction exceeded maximum allowed uncompressed size ({max_uncompressed_bytes} bytes)"
+                )));
+            }
+            match total_written.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
         output.write_all(&buffer[..read]).map_err(|error| failed(&error))?;
     }
     if written != entry.declared {
@@ -223,12 +250,51 @@ pub fn extract_zip(
     progress: &mut dyn FnMut(usize, usize),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), ExtractError> {
+    extract_zip_with_budget(
+        zip_path,
+        destination,
+        MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+        None,
+        progress,
+        cancelled,
+    )
+}
+
+pub(crate) fn extract_zip_with_budget(
+    zip_path: &Path,
+    destination: &Path,
+    max_uncompressed_bytes: u64,
+    free_space_override: Option<u64>,
+    progress: &mut dyn FnMut(usize, usize),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), ExtractError> {
     let failed = |error: &dyn std::fmt::Display| {
         ExtractError::Failed(format!("Failed to unzip {}: {error}", zip_path.display()))
     };
     let mut archive = open_archive(zip_path)?;
-    fs::create_dir_all(destination).map_err(|_| ExtractError::Directory(destination.display().to_string()))?;
     let total = archive.len();
+    let mut total_uncompressed: u64 = 0;
+    for index in 0..total {
+        if cancelled() {
+            return Err(ExtractError::Cancelled);
+        }
+        let entry = archive.by_index_raw(index).map_err(|error| failed(&error))?;
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+    }
+    if total_uncompressed > max_uncompressed_bytes {
+        return Err(ExtractError::Failed(format!(
+            "Archive uncompressed size ({total_uncompressed} bytes) exceeds maximum allowed ({max_uncompressed_bytes} bytes)"
+        )));
+    }
+    let required_space = total_uncompressed.saturating_mul(2);
+    if let Some(free) = free_space_override.or_else(|| super::fsutil::available_space(destination)) {
+        if free < required_space {
+            return Err(ExtractError::InsufficientDiskSpace(format!(
+                "Insufficient disk space for extraction: {free} bytes free, {required_space} needed"
+            )));
+        }
+    }
+    fs::create_dir_all(destination).map_err(|_| ExtractError::Directory(destination.display().to_string()))?;
     let mut done = 0;
     let mut files: Vec<FileEntry> = Vec::new();
 
@@ -346,6 +412,7 @@ pub fn extract_zip(
         .clamp(1, MAX_EXTRACT_WORKERS)
         .min(files.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let total_written = std::sync::atomic::AtomicU64::new(0);
     let stop = std::sync::atomic::AtomicBool::new(false);
     let first_error: std::sync::Mutex<Option<ExtractError>> = std::sync::Mutex::new(None);
     let (sender, receiver) = std::sync::mpsc::channel::<()>();
@@ -353,7 +420,7 @@ pub fn extract_zip(
         let mut handles = Vec::new();
         for _ in 0..workers {
             let sender = sender.clone();
-            let (files, next, stop, first_error) = (&files, &next, &stop, &first_error);
+            let (files, next, total_written, stop, first_error) = (&files, &next, &total_written, &stop, &first_error);
             let spawned = std::thread::Builder::new()
                 .name("capgo-unzip".into())
                 .spawn_scoped(scope, move || {
@@ -374,7 +441,14 @@ pub fn extract_zip(
                         let Some(entry) = files.get(position) else {
                             return;
                         };
-                        if let Err(error) = write_file_entry(&mut archive, entry, &mut buffer, zip_path) {
+                        if let Err(error) = write_file_entry(
+                            &mut archive,
+                            entry,
+                            &mut buffer,
+                            zip_path,
+                            total_written,
+                            max_uncompressed_bytes,
+                        ) {
                             first_error.lock_or_recover().get_or_insert(error);
                             stop.store(true, std::sync::atomic::Ordering::SeqCst);
                             return;
@@ -407,7 +481,14 @@ pub fn extract_zip(
                 let Some(entry) = files.get(position) else {
                     break;
                 };
-                if let Err(error) = write_file_entry(&mut archive, entry, &mut buffer, zip_path) {
+                if let Err(error) = write_file_entry(
+                    &mut archive,
+                    entry,
+                    &mut buffer,
+                    zip_path,
+                    &total_written,
+                    max_uncompressed_bytes,
+                ) {
                     first_error.lock_or_recover().get_or_insert(error);
                     return;
                 }
@@ -548,5 +629,42 @@ mod tests {
         assert_eq!(open_archive(&path).ok().map(|archive| archive.len()), Some(3));
         std::fs::write(&path, []).unwrap();
         assert!(open_archive(&path).is_err());
+    }
+
+    #[test]
+    fn rejects_extraction_when_free_space_is_below_double_uncompressed_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload.zip");
+        let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+        writer
+            .start_file("index.html", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(&[b'a'; 200]).unwrap();
+        writer.finish().unwrap();
+
+        let dest = dir.path().join("out");
+        let err = extract_zip_with_budget(
+            &path,
+            &dest,
+            MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+            Some(100),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExtractError::InsufficientDiskSpace(_)), "{err:?}");
+        assert_eq!(err.stat(), Some("insufficient_disk_space"));
+        assert!(!dest.exists());
+
+        extract_zip_with_budget(
+            &path,
+            &dest,
+            MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+            Some(400),
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(dest.join("index.html")).unwrap().len(), 200);
     }
 }
