@@ -244,7 +244,7 @@ impl Engine {
                 let latest = self.current_bundle_quiet();
                 if latest.id() != current.id()
                     || latest.status() == BundleStatus::Success
-                    || latest.status() == BundleStatus::Error
+                    || (latest.status() == BundleStatus::Error && current.status() != BundleStatus::Error)
                 {
                     RollbackClaim::AlreadyHandled
                 } else {
@@ -443,20 +443,17 @@ impl Engine {
         }
         self.arm_pending_ready_wait();
         if !self.apply_current_bundle() {
+            if is_superseded() {
+                return ReloadOutcome::Superseded;
+            }
             self.clear_pending_ready_wait();
-            return if is_superseded() {
-                ReloadOutcome::Superseded
-            } else {
-                ReloadOutcome::HostRejected
-            };
+            return ReloadOutcome::HostRejected;
         }
         if is_superseded() {
-            self.clear_pending_ready_wait();
             return ReloadOutcome::Superseded;
         }
         self.check_app_ready_for_tokens(self.app_ready_check_timeout(), expected_active);
         if is_superseded() {
-            self.clear_pending_ready_wait();
             return ReloadOutcome::Superseded;
         }
         self.host.emit("appReloaded", &json!({}));
@@ -1074,8 +1071,7 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let latest = self.current_bundle_quiet();
-            let rolling_back_same = self.plugin_state().rolling_back_bundle_id.as_deref() == Some(current.id());
-            if latest.id() != current.id() || rolling_back_same || (!latest.is_builtin() && latest.is_error()) {
+            if latest.id() != current.id() || (!latest.is_builtin() && latest.is_error()) {
                 None
             } else {
                 let plan = self.set_success_quiet_plan(current.id(), auto_delete_previous);
