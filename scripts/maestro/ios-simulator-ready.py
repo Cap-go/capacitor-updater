@@ -8,6 +8,7 @@ import time
 import uuid
 
 MAX_LATENCY = 3
+PROBE_RESERVE_SECONDS = 90
 HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 # First-boot calendar and widget work also competes with UI probes.
 # Match ps ucomm exactly, including its truncated extraction service name.
@@ -160,7 +161,7 @@ def drain_boot_surge(started, *, after_ui_recovery=False):
         window = 60 - max(0, selection - 60)
         remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
         if remaining is not None:
-            window = min(window, int(remaining) - 90)
+            window = min(window, int(remaining) - PROBE_RESERVE_SECONDS)
         while time.monotonic() - started < window - interval:
             time.sleep(interval)
             current, baseline, _ = os.getloadavg()
@@ -279,7 +280,14 @@ def pace_recovery_sample(started, interval, *, slow_pairs=0):
     # pauses. After three misses, keep just the quiet stage for these
     # replies. Preserve full backoff for stalls and spacing for successes.
     if slow_pairs and preference_stage_limit() <= elapsed < HOSTED_STAGE_LIMIT:
-        interval = min(interval, 2 * HOSTED_STAGE_LIMIT) if slow_pairs <= 3 else HOSTED_STAGE_LIMIT
+        # A long boot can consume the probe reserve before the first
+        # sample. Keep the quiet stage from the first miss in that case.
+        remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
+        short_window = remaining is not None and int(remaining) < PROBE_RESERVE_SECONDS
+        if short_window or slow_pairs > 3:
+            interval = HOSTED_STAGE_LIMIT
+        else:
+            interval = min(interval, 2 * HOSTED_STAGE_LIMIT)
     time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
 
 

@@ -1318,6 +1318,23 @@ run_edge_case_once edge-direct-network-drop
                     clock.sleep.assert_called_once_with(pause)
                     clock.sleep.reset_mock()
 
+    def test_long_boot_trims_only_optional_backoff_for_hosted_near_misses(self):
+        pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_recovery_sample']
+        clock = mock.Mock()
+        with mock.patch.dict(pace.__globals__, time=clock), mock.patch.dict(
+            os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='65'
+        ):
+            clock.monotonic.return_value = 0.625
+            pace(0, 3, slow_pairs=3)
+            clock.monotonic.return_value = 1.25
+            pace(0, 3, slow_pairs=3)
+            clock.monotonic.return_value = 0.375
+            pace(0, 2)
+            os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '90'
+            clock.monotonic.return_value = 0.625
+            pace(0, 3, slow_pairs=3)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1.75, 1.625, 1.375)])
+
     def test_slow_hosted_pairs_suspend_ui_until_preferences_recover(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         clock = mock.Mock()
