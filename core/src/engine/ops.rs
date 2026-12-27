@@ -302,6 +302,26 @@ impl Engine {
                     self.populate_delta_cache(req_str(input, "id")?);
                     json!({})
                 }
+                // Internal host benchmark ops (not exposed in ENGINE_METHODS / pluginMethod).
+                "extractZip" => {
+                    let zip_path = req_str(input, "zipPath")?;
+                    let destination = req_str(input, "destination")?;
+                    super::archive::extract_zip(
+                        std::path::Path::new(zip_path),
+                        std::path::Path::new(destination),
+                        &mut |_, _| {},
+                        &|| false,
+                    )
+                    .map_err(|error| CoreError::new("unzip_failed", format!("{error:?}")))?;
+                    json!({ "ok": true })
+                }
+                "linkImmutableFile" => {
+                    let source = req_str(input, "source")?;
+                    let destination = req_str(input, "destination")?;
+                    super::fsutil::link_or_copy(std::path::Path::new(source), std::path::Path::new(destination))
+                        .map_err(|error| CoreError::io("Cannot link file", error))?;
+                    json!({ "ok": true })
+                }
                 _ => return Err(CoreError::new("__not_engine__", "")),
             })
         })();

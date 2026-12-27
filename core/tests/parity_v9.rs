@@ -628,3 +628,68 @@ fn no_double_rollback_on_concurrent_timeout() {
     assert_eq!(t.host.events_named("updateFailed").len(), 1);
     assert_eq!(t.call("bundleCurrent", json!({}))["isBuiltin"], true);
 }
+
+#[test]
+fn benchmark_ops_extract_zip_and_link_immutable_file() {
+    use std::io::Write;
+    let t = TestEngine::new(json!({}));
+    let methods = t.call("pluginMethods", json!({}));
+    let names: Vec<&str> = methods
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(!names.contains(&"extractZip"));
+    assert!(!names.contains(&"linkImmutableFile"));
+
+    let dir = t.root().join("bench_ops");
+    std::fs::create_dir_all(&dir).unwrap();
+    let zip_path = dir.join("dup.zip");
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for i in 0u8..33 {
+            writer.start_file(format!("entry-{i}.js"), opts).unwrap();
+            writer.write_all(&[i]).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    // Rewrite entry-32.js to entry-31.js in both local & central headers (exact benchmark fixture).
+    let mut raw = std::fs::read(&zip_path).unwrap();
+    let needle = b"entry-32.js";
+    let mut changed = 0;
+    for i in 0..=raw.len() - needle.len() {
+        if &raw[i..i + needle.len()] == needle {
+            raw[i + 7] = b'1';
+            changed += 1;
+        }
+    }
+    assert_eq!(changed, 2);
+    std::fs::write(&zip_path, raw).unwrap();
+
+    let dest = dir.join("extracted");
+    let extracted = t.call(
+        "extractZip",
+        json!({
+            "zipPath": zip_path.to_string_lossy(),
+            "destination": dest.to_string_lossy(),
+        }),
+    );
+    assert_eq!(extracted["ok"], true);
+    assert_eq!(std::fs::read(dest.join("entry-31.js")).unwrap(), vec![32]);
+
+    let source = dir.join("source.bin");
+    let linked = dir.join("linked/file.bin");
+    std::fs::write(&source, b"capgo-link").unwrap();
+    let result = t.call(
+        "linkImmutableFile",
+        json!({
+            "source": source.to_string_lossy(),
+            "destination": linked.to_string_lossy(),
+        }),
+    );
+    assert_eq!(result["ok"], true);
+    assert_eq!(std::fs::read(&linked).unwrap(), b"capgo-link");
+}
