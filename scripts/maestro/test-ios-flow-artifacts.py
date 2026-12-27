@@ -1109,7 +1109,8 @@ run_edge_case_once edge-direct-network-drop
                     '25 3 SpringBoard\n26 3 PosterBoard\n27 3 chronod\n28 3 extensionkitserv\n'
                     '29 3 AMDEngagementExt\n30 1 AMDEngagementExt\n31 3 AMDEngagementEx\n32 1 WeatherWidget\n'
                     '33 3 SleepWidgetExten\n34 1 SleepWidgetExten\n35 3 SleepWidget\n'
-                    '36 3 com.apple.MapKit\n37 1 com.apple.MapKit\n38 3 NewsToday2\n39 1 NewsToday2')
+                    '36 3 com.apple.MapKit\n37 1 com.apple.MapKit\n38 3 NewsToday2\n39 1 NewsToday2\n'
+                    '40 3 ScreenTimeWidget\n41 1 ScreenTimeWidget\n42 3 ScreenTime')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1125,8 +1126,8 @@ run_edge_case_once edge-direct-network-drop
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38)]
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20, 40)])
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
@@ -1146,6 +1147,17 @@ run_edge_case_once edge-direct-network-drop
             with self.subTest(loads=loads), mock.patch.dict(drain.__globals__, time=clock), mock.patch.object(
                 os, 'getloadavg', side_effect=values
             ):
+                drain(0)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
+
+    def test_long_boot_leaves_the_final_minute_for_readiness(self):
+        drain = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['drain_boot_surge']
+        for remaining, pauses in [(17, 0), (60, 0), (72, 1), (120, 9)]:
+            clock = mock.Mock()
+            clock.monotonic.side_effect = lambda: 2.41 + 6 * clock.sleep.call_count
+            with self.subTest(remaining=remaining), mock.patch.dict(drain.__globals__, time=clock), mock.patch.dict(
+                os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS=str(remaining), CAPGO_IOS_SELECTION_SECONDS='0'
+            ), mock.patch.object(os, 'getloadavg', side_effect=[(i, 0, 0) for i in range(10)]):
                 drain(0)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(6)] * pauses)
 

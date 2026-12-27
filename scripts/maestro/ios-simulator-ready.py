@@ -15,7 +15,7 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
 # Nice alone left Health and asset work competing with preference reads.
 BACKGROUND_IO_SERVICES = HEALTH_SERVICES | frozenset((
-    "STExtractionServ", "CalendarWidgetEx", "diagnosticd", "amsengagementd", "mobileassetd",
+    "STExtractionServ", "ScreenTimeWidget", "CalendarWidgetEx", "diagnosticd", "amsengagementd", "mobileassetd",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
@@ -150,7 +150,10 @@ def drain_boot_surge(started, *, after_ui_recovery=False):
         # The hosted 300s foreground wait leaves 60s outside the 240s
         # boot supervisor. Charge excess selection time to idle time only.
         selection = int(os.environ.get("CAPGO_IOS_SELECTION_SECONDS", "0"))
-        window = 60 - max(0, selection - 60)
+        # A long boot can leave less than a full sampling window. Keep
+        # the last minute for actual probes, even if selection was fast.
+        remaining = int(os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS", "120"))
+        window = min(60 - max(0, selection - 60), remaining - 60)
         while time.monotonic() - started < window - interval:
             time.sleep(interval)
             current, baseline, _ = os.getloadavg()

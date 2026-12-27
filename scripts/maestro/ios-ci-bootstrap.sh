@@ -68,7 +68,8 @@ boot_simulator() (
   exec_ios_supervisor "$BOOT_TIMEOUT_SECONDS" boot bash -ec '
     booted_check=$1
     readiness_check=$2
-    shift 2
+    boot_budget=$3
+    shift 3
     if (( $# == 1 )); then
       xcrun simctl bootstatus "$1" -b >/dev/null
     else
@@ -86,9 +87,13 @@ boot_simulator() (
     fi
     if [[ "${CAPGO_MAESTRO_IOS_CHECK_UI:-0}" == 1 ]]; then
       echo "[bootstrap] checking UI service after ${SECONDS}s"
+      if [[ "${CAPGO_IOS_RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+        [[ "$boot_budget" =~ ^[0-9]+$ ]] || exit 2
+        export CAPGO_IOS_BOOT_REMAINING_SECONDS=$((10#$boot_budget - SECONDS))
+      fi
       exec python3 -u "$readiness_check" "$1"
     fi
-  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$ROOT_DIR/scripts/maestro/ios-simulator-ready.py" "$@"
+  ' boot "$ROOT_DIR/scripts/maestro/ios-simulator-booted.sh" "$ROOT_DIR/scripts/maestro/ios-simulator-ready.py" "$BOOT_TIMEOUT_SECONDS" "$@"
 )
 
 stage_started() {
