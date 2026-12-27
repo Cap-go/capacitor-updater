@@ -1129,6 +1129,9 @@ run_edge_case_once() {
   assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
 
   if [[ "$edge_case_id" == "edge-network-drop" ]]; then
+    # Wait for the inline Range-resume retries to exhaust and report failure before clearing the
+    # fault, so recovery cannot race the dropped attempt and queue the next bundle early.
+    wait_for_server_condition "$app_scenario" 'the dropped download failed before recovery' '(stats.download_fail ?? 0) >= 1' 30 || return 1
     # Restore the bundle endpoint before the recovery flow so the deferred download can finish
     # inside the Maestro flow timeout (same timing as the Android edge-network-drop path).
     set_server_fault "$app_scenario" bundle none || return 1
