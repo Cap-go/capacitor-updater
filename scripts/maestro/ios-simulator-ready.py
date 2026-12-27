@@ -28,6 +28,8 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
     "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
+    # assistantd can already be busy during guest preference preflight.
+    "assistantd",
     # The engagement extension runs independently of amsengagementd.
     "AMDEngagementExt",
     "PeopleWidget_iOS",

@@ -1137,7 +1137,7 @@ run_edge_case_once edge-direct-network-drop
                 self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8)])
                 self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8)])
 
-    def test_driver_scan_ignores_host_services_and_simulator_ui(self):
+    def test_boot_and_driver_scans_ignore_host_services_and_simulator_ui(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 Unity2025Poster\n4 2 Unity2025Poster\n'
@@ -1148,6 +1148,9 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
                 mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
                 mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            adjust(module['BACKGROUND_SERVICES'])
+            self.assertEqual(lower.mock_calls, [mock.call(9, 'diagnosticd'), mock.call(12, 'assistantd')])
+            lower.reset_mock()
             adjust(module['DRIVER_BACKGROUND_SERVICES'])
             self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
                                                 mock.call(12, 'assistantd'), mock.call(13, 'assistant_servic')])
