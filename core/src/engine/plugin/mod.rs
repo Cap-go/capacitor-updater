@@ -254,14 +254,17 @@ impl PluginConfig {
             .map(str::to_string)
             .filter(|value| !value.is_empty());
         let config = Self {
-            app_ready_timeout_ms: object_i64(object, "appReadyTimeout", 10_000).max(1000) as u64,
+            app_ready_timeout_ms: object_i64(object, "appReadyTimeout", 10_000)
+                .clamp(1000, crate::engine::config::MAX_TIMEOUT_MS as i64) as u64,
             auto_delete_failed: object_bool(object, "autoDeleteFailed", true),
             auto_delete_previous: object_bool(object, "autoDeletePrevious", true),
             auto_update_mode,
             direct_update_mode,
             reset_when_update: object_bool(object, "resetWhenUpdate", true),
             auto_splashscreen: object_bool(object, "autoSplashscreen", false),
-            auto_splashscreen_timeout_ms: object_i64(object, "autoSplashscreenTimeout", 10_000).max(0) as u64,
+            auto_splashscreen_timeout_ms: object_i64(object, "autoSplashscreenTimeout", 10_000)
+                .clamp(0, crate::engine::config::MAX_TIMEOUT_MS as i64)
+                as u64,
             period_check_delay_s: policy::normalized_period_check_delay_seconds(object_i64(
                 object,
                 "periodCheckDelay",
@@ -313,7 +316,8 @@ impl PluginConfig {
             pending_bundle_min_timeout_ms: native
                 .get("pendingBundleMinAppReadyTimeoutMs")
                 .and_then(Value::as_u64)
-                .unwrap_or(0),
+                .unwrap_or(0)
+                .min(crate::engine::config::MAX_TIMEOUT_MS),
             track_unclean_exits: native
                 .get("trackUncleanExits")
                 .and_then(Value::as_bool)
@@ -761,5 +765,71 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, "invalid_input");
         assert_eq!(error.message, "Download called without url");
+    }
+
+    #[test]
+    fn runtime_timeouts_clamp_to_ten_minutes() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(
+            std::sync::Arc::new(crate::host::MemoryHost::default()),
+            &json!({
+                "appId": "app.capgo.test",
+                "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                "timeoutMs": 900_000,
+            }),
+        )
+        .unwrap();
+        assert_eq!(engine.config().timeout_ms, crate::engine::config::MAX_TIMEOUT_MS);
+
+        engine.configure(&json!({ "timeoutMs": 900_000 })).unwrap();
+        assert_eq!(engine.config().timeout_ms, crate::engine::config::MAX_TIMEOUT_MS);
+
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "autoUpdate": false,
+                        "responseTimeout": 900,
+                        "appReadyTimeout": 900_000,
+                        "autoSplashscreenTimeout": 900_000,
+                        "statsUrl": "",
+                    },
+                    "native": {
+                        "versionName": "1.0.0",
+                        "versionCode": "10",
+                        "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                        "pendingBundleMinAppReadyTimeoutMs": 900_000,
+                    },
+                }),
+            )
+            .unwrap();
+        assert_eq!(engine.config().timeout_ms, crate::engine::config::MAX_TIMEOUT_MS);
+        let cfg = engine.plugin_config();
+        assert_eq!(cfg.app_ready_timeout_ms, crate::engine::config::MAX_TIMEOUT_MS);
+        assert_eq!(cfg.auto_splashscreen_timeout_ms, crate::engine::config::MAX_TIMEOUT_MS);
+        assert_eq!(cfg.pending_bundle_min_timeout_ms, crate::engine::config::MAX_TIMEOUT_MS);
+
+        let headless = Engine::new(
+            std::sync::Arc::new(crate::host::MemoryHost::default()),
+            &json!({
+                "appId": "app.capgo.test",
+                "bundleRoot": dir.path().join("headless").to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        let _ = headless.call(
+            "headlessUpdateCheck",
+            &json!({
+                "config": {
+                    "autoUpdate": "atBackground",
+                    "responseTimeout": 900,
+                    "updateUrl": "",
+                    "statsUrl": "",
+                },
+                "native": { "versionName": "1.0.0", "versionCode": "10" },
+            }),
+        );
+        assert_eq!(headless.config().timeout_ms, crate::engine::config::MAX_TIMEOUT_MS);
     }
 }

@@ -203,17 +203,6 @@ fn in_process_downloads() -> &'static InProcessDownloads {
 }
 
 impl Engine {
-    /// Scope key for process-wide in-process download tracking: `storage_root` when set,
-    /// else `bundle_root` so minimal unit tests stay isolated.
-    fn download_scope_root(&self) -> PathBuf {
-        let config = self.config();
-        if !config.storage_root.as_os_str().is_empty() {
-            config.storage_root.clone()
-        } else {
-            config.bundle_root.clone()
-        }
-    }
-
     pub(crate) fn progress(&self, id: &str, percent: i64) {
         self.notify_download(id, percent.clamp(0, 100));
     }
@@ -225,7 +214,7 @@ impl Engine {
     }
 
     pub(crate) fn register_existing_download_token(&self, id: &str, version: &str, token: &Cancel) {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         in_process_downloads().entries.lock_or_recover().push(ActiveDownload {
             storage_root: root,
             id: id.to_string(),
@@ -245,7 +234,7 @@ impl Engine {
 
     /// Cancels all in-flight downloads of `version` for this storage root.
     pub fn cancel_download(&self, version: &str) -> bool {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         let downloads = in_process_downloads().entries.lock_or_recover();
         let mut matched = false;
         for entry in downloads.iter() {
@@ -259,7 +248,7 @@ impl Engine {
 
     /// Cancels all in-flight downloads of bundle `id` only for this storage root.
     pub(crate) fn cancel_bundle_download_tokens(&self, id: &str) -> bool {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         let downloads = in_process_downloads().entries.lock_or_recover();
         let mut matched = false;
         for entry in downloads.iter() {
@@ -273,7 +262,7 @@ impl Engine {
 
     /// Signals every in-flight download for this storage root to stop (used on reset transitions).
     pub(crate) fn cancel_all_in_process_downloads(&self) {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         let downloads = in_process_downloads().entries.lock_or_recover();
         for entry in downloads.iter() {
             if entry.storage_root == root {
@@ -283,7 +272,7 @@ impl Engine {
     }
 
     pub fn is_downloading(&self, version: &str) -> bool {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         in_process_downloads()
             .entries
             .lock_or_recover()
@@ -292,7 +281,7 @@ impl Engine {
     }
 
     pub(crate) fn is_bundle_downloading(&self, id: &str) -> bool {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         in_process_downloads()
             .entries
             .lock_or_recover()
@@ -301,7 +290,7 @@ impl Engine {
     }
 
     pub(crate) fn has_active_in_process_downloads(&self) -> bool {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         in_process_downloads()
             .entries
             .lock_or_recover()
@@ -310,7 +299,7 @@ impl Engine {
     }
 
     pub(crate) fn has_other_in_process_download_for_version(&self, version: &str, exclude_id: &str) -> bool {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         in_process_downloads()
             .entries
             .lock_or_recover()
@@ -318,9 +307,39 @@ impl Engine {
             .any(|entry| entry.storage_root == root && entry.version == version && entry.id != exclude_id)
     }
 
+    /// Waits (bounded) for all in-process downloads of `version` on this storage root to unregister.
+    pub(crate) fn wait_for_in_process_version_download(&self, version: &str, timeout: Duration) -> bool {
+        let root = self.effective_storage_root();
+        let registry = in_process_downloads();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut downloads = registry.entries.lock_or_recover();
+        while downloads
+            .iter()
+            .any(|entry| entry.storage_root == root && entry.version == version)
+        {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (guard, result) = registry
+                .changed
+                .wait_timeout(downloads, deadline - now)
+                .unwrap_or_else(|poison| poison.into_inner());
+            downloads = guard;
+            if result.timed_out()
+                && downloads
+                    .iter()
+                    .any(|entry| entry.storage_root == root && entry.version == version)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Waits (bounded) for all in-process downloads of bundle `id` on this storage root to unregister.
     pub(crate) fn wait_for_in_process_bundle_download(&self, id: &str, timeout: Duration) -> bool {
-        let root = self.download_scope_root();
+        let root = self.effective_storage_root();
         let registry = in_process_downloads();
         let deadline = std::time::Instant::now() + timeout;
         let mut downloads = registry.entries.lock_or_recover();
@@ -486,21 +505,6 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn start_record(&self, request: &DownloadRequest) -> BundleInfo {
-        let id = request.id.clone().unwrap_or_else(random_id);
-        let mut info = BundleInfo::new(
-            id.clone(),
-            Some(request.version.clone()),
-            BundleStatus::Downloading,
-            iso8601_now(),
-            "",
-        );
-        info.link = request.link.clone();
-        info.comment = request.comment.clone();
-        self.save_bundle_info(&id, Some(&info));
-        info
-    }
-
     /// Marks a download failed: ERROR record (only if still DOWNLOADING), `downloadFailed` event, `download_fail` stat.
     pub(crate) fn fail_download(&self, record: &BundleInfo, error: &CoreError, emit_events: bool) {
         self.host.error(format!("Download failed: {}", error.message));
@@ -517,7 +521,8 @@ impl Engine {
             self.mark_integrity_blocked_version(record.version_name());
         }
         {
-            let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
             if self.get_bundle_info(Some(record.id())).is_downloading() {
                 self.save_bundle_info(record.id(), Some(&record.with_status(BundleStatus::Error)));
             }
@@ -544,7 +549,8 @@ impl Engine {
         start_reset_epoch: u64,
     ) -> CoreResult<BundleInfo> {
         let installed = {
-            let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
             if cancel.is_cancelled()
                 || self.reset_epoch.load(Ordering::SeqCst) != start_reset_epoch
                 || !self.get_bundle_info(Some(record.id())).is_downloading()
@@ -593,31 +599,53 @@ impl Engine {
             .before_download()
             .map_err(|message| CoreError::new("download_blocked", message))?;
         self.clear_failed_version(&request.version)?;
-        let record = self.start_record(request);
-        self.progress(record.id(), 0);
-        self.run_download(request, &record)
+        self.start_and_run_download(request)
     }
 
-    /// Transfers and installs a started download (`record` is DOWNLOADING): through the
-    /// host's job scheduler when it takes the job (Android WorkManager), else in-process.
-    /// Failures leave an ERROR record (see [`Engine::settle_download`]).
-    pub(crate) fn run_download(&self, request: &DownloadRequest, record: &BundleInfo) -> CoreResult<BundleInfo> {
+    /// Registers the in-process download token before writing the `downloading` record so
+    /// concurrent startup reconciliation on another engine never observes the record without
+    /// its active token, then runs scheduled or in-process transfer and unregisters on exit.
+    pub(crate) fn start_and_run_download(&self, request: &DownloadRequest) -> CoreResult<BundleInfo> {
+        struct DownloadTokenGuard<'a> {
+            engine: &'a Engine,
+            cancel: &'a Cancel,
+        }
+        impl Drop for DownloadTokenGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.unregister_download_token(self.cancel);
+            }
+        }
+
         let start_reset_epoch = self.reset_epoch.load(Ordering::SeqCst);
-        let cancel = self.register_download_token(record.id(), &request.version);
+        let id = request.id.clone().unwrap_or_else(random_id);
+        let cancel = self.register_download_token(&id, &request.version);
+        let _token_guard = DownloadTokenGuard {
+            engine: self,
+            cancel: &cancel,
+        };
+        let mut record = BundleInfo::new(
+            id.clone(),
+            Some(request.version.clone()),
+            BundleStatus::Downloading,
+            iso8601_now(),
+            "",
+        );
+        record.link = request.link.clone();
+        record.comment = request.comment.clone();
+        self.save_bundle_info(&id, Some(&record));
+        self.progress(record.id(), 0);
         let scheduled = if request.in_process {
             None
         } else {
-            self.schedule_download(request, record, &cancel)
+            self.schedule_download(request, &record, &cancel)
         };
-        let result = match scheduled {
-            Some(scheduled) => self.scheduled_result(request, record, scheduled),
+        match scheduled {
+            Some(scheduled) => self.scheduled_result(request, &record, scheduled),
             None => {
-                let result = self.transfer_and_install(request, record, &cancel, false, start_reset_epoch);
-                self.settle_download(request, record, result)
+                let result = self.transfer_and_install(request, &record, &cancel, false, start_reset_epoch);
+                self.settle_download(request, &record, result)
             }
-        };
-        self.unregister_download_token(&cancel);
-        result
+        }
     }
 
     /// One transfer + install attempt of a started download. `resumable` (scheduled jobs)

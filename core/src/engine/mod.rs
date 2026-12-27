@@ -53,7 +53,6 @@ pub struct Engine {
     /// (std's RwLock blocks new readers behind a waiting writer), hanging main-thread calls.
     config: RwLock<Arc<EngineConfig>>,
     pub(crate) stats: stats::StatsState,
-    pub(crate) delete_lock: Mutex<()>,
     /// Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving.
     pub(crate) reset_epoch: std::sync::atomic::AtomicU64,
     pub(crate) plugin: plugin::Plugin,
@@ -64,7 +63,36 @@ pub struct Engine {
     weak: Weak<Engine>,
 }
 
+type StorageLocksMap = std::collections::HashMap<std::path::PathBuf, Weak<Mutex<()>>>;
+
+static STORAGE_LOCKS: std::sync::OnceLock<Mutex<StorageLocksMap>> = std::sync::OnceLock::new();
+
 impl Engine {
+    /// Scope key shared by engines operating on the same app storage directory.
+    pub(crate) fn effective_storage_root(&self) -> std::path::PathBuf {
+        let config = self.config();
+        if !config.storage_root.as_os_str().is_empty() {
+            config.storage_root.clone()
+        } else {
+            config.bundle_root.clone()
+        }
+    }
+
+    /// Process-wide per-storage-root lock serializing delete, reset, finish_install, fail_download,
+    /// and startup reconciliation across engines sharing the same storage root.
+    pub(crate) fn storage_lock(&self) -> Arc<Mutex<()>> {
+        let root = self.effective_storage_root();
+        let table = STORAGE_LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let mut guard = table.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(lock) = guard.get(&root).and_then(Weak::upgrade) {
+            return lock;
+        }
+        guard.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        guard.insert(root, Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn new(host: Arc<dyn Host>, config: &Value) -> CoreResult<Arc<Self>> {
         let config = EngineConfig::from_json(config)?;
         let user_agent = crate::http::user_agent(
@@ -82,7 +110,6 @@ impl Engine {
             host,
             config: RwLock::new(Arc::new(config)),
             stats: stats::StatsState::default(),
-            delete_lock: Mutex::new(()),
             reset_epoch: std::sync::atomic::AtomicU64::new(0),
             plugin: plugin::Plugin::default(),
             downloads_detached: Default::default(),

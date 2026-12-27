@@ -248,7 +248,7 @@ impl Http {
         let timeout = if timeout.is_zero() {
             Duration::from_secs(20)
         } else {
-            timeout
+            timeout.min(Duration::from_millis(crate::engine::config::MAX_TIMEOUT_MS))
         };
         let tls = Arc::new(tls_config(host.clone()));
         let agent = build_agent(tls.clone(), timeout);
@@ -507,7 +507,7 @@ impl Http {
         let timeout = if timeout.is_zero() {
             Duration::from_secs(20)
         } else {
-            timeout
+            timeout.min(Duration::from_millis(crate::engine::config::MAX_TIMEOUT_MS))
         };
         let mut current = self.timeout.write_or_recover();
         if *current == timeout {

@@ -352,12 +352,43 @@ impl Engine {
         true
     }
 
+    fn clear_next_if_unchanged(&self, expected_gen: u64, installed_id: &str) {
+        let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+        let unchanged = self
+            .plugin
+            .next_bundle_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == expected_gen;
+        let still_points_at_installed = self.next_bundle().is_some_and(|queued| queued.id() == installed_id);
+        if unchanged || still_points_at_installed {
+            self.set_next_bundle(None);
+        }
+    }
+
+    fn restore_reset_state_preserving_app_next(&self, previous: &crate::engine::store::ResetState, expected_gen: u64) {
+        let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+        let mut restored = previous.clone();
+        if self
+            .plugin
+            .next_bundle_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != expected_gen
+        {
+            restored.next_bundle_id = self.capture_reset_state().next_bundle_id;
+        }
+        self.restore_reset_state(&restored);
+    }
+
     /// Stages `bundle`, reloads, finalizes (or restores everything on failure).
     pub(crate) fn apply_downloaded_bundle(&self, bundle: &BundleInfo) -> bool {
         let previous_state = self.capture_reset_state();
         let previous_name = self.current_bundle().version_name().to_string();
+        let reload_queue_gen = self
+            .plugin
+            .next_bundle_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         if !self.stage_pending_reload(bundle) {
-            self.restore_reset_state(&previous_state);
+            self.restore_reset_state_preserving_app_next(&previous_state, reload_queue_gen);
             self.host.error(format!(
                 "Direct update failed to stage downloaded bundle: {}",
                 bundle.id()
@@ -366,10 +397,10 @@ impl Engine {
         }
         if self.reload_app() {
             self.finalize_pending_reload(bundle, &previous_name);
-            self.set_next_bundle(None);
+            self.clear_next_if_unchanged(reload_queue_gen, bundle.id());
             return true;
         }
-        self.restore_reset_state(&previous_state);
+        self.restore_reset_state_preserving_app_next(&previous_state, reload_queue_gen);
         self.restore_live_bundle();
         self.host.error(format!(
             "Direct update reload failed after staging bundle: {}",
@@ -420,6 +451,10 @@ impl Engine {
             }
             let previous_state = self.capture_reset_state();
             let previous_name = current.version_name().to_string();
+            let reload_queue_gen = self
+                .plugin
+                .next_bundle_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
             self.host.info(format!(
                 "Applying pending bundle before reload: {}",
                 next.version_name()
@@ -437,11 +472,11 @@ impl Engine {
                     self.finalize_pending_reload(&next, &previous_name);
                 }
                 self.emit_set_event(&next);
-                self.set_next_bundle(None);
+                self.clear_next_if_unchanged(reload_queue_gen, next.id());
                 self.show_preview_notice_if_needed();
                 return Ok(());
             }
-            self.restore_reset_state(&previous_state);
+            self.restore_reset_state_preserving_app_next(&previous_state, reload_queue_gen);
             self.restore_live_bundle();
             return Err(super::Rejection::new(format!(
                 "Reload failed after applying pending bundle: {}",

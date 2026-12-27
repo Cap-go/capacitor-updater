@@ -369,9 +369,7 @@ impl Engine {
             ..request.clone()
         });
         let request = empty.as_ref().unwrap_or(request);
-        let record = self.start_record(request);
-        self.progress(record.id(), 0);
-        self.run_download(request, &record)
+        self.start_and_run_download(request)
     }
 
     fn manifest_path_fail(&self, version: &str, file_name: &str) {

@@ -379,7 +379,8 @@ impl Engine {
     /// resumes on next launch; only drops the record once the folder is gone.
     pub fn delete_bundle(&self, id: &str, remove_info: bool, cancel_active_download: bool) -> bool {
         let (dir, deleted) = {
-            let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            let storage_lock = self.storage_lock();
+            let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
             let dir = match self.bundle_directory(id) {
                 Ok(dir) => dir,
                 Err(error) => {
@@ -422,12 +423,13 @@ impl Engine {
             }
             (dir, deleted)
         };
-        // Never hold delete_lock across host cancellation hooks or waits (deadlocks with finish_install / fail_download).
+        // Never hold storage_lock across host cancellation hooks or waits (deadlocks with finish_install / fail_download).
         if cancel_active_download && !self.cancel_bundle_download(id, deleted.version_name()) {
             self.host.error("Failed to cancel active download before delete");
             return false;
         }
-        let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        let storage_lock = self.storage_lock();
+        let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
         if dir.exists() {
             if let Err(error) = remove_path(&dir) {
                 self.host.error("Failed to delete bundle folder, will retry later");
@@ -582,7 +584,8 @@ impl Engine {
     }
 
     pub fn prepare_reset_state_for_transition(&self) {
-        let _guard = self.delete_lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        let storage_lock = self.storage_lock();
+        let _guard = storage_lock.lock().unwrap_or_else(|poison| poison.into_inner());
         self.reset_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.set_current_bundle_path(&self.builtin_path());
         self.set_fallback_bundle(None);

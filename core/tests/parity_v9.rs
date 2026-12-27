@@ -861,127 +861,190 @@ fn finish_install_aborts_on_delete_or_reset_and_fail_download_never_resurrects()
 
 #[test]
 fn shared_storage_root_protects_headless_in_process_download_from_foreground_cleanup() {
-    let bundle = web_bundle("shared-headless");
-    let checksum = sha256_hex(&bundle);
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
-    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
-    let url_holder = Arc::new(Mutex::new(String::new()));
-    let url_holder_clone = url_holder.clone();
-    let checksum_clone = checksum.clone();
-    let served = bundle.clone();
-    let server = FakeServer::start(move |req| match req.url.as_str() {
-        "/updates" => FakeServer::json(
-            200,
-            json!({
-                "version": "2.0.0",
-                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
-                "checksum": checksum_clone,
-            }),
-        ),
-        "/b.zip" => {
-            if let Some(tx) = started_tx.lock().unwrap().take() {
-                let _ = tx.send(());
+    for is_manifest in [false, true] {
+        let bundle = web_bundle("shared-headless");
+        let manifest_bytes = b"<html>shared-manifest</html>".to_vec();
+        let manifest_hash = sha256_hex(&manifest_bytes);
+        let checksum = sha256_hex(&bundle);
+        let bundle_requests = Arc::new(Mutex::new(0usize));
+        let bundle_requests_clone = bundle_requests.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let url_holder = Arc::new(Mutex::new(String::new()));
+        let url_holder_clone = url_holder.clone();
+        let checksum_clone = checksum.clone();
+        let manifest_hash_clone = manifest_hash.clone();
+        let served = bundle.clone();
+        let served_manifest = manifest_bytes.clone();
+        let server = FakeServer::start(move |req| match req.url.as_str() {
+            "/updates" => {
+                let base = url_holder_clone.lock().unwrap().clone();
+                if is_manifest {
+                    FakeServer::json(
+                        200,
+                        json!({
+                            "version": "2.0.0",
+                            "manifest": [{
+                                "file_name": "index.html",
+                                "file_hash": manifest_hash_clone,
+                                "download_url": format!("{base}/files/index.html"),
+                            }],
+                        }),
+                    )
+                } else {
+                    FakeServer::json(
+                        200,
+                        json!({
+                            "version": "2.0.0",
+                            "url": format!("{base}/b.zip"),
+                            "checksum": checksum_clone,
+                        }),
+                    )
+                }
             }
-            if let Some(rx) = release_rx.lock().unwrap().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(10));
+            "/b.zip" | "/files/index.html" => {
+                *bundle_requests_clone.lock().unwrap() += 1;
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                if req.url == "/b.zip" {
+                    (200, vec![], served.clone())
+                } else {
+                    (200, vec![], served_manifest.clone())
+                }
             }
-            (200, vec![], served.clone())
-        }
-        "/stats" => FakeServer::json(200, json!({ "ok": true })),
-        _ => (404, vec![], vec![]),
-    });
-    *url_holder.lock().unwrap() = server.url.clone();
+            "/stats" => FakeServer::json(200, json!({ "ok": true })),
+            _ => (404, vec![], vec![]),
+        });
+        *url_holder.lock().unwrap() = server.url.clone();
 
-    let shared_host = Arc::new(MemoryHost::default());
-    shared_host.reply_to_hook("applyBundle", json!({ "ok": true }));
-    shared_host.reply_to_hook("canApplyHeadless", json!({ "allowed": false }));
-    let storage_dir = tempfile::tempdir().unwrap();
-    let root = storage_dir.path();
-    let make_engine = || {
-        Engine::new(
-            shared_host.clone(),
-            &json!({
-                "platform": "android",
-                "appId": "app.capgo.test",
-                "pluginVersion": "9.1.9",
-                "versionBuild": "1.0.0",
-                "versionCode": "20",
-                "versionOs": "15",
-                "deviceId": "device-shared",
-                "bundleRoot": root.join("versions").to_string_lossy(),
-                "storageRoot": root.to_string_lossy(),
-                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
-            }),
-        )
-        .unwrap()
-    };
+        let shared_host = Arc::new(MemoryHost::default());
+        shared_host.reply_to_hook("applyBundle", json!({ "ok": true }));
+        shared_host.reply_to_hook("canApplyHeadless", json!({ "allowed": false }));
+        let storage_dir = tempfile::tempdir().unwrap();
+        let root = storage_dir.path();
+        let make_engine = || {
+            Engine::new(
+                shared_host.clone(),
+                &json!({
+                    "platform": "android",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "9.1.9",
+                    "versionBuild": "1.0.0",
+                    "versionCode": "20",
+                    "versionOs": "15",
+                    "deviceId": "device-shared",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                }),
+            )
+            .unwrap()
+        };
 
-    let headless = make_engine();
-    let headless_handle = {
-        let engine = headless.clone();
-        let update_url = format!("{}/updates", server.url);
-        let stats_url = format!("{}/stats", server.url);
-        std::thread::spawn(move || {
-            engine.call(
-                "headlessUpdateCheck",
+        let headless = make_engine();
+        let headless_handle = {
+            let engine = headless.clone();
+            let update_url = format!("{}/updates", server.url);
+            let stats_url = format!("{}/stats", server.url);
+            std::thread::spawn(move || {
+                engine.call(
+                    "headlessUpdateCheck",
+                    &json!({
+                        "config": {
+                            "autoUpdate": "atBackground",
+                            "httpsOnly": false,
+                            "updateUrl": update_url,
+                            "statsUrl": stats_url,
+                        },
+                        "native": { "versionName": "1.0.0", "versionCode": "20" },
+                        "applyCurrent": true,
+                    }),
+                )
+            })
+        };
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Active temp unzip folder must survive foreground cleanup while headless downloads on the same storage_root.
+        let active_unzip = root.join("capgo_unzip_active");
+        std::fs::create_dir_all(&active_unzip).unwrap();
+        let active_id = headless
+            .call("bundleList", &json!({ "raw": true }))
+            .unwrap()
+            .as_array()
+            .unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let foreground = make_engine();
+        foreground
+            .call(
+                "pluginLoad",
                 &json!({
                     "config": {
                         "autoUpdate": "atBackground",
                         "httpsOnly": false,
-                        "updateUrl": update_url,
-                        "statsUrl": stats_url,
+                        "updateUrl": format!("{}/updates", server.url),
+                        "statsUrl": format!("{}/stats", server.url),
                     },
-                    "native": { "versionName": "1.0.0", "versionCode": "20" },
-                    "applyCurrent": true,
+                    "native": {
+                        "versionName": "1.0.0",
+                        "versionCode": "20",
+                        "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    },
                 }),
             )
-        })
-    };
-    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            .unwrap();
+        foreground.wait_for_cleanup_for_tests();
+        assert_eq!(
+            foreground.call("bundleGet", &json!({ "id": active_id })).unwrap()["status"],
+            "downloading",
+            "is_manifest={is_manifest}"
+        );
+        assert!(active_unzip.exists(), "active unzip folder must not be swept");
 
-    // Active temp unzip folder must survive foreground cleanup while headless downloads on the same storage_root.
-    let active_unzip = root.join("capgo_unzip_active");
-    std::fs::create_dir_all(&active_unzip).unwrap();
-    let active_id = headless
-        .call("bundleList", &json!({ "raw": true }))
-        .unwrap()
-        .as_array()
-        .unwrap()[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+        // Trigger foreground auto-update cycle while headless is still blocked; it must wait and reuse (no duplicate fetch / no retry charge).
+        foreground
+            .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+            .unwrap();
+        foreground.call("appForeground", &json!({})).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = release_tx.send(());
 
-    let foreground = make_engine();
-    foreground
-        .call(
-            "pluginLoad",
-            &json!({
-                "config": { "autoUpdate": false, "httpsOnly": false, "statsUrl": "" },
-                "native": {
-                    "versionName": "1.0.0",
-                    "versionCode": "20",
-                    "noBackupDir": root.join("nobackup").to_string_lossy(),
-                },
-            }),
-        )
-        .unwrap();
-    foreground.wait_for_cleanup_for_tests();
-    assert_eq!(
-        foreground.call("bundleGet", &json!({ "id": active_id })).unwrap()["status"],
-        "downloading"
-    );
-    assert!(active_unzip.exists(), "active unzip folder must not be swept");
+        let result = headless_handle.join().unwrap().unwrap();
+        assert_eq!(result["status"], "updated", "is_manifest={is_manifest}: {result}");
+        assert_eq!(result["applied"], false, "is_manifest={is_manifest}: {result}");
 
-    let _ = release_tx.send(());
-    let result = headless_handle.join().unwrap().unwrap();
-    assert_eq!(result["status"], "updated", "{result}");
-    assert_eq!(result["applied"], false, "{result}");
-    assert_eq!(
-        foreground.call("bundleNext", &json!({})).unwrap()["id"],
-        active_id.as_str()
-    );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while shared_host.events_named("appReady").is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "foreground cycle did not finish (is_manifest={is_manifest})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *bundle_requests.lock().unwrap(),
+            1,
+            "expected exactly 1 bundle request for is_manifest={is_manifest}"
+        );
+        assert_eq!(
+            shared_host.kv_get("capgo_incomplete_retry_count_2.0.0", None),
+            None,
+            "unexpected retry charge for is_manifest={is_manifest}"
+        );
+        assert_eq!(
+            foreground.call("bundleNext", &json!({})).unwrap()["id"],
+            active_id.as_str(),
+            "is_manifest={is_manifest}"
+        );
+    }
 }
 
 #[test]
