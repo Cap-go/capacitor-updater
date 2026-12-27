@@ -1107,8 +1107,8 @@ run_edge_case_once edge-direct-network-drop
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
-            # Only the simulator diagnostic daemon (5), never the host one (8).
-            self.assertEqual(background.call_args_list, [mock.call(5), mock.call(14), mock.call(20)])
+            # Only simulator engagement and diagnostics (4, 5), never host copies (2, 8).
+            self.assertEqual(background.call_args_list, [mock.call(4), mock.call(5), mock.call(14), mock.call(20)])
             expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
