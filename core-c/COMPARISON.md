@@ -4,7 +4,7 @@ For the optimized C/Rust and Java/Swift comparison, including CPU, sampled memor
 
 ## v9.1.9 / Capacitor 9 Head-to-Head (December 2026)
 
-Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`c05cdbe32`).
+Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`90f208e74`).
 
 No iOS Simulator or Android Emulator was booted for this pass (remote device host unreachable); all numbers below are host, cross-compile, static-analysis, JVM, and Xcode device-compile measurements.
 
@@ -51,13 +51,13 @@ Dependencies were pre-cached (`core-c/.deps` for C; `~/.cargo` crates for Rust) 
 
 | Check | Rust | C |
 | --- | --- | --- |
-| `core/tests` normal (21 binaries, parallel) | 368 passed, 0 failed, 3 ignored | 368 passed, 0 failed, 3 ignored |
-| `core/tests` host-transport (`CAPGO_TEST_HOST_TRANSPORT=1`, 21 binaries, parallel) | 368 passed, 0 failed, 3 ignored | 368 passed, 0 failed, 3 ignored |
-| Standalone `capgo_c_v9_tests` | n/a | 37/37 passed (Release + Clang UBSan, 0 assertions failed) |
+| `core/tests` normal (21 binaries, parallel) | 370 passed, 0 failed, 3 ignored | 370 passed, 0 failed, 3 ignored |
+| `core/tests` host-transport (`CAPGO_TEST_HOST_TRANSPORT=1`, 21 binaries, parallel) | 370 passed, 0 failed, 3 ignored | 370 passed, 0 failed, 3 ignored |
+| Standalone `capgo_c_v9_tests` | n/a | 38/38 passed (Release + Clang UBSan, 0 assertions failed) |
 | Clang UBSan (`core/tests` via C ABI) | n/a | 333 passed, 0 failed, 3 ignored (on the C branch after integrating `0a75db9e2`, 0 findings); `plugin` + `crypto_rsa` 146/146 (on the C branch after integrating `baee041e1`, 0 findings) |
 | ASan + UBSan (`core/tests` via C ABI) | n/a locally (CI Linux nightly) | 227/227 pre-`727d5308b` + 19/19 on `parity_v9`/`host_transport`/`fuzz_regressions` (0 findings) |
 | ThreadSanitizer (`core/tests` via C ABI) | n/a | 227/227 pre-`727d5308b` + 19/19 on `parity_v9`/`host_transport`/`fuzz_regressions` (0 findings) |
-| `clang-tidy` (`core-c/.clang-tidy`) / `clippy -D warnings` | `core:lint` PASS (0 warnings) | 0 user findings across all 47 `.c` files (re-checked on the C branch after integrating `c05cdbe32` on `store.c`, `stats.c`, `engine.c`, `testing_engine.c`, `ready.c`, `preview.c`, `flow.c`) |
+| `clang-tidy` (`core-c/.clang-tidy`) / `clippy -D warnings` | `core:lint` PASS (0 warnings) | 0 user findings across all 47 `.c` files (re-checked on the C branch after integrating `90f208e74` on `archive.c`, `download.c`, `ops.c`, `testing_archive.c`) |
 | Banned unbounded string calls | n/a | PASS (`scripts/ci/check-core-c-banned-calls.sh`) |
 | Fuzz smoke (`scripts/fuzz.sh smoke c 5`, macOS `detect_leaks=0`) | CI Linux (11 targets) | 13/13 targets exit 0, 0 crashes/errors (incl. new `version_floor`, `https_only`; macOS `atos` warnings noted on 7 targets) |
 | Android JVM unit tests (`CAPGO_CORE_IMPL=c`) | — | Default stub 155/155 (incl. supplementary UTF-8 JNI & 10 worker tests); `shakeMenu=true` 148/148 (on the C branch after integrating `ac2d97476`) |
@@ -69,7 +69,7 @@ Dependencies were pre-cached (`core-c/.deps` for C; `~/.cargo` crates for Rust) 
 
 ### Summary of Wins & Losses (v9.1.9)
 
-- **C wins:** 2.64–3.44× smaller Android `.so` binaries (raw and `gzip -9`), 3.69–3.78× smaller minimal linked iOS `arm64` executable (4.14–5.82× smaller xcframework `.a` slices), 3.67–3.68× faster clean mobile cross-compiles, **+25.1%** faster AES-128-CBC decrypt, **-25.5%** lower V4 RSA `decryptChecksum` latency, and passing contract and integration coverage across the shared Rust test suite invoked through the C ABI (368/368 in parallel default and `CAPGO_TEST_HOST_TRANSPORT=1` modes; 333/333 full Clang UBSan on the C branch after integrating `0a75db9e2` and 146/146 `plugin` + `crypto_rsa` Clang UBSan on the C branch after integrating `baee041e1`, with byte-identical JSON replies verified on the `native-contract-tests/` fixtures), standalone `capgo_c_v9_tests` (37/37 Release and Clang UBSan), and Android JVM tests (155/155 default stub; 148/148 `shakeMenu=true` on the C branch after integrating `ac2d97476`).
+- **C wins:** 2.64–3.44× smaller Android `.so` binaries (raw and `gzip -9`), 3.69–3.78× smaller minimal linked iOS `arm64` executable (4.14–5.82× smaller xcframework `.a` slices), 3.67–3.68× faster clean mobile cross-compiles, **+25.1%** faster AES-128-CBC decrypt, **-25.5%** lower V4 RSA `decryptChecksum` latency, and passing contract and integration coverage across the shared Rust test suite invoked through the C ABI (370/370 in parallel default and `CAPGO_TEST_HOST_TRANSPORT=1` modes; 333/333 full Clang UBSan on the C branch after integrating `0a75db9e2` and 146/146 `plugin` + `crypto_rsa` Clang UBSan on the C branch after integrating `baee041e1`, with byte-identical JSON replies verified on the `native-contract-tests/` fixtures), standalone `capgo_c_v9_tests` (38/38 Release and Clang UBSan), and Android JVM tests (155/155 default stub; 148/148 `shakeMenu=true` on the C branch after integrating `ac2d97476`).
 - **Rust wins:** Compile-time memory safety and panic containment at the C ABI/JNI boundary, **~34–37% less source code** (16.1k vs 24.6k–25.6k LOC), native Ed25519 support on parallel manifest connections, and slightly higher SHA-256 (-5.1% for C, overlapping) and unzip (-13.3% for C, wide overlap) medians on this host pass.
 
 ---

@@ -23,9 +23,26 @@ final class CapgoHttpTransport: NSObject, URLSessionDataDelegate {
     /// the network delivers), and below which it resumes.
     fileprivate static let suspendAbove = 8 * 1024 * 1024
     fileprivate static let resumeBelow = 2 * 1024 * 1024
+    /// Overall cap on a single request's lifetime (matches the 10-minute timeout policy).
+    static let maxResourceTimeout: TimeInterval = 600
 
     private let lock = NSLock()
     private var exchanges: [Int: Exchange] = [:]
+    private var _resourceTimeoutOverride: TimeInterval?
+
+    /// Test hook to lower the overall resource timeout without waiting 600 s.
+    internal var resourceTimeoutOverride: TimeInterval? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _resourceTimeoutOverride
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _resourceTimeoutOverride = newValue
+        }
+    }
 
     /// One process-wide session: HTTP/2 and HTTP/3 multiplex the engine's parallel downloads
     /// (up to 32) on one connection per host. Ephemeral, like the engine's own client: no URL
@@ -43,6 +60,7 @@ final class CapgoHttpTransport: NSObject, URLSessionDataDelegate {
         configuration.urlCredentialStorage = nil
         configuration.waitsForConnectivity = false
         configuration.httpMaximumConnectionsPerHost = 32
+        configuration.timeoutIntervalForResource = Self.maxResourceTimeout
         let queue = OperationQueue()
         queue.name = "app.capgo.updater.http"
         queue.maxConcurrentOperationCount = 1
@@ -85,10 +103,38 @@ final class CapgoHttpTransport: NSObject, URLSessionDataDelegate {
         lock.unlock()
         task.resume()
 
+        let overallTimeout = min(Self.maxResourceTimeout, max(0.001, resourceTimeoutOverride ?? Self.maxResourceTimeout))
+        let deadline = Date(timeIntervalSinceNow: overallTimeout)
         var delivery = Delivery(sink: sink, bodyPath: request.body_path.map { String(cString: $0) })
         var completion: Error?
         loop: while true {
-            switch exchange.next() {
+            if Date() >= deadline {
+                _ = self.exchange(for: task, remove: true)
+                task.cancel()
+                exchange.resumeIfSuspended()
+                if delivery.stopped {
+                    break loop
+                }
+                delivery.close()
+                return (
+                    CAPGO_HTTP_FAILED,
+                    ["error": "timeout", "message": "Request exceeded overall resource timeout (\(overallTimeout)s)"]
+                )
+            }
+            guard let event = exchange.next(until: deadline) else {
+                _ = self.exchange(for: task, remove: true)
+                task.cancel()
+                exchange.resumeIfSuspended()
+                if delivery.stopped {
+                    break loop
+                }
+                delivery.close()
+                return (
+                    CAPGO_HTTP_FAILED,
+                    ["error": "timeout", "message": "Request exceeded overall resource timeout (\(overallTimeout)s)"]
+                )
+            }
+            switch event {
             case .head(let response):
                 delivery.head(response)
             case .data(let data):
@@ -360,12 +406,17 @@ private final class Exchange {
         condition.unlock()
     }
 
-    /// The next event, waiting for it. URLSession's idle timeout ends a stalled request.
-    func next() -> Event {
+    /// The next event, waiting up to `deadline`. Returns `nil` when the overall timeout expires.
+    func next(until deadline: Date) -> Event? {
         condition.lock()
         defer { condition.unlock() }
         while events.isEmpty {
-            condition.wait()
+            if !condition.wait(until: deadline) {
+                if events.isEmpty {
+                    return nil
+                }
+                break
+            }
         }
         let event = events.removeFirst()
         if case .data(let data) = event {

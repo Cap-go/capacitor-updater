@@ -1399,8 +1399,7 @@ static bool write_file_entry(extract_shared *shared, const file_entry *file, uin
         }
         if (budget_exceeded) {
             ok = set_error(error, CG_EXTRACT_FAILED,
-                           cg_fmt("Archive uncompressed size (%llu bytes) exceeds maximum allowed (%llu bytes)",
-                                  (unsigned long long)next_total,
+                           cg_fmt("Archive extraction exceeded maximum allowed uncompressed size (%llu bytes)",
                                   (unsigned long long)shared->max_uncompressed_bytes));
             break;
         }
@@ -1479,7 +1478,13 @@ bool cg_archive_extract_zip_with_budget(const char *zip_path, const char *destin
         return false;
     }
     uint64_t total_uncompressed = 0;
-    for (size_t i = 0; i < za.count; i++) total_uncompressed = sat_add(total_uncompressed, za.entries[i].size);
+    for (size_t i = 0; i < za.count; i++) {
+        if (cancelled && cancelled(ctx)) {
+            zip_close(&za);
+            return set_error(error, CG_EXTRACT_CANCELLED, NULL);
+        }
+        total_uncompressed = sat_add(total_uncompressed, za.entries[i].size);
+    }
     if (total_uncompressed > max_uncompressed_bytes) {
         zip_close(&za);
         return set_error(error, CG_EXTRACT_FAILED,

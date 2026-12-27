@@ -440,7 +440,9 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         if (!destination) return NULL;
         cg_extract_error extract_error = CG_EXTRACT_ERROR_INIT;
         if (!cg_archive_extract_zip(zip_path, destination, NULL, NULL, NULL, &extract_error)) {
-            cg_err_set_own(err, "unzip_failed", cg_extract_error_message(&extract_error, NULL));
+            const char *code = extract_error.kind == CG_EXTRACT_INSUFFICIENT_DISK_SPACE ? "insufficient_disk_space"
+                                                                                        : "unzip_failed";
+            cg_err_set_own(err, code, cg_extract_error_message(&extract_error, NULL));
             cg_extract_error_clear(&extract_error);
             return NULL;
         }

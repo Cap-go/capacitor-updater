@@ -81,6 +81,7 @@ fn extract_error(error: ExtractError) -> CoreError {
         ExtractError::WindowsPath(name) => CoreError::new("windows_path", name),
         ExtractError::PathEscape(name) => CoreError::new("path_escape", name),
         ExtractError::Directory(name) => CoreError::new("directory", name),
+        ExtractError::InsufficientDiskSpace(message) => CoreError::new("insufficient_disk_space", message),
         ExtractError::Failed(message) => CoreError::new("failed", message),
         ExtractError::Cancelled => CoreError::new("cancelled", ""),
     }

@@ -313,7 +313,14 @@ impl Engine {
                         &mut |_, _| {},
                         &|| false,
                     )
-                    .map_err(|error| CoreError::new("unzip_failed", format!("{error:?}")))?;
+                    .map_err(|error| {
+                        let code = if matches!(error, super::archive::ExtractError::InsufficientDiskSpace(_)) {
+                            "insufficient_disk_space"
+                        } else {
+                            "unzip_failed"
+                        };
+                        CoreError::new(code, error.message())
+                    })?;
                     json!({ "ok": true })
                 }
                 "linkImmutableFile" => {

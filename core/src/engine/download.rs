@@ -882,6 +882,9 @@ impl Engine {
             if let Some(stat) = error.stat() {
                 self.send_stats(stat, Some(&request.version), None, None);
             }
+            if matches!(error, ExtractError::InsufficientDiskSpace(_)) {
+                return Err(CoreError::new("insufficient_disk_space", error.message()));
+            }
             if error != ExtractError::Cancelled {
                 self.send_stats("unzip_fail", Some(&request.version), None, None);
             }

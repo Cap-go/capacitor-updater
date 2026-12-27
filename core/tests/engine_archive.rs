@@ -479,3 +479,85 @@ fn file_entries_colliding_with_directories_are_rejected() {
     let bytes = zip_of(&[Entry::File("m/y.js", b"y"), Entry::File("m", b"file")]);
     assert!(extract(&bytes, dir.path()).is_err_and(|error| error.is("failed")));
 }
+
+fn synthetic_deflate_zip(entries: &[(&str, u32)]) -> Vec<u8> {
+    // Valid empty raw deflate block (BFINAL=1, BTYPE=00 -> 0x03, 0x00).
+    const EMPTY_DEFLATE: [u8; 2] = [0x03, 0x00];
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, declared_size) in entries {
+        let name_bytes = name.as_bytes();
+        let local_offset = out.len() as u32;
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        out.extend(20u16.to_le_bytes());
+        out.extend(0x0800u16.to_le_bytes());
+        out.extend(8u16.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend(0u32.to_le_bytes());
+        out.extend((EMPTY_DEFLATE.len() as u32).to_le_bytes());
+        out.extend(declared_size.to_le_bytes());
+        out.extend((name_bytes.len() as u16).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(name_bytes);
+        out.extend(EMPTY_DEFLATE);
+
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend(0x031eu16.to_le_bytes());
+        central.extend(20u16.to_le_bytes());
+        central.extend(0x0800u16.to_le_bytes());
+        central.extend(8u16.to_le_bytes());
+        central.extend([0u8; 4]);
+        central.extend(0u32.to_le_bytes());
+        central.extend((EMPTY_DEFLATE.len() as u32).to_le_bytes());
+        central.extend(declared_size.to_le_bytes());
+        central.extend((name_bytes.len() as u16).to_le_bytes());
+        central.extend([0u8; 8]);
+        central.extend((0o100_644u32 << 16).to_le_bytes());
+        central.extend(local_offset.to_le_bytes());
+        central.extend(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend(central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0u8; 4]);
+    out.extend(count.to_le_bytes());
+    out.extend(count.to_le_bytes());
+    out.extend(cd_size.to_le_bytes());
+    out.extend(cd_offset.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn rejects_archives_exceeding_uncompressed_size_budget_before_extracting() {
+    let t = TestEngine::new(json!({}));
+    let cases = [
+        ("single.zip", vec![("huge.bin", 0x4000_0001u32)]),
+        (
+            "combined.zip",
+            vec![("part1.bin", 600 * 1024 * 1024u32), ("part2.bin", 600 * 1024 * 1024u32)],
+        ),
+    ];
+    for (zip_name, entries) in cases {
+        let zip_path = t.root().join(zip_name);
+        let out_dir = t.root().join(format!("{zip_name}-out"));
+        std::fs::write(&zip_path, synthetic_deflate_zip(&entries)).unwrap();
+        let err = t
+            .engine
+            .call(
+                "extractZip",
+                &json!({
+                    "zipPath": zip_path.to_string_lossy(),
+                    "destination": out_dir.to_string_lossy(),
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("exceeds maximum allowed"),
+            "{zip_name}: unexpected error: {err}"
+        );
+        assert!(!out_dir.exists(), "{zip_name}: extraction created output directory");
+    }
+}

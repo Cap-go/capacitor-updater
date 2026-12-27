@@ -1,5 +1,6 @@
 package ee.forgr.capacitor_updater;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 
@@ -36,5 +37,19 @@ public class CapgoHttpTransportTest {
     @Test
     public void noContextNoTransport() {
         assertNull(request(null));
+    }
+
+    @Test
+    public void resourceTimeoutOverrideIsClampedToMax() {
+        try {
+            assertEquals(600_000L, CapgoHttpTransport.MAX_RESOURCE_TIMEOUT_MS);
+            assertEquals(600_000L, CapgoHttpTransport.effectiveResourceTimeoutMs());
+            CapgoHttpTransport.resourceTimeoutOverrideMs = 250L;
+            assertEquals(250L, CapgoHttpTransport.effectiveResourceTimeoutMs());
+            CapgoHttpTransport.resourceTimeoutOverrideMs = 900_000L;
+            assertEquals(600_000L, CapgoHttpTransport.effectiveResourceTimeoutMs());
+        } finally {
+            CapgoHttpTransport.resourceTimeoutOverrideMs = 0L;
+        }
     }
 }

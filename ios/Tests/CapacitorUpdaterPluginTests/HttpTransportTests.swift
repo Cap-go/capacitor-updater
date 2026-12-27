@@ -115,6 +115,17 @@ final class HttpTransportTests: XCTestCase {
         XCTAssertNil(probe.status)
     }
 
+    func testOverallResourceTimeoutStopsTrickleResponse() {
+        CapgoHttpTransport.shared.resourceTimeoutOverride = 0.25
+        defer { CapgoHttpTransport.shared.resourceTimeoutOverride = nil }
+        let probe = TransportProbe()
+        let started = Date()
+        let outcome = probe.run(url: url("/slow"), timeoutMs: 5000)
+        XCTAssertEqual(outcome.code, CAPGO_HTTP_FAILED)
+        XCTAssertEqual(outcome.reply["error"] as? String, "timeout", "\(outcome.reply)")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3.0)
+    }
+
     func testRefusedConnectionsAndBadUrlsMapToEngineKinds() {
         let refused = TransportProbe().run(url: "http://localhost:1/")
         XCTAssertEqual(refused.code, CAPGO_HTTP_FAILED)
