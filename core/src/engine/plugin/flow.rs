@@ -356,7 +356,6 @@ impl Engine {
         // The page is paused: its readiness is checked again from the next foreground.
         self.invalidate_app_ready_check();
         self.mark_session_foreground(false);
-        self.plugin_state().auto_splashscreen_timed_out = false;
         let config = self.plugin_config();
         if config.auto_splashscreen {
             let mut can_show = true;
@@ -376,7 +375,7 @@ impl Engine {
             }
             if can_show {
                 self.host.info("Showing splashscreen for launcher/task switcher");
-                self.show_splashscreen();
+                self.show_splashscreen_without_timeout();
             }
         }
     }
@@ -743,6 +742,7 @@ impl Engine {
             let mut state = self.plugin_state();
             state.download_started_at = None;
             state.cycle_download = None;
+            state.auto_splashscreen_timed_out = false;
         }
         self.hook(
             hooks::BACKGROUND_TASK,
@@ -771,8 +771,10 @@ impl Engine {
             self.host.error(policy::https_only_message(&update_url));
             return "unavailable";
         }
+        self.plugin_state().auto_splashscreen_timed_out = false;
         // PR #1015: arm autoSplashscreen timeout on launch direct update without consuming `atInstall`.
-        if self.plugin_config().auto_splashscreen && self.can_plan_direct_update_without_consuming() {
+        let splash_shown = self.plugin_config().auto_splashscreen && self.can_plan_direct_update_without_consuming();
+        if splash_shown {
             self.show_splashscreen();
         }
         let planned = self.should_use_direct_update();
@@ -795,7 +797,14 @@ impl Engine {
             }
         });
         if !started {
-            self.plugin_state().download_started_at = None;
+            {
+                let mut state = self.plugin_state();
+                state.download_started_at = None;
+                state.auto_splashscreen_timed_out = false;
+            }
+            if splash_shown {
+                self.hide_splashscreen();
+            }
             self.hook(
                 hooks::BACKGROUND_TASK,
                 json!({ "action": "end", "name": "Finish Download Tasks" }),
@@ -923,6 +932,7 @@ impl Engine {
         }
         let current = self.current_bundle();
         let latest_version = text(&response, "version").unwrap_or_default();
+        self.notify_breaking_events_if_needed(&response, &latest_version);
 
         if latest_version == ID_BUILTIN {
             self.update_to_builtin(&current, planned, cycle_queue_gen);
@@ -931,7 +941,6 @@ impl Engine {
         let url = text(&response, "url").unwrap_or_default();
         let manifest = response.get("manifest").and_then(Value::as_array).cloned();
         if manifest.is_none() && !is_http_url(&url) {
-            self.notify_breaking_events_if_needed(&response, &latest_version);
             self.host.error("Error no url or wrong format");
             let end = CycleEnd::new("Error no url or wrong format", &latest_version, &current, true, planned);
             self.end_update_cycle(end);
@@ -1824,6 +1833,8 @@ impl Engine {
         let current = self.current_bundle();
         if response.contains_key("error") || response.contains_key("kind") {
             self.notify_update_check_result(&response, &current);
+            let latest = text(&response, "version").unwrap_or_default();
+            self.notify_breaking_events_if_needed(&response, &latest);
             return;
         }
         let Some(version) = text(&response, "version").filter(|version| !version.is_empty()) else {
@@ -1838,8 +1849,11 @@ impl Engine {
     /// `breakingAvailable` for major / store-required updates (`majorAvailable` removed in v9).
     pub(crate) fn notify_breaking_events_if_needed(&self, response: &Map<String, Value>, version: &str) {
         let breaking = response.get("breaking").and_then(Value::as_bool).unwrap_or(false)
-            || response.get("error").and_then(Value::as_str) == Some("disable_auto_update_to_major")
-            || response.get("message").and_then(Value::as_str) == Some("store_update_required");
+            || response.get("message").and_then(Value::as_str) == Some("store_update_required")
+            || response
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.starts_with("disable_auto_update"));
         if !breaking {
             return;
         }
@@ -1849,5 +1863,6 @@ impl Engine {
             version.to_string()
         };
         self.host.emit("breakingAvailable", &json!({ "version": version }));
+        self.hook(hooks::NATIVE_UPDATE_PROMPT, Value::Object(response.clone()));
     }
 }

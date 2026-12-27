@@ -785,6 +785,10 @@ impl Engine {
 
     // ---- splash screen -----------------------------------------------------------------------
 
+    pub(crate) fn show_splashscreen_without_timeout(&self) {
+        self.hook(hooks::SPLASH, json!({ "action": "show" }));
+    }
+
     pub(crate) fn show_splashscreen(&self) {
         let generation = self
             .plugin

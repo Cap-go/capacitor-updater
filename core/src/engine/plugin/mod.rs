@@ -83,6 +83,8 @@ pub mod hooks {
     pub const CAN_APPLY_HEADLESS: &str = "canApplyHeadless";
     /// `{ version, bundleId }` -> `{ active }`: whether another live download owns `version`.
     pub const HAS_LIVE_DOWNLOAD: &str = "hasLiveDownload";
+    /// Full update-check response object when a native/store update block is detected.
+    pub const NATIVE_UPDATE_PROMPT: &str = "nativeUpdatePrompt";
     /// `{}`: the detached plugin method running on this thread is about to wait (network,
     /// `notifyAppReady`): the host's method lane may run the next calls. Hosts keep the lane
     /// until this hook or the method's return, so methods take effect in call order.

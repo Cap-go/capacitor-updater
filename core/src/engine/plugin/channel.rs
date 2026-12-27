@@ -553,6 +553,7 @@ impl Engine {
             self.notify_breaking_events_if_needed(&result, &version);
             return Err(Rejection::new(message));
         }
+        self.notify_breaking_events_if_needed(&result, &version);
         if include_size {
             self.attach_bundle_size(&mut result);
         }
