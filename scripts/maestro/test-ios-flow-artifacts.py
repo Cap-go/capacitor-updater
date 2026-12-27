@@ -1112,7 +1112,8 @@ run_edge_case_once edge-direct-network-drop
                     '36 3 com.apple.MapKit\n37 1 com.apple.MapKit\n38 3 NewsToday2\n39 1 NewsToday2\n'
                     '40 3 ScreenTimeWidget\n41 1 ScreenTimeWidget\n42 3 ScreenTime\n'
                     '43 3 GeneralMapsWidge\n44 1 GeneralMapsWidge\n45 3 HealthBalanceWid\n46 1 HealthBalanceWid\n'
-                    '47 3 FitnessWidget\n48 1 FitnessWidget\n49 3 Fitness\n50 3 HealthBalance')
+                    '47 3 FitnessWidget\n48 1 FitnessWidget\n49 3 Fitness\n50 3 HealthBalance\n'
+                    '51 3 HealthMentalHeal\n52 1 HealthMentalHeal')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1128,8 +1129,8 @@ run_edge_case_once edge-direct-network-drop
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20, 36, 38, 40, 43, 45, 47)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47)]
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 14, 20, 36, 38, 40, 43, 45, 47, 51)])
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
@@ -1317,6 +1318,32 @@ run_edge_case_once edge-direct-network-drop
                     clock.sleep.assert_called_once_with(pause)
                     clock.sleep.reset_mock()
 
+    def test_slow_hosted_pairs_suspend_ui_until_preferences_recover(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        events = []
+        pairs = iter([False] * 3 + [True] * 3)
+        reads = iter([(3, None), (0.75, 'ok'), (0.5, 'ok'), (0.4, 'ok')])
+
+        def pair(*_):
+            events.append('pair')
+            return next(pairs)
+
+        def read(*args):
+            self.assertEqual(args, ('spawn', 'device', 'defaults', 'read', '-g'))
+            events.append('read')
+            elapsed, result = next(reads)
+            clock.monotonic.return_value += elapsed
+            return result
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, recover_preflight=lambda *_: 3, sample=read, time=clock,
+            scan_background_services=lambda: events.append('scan') or 18
+        ):
+            wait('device', 2)
+        self.assertEqual(events, ['pair'] * 3 + ['read', 'scan', 'read', 'read', 'read'] + ['pair'] * 3)
+
     def test_sustained_hosted_misses_keep_quiet_stage_and_reset_before_confirmation(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         clock = mock.Mock()
@@ -1330,7 +1357,8 @@ run_edge_case_once edge-direct-network-drop
             return elapsed < 0.5
 
         with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
-            wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), time=clock
+            wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), time=clock,
+            wait_for_preference_recovery=mock.Mock()
         ):
             wait('device', 2)
         self.assertEqual(list(durations), [])

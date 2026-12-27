@@ -19,7 +19,7 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | frozenset((
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
-    "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit",
+    "HealthBalanceWid", "HealthMentalHeal", "FitnessWidget", "com.apple.MapKit",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
@@ -296,6 +296,18 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
     return slow_pairs
 
 
+def wait_for_preference_recovery(device, next_scan):
+    # Avoid competing UI requests while guest process startup is slow.
+    # This read is never credited toward the paired readiness streak.
+    while True:
+        started = time.monotonic()
+        read = sample("spawn", device, "defaults", "read", "-g")
+        finished = time.monotonic()
+        next_scan = pause_between_probes(finished, next_scan)
+        if read is not None and finished - started < preference_stage_limit():
+            return next_scan
+
+
 def wait_for_preflight(device, required):
     # Reuse one worker across samples. The single-probe path submits no work.
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -320,6 +332,8 @@ def sample_preflight(device, required, worker):
             # timeout or repeated slow pairs. Confirm recovery before writing.
             needs_confirmation = needs_confirmation or ready is None or slow_pairs >= 2
             next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
+            if slow_pairs == 3 and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+                next_scan = wait_for_preference_recovery(device, next_scan)
             surge_start = None
             recovering = True
             streak = 0
