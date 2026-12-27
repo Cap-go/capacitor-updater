@@ -1304,4 +1304,54 @@ mod tests {
         assert_eq!(err.kind, NetErrorKind::Timeout, "{err}");
         assert!(elapsed < Duration::from_millis(1500), "took {elapsed:?}");
     }
+
+    #[test]
+    fn response_skips_unreadable_non_framing_headers_and_returns_body() {
+        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, _path, _stop| {
+            let raw = b"HTTP/1.1 200 OK\r\nX-City: S\xe3o\r\nX-A : b\r\n folded-line\r\nX-Good: ok\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+            let _ = stream.write_all(raw);
+            let _ = stream.flush();
+        });
+        let http = loopback_http(Duration::from_secs(2), Duration::from_secs(5));
+        let resp = http.get(&format!("{base_url}/headers")).unwrap();
+        stop_loopback_server(stop, addr, handle);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "hello");
+        assert_eq!(resp.header("x-good"), Some("ok"));
+        assert_eq!(resp.header("x-city"), None);
+        assert_eq!(resp.header("x-a"), None);
+    }
+
+    #[test]
+    fn response_rejects_malformed_or_non_utf8_framing_headers() {
+        let cases: &[(&str, &[u8])] = &[
+            (
+                "/space-cl",
+                b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\nConnection: close\r\n\r\nhello",
+            ),
+            (
+                "/bad-utf8-cl",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\xe3\r\nConnection: close\r\n\r\nhello",
+            ),
+            (
+                "/bad-utf8-te",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\xe3\r\nConnection: close\r\n\r\n",
+            ),
+        ];
+        let (base_url, stop, addr, handle) = start_loopback_server(|mut stream, path, _stop| {
+            let body = match path {
+                "/space-cl" => &b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\nConnection: close\r\n\r\nhello"[..],
+                "/bad-utf8-cl" => &b"HTTP/1.1 200 OK\r\nContent-Length: 5\xe3\r\nConnection: close\r\n\r\nhello"[..],
+                _ => &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\xe3\r\nConnection: close\r\n\r\n"[..],
+            };
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        });
+        let http = loopback_http(Duration::from_secs(2), Duration::from_secs(5));
+        for (path, _) in cases {
+            let err = http.get(&format!("{base_url}{path}")).unwrap_err();
+            assert_eq!(err.kind, NetErrorKind::Network, "{path}: {err}");
+        }
+        stop_loopback_server(stop, addr, handle);
+    }
 }
