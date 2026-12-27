@@ -58,14 +58,35 @@ build_android() {
   if ! command -v cargo-ndk >/dev/null 2>&1; then
     cargo install cargo-ndk --locked
   fi
-  ensure_targets aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+  local abis="${CAPGO_CORE_ANDROID_ABIS:-arm64-v8a armeabi-v7a x86 x86_64}"
+  local targets=()
+  local ndk_args=()
+  local abi
+  for abi in $abis; do
+    case "$abi" in
+      arm64-v8a) targets+=(aarch64-linux-android) ;;
+      armeabi-v7a) targets+=(armv7-linux-androideabi) ;;
+      x86) targets+=(i686-linux-android) ;;
+      x86_64) targets+=(x86_64-linux-android) ;;
+      *)
+        echo "Unsupported Android ABI in CAPGO_CORE_ANDROID_ABIS: $abi" >&2
+        exit 2
+        ;;
+    esac
+    ndk_args+=(-t "$abi")
+  done
+  if [[ ${#targets[@]} -eq 0 ]]; then
+    echo "CAPGO_CORE_ANDROID_ABIS must list at least one ABI" >&2
+    exit 2
+  fi
+  ensure_targets "${targets[@]}"
   local out="$ROOT_DIR/android/src/main/jniLibs"
   rm -rf "$out"
   (
     cd "$CORE_DIR"
     export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--icf=safe"
     cargo ndk \
-      -t arm64-v8a -t armeabi-v7a -t x86 -t x86_64 \
+      "${ndk_args[@]}" \
       --platform "$ANDROID_MIN_SDK" \
       -o "$out" \
       build --release --features jni --locked
@@ -121,11 +142,11 @@ build_ios() {
   if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]] && ! xcodebuild -version >/dev/null 2>&1; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
   fi
-  # CAPGO_CORE_IOS_SIMULATOR_ONLY=1 builds only the arm64 simulator slice (simulator tests on
-  # Apple silicon): the shipped xcframework always has the device and both simulator slices.
+  # CAPGO_CORE_IOS_SIMULATOR_ONLY=1 builds both simulator slices (arm64 + x86_64) and skips the
+  # device slice so universal iphonesimulator Xcode builds link cleanly.
   local targets="aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios"
   if [[ "${CAPGO_CORE_IOS_SIMULATOR_ONLY:-}" == "1" ]]; then
-    targets="aarch64-apple-ios-sim"
+    targets="aarch64-apple-ios-sim x86_64-apple-ios"
   fi
   # shellcheck disable=SC2086
   ensure_targets $targets
@@ -151,18 +172,17 @@ build_ios() {
   local out="$ROOT_DIR/ios/Frameworks/$FRAMEWORK_NAME.xcframework"
   rm -rf "$out"
   mkdir -p "$(dirname "$out")"
+  lipo -create \
+    "$work/aarch64-apple-ios-sim/lib$LIB_NAME.a" \
+    "$work/x86_64-apple-ios/lib$LIB_NAME.a" \
+    -output "$work/simulator/lib$LIB_NAME.a"
+  make_framework "$work/simulator/lib$LIB_NAME.a" "$work/simulator/$FRAMEWORK_NAME.framework"
   if [[ "${CAPGO_CORE_IOS_SIMULATOR_ONLY:-}" == "1" ]]; then
-    make_framework "$work/aarch64-apple-ios-sim/lib$LIB_NAME.a" "$work/simulator/$FRAMEWORK_NAME.framework"
     xcodebuild -create-xcframework \
       -framework "$work/simulator/$FRAMEWORK_NAME.framework" \
       -output "$out" >/dev/null
   else
-    lipo -create \
-      "$work/aarch64-apple-ios-sim/lib$LIB_NAME.a" \
-      "$work/x86_64-apple-ios/lib$LIB_NAME.a" \
-      -output "$work/simulator/lib$LIB_NAME.a"
     make_framework "$work/aarch64-apple-ios/lib$LIB_NAME.a" "$work/ios/$FRAMEWORK_NAME.framework"
-    make_framework "$work/simulator/lib$LIB_NAME.a" "$work/simulator/$FRAMEWORK_NAME.framework"
     xcodebuild -create-xcframework \
       -framework "$work/ios/$FRAMEWORK_NAME.framework" \
       -framework "$work/simulator/$FRAMEWORK_NAME.framework" \
@@ -189,11 +209,27 @@ cmake_build() {
 
 build_android_c() {
   find_ndk
+  local abis="${CAPGO_CORE_ANDROID_ABIS:-arm64-v8a armeabi-v7a x86 x86_64}"
+  local valid_abis=()
+  local abi
+  for abi in $abis; do
+    case "$abi" in
+      arm64-v8a|armeabi-v7a|x86|x86_64) valid_abis+=("$abi") ;;
+      *)
+        echo "Unsupported Android ABI in CAPGO_CORE_ANDROID_ABIS: $abi" >&2
+        exit 2
+        ;;
+    esac
+  done
+  if [[ ${#valid_abis[@]} -eq 0 ]]; then
+    echo "CAPGO_CORE_ANDROID_ABIS must list at least one ABI" >&2
+    exit 2
+  fi
   local out="$ROOT_DIR/android/src/main/jniLibs"
   rm -rf "$out"
   local strip_tool
   strip_tool="$(ls -d "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -1)"
-  for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+  for abi in "${valid_abis[@]}"; do
     local build_dir="$C_CORE_DIR/build-android-$abi"
     cmake_build "$build_dir" \
       -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
@@ -218,7 +254,7 @@ build_ios_c() {
   fi
   local slices="ios-arm64 sim-arm64 sim-x86_64"
   if [[ "${CAPGO_CORE_IOS_SIMULATOR_ONLY:-}" == "1" ]]; then
-    slices="sim-arm64"
+    slices="sim-arm64 sim-x86_64"
   fi
   local work="$C_CORE_DIR/build-ios"
   for slice in $slices; do
@@ -232,13 +268,12 @@ build_ios_c() {
   local out="$ROOT_DIR/ios/Frameworks/$FRAMEWORK_NAME.xcframework"
   rm -rf "$out" "$work/ios" "$work/simulator"
   mkdir -p "$(dirname "$out")" "$work/ios" "$work/simulator"
+  lipo -create "$work/sim-arm64/lib$LIB_NAME.a" "$work/sim-x86_64/lib$LIB_NAME.a" -output "$work/simulator/lib$LIB_NAME.a"
+  make_framework "$work/simulator/lib$LIB_NAME.a" "$work/simulator/$FRAMEWORK_NAME.framework"
   if [[ "${CAPGO_CORE_IOS_SIMULATOR_ONLY:-}" == "1" ]]; then
-    make_framework "$work/sim-arm64/lib$LIB_NAME.a" "$work/simulator/$FRAMEWORK_NAME.framework"
     xcodebuild -create-xcframework -framework "$work/simulator/$FRAMEWORK_NAME.framework" -output "$out" >/dev/null
   else
-    lipo -create "$work/sim-arm64/lib$LIB_NAME.a" "$work/sim-x86_64/lib$LIB_NAME.a" -output "$work/simulator/lib$LIB_NAME.a"
     make_framework "$work/ios-arm64/lib$LIB_NAME.a" "$work/ios/$FRAMEWORK_NAME.framework"
-    make_framework "$work/simulator/lib$LIB_NAME.a" "$work/simulator/$FRAMEWORK_NAME.framework"
     xcodebuild -create-xcframework \
       -framework "$work/ios/$FRAMEWORK_NAME.framework" \
       -framework "$work/simulator/$FRAMEWORK_NAME.framework" \

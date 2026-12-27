@@ -1,6 +1,80 @@
 # Rust core vs C core
 
-For the optimized C/Rust and Java/Swift comparison, including CPU, sampled memory and network recovery, see [Mobile resource measurements](BENCHMARK-MOBILE-RESOURCES.md). The historical measurements below predate those optimizations and use different workloads and measurement boundaries.
+For the optimized C/Rust and Java/Swift comparison, including CPU, sampled memory and network recovery, see [Mobile resource measurements](BENCHMARK-MOBILE-RESOURCES.md).
+
+## v9.1.9 / Capacitor 9 Head-to-Head (December 2026)
+
+Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`727d5308b`).
+
+No iOS Simulator or Android Emulator was booted for this pass (remote device host unreachable); all numbers below are host, cross-compile, static-analysis, JVM, and Xcode device-compile measurements.
+
+### Size (stripped & `gzip -9`)
+
+Android `.so` libraries and iOS `.xcframework` static slices were built cleanly after reconciling `b66b132e7` (25 LOC before the two internal benchmark ops `extractZip` / `linkImmutableFile` were added in `727d5308b`). The minimal linked iOS arm64 executable (dead-stripped + stripped, calling `capgo_engine_new`, `capgo_engine_call`, `capgo_engine_free`, `capgo_core_call`, and `capgo_core_free`) was linked after merging `727d5308b` and updating `core-c/src/engine/ops.c`.
+
+| Artifact | Rust raw (B) | Rust `gzip -9` (B) | C raw (B) | C `gzip -9` (B) | C vs Rust (raw / gz9) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Android `arm64-v8a` `.so` (stripped) | 3,049,048 | 1,520,880 | 974,656 | 476,250 | 3.13× / 3.19× smaller |
+| Android `armeabi-v7a` `.so` (stripped) | 1,927,608 | 1,155,666 | 716,648 | 437,774 | 2.69× / 2.64× smaller |
+| Android `x86` `.so` (stripped) | 3,419,388 | 1,538,405 | 995,472 | 499,831 | 3.44× / 3.08× smaller |
+| Android `x86_64` `.so` (stripped) | 3,428,288 | 1,588,273 | 1,003,816 | 492,446 | 3.42× / 3.23× smaller |
+| iOS `ios-arm64` static `.a` (xcframework) | 9,491,760 | 2,685,763 | 1,629,744 | 631,312 | 5.82× / 4.25× smaller |
+| iOS `sim-arm64` static `.a` (pre-`lipo`) | 9,474,920 | 2,677,277 | 1,631,688 | 633,430 | 5.81× / 4.23× smaller |
+| iOS `sim-x86_64` static `.a` (pre-`lipo`) | 9,251,792 | 2,645,538 | 1,616,072 | 638,434 | 5.72× / 4.14× smaller |
+| iOS fat simulator static `.a` (xcframework) | 18,726,760 | 5,321,503 | 3,247,808 | 1,272,862 | 5.77× / 4.18× smaller |
+| **iOS `arm64` minimal linked exe** (full C ABI, `-dead_strip`, stripped) | **2,994,904** | **1,447,809** | **811,928** | **382,869** | **3.69× / 3.78× smaller** |
+
+Notes: static `.a` sizes reflect the xcframework archive payload (npm tarball / download size), not final app executable size; the minimal linked iOS `arm64` executable row is the apples-to-apples linked footprint. Compared to October 2026, Rust shrank on Android (`arm64-v8a` 3,160 KB → 3,049 KB) and iOS (3,480 KB → 2,995 KB) via `opt-level = "z"`, system `zlib`, and `--icf=safe`, while C grew ~64 KB on Android `arm64-v8a` (911 KB → 975 KB) for v9.1.9 parity, host HTTP/3 transport, and TLS session resumption, and stayed flat on the minimal iOS executable (812 KB → 812 KB).
+
+### Clean Mobile Build Times & Code Size
+
+Dependencies were pre-cached (`core-c/.deps` for C; `~/.cargo` crates for Rust) with clean target/build directories.
+
+| Metric | Rust | C | Comparison |
+| --- | ---: | ---: | --- |
+| Android clean build (all 4 ABIs, API 26) | 52.24 s | 14.21 s | C **3.68× faster** |
+| iOS clean build (device + universal sim xcframework, iOS 16.0) | 49.26 s | 13.43 s | C **3.67× faster** |
+| Non-blank non-comment LOC (string-literal aware) | 16,126 (40 `.rs` files in `core/src/`) | 25,597 all (89 files) / 24,626 excl. `testing*.[ch]` (83 files) | C **+58.7%** all (**+52.7%** excl. test glue) |
+
+### Host Micro-Benchmarks (3 Interleaved Rounds: AB/BA/AB)
+
+`cargo test --release --locked --features test-support --test perf -- --ignored --nocapture --test-threads=1`, alternating Rust and `CAPGO_CORE_LIB=<c-release-dylib>` across rounds `1:rust, 1:c, 2:c, 2:rust, 3:rust, 3:c`:
+
+| Operation | Rust median (min–max) | C median (min–max) | C vs Rust |
+| --- | ---: | ---: | ---: |
+| SHA-256 (100 MiB, `n=3`) | 2,722 MB/s (2,680–2,793) | 2,583 MB/s (2,221–2,767) | -5.1% (overlapping) |
+| AES-128-CBC decrypt (`n=3`) | 1,107 MB/s (1,087–1,149) | 1,385 MB/s (1,195–1,486) | **+25.1%** |
+| unzip (inflate + CRC + write, `n=3`) | 2,105 MB/s (1,579–3,553) | 1,826 MB/s (1,670–3,321) | -13.3% (wide overlap; R3 jumped to 3.3–3.5 GB/s on both) |
+| V4 RSA `decryptChecksum` (`n=15` loops × 5,000) | 27.61 µs (27.47–28.04) | 20.57 µs (20.22–20.73) | **-25.5% latency** (faster) |
+
+### Verification & Safety Matrix (v9.1.9)
+
+| Check | Rust | C |
+| --- | --- | --- |
+| `core/tests` normal (22 suites) | 275 passed, 0 failed, 3 ignored | 275 passed, 0 failed, 3 ignored |
+| `core/tests` host-transport (`CAPGO_TEST_HOST_TRANSPORT=1`, 22 suites) | 275 passed, 0 failed, 3 ignored | 275 passed, 0 failed, 3 ignored |
+| ASan + UBSan (`core/tests` via C ABI) | n/a locally (CI Linux nightly) | 227/227 pre-`727d5308b` + 19/19 on `parity_v9`/`host_transport`/`fuzz_regressions` (0 findings) |
+| ThreadSanitizer (`core/tests` via C ABI) | n/a | 227/227 pre-`727d5308b` + 19/19 on `parity_v9`/`host_transport`/`fuzz_regressions` (0 findings) |
+| `clang-tidy` (`core-c/.clang-tidy`) / `clippy -D warnings` | `core:lint` PASS (0 warnings) | 0 user findings across all 47 `.c` files (re-checked on `crypto.c`, `ready.c`, `flow.c`, `ops.c`, `net.c`) |
+| Banned unbounded string calls | n/a | PASS (`scripts/ci/check-core-c-banned-calls.sh`) |
+| Fuzz smoke (`scripts/fuzz.sh smoke c 5`, macOS `detect_leaks=0`) | CI Linux (11 targets) | 13/13 targets exit 0, 0 crashes/errors (incl. new `version_floor`, `https_only`; macOS `atos` warnings noted on 7 targets) |
+| Android JVM unit tests (`CAPGO_CORE_IMPL=c`) | — | Default stub 143/143; `shakeMenu=true` 148/148 |
+| iOS device compile + binary feature checks (`CAPGO_CORE_IMPL=c`) | — | `absent` OK (18 forbidden + 17 optional absent); `present` OK (18 forbidden absent + 17 optional present); 0 `CCCrypt` / `SecKeyCreateEncryptedData` in `nm -u` |
+| Android `arm64-v8a` hardening (`llvm-readelf`) | — | `GNU_RELRO`, `GNU_STACK RW`, `BIND_NOW`, NEEDED `libz`, `liblog`, `libm`, `libdl`, `libc` |
+| TLS 1.2 / 1.3 session resumption | Built-in (`rustls`) | Client-side per-`cg_http` serialized cache, ephemeral PSK/PFS only (`capgo_c_v9_tests` loopback: TLS 1.3 cold 1.82 ms → resumed 0.95 ms; TLS 1.2 cold 1.93 ms → resumed 0.25 ms) |
+| Ed25519 TLS leaf certificates | Native (`rustls`) | Mbed TLS 3.6 cannot parse Ed25519 certs on parallel HTTP/1.1 manifest connections; single-stream ZIP/API requests via host HTTP/3 hook (`URLSession` / `HttpEngine`) handle Ed25519 natively on-device |
+| Crash containment (non-guard threads) | Panic caught at C ABI/JNI boundary | Process aborts on memory fault; guarded `download`/`set` paths share the 2-strike crash-loop breaker |
+
+### Summary of Wins & Losses (v9.1.9)
+
+- **C wins:** 2.64–3.44× smaller Android `.so` binaries (raw and `gzip -9`), 3.69–3.78× smaller minimal linked iOS `arm64` executable (4.14–5.82× smaller xcframework `.a` slices), 3.67–3.68× faster clean mobile cross-compiles, **+25.1%** faster AES-128-CBC decrypt, **-25.5%** lower V4 RSA `decryptChecksum` latency, and full byte-identical v9.1.9 parity (275/275 in all 4 test modes, plus 143/143 & 148/148 Android JVM tests).
+- **Rust wins:** Compile-time memory safety and panic containment at the C ABI/JNI boundary, **~34–37% less source code** (16.1k vs 24.6k–25.6k LOC), native Ed25519 support on parallel manifest connections, and slightly higher SHA-256 (-5.1% for C, overlapping) and unzip (-13.3% for C, wide overlap) medians on this host pass.
+
+---
+
+## Historical Baseline (October 2026)
+
+The historical measurements below predate the v9.1.9 / Capacitor 9 update above and use different workloads and measurement boundaries.
 
 Both libraries implement `core/include/capgo_updater_core.h` and the JNI entry
 points, and pass the same tests. Measured in October 2026 on an Apple silicon
@@ -17,10 +91,14 @@ Rust 1.98.
 | iOS XCTest | 71/71 | 71/71 |
 | Maestro end-to-end, iOS + Android (smoke, live update modes, edge cases: network drop, kill during download, corrupt bundle, offline, direct-update network drop) | pass | 32/32 pass |
 
-Known differences (documented in the sources): the C client checks the TLS
+Known differences (historical October 2026 notes; updated in December 2026 above): the C client checks the TLS
 certificate right after the handshake instead of during it (still before any
-HTTP byte), has no TLS session resumption, and Mbed TLS refuses server chains
-with key types it cannot parse (e.g. Ed25519) before the host is asked. A
+HTTP byte), and as of October 2026 had no TLS session resumption (client-side
+TLS 1.2/1.3 session resumption was added in December 2026). Mbed TLS 3.6 still
+refuses server chains with key types it cannot parse (e.g. Ed25519) on the
+built-in parallel HTTP/1.1 manifest pool before the host is asked; single-stream
+ZIP and API transfers routed through the host HTTP/3 transport hook
+(`URLSession` / `HttpEngine`) handle Ed25519 natively on-device. A
 response header line without `:` is skipped by C and refuses the response in
 Rust (see Crash safety). On Android, the first engine grows the process
 descriptor table once on a background thread (see Speed, cold start); Rust has

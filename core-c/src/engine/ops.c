@@ -11,9 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "engine/archive.h"
 #include "engine/backend.h"
 #include "engine/download.h"
 #include "engine/engine.h"
+#include "engine/fsutil.h"
 #include "engine/manifest.h"
 #include "engine/plugin/channel.h"
 #include "engine/plugin/flow.h"
@@ -378,6 +380,30 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         if (!id) return NULL;
         cg_download_populate_delta_cache(engine, id);
         return cj_obj();
+    }
+    /* Internal host benchmark ops (not exposed in pluginMethods). */
+    if (IS("extractZip")) {
+        const char *zip_path = req_str(input, "zipPath", err);
+        const char *destination = zip_path ? req_str(input, "destination", err) : NULL;
+        if (!destination) return NULL;
+        cg_extract_error extract_error = CG_EXTRACT_ERROR_INIT;
+        if (!cg_archive_extract_zip(zip_path, destination, NULL, NULL, NULL, &extract_error)) {
+            cg_err_set_own(err, "unzip_failed", cg_extract_error_message(&extract_error, NULL));
+            cg_extract_error_clear(&extract_error);
+            return NULL;
+        }
+        cj *o = cj_obj();
+        cj_set(o, "ok", cj_bool(true));
+        return o;
+    }
+    if (IS("linkImmutableFile")) {
+        const char *source = req_str(input, "source", err);
+        const char *destination = source ? req_str(input, "destination", err) : NULL;
+        if (!destination) return NULL;
+        if (!cg_fsutil_link_or_copy(source, destination, err)) return NULL;
+        cj *o = cj_obj();
+        cj_set(o, "ok", cj_bool(true));
+        return o;
     }
 #undef IS
     *handled = false;

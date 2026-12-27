@@ -292,18 +292,52 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertNotNil(payloads["appReady"]?["bundle"])
     }
 
-    // MARK: - WebView scripts
+    // MARK: - WebView stats
 
-    func testWebViewStatsReporterScriptCapturesRuntimeAndRestartSignals() {
-        let script = WebViewStatsReporter.script
+    func testMapsWebViewErrorTypesToStatsActions() {
+        XCTAssertEqual(WebViewStatsReporter.statsAction(for: "javascript_error"), "webview_javascript_error")
+        XCTAssertEqual(WebViewStatsReporter.statsAction(for: "unhandled_rejection"), "webview_unhandled_rejection")
+        XCTAssertEqual(WebViewStatsReporter.statsAction(for: "resource_error"), "webview_resource_error")
+        XCTAssertEqual(
+            WebViewStatsReporter.statsAction(for: "security_policy_violation"),
+            "webview_security_policy_violation"
+        )
+        XCTAssertEqual(WebViewStatsReporter.statsAction(for: "webview_unclean_restart"), "webview_unclean_restart")
+        XCTAssertEqual(WebViewStatsReporter.statsAction(for: "render_process_gone"), "webview_render_process_gone")
+        XCTAssertEqual(
+            WebViewStatsReporter.statsAction(for: "web_content_process_terminated"),
+            "webview_content_process_terminated"
+        )
+        XCTAssertEqual(WebViewStatsReporter.statsAction(for: "webview_dom_content_loaded"), "webview_dom_content_loaded")
+        XCTAssertEqual(WebViewStatsReporter.statsAction(for: "webview_page_loaded"), "webview_page_loaded")
+        XCTAssertEqual(WebViewStatsReporter.statsAction(for: "unknown"), "webview_javascript_error")
+    }
 
-        XCTAssertTrue(script.contains("unhandledrejection"))
-        XCTAssertTrue(script.contains("resource_error"))
-        XCTAssertTrue(script.contains("securitypolicyviolation"))
-        XCTAssertTrue(script.contains("webview_unclean_restart"))
-        XCTAssertTrue(script.contains("webview_dom_content_loaded"))
-        XCTAssertTrue(script.contains("webview_page_loaded"))
-        XCTAssertTrue(script.contains("reportWebViewError"))
+    func testBuildWebViewErrorMetadataKeepsUsefulFields() {
+        let metadata = WebViewStatsReporter.buildMetadata([
+            "type": "javascript_error",
+            "message": "boom",
+            "source": "app.js?token=secret",
+            "line": "10",
+            "column": "20",
+            "stack": String(repeating: "x", count: 3_000),
+            "href": "capacitor://localhost/path/123456789?foo=bar",
+            "session_id": "session-1",
+            "duration_ms": "123",
+            "page_started_at": "456"
+        ])
+
+        XCTAssertEqual(metadata["error_type"], "javascript_error")
+        XCTAssertEqual(metadata["message"], "boom")
+        XCTAssertEqual(metadata["source"], "app.js")
+        XCTAssertEqual(metadata["line"], "10")
+        XCTAssertEqual(metadata["column"], "20")
+        XCTAssertEqual(metadata["href"], "capacitor://localhost/path/redacted")
+        XCTAssertEqual(metadata["session_id"], "session-1")
+        XCTAssertEqual(metadata["duration_ms"], "123")
+        XCTAssertEqual(metadata["page_started_at"], "456")
+        XCTAssertEqual(metadata["stack"]?.count, 2_048)
+        XCTAssertNil(metadata["tag_name"])
     }
 
     // MARK: - Splash screen
