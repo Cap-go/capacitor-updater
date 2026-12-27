@@ -1702,6 +1702,9 @@ cg_reset_stage_status cg_store_stage_reset_to_bundle_atomic_if(cg_engine *engine
                                                                uint64_t expected_storage_rev,
                                                                cg_staged_transition *out) {
     if (out) memset(out, 0, sizeof *out);
+    if (has_expected && (atomic_load(&engine->active_bundle_generation) != expected_active_gen ||
+                         cg_engine_storage_activation_rev(engine) != expected_storage_rev))
+        return CG_RESET_STAGE_SUPERSEDED;
     if (!target_id || !*target_id) return CG_RESET_STAGE_FAILED;
     if (strcmp(target_id, CG_BUNDLE_ID_BUILTIN) == 0) {
         return prepare_reset_transition_atomic_inner(engine, clear_all_next, has_expected, expected_active_gen,

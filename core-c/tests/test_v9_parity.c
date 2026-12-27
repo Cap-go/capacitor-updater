@@ -5076,11 +5076,12 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
     rm_tree_shell(dir);
     free(dir);
 
-    /* 4. Android must keep sending insufficient_disk_space stat. */
+    /* 4. Android must keep sending insufficient_disk_space stat, refund pre-request refusals,
+     *    and keep ERROR on post-request (extraction) refusals. */
     char *adir = make_subdir("android-disk-stat");
     mock_host *ah = mock_host_new();
     cj *aextra = cj_objv("platform", cj_str("android"), "httpsOnly", cj_bool(false), "statsUrl",
-                         cj_str("http://127.0.0.1:9/stats"), NULL);
+                         cj_str("http://127.0.0.1:9/stats"), "updateUrl", cj_str(update_url), NULL);
     CapgoEngine *aeng = make_engine(adir, ah, aextra);
     cj_free(aextra);
     cj_free(engine_call_take(aeng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(1024), NULL)));
@@ -5091,6 +5092,45 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
                           streq(cj_get_str(cj_get(a_err, "error"), "code"), "insufficient_disk_space");
     cj_free(a_err);
     bool android_stat_ok = host_has_stat(ah, "insufficient_disk_space");
+
+    mh_kv_set(ah, "capgo_incomplete_retry_count_3.0.1", "2");
+    mh_kv_set(ah, "capgo_incomplete_retry_reserved_3.0.1", "true");
+    char *reply_a1 = cg_fmt("{\"version\":\"3.0.1\",\"url\":\"%s\",\"checksum\":\"%s\"}", ok_url, ok_sha);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_a1);
+    free(reply_a1);
+    cj *ahl_in = cj_objv("config",
+                         cj_objv("autoUpdate", cj_str("atBackground"), "httpsOnly", cj_bool(false), "updateUrl",
+                                 cj_str(update_url), "statsUrl", cj_str("http://127.0.0.1:9/stats"), NULL),
+                         "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("10"), NULL), NULL);
+    cj *ahl1 = engine_call(aeng, "headlessUpdateCheck", ahl_in);
+    bool a_pre_err = cj_get_bool(ahl1, "ok", false) &&
+                     streq(cj_get_str(cj_get(ahl1, "value"), "error"), "insufficient_disk_space");
+    cj_free(ahl1);
+    bool a_pre_stats = host_has_stat(ah, "insufficient_disk_space") && host_has_stat(ah, "download_fail");
+    cj *al1 = engine_call_take(aeng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
+    bool a_pre_dropped = cj_get_bool(al1, "ok", false) && cj_len(cj_get(al1, "value")) == 0;
+    cj_free(al1);
+    char *a_retry_raw = mh_kv_get(ah, "capgo_incomplete_retry_count_3.0.1");
+    bool a_pre_refunded = streq(a_retry_raw, "2");
+    free(a_retry_raw);
+
+    cj_free(engine_call_take(aeng, "test.setFreeSpaceOverride", cj_objv("bytes", cj_u64(mid_free), NULL)));
+    char *reply_a2 = cg_fmt("{\"version\":\"3.0.2\",\"url\":\"%s\",\"checksum\":\"%s\"}", big_url, big_sha);
+    server_push_str(srv, 200, "Content-Type: application/json\r\n", reply_a2);
+    server_push_reply(srv, 200, "Content-Type: application/zip\r\n", big_zip, big_zip_len);
+    free(reply_a2);
+    cj *ahl2 = engine_call(aeng, "headlessUpdateCheck", ahl_in);
+    cj_free(ahl_in);
+    bool a_post_err = cj_get_bool(ahl2, "ok", false) &&
+                      streq(cj_get_str(cj_get(ahl2, "value"), "error"), "insufficient_disk_space");
+    cj_free(ahl2);
+    cj *al2 = engine_call_take(aeng, "bundleList", cj_objv("raw", cj_bool(true), NULL));
+    const cj *ab2 = cj_get(al2, "value");
+    bool a_post_error_record = cj_get_bool(al2, "ok", false) && cj_len(ab2) == 1 &&
+                               streq(cj_get_str(cj_at(ab2, 0), "version"), "3.0.2") &&
+                               streq(cj_get_str(cj_at(ab2, 0), "status"), "error");
+    cj_free(al2);
+
     capgo_engine_free(aeng);
     rm_tree_shell(adir);
     free(adir);
@@ -5116,8 +5156,12 @@ static bool test_40_ios_disk_space_privacy_and_retry_refund(void) {
           "iOS drops DOWNLOADING record, refunds retry, and installs after freeing space (hln=%d hlr=%d ref=%d "
           "fgr=%d inst=%d)",
           hl_no_record, hl_retry_refunded, fg_refused_ok, fg_retry_refunded, installed_ok);
-    CHECK(android_err_ok && android_stat_ok,
-          "Android keeps insufficient_disk_space stat (err=%d stat=%d)", android_err_ok, android_stat_ok);
+    CHECK(android_err_ok && android_stat_ok && a_pre_err && a_pre_stats && a_pre_dropped && a_pre_refunded &&
+              a_post_err && a_post_error_record,
+          "Android keeps disk-space stats, refunds pre-request, keeps post-request ERROR (err=%d stat=%d pe=%d "
+          "ps=%d pd=%d pr=%d xe=%d xr=%d)",
+          android_err_ok, android_stat_ok, a_pre_err, a_pre_stats, a_pre_dropped, a_pre_refunded, a_post_err,
+          a_post_error_record);
     return true;
 }
 
@@ -5275,9 +5319,85 @@ static bool test_41_zip_entry_limit_and_brotli_size_limit(void) {
     free(comp_out_fail);
     free(comp_out_ok);
 
+    /* Central directory size limit (32 MiB): standard EOCD and ZIP64 EOCD64. */
+    static const char CD_ERR[] =
+        "Archive central directory size (34603008 bytes) exceeds maximum allowed (33554432 bytes)";
+    uint8_t cd32[46] = {0};
+    cg_buf b_cd32 = {0};
+    cg_buf_put(&b_cd32, cd32, 24);
+    buf_u32_le(&b_cd32, 0x06054b50u);
+    buf_u16_le(&b_cd32, 0);
+    buf_u16_le(&b_cd32, 0);
+    buf_u16_le(&b_cd32, 1);
+    buf_u16_le(&b_cd32, 1);
+    buf_u32_le(&b_cd32, 33u * 1024u * 1024u);
+    buf_u32_le(&b_cd32, 0);
+    buf_u16_le(&b_cd32, 0);
+    char *cd32_path = cg_fmt("%s/cd32.zip", dir);
+    char *cd32_dest = cg_fmt("%s/cd32-out", dir);
+    write_all_file(cd32_path, b_cd32.data, b_cd32.len);
+    cg_buf_free(&b_cd32);
+    cj *cd32_in = cj_objv("zip", cj_str(cd32_path), "destination", cj_str(cd32_dest), "report", cj_bool(true), NULL);
+    cj *cd32_r = core_call("extractZip", cd32_in);
+    cj_free(cd32_in);
+    const cj *cd32_err = cj_get(cj_get(cd32_r, "value"), "error");
+    const char *cd32_msg = cj_get_str(cd32_err, "message");
+    bool cd32_ok = cj_get_bool(cd32_r, "ok", false) && streq(cj_get_str(cd32_err, "code"), "failed") && cd32_msg &&
+                   strstr(cd32_msg, CD_ERR) != NULL && dir_missing_or_empty(cd32_dest);
+    cj_free(cd32_r);
+    free(cd32_path);
+    free(cd32_dest);
+
+    cg_buf b_cd64 = {0};
+    buf_u32_le(&b_cd64, 0x06064b50u);
+    buf_u32_le(&b_cd64, 44);
+    buf_u32_le(&b_cd64, 0);
+    buf_u16_le(&b_cd64, 45);
+    buf_u16_le(&b_cd64, 45);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 1);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 1);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 33u * 1024u * 1024u);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 0);
+    /* EOCD64 Locator (20 bytes). */
+    buf_u32_le(&b_cd64, 0x07064b50u);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 0);
+    buf_u32_le(&b_cd64, 1);
+    /* EOCD (22 bytes). */
+    buf_u32_le(&b_cd64, 0x06054b50u);
+    buf_u16_le(&b_cd64, 0);
+    buf_u16_le(&b_cd64, 0);
+    buf_u16_le(&b_cd64, 1);
+    buf_u16_le(&b_cd64, 1);
+    buf_u32_le(&b_cd64, 0xFFFFFFFFu);
+    buf_u32_le(&b_cd64, 0);
+    buf_u16_le(&b_cd64, 0);
+    char *cd64_path = cg_fmt("%s/cd64.zip", dir);
+    char *cd64_dest = cg_fmt("%s/cd64-out", dir);
+    write_all_file(cd64_path, b_cd64.data, b_cd64.len);
+    cg_buf_free(&b_cd64);
+    cj *cd64_in = cj_objv("zip", cj_str(cd64_path), "destination", cj_str(cd64_dest), "report", cj_bool(true), NULL);
+    cj *cd64_r = core_call("extractZip", cd64_in);
+    cj_free(cd64_in);
+    const cj *cd64_err = cj_get(cj_get(cd64_r, "value"), "error");
+    const char *cd64_msg = cj_get_str(cd64_err, "message");
+    bool cd64_ok = cj_get_bool(cd64_r, "ok", false) && streq(cj_get_str(cd64_err, "code"), "failed") && cd64_msg &&
+                   strstr(cd64_msg, CD_ERR) != NULL && dir_missing_or_empty(cd64_dest);
+    cj_free(cd64_r);
+    free(cd64_path);
+    free(cd64_dest);
+
     rm_tree_shell(dir);
     free(dir);
     CHECK(zip_ok, "50001-entry ZIP rejected before creating destination");
+    CHECK(cd32_ok && cd64_ok, "32 MiB central directory limit enforced (std=%d zip64=%d)", cd32_ok, cd64_ok);
     CHECK(stored_fail_ok && stored_pass_ok, "Brotli stored-wrapper limit enforced (fail=%d pass=%d)",
           stored_fail_ok, stored_pass_ok);
     CHECK(comp_fail_ok && comp_pass_ok, "Brotli real compressed limit enforced (fail=%d pass=%d)", comp_fail_ok,

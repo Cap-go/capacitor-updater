@@ -939,6 +939,10 @@ bool cg_ready_perform_reset_for_tokens(cg_engine *engine, bool to_last_successfu
                                        bool internal, bool has_expected, uint64_t expected_active_gen,
                                        uint64_t expected_storage_rev) {
     cg_host *host = &engine->host;
+    if (active_gen_superseded(engine, has_expected, expected_active_gen, expected_storage_rev)) {
+        cg_info(host, "Reset superseded by a newer bundle activation before starting");
+        return false;
+    }
     cg_bundle_info fallback, pending;
     cg_store_fallback_bundle(engine, &fallback);
     char *initial_next_id = NULL;
@@ -1060,10 +1064,9 @@ bool cg_ready_perform_reset_for_tokens(cg_engine *engine, bool to_last_successfu
                     cg_staged_transition_clear(&staged);
                     goto done;
                 }
-                if (has_expected) {
-                    expected_active_gen = staged.active_gen;
-                    expected_storage_rev = staged.storage_rev;
-                }
+                has_expected = true;
+                expected_active_gen = staged.active_gen;
+                expected_storage_rev = staged.storage_rev;
             } else if (!internal) {
                 cg_staged_transition_clear(&staged);
                 goto done;

@@ -30,6 +30,7 @@ bool cg_err_set_own(cg_error *err, const char *code, char *message) {
     free(err->message);
     err->code = code;
     err->message = message ? message : cg_strdup("");
+    err->pre_request_refusal = false;
     return false;
 }
 
@@ -73,6 +74,7 @@ void cg_err_clear(cg_error *err) {
     free(err->message);
     err->message = NULL;
     err->code = NULL;
+    err->pre_request_refusal = false;
 }
 
 void cg_err_move(cg_error *dst, cg_error *src) {
@@ -84,6 +86,7 @@ void cg_err_move(cg_error *dst, cg_error *src) {
     *dst = *src;
     src->code = NULL;
     src->message = NULL;
+    src->pre_request_refusal = false;
 }
 
 char *cg_err_display(const cg_error *err) {

@@ -1391,8 +1391,10 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
     bool planned = plan_tasks(engine, request, manifest, destination, &tasks, &total, err);
     free(destination);
     if (!planned) {
-        emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 1, 0, NULL,
-                                      "prepare_or_schedule", err->code, err->code, 0);
+        if (!(cg_download_is_ios(engine) && cg_err_is(err, "insufficient_disk_space"))) {
+            emit_manifest_failure_summary(engine, request->version, id, started_ms, 0, entries, 1, 0, NULL,
+                                          "prepare_or_schedule", err->code, err->code, 0);
+        }
         return false;
     }
     char *public_key = CG_CONFIG_DUP(engine, public_key);
@@ -1454,9 +1456,11 @@ bool cg_manifest_download_manifest_inner(cg_engine *engine, const cg_download_re
     }
     if (p.first_error.code) {
         int64_t last_percent = completed == 0 || total == 0 ? 0 : 10 + (int64_t)(completed * 60 / total);
-        emit_manifest_failure_summary(engine, request->version, id, started_ms, completed, total, failed_count,
-                                      last_percent, p.first_file, p.failure_stage, p.first_error.code,
-                                      p.first_error.code, p.http_status);
+        if (!(cg_download_is_ios(engine) && cg_err_is(&p.first_error, "insufficient_disk_space"))) {
+            emit_manifest_failure_summary(engine, request->version, id, started_ms, completed, total, failed_count,
+                                          last_percent, p.first_file, p.failure_stage, p.first_error.code,
+                                          p.first_error.code, p.http_status);
+        }
         free(p.first_file);
         free(p.failure_stage);
         if (err) {

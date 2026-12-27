@@ -22,6 +22,7 @@
 
 #define MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES (1024ULL * 1024ULL * 1024ULL)
 #define MAX_ZIP_ENTRY_COUNT 50000u
+#define MAX_ZIP_CENTRAL_DIRECTORY_BYTES (32ULL * 1024ULL * 1024ULL)
 
 /* Why an entry was rejected (Rust ExtractError), mapped to the historical statistic names. */
 typedef enum {

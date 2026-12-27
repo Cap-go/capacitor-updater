@@ -347,11 +347,11 @@ static bool magic_at(zfile *f, uint64_t pos, uint64_t hi, uint32_t sig, zerr *e,
 typedef struct {
     uint64_t eocd_pos;
     uint16_t disk, disk_cd, files_on_disk, files;
-    uint32_t cd_offset;
+    uint32_t cd_size, cd_offset;
     bool has64;
     uint16_t made64, need64;
     uint32_t disk64, disk_cd64;
-    uint64_t files_on_disk64, files64, cd_offset64;
+    uint64_t files_on_disk64, files64, cd_size64, cd_offset64;
     uint64_t archive_offset;
 } cd_end;
 
@@ -388,8 +388,9 @@ static int find_central_directory(zfile *f, uint64_t end_exclusive, cd_end *out,
         end.disk_cd = le16(block + 6);
         end.files_on_disk = le16(block + 8);
         end.files = le16(block + 10);
+        end.cd_size = le32(block + 12);
         end.cd_offset = le32(block + 16);
-        bool may_be_zip64 = end.files == 0xFFFF || end.cd_offset == 0xFFFFFFFFu;
+        bool may_be_zip64 = end.files == 0xFFFF || end.cd_offset == 0xFFFFFFFFu || end.cd_size == 0xFFFFFFFFu;
         bool has_locator = false;
         uint8_t locator[20];
         uint64_t locator_pos = 0;
@@ -483,6 +484,7 @@ static int find_central_directory(zfile *f, uint64_t end_exclusive, cd_end *out,
             end.disk_cd64 = le32(record + 20);
             end.files_on_disk64 = le64(record + 24);
             end.files64 = files64;
+            end.cd_size64 = le64(record + 40);
             end.cd_offset64 = cd_offset64;
             end.archive_offset = at - eocd64_offset;
             *out = end;
@@ -854,6 +856,12 @@ static bool read_central_directory(zfile *f, const cd_end *end, zip_entry **out,
     if (relative + end->archive_offset < relative) return zinvalid(e, "Invalid central directory size or offset");
     uint64_t directory_start = relative + end->archive_offset;
     if (disk != disk_cd) return zunsupported(e, "Support for multi-disk files is not implemented");
+    uint64_t cd_size = end->has64 ? end->cd_size64 : end->cd_size;
+    if (cd_size > MAX_ZIP_CENTRAL_DIRECTORY_BYTES) {
+        return zerr_set(e, false,
+                        cg_fmt("Archive central directory size (%llu bytes) exceeds maximum allowed (%llu bytes)",
+                               (unsigned long long)cd_size, (unsigned long long)MAX_ZIP_CENTRAL_DIRECTORY_BYTES));
+    }
     if (files > MAX_ZIP_ENTRY_COUNT) {
         return zerr_set(e, false,
                         cg_fmt("Archive entry count (%llu) exceeds maximum allowed (%u)",
@@ -918,16 +926,20 @@ static char *check_declared_entries(int fd, uint64_t len) {
     char *message = NULL;
     if (end >= 0) {
         uint64_t entries = le16(tail + end + 10);
-        if (entries == 0xFFFF && end >= 20 && le32(tail + end - 20) == SIG_LOCATOR) {
+        uint64_t cd_size = le32(tail + end + 12);
+        if ((entries == 0xFFFF || cd_size == 0xFFFFFFFFu) && end >= 20 && le32(tail + end - 20) == SIG_LOCATOR) {
             uint64_t offset = le64(tail + end - 12);
-            if (sat_add(offset, 40) <= len) {
-                uint8_t record[40];
+            if (sat_add(offset, 48) <= len) {
+                uint8_t record[48];
                 got = cg_fsutil_pread_full(fd, record, sizeof record, offset);
                 if (got < 0 || got != (ssize_t)sizeof record) {
                     free(tail);
                     return got < 0 ? cg_io_message(errno) : cg_strdup("failed to fill whole buffer");
                 }
-                if (le32(record) == SIG_EOCD64) entries = le64(record + 32);
+                if (le32(record) == SIG_EOCD64) {
+                    if (entries == 0xFFFF) entries = le64(record + 32);
+                    if (cd_size == 0xFFFFFFFFu) cd_size = le64(record + 40);
+                }
             }
         }
         if (sat_mul(entries, MIN_CENTRAL_RECORD) > len)
@@ -935,6 +947,9 @@ static char *check_declared_entries(int fd, uint64_t len) {
         else if (entries > MAX_ZIP_ENTRY_COUNT)
             message = cg_fmt("Archive entry count (%llu) exceeds maximum allowed (%u)", (unsigned long long)entries,
                              (unsigned)MAX_ZIP_ENTRY_COUNT);
+        else if (cd_size > MAX_ZIP_CENTRAL_DIRECTORY_BYTES)
+            message = cg_fmt("Archive central directory size (%llu bytes) exceeds maximum allowed (%llu bytes)",
+                             (unsigned long long)cd_size, (unsigned long long)MAX_ZIP_CENTRAL_DIRECTORY_BYTES);
     }
     free(tail);
     return message;

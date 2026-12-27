@@ -526,7 +526,9 @@ bool cg_download_check_disk_space(cg_engine *engine, uint64_t needed, const char
         cg_error_log(&engine->host, "Insufficient disk space: %" PRIu64 " bytes free, %" PRIu64 " needed", free_bytes,
                      wanted);
         if (!cg_download_is_ios(engine)) stat_version(engine, "insufficient_disk_space", version);
-        return cg_err_set(err, "insufficient_disk_space", "Insufficient disk space for download");
+        (void)cg_err_set(err, "insufficient_disk_space", "Insufficient disk space for download");
+        if (err) err->pre_request_refusal = true;
+        return false;
     }
     return true;
 }
@@ -549,7 +551,10 @@ static bool clear_failed_version(cg_engine *engine, const char *version, cg_erro
 void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, const cg_error *error,
                                bool emit_events) {
     cg_error_log(&engine->host, "Download failed: %s", cg_or_empty(error->message));
-    bool ios_disk_space = cg_download_is_ios(engine) && error && cg_err_is(error, "insufficient_disk_space");
+    bool is_ios = cg_download_is_ios(engine);
+    bool is_disk_space = error && cg_err_is(error, "insufficient_disk_space");
+    bool ios_disk_space = is_ios && is_disk_space;
+    bool drop_download_record = is_disk_space && (is_ios || error->pre_request_refusal);
     if (error && error->code &&
         (strcmp(error->code, "checksum_fail") == 0 || strcmp(error->code, "missing_ciphertext_checksum") == 0 ||
          strcmp(error->code, "checksum_required") == 0 || strcmp(error->code, "decrypt_fail") == 0 ||
@@ -563,7 +568,7 @@ void cg_download_fail_download(cg_engine *engine, const cg_bundle_info *record, 
     bool still_downloading = cg_bundle_info_is_downloading(&current);
     cg_bundle_info_clear(&current);
     if (still_downloading) {
-        if (ios_disk_space) {
+        if (drop_download_record) {
             (void)cg_store_save_bundle_info_locked(engine, record->id, NULL);
             cg_error ignored = CG_ERROR_INIT;
             char *dir = cg_store_bundle_directory(engine, record->id, &ignored);

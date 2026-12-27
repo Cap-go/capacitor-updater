@@ -1037,8 +1037,10 @@ static bool download_latest(cg_engine *engine, const cj *response, const char *u
         }
         if (has_existing) cg_bundle_info_clear(&existing);
     }
-    bool ios_disk_space = !ok && cg_download_is_ios(engine) && cg_err_is(&error, "insufficient_disk_space");
-    if (retry_charged && !ok && (cg_err_is(&error, "download_detached") || ios_disk_space)) {
+    bool is_disk_space = !ok && cg_err_is(&error, "insufficient_disk_space");
+    bool ios_disk_space = is_disk_space && cg_download_is_ios(engine);
+    bool refund_disk_space = is_disk_space && (ios_disk_space || error.pre_request_refusal);
+    if (retry_charged && !ok && (cg_err_is(&error, "download_detached") || refund_disk_space)) {
         decrement_incomplete_download_retry_count(engine, latest_version);
     }
     if (ok) {
@@ -1932,14 +1934,16 @@ cj *cg_flow_headless_update_check(cg_engine *engine, const cj *input, cg_error *
                                    : cg_download_download_zip(engine, &request, &next, &gate);
         cg_download_request_clear(&request);
         if (!ok) {
-            bool ios_disk_space = cg_download_is_ios(engine) && cg_err_is(&gate, "insufficient_disk_space");
-            if (retry_charged && ios_disk_space) {
+            bool is_disk_space = cg_err_is(&gate, "insufficient_disk_space");
+            bool ios_disk_space = is_disk_space && cg_download_is_ios(engine);
+            bool refund_disk_space = is_disk_space && (ios_disk_space || gate.pre_request_refusal);
+            if (retry_charged && refund_disk_space) {
                 decrement_incomplete_download_retry_count(engine, latest_version);
             }
             if (!ios_disk_space) {
                 cg_stats_send_stats(engine, "download_fail", latest_version, NULL, NULL);
-                cg_stats_flush_stats(engine);
             }
+            cg_stats_flush_stats(engine);
             out = cj_objv("status", cj_str("failed"), "error", cj_str(cg_or_empty(gate.code)), "message",
                           cj_str(cg_or_empty(gate.message)), NULL);
             cg_err_clear(&gate);

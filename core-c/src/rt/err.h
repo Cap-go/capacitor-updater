@@ -34,6 +34,7 @@ void cg_errno_set(int errnum);
 typedef struct {
     const char *code; /* NULL: no error */
     char *message;
+    bool pre_request_refusal;
 } cg_error;
 
 #define CG_ERROR_INIT {0}

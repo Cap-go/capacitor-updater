@@ -32,6 +32,7 @@ void cg_scheduled_clear(cg_scheduled *scheduled) {
 /* Rust `error.clone()`. */
 static void error_copy(cg_error *out, const cg_error *error) {
     cg_err_set(out, error->code, "%s", cg_or_empty(error->message));
+    if (out) out->pre_request_refusal = error->pre_request_refusal;
 }
 
 /* ---------------------------------------------------------------- job registry */
