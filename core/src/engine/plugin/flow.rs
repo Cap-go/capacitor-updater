@@ -442,7 +442,8 @@ impl Engine {
 
     fn should_install_queued_bundle_on_foreground(&self) -> bool {
         let config = self.plugin_config();
-        config.auto_update_enabled()
+        !config.reload_waits_for_app_ready
+            && config.auto_update_enabled()
             && config.auto_update_mode != policy::AUTO_UPDATE_ONLY_DOWNLOAD
             && matches!(
                 config.direct_update_mode.as_str(),

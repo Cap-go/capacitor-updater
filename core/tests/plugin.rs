@@ -5274,4 +5274,32 @@ fn queued_bundle_installs_on_foreground_for_direct_update_modes_after_delay_clea
     assert_eq!(p_prev.current()["id"], "builtin");
     assert_eq!(p_prev.t.call("bundleNext", json!({}))["id"], "QUEUEDPR01");
     assert!(p_prev.events("set").is_empty());
+
+    // (c3) Android (reloadWaitsForAppReady: true) does not install queued bundles on foreground.
+    let p_android = Plugin::load_with(
+        json!({ "autoUpdate": "onLaunch" }),
+        json!({ "reloadWaitsForAppReady": true }),
+    );
+    p_android.t.install_bundle("QUEUEDAN01", "2.0.0", "pending");
+    p_android.resolve("next", json!({ "id": "QUEUEDAN01" }));
+    p_android.resolve(
+        "setMultiDelay",
+        json!({ "delayConditions": [{ "kind": "background", "value": "100" }] }),
+    );
+    p_android.background();
+    wait_task_end(&p_android, "CapgoInstallNext", 1);
+    std::thread::sleep(Duration::from_millis(200));
+    p_android.foreground();
+    wait_task_end(&p_android, "Finish Download Tasks", 1);
+    assert_eq!(p_android.current()["id"], "builtin");
+    assert_eq!(p_android.resolve("getNextBundle", json!({}))["id"], "QUEUEDAN01");
+    assert!(p_android.events("set").is_empty());
+
+    // Subsequent background transition installs the queued bundle.
+    p_android.background();
+    wait_task_end(&p_android, "CapgoInstallNext", 2);
+    let sets = p_android.wait_for_event("set", 1);
+    assert_eq!(sets[0]["bundle"]["id"], "QUEUEDAN01");
+    assert_eq!(p_android.current()["id"], "QUEUEDAN01");
+    assert!(p_android.resolve("getNextBundle", json!({})).is_null());
 }
