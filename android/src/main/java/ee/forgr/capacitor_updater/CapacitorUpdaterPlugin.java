@@ -92,6 +92,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     static final String UPDATER_EVENT = "updaterEvent";
     private static final Set<String> RETAINED_WHEN_HELD_EVENTS = Collections.singleton("appReloaded");
     private static final long PAGE_TRANSITION_HOLD_TIMEOUT_MS = 2500L;
+    private static final long PAGE_TRANSITION_DISPATCH_RETRY_MS = 16L;
     private static final AtomicBoolean INSTANCE_LOADED = new AtomicBoolean(false);
 
     static boolean isInstanceLoaded() {
@@ -1078,7 +1079,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final String finalTargetUrl = targetUrl;
 
             final long hold = this.holdPluginTrafficForPageTransition(null);
-            webView.post(() -> {
+            final AtomicReference<Runnable> dispatchRef = new AtomicReference<>();
+            dispatchRef.set(() -> {
+                if (this.destroyed) {
+                    if (hold != PageTransitionEventGate.NO_HOLD) {
+                        this.pageTransitionEvents.releaseUndispatched(hold, this::deliverHeldPluginEvent);
+                    }
+                    return;
+                }
                 final android.webkit.WebView currentWebView = bridge.getWebView();
                 final WebViewLocalServer localServer = bridge.getLocalServer();
                 if (currentWebView == null || localServer == null) {
@@ -1088,7 +1096,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return;
                 }
                 if (hold != PageTransitionEventGate.NO_HOLD) {
-                    this.pageTransitionEvents.admitDispatch(hold, this::deliverHeldPluginEvent);
+                    if (
+                        this.pageTransitionEvents.admitDispatch(hold, this::deliverHeldPluginEvent) ==
+                        PageTransitionEventGate.Admission.WAIT
+                    ) {
+                        currentWebView.postDelayed(dispatchRef.get(), PAGE_TRANSITION_DISPATCH_RETRY_MS);
+                        return;
+                    }
                 }
                 boolean fallbackPending = false;
                 try {
@@ -1148,6 +1162,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     throw ex;
                 }
             });
+            webView.post(dispatchRef.get());
             return reply.put("ok", true).put("guard", true);
         } catch (final JSONException e) {
             return reply;

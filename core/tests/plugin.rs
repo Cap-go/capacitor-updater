@@ -5893,6 +5893,8 @@ fn clear_next_if_matches_preserves_peer_queued_next_on_shared_storage_root() {
     struct RaceClearNextHost {
         inner: Arc<MemoryHost>,
         slow_next_id: Mutex<Option<String>>,
+        stale_reads: std::sync::atomic::AtomicUsize,
+        peer_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     }
 
     impl Host for RaceClearNextHost {
@@ -5904,8 +5906,15 @@ fn clear_next_if_matches_preserves_peer_queued_next_on_shared_storage_root() {
             if key == "nextVersion" {
                 let slow = self.slow_next_id.lock().unwrap().clone();
                 if slow.is_some() && value.as_deref() == slow.as_deref() {
-                    // Bounded sleep only: never wait on the peer engine while holding storage_lock.
-                    std::thread::sleep(Duration::from_millis(5));
+                    let read_num = self.stale_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    // Read #1 is `is_queued_next`; read #2 is inside `clear_next_bundle_if_matches`.
+                    if read_num == 2 {
+                        if let Some(tx) = self.peer_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        // Bounded sleep only: never wait on the peer engine while holding storage_lock.
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
             value
@@ -5961,24 +5970,17 @@ fn clear_next_if_matches_preserves_peer_queued_next_on_shared_storage_root() {
         }
     }
 
-    let peer_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
-    let peer_tx_server = peer_tx.clone();
     let url_holder = Arc::new(Mutex::new(String::new()));
     let url_holder_server = url_holder.clone();
     let server = FakeServer::start(move |req| match req.url.as_str() {
-        "/updates" => {
-            if let Some(tx) = peer_tx_server.lock().unwrap().take() {
-                let _ = tx.send(());
-            }
-            FakeServer::json(
-                200,
-                json!({
-                    "version": "2.0.0",
-                    "url": format!("{}/fail.zip", url_holder_server.lock().unwrap()),
-                    "checksum": "abc",
-                }),
-            )
-        }
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.99.7",
+                "url": format!("{}/fail.zip", url_holder_server.lock().unwrap()),
+                "checksum": "abc",
+            }),
+        ),
         _ => (404, vec![], vec![]),
     });
     *url_holder.lock().unwrap() = server.url.clone();
@@ -5988,6 +5990,8 @@ fn clear_next_if_matches_preserves_peer_queued_next_on_shared_storage_root() {
     let host = Arc::new(RaceClearNextHost {
         inner: Arc::new(MemoryHost::default()),
         slow_next_id: Mutex::new(None),
+        stale_reads: std::sync::atomic::AtomicUsize::new(0),
+        peer_tx: Mutex::new(None),
     });
     let make_engine = || {
         capgo_updater_core::engine::Engine::new(
@@ -6031,36 +6035,36 @@ fn clear_next_if_matches_preserves_peer_queued_next_on_shared_storage_root() {
         )
         .unwrap();
 
-    for iter in 0..5 {
-        let stale_id = format!("stale0000{iter}");
-        let stale_dir = root.join("versions").join(&stale_id);
-        std::fs::create_dir_all(&stale_dir).unwrap();
-        engine1
-            .call(
-                "bundleSave",
-                &json!({
+    let stale_id = "stale00001";
+    let stale_dir = root.join("versions").join(stale_id);
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    engine1
+        .call(
+            "bundleSave",
+            &json!({
+                "id": stale_id,
+                "bundle": {
                     "id": stale_id,
-                    "bundle": {
-                        "id": stale_id,
-                        "version": "2.0.0",
-                        "downloaded": "2024-01-01T00:00:00.000Z",
-                        "checksum": "abc",
-                        "status": "error",
-                    },
-                }),
-            )
-            .unwrap();
-        host.kv_set("nextVersion", Some(&stale_id));
-        *host.slow_next_id.lock().unwrap() = Some(stale_id.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        *peer_tx.lock().unwrap() = Some(tx);
+                    "version": "2.99.7",
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "error",
+                },
+            }),
+        )
+        .unwrap();
+    host.kv_set("nextVersion", Some(stale_id));
+    *host.slow_next_id.lock().unwrap() = Some(stale_id.to_string());
+    let (tx, rx) = std::sync::mpsc::channel();
+    *host.peer_tx.lock().unwrap() = Some(tx);
 
-        let peer = engine2.clone();
-        let writer = std::thread::spawn(move || {
-            rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            peer.call("bundleSetNext", &json!({ "id": "peer000002" }))
-        });
-        let _ = engine1.call(
+    let peer = engine2.clone();
+    let writer = std::thread::spawn(move || {
+        rx.recv_timeout(Duration::from_secs(2)).ok()?;
+        Some(peer.call("bundleSetNext", &json!({ "id": "peer000002" })).unwrap())
+    });
+    let headless_res = engine1
+        .call(
             "headlessUpdateCheck",
             &json!({
                 "config": {
@@ -6072,14 +6076,389 @@ fn clear_next_if_matches_preserves_peer_queued_next_on_shared_storage_root() {
                 "native": { "versionName": "1.0.0", "versionCode": "10" },
                 "applyCurrent": true,
             }),
-        );
-        let set_res = writer.join().unwrap().unwrap();
-        assert_eq!(set_res["set"], true, "iter={iter}: {set_res}");
-        assert_eq!(
-            engine1.call("bundleNext", &json!({})).unwrap()["id"],
-            "peer000002",
-            "iter={iter}: stale clear_next_bundle_if_matches erased peer's queued next bundle"
-        );
-        *host.slow_next_id.lock().unwrap() = None;
+        )
+        .unwrap();
+    let set_res = writer.join().unwrap();
+    assert!(
+        host.stale_reads.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "expected read inside clear_next_bundle_if_matches; reads={}, headless={headless_res}, logs={:?}",
+        host.stale_reads.load(std::sync::atomic::Ordering::SeqCst),
+        host.inner.logs.lock().unwrap()
+    );
+    let set_res = set_res.expect("peer writer was not woken");
+    assert_eq!(set_res["set"], true, "{set_res}");
+    assert_eq!(
+        engine1.call("bundleNext", &json!({})).unwrap()["id"],
+        "peer000002",
+        "stale clear_next_bundle_if_matches erased peer's queued next bundle"
+    );
+    *host.slow_next_id.lock().unwrap() = None;
+}
+
+fn read_stats_actions_from_disk(stats_file: &std::path::Path) -> Vec<String> {
+    let raw = std::fs::read_to_string(stats_file).unwrap_or_else(|_| "[]".into());
+    serde_json::from_str::<Value>(&raw)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("action").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+fn make_shared_stats_engine(
+    host: Arc<capgo_updater_core::host::MemoryHost>,
+    root: &std::path::Path,
+    stats_url: &str,
+    device_id: &str,
+) -> Arc<capgo_updater_core::engine::Engine> {
+    capgo_updater_core::engine::Engine::new(
+        host,
+        &json!({
+            "platform": "android",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "20",
+            "versionOs": "15",
+            "deviceId": device_id,
+            "builtinServerPath": "public",
+            "bundleRoot": root.join("versions").to_string_lossy(),
+            "storageRoot": root.to_string_lossy(),
+            "statsDir": root.to_string_lossy(),
+            "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+            "statsUrl": stats_url,
+            "httpsOnly": false,
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn stats_ownership_ui_adopts_headless_restored_events_without_clobber_or_duplicates() {
+    let stats_status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+    let stats_status_srv = stats_status.clone();
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let received_srv = received.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({ "error": "no_new_version_available", "kind": "up_to_date" }),
+        ),
+        "/stats" => {
+            let status = stats_status_srv.load(std::sync::atomic::Ordering::SeqCst);
+            if status == 200 {
+                if let Value::Array(items) = req.json() {
+                    let mut guard = received_srv.lock().unwrap();
+                    for item in items {
+                        if let Some(action) = item.get("action").and_then(Value::as_str) {
+                            guard.push(action.to_string());
+                        }
+                    }
+                }
+            }
+            FakeServer::json(status, json!({ "ok": status == 200 }))
+        }
+        _ => (404, vec![], vec![]),
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stats_file = root.join("capgo_pending_stats.json");
+    std::fs::write(
+        &stats_file,
+        json!([{ "action": "initial_persisted", "version_name": "1.0.0" }]).to_string(),
+    )
+    .unwrap();
+    let stats_url = format!("{}/stats", server.url);
+    let update_url = format!("{}/updates", server.url);
+    let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+
+    let headless = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-stats-1");
+    let _ = headless
+        .call(
+            "headlessUpdateCheck",
+            &json!({
+                "config": {
+                    "autoUpdate": "atBackground",
+                    "httpsOnly": false,
+                    "updateUrl": update_url,
+                    "statsUrl": stats_url,
+                },
+                "native": { "versionName": "1.0.0", "versionCode": "20" },
+            }),
+        )
+        .unwrap();
+
+    let ui = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-stats-1");
+    ui.call(
+        "pluginLoad",
+        &json!({
+            "config": {
+                "autoUpdate": false,
+                "httpsOnly": false,
+                "updateUrl": update_url,
+                "statsUrl": stats_url,
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "20",
+                "noBackupDir": root.join("nobackup").to_string_lossy(),
+                "trackUncleanExits": false,
+            },
+        }),
+    )
+    .unwrap();
+    ui.wait_for_cleanup_for_tests();
+    ui.call("statsSend", &json!({ "action": "fg_event" })).unwrap();
+    ui.call("statsPersist", &json!({})).unwrap();
+
+    headless.call("statsShutdown", &json!({})).unwrap();
+    drop(headless);
+
+    let on_disk = read_stats_actions_from_disk(&stats_file);
+    assert!(on_disk.contains(&"initial_persisted".to_string()), "{on_disk:?}");
+    assert!(on_disk.contains(&"fg_event".to_string()), "{on_disk:?}");
+
+    stats_status.store(200, std::sync::atomic::Ordering::SeqCst);
+    ui.call("statsFlush", &json!({})).unwrap();
+    let got = received.lock().unwrap().clone();
+    assert_eq!(
+        got.iter().filter(|a| a.as_str() == "initial_persisted").count(),
+        1,
+        "initial_persisted must be sent exactly once: {got:?}"
+    );
+    assert_eq!(
+        got.iter().filter(|a| a.as_str() == "fg_event").count(),
+        1,
+        "fg_event must be sent exactly once: {got:?}"
+    );
+}
+
+#[test]
+fn stats_ownership_headless_hands_unsent_events_to_live_ui_owner_on_close() {
+    let stats_status = Arc::new(std::sync::atomic::AtomicU16::new(503));
+    let stats_status_srv = stats_status.clone();
+    let received = Arc::new(Mutex::new(Vec::<String>::new()));
+    let received_srv = received.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(500, json!({ "error": "server_error" })),
+        "/stats" => {
+            let status = stats_status_srv.load(std::sync::atomic::Ordering::SeqCst);
+            if status == 200 {
+                if let Value::Array(items) = req.json() {
+                    let mut guard = received_srv.lock().unwrap();
+                    for item in items {
+                        if let Some(action) = item.get("action").and_then(Value::as_str) {
+                            guard.push(action.to_string());
+                        }
+                    }
+                }
+            }
+            FakeServer::json(status, json!({ "ok": status == 200 }))
+        }
+        _ => (404, vec![], vec![]),
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let stats_url = format!("{}/stats", server.url);
+    let update_url = format!("{}/updates", server.url);
+    let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+
+    let ui = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-stats-2");
+    ui.call(
+        "pluginLoad",
+        &json!({
+            "config": {
+                "autoUpdate": false,
+                "httpsOnly": false,
+                "updateUrl": update_url,
+                "statsUrl": stats_url,
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "20",
+                "noBackupDir": root.join("nobackup").to_string_lossy(),
+                "trackUncleanExits": false,
+            },
+        }),
+    )
+    .unwrap();
+    ui.wait_for_cleanup_for_tests();
+    ui.call("statsSend", &json!({ "action": "ui_event" })).unwrap();
+
+    let headless = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-stats-2");
+    let _ = headless
+        .call(
+            "headlessUpdateCheck",
+            &json!({
+                "config": {
+                    "autoUpdate": "atBackground",
+                    "httpsOnly": false,
+                    "updateUrl": update_url,
+                    "statsUrl": stats_url,
+                },
+                "native": { "versionName": "1.0.0", "versionCode": "20" },
+            }),
+        )
+        .unwrap();
+    headless.call("statsShutdown", &json!({})).unwrap();
+    drop(headless);
+
+    stats_status.store(200, std::sync::atomic::Ordering::SeqCst);
+    ui.call("statsFlush", &json!({})).unwrap();
+    let got = received.lock().unwrap().clone();
+    assert!(got.contains(&"ui_event".to_string()), "{got:?}");
+    assert!(got.contains(&"update_check_error".to_string()), "{got:?}");
+}
+
+#[test]
+fn stats_ownership_headless_close_after_ui_exit_preserves_or_merges_disk() {
+    // Subcase A: headless exits with empty queue after UI exited -> UI's persisted event survives.
+    {
+        let server = FakeServer::start(move |req| match req.url.as_str() {
+            "/updates" => FakeServer::json(
+                200,
+                json!({ "error": "no_new_version_available", "kind": "up_to_date" }),
+            ),
+            "/stats" => FakeServer::json(503, json!({})),
+            _ => (404, vec![], vec![]),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stats_file = root.join("capgo_pending_stats.json");
+        let stats_url = format!("{}/stats", server.url);
+        let update_url = format!("{}/updates", server.url);
+        let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+
+        let ui = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-stats-3a");
+        ui.call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "updateUrl": update_url,
+                    "statsUrl": stats_url,
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "20",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+        ui.wait_for_cleanup_for_tests();
+        ui.call("statsSend", &json!({ "action": "ui_only_event" })).unwrap();
+
+        let headless = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-stats-3a");
+        let _ = headless
+            .call(
+                "headlessUpdateCheck",
+                &json!({
+                    "config": {
+                        "autoUpdate": "atBackground",
+                        "httpsOnly": false,
+                        "updateUrl": update_url,
+                        "statsUrl": stats_url,
+                    },
+                    "native": { "versionName": "1.0.0", "versionCode": "20" },
+                }),
+            )
+            .unwrap();
+
+        ui.call("statsShutdown", &json!({})).unwrap();
+        drop(ui);
+        headless.call("statsShutdown", &json!({})).unwrap();
+        drop(headless);
+
+        let on_disk = read_stats_actions_from_disk(&stats_file);
+        assert!(on_disk.contains(&"ui_only_event".to_string()), "{on_disk:?}");
+    }
+
+    // Subcase B: headless queues an event after UI exited -> both UI and headless events merged on disk.
+    {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let server = FakeServer::start(move |req| match req.url.as_str() {
+            "/updates" => {
+                if let Some(tx) = started_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                FakeServer::json(500, json!({ "error": "server_error" }))
+            }
+            "/stats" => FakeServer::json(503, json!({})),
+            _ => (404, vec![], vec![]),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stats_file = root.join("capgo_pending_stats.json");
+        let stats_url = format!("{}/stats", server.url);
+        let update_url = format!("{}/updates", server.url);
+        let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+
+        let ui = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-stats-3b");
+        ui.call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "updateUrl": update_url,
+                    "statsUrl": stats_url,
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "20",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+        ui.wait_for_cleanup_for_tests();
+        ui.call("statsSend", &json!({ "action": "ui_first_event" })).unwrap();
+
+        let headless = make_shared_stats_engine(host.clone(), root, &stats_url, "dev-stats-3b");
+        let bg = headless.clone();
+        let bg_update_url = update_url.clone();
+        let bg_stats_url = stats_url.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = bg
+                .call(
+                    "headlessUpdateCheck",
+                    &json!({
+                        "config": {
+                            "autoUpdate": "atBackground",
+                            "httpsOnly": false,
+                            "updateUrl": bg_update_url,
+                            "statsUrl": bg_stats_url,
+                        },
+                        "native": { "versionName": "1.0.0", "versionCode": "20" },
+                    }),
+                )
+                .unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        ui.call("statsShutdown", &json!({})).unwrap();
+        drop(ui);
+        let _ = release_tx.send(());
+        handle.join().unwrap();
+
+        headless.call("statsShutdown", &json!({})).unwrap();
+        drop(headless);
+
+        let on_disk = read_stats_actions_from_disk(&stats_file);
+        assert!(on_disk.contains(&"ui_first_event".to_string()), "{on_disk:?}");
+        assert!(on_disk.contains(&"update_check_error".to_string()), "{on_disk:?}");
     }
 }

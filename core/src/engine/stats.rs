@@ -3,10 +3,11 @@
 //! 1 s timer, at background and at exit) and retried on transient failures.
 
 use crate::sync::LockRecover;
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -28,11 +29,58 @@ pub(crate) struct QueuedEvent {
 /// Key/value writes (`None` removes the key).
 pub(crate) type KvWrites = Vec<(String, Option<String>)>;
 
+static NEXT_STATS_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
+struct StatsDirState {
+    owner_id: u64,
+    owner: Weak<Engine>,
+    owner_is_plugin: bool,
+    restored_from_disk: bool,
+}
+
+type StatsCoordinatorMap = HashMap<PathBuf, Arc<Mutex<StatsDirState>>>;
+
+static STATS_COORDINATORS: OnceLock<Mutex<StatsCoordinatorMap>> = OnceLock::new();
+
+fn stats_coordinators() -> &'static Mutex<StatsCoordinatorMap> {
+    STATS_COORDINATORS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_stats_coordinator(dir: &Path, coord: &Arc<Mutex<StatsDirState>>) {
+    let mut table = stats_coordinators().lock_or_recover();
+    let should_remove = table.get(dir).is_some_and(|existing| {
+        Arc::ptr_eq(existing, coord)
+            && Arc::strong_count(existing) == 2
+            && existing
+                .try_lock()
+                .is_ok_and(|state| state.owner_id == 0 && !state.restored_from_disk)
+    });
+    if should_remove {
+        table.remove(dir);
+    }
+}
+
+fn read_pending_stats_file(file: &Path) -> Result<Vec<Value>, &'static str> {
+    let backup = backup_path(file);
+    if !file.exists() && backup.exists() && fs::rename(&backup, file).is_err() {
+        return Err("Failed to restore stats backup");
+    }
+    let Ok(raw) = fs::read_to_string(file) else {
+        return Ok(Vec::new());
+    };
+    let Ok(Value::Array(events)) = serde_json::from_str::<Value>(&raw) else {
+        return Err("Failed to restore pending stats");
+    };
+    let _ = fs::remove_file(&backup);
+    Ok(events.into_iter().filter(Value::is_object).collect())
+}
+
 pub(crate) struct StatsState {
+    pub owner_id: u64,
+    pub participated_in_ownership: AtomicBool,
     pub queue: Mutex<Vec<QueuedEvent>>,
     pub in_flight: Mutex<Vec<QueuedEvent>>,
-    pub persist_lock: Mutex<()>,
     pub flush_in_flight: AtomicBool,
     pub stopped: AtomicBool,
     pub timer_started: AtomicBool,
@@ -40,7 +88,23 @@ pub(crate) struct StatsState {
     pub unsaved: AtomicBool,
     /// Engine-owned acknowledgements: persisted key/value writes applied once the
     /// event reached the server (snapshots that must retry until delivered).
-    pub acks: Mutex<std::collections::HashMap<String, KvWrites>>,
+    pub acks: Mutex<HashMap<String, KvWrites>>,
+}
+
+impl Default for StatsState {
+    fn default() -> Self {
+        Self {
+            owner_id: NEXT_STATS_OWNER_ID.fetch_add(1, Ordering::Relaxed),
+            participated_in_ownership: AtomicBool::new(false),
+            queue: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(Vec::new()),
+            flush_in_flight: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            timer_started: AtomicBool::new(false),
+            unsaved: AtomicBool::new(false),
+            acks: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 fn millis_now() -> i64 {
@@ -51,9 +115,171 @@ fn millis_now() -> i64 {
 }
 
 impl Engine {
-    fn stats_file(&self) -> Option<PathBuf> {
+    fn stats_dir_coordinator(&self) -> Option<(PathBuf, PathBuf, Arc<Mutex<StatsDirState>>)> {
         let dir = self.config().stats_dir.clone();
-        (!dir.as_os_str().is_empty()).then(|| dir.join(PENDING_STATS_FILE))
+        if dir.as_os_str().is_empty() {
+            return None;
+        }
+        let file = dir.join(PENDING_STATS_FILE);
+        let coord = {
+            let mut table = stats_coordinators().lock_or_recover();
+            table.retain(|_, existing| {
+                !(Arc::strong_count(existing) == 1
+                    && existing
+                        .try_lock()
+                        .is_ok_and(|state| state.owner_id == 0 && !state.restored_from_disk))
+            });
+            table
+                .entry(dir.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(StatsDirState::default())))
+                .clone()
+        };
+        Some((dir, file, coord))
+    }
+
+    fn adopt_pending_stats(&self, events: Vec<Value>) {
+        if events.is_empty() || self.stats.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let adopted_any = {
+            let mut queue = self.stats.queue.lock_or_recover();
+            if self.stats.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let before = queue.len();
+            for event in events.into_iter().filter(Value::is_object) {
+                while queue.len() >= MAX_PENDING_STATS {
+                    queue.remove(0);
+                }
+                queue.push(QueuedEvent {
+                    event,
+                    callback_id: None,
+                });
+            }
+            queue.len() > before || !queue.is_empty()
+        };
+        if adopted_any {
+            self.stats.unsaved.store(true, Ordering::SeqCst);
+            self.ensure_stats_timer();
+            self.persist_stats(false);
+        }
+    }
+
+    /// Claims ownership of this engine's `stats_dir` for the plugin lifecycle, adopting any
+    /// callback-free events already queued by a previous live owner (e.g. a headless worker).
+    pub(crate) fn claim_stats_ownership(&self) {
+        self.stats.participated_in_ownership.store(true, Ordering::SeqCst);
+        let Some((_dir, _file, coord)) = self.stats_dir_coordinator() else {
+            return;
+        };
+        let (prev_owner, adopted) = {
+            let mut state = coord.lock_or_recover();
+            let mut prev_owner = None;
+            let mut adopted = Vec::new();
+            if state.owner_id != 0 && state.owner_id != self.stats.owner_id {
+                if let Some(prev) = state.owner.upgrade() {
+                    let mut prev_queue = prev.stats.queue.lock_or_recover();
+                    let mut remaining = Vec::with_capacity(prev_queue.len());
+                    for item in prev_queue.drain(..) {
+                        if item.callback_id.is_none() {
+                            adopted.push(item.event);
+                        } else {
+                            remaining.push(item);
+                        }
+                    }
+                    *prev_queue = remaining;
+                    drop(prev_queue);
+                    prev_owner = Some(prev);
+                }
+            }
+            state.owner_id = self.stats.owner_id;
+            state.owner = self.weak_self();
+            state.owner_is_plugin = true;
+            // Preserve `restored_from_disk` so a subsequent `restore_pending_stats` never double-restores.
+            (prev_owner, adopted)
+        };
+        // Drop upgraded Arc<Engine> strictly outside `dir_lock` (Drop calls `shutdown_stats`).
+        drop(prev_owner);
+        if !adopted.is_empty() {
+            self.adopt_pending_stats(adopted);
+        }
+    }
+
+    /// Headless worker entry point: skips disk restore if another live owner owns `stats_dir`,
+    /// otherwise claims provisional ownership and restores persisted events once.
+    pub(crate) fn restore_pending_stats_for_headless(&self) {
+        self.stats.participated_in_ownership.store(true, Ordering::SeqCst);
+        let Some((_dir, file, coord)) = self.stats_dir_coordinator() else {
+            return;
+        };
+        let (live_owner, result) = {
+            let mut state = coord.lock_or_recover();
+            if state.owner_id != 0 && state.owner_id != self.stats.owner_id {
+                if let Some(live) = state.owner.upgrade() {
+                    (Some(live), None)
+                } else {
+                    state.owner_id = self.stats.owner_id;
+                    state.owner = self.weak_self();
+                    state.owner_is_plugin = false;
+                    let result = if state.restored_from_disk {
+                        None
+                    } else {
+                        let parsed = read_pending_stats_file(&file);
+                        if parsed.is_ok() {
+                            state.restored_from_disk = true;
+                        }
+                        Some(parsed)
+                    };
+                    (None, result)
+                }
+            } else {
+                state.owner_id = self.stats.owner_id;
+                state.owner = self.weak_self();
+                state.owner_is_plugin = false;
+                let result = if state.restored_from_disk {
+                    None
+                } else {
+                    let parsed = read_pending_stats_file(&file);
+                    if parsed.is_ok() {
+                        state.restored_from_disk = true;
+                    }
+                    Some(parsed)
+                };
+                (None, result)
+            }
+        };
+        drop(live_owner);
+        self.apply_restored_stats(result);
+    }
+
+    fn apply_restored_stats(&self, result: Option<Result<Vec<Value>, &'static str>>) {
+        let Some(result) = result else {
+            return;
+        };
+        let events = match result {
+            Ok(events) => events,
+            Err(message) => {
+                self.host.error(message);
+                return;
+            }
+        };
+        let restored = {
+            let mut queue = self.stats.queue.lock_or_recover();
+            for event in events {
+                if queue.len() >= MAX_PENDING_STATS {
+                    break;
+                }
+                queue.push(QueuedEvent {
+                    event,
+                    callback_id: None,
+                });
+            }
+            queue.len()
+        };
+        if restored > 0 {
+            self.host.info(format!("Restored {restored} pending stats events"));
+            self.ensure_stats_timer();
+        }
     }
 
     /// Emits a statistics event from engine logic. The host may observe/route
@@ -256,6 +482,21 @@ impl Engine {
         if self.stats.stopped.load(Ordering::SeqCst) || events.is_empty() {
             return;
         }
+        let live_owner = self.stats_dir_coordinator().and_then(|(_dir, _file, coord)| {
+            let state = coord.lock_or_recover();
+            if state.owner_id != 0 && state.owner_id != self.stats.owner_id {
+                state.owner.upgrade()
+            } else {
+                None
+            }
+        });
+        if let Some(live_owner) = live_owner {
+            self.stats.in_flight.lock_or_recover().clear();
+            let values: Vec<Value> = events.into_iter().map(|queued| queued.event).collect();
+            live_owner.adopt_pending_stats(values);
+            drop(live_owner);
+            return;
+        }
         {
             let mut queue = self.stats.queue.lock_or_recover();
             self.stats.in_flight.lock_or_recover().clear();
@@ -271,13 +512,38 @@ impl Engine {
 
     /// Writes in-flight + queued events (newest 200) so a kill does not lose them.
     pub fn persist_stats(&self, force: bool) {
-        let Some(file) = self.stats_file() else {
+        let Some((_dir, file, coord)) = self.stats_dir_coordinator() else {
             return;
         };
-        let _guard = self.stats.persist_lock.lock_or_recover();
-        if self.stats.stopped.load(Ordering::SeqCst) && !force {
-            return;
+        let (live_owner, write_error) = {
+            let state = coord.lock_or_recover();
+            if self.stats.stopped.load(Ordering::SeqCst) && !force {
+                return;
+            }
+            if state.owner_id != 0 && state.owner_id != self.stats.owner_id {
+                if let Some(live) = state.owner.upgrade() {
+                    (Some(live), None)
+                } else if self.stats.participated_in_ownership.load(Ordering::SeqCst) {
+                    (None, None)
+                } else {
+                    (None, self.write_stats_snapshot_locked(&file))
+                }
+            } else if state.owner_id == 0 && self.stats.participated_in_ownership.load(Ordering::SeqCst) {
+                (None, None)
+            } else {
+                (None, self.write_stats_snapshot_locked(&file))
+            }
+        };
+        drop(live_owner);
+        if let Some(error) = write_error {
+            // Not on disk yet: the next timer tick tries again.
+            self.stats.unsaved.store(true, Ordering::SeqCst);
+            self.host.error("Failed to persist stats queue");
+            self.host.debug(format!("Error: {error}"));
         }
+    }
+
+    fn write_stats_snapshot_locked(&self, file: &Path) -> Option<std::io::Error> {
         self.stats.unsaved.store(false, Ordering::SeqCst);
         let events: Vec<Value> = {
             let queue = self.stats.queue.lock_or_recover();
@@ -291,55 +557,124 @@ impl Engine {
             combined[start..].to_vec()
         };
         let bytes = Value::Array(events).to_string();
-        if let Err(error) = write_atomically(&file, bytes.as_bytes()) {
-            // Not on disk yet: the next timer tick tries again.
-            self.stats.unsaved.store(true, Ordering::SeqCst);
-            self.host.error("Failed to persist stats queue");
-            self.host.debug(format!("Error: {error}"));
-        }
+        write_atomically(file, bytes.as_bytes()).err()
     }
 
     /// Restores events persisted by a previous launch.
     pub fn restore_pending_stats(&self) {
-        let Some(file) = self.stats_file() else {
+        let Some((_dir, file, coord)) = self.stats_dir_coordinator() else {
             return;
         };
-        let backup = backup_path(&file);
-        if !file.exists() && backup.exists() && fs::rename(&backup, &file).is_err() {
-            self.host.error("Failed to restore stats backup");
-            return;
-        }
-        let Ok(raw) = fs::read_to_string(&file) else {
-            return;
-        };
-        let Ok(Value::Array(events)) = serde_json::from_str::<Value>(&raw) else {
-            self.host.error("Failed to restore pending stats");
-            return;
-        };
-        let restored = {
-            let mut queue = self.stats.queue.lock_or_recover();
-            for event in events.into_iter().filter(Value::is_object) {
-                if queue.len() >= MAX_PENDING_STATS {
-                    break;
+        let (live_owner, result) = {
+            let mut state = coord.lock_or_recover();
+            if state.owner_id != 0 && state.owner_id != self.stats.owner_id {
+                if let Some(live) = state.owner.upgrade() {
+                    (Some(live), None)
+                } else {
+                    (None, Some(read_pending_stats_file(&file)))
                 }
-                queue.push(QueuedEvent {
-                    event,
-                    callback_id: None,
-                });
+            } else if state.owner_id == self.stats.owner_id && state.restored_from_disk {
+                (None, None)
+            } else {
+                let parsed = read_pending_stats_file(&file);
+                if state.owner_id == self.stats.owner_id && parsed.is_ok() {
+                    state.restored_from_disk = true;
+                }
+                (None, Some(parsed))
             }
-            queue.len()
         };
-        let _ = fs::remove_file(&backup);
-        if restored > 0 {
-            self.host.info(format!("Restored {restored} pending stats events"));
-            self.ensure_stats_timer();
-        }
+        drop(live_owner);
+        self.apply_restored_stats(result);
     }
 
-    /// Stops the stats timer and persists what is left.
+    /// Stops the stats timer and persists (or hands over to the live owner) what is left.
     pub fn shutdown_stats(&self) {
-        self.stats.stopped.store(true, Ordering::SeqCst);
-        self.persist_stats(true);
+        let already_stopped = self.stats.stopped.swap(true, Ordering::SeqCst);
+        let unsent: Vec<Value> = {
+            let mut queue = self.stats.queue.lock_or_recover();
+            let mut in_flight = self.stats.in_flight.lock_or_recover();
+            let mut combined: Vec<Value> = in_flight
+                .drain(..)
+                .chain(queue.drain(..))
+                .map(|queued| queued.event)
+                .collect();
+            let overflow = combined.len().saturating_sub(MAX_PENDING_STATS);
+            combined.drain(..overflow);
+            combined
+        };
+        if already_stopped && unsent.is_empty() {
+            return;
+        }
+        let Some((dir, file, coord)) = self.stats_dir_coordinator() else {
+            return;
+        };
+        let (live_owner, write_error, should_prune) = {
+            let mut state = coord.lock_or_recover();
+            if state.owner_id == self.stats.owner_id {
+                self.stats.unsaved.store(false, Ordering::SeqCst);
+                let bytes = Value::Array(unsent.clone()).to_string();
+                let err = write_atomically(&file, bytes.as_bytes()).err();
+                state.owner_id = 0;
+                state.owner = Weak::new();
+                state.owner_is_plugin = false;
+                state.restored_from_disk = false;
+                (None, err, true)
+            } else if state.owner_id != 0 {
+                if let Some(live) = state.owner.upgrade() {
+                    (Some(live), None, false)
+                } else if self.stats.participated_in_ownership.load(Ordering::SeqCst) {
+                    let err = if unsent.is_empty() {
+                        None
+                    } else {
+                        let mut merged = read_pending_stats_file(&file).unwrap_or_default();
+                        merged.extend(unsent.iter().cloned());
+                        let overflow = merged.len().saturating_sub(MAX_PENDING_STATS);
+                        merged.drain(..overflow);
+                        let bytes = Value::Array(merged).to_string();
+                        write_atomically(&file, bytes.as_bytes()).err()
+                    };
+                    (None, err, false)
+                } else {
+                    self.stats.unsaved.store(false, Ordering::SeqCst);
+                    let bytes = Value::Array(unsent.clone()).to_string();
+                    (None, write_atomically(&file, bytes.as_bytes()).err(), false)
+                }
+            } else if self.stats.participated_in_ownership.load(Ordering::SeqCst) {
+                let err = if unsent.is_empty() {
+                    None
+                } else {
+                    let mut merged = read_pending_stats_file(&file).unwrap_or_default();
+                    merged.extend(unsent.iter().cloned());
+                    let overflow = merged.len().saturating_sub(MAX_PENDING_STATS);
+                    merged.drain(..overflow);
+                    let bytes = Value::Array(merged).to_string();
+                    write_atomically(&file, bytes.as_bytes()).err()
+                };
+                (None, err, !state.restored_from_disk)
+            } else {
+                self.stats.unsaved.store(false, Ordering::SeqCst);
+                let bytes = Value::Array(unsent.clone()).to_string();
+                (
+                    None,
+                    write_atomically(&file, bytes.as_bytes()).err(),
+                    !state.restored_from_disk,
+                )
+            }
+        };
+        if let Some(live_owner) = live_owner {
+            if !unsent.is_empty() {
+                live_owner.adopt_pending_stats(unsent);
+            }
+            drop(live_owner);
+        }
+        if let Some(error) = write_error {
+            self.stats.unsaved.store(true, Ordering::SeqCst);
+            self.host.error("Failed to persist stats queue");
+            self.host.debug(format!("Error: {error}"));
+        }
+        if should_prune {
+            prune_stats_coordinator(&dir, &coord);
+        }
     }
 }
 

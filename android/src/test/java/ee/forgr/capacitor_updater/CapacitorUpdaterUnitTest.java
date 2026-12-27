@@ -148,6 +148,13 @@ public class CapacitorUpdaterUnitTest {
             final android.webkit.WebView webView = mock(android.webkit.WebView.class);
             final WebViewLocalServer localServer = mock(WebViewLocalServer.class);
             final List<Runnable> posted = new ArrayList<>();
+            final List<WebViewListener> listeners = new ArrayList<>();
+            doAnswer((invocation) -> {
+                listeners.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .addWebViewListener(any(WebViewListener.class));
             when(webView.post(any(Runnable.class))).thenAnswer((invocation) -> {
                 posted.add(invocation.getArgument(0));
                 return true;
@@ -193,6 +200,8 @@ public class CapacitorUpdaterUnitTest {
             verify(localServer).hostFiles("/data/versions/abc");
             verify(webView, times(2)).loadUrl("https://localhost");
             verify(webView, times(2)).clearHistory();
+            assertEquals(1, listeners.size());
+            listeners.get(0).onPageStarted(webView);
 
             // keepUrlPathAfterReload == true preserves the current path with one loadUrl and no clearHistory.
             plugin.handleHook("keepUrlPath", "{\"enabled\":true}");
@@ -1015,6 +1024,108 @@ public class CapacitorUpdaterUnitTest {
             for (final WebViewListener listener : listeners) {
                 verify(bridge).removeWebViewListener(listener);
             }
+        }
+    }
+
+    @Test
+    public void overlappingApplyBundleWaitsForFirstPageStartBeforeLoadingSecond() throws Exception {
+        final Deque<Runnable> mainQueue = new ArrayDeque<>();
+        final Deque<Runnable> bridgeQueue = new ArrayDeque<>();
+        final List<Runnable> posted = new ArrayList<>();
+        final List<Runnable> delayedPosted = new ArrayList<>();
+        final List<WebViewListener> listeners = new ArrayList<>();
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class, (handler, context) ->
+                when(handler.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                    mainQueue.add(invocation.getArgument(0));
+                    return true;
+                })
+            )
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+
+            final RecordingPlugin plugin = new RecordingPlugin();
+            final Bridge bridge = mock(Bridge.class);
+            final android.webkit.WebView webView = mock(android.webkit.WebView.class);
+            final WebViewLocalServer localServer = mock(WebViewLocalServer.class);
+
+            when(bridge.getWebView()).thenReturn(webView);
+            when(bridge.getLocalServer()).thenReturn(localServer);
+            when(bridge.getAppUrl()).thenReturn("https://localhost");
+            doAnswer((invocation) -> {
+                listeners.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .addWebViewListener(any(WebViewListener.class));
+            doAnswer((invocation) -> {
+                bridgeQueue.add(invocation.getArgument(0));
+                return null;
+            })
+                .when(bridge)
+                .execute(any(Runnable.class));
+            when(webView.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                posted.add(invocation.getArgument(0));
+                return true;
+            });
+            when(webView.postDelayed(any(Runnable.class), anyLong())).thenAnswer((invocation) -> {
+                delayedPosted.add(invocation.getArgument(0));
+                return true;
+            });
+
+            plugin.setBridge(bridge);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.installPageTransitionListener();
+            while (!mainQueue.isEmpty()) {
+                mainQueue.removeFirst().run();
+            }
+            assertEquals(1, listeners.size());
+            final WebViewListener pageListener = listeners.get(0);
+
+            assertTrue(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"/data/versions/first\",\"isBuiltin\":false,\"readyGeneration\":1}")
+                ).getBoolean("ok")
+            );
+            assertTrue(
+                new JSONObject(
+                    plugin.handleHook("applyBundle", "{\"path\":\"/data/versions/second\",\"isBuiltin\":false,\"readyGeneration\":2}")
+                ).getBoolean("ok")
+            );
+            assertEquals(2, posted.size());
+
+            // Dispatch #1 starts navigation; dispatch #2 must WAIT and re-post with 16ms delay.
+            posted.remove(0).run();
+            verify(localServer).hostFiles("/data/versions/first");
+            verify(webView, times(1)).loadUrl("https://localhost");
+
+            posted.remove(0).run();
+            verify(webView).postDelayed(any(Runnable.class), eq(16L));
+            assertEquals(1, delayedPosted.size());
+            verify(localServer, never()).hostFiles("/data/versions/second");
+            verify(webView, times(1)).loadUrl("https://localhost");
+
+            // After #1's onPageStarted, the retried #2 dispatches cleanly without stalling.
+            pageListener.onPageStarted(webView);
+            while (!mainQueue.isEmpty()) {
+                mainQueue.removeFirst().run();
+            }
+            delayedPosted.remove(0).run();
+            verify(localServer).hostFiles("/data/versions/second");
+            verify(webView, times(2)).loadUrl("https://localhost");
+
+            pageListener.onPageStarted(webView);
+            while (!mainQueue.isEmpty()) {
+                mainQueue.removeFirst().run();
+            }
+            final long startMs = System.currentTimeMillis();
+            while (!bridgeQueue.isEmpty()) {
+                bridgeQueue.removeFirst().run();
+            }
+            assertTrue(System.currentTimeMillis() - startMs < 500L);
         }
     }
 

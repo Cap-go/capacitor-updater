@@ -292,15 +292,16 @@ class EngineMethodLanesTests: XCTestCase {
     }
 
     func testNotifyAppReadyValidatesOnMethodLaneAfterPrecedingDetachedReload() throws {
-        try loadEngine(config: ["appReadyTimeout": 5000], native: ["reloadWaitsForAppReady": false])
-        _ = try methodLanes()
         let bundleDir = try implementation.bundleDirectory(id: "stale00001")
+        defer { try? FileManager.default.removeItem(at: bundleDir) }
         try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
         try Data("<html>v2</html>".utf8).write(to: bundleDir.appendingPathComponent("index.html"))
         _ = try implementation.engineCall("bundleSave", [
             "id": "stale00001",
             "bundle": ["id": "stale00001", "version": "2.0.0", "downloaded": "2024-01-01T00:00:00.000Z", "status": "pending"]
         ])
+        try loadEngine(config: ["resetWhenUpdate": false, "appReadyTimeout": 5000], native: ["reloadWaitsForAppReady": false])
+        _ = try methodLanes()
         _ = try implementation.engineCall("pluginMethod", ["name": "notifyAppReady", "args": [:]])
 
         let plugin = self.plugin ?? CapacitorUpdaterPlugin()
