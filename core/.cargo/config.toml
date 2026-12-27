@@ -8,7 +8,13 @@ rustflags = ["--cfg", "aes_armv8"]
 # keeps it explicit whatever NDK / cargo-ndk builds the library. cargo-ndk sets no RUSTFLAGS,
 # so these apply (joined with the aarch64 cfg flags above).
 [target.aarch64-linux-android]
-rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,--icf=safe"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "link-arg=-Wl,--icf=safe"]
+
+[target.i686-linux-android]
+rustflags = ["-C", "link-arg=-Wl,--icf=safe"]
 
 [target.x86_64-linux-android]
-rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,--icf=safe"]
