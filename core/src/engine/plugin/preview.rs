@@ -388,10 +388,12 @@ impl Engine {
 
     fn resolve_preview_fallback(&self, reason: &str) -> Option<BundleInfo> {
         let fallback = self.preview_fallback_bundle();
-        if let Some(fallback) = fallback
+        let usable = fallback
             .as_ref()
-            .filter(|fallback| !fallback.is_error() && self.can_set(fallback))
-        {
+            .is_some_and(|fallback| !fallback.is_error() && self.can_set(fallback));
+        if let Some(fallback) = fallback.as_ref().filter(|fallback| {
+            usable && (fallback.is_builtin() || self.require_version_not_below_builtin(fallback.version_name()).is_ok())
+        }) {
             return Some(fallback.clone());
         }
         match &fallback {
@@ -400,6 +402,9 @@ impl Engine {
             )),
             Some(fallback) if fallback.is_error() => self.host.warn(format!(
                 "Preview fallback bundle is in error state for {reason}. Falling back to builtin bundle."
+            )),
+            Some(_) if usable => self.host.warn(format!(
+                "Preview fallback bundle is below the native version for {reason}. Falling back to builtin bundle."
             )),
             Some(_) => self.host.warn(format!(
                 "Preview fallback bundle is not installable for {reason}. Falling back to builtin bundle."

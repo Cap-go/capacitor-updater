@@ -8197,6 +8197,7 @@ fn native_upgrade_clears_obsolete_preview_and_enforces_version_floor() {
             }),
         )
         .unwrap();
+    engine1.wait_for_cleanup_for_tests();
     let prev_id = "prev000001";
     let prev_dir = root.join("versions").join(prev_id);
     std::fs::create_dir_all(&prev_dir).unwrap();
@@ -8322,4 +8323,198 @@ fn reset_use_pending_bundle_timeout_during_preview_restores_previous_preview() {
     assert!(!err.is_null(), "{err}");
     assert_eq!(p.current()["id"], prev_id);
     assert_eq!(p.t.call("previewSessionActive", json!({}))["active"], true);
+}
+
+#[test]
+fn preview_fallback_below_native_version_falls_back_to_builtin() {
+    let seed_bundle = |root: &std::path::Path, engine: &capgo_updater_core::engine::Engine, id: &str, version: &str| {
+        let dir = root.join("versions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), format!("<html>{version}</html>")).unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": version,
+                        "downloaded": "2024-01-01T00:00:00.000Z",
+                        "checksum": "abc",
+                        "status": "success",
+                    },
+                }),
+            )
+            .unwrap();
+    };
+    let make_engine = |host: &Arc<capgo_updater_core::host::MemoryHost>,
+                       root: &std::path::Path,
+                       version_build: &str,
+                       version_code: &str,
+                       device_id: &str| {
+        capgo_updater_core::engine::Engine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "8.0.0",
+                "versionBuild": version_build,
+                "versionCode": version_code,
+                "versionOs": "14",
+                "deviceId": device_id,
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap()
+    };
+    let load_engine = |engine: &capgo_updater_core::engine::Engine,
+                       root: &std::path::Path,
+                       backend_url: &str,
+                       version_build: &str,
+                       version_code: &str,
+                       allow_preview: bool| {
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "autoUpdate": false,
+                        "allowPreview": allow_preview,
+                        "resetWhenUpdate": false,
+                        "builtinMinimum": true,
+                        "autoDeleteFailed": false,
+                        "httpsOnly": false,
+                        "updateUrl": format!("{backend_url}/updates"),
+                        "statsUrl": format!("{backend_url}/stats"),
+                    },
+                    "native": {
+                        "versionName": version_build,
+                        "versionCode": version_code,
+                        "noBackupDir": root.join("nobackup").to_string_lossy(),
+                        "trackUncleanExits": false,
+                    },
+                }),
+            )
+            .unwrap();
+    };
+    let backend = Backend::start();
+    let live_id = "live000001";
+    let prev_id = "prev000001";
+
+    // Subcase A: native upgrade with allowPreview: false ends preview and falls back to builtin.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+        host.reply_to_hook("applyBundle", json!({ "ok": true }));
+        host.reply_to_hook("previewNotice", json!({ "shown": true }));
+
+        let engine1 = make_engine(&host, root, "1.0.0", "10", "device-preview-fb-a");
+        seed_bundle(root, &engine1, live_id, "1.2.0");
+        seed_bundle(root, &engine1, prev_id, "3.0.0");
+        load_engine(&engine1, root, &backend.server.url, "1.0.0", "10", true);
+        engine1
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": live_id } }))
+            .unwrap();
+        let gen = host
+            .hooks_named("applyBundle")
+            .last()
+            .and_then(|payload| payload["readyGeneration"].as_i64())
+            .expect("applyBundle readyGeneration");
+        engine1
+            .call(
+                "pluginMethod",
+                &json!({ "name": "notifyAppReady", "args": { "loadGeneration": gen } }),
+            )
+            .unwrap();
+        engine1
+            .call("pluginMethod", &json!({ "name": "startPreviewSession", "args": {} }))
+            .unwrap();
+        engine1
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": prev_id } }))
+            .unwrap();
+        assert_eq!(
+            engine1.call("previewSessionActive", &json!({})).unwrap()["active"],
+            true
+        );
+        drop(engine1);
+
+        let engine2 = make_engine(&host, root, "2.0.0", "20", "device-preview-fb-a");
+        load_engine(&engine2, root, &backend.server.url, "2.0.0", "20", false);
+        assert_eq!(
+            engine2.call("previewSessionActive", &json!({})).unwrap()["active"],
+            false
+        );
+        assert_eq!(
+            engine2.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+            "builtin"
+        );
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|(_, msg)| {
+                msg.contains("Preview fallback bundle is below the native version for preview disabled.")
+            }),
+            "expected below-native fallback warning log: {logs:?}"
+        );
+    }
+
+    // Subcase B: resetPreview() falls back to builtin when saved fallback is below native version.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+        host.reply_to_hook("applyBundle", json!({ "ok": true }));
+        host.reply_to_hook("previewNotice", json!({ "shown": true }));
+
+        let engine = make_engine(&host, root, "1.0.0", "10", "device-preview-fb-b");
+        seed_bundle(root, &engine, live_id, "1.2.0");
+        seed_bundle(root, &engine, prev_id, "3.0.0");
+        load_engine(&engine, root, &backend.server.url, "1.0.0", "10", true);
+        engine
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": live_id } }))
+            .unwrap();
+        let gen = host
+            .hooks_named("applyBundle")
+            .last()
+            .and_then(|payload| payload["readyGeneration"].as_i64())
+            .expect("applyBundle readyGeneration");
+        engine
+            .call(
+                "pluginMethod",
+                &json!({ "name": "notifyAppReady", "args": { "loadGeneration": gen } }),
+            )
+            .unwrap();
+        engine
+            .call("pluginMethod", &json!({ "name": "startPreviewSession", "args": {} }))
+            .unwrap();
+        engine
+            .call("pluginMethod", &json!({ "name": "set", "args": { "id": prev_id } }))
+            .unwrap();
+        assert_eq!(engine.call("previewSessionActive", &json!({})).unwrap()["active"], true);
+
+        engine.call("configure", &json!({ "versionBuild": "2.0.0" })).unwrap();
+        let reset = engine
+            .call("pluginMethod", &json!({ "name": "resetPreview", "args": {} }))
+            .unwrap();
+        assert!(reset.get("reject").is_none() || reset["reject"].is_null(), "{reset}");
+        assert_eq!(
+            engine.call("previewSessionActive", &json!({})).unwrap()["active"],
+            false
+        );
+        assert_eq!(
+            engine.call("bundleCurrent", &json!({})).unwrap()["bundle"]["id"],
+            "builtin"
+        );
+        let logs = host.logs.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|(_, msg)| {
+                msg.contains("Preview fallback bundle is below the native version for leave preview.")
+            }),
+            "expected below-native fallback warning log: {logs:?}"
+        );
+    }
 }
