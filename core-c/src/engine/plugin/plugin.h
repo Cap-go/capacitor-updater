@@ -186,6 +186,7 @@ typedef struct {
     bool on_launch_direct_update_used;
     bool auto_splashscreen_timed_out;
     bool background_splash_shown;
+    bool splash_timer_active;
     bool preview_session_enabled;
     bool preview_alert_pending;
     bool leaving_preview_for_link;

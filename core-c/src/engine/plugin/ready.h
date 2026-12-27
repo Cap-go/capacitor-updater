@@ -50,6 +50,7 @@ cj *cg_ready_notify_app_ready(cg_engine *engine, const int64_t *reported_generat
 /* `getFailedUpdate`. Owned. */
 cj *cg_ready_take_failed_update(cg_engine *engine);
 void cg_ready_show_splashscreen_without_timeout(cg_engine *engine);
+void cg_ready_arm_splashscreen_timeout_if_needed(cg_engine *engine);
 void cg_ready_show_splashscreen(cg_engine *engine);
 void cg_ready_hide_splashscreen(cg_engine *engine);
 

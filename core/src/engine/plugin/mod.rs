@@ -358,6 +358,8 @@ pub struct PluginState {
     pub was_recently_installed_or_updated: bool,
     pub on_launch_direct_update_used: bool,
     pub auto_splashscreen_timed_out: bool,
+    pub background_splash_shown: bool,
+    pub splash_timer_active: bool,
     pub preview_session_enabled: bool,
     pub preview_alert_pending: bool,
     pub leaving_preview_for_link: bool,
@@ -379,8 +381,6 @@ pub struct PluginState {
     /// A host `appForeground` was handled and no `appBackground` came since: a second one is the
     /// same transition reported twice (iOS: `load()` plus the scene's willEnterForeground).
     pub foreground_handled: bool,
-    /// True while a background-only splashscreen (no timeout) is shown.
-    pub background_splash_shown: bool,
     /// The bundle the running update cycle downloads.
     pub cycle_download: Option<CycleDownload>,
     /// Bundle id currently undergoing rollback to prevent concurrent double-rollback (PR #986).

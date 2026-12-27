@@ -344,22 +344,29 @@ impl Engine {
             self.host.info("Auto update is disabled");
             self.send_ready_to_js(&current, "disabled");
         }
-        let hide_stale_splash = {
+        let mut hide_stale_background_splash = false;
+        let mut arm_splash_timeout = false;
+        {
             let mut state = self.plugin_state();
             if !state.in_background && state.background_splash_shown {
                 state.background_splash_shown = false;
-                !(state.download_started_at.is_some()
+                let holding = state.download_started_at.is_some()
                     && !state.auto_splashscreen_timed_out
                     && !state
                         .cycle_download
                         .as_ref()
-                        .is_some_and(|download| download.launch_released))
-            } else {
-                false
+                        .is_some_and(|download| download.launch_released);
+                if !holding {
+                    hide_stale_background_splash = true;
+                } else if !state.splash_timer_active {
+                    arm_splash_timeout = true;
+                }
             }
-        };
-        if hide_stale_splash {
+        }
+        if hide_stale_background_splash {
             self.hide_splashscreen();
+        } else if arm_splash_timeout {
+            self.arm_splashscreen_timeout_if_needed();
         }
         if !self.plugin_state().in_background {
             self.check_app_ready(self.app_ready_check_timeout());
@@ -395,16 +402,14 @@ impl Engine {
                 }
                 can_show = false;
             }
+            if self.is_preview_state_active()
+                || self
+                    .plugin_state()
+                    .cycle_download
+                    .as_ref()
+                    .is_some_and(|download| download.launch_released)
             {
-                let state = self.plugin_state();
-                if state.preview_session_enabled
-                    || state
-                        .cycle_download
-                        .as_ref()
-                        .is_some_and(|download| download.launch_released)
-                {
-                    can_show = false;
-                }
+                can_show = false;
             }
             if can_show {
                 self.host.info("Showing splashscreen for launcher/task switcher");

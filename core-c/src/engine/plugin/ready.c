@@ -917,13 +917,21 @@ static void splash_timer_main(cg_engine_weak *weak, void *ctx) {
     splash_timer *timer = ctx;
     cg_engine *engine = cg_engine_sleep_unless_dropped(weak, timer->timeout_ms);
     if (!engine) return;
-    if (atomic_load(&engine->plugin.splash_timer) != timer->generation) {
+    bool matched = false;
+    {
+        cg_plugin_state *state = cg_plugin_lock_state(engine);
+        if (atomic_load(&engine->plugin.splash_timer) == timer->generation) {
+            state->splash_timer_active = false;
+            state->auto_splashscreen_timed_out = true;
+            matched = true;
+        }
+        cg_plugin_unlock_state(engine);
+    }
+    if (!matched) {
         cg_engine_release(engine);
         return;
     }
     cg_info(&engine->host, "autoSplashscreen timeout reached, hiding splashscreen");
-    cg_plugin_lock_state(engine)->auto_splashscreen_timed_out = true;
-    cg_plugin_unlock_state(engine);
     cj_free(cg_plugin_hook(engine, CG_HOOK_SPLASH, cj_objv("action", cj_str("hide"), NULL)));
     cg_engine_release(engine);
 }
@@ -934,29 +942,51 @@ void cg_ready_show_splashscreen_without_timeout(cg_engine *engine) {
     cj_free(cg_plugin_hook(engine, CG_HOOK_SPLASH, cj_objv("action", cj_str("show"), NULL)));
 }
 
+void cg_ready_arm_splashscreen_timeout_if_needed(cg_engine *engine) {
+    uint64_t timeout = 0;
+    uint64_t generation = 0;
+    {
+        cg_plugin_state *state = cg_plugin_lock_state(engine);
+        timeout = state->config.auto_splashscreen_timeout_ms;
+        if (timeout == 0 || state->splash_timer_active || state->in_background || state->auto_splashscreen_timed_out) {
+            cg_plugin_unlock_state(engine);
+            return;
+        }
+        state->splash_timer_active = true;
+        generation = atomic_fetch_add(&engine->plugin.splash_timer, 1) + 1;
+        cg_plugin_unlock_state(engine);
+    }
+    splash_timer *timer = cg_malloc(sizeof(splash_timer));
+    timer->generation = generation;
+    timer->timeout_ms = timeout > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)timeout;
+    /* cg_engine_spawn_weak frees timer on failure via drop_ctx (`free`); do not double-free. */
+    if (!cg_engine_spawn_weak(engine, "app-ready-timeout", splash_timer_main, timer, free)) {
+        cg_plugin_state *state = cg_plugin_lock_state(engine);
+        if (atomic_load(&engine->plugin.splash_timer) == generation) state->splash_timer_active = false;
+        cg_plugin_unlock_state(engine);
+    }
+}
+
 void cg_ready_show_splashscreen(cg_engine *engine) {
-    uint64_t generation = atomic_fetch_add(&engine->plugin.splash_timer, 1) + 1;
     {
         cg_plugin_state *state = cg_plugin_lock_state(engine);
         state->auto_splashscreen_timed_out = false;
         state->background_splash_shown = false;
+        state->splash_timer_active = false;
+        atomic_fetch_add(&engine->plugin.splash_timer, 1);
         cg_plugin_unlock_state(engine);
     }
     cj_free(cg_plugin_hook(engine, CG_HOOK_SPLASH, cj_objv("action", cj_str("show"), NULL)));
-    cg_plugin_config config;
-    cg_plugin_plugin_config(engine, &config);
-    uint64_t timeout = config.auto_splashscreen_timeout_ms;
-    cg_plugin_config_clear(&config);
-    if (timeout == 0) return;
-    splash_timer *timer = cg_malloc(sizeof(splash_timer));
-    timer->generation = generation;
-    timer->timeout_ms = timeout > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)timeout;
-    cg_engine_spawn_weak(engine, "app-ready-timeout", splash_timer_main, timer, free);
+    cg_ready_arm_splashscreen_timeout_if_needed(engine);
 }
 
 void cg_ready_hide_splashscreen(cg_engine *engine) {
-    atomic_fetch_add(&engine->plugin.splash_timer, 1);
-    cg_plugin_lock_state(engine)->background_splash_shown = false;
-    cg_plugin_unlock_state(engine);
+    {
+        cg_plugin_state *state = cg_plugin_lock_state(engine);
+        state->background_splash_shown = false;
+        state->splash_timer_active = false;
+        atomic_fetch_add(&engine->plugin.splash_timer, 1);
+        cg_plugin_unlock_state(engine);
+    }
     cj_free(cg_plugin_hook(engine, CG_HOOK_SPLASH, cj_objv("action", cj_str("hide"), NULL)));
 }

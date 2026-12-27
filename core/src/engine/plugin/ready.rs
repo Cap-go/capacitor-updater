@@ -794,43 +794,75 @@ impl Engine {
         self.hook(hooks::SPLASH, json!({ "action": "show" }));
     }
 
-    pub(crate) fn show_splashscreen(&self) {
-        let generation = self
-            .plugin
-            .splash_timer
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        {
+    pub(crate) fn arm_splashscreen_timeout_if_needed(&self) {
+        let (timeout, generation) = {
             let mut state = self.plugin_state();
-            state.auto_splashscreen_timed_out = false;
-            state.background_splash_shown = false;
-        }
-        self.hook(hooks::SPLASH, json!({ "action": "show" }));
-        let timeout = self.plugin_config().auto_splashscreen_timeout_ms;
-        if timeout == 0 {
-            return;
-        }
+            let timeout = state.config.auto_splashscreen_timeout_ms;
+            if timeout == 0 || state.splash_timer_active || state.in_background || state.auto_splashscreen_timed_out {
+                return;
+            }
+            state.splash_timer_active = true;
+            let generation = self
+                .plugin
+                .splash_timer
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            (timeout, generation)
+        };
         let weak = self.weak_self();
-        self.spawn("app-ready-timeout", move || {
+        let started = self.spawn("app-ready-timeout", move || {
             let Some(engine) = Engine::sleep_unless_dropped(&weak, Duration::from_millis(timeout)) else {
                 return;
             };
-            if engine.plugin.splash_timer.load(std::sync::atomic::Ordering::SeqCst) != generation {
+            let matched = {
+                let mut state = engine.plugin_state();
+                if engine.plugin.splash_timer.load(std::sync::atomic::Ordering::SeqCst) == generation {
+                    state.splash_timer_active = false;
+                    state.auto_splashscreen_timed_out = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !matched {
                 return;
             }
             engine
                 .host
                 .info("autoSplashscreen timeout reached, hiding splashscreen");
-            engine.plugin_state().auto_splashscreen_timed_out = true;
             engine.hook(hooks::SPLASH, json!({ "action": "hide" }));
         });
+        if !started {
+            let mut state = self.plugin_state();
+            if self.plugin.splash_timer.load(std::sync::atomic::Ordering::SeqCst) == generation {
+                state.splash_timer_active = false;
+            }
+        }
+    }
+
+    pub(crate) fn show_splashscreen(&self) {
+        {
+            let mut state = self.plugin_state();
+            state.auto_splashscreen_timed_out = false;
+            state.background_splash_shown = false;
+            state.splash_timer_active = false;
+            self.plugin
+                .splash_timer
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.hook(hooks::SPLASH, json!({ "action": "show" }));
+        self.arm_splashscreen_timeout_if_needed();
     }
 
     pub(crate) fn hide_splashscreen(&self) {
-        self.plugin
-            .splash_timer
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.plugin_state().background_splash_shown = false;
+        {
+            let mut state = self.plugin_state();
+            state.background_splash_shown = false;
+            state.splash_timer_active = false;
+            self.plugin
+                .splash_timer
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.hook(hooks::SPLASH, json!({ "action": "hide" }));
     }
 }

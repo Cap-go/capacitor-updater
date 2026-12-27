@@ -378,16 +378,20 @@ void cg_flow_app_moved_to_foreground(cg_engine *engine) {
     }
     cg_bundle_info_clear(&current);
     bool hide_stale_splash = false;
+    bool arm_splash_timeout = false;
     {
         cg_plugin_state *state = cg_plugin_lock_state(engine);
         if (!state->in_background && state->background_splash_shown) {
             state->background_splash_shown = false;
-            hide_stale_splash = !(state->has_download_started_at && !state->auto_splashscreen_timed_out &&
-                                  !(state->has_cycle_download && state->cycle_download.launch_released));
+            bool holding = state->has_download_started_at && !state->auto_splashscreen_timed_out &&
+                           !(state->has_cycle_download && state->cycle_download.launch_released);
+            if (!holding) hide_stale_splash = true;
+            else if (!state->splash_timer_active) arm_splash_timeout = true;
         }
         cg_plugin_unlock_state(engine);
     }
     if (hide_stale_splash) cg_ready_hide_splashscreen(engine);
+    else if (arm_splash_timeout) cg_ready_arm_splashscreen_timeout_if_needed(engine);
     bool in_background = cg_plugin_lock_state(engine)->in_background;
     cg_plugin_unlock_state(engine);
     if (!in_background) cg_ready_check_app_ready(engine, cg_ready_app_ready_check_timeout(engine));
@@ -427,12 +431,11 @@ void cg_flow_background_splash(cg_engine *engine) {
                         mode);
             can_show = false;
         }
-        {
+        if (cg_plugin_is_preview_state_active(engine)) {
+            can_show = false;
+        } else {
             cg_plugin_state *state = cg_plugin_lock_state(engine);
-            if (state->preview_session_enabled ||
-                (state->has_cycle_download && state->cycle_download.launch_released)) {
-                can_show = false;
-            }
+            if (state->has_cycle_download && state->cycle_download.launch_released) can_show = false;
             cg_plugin_unlock_state(engine);
         }
         if (can_show) {
