@@ -19,20 +19,22 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | frozenset((
     "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
+    # Calendar, wallpaper and watch assets can load before bootstatus returns.
+    "MobileCal", "AegirPoster", "nanotimekitcompa",
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
     "HealthBalanceWid", "HealthMentalHeal", "FitnessWidget", "com.apple.MapKit",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
     "AMDEngagementExt",
-    "MobileCal", "PeopleWidget_iOS",
+    "PeopleWidget_iOS",
     "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
 DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | frozenset((
     "assistantd", "assistant_servic",
-    "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
+    "AegirPoster", "nanotimekitcompa", "Unity2025Poster", "CollectionsPoste", "InfographPoster", "MercuryPosterExt",
     "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
     "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
 ))
@@ -65,10 +67,13 @@ def probe_command():
 def sample(*args):
     # A late response cannot count. Reap the stale client before sampling
     # again, staying in the supervisor's process group for cancellation.
+    # Global preferences are a latency probe only. Avoid piping and decoding
+    # the whole domain on every sample. UI and write confirmation need values.
+    discard = args[-3:] == ("defaults", "read", "-g")
     start = time.monotonic()
     try:
         result = subprocess.run(
-            [*SIMCTL, *args], check=True, stdout=subprocess.PIPE,
+            [*SIMCTL, *args], check=True, stdout=subprocess.DEVNULL if discard else subprocess.PIPE,
             text=True, timeout=MAX_LATENCY,
         )
     except subprocess.TimeoutExpired:
@@ -76,7 +81,9 @@ def sample(*args):
         return None
     elapsed = time.monotonic() - start
     print(f"[bootstrap] {args[0]} probe took {elapsed:.2f}s")
-    return result.stdout.strip() if elapsed < MAX_LATENCY else None
+    if elapsed >= MAX_LATENCY:
+        return None
+    return "" if discard else result.stdout.strip()
 
 
 def enable_reduce_motion(device):
