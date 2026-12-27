@@ -1,6 +1,6 @@
 """Sample simulator readiness inside the bootstrap supervisor's boot deadline."""
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
@@ -126,17 +126,11 @@ def responsive_preferences(device, started, hosted):
 def ready_to_write(device, started, worker):
     # Only the two independent, read-only preflight probes overlap.
     # Join both before mutating preferences and propagate either failure.
-    # Queue the slower preferences probe before querying the UI.
-    preferences = worker.submit(sample, "spawn", device, "defaults", "read", "-g")
-    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
-        # Guest startup routinely trails UI by 100 ms or more. Stagger
-        # CoreSimulator client startup, leaving 400 ms for UI in the same
-        # 500 ms pair. A completed preference read releases UI immediately.
-        head_start = started + 0.1 - time.monotonic()
-        if head_start > 0:
-            wait([preferences], timeout=head_start)
-    ui_ready = responsive_appearance(device)
-    read = preferences.result()
+    # Keep the slower guest spawn on the caller. A fixed head start
+    # can push an otherwise responsive UI past the shared deadline.
+    appearance = worker.submit(responsive_appearance, device)
+    read = sample("spawn", device, "defaults", "read", "-g")
+    ui_ready = appearance.result()
     if not ui_ready and read is None:
         print("[bootstrap] both probes stalled, pausing before the next sample")
         return None  # Both services stalled. Suppress further spawns until UI recovery.
