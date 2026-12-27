@@ -479,7 +479,7 @@ void cg_telemetry_report_previous_exits(cg_engine *engine, const cj *exits) {
     }
 }
 
-void cg_telemetry_report_previous_unclean_exit_and_start_session(cg_engine *engine) {
+void cg_telemetry_report_previous_unclean_exit_and_start_session(cg_engine *engine, bool in_foreground) {
     char *previous = cg_plugin_kv_text(engine, APP_SESSION_ID);
     if (previous && !*previous) {
         free(previous);
@@ -505,7 +505,7 @@ void cg_telemetry_report_previous_unclean_exit_and_start_session(cg_engine *engi
     free(random);
     cg_plugin_kv_write(engine, APP_SESSION_ID, session);
     free(session);
-    cg_plugin_kv_write_flag(engine, APP_SESSION_FOREGROUND, true);
+    cg_plugin_kv_write_flag(engine, APP_SESSION_FOREGROUND, in_foreground);
     char *now = cg_fmt("%lld", (long long)cg_plugin_now_ms());
     cg_plugin_kv_write(engine, APP_SESSION_STARTED_AT, now);
     free(now);

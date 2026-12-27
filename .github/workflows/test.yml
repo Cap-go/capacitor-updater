@@ -193,7 +193,38 @@ jobs:
           cmake -S core-c -B core-c/build -DCAPGO_TEST_SUPPORT=ON
           cmake --build core-c/build -j "$(nproc)"
       - name: Run standalone C v9 parity and TLS resumption tests
-        run: ./core-c/build/capgo_c_v9_tests native-contract-tests
+        run: |
+          loc_dir="${RUNNER_TEMP:-/tmp}/capgo-locales"
+          rm -rf "$loc_dir" && mkdir -p "$loc_dir"
+          localedef -c --no-archive -i fr_FR -f UTF-8 "$loc_dir/fr_FR.UTF-8" 2>/dev/null || true
+          if [ ! -f "$loc_dir/fr_FR.UTF-8/LC_NUMERIC" ]; then
+            cat >"$loc_dir/capgo_comma.src" <<'EOF'
+          LC_CTYPE
+          copy "POSIX"
+          END LC_CTYPE
+          LC_COLLATE
+          copy "POSIX"
+          END LC_COLLATE
+          LC_TIME
+          copy "POSIX"
+          END LC_TIME
+          LC_NUMERIC
+          decimal_point "<U002C>"
+          thousands_sep ""
+          grouping -1
+          END LC_NUMERIC
+          LC_MONETARY
+          copy "POSIX"
+          END LC_MONETARY
+          LC_MESSAGES
+          copy "POSIX"
+          END LC_MESSAGES
+          EOF
+            localedef -c --no-archive -i "$loc_dir/capgo_comma.src" -f UTF-8 "$loc_dir/capgo_comma" || true
+            test -f "$loc_dir/capgo_comma/LC_NUMERIC"
+          fi
+          LOCPATH="$loc_dir" CAPGO_REQUIRE_COMMA_LOCALE=1 ./core-c/build/capgo_c_v9_tests native-contract-tests
+          rm -rf "$loc_dir"
       - name: Test C core (the Rust core's suite, through the C ABI)
         working-directory: core
         run: CAPGO_CORE_LIB="$GITHUB_WORKSPACE/core-c/build/libcapgo_updater_core.so" cargo test --locked --features test-support
@@ -244,7 +275,37 @@ jobs:
           CC=clang cmake -S core-c -B core-c/build-ubsan -DCAPGO_TEST_SUPPORT=ON -DCMAKE_BUILD_TYPE=Debug \
             "-DCMAKE_C_FLAGS=-fsanitize=undefined -fsanitize-trap=undefined"
           cmake --build core-c/build-ubsan -j "$(nproc)"
-          ./core-c/build-ubsan/capgo_c_v9_tests native-contract-tests
+          loc_dir="${RUNNER_TEMP:-/tmp}/capgo-locales"
+          rm -rf "$loc_dir" && mkdir -p "$loc_dir"
+          localedef -c --no-archive -i fr_FR -f UTF-8 "$loc_dir/fr_FR.UTF-8" 2>/dev/null || true
+          if [ ! -f "$loc_dir/fr_FR.UTF-8/LC_NUMERIC" ]; then
+            cat >"$loc_dir/capgo_comma.src" <<'EOF'
+          LC_CTYPE
+          copy "POSIX"
+          END LC_CTYPE
+          LC_COLLATE
+          copy "POSIX"
+          END LC_COLLATE
+          LC_TIME
+          copy "POSIX"
+          END LC_TIME
+          LC_NUMERIC
+          decimal_point "<U002C>"
+          thousands_sep ""
+          grouping -1
+          END LC_NUMERIC
+          LC_MONETARY
+          copy "POSIX"
+          END LC_MONETARY
+          LC_MESSAGES
+          copy "POSIX"
+          END LC_MESSAGES
+          EOF
+            localedef -c --no-archive -i "$loc_dir/capgo_comma.src" -f UTF-8 "$loc_dir/capgo_comma" || true
+            test -f "$loc_dir/capgo_comma/LC_NUMERIC"
+          fi
+          LOCPATH="$loc_dir" CAPGO_REQUIRE_COMMA_LOCALE=1 ./core-c/build-ubsan/capgo_c_v9_tests native-contract-tests
+          rm -rf "$loc_dir"
           cd core
           CAPGO_CORE_LIB="$GITHUB_WORKSPACE/core-c/build-ubsan/libcapgo_updater_core.so" cargo test --locked --features test-support --tests
       - name: Test C core under Valgrind memcheck

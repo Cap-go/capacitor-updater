@@ -26,6 +26,7 @@ const MAX_ZIP_ATTEMPTS: u32 = 3;
 /// Fast inline retries for scheduled downloads (250ms, 500ms) on transient transport/408/5xx errors.
 pub(crate) const INLINE_RETRY_BACKOFFS_MS: [u64; 2] = [250, 500];
 const INLINE_RETRY_SLEEP_STEP: Duration = Duration::from_millis(25);
+const IN_PROCESS_WAIT_TICK: Duration = Duration::from_millis(500);
 
 /// What to do with the bundle once it is installed (PENDING).
 #[derive(Debug, Clone, Default)]
@@ -307,7 +308,16 @@ impl Engine {
             .any(|entry| entry.storage_root == root && entry.version == version && entry.id != exclude_id)
     }
 
-    /// Waits (bounded) for all in-process downloads of `version` on this storage root to unregister.
+    /// Wakes threads waiting on the in-process download registry without lost-wakeup races.
+    pub(crate) fn notify_in_process_downloads_changed(&self) {
+        let registry = in_process_downloads();
+        let downloads = registry.entries.lock_or_recover();
+        drop(downloads);
+        registry.changed.notify_all();
+    }
+
+    /// Waits (bounded) for all in-process downloads of `version` on this storage root to unregister,
+    /// returning `false` immediately if this engine is detached or if `timeout` elapses first.
     pub(crate) fn wait_for_in_process_version_download(&self, version: &str, timeout: Duration) -> bool {
         let root = self.effective_storage_root();
         let registry = in_process_downloads();
@@ -317,24 +327,24 @@ impl Engine {
             .iter()
             .any(|entry| entry.storage_root == root && entry.version == version)
         {
+            if self.downloads_detached.load(Ordering::SeqCst) {
+                return false;
+            }
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
             }
-            let (guard, result) = registry
+            let wait = (deadline - now).min(IN_PROCESS_WAIT_TICK);
+            let (guard, _result) = registry
                 .changed
-                .wait_timeout(downloads, deadline - now)
+                .wait_timeout(downloads, wait)
                 .unwrap_or_else(|poison| poison.into_inner());
             downloads = guard;
-            if result.timed_out()
-                && downloads
-                    .iter()
-                    .any(|entry| entry.storage_root == root && entry.version == version)
-            {
+            if self.downloads_detached.load(Ordering::SeqCst) {
                 return false;
             }
         }
-        true
+        !self.downloads_detached.load(Ordering::SeqCst)
     }
 
     /// Waits (bounded) for all in-process downloads of bundle `id` on this storage root to unregister.

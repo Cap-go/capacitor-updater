@@ -162,6 +162,7 @@ bool cg_download_is_downloading(cg_engine *engine, const char *version);
 bool cg_download_is_bundle_downloading(cg_engine *engine, const char *id);
 bool cg_download_has_active_in_process(cg_engine *engine);
 bool cg_download_has_other_in_process_for_version(cg_engine *engine, const char *version, const char *exclude_id);
+void cg_download_notify_in_process_changed(void);
 bool cg_download_wait_for_in_process_version(cg_engine *engine, const char *version, int64_t timeout_ms);
 bool cg_download_wait_for_in_process_bundle(cg_engine *engine, const char *id, int64_t timeout_ms);
 /* Refuses unencrypted delivery when a public key is configured (session_key_required). */

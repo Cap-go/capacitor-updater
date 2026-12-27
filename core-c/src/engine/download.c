@@ -396,6 +396,12 @@ static bool has_version_locked(const char *root, const char *version) {
     return false;
 }
 
+void cg_download_notify_in_process_changed(void) {
+    cg_lock(&in_process_lock);
+    cg_unlock(&in_process_lock);
+    cg_cond_broadcast(&in_process_changed);
+}
+
 bool cg_download_wait_for_in_process_version(cg_engine *engine, const char *version, int64_t timeout_ms) {
     if (timeout_ms < 0) timeout_ms = 0;
     char *root = cg_engine_effective_storage_root(engine);
@@ -404,13 +410,24 @@ bool cg_download_wait_for_in_process_version(cg_engine *engine, const char *vers
     cg_lock(&in_process_lock);
     bool done = true;
     while (has_version_locked(root, version)) {
+        if (atomic_load(&engine->downloads_detached)) {
+            done = false;
+            break;
+        }
         int64_t cur = cg_mono_ms();
         if (cur >= deadline) {
             done = false;
             break;
         }
-        cg_cond_wait_ms(&in_process_changed, &in_process_lock, deadline - cur);
+        int64_t wait_ms = deadline - cur;
+        if (wait_ms > 500) wait_ms = 500;
+        cg_cond_wait_ms(&in_process_changed, &in_process_lock, wait_ms);
+        if (atomic_load(&engine->downloads_detached)) {
+            done = false;
+            break;
+        }
     }
+    if (done && atomic_load(&engine->downloads_detached)) done = false;
     cg_unlock(&in_process_lock);
     free(root);
     return done;

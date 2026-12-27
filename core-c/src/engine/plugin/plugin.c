@@ -17,6 +17,7 @@
 #include "engine/plugin/flow.h"
 #include "engine/plugin/ready.h"
 #include "engine/plugin/methods.h"
+#include "engine/plugin/telemetry.h"
 #include "policy.h"
 #include "text.h"
 
@@ -522,7 +523,13 @@ cj *cg_plugin_plugin_method(cg_engine *engine, const char *name, const cj *args)
     return out;
 }
 
-void cg_plugin_plugin_foreground_for_tests(cg_engine *engine) { cg_flow_app_moved_to_foreground(engine); }
+void cg_plugin_plugin_foreground_for_tests(cg_engine *engine) {
+    cg_plugin_lock_state(engine)->in_background = false;
+    cg_plugin_unlock_state(engine);
+    cg_ready_invalidate_app_ready_check(engine);
+    cg_telemetry_mark_session_foreground(engine, true);
+    cg_flow_app_moved_to_foreground(engine);
+}
 
 void cg_plugin_plugin_periodic_tick_for_tests(cg_engine *engine) { cg_flow_periodic_tick(engine); }
 

@@ -92,10 +92,10 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
             return cj_objv("duplicate", cj_bool(true), NULL);
         }
         state->foreground_handled = true;
+        state->in_background = false;
         cg_plugin_unlock_state(engine);
         cg_ready_invalidate_app_ready_check(engine);
-        cg_plugin_lock_state(engine)->in_background = false;
-        cg_plugin_unlock_state(engine);
+        cg_telemetry_mark_session_foreground(engine, true);
         cg_plugin_spawn_plugin_task(engine, task_foreground, NULL, NULL);
         return cj_obj();
     }

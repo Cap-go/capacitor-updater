@@ -101,6 +101,7 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
     cg_plugin_config_from_json(config_json, native, &warnings, &config);
     for (size_t i = 0; i < warnings.len; i++) cg_host_log(host, CG_ERROR, warnings.items[i]);
     cg_strs_free(&warnings);
+    bool launched_in_background = cj_get_bool(native, "inBackground", false);
     cj empty = {.type = CJ_OBJECT};
     const cj *object = cj_is_obj(config_json) ? config_json : &empty;
     {
@@ -111,6 +112,8 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
         state->shake_channel_selector_enabled = config.allow_shake_channel_selector;
         cg_replace(&state->shake_menu_gesture, cg_strdup(config.shake_menu_gesture));
         state->launch_started_at_ms = cg_plugin_now_ms();
+        state->in_background = launched_in_background;
+        state->foreground_handled = false;
         state->loaded = true;
         cg_plugin_unlock_state(engine);
     }
@@ -231,7 +234,8 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err) {
     const cj *previous_exits = cj_get(native, "previousExits");
     if (cj_is_arr(previous_exits)) cg_telemetry_report_previous_exits(engine, previous_exits);
     cg_telemetry_report_previous_render_process_gone(engine);
-    if (config.track_unclean_exits) cg_telemetry_report_previous_unclean_exit_and_start_session(engine);
+    if (config.track_unclean_exits)
+        cg_telemetry_report_previous_unclean_exit_and_start_session(engine, !launched_in_background);
     if (!config.reset_when_update) cg_flow_persist_native_build_version(engine);
     cleanup_obsolete_versions(engine, config.reset_when_update, native_build_changed);
     cg_delay_check_cancel_delay(engine, CG_DELAY_KILLED);
@@ -349,13 +353,7 @@ static void cleanup_obsolete_versions(cg_engine *engine, bool reset_when_update,
 /* ---------------------------------------------------------------- lifecycle */
 
 void cg_flow_app_moved_to_foreground(cg_engine *engine) {
-    /* A check armed before or during the background must not fire on thaw: this foreground
-     * arms a fresh one below. */
-    cg_ready_invalidate_app_ready_check(engine);
-    cg_plugin_lock_state(engine)->in_background = false;
-    cg_plugin_unlock_state(engine);
     cg_crash_guard_mark_native_steps_background(engine, false);
-    cg_telemetry_mark_session_foreground(engine, true);
     cg_bundle_info current;
     current_bundle(engine, &current);
     cg_stats_send_stats(engine, "app_moved_to_foreground", cg_bundle_info_version_name(&current), NULL, NULL);
@@ -377,7 +375,9 @@ void cg_flow_app_moved_to_foreground(cg_engine *engine) {
         cg_ready_send_ready_to_js(engine, &current, "disabled");
     }
     cg_bundle_info_clear(&current);
-    cg_ready_check_app_ready(engine, cg_ready_app_ready_check_timeout(engine));
+    bool in_background = cg_plugin_lock_state(engine)->in_background;
+    cg_plugin_unlock_state(engine);
+    if (!in_background) cg_ready_check_app_ready(engine, cg_ready_app_ready_check_timeout(engine));
 }
 
 void cg_flow_background_splash(cg_engine *engine) {
@@ -446,6 +446,12 @@ void cg_flow_app_terminated(cg_engine *engine) {
 }
 
 static bool install_next_locked(cg_engine *engine) {
+    bool in_background = cg_plugin_lock_state(engine)->in_background;
+    cg_plugin_unlock_state(engine);
+    if (!in_background) {
+        cg_info(&engine->host, "App returned to foreground, skipping background install");
+        return false;
+    }
     if (cg_plugin_block_for_preview(engine)) return false;
     if (cg_delay_has_delay_conditions(engine)) {
         cg_info(&engine->host, "Update delayed until delay conditions met");
@@ -463,6 +469,14 @@ static bool install_next_locked(cg_engine *engine) {
         return false;
     }
     cg_debug(&engine->host, "Next bundle is: %s", cg_bundle_info_version_name(&next));
+    in_background = cg_plugin_lock_state(engine)->in_background;
+    cg_plugin_unlock_state(engine);
+    if (!in_background) {
+        cg_info(&engine->host, "App returned to foreground, skipping background install");
+        cg_bundle_info_clear(&next);
+        cg_bundle_info_clear(&current);
+        return false;
+    }
     bool guarded = !cg_bundle_info_is_builtin(&next);
     if (guarded) cg_crash_guard_begin_native_step(engine, CG_STEP_SET, cg_crash_guard_step_version(&next), next.id);
     bool installed = false;
@@ -1032,6 +1046,11 @@ static void run_update_cycle(cg_engine *engine, const char *update_url, bool pla
         !cg_scheduled_has_pending_job_for_version(engine, latest_version)) {
         cg_info(host, "Download of %s is already running in-process, waiting for it", latest_version);
         (void)cg_download_wait_for_in_process_version(engine, latest_version, CG_DOWNLOAD_STUCK_TIMEOUT_MS);
+        if (atomic_load(&engine->downloads_detached)) {
+            cg_info(host, "Engine detached while waiting for active download, aborting update cycle");
+            clear_update_cycle(engine);
+            goto done;
+        }
         if (cg_plugin_block_for_preview(engine)) {
             clear_update_cycle(engine);
             goto done;

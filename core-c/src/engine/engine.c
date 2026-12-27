@@ -103,6 +103,8 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     engine->config = config;
     cg_stats_state_init(&engine->stats);
     atomic_init(&engine->reset_epoch, 0);
+    cg_mutex_init(&engine->active_bundle_lock);
+    atomic_init(&engine->active_bundle_generation, 0);
     cg_mutex_init(&engine->floor_lock);
     cg_mutex_init(&engine->retry_lock);
     cg_plugin_init(&engine->plugin);
@@ -121,6 +123,7 @@ static void engine_drop(cg_engine *engine) {
     free(engine->last_version_floor_rejection);
     engine->last_version_floor_rejection = NULL;
     cg_mutex_destroy(&engine->floor_lock);
+    cg_mutex_destroy(&engine->active_bundle_lock);
     cg_stats_state_destroy(&engine->stats);
     cg_config_release(engine->config);
     engine->config = NULL;

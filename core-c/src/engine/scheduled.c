@@ -37,6 +37,7 @@ static void error_copy(cg_error *out, const cg_error *error) {
 
 /* Waiter. */
 typedef struct waiter {
+    char *storage_root;
     char *id;
     char *version;
     /* Failed attempts the scheduler will retry. */
@@ -48,6 +49,7 @@ typedef struct waiter {
 
 /* Attempt running in this process, by job id. */
 typedef struct running_job {
+    char *storage_root;
     char *id;
     char *version;
     cg_cancel *cancel; /* one reference */
@@ -74,6 +76,7 @@ static waiter **find_waiter(const char *id) {
 }
 
 static void waiter_free(waiter *entry) {
+    free(entry->storage_root);
     free(entry->id);
     free(entry->version);
     cg_scheduled_clear(&entry->outcome);
@@ -90,9 +93,10 @@ static void remove_waiter(const char *id) {
 }
 
 /* HashMap::insert (call with jobs_lock held): replaces an existing waiter. */
-static void insert_waiter(const char *id, const char *version) {
+static void insert_waiter(const char *storage_root, const char *id, const char *version) {
     remove_waiter(id);
     waiter *entry = cg_calloc(1, sizeof(waiter));
+    entry->storage_root = cg_strdup(storage_root);
     entry->id = cg_strdup(id);
     entry->version = cg_strdup(version);
     entry->next = waiters;
@@ -295,9 +299,11 @@ static void discard_job(cg_engine *engine, const char *id) {
 /* Registers the caller of job `id` and asks the host to run it (idempotent for a job it
  * already has). false: the host does not schedule downloads. */
 static bool hand_to_scheduler(cg_engine *engine, const char *id, const char *version, bool replace) {
+    char *root = cg_engine_effective_storage_root(engine);
     cg_lock(&jobs_lock);
-    insert_waiter(id, version);
+    insert_waiter(root, id, version);
     cg_unlock(&jobs_lock);
+    free(root);
     cj *reply = cg_plugin_hook(
         engine, CG_HOOK_SCHEDULE_DOWNLOAD,
         cj_objv("id", cj_str(id), "version", cj_str(version), "replace", cj_bool(replace), NULL));
@@ -547,6 +553,7 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
     cg_cancel *cancel = cg_cancel_new();
     {
         /* Never let two overlapping attempts of the same job share `temp_{id}.tmp`. */
+        char *root = cg_engine_effective_storage_root(engine);
         int64_t now = cg_mono_ms();
         int64_t deadline = 5000 > INT64_MAX - now ? INT64_MAX : now + 5000;
         cg_lock(&jobs_lock);
@@ -555,6 +562,7 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
             int64_t cur = cg_mono_ms();
             if (cur >= deadline) {
                 cg_unlock(&jobs_lock);
+                free(root);
                 cg_cancel_release(cancel);
                 cg_bundle_info_clear(&record);
                 cg_download_request_clear(&request);
@@ -566,6 +574,7 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
             cg_cond_wait_ms(&jobs_changed, &jobs_lock, deadline - cur);
         }
         running_job *entry = cg_calloc(1, sizeof(running_job));
+        entry->storage_root = root;
         entry->id = cg_strdup(id);
         entry->version = cg_strdup(request.version);
         entry->cancel = cg_cancel_retain(cancel);
@@ -584,6 +593,7 @@ cj *cg_scheduled_run_scheduled_download(cg_engine *engine, const char *id) {
         running_job *entry = *slot;
         *slot = entry->next;
         cg_cancel_release(entry->cancel);
+        free(entry->storage_root);
         free(entry->id);
         free(entry->version);
         free(entry);
@@ -658,12 +668,14 @@ bool cg_scheduled_has_pending_job_for_version(cg_engine *engine, const char *ver
     }
     cg_strs_free(&pending);
     if (found) return true;
+    char *root = cg_engine_effective_storage_root(engine);
     cg_lock(&jobs_lock);
     for (waiter *w = waiters; w && !found; w = w->next)
-        if (strcmp(w->version, version) == 0) found = true;
+        if (strcmp(w->storage_root, root) == 0 && strcmp(w->version, version) == 0) found = true;
     for (running_job *r = running; r && !found; r = r->next)
-        if (strcmp(r->version, version) == 0) found = true;
+        if (strcmp(r->storage_root, root) == 0 && strcmp(r->version, version) == 0) found = true;
     cg_unlock(&jobs_lock);
+    free(root);
     return found;
 }
 
@@ -680,12 +692,16 @@ bool cg_scheduled_has_other_scheduled_for_version(cg_engine *engine, const char 
     }
     cg_strs_free(&pending);
     if (found) return true;
+    char *root = cg_engine_effective_storage_root(engine);
     cg_lock(&jobs_lock);
     for (waiter *w = waiters; w && !found; w = w->next)
-        if (strcmp(w->id, skip) != 0 && strcmp(w->version, version) == 0) found = true;
+        if (strcmp(w->storage_root, root) == 0 && strcmp(w->id, skip) != 0 && strcmp(w->version, version) == 0)
+            found = true;
     for (running_job *r = running; r && !found; r = r->next)
-        if (strcmp(r->id, skip) != 0 && strcmp(r->version, version) == 0) found = true;
+        if (strcmp(r->storage_root, root) == 0 && strcmp(r->id, skip) != 0 && strcmp(r->version, version) == 0)
+            found = true;
     cg_unlock(&jobs_lock);
+    free(root);
     return found;
 }
 
@@ -763,5 +779,8 @@ bool cg_scheduled_cancel_version_download(cg_engine *engine, const char *version
 
 void cg_scheduled_detach_scheduled_downloads(cg_engine *engine) {
     atomic_store(&engine->downloads_detached, true);
+    cg_lock(&jobs_lock);
+    cg_unlock(&jobs_lock);
     cg_cond_broadcast(&jobs_changed);
+    cg_download_notify_in_process_changed();
 }

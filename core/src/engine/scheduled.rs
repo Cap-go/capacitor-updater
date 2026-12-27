@@ -43,6 +43,7 @@ pub(crate) enum Scheduled {
 }
 
 struct Waiter {
+    storage_root: PathBuf,
     version: String,
     /// Failed attempts the scheduler will retry.
     retries: u32,
@@ -50,6 +51,7 @@ struct Waiter {
 }
 
 struct RunningJob {
+    storage_root: PathBuf,
     version: String,
     cancel: Cancel,
 }
@@ -219,9 +221,11 @@ impl Engine {
     /// scheduler to replace an orphaned queued job unless one is already running).
     /// `false`: the host does not schedule downloads.
     fn hand_to_scheduler(&self, id: &str, version: &str, replace: bool) -> bool {
+        let storage_root = self.effective_storage_root();
         jobs().waiters.insert(
             id.to_string(),
             Waiter {
+                storage_root,
                 version: version.to_string(),
                 retries: 0,
                 outcome: None,
@@ -376,6 +380,7 @@ impl Engine {
         let cancel = Cancel::default();
         {
             // Never let two overlapping attempts of the same job share `temp_{id}.tmp`.
+            let storage_root = self.effective_storage_root();
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut state = jobs();
             while let Some(previous) = state.running.get(id) {
@@ -408,6 +413,7 @@ impl Engine {
             state.running.insert(
                 id.to_string(),
                 RunningJob {
+                    storage_root,
                     version: request.version.clone(),
                     cancel: cancel.clone(),
                 },
@@ -486,9 +492,16 @@ impl Engine {
         {
             return true;
         }
+        let root = self.effective_storage_root();
         let state = jobs();
-        state.waiters.values().any(|waiter| waiter.version == version)
-            || state.running.values().any(|entry| entry.version == version)
+        state
+            .waiters
+            .values()
+            .any(|waiter| waiter.storage_root == root && waiter.version == version)
+            || state
+                .running
+                .values()
+                .any(|entry| entry.storage_root == root && entry.version == version)
     }
 
     /// True if another bundle id (not `exclude_id`) has a pending job, waiter, or running attempt for `version`.
@@ -501,15 +514,16 @@ impl Engine {
         {
             return true;
         }
+        let root = self.effective_storage_root();
         let state = jobs();
         state
             .waiters
             .iter()
-            .any(|(id, waiter)| id != exclude_id && waiter.version == version)
+            .any(|(id, waiter)| waiter.storage_root == root && id != exclude_id && waiter.version == version)
             || state
                 .running
                 .iter()
-                .any(|(id, entry)| id != exclude_id && entry.version == version)
+                .any(|(id, entry)| entry.storage_root == root && id != exclude_id && entry.version == version)
     }
 
     /// Cancels in-process and scheduled downloads of bundle `id` only, waiting (bounded) until
@@ -598,6 +612,7 @@ impl Engine {
     pub fn detach_scheduled_downloads(&self) {
         self.downloads_detached.store(true, Ordering::SeqCst);
         registry().changed.notify_all();
+        self.notify_in_process_downloads_changed();
     }
 }
 
@@ -644,6 +659,7 @@ mod tests {
         jobs().running.insert(
             id.to_string(),
             RunningJob {
+                storage_root: engine.effective_storage_root(),
                 version: "2.0.0".into(),
                 cancel: new_cancel.clone(),
             },

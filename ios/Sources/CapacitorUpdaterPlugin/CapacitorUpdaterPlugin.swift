@@ -201,12 +201,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self?.handleEngineHook(name, payload)
         }
 
+        let launchedInBackground = onMainSync { UIApplication.shared.applicationState == .background }
         var native: [String: Any] = [
             "versionName": Bundle.main.versionName ?? "",
             "versionCode": Bundle.main.versionCode ?? "0",
             "serverUrlConfigured": descriptor?.serverURL != nil,
             "noBackupDir": FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.path ?? "",
-            "trackUncleanExits": true
+            "trackUncleanExits": true,
+            "inBackground": launchedInBackground
         ]
         if let launchUrl = ApplicationDelegateProxy.shared.lastURL?.absoluteString {
             native["launchUrl"] = launchUrl
@@ -238,9 +240,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             logger.error("unable to force reload, the plugin might fallback to the builtin version")
         }
         self.registerNotificationObservers()
-        // PR #1037/#1041: run cold-start update check at userInitiated QoS off the main thread.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.engineOp("appForeground")
+        let currentlyInBackground = onMainSync { UIApplication.shared.applicationState == .background }
+        if !currentlyInBackground {
+            // PR #1037/#1041: run cold-start update check at userInitiated QoS off the main thread.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.engineOp("appForeground")
+            }
         }
     }
 

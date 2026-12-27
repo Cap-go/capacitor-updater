@@ -37,7 +37,7 @@ void cg_telemetry_report_webview_stats(cg_engine *engine, const char *action, co
 void cg_telemetry_report_webview_error(cg_engine *engine, const cj *data);
 /* exits: JSON array (borrowed). */
 void cg_telemetry_report_previous_exits(cg_engine *engine, const cj *exits);
-void cg_telemetry_report_previous_unclean_exit_and_start_session(cg_engine *engine);
+void cg_telemetry_report_previous_unclean_exit_and_start_session(cg_engine *engine, bool in_foreground);
 void cg_telemetry_mark_session_foreground(cg_engine *engine, bool foreground);
 void cg_telemetry_report_memory_warning(cg_engine *engine);
 void cg_telemetry_persist_render_process_gone(cg_engine *engine, const cj *metadata);

@@ -619,6 +619,9 @@ impl Engine {
     /// Synchronous foreground handling (tests; hosts use the `appForeground` operation).
     #[cfg(any(test, feature = "test-support"))]
     pub fn plugin_foreground_for_tests(&self) {
+        self.plugin_state().in_background = false;
+        self.invalidate_app_ready_check();
+        self.mark_session_foreground(true);
         self.app_moved_to_foreground();
     }
 

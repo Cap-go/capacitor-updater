@@ -210,6 +210,24 @@ public class CoreBindingTest {
             assertTrue("second body missing standard UTF-8 emoji", containsBytes(body2, standardUtf8));
             assertFalse("second body contained modified UTF-8 emoji", containsBytes(body2, modifiedUtf8));
         } finally {
+            final long deadline = System.currentTimeMillis() + 2000;
+            while (
+                (!store1.containsKey("LatestNativeBuildVersion") || !store2.containsKey("LatestNativeBuildVersion")) &&
+                System.currentTimeMillis() < deadline
+            ) {
+                try {
+                    Thread.sleep(20);
+                } catch (final InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            try {
+                engine1.call("statsShutdown", null);
+            } catch (final Throwable ignored) {}
+            try {
+                engine2.call("statsShutdown", null);
+            } catch (final Throwable ignored) {}
             engine1.close();
             engine2.close();
             server.close();
@@ -320,14 +338,29 @@ public class CoreBindingTest {
     }
 
     private static void deleteRecursively(final File file) {
+        for (int attempt = 0; attempt < 40; attempt++) {
+            if (tryDeleteRecursively(file)) {
+                return;
+            }
+            try {
+                Thread.sleep(50);
+            } catch (final InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (file.exists()) {
+            fail("cannot delete " + file);
+        }
+    }
+
+    private static boolean tryDeleteRecursively(final File file) {
         final File[] children = file.listFiles();
         if (children != null) {
             for (final File child : children) {
-                deleteRecursively(child);
+                tryDeleteRecursively(child);
             }
         }
-        if (!file.delete() && file.exists()) {
-            fail("cannot delete " + file);
-        }
+        return file.delete() || !file.exists();
     }
 }

@@ -341,10 +341,14 @@ void cg_store_current_bundle(cg_engine *engine, cg_bundle_info *out) {
     free(id);
 }
 
-static void set_current_bundle_path(cg_engine *engine, const char *path) {
+static uint64_t set_current_bundle_path(cg_engine *engine, const char *path) {
     cg_host_will_switch_bundle(&engine->host, path);
+    cg_lock(&engine->active_bundle_lock);
     KV_PUT_KEY(engine, keys.server_path, path);
+    uint64_t generation = atomic_fetch_add(&engine->active_bundle_generation, 1) + 1;
+    cg_unlock(&engine->active_bundle_lock);
     cg_info(&engine->host, "Current bundle set to: %s", *path ? path : CG_BUNDLE_ID_BUILTIN);
+    return generation;
 }
 
 static char *builtin_path(cg_engine *engine) { return CG_CONFIG_DUP(engine, builtin_server_path); }
@@ -374,12 +378,12 @@ void cg_store_leave_failed_current_bundle(cg_engine *engine, const char *failed_
     }
     if (dir) {
         cg_warn(&engine->host, "Going back to bundle %s after native crashes", cg_bundle_info_id(&fallback));
-        set_current_bundle_path(engine, dir);
+        (void)set_current_bundle_path(engine, dir);
         free(dir);
     } else {
         cg_warn(&engine->host, "Going back to the builtin bundle after native crashes");
         char *path = builtin_path(engine);
-        set_current_bundle_path(engine, path);
+        (void)set_current_bundle_path(engine, path);
         free(path);
     }
     cg_bundle_info_clear(&fallback);
@@ -993,12 +997,15 @@ static void set_failed(cg_engine *engine, const char *id, const cg_bundle_info *
     cg_stats_send_stats(engine, "set_fail", cg_bundle_info_version_name(bundle), NULL, NULL);
 }
 
-bool cg_store_set_bundle(cg_engine *engine, const char *id) {
+static uint64_t reset_with_generation(cg_engine *engine, bool internal);
+
+bool cg_store_set_bundle_with_generation(cg_engine *engine, const char *id, uint64_t *gen_out) {
     cg_bundle_info bundle;
     cg_store_get_bundle_info(engine, id, &bundle);
     if (cg_bundle_info_is_builtin(&bundle)) {
         cg_bundle_info_clear(&bundle);
-        cg_store_reset(engine, false);
+        uint64_t generation = reset_with_generation(engine, false);
+        if (gen_out) *gen_out = generation;
         return true;
     }
     cg_error err = CG_ERROR_INIT;
@@ -1023,7 +1030,8 @@ bool cg_store_set_bundle(cg_engine *engine, const char *id) {
         }
         cg_bundle_info previous;
         cg_store_current_bundle(engine, &previous);
-        set_current_bundle_path(engine, dir);
+        uint64_t generation = set_current_bundle_path(engine, dir);
+        if (gen_out) *gen_out = generation;
         cg_store_set_bundle_status(engine, id, CG_BUNDLE_PENDING);
         cg_store_clear_next_bundle_if_current(engine);
         cg_stats_send_stats(engine, "set", cg_bundle_info_version_name(&bundle),
@@ -1037,11 +1045,15 @@ bool cg_store_set_bundle(cg_engine *engine, const char *id) {
     return set;
 }
 
+bool cg_store_set_bundle(cg_engine *engine, const char *id) {
+    return cg_store_set_bundle_with_generation(engine, id, NULL);
+}
+
 bool cg_store_can_set(cg_engine *engine, const cg_bundle_info *bundle) {
     return cg_bundle_info_is_builtin(bundle) || cg_store_bundle_exists(engine, cg_bundle_info_id(bundle));
 }
 
-bool cg_store_stage_pending_reload(cg_engine *engine, const cg_bundle_info *bundle) {
+bool cg_store_stage_pending_reload_with_generation(cg_engine *engine, const cg_bundle_info *bundle, uint64_t *gen_out) {
     if (cg_bundle_info_is_builtin(bundle) || !cg_store_bundle_exists(engine, cg_bundle_info_id(bundle))) return false;
     cg_error floor_err = CG_ERROR_INIT;
     if (!cg_store_require_version_not_below_builtin(engine, cg_bundle_info_version_name(bundle), &floor_err)) {
@@ -1052,16 +1064,21 @@ bool cg_store_stage_pending_reload(cg_engine *engine, const cg_bundle_info *bund
     char *dir = cg_store_bundle_directory(engine, cg_bundle_info_id(bundle), &err);
     cg_err_clear(&err);
     if (!dir) return false;
-    set_current_bundle_path(engine, dir);
+    uint64_t generation = set_current_bundle_path(engine, dir);
+    if (gen_out) *gen_out = generation;
     free(dir);
     return true;
+}
+
+bool cg_store_stage_pending_reload(cg_engine *engine, const cg_bundle_info *bundle) {
+    return cg_store_stage_pending_reload_with_generation(engine, bundle, NULL);
 }
 
 bool cg_store_stage_preview_fallback_reload(cg_engine *engine, const cg_bundle_info *bundle) {
     if (cg_bundle_info_is_error(bundle)) return false;
     if (cg_bundle_info_is_builtin(bundle)) {
         char *path = builtin_path(engine);
-        set_current_bundle_path(engine, path);
+        (void)set_current_bundle_path(engine, path);
         free(path);
         return true;
     }
@@ -1084,7 +1101,7 @@ void cg_store_capture_reset_state(cg_engine *engine, cg_reset_state *out) {
     free(next);
 }
 
-void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state) {
+uint64_t cg_store_restore_reset_state_locked(cg_engine *engine, const cg_reset_state *state) {
     char *path = trimmed_empty(cg_or_empty(state->current_bundle_path)) ? builtin_path(engine)
                                                                         : cg_strdup(state->current_bundle_path);
     KV_PUT_KEY(engine, keys.server_path, path);
@@ -1093,17 +1110,29 @@ void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state
     KV_PUT_KEY(engine, keys.fallback, *fallback ? fallback : CG_BUNDLE_ID_BUILTIN);
     const char *next = state->next_bundle_id && *state->next_bundle_id ? state->next_bundle_id : NULL;
     KV_PUT_KEY(engine, keys.next, next);
+    return atomic_fetch_add(&engine->active_bundle_generation, 1) + 1;
 }
 
-void cg_store_prepare_reset_state_for_transition(cg_engine *engine) {
+void cg_store_restore_reset_state(cg_engine *engine, const cg_reset_state *state) {
+    cg_lock(&engine->active_bundle_lock);
+    (void)cg_store_restore_reset_state_locked(engine, state);
+    cg_unlock(&engine->active_bundle_lock);
+}
+
+uint64_t cg_store_prepare_reset_state_for_transition_with_generation(cg_engine *engine) {
     cg_storage_lock *sl = cg_engine_storage_lock(engine);
     atomic_fetch_add(&engine->reset_epoch, 1);
     char *path = builtin_path(engine);
-    set_current_bundle_path(engine, path);
+    uint64_t generation = set_current_bundle_path(engine, path);
     free(path);
     set_fallback_bundle(engine, NULL);
     KV_PUT_KEY(engine, keys.next, NULL);
     cg_engine_storage_unlock(sl);
+    return generation;
+}
+
+void cg_store_prepare_reset_state_for_transition(cg_engine *engine) {
+    (void)cg_store_prepare_reset_state_for_transition_with_generation(engine);
 }
 
 void cg_store_finalize_reset_transition(cg_engine *engine, const char *previous_bundle_name, bool internal) {
@@ -1118,16 +1147,19 @@ void cg_store_finalize_reset_transition(cg_engine *engine, const char *previous_
     }
 }
 
-void cg_store_reset(cg_engine *engine, bool internal) {
+static uint64_t reset_with_generation(cg_engine *engine, bool internal) {
     cg_debug(&engine->host, "reset: %s", internal ? "true" : "false");
     cg_bundle_info current;
     cg_store_current_bundle(engine, &current);
     char *previous = cg_strdup(cg_bundle_info_version_name(&current));
     cg_bundle_info_clear(&current);
-    cg_store_prepare_reset_state_for_transition(engine);
+    uint64_t generation = cg_store_prepare_reset_state_for_transition_with_generation(engine);
     cg_store_finalize_reset_transition(engine, previous, internal);
     free(previous);
+    return generation;
 }
+
+void cg_store_reset(cg_engine *engine, bool internal) { (void)reset_with_generation(engine, internal); }
 
 char *cg_store_stored_native_build_version(cg_engine *engine) {
     char *key = CG_CONFIG_DUP(engine, keys.native_build_version);
@@ -1188,7 +1220,7 @@ void cg_store_auto_reset(cg_engine *engine, const char *current_native_build_ver
             cg_err_clear(&floor_err);
             cg_store_clear_next_bundle_if_current(engine);
             char *path = builtin_path(engine);
-            set_current_bundle_path(engine, path);
+            (void)set_current_bundle_path(engine, path);
             free(path);
             set_fallback_bundle(engine, NULL);
         }

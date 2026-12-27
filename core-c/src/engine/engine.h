@@ -61,6 +61,10 @@ struct cg_engine {
     cg_stats_state stats;
     /* Incremented whenever a reset transition begins so in-flight downloads abort instead of reviving. */
     atomic_uint_fast64_t reset_epoch;
+    /* Leaf lock protecting server_path / reset-state KV writes and active_bundle_generation.
+     * Strictly below storage_lock, next_bundle_lock, install_lock, and plugin.state_lock. */
+    cg_mutex active_bundle_lock;
+    atomic_uint_fast64_t active_bundle_generation;
     /* Serializes version-floor rejection latching and incomplete-retry accounting. */
     cg_mutex floor_lock;
     char *last_version_floor_rejection;

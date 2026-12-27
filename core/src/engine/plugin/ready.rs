@@ -380,15 +380,20 @@ impl Engine {
         self.restore_reset_state(&restored);
     }
 
-    /// Stages `bundle`, reloads, finalizes (or restores everything on failure).
-    pub(crate) fn apply_downloaded_bundle(&self, bundle: &BundleInfo) -> bool {
-        let _step = self.begin_native_step(STEP_SET, step_version(bundle), bundle.id());
-        let previous_state = self.capture_reset_state();
-        let previous_name = self.current_bundle().version_name().to_string();
-        let reload_queue_gen = self
+    fn capture_reset_state_with_next_generation(&self) -> (crate::engine::store::ResetState, u64) {
+        let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+        let generation = self
             .plugin
             .next_bundle_generation
             .load(std::sync::atomic::Ordering::SeqCst);
+        (self.capture_reset_state(), generation)
+    }
+
+    /// Stages `bundle`, reloads, finalizes (or restores everything on failure).
+    pub(crate) fn apply_downloaded_bundle(&self, bundle: &BundleInfo) -> bool {
+        let _step = self.begin_native_step(STEP_SET, step_version(bundle), bundle.id());
+        let (previous_state, reload_queue_gen) = self.capture_reset_state_with_next_generation();
+        let previous_name = self.current_bundle().version_name().to_string();
         if !self.stage_pending_reload(bundle) {
             self.restore_reset_state_preserving_app_next(&previous_state, reload_queue_gen);
             self.host.error(format!(
@@ -444,7 +449,16 @@ impl Engine {
     /// `reload()` from JavaScript: applies a pending bundle first when there is one.
     pub(crate) fn reload_with_pending(&self) -> Result<(), super::Rejection> {
         let current = self.current_bundle();
-        let next = self.next_bundle();
+        let (next, previous_state, reload_queue_gen) = {
+            let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+            let generation = self
+                .plugin
+                .next_bundle_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let next = self.next_bundle();
+            let previous = next.as_ref().map(|_| self.capture_reset_state());
+            (next, previous, generation)
+        };
         if let Some(next) =
             next.filter(|next| !self.is_preview_state_active() && !next.is_error() && next.id() != current.id())
         {
@@ -453,12 +467,8 @@ impl Engine {
                     .map_err(|error| super::Rejection::with_code(error.message, "VERSION_BELOW_NATIVE"))?;
             }
             let _step = (!next.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&next), next.id()));
-            let previous_state = self.capture_reset_state();
+            let previous_state = previous_state.unwrap_or_else(|| self.capture_reset_state());
             let previous_name = current.version_name().to_string();
-            let reload_queue_gen = self
-                .plugin
-                .next_bundle_generation
-                .load(std::sync::atomic::Ordering::SeqCst);
             self.host.info(format!(
                 "Applying pending bundle before reload: {}",
                 next.version_name()
