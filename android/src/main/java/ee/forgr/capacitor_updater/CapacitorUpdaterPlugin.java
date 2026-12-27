@@ -121,10 +121,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private WebViewListener pageTransitionListener;
     private volatile boolean pageTransitionListenerInstalled = false;
     private volatile boolean pageTransitionListenerPosted = false;
+    private volatile boolean destroyed = false;
     private final Object readyFallbackLock = new Object();
     private int pendingPageStartReadyGeneration = -1;
     private boolean pageStartDisarmScheduled = false;
     private Object readyGenerationScriptHandler;
+    private Object webViewStatsScriptHandler;
     private NativeUpdatePrompt nativeUpdatePrompt;
 
     private static final class HeldPluginEvent {
@@ -156,6 +158,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private boolean previewTransitionLoaderRequested = false;
 
     private WebViewListener webViewStatsListener;
+    private WebViewListener webViewRenderProcessGoneListener;
+    private volatile boolean webViewStatsListenerPosted = false;
     private volatile long webViewPageStartedAtMs = 0;
 
     // Activity-based foreground/background detection on Android < 14
@@ -197,6 +201,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     @Override
     public void load() {
         super.load();
+        this.destroyed = false;
 
         final boolean osLogging = this.getConfig().getBoolean("osLogging", true);
         this.logger = new Logger("CapgoUpdater", new Logger.Options(osLogging));
@@ -835,72 +840,72 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     void installPageTransitionListener() {
-        if (this.bridge == null || this.pageTransitionListenerPosted) {
+        if (this.destroyed || this.bridge == null || this.pageTransitionListenerPosted) {
             return;
         }
         this.pageTransitionListenerPosted = true;
-        this.runOnMain(() -> {
-            if (this.bridge == null || this.pageTransitionListener != null) {
-                return;
-            }
-            this.pageTransitionListener = new WebViewListener() {
-                @Override
-                public void onPageStarted(final android.webkit.WebView webView) {
-                    if (pageTransitionEvents.pageStarted()) {
-                        mainHandler.post(() -> pageTransitionEvents.cleanupDone(CapacitorUpdaterPlugin.this::deliverHeldPluginEvent));
-                    }
-                    final Bridge currentBridge = CapacitorUpdaterPlugin.this.bridge;
-                    if (
-                        webView == null ||
-                        currentBridge == null ||
-                        currentBridge.getWebView() == null ||
-                        currentBridge.getWebView() == webView
-                    ) {
-                        final int generationToDisarm;
-                        synchronized (readyFallbackLock) {
-                            if (pendingPageStartReadyGeneration >= 0 && !pageStartDisarmScheduled) {
-                                pageStartDisarmScheduled = true;
-                                generationToDisarm = pendingPageStartReadyGeneration;
-                            } else {
-                                generationToDisarm = -1;
-                            }
+        // Post so Bridge.Builder.create() finishes setWebViewListeners() before we register.
+        this.mainHandler.post(this::ensurePageTransitionListenerInstalled);
+    }
+
+    void ensurePageTransitionListenerInstalled() {
+        if (this.destroyed || this.bridge == null || this.pageTransitionListener != null) {
+            return;
+        }
+        this.pageTransitionListener = new WebViewListener() {
+            @Override
+            public void onPageStarted(final android.webkit.WebView webView) {
+                if (pageTransitionEvents.pageStarted()) {
+                    mainHandler.post(() -> pageTransitionEvents.cleanupDone(CapacitorUpdaterPlugin.this::deliverHeldPluginEvent));
+                }
+                final Bridge currentBridge = CapacitorUpdaterPlugin.this.bridge;
+                if (
+                    webView == null || currentBridge == null || currentBridge.getWebView() == null || currentBridge.getWebView() == webView
+                ) {
+                    final int generationToDisarm;
+                    synchronized (readyFallbackLock) {
+                        if (pendingPageStartReadyGeneration >= 0 && !pageStartDisarmScheduled) {
+                            pageStartDisarmScheduled = true;
+                            generationToDisarm = pendingPageStartReadyGeneration;
+                        } else {
+                            generationToDisarm = -1;
                         }
-                        if (generationToDisarm >= 0) {
-                            final Runnable disarm = () -> {
-                                final boolean shouldDisarm;
-                                synchronized (readyFallbackLock) {
-                                    if (pendingPageStartReadyGeneration == generationToDisarm) {
-                                        pendingPageStartReadyGeneration = -1;
-                                        pageStartDisarmScheduled = false;
-                                        shouldDisarm = true;
-                                    } else {
-                                        shouldDisarm = false;
-                                    }
+                    }
+                    if (generationToDisarm >= 0) {
+                        final Runnable disarm = () -> {
+                            final boolean shouldDisarm;
+                            synchronized (readyFallbackLock) {
+                                if (pendingPageStartReadyGeneration == generationToDisarm) {
+                                    pendingPageStartReadyGeneration = -1;
+                                    pageStartDisarmScheduled = false;
+                                    shouldDisarm = true;
+                                } else {
+                                    shouldDisarm = false;
                                 }
-                                if (shouldDisarm) {
-                                    CapacitorUpdaterPlugin.this.engineCall(
-                                        "readyGuardDisarm",
-                                        CapgoCore.input("generation", generationToDisarm)
-                                    );
-                                }
-                            };
-                            final Runnable enqueueDisarm = () -> {
-                                try {
-                                    CapacitorUpdaterPlugin.this.methodLanes.submit("readyGuardDisarm", disarm, () -> {});
-                                } catch (final RuntimeException ignored) {}
-                            };
-                            if (currentBridge != null) {
-                                currentBridge.execute(enqueueDisarm);
-                            } else {
-                                enqueueDisarm.run();
                             }
+                            if (shouldDisarm) {
+                                CapacitorUpdaterPlugin.this.engineCall(
+                                    "readyGuardDisarm",
+                                    CapgoCore.input("generation", generationToDisarm)
+                                );
+                            }
+                        };
+                        final Runnable enqueueDisarm = () -> {
+                            try {
+                                CapacitorUpdaterPlugin.this.methodLanes.submit("readyGuardDisarm", disarm, () -> {});
+                            } catch (final RuntimeException ignored) {}
+                        };
+                        if (currentBridge != null) {
+                            currentBridge.execute(enqueueDisarm);
+                        } else {
+                            enqueueDisarm.run();
                         }
                     }
                 }
-            };
-            this.bridge.addWebViewListener(this.pageTransitionListener);
-            this.pageTransitionListenerInstalled = true;
-        });
+            }
+        };
+        this.bridge.addWebViewListener(this.pageTransitionListener);
+        this.pageTransitionListenerInstalled = true;
     }
 
     private long holdPluginTrafficForPageTransition(final LongConsumer onBarrierReached) {
@@ -1087,6 +1092,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 }
                 boolean fallbackPending = false;
                 try {
+                    this.ensurePageTransitionListenerInstalled();
                     final boolean guardArmed = this.installReadyGenerationScript(currentWebView, readyScript);
                     if (guardArmed) {
                         synchronized (this.readyFallbackLock) {
@@ -1165,20 +1171,33 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return "window.__CAPGO_READY_GEN=0;";
     }
 
-    private void removeReadyGenerationScriptHandler() {
-        final Object handler = this.readyGenerationScriptHandler;
-        this.readyGenerationScriptHandler = null;
+    private void removeScriptHandler(final Object handler, final String label) {
         if (handler != null) {
             try {
                 try {
-                    Class.forName("androidx.webkit.ScriptHandler").getMethod("remove").invoke(handler);
-                } catch (final ClassNotFoundException ignored) {
-                    handler.getClass().getMethod("remove").invoke(handler);
-                }
+                    final Class<?> scriptHandlerClass = Class.forName("androidx.webkit.ScriptHandler");
+                    if (scriptHandlerClass.isInstance(handler)) {
+                        scriptHandlerClass.getMethod("remove").invoke(handler);
+                        return;
+                    }
+                } catch (final ClassNotFoundException ignored) {}
+                handler.getClass().getMethod("remove").invoke(handler);
             } catch (final Exception e) {
-                logger.warn("Unable to remove previous ready generation script handler: " + e.getMessage());
+                logger.warn("Unable to remove " + label + " script handler: " + e.getMessage());
             }
         }
+    }
+
+    private void removeReadyGenerationScriptHandler() {
+        final Object handler = this.readyGenerationScriptHandler;
+        this.readyGenerationScriptHandler = null;
+        this.removeScriptHandler(handler, "previous ready generation");
+    }
+
+    private void removeWebViewStatsScriptHandler() {
+        final Object handler = this.webViewStatsScriptHandler;
+        this.webViewStatsScriptHandler = null;
+        this.removeScriptHandler(handler, "previous WebView stats");
     }
 
     boolean installReadyGenerationScript(final android.webkit.WebView webView, final String script) {
@@ -1194,12 +1213,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /** {@code WebViewCompat.addDocumentStartJavaScript} through reflection (androidx.webkit is optional). */
-    private boolean addDocumentStartScript(final android.webkit.WebView webView, final String script) throws Exception {
+    Object registerDocumentStartScript(final android.webkit.WebView webView, final String script) throws Exception {
         final Class<?> webViewFeature = Class.forName("androidx.webkit.WebViewFeature");
         final String feature = (String) webViewFeature.getField("DOCUMENT_START_SCRIPT").get(null);
         final Boolean supported = (Boolean) webViewFeature.getMethod("isFeatureSupported", String.class).invoke(null, feature);
         if (!Boolean.TRUE.equals(supported)) {
-            return false;
+            return null;
         }
         final String allowedOrigin = Uri.parse(this.bridge.getAppUrl())
             .buildUpon()
@@ -1209,11 +1228,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
             .build()
             .toString();
         final Class<?> webViewCompat = Class.forName("androidx.webkit.WebViewCompat");
-        this.removeReadyGenerationScriptHandler();
-        this.readyGenerationScriptHandler = webViewCompat
+        return webViewCompat
             .getMethod("addDocumentStartJavaScript", android.webkit.WebView.class, String.class, Set.class)
             .invoke(null, webView, script, java.util.Collections.singleton(allowedOrigin));
-        return true;
+    }
+
+    private boolean addDocumentStartScript(final android.webkit.WebView webView, final String script) throws Exception {
+        this.removeReadyGenerationScriptHandler();
+        final Object handler = this.registerDocumentStartScript(webView, script);
+        this.readyGenerationScriptHandler = handler;
+        return handler != null;
     }
 
     private void syncKeepUrlPathFlag(final boolean enabled) {
@@ -1534,14 +1558,26 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     // ---- WebView statistics ------------------------------------------------------------------------
 
-    private void installWebViewStatsReporter() {
-        if (this.bridge == null || this.bridge.getWebView() == null || this.webViewStatsListener != null) {
+    void installWebViewStatsReporter() {
+        if (this.destroyed || this.bridge == null || this.bridge.getWebView() == null || this.webViewStatsListenerPosted) {
+            return;
+        }
+        this.webViewStatsListenerPosted = true;
+        // Post so Bridge.Builder.create() finishes setWebViewListeners() before we register.
+        this.mainHandler.post(this::ensureWebViewStatsReporterInstalled);
+    }
+
+    private void ensureWebViewStatsReporterInstalled() {
+        if (this.destroyed || this.bridge == null || this.bridge.getWebView() == null || this.webViewStatsListener != null) {
             return;
         }
         final android.webkit.WebView webView = this.bridge.getWebView();
         final String script = buildWebViewStatsReporterScript();
         try {
-            this.addDocumentStartScript(webView, script);
+            if (this.bridge.getAppUrl() != null) {
+                this.removeWebViewStatsScriptHandler();
+                this.webViewStatsScriptHandler = this.registerDocumentStartScript(webView, script);
+            }
         } catch (final Exception e) {
             logger.debug("Unable to install document-start WebView stats reporter: " + e.getMessage());
         }
@@ -1562,25 +1598,24 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.bridge.addWebViewListener(this.webViewStatsListener);
         // Keep RenderProcessGoneDetail off the Plugin class method table and off this
         // listener so Android < 8 (API 26) does not crash during plugin reflection.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && this.webViewRenderProcessGoneListener == null) {
             this.installWebViewRenderProcessGoneReporter();
         }
         this.evaluateWebViewStatsReporterScript(webView, script);
     }
 
     private void installWebViewRenderProcessGoneReporter() {
-        this.bridge.addWebViewListener(
-            new WebViewListener() {
-                @Override
-                public boolean onRenderProcessGone(final android.webkit.WebView view, final RenderProcessGoneDetail detail) {
-                    CapacitorUpdaterPlugin.this.engineCall(
-                        "reportRenderProcessGone",
-                        CapgoCore.input("metadata", buildWebViewRenderProcessGoneMetadata(detail))
-                    );
-                    return false;
-                }
+        this.webViewRenderProcessGoneListener = new WebViewListener() {
+            @Override
+            public boolean onRenderProcessGone(final android.webkit.WebView view, final RenderProcessGoneDetail detail) {
+                CapacitorUpdaterPlugin.this.engineCall(
+                    "reportRenderProcessGone",
+                    CapgoCore.input("metadata", buildWebViewRenderProcessGoneMetadata(detail))
+                );
+                return false;
             }
-        );
+        };
+        this.bridge.addWebViewListener(this.webViewRenderProcessGoneListener);
     }
 
     private void evaluateWebViewStatsReporterScript(final android.webkit.WebView webView, final String script) {
@@ -1779,6 +1814,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        this.destroyed = true;
         if (installStateUpdatedListener != null && appUpdateManager != null) {
             try {
                 appUpdateManager.unregisterListener(installStateUpdatedListener);
@@ -1814,17 +1850,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 bridge.removeWebViewListener(webViewStatsListener);
                 webViewStatsListener = null;
             }
+            if (webViewRenderProcessGoneListener != null && bridge != null) {
+                bridge.removeWebViewListener(webViewRenderProcessGoneListener);
+                webViewRenderProcessGoneListener = null;
+            }
             if (pageTransitionListener != null && bridge != null) {
                 bridge.removeWebViewListener(pageTransitionListener);
                 pageTransitionListener = null;
-                pageTransitionListenerInstalled = false;
-                pageTransitionListenerPosted = false;
             }
+            pageTransitionListenerInstalled = false;
+            pageTransitionListenerPosted = false;
+            webViewStatsListenerPosted = false;
             synchronized (readyFallbackLock) {
                 pendingPageStartReadyGeneration = -1;
                 pageStartDisarmScheduled = false;
             }
             this.removeReadyGenerationScriptHandler();
+            this.removeWebViewStatsScriptHandler();
         } catch (final Exception e) {
             logger.error("Failed to run handleOnDestroy: " + e.getMessage());
         }

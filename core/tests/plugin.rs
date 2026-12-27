@@ -5639,3 +5639,728 @@ fn empty_manifest_array_in_update_cycle_downloads_zip_or_fails_invalid_url() {
     );
     assert_eq!(p2.current()["id"], "builtin");
 }
+
+#[test]
+fn native_build_upgrade_after_reset_preview_preserves_set_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
+    host.reply_to_hook("applyBundle", json!({ "ok": true }));
+    host.reply_to_hook("previewNotice", json!({ "shown": true }));
+    let backend = Backend::start();
+
+    let make_engine = |version_build: &str, version_code: &str| {
+        Arc::new(
+            AbiEngine::new(
+                host.clone(),
+                &json!({
+                    "platform": "ios",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "9.1.9",
+                    "versionBuild": version_build,
+                    "versionCode": version_code,
+                    "versionOs": "16",
+                    "deviceId": "device-preview-channel",
+                    "builtinServerPath": "",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                    "httpsOnly": false,
+                }),
+            )
+            .unwrap(),
+        )
+    };
+    let load_engine = |engine: &AbiEngine, version_name: &str, version_code: &str| {
+        engine
+            .call(
+                "pluginLoad",
+                &json!({
+                    "config": {
+                        "allowPreview": true,
+                        "autoUpdate": false,
+                        "httpsOnly": false,
+                        "updateUrl": format!("{}/updates", backend.server.url),
+                        "statsUrl": format!("{}/stats", backend.server.url),
+                        "channelUrl": format!("{}/channel_self", backend.server.url),
+                    },
+                    "native": {
+                        "versionName": version_name,
+                        "versionCode": version_code,
+                        "noBackupDir": root.join("nobackup").to_string_lossy(),
+                        "pendingBundleMinAppReadyTimeoutMs": 0,
+                    },
+                }),
+            )
+            .unwrap();
+        engine.wait_for_cleanup_for_tests();
+    };
+    let call_method = |engine: &AbiEngine, name: &str, args: Value| -> Value {
+        let res = engine
+            .call("pluginMethod", &json!({ "name": name, "args": args }))
+            .unwrap();
+        assert!(res.get("resolve").is_some(), "{name} rejected: {res}");
+        res["resolve"].clone()
+    };
+
+    let engine1 = make_engine("1.0.0", "10");
+    load_engine(&engine1, "1.0.0", "10");
+    call_method(&engine1, "notifyAppReady", json!({}));
+
+    let preview_dir = root.join("versions").join("preview001");
+    std::fs::create_dir_all(&preview_dir).unwrap();
+    std::fs::write(preview_dir.join("index.html"), "<html>preview</html>").unwrap();
+    engine1
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "preview001",
+                "bundle": {
+                    "id": "preview001",
+                    "version": "1.0.1-pr42",
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "pending",
+                },
+            }),
+        )
+        .unwrap();
+
+    call_method(
+        &engine1,
+        "startPreviewSession",
+        json!({ "name": "PR 42", "source": "github" }),
+    );
+    call_method(&engine1, "set", json!({ "id": "preview001" }));
+    assert_eq!(
+        call_method(&engine1, "listPreviews", json!({}))["previews"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    call_method(&engine1, "resetPreview", json!({}));
+    assert_eq!(
+        call_method(&engine1, "listPreviews", json!({}))["previews"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "saved preview must remain after resetPreview so native upgrade cleanup executes"
+    );
+    call_method(&engine1, "setChannel", json!({ "channel": "beta" }));
+    assert_eq!(
+        host.kv_get("CapacitorUpdater.defaultChannel", None).as_deref(),
+        Some("beta")
+    );
+
+    let engine2 = make_engine("1.0.1", "11");
+    load_engine(&engine2, "1.0.1", "11");
+    assert!(
+        call_method(&engine2, "listPreviews", json!({}))["previews"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "native build upgrade must clear saved previews"
+    );
+    assert_eq!(
+        host.kv_get("CapacitorUpdater.defaultChannel", None).as_deref(),
+        Some("beta"),
+        "native build upgrade after resetPreview must not clear setChannel()"
+    );
+    let _ = call_method(&engine2, "getLatest", json!({}));
+    let updates_req = backend
+        .server
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|req| req.url.starts_with("/updates"))
+        .expect("expected /updates request");
+    assert_eq!(updates_req.json()["defaultChannel"], "beta");
+}
+
+#[test]
+fn synchronous_reentry_in_set_next_listener_does_not_deadlock() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, LogLevel, MemoryHost,
+    };
+
+    struct ReentrySetNextHost {
+        inner: Arc<MemoryHost>,
+        engine: Mutex<Option<std::sync::Weak<AbiEngine>>>,
+        reentered: std::sync::atomic::AtomicBool,
+    }
+
+    impl Host for ReentrySetNextHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_contains(&self, key: &str) -> bool {
+            self.inner.kv_contains(key)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+            if event == "setNext"
+                && payload["bundle"]["id"] == "reent00001"
+                && !self.reentered.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(engine) = self.engine.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
+                    let res = engine
+                        .call(
+                            "pluginMethod",
+                            &json!({ "name": "next", "args": { "id": "reent00002" } }),
+                        )
+                        .unwrap();
+                    assert!(res.get("resolve").is_some(), "re-entrant next() rejected: {res}");
+                }
+            }
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let host = Arc::new(ReentrySetNextHost {
+        inner: Arc::new(MemoryHost::default()),
+        engine: Mutex::new(None),
+        reentered: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Arc::new(
+        AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "9.1.9",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "16",
+                "deviceId": "device-reentry-next",
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap(),
+    );
+    *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
+
+    for (id, version) in [("reent00001", "2.0.0"), ("reent00002", "3.0.0")] {
+        let bdir = root.join("versions").join(id);
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join("index.html"), format!("<html>{version}</html>")).unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": id,
+                    "bundle": {
+                        "id": id,
+                        "version": version,
+                        "downloaded": "2024-01-01T00:00:00.000Z",
+                        "checksum": "abc",
+                        "status": "pending",
+                    },
+                }),
+            )
+            .unwrap();
+    }
+    let res = engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "next", "args": { "id": "reent00001" } }),
+        )
+        .unwrap();
+    assert!(res.get("resolve").is_some(), "outer next() rejected: {res}");
+    assert!(host.reentered.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(engine.call("bundleNext", &json!({})).unwrap()["id"], "reent00002");
+}
+
+#[test]
+fn synchronous_reentry_during_install_next_does_not_deadlock_or_strand_bundle() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, LogLevel, MemoryHost,
+    };
+
+    struct ReentryInstallHost {
+        inner: Arc<MemoryHost>,
+        engine: Mutex<Option<std::sync::Weak<AbiEngine>>>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl Host for ReentryInstallHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_contains(&self, key: &str) -> bool {
+            self.inner.kv_contains(key)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle"
+                && !payload["path"].as_str().unwrap_or_default().ends_with("inst000002")
+                && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(engine) = self.engine.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
+                    let next_res = engine
+                        .call(
+                            "pluginMethod",
+                            &json!({ "name": "next", "args": { "id": "inst000002" } }),
+                        )
+                        .unwrap();
+                    assert!(
+                        next_res.get("resolve").is_some(),
+                        "re-entrant next() failed: {next_res}"
+                    );
+                    engine.call("appBackground", &json!({})).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while self
+                        .inner
+                        .hooks_named("backgroundTask")
+                        .iter()
+                        .filter(|h| h["name"] == "CapgoInstallNext" && h["action"] == "end")
+                        .count()
+                        < 2
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "re-entrant appBackground deadlocked during install_next"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    let bundle_a = web_bundle("install-reentry-a");
+    let checksum_a = sha256(&bundle_a);
+    let (dl_started_tx, dl_started_rx) = std::sync::mpsc::channel();
+    let (dl_release_tx, dl_release_rx) = std::sync::mpsc::channel();
+    let dl_started_tx = Arc::new(Mutex::new(Some(dl_started_tx)));
+    let dl_release_rx = Arc::new(Mutex::new(Some(dl_release_rx)));
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": format!("{}/a.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_a,
+            }),
+        ),
+        "/a.zip" => {
+            if let Some(tx) = dl_started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = dl_release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            (200, vec![], bundle_a.clone())
+        }
+        _ => (200, vec![], b"{}".to_vec()),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let inner = Arc::new(MemoryHost::default());
+    inner.reply_to_hook("applyBundle", json!({ "ok": true }));
+    inner.reply_to_hook("previewNotice", json!({ "shown": true }));
+    let host = Arc::new(ReentryInstallHost {
+        inner: inner.clone(),
+        engine: Mutex::new(None),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Arc::new(
+        AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "9.1.9",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "16",
+                "deviceId": "device-install-reentry",
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap(),
+    );
+    *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
+
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": "atBackground",
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", server.url),
+                    "statsUrl": format!("{}/stats", server.url),
+                    "appReadyTimeout": 5000,
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": root.join("nobackup").to_string_lossy(),
+                    "pendingBundleMinAppReadyTimeoutMs": 0,
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    engine
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+
+    engine.call("appForeground", &json!({})).unwrap();
+    dl_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    engine.call("appBackground", &json!({})).unwrap();
+    let bg_deadline = Instant::now() + Duration::from_secs(5);
+    while inner
+        .hooks_named("backgroundTask")
+        .iter()
+        .filter(|h| h["name"] == "CapgoInstallNext" && h["action"] == "end")
+        .count()
+        < 1
+    {
+        assert!(Instant::now() < bg_deadline, "initial background work did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let b_dir = root.join("versions").join("inst000002");
+    std::fs::create_dir_all(&b_dir).unwrap();
+    std::fs::write(b_dir.join("index.html"), "<html>v3</html>").unwrap();
+    engine
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "inst000002",
+                "bundle": {
+                    "id": "inst000002",
+                    "version": "3.0.0",
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "pending",
+                },
+            }),
+        )
+        .unwrap();
+
+    host.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = dl_release_tx.send(());
+
+    let done_deadline = Instant::now() + Duration::from_secs(5);
+    while inner.events_named("set").len() < 2 {
+        assert!(
+            Instant::now() < done_deadline,
+            "second bundle was stranded after re-entrant install: events={:?}",
+            inner.events_named("set")
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(engine.call("bundleCurrent", &json!({})).unwrap()["id"], "inst000002");
+    assert!(engine.call("bundleNext", &json!({})).unwrap().is_null());
+}
+
+#[test]
+fn clear_next_if_matches_preserves_peer_queued_next_on_shared_storage_root() {
+    use capgo_updater_core::host::{
+        HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, LogLevel, MemoryHost,
+    };
+
+    struct RaceClearNextHost {
+        inner: Arc<MemoryHost>,
+        slow_next_id: Mutex<Option<String>>,
+    }
+
+    impl Host for RaceClearNextHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            let value = self.inner.kv_get(key, default);
+            if key == "nextVersion" {
+                let slow = self.slow_next_id.lock().unwrap().clone();
+                if slow.is_some() && value.as_deref() == slow.as_deref() {
+                    // Bounded sleep only: never wait on the peer engine while holding storage_lock.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            value
+        }
+        fn kv_contains(&self, key: &str) -> bool {
+            self.inner.kv_contains(key)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    let peer_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
+    let peer_tx_server = peer_tx.clone();
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_server = url_holder.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => {
+            if let Some(tx) = peer_tx_server.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            FakeServer::json(
+                200,
+                json!({
+                    "version": "2.0.0",
+                    "url": format!("{}/fail.zip", url_holder_server.lock().unwrap()),
+                    "checksum": "abc",
+                }),
+            )
+        }
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let host = Arc::new(RaceClearNextHost {
+        inner: Arc::new(MemoryHost::default()),
+        slow_next_id: Mutex::new(None),
+    });
+    let make_engine = || {
+        Arc::new(
+            AbiEngine::new(
+                host.clone(),
+                &json!({
+                    "platform": "ios",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "9.1.9",
+                    "versionBuild": "1.0.0",
+                    "versionCode": "10",
+                    "versionOs": "16",
+                    "deviceId": "device-clear-next-race",
+                    "builtinServerPath": "",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                    "httpsOnly": false,
+                }),
+            )
+            .unwrap(),
+        )
+    };
+
+    let engine1 = make_engine();
+    let engine2 = make_engine();
+    let peer_dir = root.join("versions").join("peer000002");
+    std::fs::create_dir_all(&peer_dir).unwrap();
+    std::fs::write(peer_dir.join("index.html"), "<html>peer</html>").unwrap();
+    engine2
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "peer000002",
+                "bundle": {
+                    "id": "peer000002",
+                    "version": "3.0.0",
+                    "downloaded": "2024-01-01T00:00:00.000Z",
+                    "checksum": "abc",
+                    "status": "pending",
+                },
+            }),
+        )
+        .unwrap();
+
+    for iter in 0..5 {
+        let stale_id = format!("stale0000{iter}");
+        let stale_dir = root.join("versions").join(&stale_id);
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        engine1
+            .call(
+                "bundleSave",
+                &json!({
+                    "id": stale_id,
+                    "bundle": {
+                        "id": stale_id,
+                        "version": "2.0.0",
+                        "downloaded": "2024-01-01T00:00:00.000Z",
+                        "checksum": "abc",
+                        "status": "error",
+                    },
+                }),
+            )
+            .unwrap();
+        host.kv_set("nextVersion", Some(&stale_id));
+        *host.slow_next_id.lock().unwrap() = Some(stale_id.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        *peer_tx.lock().unwrap() = Some(tx);
+
+        let peer = engine2.clone();
+        let writer = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            peer.call("bundleSetNext", &json!({ "id": "peer000002" }))
+        });
+        let _ = engine1.call(
+            "headlessUpdateCheck",
+            &json!({
+                "config": {
+                    "autoUpdate": "atBackground",
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", server.url),
+                    "statsUrl": format!("{}/stats", server.url),
+                },
+                "native": { "versionName": "1.0.0", "versionCode": "10" },
+                "applyCurrent": true,
+            }),
+        );
+        let set_res = writer.join().unwrap().unwrap();
+        assert_eq!(set_res["set"], true, "iter={iter}: {set_res}");
+        assert_eq!(
+            engine1.call("bundleNext", &json!({})).unwrap()["id"],
+            "peer000002",
+            "iter={iter}: stale clear_next_bundle_if_matches erased peer's queued next bundle"
+        );
+        *host.slow_next_id.lock().unwrap() = None;
+    }
+}

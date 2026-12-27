@@ -228,17 +228,19 @@ impl Engine {
                     return Err(Rejection::new("Next called without id"));
                 };
                 self.host.info(format!("Setting next active id {id}"));
-                let ok = {
+                let outcome = {
                     let _guard = self.plugin.next_bundle_lock.lock().unwrap_or_else(|p| p.into_inner());
-                    let ok = self.set_next_bundle(Some(id));
-                    if ok {
+                    let storage_lock = self.storage_lock();
+                    let _storage_guard = storage_lock.lock().unwrap_or_else(|p| p.into_inner());
+                    let outcome = self.set_next_bundle_locked(id);
+                    if !matches!(outcome, crate::engine::store::SetNextLocked::Rejected) {
                         self.plugin
                             .next_bundle_generation
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
-                    ok
+                    outcome
                 };
-                if !ok {
+                if !self.finish_set_next_bundle(outcome) {
                     return Err(Rejection::new(format!(
                         "Set next id failed. Bundle {id} does not exist."
                     )));

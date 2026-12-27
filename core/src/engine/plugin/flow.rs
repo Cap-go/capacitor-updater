@@ -61,6 +61,12 @@ enum QueueNextOutcome {
     Failed,
 }
 
+enum InstallAttempt {
+    Installed,
+    NoWork,
+    Failed { id: String, next_gen: u64 },
+}
+
 impl Engine {
     // ---- load --------------------------------------------------------------------------------
 
@@ -460,28 +466,117 @@ impl Engine {
         if !self.should_install_queued_bundle_on_foreground() {
             return;
         }
-        let _install_guard = self.plugin.install_lock.lock_or_recover();
-        let _ = self.install_next_locked(false);
+        let _ = self.run_serialized_install(false);
     }
 
     /// Installs the bundle queued with `next` / `setNext` (at background or after completion while backgrounded).
     pub(crate) fn install_next(&self) {
-        let _install_guard = self.plugin.install_lock.lock_or_recover();
-        let _ = self.install_next_locked(true);
+        let _ = self.run_serialized_install(true);
     }
 
-    fn install_next_locked(&self, require_background: bool) -> bool {
+    fn run_serialized_install(&self, require_background: bool) -> bool {
+        const MAX_INSTALL_DRAIN_ITERATIONS: usize = 4;
+
+        struct InstallClaimGuard<'a> {
+            engine: &'a Engine,
+            released: bool,
+        }
+
+        impl Drop for InstallClaimGuard<'_> {
+            fn drop(&mut self) {
+                if !self.released {
+                    let mut reservation = self.engine.plugin.install_state.lock_or_recover();
+                    reservation.active = false;
+                    reservation.retry_background = false;
+                    reservation.retry_foreground = false;
+                }
+            }
+        }
+
+        {
+            let mut reservation = self.plugin.install_state.lock_or_recover();
+            if reservation.active {
+                if require_background {
+                    reservation.retry_background = true;
+                } else {
+                    reservation.retry_foreground = true;
+                }
+                return false;
+            }
+            reservation.active = true;
+            reservation.retry_background = false;
+            reservation.retry_foreground = false;
+        }
+        let mut claim = InstallClaimGuard {
+            engine: self,
+            released: false,
+        };
+        let mut any_installed = false;
+        let mut current_require_bg = require_background;
+        let mut iterations = 0usize;
+
+        loop {
+            iterations += 1;
+            let attempt = self.install_next_once(current_require_bg);
+            if matches!(attempt, InstallAttempt::Installed) {
+                any_installed = true;
+            }
+            let next_require_bg = loop {
+                let (retry_bg, retry_fg) = {
+                    let mut reservation = self.plugin.install_state.lock_or_recover();
+                    if (!reservation.retry_background && !reservation.retry_foreground)
+                        || iterations >= MAX_INSTALL_DRAIN_ITERATIONS
+                    {
+                        reservation.active = false;
+                        reservation.retry_background = false;
+                        reservation.retry_foreground = false;
+                        claim.released = true;
+                        break None;
+                    }
+                    let taken = (reservation.retry_background, reservation.retry_foreground);
+                    reservation.retry_background = false;
+                    reservation.retry_foreground = false;
+                    taken
+                };
+                if let InstallAttempt::Failed { ref id, next_gen } = attempt {
+                    let same_gen = self
+                        .plugin
+                        .next_bundle_generation
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == next_gen;
+                    let same_id = self.next_bundle().is_some_and(|bundle| bundle.id() == id.as_str());
+                    if same_gen && same_id {
+                        iterations += 1;
+                        continue;
+                    }
+                }
+                if retry_fg && self.should_install_queued_bundle_on_foreground() {
+                    break Some(false);
+                }
+                if retry_bg {
+                    break Some(true);
+                }
+                iterations += 1;
+            };
+            match next_require_bg {
+                Some(next_bg) => current_require_bg = next_bg,
+                None => return any_installed,
+            }
+        }
+    }
+
+    fn install_next_once(&self, require_background: bool) -> InstallAttempt {
         if require_background && !self.plugin_state().in_background {
             self.host
                 .info("App returned to foreground, skipping background install");
-            return false;
+            return InstallAttempt::NoWork;
         }
         if self.block_for_preview() {
-            return false;
+            return InstallAttempt::NoWork;
         }
         if self.has_delay_conditions() {
             self.host.info("Update delayed until delay conditions met");
-            return false;
+            return InstallAttempt::NoWork;
         }
         let (current, next, previous_state, reload_queue_gen, _before_active_gen) = {
             let _guard = self.plugin.next_bundle_lock.lock_or_recover();
@@ -499,16 +594,16 @@ impl Engine {
             )
         };
         let Some(next) = next else {
-            return false;
+            return InstallAttempt::NoWork;
         };
         if next.is_error() || next.id() == current.id() {
-            return false;
+            return InstallAttempt::NoWork;
         }
         self.host.debug(format!("Next bundle is: {}", next.version_name()));
         if require_background && !self.plugin_state().in_background {
             self.host
                 .info("App returned to foreground, skipping background install");
-            return false;
+            return InstallAttempt::NoWork;
         }
         let _step = (!next.is_builtin()).then(|| {
             self.begin_native_step(
@@ -554,13 +649,16 @@ impl Engine {
             }
             self.host
                 .error(format!("Update to bundle: {} Failed!", next.version_name()));
-            return false;
+            return InstallAttempt::Failed {
+                id: next.id().to_string(),
+                next_gen: reload_queue_gen,
+            };
         };
         if self.reload_app() {
             if self.active_bundle_generation.load(std::sync::atomic::Ordering::SeqCst) != staged_active_gen {
                 self.host
                     .info("Background install reload superseded by a newer bundle activation");
-                return false;
+                return InstallAttempt::NoWork;
             }
             if next.is_builtin() {
                 self.finalize_reset_transition(&previous_name, false);
@@ -570,7 +668,7 @@ impl Engine {
             self.host.info(format!("Updated to bundle: {}", next.version_name()));
             self.emit_set_event(&next);
             self.clear_next_if_unchanged(reload_queue_gen, next.id(), previous_state.next_bundle_id.as_deref());
-            true
+            InstallAttempt::Installed
         } else {
             let restored = self.restore_if_still_owner(
                 &previous_state,
@@ -588,17 +686,19 @@ impl Engine {
             }
             self.host
                 .error(format!("Update to bundle: {} Failed!", next.version_name()));
-            false
+            InstallAttempt::Failed {
+                id: next.id().to_string(),
+                next_gen: reload_queue_gen,
+            }
         }
     }
 
     fn install_if_already_backgrounded(&self) -> bool {
-        let _install_guard = self.plugin.install_lock.lock_or_recover();
         let in_background = self.plugin_state().in_background;
         if !in_background || self.has_delay_conditions() || self.is_preview_state_active() {
             return false;
         }
-        self.install_next_locked(true)
+        self.run_serialized_install(true)
     }
 
     // ---- direct update decisions -------------------------------------------------------------
@@ -1276,9 +1376,7 @@ impl Engine {
                                     "Latest bundle already exists in incomplete state ({}) and will be deleted, download will overwrite it.",
                                     bundle.status().as_str()
                                 ));
-                                if self.next_bundle().is_some_and(|next| next.id() == bundle.id()) {
-                                    self.set_next_bundle(None);
-                                }
+                                self.clear_next_bundle_if_matches(bundle.id());
                                 self.delete_bundle(bundle.id(), true, true);
                             }
                             let request = DownloadRequest {
@@ -1609,46 +1707,71 @@ impl Engine {
     }
 
     fn queue_next_preserving_app(&self, bundle: &BundleInfo, expected_gen: u64) -> QueueNextOutcome {
-        let _guard = self.plugin.next_bundle_lock.lock_or_recover();
-        if self.current_bundle().id() == bundle.id() {
-            return QueueNextOutcome::AlreadyActive;
+        enum LockedQueueResult {
+            AlreadyActive,
+            Failed,
+            Preserved(String),
+            Set(crate::engine::store::SetNextLocked),
         }
-        if !bundle.is_builtin() && self.get_bundle_info(Some(bundle.id())).is_error() {
-            return QueueNextOutcome::Failed;
-        }
-        if self
-            .plugin
-            .next_bundle_generation
-            .load(std::sync::atomic::Ordering::SeqCst)
-            != expected_gen
-        {
-            if let Some(existing) = self.next_bundle().filter(|b| b.id() != bundle.id()) {
-                let config = self.config();
-                let above_floor = !config.builtin_minimum
-                    || policy::compare_core_version_strings(existing.version_name(), &config.version_build)
-                        != Some(std::cmp::Ordering::Less);
-                let installable = existing.is_builtin()
-                    || (!existing.is_error()
-                        && !existing.is_deleted()
-                        && !existing.is_deleting()
-                        && self.bundle_exists(existing.id())
-                        && above_floor);
-                if installable {
-                    self.host.info(format!(
-                        "Preserving app-selected next bundle {} over auto-update bundle {}",
-                        existing.id(),
-                        bundle.id()
-                    ));
-                    return QueueNextOutcome::PreservedAppQueue;
+        let result = {
+            let _guard = self.plugin.next_bundle_lock.lock_or_recover();
+            let storage_lock = self.storage_lock();
+            let _storage_guard = storage_lock.lock_or_recover();
+            if self.current_bundle().id() == bundle.id() {
+                LockedQueueResult::AlreadyActive
+            } else if !bundle.is_builtin() && self.get_bundle_info(Some(bundle.id())).is_error() {
+                LockedQueueResult::Failed
+            } else {
+                let preserved = if self
+                    .plugin
+                    .next_bundle_generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    != expected_gen
+                {
+                    self.next_bundle()
+                        .filter(|b| b.id() != bundle.id())
+                        .and_then(|existing| {
+                            let config = self.config();
+                            let above_floor = !config.builtin_minimum
+                                || policy::compare_core_version_strings(existing.version_name(), &config.version_build)
+                                    != Some(std::cmp::Ordering::Less);
+                            let installable = existing.is_builtin()
+                                || (!existing.is_error()
+                                    && !existing.is_deleted()
+                                    && !existing.is_deleting()
+                                    && self.bundle_exists(existing.id())
+                                    && above_floor);
+                            installable.then(|| existing.id().to_string())
+                        })
+                } else {
+                    None
+                };
+                match preserved {
+                    Some(existing_id) => LockedQueueResult::Preserved(existing_id),
+                    None => LockedQueueResult::Set(self.set_next_bundle_locked(bundle.id())),
+                }
+            }
+        };
+        match result {
+            LockedQueueResult::AlreadyActive => QueueNextOutcome::AlreadyActive,
+            LockedQueueResult::Failed => QueueNextOutcome::Failed,
+            LockedQueueResult::Preserved(existing_id) => {
+                self.host.info(format!(
+                    "Preserving app-selected next bundle {existing_id} over auto-update bundle {}",
+                    bundle.id()
+                ));
+                QueueNextOutcome::PreservedAppQueue
+            }
+            LockedQueueResult::Set(outcome) => {
+                if self.finish_set_next_bundle(outcome) {
+                    QueueNextOutcome::Queued
+                } else {
+                    self.host
+                        .error(format!("Failed to queue downloaded bundle as next: {}", bundle.id()));
+                    QueueNextOutcome::Failed
                 }
             }
         }
-        if self.set_next_bundle(Some(bundle.id())) {
-            return QueueNextOutcome::Queued;
-        }
-        self.host
-            .error(format!("Failed to queue downloaded bundle as next: {}", bundle.id()));
-        QueueNextOutcome::Failed
     }
 
     // ---- triggers ----------------------------------------------------------------------------
@@ -1918,9 +2041,7 @@ impl Engine {
             if existing.is_some() {
                 self.increment_incomplete_download_retry_count(&latest_version);
                 if let Some(bundle) = &existing {
-                    if self.next_bundle().is_some_and(|next| next.id() == bundle.id()) {
-                        self.set_next_bundle(None);
-                    }
+                    self.clear_next_bundle_if_matches(bundle.id());
                     self.delete_bundle(bundle.id(), true, true);
                 }
             }
