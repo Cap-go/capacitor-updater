@@ -67,9 +67,10 @@ impl Engine {
                             return Ok(json!({ "duplicate": true }));
                         }
                         state.foreground_handled = true;
+                        state.in_background = false;
                     }
                     self.invalidate_app_ready_check();
-                    self.plugin_state().in_background = false;
+                    self.mark_session_foreground(true);
                     self.spawn_plugin_task(|engine| engine.app_moved_to_foreground());
                     json!({})
                 }

@@ -3153,3 +3153,371 @@ fn detach_unblocks_waiting_in_process_download_and_skips_install() {
     assert!(shared_host.events_named("appReady").is_empty());
     assert_eq!(foreground.call("bundleCurrent", &json!({})).unwrap()["id"], "builtin");
 }
+
+#[test]
+fn background_before_queued_foreground_task_keeps_background_state_and_installs_next() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PauseFirstBackgroundEndHost {
+        inner: MemoryHost,
+        end_count: AtomicUsize,
+        pause_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        second_end_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl Host for PauseFirstBackgroundEndHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" {
+                return Some(json!({ "ok": true }));
+            }
+            if name == "backgroundTask" && payload["name"] == "CapgoInstallNext" && payload["action"] == "end" {
+                let count = self.end_count.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 1 {
+                    if let Some(tx) = self.pause_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                } else if count == 2 {
+                    if let Some(tx) = self.second_end_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (pause_tx, pause_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (second_end_tx, second_end_rx) = std::sync::mpsc::channel();
+    let host = Arc::new(PauseFirstBackgroundEndHost {
+        inner: MemoryHost::default(),
+        end_count: AtomicUsize::new(0),
+        pause_tx: Mutex::new(Some(pause_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        second_end_tx: Mutex::new(Some(second_end_tx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-fg-bg-race",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "appReadyTimeout": 1000,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": true,
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    engine
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+
+    // Park the lifecycle thread at the end of background_work #1 (with no next bundle).
+    engine.call("appBackground", &json!({})).unwrap();
+    pause_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let bdir = dir.path().join("versions").join("queued0001");
+    std::fs::create_dir_all(&bdir).unwrap();
+    std::fs::write(bdir.join("index.html"), b"<html>queued</html>").unwrap();
+    engine
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "queued0001",
+                "bundle": {
+                    "id": "queued0001",
+                    "version": "1.5.0",
+                    "downloaded": "2026-01-01T00:00:00.000Z",
+                    "checksum": "",
+                    "status": "pending",
+                }
+            }),
+        )
+        .unwrap();
+    engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "next", "args": { "id": "queued0001" } }),
+        )
+        .unwrap();
+
+    // Queue app_moved_to_foreground behind paused task #1, then immediately return to background.
+    engine.call("appForeground", &json!({})).unwrap();
+    engine.call("appBackground", &json!({})).unwrap();
+    let _ = release_tx.send(());
+    second_end_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert_eq!(
+        host.inner
+            .kv_get("CapacitorUpdater.appSessionForeground", None)
+            .as_deref(),
+        Some("false")
+    );
+    assert_eq!(engine.call("bundleCurrent", &json!({})).unwrap()["id"], "queued0001");
+    assert!(engine.call("bundleNext", &json!({})).unwrap().is_null());
+
+    let logs = host.inner.logs.lock().unwrap();
+    let fg_idx = logs
+        .iter()
+        .position(|(_, msg)| msg.contains("Auto update is disabled"))
+        .expect("delayed app_moved_to_foreground log missing");
+    let bg2_idx = logs
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, msg))| msg.contains("Checking for pending update"))
+        .nth(1)
+        .map(|(idx, _)| idx)
+        .expect("second background_work log missing");
+    assert!(
+        fg_idx < bg2_idx,
+        "expected foreground task ({fg_idx}) before bg2 ({bg2_idx})"
+    );
+    assert!(
+        !logs[fg_idx..bg2_idx].iter().any(|(_, msg)| msg.contains("Wait for ")),
+        "delayed app_moved_to_foreground must not arm check_app_ready while backgrounded: {:?}",
+        &logs[fg_idx..bg2_idx]
+    );
+}
+
+#[test]
+fn failed_direct_update_reload_does_not_overwrite_concurrent_set_bundle() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+
+    struct ConcurrentSetHost {
+        inner: MemoryHost,
+        apply_paths: Mutex<Vec<String>>,
+        direct_apply_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        chosen_apply_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl Host for ConcurrentSetHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "cleartextPermitted" {
+                return Some(json!({ "permitted": true }));
+            }
+            if name == "applyBundle" {
+                let path = payload["path"].as_str().unwrap_or_default().to_string();
+                let is_chosen = path.ends_with("chosen0002");
+                self.apply_paths.lock().unwrap().push(path);
+                if is_chosen {
+                    if let Some(tx) = self.chosen_apply_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                } else if let Some(tx) = self.direct_apply_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                return Some(json!({ "ok": true, "guard": false }));
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let bundle = web_bundle("direct-superseded");
+    let checksum = sha256(&bundle);
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let served = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.0.0",
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => (200, vec![], served.clone()),
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (direct_apply_tx, direct_apply_rx) = std::sync::mpsc::channel();
+    let (chosen_apply_tx, chosen_apply_rx) = std::sync::mpsc::channel();
+    let host = Arc::new(ConcurrentSetHost {
+        inner: MemoryHost::default(),
+        apply_paths: Mutex::new(Vec::new()),
+        direct_apply_tx: Mutex::new(Some(direct_apply_tx)),
+        chosen_apply_tx: Mutex::new(Some(chosen_apply_tx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "android",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "14",
+            "deviceId": "device-active-gen",
+            "builtinServerPath": "public",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": "always",
+                    "appReadyTimeout": 1500,
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", server.url),
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "reloadWaitsForAppReady": true,
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+    let bdir = dir.path().join("versions").join("chosen0002");
+    std::fs::create_dir_all(&bdir).unwrap();
+    std::fs::write(bdir.join("index.html"), b"<html>chosen</html>").unwrap();
+    engine
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "chosen0002",
+                "bundle": {
+                    "id": "chosen0002",
+                    "version": "1.6.0",
+                    "downloaded": "2026-01-01T00:00:00.000Z",
+                    "checksum": "",
+                    "status": "pending",
+                }
+            }),
+        )
+        .unwrap();
+    engine
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+    engine.call("appForeground", &json!({})).unwrap();
+
+    // Wait for the direct update to enter reload_app() and start waiting for notifyAppReady.
+    direct_apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.inner.events_named("appReloaded").is_empty() {
+        assert!(Instant::now() < deadline, "direct update did not emit appReloaded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Wait briefly so set()'s readiness timer outlives direct update's wait_for_app_ready timeout
+    // (and cancels direct update's check_revert timer), while still running during the wait.
+    std::thread::sleep(Duration::from_millis(500));
+    let set_engine = engine.clone();
+    let set_handle = std::thread::spawn(move || {
+        set_engine.call(
+            "pluginMethod",
+            &json!({ "name": "set", "args": { "id": "chosen0002" } }),
+        )
+    });
+    chosen_apply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let reload_deadline = Instant::now() + Duration::from_secs(5);
+    while host.inner.events_named("appReloaded").len() < 2 {
+        assert!(Instant::now() < reload_deadline, "set() did not emit appReloaded");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Let direct update's wait_for_app_ready time out and confirm it skips restore.
+    let timeout_deadline = Instant::now() + Duration::from_secs(5);
+    while !host.inner.hooks.lock().unwrap().iter().any(|(name, payload)| {
+        name == "backgroundTask" && payload["name"] == "Finish Download Tasks" && payload["action"] == "end"
+    }) {
+        assert!(Instant::now() < timeout_deadline, "direct update did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        host.inner
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, msg)| msg.contains("skipping restore because a newer bundle activation superseded it")),
+        "expected superseded restore log: {:?}",
+        host.inner.logs.lock().unwrap()
+    );
+
+    // Confirm chosen0002 before its own timer fires and verify no 3rd applyBundle call occurred.
+    engine
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+    let set_res = set_handle.join().unwrap().unwrap();
+    assert!(set_res.get("resolve").is_some(), "set() rejected: {set_res}");
+
+    let apply_paths = host.apply_paths.lock().unwrap();
+    assert_eq!(apply_paths.len(), 2, "unexpected applyBundle calls: {apply_paths:?}");
+    assert!(apply_paths[1].ends_with("chosen0002"), "{apply_paths:?}");
+    let current = engine.call("bundleCurrent", &json!({})).unwrap();
+    assert_eq!(current["id"], "chosen0002");
+    assert_eq!(current["bundle"]["status"], "success");
+}

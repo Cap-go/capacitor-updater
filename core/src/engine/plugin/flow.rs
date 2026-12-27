@@ -314,12 +314,14 @@ impl Engine {
 
     // ---- lifecycle ---------------------------------------------------------------------------
 
-    pub(crate) fn app_moved_to_foreground(&self) {
-        // A check armed before or during the background must not fire on thaw: this
-        // foreground arms a fresh one below.
-        self.invalidate_app_ready_check();
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn begin_foreground_transition(&self) {
         self.plugin_state().in_background = false;
+        self.invalidate_app_ready_check();
         self.mark_session_foreground(true);
+    }
+
+    pub(crate) fn app_moved_to_foreground(&self) {
         let current = self.current_bundle();
         self.send_stats("app_moved_to_foreground", Some(current.version_name()), None, None);
         self.check_cancel_delay(DelaySource::Foreground);
@@ -338,7 +340,9 @@ impl Engine {
             self.host.info("Auto update is disabled");
             self.send_ready_to_js(&current, "disabled");
         }
-        self.check_app_ready(self.app_ready_check_timeout());
+        if !self.plugin_state().in_background {
+            self.check_app_ready(self.app_ready_check_timeout());
+        }
     }
 
     /// Runs on the caller's thread (the host's background notification) so the
