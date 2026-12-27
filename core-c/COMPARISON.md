@@ -4,7 +4,7 @@ For the optimized C/Rust and Java/Swift comparison, including CPU, sampled memor
 
 ## v9.1.9 / Capacitor 9 Head-to-Head (December 2026)
 
-Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`9a91815ba`).
+Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`591df7795`).
 
 No iOS Simulator or Android Emulator was booted for this pass (remote device host unreachable); all numbers below are host, cross-compile, static-analysis, JVM, and Xcode device-compile measurements.
 
@@ -58,7 +58,7 @@ Dependencies were pre-cached (`core-c/.deps` for C; `~/.cargo` crates for Rust) 
 | Clang UBSan (`core/tests` via C ABI) | n/a | Prior Cargo run after integrating `0a75db9e2`: 333 passed, 0 failed, 3 ignored combined across `core/tests` + Rust-only `src/lib.rs` (0 findings); `plugin` + `crypto_rsa` 146/146 (after integrating `baee041e1`, 0 findings) |
 | ASan + UBSan (`core/tests` via C ABI) | n/a locally (CI Linux nightly) | 227/227 pre-`727d5308b` + 19/19 on `parity_v9`/`host_transport`/`fuzz_regressions` (0 findings) |
 | ThreadSanitizer (`core/tests` via C ABI) | n/a | 227/227 pre-`727d5308b` + 19/19 on `parity_v9`/`host_transport`/`fuzz_regressions` (0 findings) |
-| `clang-tidy` (`core-c/.clang-tidy`) / `clippy -D warnings` | `core:lint` PASS (0 warnings) | 0 user findings across all 47 `.c` files (re-checked after integrating `9a91815ba` on `net.c`) |
+| `clang-tidy` (`core-c/.clang-tidy`) / `clippy -D warnings` | `core:lint` PASS (0 warnings) | 0 user findings across all 47 `.c` files (re-checked after integrating `591df7795` on `net.c`) |
 | Banned unbounded string calls | n/a | PASS (`scripts/ci/check-core-c-banned-calls.sh`) |
 | Fuzz smoke (`scripts/fuzz.sh smoke c 5`, macOS `detect_leaks=0`) | CI Linux (11 targets) | 13/13 targets exit 0, 0 crashes/errors (incl. new `version_floor`, `https_only`; macOS `atos` warnings noted on 7 targets) |
 | Android JVM unit tests (`CAPGO_CORE_IMPL=c`) | — | Default stub 155/155 (incl. supplementary UTF-8 JNI & 10 worker tests); `shakeMenu=true` 148/148 (on the C branch after integrating `ac2d97476`) |
