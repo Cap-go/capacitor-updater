@@ -1397,6 +1397,23 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(events, ['pair'] * 3 + ['read', 'scan', 'read', 'read', 'read'] + ['pair'] * 3)
 
+    def test_short_boot_window_limits_only_subsecond_isolated_backoff(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        for remaining, pause in [('70', 1.25), ('90', 2.25)]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            durations = iter([0.75, 0.75, 0.75, 1, 0.5, 0.375])
+
+            def read(*_):
+                clock.monotonic.return_value += next(durations)
+                return 'ok'
+
+            with self.subTest(remaining=remaining), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining
+            ), mock.patch.dict(recover.__globals__, time=clock, sample=read):
+                recover('device', None)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, pause, 2, pause + 0.25, 1)])
+
     def test_isolated_reads_back_off_under_sustained_load_and_charge_scan_time(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         clock = mock.Mock()
@@ -1418,7 +1435,7 @@ run_edge_case_once edge-direct-network-drop
             return 20
 
         clock.sleep.side_effect = advance
-        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='90'), mock.patch.dict(
             recover.__globals__, time=clock, sample=read, scan_background_services=scan
         ):
             self.assertEqual(recover('device', 3), 20)

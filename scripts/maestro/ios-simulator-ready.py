@@ -298,6 +298,11 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     return next_scan
 
 
+def short_probe_window():
+    remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
+    return remaining is not None and int(remaining) < PROBE_RESERVE_SECONDS
+
+
 def pace_recovery_sample(started, interval, *, slow_pairs=0):
     # Space sample starts while guaranteeing a quiet stage after each reply.
     elapsed = time.monotonic() - started
@@ -307,9 +312,7 @@ def pace_recovery_sample(started, interval, *, slow_pairs=0):
     if slow_pairs and preference_stage_limit() <= elapsed < HOSTED_STAGE_LIMIT:
         # A long boot can consume the probe reserve before the first
         # sample. Keep the quiet stage from the first miss in that case.
-        remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
-        short_window = remaining is not None and int(remaining) < PROBE_RESERVE_SECONDS
-        if short_window or slow_pairs > 3:
+        if short_probe_window() or slow_pairs > 3:
             interval = HOSTED_STAGE_LIMIT
         else:
             interval = min(interval, 2 * HOSTED_STAGE_LIMIT)
@@ -341,12 +344,14 @@ def wait_for_preference_recovery(device, next_scan):
         if read is not None and elapsed < preference_stage_limit():
             return pause_between_probes(finished, next_scan)
         # Repeated global reads can keep the guest busy throughout recovery.
-        # After three misses, space starts by one probe budget. Count the
-        # read and any process scan toward that interval, not the next probe.
+        # Count each read and scan toward the spacing between starts.
+        # With a short boot window, sample subsecond replies at the paired
+        # confirmation cadence. Keep the full backoff for longer stalls.
         misses += 1
         pause = HOSTED_STAGE_LIMIT
         if misses >= 3:
-            pause = max(pause, MAX_LATENCY - elapsed)
+            interval = 2 * HOSTED_STAGE_LIMIT if elapsed < HOSTED_STAGE_LIMIT and short_probe_window() else MAX_LATENCY
+            pause = max(pause, interval - elapsed)
         next_scan = pause_between_probes(finished, next_scan, pause=pause)
 
 
