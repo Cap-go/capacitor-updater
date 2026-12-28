@@ -269,20 +269,25 @@ def request_background_scheduling(pid):
 def lower_service_priority(pid, name):
     try:
         os.setpriority(os.PRIO_PROCESS, pid, 19)
+        applied = True
         if name in BACKGROUND_IO_SERVICES:
-            outcome = "requested" if request_background_scheduling(pid) else "skipped"
+            applied = request_background_scheduling(pid)
+            outcome = "requested" if applied else "skipped"
             print(f"[bootstrap] {outcome} simulator {name} background scheduling")
         print(f"[bootstrap] lowered simulator {name} priority")
+        return applied
     except OSError as error:
         print(f"[bootstrap] skipped {name} priority adjustment: {type(error).__name__}")
+        return False
 
 
-def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES):
+def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES, *, previous=frozenset()):
     # Leave diagnostics running, but give UI and preference work priority.
     # Only disposable hosted jobs have a dedicated simulator. Never adjust
     # the host copy of the service or require elevated privileges.
     if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
-        return
+        return set()
+    adjusted = set()
     try:
         snapshot = subprocess.check_output(
             ["/bin/ps", "-A", "-o", "pid=,ppid=,ucomm="], text=True, timeout=MAX_LATENCY
@@ -292,9 +297,12 @@ def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES):
         for pid, (parent, name) in processes.items():
             if name not in services or processes.get(parent, (None, None))[1] != "launchd_sim":
                 continue
-            lower_service_priority(int(pid), name)
+            identity = (pid, parent, name)
+            if identity in previous or lower_service_priority(int(pid), name):
+                adjusted.add(identity)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"[bootstrap] skipped simulator process scan: {type(error).__name__}")
+    return adjusted
 
 
 def scan_background_services():
@@ -545,12 +553,16 @@ def wait_for_boot(device):
     # Preserve migration and service progress in the hosted bootstrap log
     # even when the supervisor expires before readiness sampling starts.
     output = None if hosted else subprocess.DEVNULL
+    # During migration, avoid setting the same priorities on every tick.
+    # A missing process drops out of the next snapshot. Readiness starts
+    # with a fresh scan even if the simulator reused a process ID.
+    previous = set()
     with subprocess.Popen([*XCRUN_SIMCTL, "bootstatus", device], stdout=output) as child:
         while True:
             try:
                 return child.wait(timeout=5 * MAX_LATENCY if hosted else None)
             except subprocess.TimeoutExpired:
-                deprioritize_simulator_background_services()
+                previous = deprioritize_simulator_background_services(previous=previous)
 
 
 def scan_during_driver_startup():

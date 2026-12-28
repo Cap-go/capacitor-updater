@@ -1163,6 +1163,21 @@ select_for_bootstrap
                 self.assertEqual(wait.__globals__['deprioritize_simulator_background_services'].call_count, scans)
                 self.assertEqual(child.wait.call_args_list, [mock.call(timeout=15 if runner == 'github-hosted' else None)] * len(waits))
 
+    def test_boot_scans_skip_only_successful_continuously_present_services(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_boot']
+        base = '1 0 launchd_sim\n2 1 healthd\n3 1 diagnosticd\n'
+        snapshots = [base, base + '4 1 healthd\n', '1 0 launchd_sim\n2 1 healthappd\n', base]
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.object(subprocess, 'Popen') as launch, \
+                mock.patch.object(subprocess, 'check_output', side_effect=snapshots), \
+                mock.patch.object(os, 'setpriority') as priority, \
+                mock.patch.dict(wait.__globals__, request_background_scheduling=mock.Mock(
+                    side_effect=[True, False] + [True] * 6)):
+            child = launch.return_value.__enter__.return_value
+            child.wait.side_effect = [subprocess.TimeoutExpired('bootstatus', 15)] * len(snapshots) + [0]
+            self.assertEqual(wait('device'), 0)
+            self.assertEqual([call.args[1] for call in priority.call_args_list], [2, 3, 3, 4, 2, 2, 3])
+
     def test_hosted_driver_followup_scans_only_target_late_background_services(self):
         scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_during_driver_startup']
         events = mock.Mock()
