@@ -25,11 +25,13 @@ final class RsaContractTests: XCTestCase {
         case invalidCase(String)
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     private struct SignedVector {
         let key: String
         let ciphertext: Data
         let plaintext: Data
     }
+    #endif
 
     override class func setUp() {
         super.setUp()
@@ -79,6 +81,7 @@ final class RsaContractTests: XCTestCase {
         return value
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     private func bool(_ source: [String: Any], _ key: String, id: String) throws -> Bool {
         guard let value = source[key] as? Bool else {
             throw ContractError.invalidCase("\(id).\(key)")
@@ -175,6 +178,7 @@ final class RsaContractTests: XCTestCase {
             }
         }
     }
+    #endif
 
     func testCalcKeyIdMatchesNativeContract() throws {
         for testCase in try contractCases("calcKeyId") {
@@ -188,6 +192,7 @@ final class RsaContractTests: XCTestCase {
         }
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     func testRsaPublicKeyLoadMatchesNativeContract() throws {
         for testCase in try contractCases("rsaPublicKeyLoad") {
             let id = try string(testCase, "id", id: "rsaPublicKeyLoad")
@@ -273,4 +278,5 @@ final class RsaContractTests: XCTestCase {
         let reloaded = try XCTUnwrap(RSAPublicKey.load(rsaPublicKey: escaped))
         XCTAssertEqual(reloaded.decrypt(data: vector.ciphertext), vector.plaintext)
     }
+    #endif
 }

@@ -1,10 +1,10 @@
 import Capacitor
 import Foundation
 import os.log
-import WebKit
 
 public class Logger {
     static let maxWebViewLogPayloadChars = 4096
+    static let maxBufferedJSLogs = 200
 
     public enum LogLevel: Int {
         case silent = 0
@@ -126,10 +126,41 @@ public class Logger {
     private let kDefaultTimerLabel = "default"
     private var timers: [String: Date] = [:]
     public var useSyslog = false
-    public var webView: WKWebView?
+    // Guards the JS log handler and its pre-listener buffer; logs come from any thread.
+    private let jsLogLock = NSLock()
+    private var storedJSLogHandler: ((_ level: String, _ message: String) -> Void)?
+    private var jsLogListenerReady = true
+    private var pendingJSLogs: [(level: String, message: String)] = []
 
-    public func setWebView(webView: WKWebView) {
-        self.webView = webView
+    public func setJSLogHandler(_ handler: ((_ level: String, _ message: String) -> Void)?) {
+        jsLogLock.lock()
+        storedJSLogHandler = handler
+        if handler == nil {
+            pendingJSLogs.removeAll()
+        }
+        jsLogLock.unlock()
+    }
+
+    public func setJSLogListenerReady(_ ready: Bool) {
+        jsLogLock.lock()
+        jsLogListenerReady = ready
+        jsLogLock.unlock()
+    }
+
+    public func flushBufferedJSLogsAndMarkReady() {
+        jsLogLock.lock()
+        jsLogListenerReady = true
+        let handler = storedJSLogHandler
+        let drained = pendingJSLogs
+        pendingJSLogs.removeAll()
+        jsLogLock.unlock()
+
+        guard let handler else {
+            return
+        }
+        for entry in drained {
+            handler(entry.level, entry.message)
+        }
     }
 
     public init(
@@ -201,101 +232,32 @@ public class Logger {
         // This will never fail, but we have to keep swift happy
         if let label = _labels[level] {
             log(atLevel: level, label: label, tag: tag, message: message)
-            if let webView = self.webView, let script = buildWebViewConsoleScript(level: level, label: label, tag: tag, message: message) {
-                DispatchQueue.main.async {
-                    webView.evaluateJavaScript(script, completionHandler: nil)
+            forwardToJS(level: level, label: label, message: message)
+        }
+    }
+
+    private func forwardToJS(level: LogLevel, label: String, message: String) {
+        jsLogLock.lock()
+        let hasJSLogHandler = storedJSLogHandler != nil
+        jsLogLock.unlock()
+        guard hasJSLogHandler,
+              let entry = buildWebViewLogEntry(level: level, label: label, tag: tag, message: message) else {
+            return
+        }
+        var handlerToInvoke: ((_ level: String, _ message: String) -> Void)?
+        jsLogLock.lock()
+        if let handler = storedJSLogHandler {
+            if jsLogListenerReady {
+                handlerToInvoke = handler
+            } else {
+                pendingJSLogs.append((level: entry.level, message: entry.message))
+                if pendingJSLogs.count > Self.maxBufferedJSLogs {
+                    pendingJSLogs.removeFirst(pendingJSLogs.count - Self.maxBufferedJSLogs)
                 }
             }
         }
-    }
-
-    func consoleMethodName(for level: LogLevel) -> String? {
-        switch level {
-        case .error:
-            return "error"
-        case .warn:
-            return "warn"
-        case .info:
-            return "info"
-        case .debug:
-            return "debug"
-        case .silent:
-            return nil
-        }
-    }
-
-    private func utf8SequenceLength(_ lead: UInt8) -> Int {
-        if (lead & 0x80) == 0 {
-            return 1
-        }
-        if (lead & 0xE0) == 0xC0 {
-            return 2
-        }
-        if (lead & 0xF0) == 0xE0 {
-            return 3
-        }
-        if (lead & 0xF8) == 0xF0 {
-            return 4
-        }
-        return 0
-    }
-
-    func capWebViewLogPayload(_ payload: String) -> String {
-        let suffix = "..."
-        let maxPayloadBytes = Logger.maxWebViewLogPayloadChars
-        let payloadBytes = Array(payload.utf8.prefix(maxPayloadBytes + 1))
-        if payloadBytes.count <= maxPayloadBytes {
-            return payload
-        }
-
-        var end = maxPayloadBytes
-        while end > 0 && (payloadBytes[end - 1] & 0xC0) == 0x80 {
-            end -= 1
-        }
-        while end > 0 {
-            let leadIndex = end - 1
-            let lead = payloadBytes[leadIndex]
-            let seqLength = utf8SequenceLength(lead)
-            if seqLength == 0 {
-                end -= 1
-                continue
-            }
-            if leadIndex + seqLength <= maxPayloadBytes {
-                end = leadIndex + seqLength
-                break
-            }
-            end -= 1
-        }
-
-        return String(decoding: payloadBytes[0..<end], as: UTF8.self) + suffix
-    }
-
-    func buildWebViewConsoleScript(level: LogLevel, label: String, tag: String, message: String) -> String? {
-        guard let consoleMethod = consoleMethodName(for: level) else {
-            return nil
-        }
-
-        let payload = capWebViewLogPayload("\(label) \(tag) : \(message)")
-        return "console.\(consoleMethod)(\(toJSStringLiteral(payload)))"
-    }
-
-    func toJSStringLiteral(_ value: String) -> String {
-        // Prefer JSON encoding to produce a valid JS string literal
-        if let data = try? JSONEncoder().encode(value),
-           let encoded = String(data: data, encoding: .utf8) {
-            return encoded
-        }
-
-        // Fallback manual escaping (unlikely to be used)
-        var escaped = value
-        escaped = escaped.replacingOccurrences(of: "\\", with: "\\\\")
-        escaped = escaped.replacingOccurrences(of: "\"", with: "\\\"")
-        escaped = escaped.replacingOccurrences(of: "'", with: "\\'")
-        escaped = escaped.replacingOccurrences(of: "\n", with: "\\n")
-        escaped = escaped.replacingOccurrences(of: "\r", with: "\\r")
-        escaped = escaped.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
-        escaped = escaped.replacingOccurrences(of: "\u{2029}", with: "\\u2029")
-        return "\"\(escaped)\""
+        jsLogLock.unlock()
+        handlerToInvoke?(entry.level, entry.message)
     }
 
     public func log(atLevel level: LogLevel, label: String?, tag: String, message: String) {
@@ -376,5 +338,95 @@ public class Logger {
 
     public func trace() {
         info(String(format: "%@", Thread.callStackSymbols))
+    }
+}
+
+// JS log payload helpers (kept out of the class body for swiftlint type_body_length).
+extension Logger {
+    func consoleMethodName(for level: LogLevel) -> String? {
+        switch level {
+        case .error:
+            return "error"
+        case .warn:
+            return "warn"
+        case .info:
+            return "info"
+        case .debug:
+            return "debug"
+        case .silent:
+            return nil
+        }
+    }
+
+    private func utf8SequenceLength(_ lead: UInt8) -> Int {
+        if (lead & 0x80) == 0 {
+            return 1
+        }
+        if (lead & 0xE0) == 0xC0 {
+            return 2
+        }
+        if (lead & 0xF0) == 0xE0 {
+            return 3
+        }
+        if (lead & 0xF8) == 0xF0 {
+            return 4
+        }
+        return 0
+    }
+
+    func capWebViewLogPayload(_ payload: String) -> String {
+        let suffix = "..."
+        let maxPayloadBytes = Logger.maxWebViewLogPayloadChars
+        let payloadBytes = Array(payload.utf8.prefix(maxPayloadBytes + 1))
+        if payloadBytes.count <= maxPayloadBytes {
+            return payload
+        }
+
+        var end = maxPayloadBytes
+        while end > 0 && (payloadBytes[end - 1] & 0xC0) == 0x80 {
+            end -= 1
+        }
+        while end > 0 {
+            let leadIndex = end - 1
+            let lead = payloadBytes[leadIndex]
+            let seqLength = utf8SequenceLength(lead)
+            if seqLength == 0 {
+                end -= 1
+                continue
+            }
+            if leadIndex + seqLength <= maxPayloadBytes {
+                end = leadIndex + seqLength
+                break
+            }
+            end -= 1
+        }
+
+        return String(decoding: payloadBytes[0..<end], as: UTF8.self) + suffix
+    }
+
+    func buildWebViewLogEntry(level: LogLevel, label: String, tag: String, message: String) -> (level: String, message: String)? {
+        guard let consoleMethod = consoleMethodName(for: level) else {
+            return nil
+        }
+
+        let payload = capWebViewLogPayload("\(label) \(tag) : \(message)")
+        return (level: consoleMethod, message: payload)
+    }
+
+    static func encodeJSLogEventJSON(level: String, message: String) -> String? {
+        let object: [String: Any] = [
+            "detail": [
+                "level": level,
+                "message": message
+            ]
+        ]
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return json
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }
 }
