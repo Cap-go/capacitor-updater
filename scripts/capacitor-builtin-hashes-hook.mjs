@@ -230,22 +230,33 @@ function parseHtmlAttributes(attrs) {
   return attrsMap;
 }
 
-function isRootBootstrapScriptSrc(rawSrc) {
+const PUBLIC_ROOT_ORIGIN = 'https://capgo.local';
+const PUBLIC_ROOT_URL = `${PUBLIC_ROOT_ORIGIN}/`;
+
+function resolveDocumentBaseHref(rawHref) {
+  try {
+    return new URL(rawHref.trim(), PUBLIC_ROOT_URL).href;
+  } catch {
+    return PUBLIC_ROOT_URL;
+  }
+}
+
+function isRootBootstrapScriptSrc(rawSrc, baseUrl = PUBLIC_ROOT_URL) {
   const trimmed = rawSrc.trim();
   if (!trimmed) {
     return false;
   }
   try {
-    const resolved = new URL(trimmed, 'http://capgo.local/');
-    return resolved.origin === 'http://capgo.local' && resolved.pathname === `/${BOOTSTRAP_PUBLIC_FILE_NAME}`;
+    const resolved = new URL(trimmed, baseUrl);
+    return resolved.origin === PUBLIC_ROOT_ORIGIN && resolved.pathname === `/${BOOTSTRAP_PUBLIC_FILE_NAME}`;
   } catch {
     return false;
   }
 }
 
-function isExecutableBootstrapAttrMap(attrMap) {
+function isExecutableBootstrapAttrMap(attrMap, baseUrl = PUBLIC_ROOT_URL) {
   const rawSrc = attrMap.get('src');
-  if (!rawSrc || !isRootBootstrapScriptSrc(rawSrc)) {
+  if (!rawSrc || !isRootBootstrapScriptSrc(rawSrc, baseUrl)) {
     return false;
   }
   const rawType = attrMap.has('type') ? attrMap.get('type') : null;
@@ -274,10 +285,20 @@ function findRealHeadEnd(html) {
 
 function hasExecutableBootstrapScriptTag(html) {
   let found = false;
+  let seenBaseHref = false;
+  let baseUrl = PUBLIC_ROOT_URL;
   scanActiveOpenTags(html, (tag) => {
+    if (tag.name === 'base' && !seenBaseHref) {
+      const attrMap = parseHtmlAttributes(html.slice(tag.end, tag.gt));
+      if (attrMap.has('href')) {
+        seenBaseHref = true;
+        baseUrl = resolveDocumentBaseHref(attrMap.get('href') ?? '');
+      }
+      return false;
+    }
     if (tag.name === 'script') {
       const attrMap = parseHtmlAttributes(html.slice(tag.end, tag.gt));
-      if (isExecutableBootstrapAttrMap(attrMap)) {
+      if (isExecutableBootstrapAttrMap(attrMap, baseUrl)) {
         found = true;
         return true;
       }

@@ -599,67 +599,77 @@ try {
     );
   }
 
-  // Distinct directory with the same basename must not suppress root bootstrap injection.
-  const subdirRoot = path.join(tmp, 'boot-ios-subdir-same-basename-root');
-  const subdirPublic = path.join(subdirRoot, 'ios', 'App', 'public');
-  const subdirAssets = path.join(subdirPublic, 'assets');
-  const subdirPbx = path.join(subdirRoot, 'ios', 'App', 'App.xcodeproj');
-  fs.mkdirSync(subdirAssets, { recursive: true });
-  fs.mkdirSync(subdirPbx, { recursive: true });
-  fs.writeFileSync(
-    path.join(subdirPbx, 'project.pbxproj'),
-    '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
-    'utf8',
-  );
-  const subdirHtml =
-    '<!doctype html><html><head><script src="/assets/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n';
-  const subdirIndex = path.join(subdirPublic, 'index.html');
-  const subdirAsset = path.join(subdirAssets, 'capgo-webview-stats-bootstrap.js');
-  const subdirRootAsset = path.join(subdirPublic, 'capgo-webview-stats-bootstrap.js');
-  fs.writeFileSync(subdirIndex, subdirHtml, 'utf8');
-  fs.writeFileSync(subdirAsset, '/* nested app asset */\n', 'utf8');
+  // Distinct directory with the same basename (explicit /assets/ or via <base href="/assets/">)
+  // must not suppress root bootstrap injection.
+  for (const [label, subdirHtml] of [
+    [
+      'subdir-same-basename',
+      '<!doctype html><html><head><script src="/assets/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+    ],
+    [
+      'base-href-nested',
+      '<!doctype html><html><head><base href="/assets/"><script src="capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+    ],
+  ]) {
+    const subdirRoot = path.join(tmp, `boot-ios-${label}-root`);
+    const subdirPublic = path.join(subdirRoot, 'ios', 'App', 'public');
+    const subdirAssets = path.join(subdirPublic, 'assets');
+    const subdirPbx = path.join(subdirRoot, 'ios', 'App', 'App.xcodeproj');
+    fs.mkdirSync(subdirAssets, { recursive: true });
+    fs.mkdirSync(subdirPbx, { recursive: true });
+    fs.writeFileSync(
+      path.join(subdirPbx, 'project.pbxproj'),
+      '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
+      'utf8',
+    );
+    const subdirIndex = path.join(subdirPublic, 'index.html');
+    const subdirAsset = path.join(subdirAssets, 'capgo-webview-stats-bootstrap.js');
+    const subdirRootAsset = path.join(subdirPublic, 'capgo-webview-stats-bootstrap.js');
+    fs.writeFileSync(subdirIndex, subdirHtml, 'utf8');
+    fs.writeFileSync(subdirAsset, '/* nested app asset */\n', 'utf8');
 
-  const subdirRun1 = runHook({
-    CAPACITOR_PLATFORM_NAME: 'ios',
-    CAPACITOR_ROOT_DIR: subdirRoot,
-    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
-    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
-  });
-  assert(subdirRun1.status === 0, 'subdir-same-basename enable run 1 must exit 0');
-  const subdirAfter1 = fs.readFileSync(subdirIndex, 'utf8');
-  assert(
-    subdirAfter1.includes(
-      '<head>\n    <script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>',
-    ),
-    'nested same-basename script must not suppress root bootstrap injection',
-  );
-  assert(fs.existsSync(subdirRootAsset), 'root managed bootstrap asset must be written');
+    const subdirRun1 = runHook({
+      CAPACITOR_PLATFORM_NAME: 'ios',
+      CAPACITOR_ROOT_DIR: subdirRoot,
+      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+    });
+    assert(subdirRun1.status === 0, `${label} enable run 1 must exit 0`);
+    const subdirAfter1 = fs.readFileSync(subdirIndex, 'utf8');
+    assert(
+      subdirAfter1.includes(
+        '<head>\n    <script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>',
+      ),
+      `${label} must not suppress root bootstrap injection`,
+    );
+    assert(fs.existsSync(subdirRootAsset), `${label} root managed bootstrap asset must be written`);
 
-  const subdirRun2 = runHook({
-    CAPACITOR_PLATFORM_NAME: 'ios',
-    CAPACITOR_ROOT_DIR: subdirRoot,
-    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
-    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
-  });
-  assert(subdirRun2.status === 0, 'subdir-same-basename enable run 2 must exit 0');
-  assert(fs.readFileSync(subdirIndex, 'utf8') === subdirAfter1, 'subdir-same-basename rerun must be idempotent');
+    const subdirRun2 = runHook({
+      CAPACITOR_PLATFORM_NAME: 'ios',
+      CAPACITOR_ROOT_DIR: subdirRoot,
+      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+    });
+    assert(subdirRun2.status === 0, `${label} enable run 2 must exit 0`);
+    assert(fs.readFileSync(subdirIndex, 'utf8') === subdirAfter1, `${label} rerun must be idempotent`);
 
-  const subdirDisable = runHook({
-    CAPACITOR_PLATFORM_NAME: 'ios',
-    CAPACITOR_ROOT_DIR: subdirRoot,
-    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' }, plugins: { CapacitorUpdater: { statsUrl: '' } } }),
-    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
-  });
-  assert(subdirDisable.status === 0, 'subdir-same-basename disable run must exit 0');
-  assert(!fs.existsSync(subdirRootAsset), 'disable must delete managed root bootstrap asset');
-  assert(
-    fs.readFileSync(subdirAsset, 'utf8') === '/* nested app asset */\n',
-    'disable must preserve nested same-basename asset byte-for-byte',
-  );
-  assert(
-    fs.readFileSync(subdirIndex, 'utf8') === subdirHtml,
-    'disable must restore original HTML byte-for-byte',
-  );
+    const subdirDisable = runHook({
+      CAPACITOR_PLATFORM_NAME: 'ios',
+      CAPACITOR_ROOT_DIR: subdirRoot,
+      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' }, plugins: { CapacitorUpdater: { statsUrl: '' } } }),
+      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+    });
+    assert(subdirDisable.status === 0, `${label} disable run must exit 0`);
+    assert(!fs.existsSync(subdirRootAsset), `${label} disable must delete managed root bootstrap asset`);
+    assert(
+      fs.readFileSync(subdirAsset, 'utf8') === '/* nested app asset */\n',
+      `${label} disable must preserve nested same-basename asset byte-for-byte`,
+    );
+    assert(
+      fs.readFileSync(subdirIndex, 'utf8') === subdirHtml,
+      `${label} disable must restore original HTML byte-for-byte`,
+    );
+  }
 
   console.log('builtin-hashes hook ok');
 } finally {
