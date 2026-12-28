@@ -40,14 +40,13 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
     # Calendar, wallpaper and watch assets can load before bootstatus returns.
     "MobileCal", "AegirPoster", "nanotimekitcompa", "WatchEnrollmentS",
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
-    "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit",
+    "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit", "PeopleWidget_iOS",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | WALLPAPER_EXTENSIONS | frozenset((
     # assistantd can already be busy during guest preference preflight.
     "assistantd",
     # The engagement extension runs independently of amsengagementd.
     "AMDEngagementExt",
-    "PeopleWidget_iOS",
     "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
