@@ -110,6 +110,17 @@ function cloneArrayBufferView(value: ArrayBufferView, seen: WeakMap<object, unkn
   return copy;
 }
 
+function copyOwnEnumerableProperties(source: object, target: object, seen: WeakMap<object, unknown>): void {
+  for (const key of Object.keys(source)) {
+    Object.defineProperty(target, key, {
+      value: cloneHistoryStateFallback((source as Record<string, unknown>)[key], seen),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+}
+
 function clonePlainObject(value: object, seen: WeakMap<object, unknown>): unknown {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
@@ -117,14 +128,7 @@ function clonePlainObject(value: object, seen: WeakMap<object, unknown>): unknow
   }
   const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
   seen.set(value, copy);
-  for (const key of Object.keys(value)) {
-    Object.defineProperty(copy, key, {
-      value: cloneHistoryStateFallback((value as Record<string, unknown>)[key], seen),
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
+  copyOwnEnumerableProperties(value, copy, seen);
   return copy;
 }
 
@@ -147,11 +151,9 @@ function cloneHistoryStateFallback(value: unknown, seen = new WeakMap<object, un
     return copy;
   }
   if (Array.isArray(value)) {
-    const copy: unknown[] = [];
+    const copy = new Array<unknown>(value.length);
     seen.set(value, copy);
-    for (let i = 0; i < value.length; i += 1) {
-      copy[i] = cloneHistoryStateFallback(value[i], seen);
-    }
+    copyOwnEnumerableProperties(value, copy, seen);
     return copy;
   }
   if (value instanceof Map) {

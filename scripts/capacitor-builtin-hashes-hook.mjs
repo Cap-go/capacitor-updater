@@ -15,7 +15,8 @@ import {
 } from './builtin-hashes-lib.mjs';
 
 const BOOTSTRAP_PUBLIC_FILE_NAME = 'capgo-webview-stats-bootstrap.js';
-const BOOTSTRAP_SCRIPT_TAG = `<script src="/${BOOTSTRAP_PUBLIC_FILE_NAME}"></script>`;
+const BOOTSTRAP_SCRIPT_TAG = `<script src="/${BOOTSTRAP_PUBLIC_FILE_NAME}" data-capgo-bootstrap="true"></script>`;
+const BOOTSTRAP_ASSET_MARKER = '/* @capgo/capacitor-updater:generated-webview-stats-bootstrap */\n';
 const EXECUTABLE_SCRIPT_TYPES = new Set([
   'module',
   'text/javascript',
@@ -277,13 +278,46 @@ function hasExecutableBootstrapScriptTag(html) {
   return found;
 }
 
+function isHookManagedBootstrapAsset(destPath) {
+  let fd;
+  try {
+    const stat = fs.lstatSync(destPath);
+    if (!stat.isFile()) {
+      return false;
+    }
+    const markerBytes = Buffer.byteLength(BOOTSTRAP_ASSET_MARKER, 'utf8');
+    if (stat.size < markerBytes) {
+      return false;
+    }
+    const buf = Buffer.alloc(markerBytes);
+    fd = fs.openSync(destPath, 'r');
+    const bytesRead = fs.readSync(fd, buf, 0, markerBytes, 0);
+    return bytesRead === markerBytes && buf.toString('utf8') === BOOTSTRAP_ASSET_MARKER;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      fs.closeSync(fd);
+    }
+  }
+}
+
+function writeManagedBootstrapAsset(destPath, bootstrapSrc) {
+  if (fs.existsSync(destPath) && !isHookManagedBootstrapAsset(destPath)) {
+    return;
+  }
+  const content = fs.readFileSync(bootstrapSrc, 'utf8');
+  const payload = content.startsWith(BOOTSTRAP_ASSET_MARKER) ? content : `${BOOTSTRAP_ASSET_MARKER}${content}`;
+  fs.writeFileSync(destPath, payload, 'utf8');
+}
+
 function stripBootstrapScriptTag(html) {
   const insertAt = findRealHeadEnd(html);
   if (insertAt === -1) {
     return html;
   }
   const tail = html.slice(insertAt);
-  for (const candidate of [`\r\n    ${BOOTSTRAP_SCRIPT_TAG}`, `\n    ${BOOTSTRAP_SCRIPT_TAG}`, BOOTSTRAP_SCRIPT_TAG]) {
+  for (const candidate of [`\r\n    ${BOOTSTRAP_SCRIPT_TAG}`, `\n    ${BOOTSTRAP_SCRIPT_TAG}`]) {
     if (tail.startsWith(candidate)) {
       return `${html.slice(0, insertAt)}${tail.slice(candidate.length)}`;
     }
@@ -298,7 +332,9 @@ function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
   const statsUrl = updaterConfig.statsUrl;
   const allowModifyUrl = updaterConfig.allowModifyUrl === true;
   if (statsUrl === '' && !allowModifyUrl) {
-    fs.rmSync(destPath, { force: true });
+    if (isHookManagedBootstrapAsset(destPath)) {
+      fs.rmSync(destPath, { force: true });
+    }
     if (fs.existsSync(indexPath)) {
       const html = fs.readFileSync(indexPath, 'utf8');
       const cleaned = stripBootstrapScriptTag(html);
@@ -330,7 +366,7 @@ function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
     return;
   }
 
-  fs.copyFileSync(bootstrapSrc, destPath);
+  writeManagedBootstrapAsset(destPath, bootstrapSrc);
   if (!hasExecutableBootstrapScriptTag(html)) {
     const updatedHtml = `${html.slice(0, insertAt)}\n    ${BOOTSTRAP_SCRIPT_TAG}${html.slice(insertAt)}`;
     fs.writeFileSync(indexPath, updatedHtml, 'utf8');
