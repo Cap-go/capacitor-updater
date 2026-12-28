@@ -250,6 +250,14 @@ try {
   assert.equal(backportConfig.v9Backport.stateBranch, 'backport/v9-to-v8-state');
   assert.ok(Array.isArray(backportConfig.v9Backport.skipCommits));
   assert.equal(backportConfig.v9Backport.conflictDrafts, true, 'CI must route failed candidates to resolution drafts');
+  assert.ok(backportConfig.v9Backport.maxOpenPrs >= 2, 'v9Backport.maxOpenPrs must allow independent commits past open PRs');
+  assert.ok(v9Script.includes('collectOpenManagedBackportPrs'), 'backport-v9-to-v8.mjs must export collectOpenManagedBackportPrs');
+  assert.ok(v9Script.includes('refreshExistingPr'), 'backport-v9-to-v8.mjs must support auto-refreshing stale open PRs');
+  const backportScript = readFileSync(new URL('.github/scripts/backport-lts.sh', root), 'utf8');
+  assert.ok(
+    backportScript.includes('"autoSplashscreen":true') && backportScript.includes('"publicKey":"capgo-lts-v5-placeholder"'),
+    'backport-lts.sh v5 cascade must keep autoSplashscreen and publicKey encryption compiled',
+  );
 
   assert.equal(backportWorkflow.concurrency, undefined, 'Concurrency must live per job rather than canceling across unrelated main pushes');
   assert.deepEqual(backportWorkflow.on.workflow_run?.workflows, ['Bump version']);
