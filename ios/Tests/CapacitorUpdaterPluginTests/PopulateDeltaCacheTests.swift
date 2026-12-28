@@ -208,7 +208,10 @@ final class PopulateDeltaCacheTests: XCTestCase {
         XCTAssertNil(lookup["assets/app.js.br"])
     }
 
-    func testManifestHashLookupDecryptsEncryptedManifestHashes() {
+    func testManifestHashLookupDecryptsEncryptedManifestHashes() throws {
+        #if !CAPGO_UPDATER_ENCRYPTION
+        throw XCTSkip("Encryption is not compiled into this configuration")
+        #endif
         let (checksumHex, decryptedHex) = Fixture.firstDecryptChecksumCase
         implementation.setPublicKey(Fixture.publicKeyPem)
         let manifest = [
@@ -405,6 +408,9 @@ extension PopulateDeltaCacheTests {
     }
 
     func testDownloadManifestReusesSignedUncompressedBuiltinForBrotliEntry() throws {
+        #if !CAPGO_UPDATER_ENCRYPTION
+        throw XCTSkip("Encryption is not compiled into this configuration")
+        #endif
         implementation.setLogger(Logger(withTag: "BrotliBuiltinTest", options: Logger.Options(level: .silent)))
         implementation.setPublicKey(Fixture.publicKeyPem)
         let name = "\(try XCTUnwrap(bundleId)).js"
