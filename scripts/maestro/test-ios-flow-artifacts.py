@@ -968,6 +968,22 @@ run_edge_case_once edge-direct-network-drop
         self.assertEqual(warm(inventory, 'missing'), 0)
         self.assertEqual(warm(inventory, 'selected'), 1)
 
+    def test_metadata_reads_apps_before_bundled_extensions_only(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        apps = self.root / 'Applications'
+        paths = ['Maps.app/Info.plist', 'Maps.app/PlugIns/Widget.appex/Info.plist',
+                 'Maps.app/PlugIns/Other.bundle/Info.plist', 'Other.bundle/PlugIns/Widget.appex/Info.plist',
+                 'Calendar.app/Info.plist', 'Maps.app/Resources/Widget.appex/Info.plist']
+        for name in paths:
+            info = apps / name
+            info.parent.mkdir(parents=True, exist_ok=True)
+            info.write_bytes(b'fixture')
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 3)
+            self.assertCountEqual([call.args[0] for call in opened.call_args_list[:2]], [apps / paths[0], apps / paths[4]])
+            self.assertEqual(opened.call_args_list[-1].args[0], apps / paths[1])
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 3)
+
     def test_metadata_read_follows_successful_discovery_and_preserves_selection_result(self):
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
         start = script.index('select_for_bootstrap() {')
