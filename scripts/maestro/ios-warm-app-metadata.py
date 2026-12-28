@@ -14,7 +14,7 @@ def warm_apps(volumes, version, ready):
             with (root / "System/Library/CoreServices/SystemVersion.plist").open("rb") as stream:
                 if plistlib.load(stream).get("ProductVersion") != version:
                     continue
-        except (OSError, ValueError, plistlib.InvalidFileException):
+        except (OSError, ValueError):
             continue
         return read_metadata(root, ready)
     return 0

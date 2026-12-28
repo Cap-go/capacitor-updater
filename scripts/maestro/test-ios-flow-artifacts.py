@@ -954,6 +954,8 @@ run_edge_case_once edge-direct-network-drop
         runtime = self.root / 'iOS_fixture/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS.simruntime/Contents/Resources/RuntimeRoot'
         version = runtime / 'System/Library/CoreServices/SystemVersion.plist'
         version.parent.mkdir(parents=True)
+        version.write_bytes(b'invalid plist')
+        self.assertEqual(warm(self.root, '18.5', ready), 0)
         version.write_text('<plist><dict><key>ProductVersion</key><string>18.5</string></dict></plist>')
         for name in ('Calendar.app', 'Other.bundle'):
             info = runtime / 'Applications' / name / 'Info.plist'
