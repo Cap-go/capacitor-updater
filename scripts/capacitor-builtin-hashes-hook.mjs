@@ -105,7 +105,8 @@ function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
   }
 
   const html = fs.readFileSync(indexPath, 'utf8');
-  const headMatch = /<head(?:\s[^>]*)?>/i.exec(html);
+  const htmlWithoutComments = html.replace(/<!--[\s\S]*?-->/g, (comment) => ' '.repeat(comment.length));
+  const headMatch = /<head(?:\s[^>]*)?>/i.exec(htmlWithoutComments);
   if (!headMatch) {
     return;
   }

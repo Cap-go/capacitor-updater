@@ -360,6 +360,45 @@ try {
     'existing executable bootstrap script tag must not be duplicated',
   );
 
+  // Commented <head> tag must be ignored in favor of the real <head>, and reruns must stay idempotent.
+  const bootCommentHeadRoot = path.join(tmp, 'boot-ios-comment-head-root');
+  const bootCommentHeadPublic = path.join(bootCommentHeadRoot, 'ios', 'App', 'public');
+  const bootCommentHeadPbx = path.join(bootCommentHeadRoot, 'ios', 'App', 'App.xcodeproj');
+  fs.mkdirSync(bootCommentHeadPublic, { recursive: true });
+  fs.mkdirSync(bootCommentHeadPbx, { recursive: true });
+  fs.writeFileSync(
+    path.join(bootCommentHeadPbx, 'project.pbxproj'),
+    '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
+    'utf8',
+  );
+  const commentHeadHtml =
+    '<!-- <head> --><html><head><title>App</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n';
+  const bootCommentHeadIndex = path.join(bootCommentHeadPublic, 'index.html');
+  fs.writeFileSync(bootCommentHeadIndex, commentHeadHtml, 'utf8');
+  const bootCommentHeadRun1 = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootCommentHeadRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootCommentHeadRun1.status === 0, 'commented head hook run 1 must exit 0');
+  const commentHeadAfter1 = fs.readFileSync(bootCommentHeadIndex, 'utf8');
+  assert(commentHeadAfter1.startsWith('<!-- <head> -->'), 'commented <head> must remain untouched');
+  const realHeadIdx = commentHeadAfter1.indexOf('<html><head>');
+  const insertedIdx = commentHeadAfter1.indexOf('<script src="/capgo-webview-stats-bootstrap.js"></script>');
+  assert(insertedIdx > realHeadIdx, 'bootstrap script must be inserted inside the real <head>');
+  const bootCommentHeadRun2 = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootCommentHeadRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootCommentHeadRun2.status === 0, 'commented head hook run 2 must exit 0');
+  assert(
+    fs.readFileSync(bootCommentHeadIndex, 'utf8') === commentHeadAfter1,
+    'commented head rerun must be idempotent',
+  );
+
   console.log('builtin-hashes hook ok');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

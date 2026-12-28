@@ -408,6 +408,9 @@ function findBalancedParenEnd(text, openIndex) {
 }
 
 function extractTopLevelArgLabels(argsText) {
+  if (/^(?:\s*(?:_|[A-Za-z_]\w*)\s*:)+\s*$/.test(argsText)) {
+    return [...argsText.matchAll(/([A-Za-z_]\w*)\s*:/g)].map((m) => m[1]);
+  }
   const labels = [];
   let paren = 0;
   let bracket = 0;
@@ -710,6 +713,20 @@ function runSelfTest() {
       { line: 4, rule: 'kvcSetValueForKey' },
       { line: 5, rule: 'kvcValueForKey' },
       { line: 6, rule: 'NSSelectorFromString' },
+    ],
+  );
+
+  const methodRefs = [
+    'let s1 = obj.setValue(_:forKey:)',
+    'let s2 = obj.setValue(_:forKeyPath:)',
+    'let g1 = obj.value(forKey:)',
+  ].join('\n');
+  assert.deepEqual(
+    scanSwiftSource(methodRefs, 'MethodRefs.swift').map((v) => ({ line: v.line, rule: v.rule })),
+    [
+      { line: 1, rule: 'kvcSetValueForKey' },
+      { line: 2, rule: 'kvcSetValueForKey' },
+      { line: 3, rule: 'kvcValueForKey' },
     ],
   );
 

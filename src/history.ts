@@ -100,11 +100,14 @@ function cloneHistoryStateFallback(value: unknown, seen = new WeakMap<object, un
     return seen.get(value);
   }
   if (value instanceof Date) {
-    return new Date(value.getTime());
+    const copy = new Date(value);
+    seen.set(value, copy);
+    return copy;
   }
   if (value instanceof RegExp) {
     const copy = new RegExp(value.source, value.flags);
     copy.lastIndex = value.lastIndex;
+    seen.set(value, copy);
     return copy;
   }
   if (Array.isArray(value)) {
@@ -131,16 +134,30 @@ function cloneHistoryStateFallback(value: unknown, seen = new WeakMap<object, un
     });
     return copy;
   }
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+    return value;
+  }
   if (value instanceof ArrayBuffer) {
-    return value.slice(0);
+    const copy = value.slice(0);
+    seen.set(value, copy);
+    return copy;
   }
   if (ArrayBuffer.isView(value)) {
-    const bufferCopy = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    const bufferCopy = cloneHistoryStateFallback(value.buffer, seen) as ArrayBufferLike;
     if (value instanceof DataView) {
-      return new DataView(bufferCopy);
+      const copy = new DataView(bufferCopy, value.byteOffset, value.byteLength);
+      seen.set(value, copy);
+      return copy;
     }
-    const ViewCtor = value.constructor as new (buffer: ArrayBufferLike) => ArrayBufferView;
-    return new ViewCtor(bufferCopy);
+    const ViewCtor = value.constructor as new (
+      buffer: ArrayBufferLike,
+      byteOffset: number,
+      length: number,
+    ) => ArrayBufferView;
+    const elementSize = (value as Uint8Array).BYTES_PER_ELEMENT || 1;
+    const copy = new ViewCtor(bufferCopy, value.byteOffset, value.byteLength / elementSize);
+    seen.set(value, copy);
+    return copy;
   }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
@@ -149,7 +166,12 @@ function cloneHistoryStateFallback(value: unknown, seen = new WeakMap<object, un
   const copy: Record<string, unknown> = proto === null ? Object.create(null) : {};
   seen.set(value, copy);
   for (const key of Object.keys(value)) {
-    copy[key] = cloneHistoryStateFallback((value as Record<string, unknown>)[key], seen);
+    Object.defineProperty(copy, key, {
+      value: cloneHistoryStateFallback((value as Record<string, unknown>)[key], seen),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return copy;
 }
@@ -292,6 +314,10 @@ if (isBrowser) {
     let pendingRestoreOffset = 0;
     let pendingRestoreNavIndex: number | null = null;
     let pendingRestoreMutated = false;
+    let pendingRestorePhysicalStateFingerprint: string | null = null;
+    let pendingRestoreLandedStateFingerprint: string | null = null;
+    let pendingRestoreSyncTurn = false;
+    let pendingRestoreTurnToken = 0;
     let reconciledPopstateToken = 0;
     let pendingReconciledToken = 0;
     let pendingReconciledTimer: ReturnType<typeof setTimeout> | null = null;
@@ -672,16 +698,22 @@ if (isBrowser) {
     };
 
     const clearPendingRestore = () => {
+      pendingRestoreTurnToken += 1;
       pendingRestorePhysicalIndex = null;
       pendingRestoreOffset = 0;
       pendingRestoreNavIndex = null;
       pendingRestoreMutated = false;
+      pendingRestorePhysicalStateFingerprint = null;
+      pendingRestoreLandedStateFingerprint = null;
+      pendingRestoreSyncTurn = false;
     };
 
     const finalizeRestoreNavigation = (
       shouldDispatchPopstate: boolean,
       pendingOffset: number,
       physicalIndex: number,
+      physicalStateFingerprint: string | null,
+      landedStateFingerprint: string | null,
     ) => {
       clearPendingRestore();
       if (shouldDispatchPopstate) {
@@ -693,6 +725,15 @@ if (isBrowser) {
         pendingRestoreOffset = pendingOffset;
         pendingRestoreNavIndex = getNavigationEntryIndex(win);
         pendingRestoreMutated = false;
+        pendingRestorePhysicalStateFingerprint = physicalStateFingerprint;
+        pendingRestoreLandedStateFingerprint = landedStateFingerprint;
+        pendingRestoreSyncTurn = true;
+        const turnToken = ++pendingRestoreTurnToken;
+        Promise.resolve().then(() => {
+          if (pendingRestoreTurnToken === turnToken) {
+            pendingRestoreSyncTurn = false;
+          }
+        });
         try {
           history.go(pendingOffset);
         } catch {
@@ -915,11 +956,15 @@ if (isBrowser) {
       let pendingOffset = 0;
       let shouldDispatchPopstate = false;
       const originState = history.state;
+      const tailIdx = stored.stack.length - 1;
+      const tailState = startupStates[tailIdx]?.hasState ? startupStates[tailIdx].state : originState;
       const targetState = startupStates[targetIndex]?.hasState ? startupStates[targetIndex].state : originState;
+      const tailStateFingerprint = fingerprintRewindState(tailState);
+      const targetStateFingerprint = fingerprintRewindState(targetState);
       isRestoring = true;
       try {
         rebuildHistoryEntries(stored.stack, normalizedCurrent, replaceState, pushState, originState);
-        const offset = targetIndex - (stored.stack.length - 1);
+        const offset = targetIndex - tailIdx;
         if (offset === 0) {
           replaceState.call(history, targetState, document.title, stored.stack[targetIndex]);
           shouldDispatchPopstate = true;
@@ -934,7 +979,13 @@ if (isBrowser) {
       } finally {
         isRestoring = false;
       }
-      finalizeRestoreNavigation(shouldDispatchPopstate, pendingOffset, stored.stack.length - 1);
+      finalizeRestoreNavigation(
+        shouldDispatchPopstate,
+        pendingOffset,
+        tailIdx,
+        tailStateFingerprint,
+        targetStateFingerprint,
+      );
     };
 
     const scheduleRestore = () => {
@@ -1090,7 +1141,20 @@ if (isBrowser) {
           }
         } else {
           const expectedPhysicalUrl = stored.stack[pendingRestorePhysicalIndex];
-          alreadyLanded = Boolean(preUrl && expectedPhysicalUrl && preUrl !== expectedPhysicalUrl);
+          const expectedLandedUrl =
+            landedIndex >= 0 && landedIndex < stored.stack.length ? stored.stack[landedIndex] : undefined;
+          if (preUrl && expectedPhysicalUrl && preUrl !== expectedPhysicalUrl) {
+            alreadyLanded = true;
+          } else if (expectedPhysicalUrl && expectedLandedUrl && expectedPhysicalUrl === expectedLandedUrl) {
+            const curFp = fingerprintRewindState(history.state);
+            if (pendingRestorePhysicalStateFingerprint !== pendingRestoreLandedStateFingerprint && curFp !== null) {
+              alreadyLanded = curFp === pendingRestoreLandedStateFingerprint;
+            } else {
+              alreadyLanded = !pendingRestoreSyncTurn;
+            }
+          } else {
+            alreadyLanded = false;
+          }
         }
         if (alreadyLanded) {
           clearPendingRestore();
@@ -1277,6 +1341,7 @@ if (isBrowser) {
             }
             record(url, false);
             pendingRestorePhysicalIndex += 1;
+            pendingRestorePhysicalStateFingerprint = fingerprintRewindState(history.state);
             if (pendingRestoreNavIndex !== null) {
               pendingRestoreNavIndex = getNavigationEntryIndex(win);
             }
@@ -1320,6 +1385,7 @@ if (isBrowser) {
               writeStored(stored.stack, alignedIdx);
             }
             record(url, true);
+            pendingRestorePhysicalStateFingerprint = fingerprintRewindState(history.state);
             if (pendingRestoreNavIndex !== null) {
               pendingRestoreNavIndex = getNavigationEntryIndex(win);
             }
@@ -1412,6 +1478,7 @@ if (isBrowser) {
         if (wasPending) {
           if (!hadSaved) {
             clearPhysicalTracking();
+            clearStartupMetadata();
             if (bufferedHistory.stack.length > 0) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
               hasRestored = true;
@@ -1427,6 +1494,7 @@ if (isBrowser) {
       delete win.__capgoKeepUrlPathAfterReload;
       clearPhysicalTracking();
       clearPendingRewind();
+      clearStartupMetadata();
       setFeatureActive(false);
       if (wasPending) {
         unpatchHistory();
