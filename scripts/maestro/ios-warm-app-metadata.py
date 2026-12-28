@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import plistlib
 import sys
+from xml.parsers.expat import ExpatError
 
 
 def warm_apps(volumes, version, ready):
@@ -12,9 +13,10 @@ def warm_apps(volumes, version, ready):
             break
         try:
             with (root / "System/Library/CoreServices/SystemVersion.plist").open("rb") as stream:
-                if plistlib.load(stream).get("ProductVersion") != version:
+                metadata = plistlib.load(stream)
+                if not isinstance(metadata, dict) or metadata.get("ProductVersion") != version:
                     continue
-        except (OSError, ValueError):
+        except (OSError, ValueError, ExpatError):
             continue
         return read_metadata(root, ready)
     return 0

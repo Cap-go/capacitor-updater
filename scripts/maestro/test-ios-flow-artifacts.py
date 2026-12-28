@@ -961,6 +961,14 @@ run_edge_case_once edge-direct-network-drop
             info = runtime / 'Applications' / name / 'Info.plist'
             info.parent.mkdir(parents=True)
             info.write_bytes(b'fixture')
+        volumes = mock.Mock()
+        broken = self.root / 'broken'
+        malformed = broken / version.relative_to(runtime)
+        malformed.parent.mkdir(parents=True)
+        volumes.glob.return_value = [broken, runtime]
+        for data in (b'<?xml version="1.0"?><plist><dict>', b'<plist><array/></plist>'):
+            malformed.write_bytes(data)
+            self.assertEqual(warm(volumes, '18.5', ready), 1)
         self.assertEqual(warm(self.root, '26.2', ready), 0)
         self.assertEqual(warm(self.root, '18.5', ready), 1)
         ready.touch()
