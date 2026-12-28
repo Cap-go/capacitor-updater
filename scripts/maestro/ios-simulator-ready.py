@@ -320,9 +320,9 @@ def wait_for_ui_recovery(device, drain_until, next_scan):
         next_scan = pause_between_probes(finished, next_scan)
 
 
-def pause_between_probes(finished, next_scan, *, pause=HOSTED_STAGE_LIMIT):
+def pause_between_probes(finished, next_scan, *, pause=HOSTED_STAGE_LIMIT, scan_ahead=0):
     # Charge host-side scans to the existing quiet interval.
-    if next_scan is not None and finished >= next_scan:
+    if next_scan is not None and finished + scan_ahead >= next_scan:
         next_scan = scan_background_services()
         pause -= time.monotonic() - finished
     if pause > 0:
@@ -414,7 +414,11 @@ def wait_for_preference_recovery(device, next_scan):
         # Count each read and scan toward the spacing between starts.
         misses += 1
         pause = isolated_read_pause(misses, elapsed)
-        next_scan = pause_between_probes(finished, next_scan, pause=pause)
+        # Stock widgets can launch between the usual 15s snapshots.
+        # During sustained stalls after a long boot, check after 6s
+        # instead. Keep the normal deadline for the next paired probe.
+        scan_ahead = 3 * MAX_LATENCY if misses >= 3 and short_probe_window() else 0
+        next_scan = pause_between_probes(finished, next_scan, pause=pause, scan_ahead=scan_ahead)
 
 
 def wait_for_preflight(device, required):
