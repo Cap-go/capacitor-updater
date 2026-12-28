@@ -80,6 +80,11 @@ public class CapgoUpdater {
     private static final String FALLBACK_VERSION = "pastVersion";
     private static final String NEXT_VERSION = "nextVersion";
     private static final Object nextBundleLock = new Object();
+    // Guarded by nextBundleLock: changes whenever the stored next bundle does, so a rollback can tell
+    // whether its queue snapshot is still its own.
+    private static long nextBundleGeneration = 0;
+    // Guarded by nextBundleLock: the last bundle queued since a preview start captured the queue.
+    private static String queuedSincePreviewCapture = null;
     private static final String PREVIEW_FALLBACK_VERSION = "previewFallbackVersion";
     private static final String PENDING_DELETE_IDS = "pendingDeleteIds";
     private static final String PENDING_DELETE_NO_CANCEL_IDS = "pendingDeleteNoCancelIds";
@@ -3617,21 +3622,28 @@ public class CapgoUpdater {
 
         final String currentBundlePath;
         final String fallbackBundleId;
-        final String nextBundleId;
+        // Guarded by nextBundleLock once shared with prepareResetStateForTransition.
+        String nextBundleId;
+        long nextBundleGeneration;
 
         ResetState(final String currentBundlePath, final String fallbackBundleId, final String nextBundleId) {
             this.currentBundlePath = currentBundlePath;
             this.fallbackBundleId = fallbackBundleId;
             this.nextBundleId = nextBundleId;
+            synchronized (nextBundleLock) {
+                this.nextBundleGeneration = CapgoUpdater.nextBundleGeneration;
+            }
         }
     }
 
     ResetState captureResetState() {
-        return new ResetState(
-            this.getCurrentBundlePath(),
-            this.prefs.getString(FALLBACK_VERSION, BundleInfo.ID_BUILTIN),
-            this.prefs.getString(NEXT_VERSION, null)
-        );
+        synchronized (nextBundleLock) {
+            return new ResetState(
+                this.getCurrentBundlePath(),
+                this.prefs.getString(FALLBACK_VERSION, BundleInfo.ID_BUILTIN),
+                this.prefs.getString(NEXT_VERSION, null)
+            );
+        }
     }
 
     void restoreResetState(final ResetState state) {
@@ -3665,10 +3677,9 @@ public class CapgoUpdater {
 
         synchronized (nextBundleLock) {
             this.editor.putString(FALLBACK_VERSION, fallbackBundleId);
-            if (state.nextBundleId == null || state.nextBundleId.isEmpty()) {
-                this.editor.remove(NEXT_VERSION);
-            } else {
-                this.editor.putString(NEXT_VERSION, state.nextBundleId);
+            // A queue changed by another operation since the snapshot, even to empty, is not ours to restore.
+            if (state.nextBundleGeneration == nextBundleGeneration) {
+                this.storeNextBundleId(state.nextBundleId == null || state.nextBundleId.isEmpty() ? null : state.nextBundleId);
             }
             this.editor.commit();
         }
@@ -3679,6 +3690,21 @@ public class CapgoUpdater {
             state.fallbackBundleId == null || state.fallbackBundleId.isEmpty() ? BundleInfo.ID_BUILTIN : state.fallbackBundleId;
         this.editor.putString(FALLBACK_VERSION, fallbackBundleId);
         this.editor.commit();
+    }
+
+    /**
+     * Stages builtin and clears the queue for a transition that may roll back to {@code state}. A queue
+     * changed since the snapshot is captured again first, atomically with the clear.
+     */
+    void prepareResetStateForTransition(final ResetState state) {
+        synchronized (nextBundleLock) {
+            if (state.nextBundleGeneration != nextBundleGeneration) {
+                final BundleInfo next = this.getNextBundle();
+                state.nextBundleId = next == null ? null : next.getId();
+            }
+            this.prepareResetStateForTransition();
+            state.nextBundleGeneration = nextBundleGeneration;
+        }
     }
 
     void prepareResetStateForTransition() {
@@ -5721,6 +5747,45 @@ public class CapgoUpdater {
         return this.getBundleInfo(id);
     }
 
+    /** The queue a preview start must restore on exit; later queue writes are tracked from here. */
+    BundleInfo captureNextBundleForPreview() {
+        synchronized (nextBundleLock) {
+            queuedSincePreviewCapture = null;
+            return this.getNextBundle();
+        }
+    }
+
+    /** The queued bundle, or the last one queued since the preview capture if it was installed meanwhile. */
+    BundleInfo getNextBundleSincePreviewCapture() {
+        synchronized (nextBundleLock) {
+            final BundleInfo next = this.getNextBundle();
+            return next != null || queuedSincePreviewCapture == null ? next : this.getBundleInfo(queuedSincePreviewCapture);
+        }
+    }
+
+    /** Clears the queue for good: a preview exit must not restore the discarded bundle either. */
+    boolean discardNextBundleIfMatches(final String discardedBundleId) {
+        synchronized (nextBundleLock) {
+            if (!this.clearNextBundleIfMatches(discardedBundleId)) {
+                return false;
+            }
+            queuedSincePreviewCapture = null;
+            return true;
+        }
+    }
+
+    // Call with nextBundleLock held; the caller commits.
+    private void storeNextBundleId(final String id) {
+        if (!Objects.equals(id, this.prefs.getString(NEXT_VERSION, null))) {
+            nextBundleGeneration++;
+        }
+        if (id == null) {
+            this.editor.remove(NEXT_VERSION);
+        } else {
+            this.editor.putString(NEXT_VERSION, id);
+        }
+    }
+
     public boolean clearNextBundleIfCurrent() {
         return this.clearNextBundleIfMatches(this.getCurrentBundle().getId());
     }
@@ -5790,7 +5855,7 @@ public class CapgoUpdater {
                 return false;
             }
             if (next == null) {
-                this.editor.remove(NEXT_VERSION);
+                this.storeNextBundleId(null);
             } else {
                 final BundleInfo newBundle = this.getBundleInfo(next);
                 if (!newBundle.isBuiltin() && !this.bundleExists(next)) {
@@ -5800,7 +5865,8 @@ public class CapgoUpdater {
                     logger.info("Bundle " + next + " is already the current successful bundle. Skip next().");
                     return true;
                 }
-                this.editor.putString(NEXT_VERSION, next);
+                this.storeNextBundleId(next);
+                queuedSincePreviewCapture = next;
                 this.setBundleStatus(next, BundleStatus.PENDING);
                 bundleToNotify = newBundle;
             }

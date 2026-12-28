@@ -383,6 +383,182 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void automaticUpdateInstalledDuringPreviewStartIsRestored() throws Exception {
+        checkAutomaticUpdateDuringPreviewStart(false, false);
+    }
+
+    @Test
+    public void automaticUpdateInstalledDuringOverlappingPreviewStartsIsRestored() throws Exception {
+        checkAutomaticUpdateDuringPreviewStart(true, false);
+    }
+
+    @Test
+    public void automaticUpdateDiscardedDuringPreviewStartStaysDiscarded() throws Exception {
+        checkAutomaticUpdateDuringPreviewStart(false, true);
+    }
+
+    private void checkAutomaticUpdateDuringPreviewStart(boolean overlapping, boolean discarded) throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo older = retainedBundle(updater, "older00001", "2.2.0");
+        BundleInfo update = retainedBundle(updater, "update0001", discarded ? "1.9.9" : "2.3.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, retainedBundle(updater, "preview001", "2.4.0"));
+        org.mockito.Mockito.doReturn(mock(com.getcapacitor.PluginConfig.class)).when(plugin).getConfig();
+        org.mockito.Mockito.doReturn(true).when(plugin)._reload();
+        assertTrue(updater.set(live));
+        assertTrue(updater.setNextBundle(older.getId()));
+        updater.builtinMinimum = true;
+        CapgoUpdater.BackgroundDownloadContext owner = new CapgoUpdater.BackgroundDownloadContext(0, false);
+        org.robolectric.util.ReflectionHelpers.setField(plugin, "backgroundDownloadContext", owner);
+        java.lang.reflect.Method queue = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+            "queueBackgroundUpdateResponse",
+            String.class,
+            boolean.class,
+            CapgoUpdater.BackgroundDownloadContext.class
+        );
+        queue.setAccessible(true);
+        PluginCall first = mock(PluginCall.class);
+        PluginCall second = mock(PluginCall.class);
+        PluginCall consume = mock(PluginCall.class);
+        when(consume.getBoolean("toLastSuccessful", false)).thenReturn(false);
+        when(consume.getBoolean("usePendingBundle", false)).thenReturn(true);
+        when(first.getString("name")).thenAnswer((invocation) -> {
+            assertFalse(plugin.previewSessionEnabled);
+            assertEquals(Boolean.TRUE, queue.invoke(plugin, update.getId(), false, owner));
+            assertEquals(update.getId(), updater.getNextBundle().getId());
+            if (discarded) {
+                plugin.reload(consume);
+            } else {
+                plugin.reset(consume);
+            }
+            verify(consume).resolve();
+            assertNull(updater.getNextBundle());
+            if (overlapping) {
+                plugin.startPreviewSession(second);
+                verify(second).resolve();
+            }
+            return "first";
+        });
+        plugin.startPreviewSession(first);
+        verify(first).resolve();
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+        BundleInfo restored = updater.getNextBundle();
+        assertEquals(discarded ? null : update.getId(), restored == null ? null : restored.getId());
+    }
+
+    @Test
+    public void failedResetPreservesReloadFloorDiscard() throws Exception {
+        checkFailedResetPreservesReloadFloorDiscard(false);
+    }
+
+    @Test
+    public void failedLastSuccessfulResetPreservesReloadFloorDiscard() throws Exception {
+        checkFailedResetPreservesReloadFloorDiscard(true);
+    }
+
+    private void checkFailedResetPreservesReloadFloorDiscard(boolean toLastSuccessful) throws Exception {
+        StatsCapturingUpdater updater = org.mockito.Mockito.spy(activationUpdater());
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo fallback = retainedBundle(updater, "fallback01", "2.0.5");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, retainedBundle(updater, "preview001", "2.4.0"));
+        org.mockito.Mockito.doNothing().when(plugin).restoreLiveBundleStateAfterFailedReload();
+        assertTrue(updater.set(live));
+        updater.prefs.edit().putString("pastVersion", fallback.getId()).commit();
+        assertEquals(fallback.getId(), updater.getFallbackBundle().getId());
+        assertTrue(updater.setNextBundle(retainedBundle(updater, "queued0001", "1.9.9").getId()));
+        updater.builtinMinimum = true;
+        PluginCall reload = mock(PluginCall.class);
+        // The current bundle's reload succeeds; the overlapping reset's reload then fails.
+        org.mockito.Mockito.doReturn(true).doReturn(false).when(plugin)._reload();
+        org.mockito.Mockito.doAnswer((invocation) -> {
+            Object captured = invocation.callRealMethod();
+            plugin.reload(reload);
+            assertNull(updater.getNextBundle());
+            return captured;
+        })
+            .when(updater)
+            .captureResetState();
+        PluginCall reset = mock(PluginCall.class);
+        when(reset.getBoolean("toLastSuccessful", false)).thenReturn(toLastSuccessful);
+        when(reset.getBoolean("usePendingBundle", false)).thenReturn(false);
+        plugin.reset(reset);
+        verify(reload).resolve();
+        verify(reset).reject("Reset failed");
+        assertEquals(live.getId(), updater.getCurrentBundle().getId());
+        assertEquals(fallback.getId(), updater.getFallbackBundle().getId());
+        assertNull("Reset rollback restored a bundle discarded by reload", updater.getNextBundle());
+    }
+
+    @Test
+    public void failedTransitionsKeepNewerQueueAndOtherwiseRestoreIt() throws Exception {
+        List<String> mismatches = new ArrayList<>();
+        for (String transition : List.of("reset", "fallback", "pending", "reload", "preview")) {
+            for (String change : List.of("none", "next", "discard")) {
+                String label = transition + "/" + change;
+                StatsCapturingUpdater updater = activationUpdater();
+                BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+                BundleInfo queued = retainedBundle(updater, "queued0001", "2.2.0");
+                BundleInfo newer = retainedBundle(updater, "newer00001", "2.3.0");
+                BundleInfo old = retainedBundle(updater, "old0000001", "1.9.9");
+                CapacitorUpdaterPlugin plugin = previewPlugin(updater, retainedBundle(updater, "preview001", "2.4.0"));
+                org.mockito.Mockito.doNothing().when(plugin).restoreLiveBundleStateAfterFailedReload();
+                assertTrue(updater.set(live));
+                updater.prefs
+                    .edit()
+                    .putString("pastVersion", retainedBundle(updater, "fallback01", "2.0.5").getId())
+                    .commit();
+                assertTrue(updater.setNextBundle(queued.getId()));
+                updater.builtinMinimum = true;
+                java.util.concurrent.atomic.AtomicBoolean changed = new java.util.concurrent.atomic.AtomicBoolean();
+                org.mockito.stubbing.Answer<Boolean> reload = (invocation) -> {
+                    if (!changed.compareAndSet(false, true)) {
+                        return true;
+                    }
+                    if (change.equals("next")) {
+                        PluginCall next = mock(PluginCall.class);
+                        when(next.getString("id")).thenReturn(newer.getId());
+                        plugin.next(next);
+                        verify(next).resolve(any(com.getcapacitor.JSObject.class));
+                    } else if (change.equals("discard")) {
+                        assertTrue(updater.setNextBundle(old.getId()));
+                        PluginCall discard = mock(PluginCall.class);
+                        org.robolectric.util.ReflectionHelpers.setField(plugin, "previewSessionEnabled", false);
+                        plugin.reload(discard);
+                        verify(discard).resolve();
+                        assertNull(label, updater.getNextBundle());
+                    }
+                    return false;
+                };
+                org.mockito.Mockito.doAnswer(reload).when(plugin)._reload();
+                org.mockito.Mockito.doAnswer(reload).when(plugin).reloadWithoutWaitingForAppReady();
+                PluginCall call = mock(PluginCall.class);
+                when(call.getBoolean("toLastSuccessful", false)).thenReturn(transition.equals("fallback"));
+                when(call.getBoolean("usePendingBundle", false)).thenReturn(transition.equals("pending"));
+                if (transition.equals("preview")) {
+                    assertTrue(updater.setPreviewFallbackBundle(live.getId()));
+                    assertFalse(plugin.leavePreviewSessionFromShakeMenu());
+                } else if (transition.equals("reload")) {
+                    plugin.reload(call);
+                    verify(call).reject("Reload failed after applying pending bundle: 2.2.0");
+                } else {
+                    plugin.reset(call);
+                    verify(call).reject("Reset failed");
+                }
+                assertTrue(label, changed.get());
+                assertEquals(label, live.getId(), updater.getCurrentBundle().getId());
+                BundleInfo next = updater.getNextBundle();
+                String expected = change.equals("none") ? queued.getId() : change.equals("next") ? newer.getId() : null;
+                String actual = next == null ? null : next.getId();
+                if (!java.util.Objects.equals(expected, actual)) {
+                    mismatches.add(label + " expected " + expected + " but was " + actual);
+                }
+            }
+        }
+        assertEquals(List.of(), mismatches);
+    }
+
+    @Test
     public void embeddedSpacesCannotRaiseFloorVersion() throws IOException {
         StatsCapturingUpdater updater = activationUpdater();
         updater.versionBuild = "10.0.0";

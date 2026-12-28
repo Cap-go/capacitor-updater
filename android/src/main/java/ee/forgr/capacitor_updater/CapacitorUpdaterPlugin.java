@@ -4697,7 +4697,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return true;
         }
         synchronized (this.previewSelectionLock) {
-            if (this.implementation.clearNextBundleIfMatches(pending.getId())) {
+            if (this.implementation.discardNextBundleIfMatches(pending.getId())) {
                 logger.warn("Discarded pending bundle below native version on reload: " + pending.getId());
                 // A discard during preview startup must not come back when the preview exits.
                 if (!Boolean.TRUE.equals(this.previewSessionEnabled) && this.previewStartOwnsFallback()) {
@@ -4727,7 +4727,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     logger.info("Applying pending bundle before reload: " + next.getVersionName());
                     final boolean didApplyPendingBundle;
                     if (next.isBuiltin()) {
-                        this.implementation.prepareResetStateForTransition();
+                        this.implementation.prepareResetStateForTransition(previousState);
                         didApplyPendingBundle = true;
                     } else {
                         didApplyPendingBundle = this.implementation.stagePendingReload(next);
@@ -4886,7 +4886,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
 
-        this.savePreviewPreviousNextBundle(this.implementation.getNextBundle());
+        this.savePreviewPreviousNextBundle(this.implementation.captureNextBundleForPreview());
         this.editor.putString(PREVIEW_PREVIOUS_APP_ID_PREF_KEY, this.implementation.appId);
         if (this.prefs.contains(DEFAULT_CHANNEL_PREF_KEY)) {
             this.editor.putString(PREVIEW_PREVIOUS_DEFAULT_CHANNEL_PREF_KEY, this.prefs.getString(DEFAULT_CHANNEL_PREF_KEY, ""));
@@ -4916,8 +4916,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (!Boolean.TRUE.equals(this.previewSessionEnabled)) {
                 this.previewSessionEnabled = true;
                 // Automatic updates can queue after fallback capture. Only the first start owns the live queue.
-                // An empty queue means the saved bundle was installed meanwhile, so exit must queue it again.
-                final BundleInfo pending = this.implementation.getNextBundle();
+                // Null means the saved bundle was installed meanwhile, so exit must queue it again.
+                final BundleInfo pending = this.implementation.getNextBundleSincePreviewCapture();
                 if (pending != null) {
                     this.savePreviewPreviousNextBundle(pending);
                 }
@@ -6105,7 +6105,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("Pending bundle is not installable");
                 return false;
             }
-            this.implementation.prepareResetStateForTransition();
+            this.implementation.prepareResetStateForTransition(previousState);
             logger.info("Resetting to pending bundle: " + pending.getVersionName());
             final boolean didApplyPendingBundle;
             if (pending.isBuiltin()) {
@@ -6143,7 +6143,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         if (Boolean.TRUE.equals(toLastSuccessful) && !fallback.isBuiltin()) {
             if (this.implementation.canSet(fallback) && this.implementation.meetsBuiltinMinimum(fallback)) {
-                this.implementation.prepareResetStateForTransition();
+                this.implementation.prepareResetStateForTransition(previousState);
                 logger.info("Resetting to: " + fallback);
                 if (this.implementation.set(fallback)) {
                     this.implementation.preserveFallbackForWatchdog(previousState);
@@ -6183,7 +6183,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
 
-        this.implementation.prepareResetStateForTransition();
+        this.implementation.prepareResetStateForTransition(previousState);
         logger.info("Resetting to native.");
         if (this._reload()) {
             this.implementation.finalizeResetTransition(previousBundleName, internal);
