@@ -28,6 +28,9 @@ final class CliCryptoFixtureTests: XCTestCase {
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-cli-fixtures-\(UUID().uuidString)")
+        #if !CAPGO_UPDATER_ENCRYPTION
+        throw XCTSkip("Encryption is not compiled into this configuration")
+        #endif
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         // Zip downloads are staged in Documents, which a fresh simulator without a host app may not have yet.
         if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
