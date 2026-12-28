@@ -400,7 +400,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
     private static let legacySplashscreenResultHandlerName = "capgoSplashscreenResult"
     private weak var legacySplashscreenWebView: WKWebView?
-    private var legacySplashscreenCompletions: [String: (Any?, Error?) -> Void] = [:]
+    private var legacySplashscreenCompletions: [String: (requestToken: Int, completion: (Any?, Error?) -> Void)] = [:]
     private let legacySplashscreenTimeoutSeconds: TimeInterval = 2.0
     #endif
     private var autoDeleteFailed = false
@@ -4055,7 +4055,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     // iOS < 14 fallback for v5/v6 LTS branches (deployment target 13.4), which have no awaitable JS API.
     // Posts success/error back through a main-frame-checked WKScriptMessageHandler keyed by a per-call UUID nonce.
-    private func splashscreenLegacyBridgeScript(for action: SplashscreenAction, invocationId: String) -> String {
+    private func splashscreenLegacyBridgeScript(for action: SplashscreenAction, invocationId: String, requestToken: Int) -> String {
         let optionsJSON = self.splashscreenOptionsJSON(methodName: action.methodName)
         return """
         (function() {
@@ -4066,6 +4066,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
           }
           try {
+            var latest = window.__capgoSplashscreenToken || 0;
+            if (\(requestToken) < latest) {
+              report(false, 'Superseded splashscreen request');
+              return;
+            }
+            window.__capgoSplashscreenToken = \(requestToken);
             var cap = window.Capacitor;
             if (!cap || typeof cap.nativePromise !== 'function') {
               report(false, 'Capacitor bridge not ready');
@@ -4108,16 +4114,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             guard let id = dict["id"] as? String,
                   !id.isEmpty,
-                  let completion = self.legacySplashscreenCompletions.removeValue(forKey: id) else {
+                  let entry = self.legacySplashscreenCompletions.removeValue(forKey: id) else {
+                return
+            }
+            guard entry.requestToken == self.splashscreenInvocationToken else {
                 return
             }
             let ok = (dict["ok"] as? Bool) ?? false
             if ok {
-                completion(nil, nil)
+                entry.completion(nil, nil)
             } else {
                 let rawError = (dict["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let message = (rawError?.isEmpty == false ? rawError : nil) ?? "Legacy splashscreen bridge invocation failed"
-                completion(nil, NSError(domain: "CapacitorUpdater", code: -1, userInfo: [NSLocalizedDescriptionKey: message]))
+                entry.completion(nil, NSError(domain: "CapacitorUpdater", code: -1, userInfo: [NSLocalizedDescriptionKey: message]))
             }
         }
         if Thread.isMainThread {
@@ -4136,18 +4145,20 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         completion: @escaping (Any?, Error?) -> Void
     ) -> String {
         let invocationId = UUID().uuidString
-        self.legacySplashscreenCompletions[invocationId] = completion
-        let script = self.splashscreenLegacyBridgeScript(for: action, invocationId: invocationId)
+        self.legacySplashscreenCompletions[invocationId] = (requestToken: requestToken, completion: completion)
+        let script = self.splashscreenLegacyBridgeScript(for: action, invocationId: invocationId, requestToken: requestToken)
         evalScript(script)
         DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
             guard let self else {
                 return
             }
-            guard let pendingCompletion = self.legacySplashscreenCompletions.removeValue(forKey: invocationId) else {
+            guard let entry = self.legacySplashscreenCompletions.removeValue(forKey: invocationId) else {
                 return
             }
-            _ = requestToken
-            pendingCompletion(
+            guard entry.requestToken == self.splashscreenInvocationToken else {
+                return
+            }
+            entry.completion(
                 nil,
                 NSError(
                     domain: "CapacitorUpdater",

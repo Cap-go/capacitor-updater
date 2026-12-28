@@ -4978,6 +4978,7 @@ class CapacitorUpdaterTests: XCTestCase {
     #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
     func testLegacySplashscreenMessageHandlerReportsSuccessFailureAndTimeout() {
         let plugin = CapacitorUpdaterPlugin()
+        plugin.advanceSplashscreenInvocationTokenForTesting()
 
         // 1. Success callback completes with nil error and ignores duplicate messages.
         var successResults: [Error?] = []
@@ -4991,6 +4992,8 @@ class CapacitorUpdaterTests: XCTestCase {
         )
         XCTAssertTrue(capturedScript.contains("capgoSplashscreenResult"))
         XCTAssertTrue(capturedScript.contains("id: '\(successId)'"))
+        XCTAssertTrue(capturedScript.contains("__capgoSplashscreenToken"))
+        XCTAssertTrue(capturedScript.contains("1 < latest"))
         // Subframe message carrying the live nonce must be ignored so the main-frame result still completes.
         plugin.handleLegacySplashscreenMessage(["id": successId, "ok": false, "error": "spoofed subframe"], isMainFrame: false)
         XCTAssertEqual(successResults.count, 0)
@@ -5030,6 +5033,58 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(timeoutResults.count, 1)
         XCTAssertNotNil(timeoutResults[0])
         XCTAssertTrue(timeoutResults[0]?.localizedDescription.contains("timed out") == true)
+
+        // 4. Superseded show (token 1) is ignored after hide advances the token to 2, while
+        // a document replacement during hide (no callback for token 2) still times out to trigger retry.
+        var staleShowResults: [Error?] = []
+        let staleShowTimeoutId = plugin.dispatchLegacySplashscreenInvocation(
+            for: .show,
+            requestToken: 1,
+            timeoutSeconds: 0.05,
+            evalScript: { _ in },
+            completion: { _, error in staleShowResults.append(error) }
+        )
+        let staleShowMessageId = plugin.dispatchLegacySplashscreenInvocation(
+            for: .show,
+            requestToken: 1,
+            timeoutSeconds: 1.0,
+            evalScript: { _ in },
+            completion: { _, error in staleShowResults.append(error) }
+        )
+        plugin.advanceSplashscreenInvocationTokenForTesting()
+        plugin.handleLegacySplashscreenMessage(["id": staleShowMessageId, "ok": true])
+
+        var currentHideResults: [Error?] = []
+        var hideScript = ""
+        let currentHideId = plugin.dispatchLegacySplashscreenInvocation(
+            for: .hide,
+            requestToken: 2,
+            timeoutSeconds: 1.0,
+            evalScript: { hideScript = $0 },
+            completion: { _, error in currentHideResults.append(error) }
+        )
+        XCTAssertTrue(hideScript.contains("2 < latest"))
+        plugin.handleLegacySplashscreenMessage(["id": currentHideId, "ok": true])
+        XCTAssertEqual(currentHideResults.count, 1)
+        XCTAssertNil(currentHideResults[0])
+
+        let hideRetryExpectation = expectation(description: "document replacement during hide times out for retry")
+        var hideRetryResults: [Error?] = []
+        _ = plugin.dispatchLegacySplashscreenInvocation(
+            for: .hide,
+            requestToken: 2,
+            timeoutSeconds: 0.05,
+            evalScript: { _ in },
+            completion: { _, error in
+                hideRetryResults.append(error)
+                hideRetryExpectation.fulfill()
+            }
+        )
+        wait(for: [hideRetryExpectation], timeout: 1.0)
+        plugin.handleLegacySplashscreenMessage(["id": staleShowTimeoutId, "ok": true])
+        XCTAssertEqual(staleShowResults.count, 0)
+        XCTAssertEqual(hideRetryResults.count, 1)
+        XCTAssertTrue(hideRetryResults[0]?.localizedDescription.contains("timed out") == true)
     }
     #endif
 

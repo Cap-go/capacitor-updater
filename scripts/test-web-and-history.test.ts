@@ -2280,7 +2280,10 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       const { getCallback } = captureKeepUrlPathListener(env);
       await loadHistoryFresh();
       const date = new Date('2026-06-01T12:34:56.789Z');
-      const map = new Map<string, unknown>([['k', { nested: 42 }]]);
+      const map = new Map<unknown, unknown>([
+        ['k', { nested: 42 }],
+        [date, 'selected'],
+      ]);
       const set = new Set<string>(['one', 'two']);
       const regex = /abc/gi;
       regex.lastIndex = 2;
@@ -2290,7 +2293,20 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       view[0] = 0x1234;
       view[1] = 0x5678;
       const dataView = new DataView(sharedBuffer, 2, 4);
-      const circular: Record<string, unknown> = { date, map, set, regex, bytes, view, viewAlias: view, dataView };
+      const ownProto = JSON.parse('{"__proto__":{"route":"detail"},"ok":1}') as Record<string, unknown>;
+      const circular: Record<string, unknown> = {
+        date,
+        regex,
+        regexAlias: regex,
+        map,
+        set,
+        bytes,
+        sharedBuffer,
+        view,
+        viewAlias: view,
+        dataView,
+        ownProto,
+      };
       circular.self = circular;
 
       env.history.pushState(circular, '', '/c');
@@ -2307,29 +2323,39 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       expect(restored.date).toBeInstanceOf(Date);
       expect((restored.date as Date).toISOString()).toBe('2026-06-01T12:34:56.789Z');
       expect(restored.map).toBeInstanceOf(Map);
-      expect((restored.map as Map<string, unknown>).get('k')).toEqual({ nested: 42 });
+      const restoredMap = restored.map as Map<unknown, unknown>;
+      expect(restoredMap.get('k')).toEqual({ nested: 42 });
+      expect(restoredMap.get(restored.date)).toBe('selected');
       expect(restored.set).toBeInstanceOf(Set);
       expect(Array.from(restored.set as Set<string>)).toEqual(['one', 'two']);
       expect(restored.regex).toBeInstanceOf(RegExp);
+      expect(restored.regexAlias).toBe(restored.regex);
       expect((restored.regex as RegExp).source).toBe('abc');
       expect((restored.regex as RegExp).flags).toBe('gi');
       expect((restored.regex as RegExp).lastIndex).toBe(2);
       expect(restored.bytes).toBeInstanceOf(Uint8Array);
       expect(Array.from(restored.bytes as Uint8Array)).toEqual([1, 2, 3]);
+      const restoredBuffer = restored.sharedBuffer as ArrayBuffer;
       const restoredView = restored.view as Uint16Array;
       const restoredDataView = restored.dataView as DataView;
+      expect(restoredBuffer).toBeInstanceOf(ArrayBuffer);
+      expect(restoredBuffer.byteLength).toBe(8);
       expect(restoredView).toBeInstanceOf(Uint16Array);
       expect(restoredView.byteOffset).toBe(4);
       expect(restoredView.byteLength).toBe(4);
-      expect(restoredView.length).toBe(2);
-      expect(restoredView.buffer.byteLength).toBe(8);
+      expect(restoredView).toHaveLength(2);
+      expect(restoredView.buffer).toBe(restoredBuffer);
       expect(restoredView[0]).toBe(0x1234);
       expect(restoredView[1]).toBe(0x5678);
       expect(restored.viewAlias).toBe(restoredView);
       expect(restoredDataView).toBeInstanceOf(DataView);
       expect(restoredDataView.byteOffset).toBe(2);
       expect(restoredDataView.byteLength).toBe(4);
-      expect(restoredDataView.buffer).toBe(restoredView.buffer);
+      expect(restoredDataView.buffer).toBe(restoredBuffer);
+      const restoredProto = restored.ownProto as Record<string, unknown>;
+      expect(Object.prototype.hasOwnProperty.call(restoredProto, '__proto__')).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(restoredProto, '__proto__')?.value).toEqual({ route: 'detail' });
+      expect(restoredProto.ok).toBe(1);
       expect(restored.self).toBe(restored);
     } finally {
       Object.defineProperty(globalThis, 'structuredClone', {
@@ -2341,14 +2367,12 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
   });
 
   it('releases startup state snapshots when native disables history or enables without saved history', async () => {
-    // Use an object property that makes structuredClone throw so cloneHistoryState keeps the exact object reference.
     const createSnapshot = () => ({ payload: new Uint8Array(64).fill(7), nonCloneable: () => undefined });
     const runGcIfAvailable = () => {
       const gc = (globalThis as { Bun?: { gc?: (sync?: boolean) => void } }).Bun?.gc;
       gc?.(true);
     };
 
-    // 1. Native reports enabled: false while featureActive is already false.
     const envDisabled = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
     installIosUpdater(envDisabled);
     const listenerDisabled = captureKeepUrlPathListener(envDisabled);
@@ -2364,7 +2388,6 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     runGcIfAvailable();
     expect(disabledRef.deref()).toBeUndefined();
 
-    // 2. Native reports enabled: true with no saved history.
     restoreGlobals();
     const envEmpty = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
     installIosUpdater(envEmpty);
@@ -2380,6 +2403,85 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     envEmpty.history.replaceState(null, '', '/pushed');
     runGcIfAvailable();
     expect(emptyRef.deref()).toBeUndefined();
+  });
+
+  it('distinguishes equal-URL restore targets when an earlier popstate listener mutates history', async () => {
+    // 1. Earlier popstate listener calls replaceState('/e') after go(-1) lands at index 1 of ['/a', '/same', '/same'].
+    const envReplace = installMockBrowser({
+      initialPath: '/origin',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/same', '/same'], index: 1 },
+      asyncGo: true,
+    });
+    let replaced = false;
+    (envReplace.window.addEventListener as (type: string, fn: Listener) => void)('popstate', () => {
+      if (!replaced) {
+        replaced = true;
+        envReplace.history.replaceState({}, '', '/e');
+      }
+    });
+    const listenerReplace = captureKeepUrlPathListener(envReplace);
+    await loadHistoryFresh();
+    listenerReplace.getCallback()!({ enabled: true });
+    // Real browsers dispatch queued history.go() popstates in a new task after microtasks settle.
+    await Promise.resolve();
+    await envReplace.flushPendingGoPopstates();
+    expect(replaced).toBe(true);
+    expect(envReplace.browserStack).toEqual(['/a', '/e', '/same']);
+    expect(envReplace.browserIndex).toBe(1);
+    expect(JSON.parse(envReplace.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/e', '/same'],
+      index: 1,
+    });
+
+    // 2. Earlier popstate listener calls pushState('/e') after go(-1) lands at index 1.
+    restoreGlobals();
+    const envPush = installMockBrowser({
+      initialPath: '/origin',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/same', '/same'], index: 1 },
+      asyncGo: true,
+    });
+    let pushed = false;
+    (envPush.window.addEventListener as (type: string, fn: Listener) => void)('popstate', () => {
+      if (!pushed) {
+        pushed = true;
+        envPush.history.pushState({}, '', '/e');
+      }
+    });
+    const listenerPush = captureKeepUrlPathListener(envPush);
+    await loadHistoryFresh();
+    listenerPush.getCallback()!({ enabled: true });
+    await Promise.resolve();
+    await envPush.flushPendingGoPopstates();
+    expect(pushed).toBe(true);
+    expect(envPush.browserStack).toEqual(['/a', '/same', '/e']);
+    expect(envPush.browserIndex).toBe(2);
+    expect(JSON.parse(envPush.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/same', '/e'],
+      index: 2,
+    });
+
+    // 3. Synchronous pushState('/d') immediately after restoreHistory() on equal-URL entries still aligns before recording.
+    restoreGlobals();
+    const envSync = installMockBrowser({
+      initialPath: '/origin',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/same', '/same'], index: 1 },
+      asyncGo: true,
+    });
+    const listenerSync = captureKeepUrlPathListener(envSync);
+    await loadHistoryFresh();
+    listenerSync.getCallback()!({ enabled: true });
+    envSync.history.pushState({ step: 'd' }, '', '/d');
+    await envSync.flushPendingGoPopstates();
+    expect(JSON.parse(envSync.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/a', '/same', '/same', '/d'],
+      index: 2,
+    });
   });
 
   it('keeps stored index aligned when pushState, replaceState, early popstate push, or throwing push runs during a pending restore traversal', async () => {

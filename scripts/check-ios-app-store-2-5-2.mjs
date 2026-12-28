@@ -49,7 +49,7 @@ const FORBIDDEN_RULES = [
   { id: 'object_setClass', pattern: /\bobject_setClass\s*\(/g },
   { id: 'imp_implementationWithBlock', pattern: /\bimp_implementationWithBlock\s*\(/g },
   { id: 'objc_msgSend', pattern: /\bobjc_msgSend\b/g },
-  { id: 'Mirror', pattern: /\bMirror\s*\(/g },
+  { id: 'Mirror', pattern: /\bMirror(?:\s*\.\s*init)?\s*\(/g },
   { id: 'WKUserScript', pattern: /\bWKUserScript\b/g },
   { id: 'evaluateJavaScript', pattern: /\bevaluateJavaScript\s*\(/g },
 ];
@@ -407,7 +407,28 @@ function findBalancedParenEnd(text, openIndex) {
   return -1;
 }
 
+function parseCompoundMethodRefLabels(argsText) {
+  const trimmed = argsText.trim();
+  if (!trimmed.endsWith(':')) {
+    return null;
+  }
+  const parts = trimmed.slice(0, -1).split(':');
+  const labels = [];
+  for (const part of parts) {
+    const token = part.trim();
+    if (!/^[A-Za-z_]\w*$/.test(token)) {
+      return null;
+    }
+    labels.push(token);
+  }
+  return labels;
+}
+
 function extractTopLevelArgLabels(argsText) {
+  const compound = parseCompoundMethodRefLabels(argsText);
+  if (compound) {
+    return compound;
+  }
   const labels = [];
   let paren = 0;
   let bracket = 0;
@@ -693,19 +714,37 @@ function runSelfTest() {
   const bridgeAllowed = `webView.__callAsyncJavaScript("1", arguments: [:], inFrame: nil, in: .page, completionHandler: nil)`;
   assert.deepEqual(scanSwiftSource(bridgeAllowed, OBJC_BRIDGE_FILE), []);
 
-  const escapedIdentifiers = [
-    'let ok = 1',
+  const mirrorAndEscaped = [
+    'let a = Mirror(reflecting: self)',
+    'let b = Mirror.init(reflecting: self)',
+    'let c = `Mirror`.init(reflecting: self)',
     'obj.`setValue`("v", forKey: "k")',
     'let v = obj.`value`(`forKey`: "k")',
     'let f = `NSSelectorFromString`("foo")',
   ].join('\n');
-  const escapedViolations = scanSwiftSource(escapedIdentifiers, 'Escaped.swift');
   assert.deepEqual(
-    escapedViolations.map((v) => ({ line: v.line, rule: v.rule })),
+    scanSwiftSource(mirrorAndEscaped, 'Escaped.swift').map((v) => ({ line: v.line, rule: v.rule })),
     [
+      { line: 1, rule: 'Mirror' },
+      { line: 2, rule: 'Mirror' },
+      { line: 3, rule: 'Mirror' },
+      { line: 4, rule: 'kvcSetValueForKey' },
+      { line: 5, rule: 'kvcValueForKey' },
+      { line: 6, rule: 'NSSelectorFromString' },
+    ],
+  );
+
+  const methodRefs = [
+    'let s1 = obj.setValue(_:forKey:)',
+    'let s2 = obj.setValue(_:forKeyPath:)',
+    'let g1 = obj.value(forKey:)',
+  ].join('\n');
+  assert.deepEqual(
+    scanSwiftSource(methodRefs, 'MethodRefs.swift').map((v) => ({ line: v.line, rule: v.rule })),
+    [
+      { line: 1, rule: 'kvcSetValueForKey' },
       { line: 2, rule: 'kvcSetValueForKey' },
       { line: 3, rule: 'kvcValueForKey' },
-      { line: 4, rule: 'NSSelectorFromString' },
     ],
   );
 
