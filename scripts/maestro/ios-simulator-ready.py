@@ -10,6 +10,7 @@ import uuid
 
 MAX_LATENCY = 3
 PROBE_RESERVE_SECONDS = 90
+READINESS_STARTED = time.monotonic()
 HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 # First-boot calendar and widget work also competes with UI probes.
 # Match ps ucomm exactly, including its truncated extraction service name.
@@ -372,7 +373,12 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
 
 def short_probe_window():
     remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
-    return remaining is not None and int(remaining) - selection_overrun() < PROBE_RESERVE_SECONDS
+    if remaining is None:
+        return False
+    # The shell exports whole seconds once, before this helper starts.
+    # Account for time spent probing without moving the supervisor deadline.
+    elapsed = int(time.monotonic() - READINESS_STARTED)
+    return int(remaining) - selection_overrun() - elapsed < PROBE_RESERVE_SECONDS
 
 
 def pace_recovery_sample(started, interval, *, slow_pairs=0):

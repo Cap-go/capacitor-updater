@@ -1620,10 +1620,24 @@ select_for_bootstrap
                     clock.sleep.assert_called_once_with(pause)
                     clock.sleep.reset_mock()
 
+    def test_probe_window_counts_elapsed_time_and_selection_overrun(self):
+        with mock.patch.object(time, 'monotonic', return_value=100) as now, mock.patch.dict(
+            os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='92', CAPGO_IOS_SELECTION_SECONDS='62',
+            CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'
+        ):
+            module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+            pause = module['isolated_read_pause']
+            self.assertEqual(pause(6, 0.625), 2.375)
+            now.return_value += 2.81
+            self.assertEqual(pause(6, 0.625), 1)
+            self.assertTrue(module['should_isolate_guest'](4, 0, 2))
+            del os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS']
+            self.assertEqual(pause(6, 0.625), 2.375)
+
     def test_long_boot_trims_only_optional_backoff_for_hosted_near_misses(self):
         pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_recovery_sample']
         clock = mock.Mock()
-        with mock.patch.dict(pace.__globals__, time=clock), mock.patch.dict(
+        with mock.patch.dict(pace.__globals__, READINESS_STARTED=0, time=clock), mock.patch.dict(
             os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='65'
         ):
             clock.monotonic.return_value = 0.625
@@ -1657,7 +1671,7 @@ select_for_bootstrap
             return result
 
         with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
-            wait.__globals__, ready_to_write=pair, recover_preflight=lambda *_: 3, sample=read, time=clock,
+            wait.__globals__, ready_to_write=pair, recover_preflight=lambda *_: 3, sample=read, READINESS_STARTED=0, time=clock,
             scan_background_services=lambda: events.append('scan') or 18
         ):
             wait('device', 2)
@@ -1667,8 +1681,8 @@ select_for_bootstrap
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         # A slow selection can leave less foreground time than the boot supervisor reports.
         for remaining, selection, pauses in [
-            ('70', '0', (1, 1, 1, 2, 1, 1)), ('90', '60', (1, 1, 2.25, 2, 2.5, 1)),
-            ('92', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 1, 1)),
+            ('70', '0', (1, 1, 1, 2, 1, 1)), ('120', '60', (1, 1, 2.25, 2, 2.5, 1)),
+            ('122', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 1, 1)),
         ]:
             clock = mock.Mock()
             clock.monotonic.return_value = 0
@@ -1681,7 +1695,7 @@ select_for_bootstrap
             with self.subTest(remaining=remaining, selection=selection), mock.patch.dict(
                 os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining,
                 CAPGO_IOS_SELECTION_SECONDS=selection
-            ), mock.patch.dict(recover.__globals__, time=clock, sample=read):
+            ), mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
                 recover('device', None)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in pauses])
 
@@ -1706,7 +1720,7 @@ select_for_bootstrap
             return 'ok'
 
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='60', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
-                mock.patch.dict(recover.__globals__, time=clock, sample=read):
+                mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
             recover('device', None)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 1, 1, 1, 1.5, 1, 1)])
 
@@ -1721,13 +1735,13 @@ select_for_bootstrap
             return 'ok'
 
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='62', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
-                mock.patch.dict(recover.__globals__, time=clock, sample=read):
+                mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
             recover('device', None)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 1, 1, 1, 1, 1)])
 
     def test_short_window_rescans_during_sustained_isolated_misses_without_extra_sleep(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
-        for remaining, expected in [('45', [8]), ('90', [16.25])]:
+        for remaining, expected in [('45', [8]), ('120', [16.25])]:
             clock = mock.Mock()
             clock.monotonic.return_value = 0
             scans = []
@@ -1747,7 +1761,7 @@ select_for_bootstrap
             clock.sleep.side_effect = advance
             with self.subTest(remaining=remaining), mock.patch.dict(
                 os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining
-            ), mock.patch.dict(recover.__globals__, time=clock, sample=read, deprioritize_simulator_background_services=scan):
+            ), mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read, deprioritize_simulator_background_services=scan):
                 recover('device', 15)
                 self.assertEqual(scans, expected)
                 self.assertEqual(clock.monotonic(), 17.25)
@@ -1773,8 +1787,8 @@ select_for_bootstrap
             return 20
 
         clock.sleep.side_effect = advance
-        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='90'), mock.patch.dict(
-            recover.__globals__, time=clock, sample=read, scan_background_services=scan
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='120'), mock.patch.dict(
+            recover.__globals__, READINESS_STARTED=0, time=clock, sample=read, scan_background_services=scan
         ):
             self.assertEqual(recover('device', 3), 20)
         self.assertEqual(starts, [0, 1.75, 3.25, 6.25, 10.25])
