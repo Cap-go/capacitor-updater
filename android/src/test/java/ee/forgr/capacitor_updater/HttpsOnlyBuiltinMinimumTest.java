@@ -448,6 +448,59 @@ public class HttpsOnlyBuiltinMinimumTest {
     }
 
     @Test
+    public void previewQueueDoesNotLeakWhenExitCompletesDuringStart() throws Exception {
+        checkExitCompletingDuringPreviewStart(false);
+    }
+
+    @Test
+    public void restoredQueueInstalledAfterExitDuringStartIsRestored() throws Exception {
+        checkExitCompletingDuringPreviewStart(true);
+    }
+
+    /** The preview exits while another start is past the queue capture; the exit's own queue is what counts then. */
+    private void checkExitCompletingDuringPreviewStart(boolean liveQueue) throws Exception {
+        StatsCapturingUpdater updater = activationUpdater();
+        BundleInfo live = retainedBundle(updater, "live000001", "2.1.0");
+        BundleInfo liveNext = retainedBundle(updater, "livenext01", "2.2.0");
+        BundleInfo previewNext = retainedBundle(updater, "previewnxt", "2.4.0");
+        CapacitorUpdaterPlugin plugin = previewPlugin(updater, retainedBundle(updater, "preview001", "2.3.0"));
+        org.mockito.Mockito.doReturn(mock(com.getcapacitor.PluginConfig.class)).when(plugin).getConfig();
+        assertTrue(updater.set(live));
+        if (liveQueue) {
+            assertTrue(updater.setNextBundle(liveNext.getId()));
+        }
+        PluginCall first = mock(PluginCall.class);
+        plugin.startPreviewSession(first);
+        verify(first).resolve();
+        PluginCall next = mock(PluginCall.class);
+        when(next.getString("id")).thenReturn(previewNext.getId());
+        plugin.next(next);
+        verify(next).resolve(any(com.getcapacitor.JSObject.class));
+
+        PluginCall second = mock(PluginCall.class);
+        when(second.getString("name")).thenAnswer((invocation) -> {
+            assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+            assertFalse(plugin.previewSessionEnabled);
+            if (liveQueue) {
+                assertEquals(liveNext.getId(), updater.getNextBundle().getId());
+                assertTrue(updater.set(liveNext));
+                assertTrue(updater.clearNextBundleIfCurrent());
+            }
+            assertNull(updater.getNextBundle());
+            return "second";
+        });
+        plugin.startPreviewSession(second);
+        verify(second).resolve();
+        assertTrue(plugin.previewSessionEnabled);
+        assertTrue(plugin.leavePreviewSessionFromShakeMenu());
+        if (liveQueue) {
+            assertEquals(liveNext.getId(), updater.getNextBundle().getId());
+        } else {
+            assertNull(updater.getNextBundle());
+        }
+    }
+
+    @Test
     public void failedResetPreservesReloadFloorDiscard() throws Exception {
         checkFailedResetPreservesReloadFloorDiscard(false);
     }
@@ -598,6 +651,34 @@ public class HttpsOnlyBuiltinMinimumTest {
             assertFalse(version, updater.set(retainedBundle(updater, "spaced000" + index++, version)));
             assertTrue(updater.isUsingBuiltin());
         }
+    }
+
+    /**
+     * On Android {@code \\s} always matches every Unicode White_Space scalar (ICU), so v8's
+     * {@code replaceAll("\\s", "")} already read "2.<NBSP>5.0" as 2.5.0 on devices. Only the JVM running this test
+     * needs the flag to do the same.
+     */
+    @Test
+    public void whitespaceAfterSeparatorKeepsAndroidRegexReading() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "2.1.0";
+        java.util.regex.Pattern androidWhitespace = java.util.regex.Pattern.compile("\\s", java.util.regex.Pattern.UNICODE_CHARACTER_CLASS);
+        int checked = 0;
+        for (int c = 0; c <= Character.MAX_VALUE; c++) {
+            String space = String.valueOf((char) c);
+            if (!androidWhitespace.matcher(space).matches()) {
+                continue;
+            }
+            checked++;
+            for (String version : List.of("2." + space + "5.0", "2." + space + "0.9", "2.5." + space + "7")) {
+                String base = androidWhitespace.matcher(version).replaceAll("");
+                assertEquals(0, CapgoUpdater.compareCoreVersionStrings(version, base));
+            }
+            updater.requireVersionNotBelowBuiltin("2." + space + "5.0");
+            assertThrows(CapgoUpdater.VersionBelowNativeException.class, () -> updater.requireVersionNotBelowBuiltin("2." + space + "0.9"));
+        }
+        assertEquals(25, checked);
     }
 
     @Test

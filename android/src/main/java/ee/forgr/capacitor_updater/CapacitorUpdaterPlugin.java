@@ -5764,12 +5764,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private void restorePreviewPreviousNextBundle() {
         final String previousNextBundleId = this.prefs.getString(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY, null);
         if (previousNextBundleId == null || previousNextBundleId.isEmpty()) {
-            this.implementation.setNextBundle(null);
+            this.implementation.clearNextBundleForPreviewExit();
             return;
         }
         if (!this.implementation.setNextBundle(previousNextBundleId)) {
             logger.warn("Could not restore pre-preview next bundle: " + previousNextBundleId);
-            this.implementation.setNextBundle(null);
+            this.implementation.clearNextBundleForPreviewExit();
         }
     }
 

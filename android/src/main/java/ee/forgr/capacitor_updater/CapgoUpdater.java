@@ -1361,7 +1361,8 @@ public class CapgoUpdater {
 
     /**
      * Unicode White_Space scalars stripped before floor numeric-core parsing (matches iOS
-     * {@code Character.isWhitespace} on Foundation, not {@link Character#isWhitespace(int)} on the JVM).
+     * {@code Character.isWhitespace} on Foundation, not {@link Character#isWhitespace(int)} on the JVM). It is also
+     * the set regex {@code \s} matches on Android, where regexes are always Unicode-aware, unlike on the JVM.
      */
     private static boolean isFloorUnicodeWhitespace(final int codePoint) {
         switch (codePoint) {
@@ -5760,6 +5761,14 @@ public class CapgoUpdater {
         synchronized (nextBundleLock) {
             final BundleInfo next = this.getNextBundle();
             return next != null || queuedSincePreviewCapture == null ? next : this.getBundleInfo(queuedSincePreviewCapture);
+        }
+    }
+
+    /** Empties the queue on a preview exit: a start still running must not adopt what the preview queued. */
+    void clearNextBundleForPreviewExit() {
+        synchronized (nextBundleLock) {
+            this.setNextBundle(null);
+            queuedSincePreviewCapture = null;
         }
     }
 
