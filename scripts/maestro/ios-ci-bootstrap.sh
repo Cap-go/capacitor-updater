@@ -118,20 +118,14 @@ finish_bootstrap() {
 }
 
 wait_for_maestro_assets() {
-  local limit="$1" started="$SECONDS"
-  # Spend only existing asset wait time on warming the runtime. Missing
-  # mounts or slow reads must never replace the real readiness checks.
-  if [[ "$CURRENT_STAGE" == "asset preparation" && ! -f "$MAESTRO_READY_FILE" &&
-        "${CAPGO_IOS_RUNNER_ENVIRONMENT:-}" == github-hosted ]] && (( limit >= 3 )); then
-    run_with_timeout 2 python3 "$ROOT_DIR/scripts/maestro/ios-warm-app-metadata.py" "$MAESTRO_READY_FILE" ||
-      echo "[bootstrap] optional metadata read incomplete"
-  fi
+  local limit="$1" waited=0
   until [[ -f "$MAESTRO_READY_FILE" ]]; do
-    if ((SECONDS - started >= limit)); then
+    if ((waited >= limit)); then
       echo "$CURRENT_STAGE did not signal maestro-ready within ${limit}s."
       return 1
     fi
     sleep 1
+    waited=$((waited + 1))
   done
 }
 
@@ -144,6 +138,22 @@ cache_bootstrap_developer_dir() {
   if [[ -n "$selected" ]]; then
     export DEVELOPER_DIR="$selected"
   fi
+}
+
+select_for_bootstrap() {
+  local warm_pid="" selection_status=0
+  # Assets can finish before discovery returns. Overlap the bounded read
+  # with discovery, keeping its output out of the selected UUID.
+  if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" == 1 && ! -f "$MAESTRO_READY_FILE" &&
+        "${CAPGO_IOS_RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    exec_ios_supervisor 2 command python3 "$ROOT_DIR/scripts/maestro/ios-warm-app-metadata.py" "$MAESTRO_READY_FILE" >&2 &
+    warm_pid=$!
+  fi
+  "$ROOT_DIR/scripts/maestro/select-ios-simulator.sh" || selection_status=$?
+  if [[ -n "$warm_pid" ]]; then
+    wait "$warm_pid" || echo "[bootstrap] optional metadata read incomplete" >&2
+  fi
+  return "$selection_status"
 }
 
 run_bootstrap() {
@@ -169,7 +179,7 @@ run_bootstrap() {
 
   local selection_started="$SECONDS"
   stage_started "simulator select"
-  simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
+  simulator_id="$(select_for_bootstrap)"
   echo "$simulator_id" > "$SIMULATOR_ID_FILE.tmp"
   mv "$SIMULATOR_ID_FILE.tmp" "$SIMULATOR_ID_FILE"
   echo "Selected iOS simulator: $simulator_id"

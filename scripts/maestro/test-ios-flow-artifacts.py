@@ -964,6 +964,44 @@ run_edge_case_once edge-direct-network-drop
         ready.touch()
         self.assertEqual(warm(self.root, '18.5', ready), 0)
 
+    def test_metadata_read_overlaps_discovery_and_preserves_selection_result(self):
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
+        start = script.index('select_for_bootstrap() {')
+        select = script[start:script.index('\n}\n', start) + 3]
+        chooser = self.root / 'scripts/maestro/select-ios-simulator.sh'
+        chooser.parent.mkdir(parents=True)
+        chooser.write_text("""#!/bin/bash
+touch selecting
+if [[ $CAPGO_IOS_RUNNER_ENVIRONMENT == github-hosted ]]; then
+  for i in {1..100}; do [[ -f warming ]] && break; sleep 0.01; done
+  [[ -f warming ]] || exit 99
+fi
+echo device
+exit "$STATUS"
+""")
+        chooser.chmod(0o755)
+        fixture = select + """
+ROOT_DIR=$PWD
+MAESTRO_READY_FILE=$PWD/ready
+CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS=1
+exec_ios_supervisor() {
+  for i in {1..100}; do [[ -f selecting ]] && break; sleep 0.01; done
+  [[ -f selecting ]] || return 98
+  echo diagnostic
+  touch warming
+  return 124
+}
+select_for_bootstrap
+"""
+        for runner, status in [('github-hosted', 0), ('github-hosted', 17), ('self-hosted', 0)]:
+            for marker in ('selecting', 'warming'):
+                (self.root / marker).unlink(missing_ok=True)
+            result = subprocess.run(['bash', '-ec', fixture], cwd=self.root, capture_output=True, text=True,
+                                    env=dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner, STATUS=str(status)))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(result.stdout.strip(), 'device')
+            self.assertEqual((self.root / 'warming').exists(), runner == 'github-hosted')
+
     def test_hosted_selection_overlaps_setup_but_boot_requires_assets(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='stage-assets')
 
