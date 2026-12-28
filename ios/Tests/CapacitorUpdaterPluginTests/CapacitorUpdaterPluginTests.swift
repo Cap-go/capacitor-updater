@@ -4921,6 +4921,7 @@ class CapacitorUpdaterTests: XCTestCase {
         }
 
         let concurrentPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        concurrentPlugin.logger = testLogger
         concurrentPlugin.implementation = updater
         concurrentPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         concurrentPlugin.setUpdateUrlForTesting("https://example.com/channel")
@@ -5199,6 +5200,7 @@ class CapacitorUpdaterTests: XCTestCase {
         }
 
         let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.logger = testLogger
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
