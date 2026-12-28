@@ -1633,6 +1633,25 @@ select_for_bootstrap
         self.assertEqual(isolated, [3, 6])
         self.assertEqual(pairs.call_count, 13)
 
+    def test_short_window_avoids_repeated_ui_work_until_a_pair_recovers(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        for remaining, expected in [('89', [3, 4, 5]), ('90', [3])]:
+            pairs = mock.Mock(side_effect=[False] * 5 + [True, False, True, True, True])
+            isolated = []
+
+            def recover(device, next_scan):
+                isolated.append(pairs.call_count)
+                return next_scan
+
+            with self.subTest(remaining=remaining), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining, CAPGO_IOS_SELECTION_SECONDS='8'
+            ), mock.patch.dict(wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+                               wait_for_preference_recovery=recover, pace_recovery_sample=mock.Mock()):
+                wait('device', 2)
+                self.assertEqual(isolated, expected)
+                self.assertEqual(pairs.call_count, 10)
+
     def test_missed_final_pair_isolates_guest_before_restarting_full_streak(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         for runner, miss, expected in [('github-hosted', False, [5]), ('github-hosted', None, []),
