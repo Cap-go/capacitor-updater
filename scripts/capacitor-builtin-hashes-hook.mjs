@@ -27,17 +27,24 @@ const EXECUTABLE_SCRIPT_TYPES = new Set([
   'text/x-javascript',
 ]);
 
-function getHtmlAttribute(attrs, name) {
-  const match = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, 'i').exec(attrs);
-  return match ? (match[1] ?? match[2] ?? match[3] ?? '') : null;
+function parseHtmlAttributes(attrs) {
+  const attrsMap = new Map();
+  const attrRe = /(?:^|[\s/])([A-Za-z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\`]+)))?/g;
+  for (const match of attrs.matchAll(attrRe)) {
+    const name = match[1].toLowerCase();
+    if (!attrsMap.has(name)) {
+      attrsMap.set(name, match[2] ?? match[3] ?? match[4] ?? '');
+    }
+  }
+  return attrsMap;
 }
 
 function hasExecutableBootstrapScriptTag(html) {
   const withoutComments = html.replace(/<!--[\s\S]*?-->/g, '');
   const scriptTagRe = /<script\b([^>]*)>/gi;
   for (const match of withoutComments.matchAll(scriptTagRe)) {
-    const attrs = match[1] ?? '';
-    const rawSrc = getHtmlAttribute(attrs, 'src');
+    const attrMap = parseHtmlAttributes(match[1] ?? '');
+    const rawSrc = attrMap.get('src');
     if (!rawSrc) {
       continue;
     }
@@ -45,7 +52,7 @@ function hasExecutableBootstrapScriptTag(html) {
     if (cleanSrc !== BOOTSTRAP_PUBLIC_FILE_NAME && !cleanSrc.endsWith(`/${BOOTSTRAP_PUBLIC_FILE_NAME}`)) {
       continue;
     }
-    const rawType = getHtmlAttribute(attrs, 'type');
+    const rawType = attrMap.has('type') ? attrMap.get('type') : null;
     if (rawType === null || rawType.trim() === '') {
       return true;
     }

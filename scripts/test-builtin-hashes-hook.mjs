@@ -318,7 +318,7 @@ try {
     'utf8',
   );
   const nonExecHtml =
-    '<!doctype html><html><head><!-- capgo-webview-stats-bootstrap.js --><link rel="preload" as="script" href="/capgo-webview-stats-bootstrap.js"><script type="application/json" src="/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n';
+    '<!doctype html><html><head><!-- capgo-webview-stats-bootstrap.js --><link rel="preload" as="script" href="/capgo-webview-stats-bootstrap.js"><script type="application/json" src="/capgo-webview-stats-bootstrap.js"></script><script data-src="/capgo-webview-stats-bootstrap.js"></script><script data-x="src=\'/capgo-webview-stats-bootstrap.js\'"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n';
   const bootNonExecIndex = path.join(bootNonExecPublic, 'index.html');
   fs.writeFileSync(bootNonExecIndex, nonExecHtml, 'utf8');
   const bootNonExecRun = runHook({
@@ -331,7 +331,7 @@ try {
   const nonExecUpdated = fs.readFileSync(bootNonExecIndex, 'utf8');
   assert(
     nonExecUpdated.includes('<script src="/capgo-webview-stats-bootstrap.js"></script>'),
-    'preload/comment/json script references must not suppress executable bootstrap script tag insertion',
+    'preload/comment/json/data-src/quoted-attr references must not suppress executable bootstrap script tag insertion',
   );
 
   // Existing executable bootstrap script tag (with defer and query string) must not be duplicated.
@@ -361,57 +361,78 @@ try {
     'existing executable bootstrap script tag must not be duplicated',
   );
 
-  // Capacitor 5 app-level capacitor:copy:after hook dispatch via @capacitor/cli runPlatformHook.
-  const require = createRequire(import.meta.url);
-  const { runPlatformHook } = require(path.join(root, 'node_modules', '@capacitor', 'cli', 'dist', 'common.js'));
-  const cap5AppRoot = path.join(tmp, 'cap5-app-root');
-  const cap5IosPublic = path.join(cap5AppRoot, 'ios', 'App', 'public');
-  const cap5IosPbx = path.join(cap5AppRoot, 'ios', 'App', 'App.xcodeproj');
-  const cap5PluginLinkDir = path.join(cap5AppRoot, 'node_modules', '@capgo');
-  fs.mkdirSync(cap5IosPublic, { recursive: true });
-  fs.mkdirSync(cap5IosPbx, { recursive: true });
-  fs.mkdirSync(cap5PluginLinkDir, { recursive: true });
-  fs.symlinkSync(root, path.join(cap5PluginLinkDir, 'capacitor-updater'), 'junction');
-  fs.writeFileSync(
-    path.join(cap5IosPbx, 'project.pbxproj'),
-    '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
-    'utf8',
-  );
-  const cap5Index = path.join(cap5IosPublic, 'index.html');
-  fs.writeFileSync(cap5Index, sampleHtml, 'utf8');
-  fs.writeFileSync(
-    path.join(cap5AppRoot, 'package.json'),
-    JSON.stringify({
-      name: 'cap5-fixture-app',
-      scripts: {
-        'capacitor:copy:after':
-          'node ./node_modules/@capgo/capacitor-updater/scripts/capacitor-builtin-hashes-hook.mjs',
-      },
-    }),
-    'utf8',
-  );
-  const cap5Config = {
-    app: {
-      rootDir: cap5AppRoot,
-      webDirAbs: path.join(cap5AppRoot, 'www'),
-      extConfig: { ios: { path: 'ios' } },
-    },
-  };
-  await runPlatformHook(cap5Config, 'ios', cap5AppRoot, 'capacitor:copy:after');
-  const cap5BootFile = path.join(cap5IosPublic, 'capgo-webview-stats-bootstrap.js');
-  assert(fs.existsSync(cap5BootFile), 'cap5 app-level hook must copy capgo-webview-stats-bootstrap.js');
-  const cap5UpdatedHtml = fs.readFileSync(cap5Index, 'utf8');
-  const cap5ScriptIdx = cap5UpdatedHtml.indexOf('<script src="/capgo-webview-stats-bootstrap.js"></script>');
-  const cap5EntryIdx = cap5UpdatedHtml.indexOf('<script type="module" src="/src/main.js"></script>');
+  // Example app declares the Capacitor 5 app-level hook without requiring node_modules.
+  const examplePkg = JSON.parse(fs.readFileSync(path.join(root, 'example-app', 'package.json'), 'utf8'));
   assert(
-    cap5ScriptIdx > cap5UpdatedHtml.indexOf('<head>') && cap5ScriptIdx < cap5EntryIdx,
-    'cap5 app-level hook must inject bootstrap tag in <head> before entry script',
+    examplePkg?.scripts?.['capacitor:copy:after'] ===
+      'node ./node_modules/@capgo/capacitor-updater/scripts/capacitor-builtin-hashes-hook.mjs',
+    'example-app/package.json must wire capacitor:copy:after for Capacitor 5',
   );
-  const cap5Manifest = path.join(cap5IosPublic, BUILTIN_HASHES_FILE_NAME);
-  assertManifestKeysUnderNode(cap5Manifest, {
-    'index.html': { sha256: sha256File(cap5Index), size: fs.statSync(cap5Index).size },
-    'capgo-webview-stats-bootstrap.js': { sha256: sha256File(cap5BootFile), size: fs.statSync(cap5BootFile).size },
-  });
+
+  // Capacitor 5 app-level capacitor:copy:after hook dispatch via @capacitor/cli runPlatformHook.
+  const capCliCommonPath = path.join(root, 'node_modules', '@capacitor', 'cli', 'dist', 'common.js');
+  if (fs.existsSync(capCliCommonPath)) {
+    const require = createRequire(import.meta.url);
+    const { runPlatformHook } = require(capCliCommonPath);
+    const cap5AppRoot = path.join(tmp, 'cap5-app-root');
+    const cap5IosPublic = path.join(cap5AppRoot, 'ios', 'App', 'public');
+    const cap5IosPbx = path.join(cap5AppRoot, 'ios', 'App', 'App.xcodeproj');
+    const cap5PluginLinkDir = path.join(cap5AppRoot, 'node_modules', '@capgo');
+    fs.mkdirSync(cap5IosPublic, { recursive: true });
+    fs.mkdirSync(cap5IosPbx, { recursive: true });
+    fs.mkdirSync(cap5PluginLinkDir, { recursive: true });
+    fs.symlinkSync(root, path.join(cap5PluginLinkDir, 'capacitor-updater'), 'junction');
+    fs.writeFileSync(
+      path.join(cap5IosPbx, 'project.pbxproj'),
+      '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
+      'utf8',
+    );
+    const cap5Index = path.join(cap5IosPublic, 'index.html');
+    fs.writeFileSync(cap5Index, sampleHtml, 'utf8');
+    fs.writeFileSync(
+      path.join(cap5AppRoot, 'package.json'),
+      JSON.stringify({
+        name: 'cap5-fixture-app',
+        scripts: {
+          'capacitor:copy:after':
+            'node ./node_modules/@capgo/capacitor-updater/scripts/capacitor-builtin-hashes-hook.mjs',
+        },
+      }),
+      'utf8',
+    );
+    const cap5Config = {
+      app: {
+        rootDir: cap5AppRoot,
+        webDirAbs: path.join(cap5AppRoot, 'www'),
+        extConfig: { ios: { path: 'ios' } },
+      },
+    };
+    const prevBootstrapPath = process.env.CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH;
+    process.env.CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH = bootstrapFixture;
+    try {
+      await runPlatformHook(cap5Config, 'ios', cap5AppRoot, 'capacitor:copy:after');
+    } finally {
+      if (prevBootstrapPath === undefined) {
+        delete process.env.CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH;
+      } else {
+        process.env.CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH = prevBootstrapPath;
+      }
+    }
+    const cap5BootFile = path.join(cap5IosPublic, 'capgo-webview-stats-bootstrap.js');
+    assert(fs.existsSync(cap5BootFile), 'cap5 app-level hook must copy capgo-webview-stats-bootstrap.js');
+    const cap5UpdatedHtml = fs.readFileSync(cap5Index, 'utf8');
+    const cap5ScriptIdx = cap5UpdatedHtml.indexOf('<script src="/capgo-webview-stats-bootstrap.js"></script>');
+    const cap5EntryIdx = cap5UpdatedHtml.indexOf('<script type="module" src="/src/main.js"></script>');
+    assert(
+      cap5ScriptIdx > cap5UpdatedHtml.indexOf('<head>') && cap5ScriptIdx < cap5EntryIdx,
+      'cap5 app-level hook must inject bootstrap tag in <head> before entry script',
+    );
+    const cap5Manifest = path.join(cap5IosPublic, BUILTIN_HASHES_FILE_NAME);
+    assertManifestKeysUnderNode(cap5Manifest, {
+      'index.html': { sha256: sha256File(cap5Index), size: fs.statSync(cap5Index).size },
+      'capgo-webview-stats-bootstrap.js': { sha256: sha256File(cap5BootFile), size: fs.statSync(cap5BootFile).size },
+    });
+  }
 
   console.log('builtin-hashes hook ok');
 } finally {
