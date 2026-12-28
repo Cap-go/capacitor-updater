@@ -9,6 +9,7 @@
   ],
   "scripts": {
     "postinstall": "node scripts/detach-plugin-manifest.mjs",
+    "capacitor:copy:after": "node ./node_modules/@capgo/capacitor-updater/scripts/capacitor-builtin-hashes-hook.mjs",
     "start": "vite",
     "build": "vite build",
     "preview": "vite preview"

@@ -4975,6 +4975,61 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(plugin.acceptsReadyCallForTesting())
     }
 
+    #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
+    func testLegacySplashscreenMessageHandlerReportsSuccessFailureAndTimeout() {
+        let plugin = CapacitorUpdaterPlugin()
+
+        // 1. Success callback completes with nil error and ignores duplicate messages.
+        var successResults: [Error?] = []
+        var capturedScript = ""
+        let successId = plugin.dispatchLegacySplashscreenInvocation(
+            for: .hide,
+            requestToken: 1,
+            timeoutSeconds: 1.0,
+            evalScript: { capturedScript = $0 },
+            completion: { _, error in successResults.append(error) }
+        )
+        XCTAssertTrue(capturedScript.contains("capgoSplashscreenResult"))
+        XCTAssertTrue(capturedScript.contains("id: \(successId)"))
+        plugin.handleLegacySplashscreenMessage(["id": successId, "ok": true])
+        plugin.handleLegacySplashscreenMessage(["id": successId, "ok": false, "error": "late duplicate"])
+        XCTAssertEqual(successResults.count, 1)
+        XCTAssertNil(successResults[0])
+
+        // 2. Failure callback surfaces an Error so retrySplashscreenAction can retry.
+        var failureResults: [Error?] = []
+        let failureId = plugin.dispatchLegacySplashscreenInvocation(
+            for: .hide,
+            requestToken: 1,
+            timeoutSeconds: 1.0,
+            evalScript: { _ in },
+            completion: { _, error in failureResults.append(error) }
+        )
+        plugin.handleLegacySplashscreenMessage(["id": failureId, "ok": false, "error": "Capacitor bridge not ready"])
+        XCTAssertEqual(failureResults.count, 1)
+        XCTAssertEqual(failureResults[0]?.localizedDescription, "Capacitor bridge not ready")
+
+        // 3. Missing callback triggers watchdog timeout error and ignores late messages.
+        let timeoutExpectation = expectation(description: "legacy splashscreen timeout fires")
+        var timeoutResults: [Error?] = []
+        let timeoutId = plugin.dispatchLegacySplashscreenInvocation(
+            for: .hide,
+            requestToken: 1,
+            timeoutSeconds: 0.05,
+            evalScript: { _ in },
+            completion: { _, error in
+                timeoutResults.append(error)
+                timeoutExpectation.fulfill()
+            }
+        )
+        wait(for: [timeoutExpectation], timeout: 1.0)
+        plugin.handleLegacySplashscreenMessage(["id": timeoutId, "ok": true])
+        XCTAssertEqual(timeoutResults.count, 1)
+        XCTAssertNotNil(timeoutResults[0])
+        XCTAssertTrue(timeoutResults[0]?.localizedDescription.contains("timed out") == true)
+    }
+    #endif
+
     func testToDictBuildersWithoutMirror() {
         let scheme = "https"
         let host = "example.com"

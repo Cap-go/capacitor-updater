@@ -131,10 +131,14 @@ declare module '@capacitor/cli' {
        * `metadata.error` and optional `metadata.status_code`, not as `download_fail`.
        * Self-hosted Capgo backends must allow the `update_check_error` stats action.
        *
-       * On iOS, `cap copy` / `cap sync` automatically copies `capgo-webview-stats-bootstrap.js`
-       * into the native `public` folder and injects it into `<head>` (when `statsUrl` is not `""`)
-       * so entry-script resource failures are captured without native `WKUserScript` injection.
-       * Standalone or OTA web builds can also load `dist/webview-stats-bootstrap.js` before their
+       * On Capacitor 5 (`@capacitor/cli` v5 runs app-level hooks only, not plugin hooks), apps that
+       * want early iOS entry-script failure capture without native `WKUserScript` injection must either
+       * add `"capacitor:copy:after": "node ./node_modules/@capgo/capacitor-updater/scripts/capacitor-builtin-hashes-hook.mjs"`
+       * to their app `package.json` (so `cap copy` / `cap sync` copies `capgo-webview-stats-bootstrap.js`
+       * into the native `public` folder, injects it into `<head>` when `statsUrl` is not `""` or
+       * `allowModifyUrl` is `true`, and writes `ota-builtin-hashes.json`) or load
+       * `dist/webview-stats-bootstrap.js` via a `<script>` tag in `<head>` before the entry script.
+       * Standalone or OTA web builds can also include `dist/webview-stats-bootstrap.js` before their
        * entry script.
        *
        * @default https://plugin.capgo.app/stats

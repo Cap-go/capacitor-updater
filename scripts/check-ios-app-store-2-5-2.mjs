@@ -465,8 +465,12 @@ function findKvcViolations(codeOnly, lines, fileName) {
   return violations;
 }
 
+function normalizeEscapedSwiftIdentifiers(codeOnly) {
+  return codeOnly.replace(/`([A-Za-z_]\w*)`/g, ' $1 ');
+}
+
 export function scanSwiftSource(source, fileName) {
-  const codeOnly = maskSwift(source, true);
+  const codeOnly = normalizeEscapedSwiftIdentifiers(maskSwift(source, true));
   const lines = source.split(/\r?\n/);
   const violations = [];
 
@@ -688,6 +692,22 @@ function runSelfTest() {
 
   const bridgeAllowed = `webView.__callAsyncJavaScript("1", arguments: [:], inFrame: nil, in: .page, completionHandler: nil)`;
   assert.deepEqual(scanSwiftSource(bridgeAllowed, OBJC_BRIDGE_FILE), []);
+
+  const escapedIdentifiers = [
+    'let ok = 1',
+    'obj.`setValue`("v", forKey: "k")',
+    'let v = obj.`value`(`forKey`: "k")',
+    'let f = `NSSelectorFromString`("foo")',
+  ].join('\n');
+  const escapedViolations = scanSwiftSource(escapedIdentifiers, 'Escaped.swift');
+  assert.deepEqual(
+    escapedViolations.map((v) => ({ line: v.line, rule: v.rule })),
+    [
+      { line: 2, rule: 'kvcSetValueForKey' },
+      { line: 3, rule: 'kvcValueForKey' },
+      { line: 4, rule: 'NSSelectorFromString' },
+    ],
+  );
 
   const bogusPkg = `
     // "AES.swift" "CapgoRawRsa.swift" "PreviewSession.swift" "RSA.swift" "ShakeMenu.swift" "WKWebView+CapgoObjcBridge.swift"
