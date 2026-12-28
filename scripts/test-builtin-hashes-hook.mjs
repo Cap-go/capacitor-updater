@@ -399,6 +399,89 @@ try {
     'commented head rerun must be idempotent',
   );
 
+  // Quoted '>' inside <head> attributes must not split the opening tag.
+  const bootQuotedGtRoot = path.join(tmp, 'boot-ios-quoted-gt-root');
+  const bootQuotedGtPublic = path.join(bootQuotedGtRoot, 'ios', 'App', 'public');
+  const bootQuotedGtPbx = path.join(bootQuotedGtRoot, 'ios', 'App', 'App.xcodeproj');
+  fs.mkdirSync(bootQuotedGtPublic, { recursive: true });
+  fs.mkdirSync(bootQuotedGtPbx, { recursive: true });
+  fs.writeFileSync(
+    path.join(bootQuotedGtPbx, 'project.pbxproj'),
+    '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
+    'utf8',
+  );
+  const quotedGtHtml =
+    '<!doctype html><html><head data-title="A > B"><title>App</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n';
+  const bootQuotedGtIndex = path.join(bootQuotedGtPublic, 'index.html');
+  fs.writeFileSync(bootQuotedGtIndex, quotedGtHtml, 'utf8');
+  const bootQuotedGtRun1 = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootQuotedGtRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootQuotedGtRun1.status === 0, 'quoted gt hook run 1 must exit 0');
+  const quotedGtAfter1 = fs.readFileSync(bootQuotedGtIndex, 'utf8');
+  assert(
+    quotedGtAfter1.includes('<head data-title="A > B">\n    <script src="/capgo-webview-stats-bootstrap.js"></script>'),
+    'opening <head data-title="A > B"> must remain intact with bootstrap inserted after it',
+  );
+  const bootQuotedGtRun2 = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootQuotedGtRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootQuotedGtRun2.status === 0, 'quoted gt hook run 2 must exit 0');
+  assert(fs.readFileSync(bootQuotedGtIndex, 'utf8') === quotedGtAfter1, 'quoted gt rerun must be idempotent');
+
+  // Inert <template> scripts and classic nomodule scripts must not suppress active bootstrap injection.
+  for (const [label, htmlFixture] of [
+    [
+      'template',
+      '<!doctype html><html><head><template><script src="/capgo-webview-stats-bootstrap.js"></script></template></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+    ],
+    [
+      'nomodule',
+      '<!doctype html><html><head><script nomodule src="/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+    ],
+  ]) {
+    const inertRoot = path.join(tmp, `boot-ios-inert-${label}-root`);
+    const inertPublic = path.join(inertRoot, 'ios', 'App', 'public');
+    const inertPbx = path.join(inertRoot, 'ios', 'App', 'App.xcodeproj');
+    fs.mkdirSync(inertPublic, { recursive: true });
+    fs.mkdirSync(inertPbx, { recursive: true });
+    fs.writeFileSync(
+      path.join(inertPbx, 'project.pbxproj'),
+      '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
+      'utf8',
+    );
+    const inertIndex = path.join(inertPublic, 'index.html');
+    fs.writeFileSync(inertIndex, htmlFixture, 'utf8');
+    const run1 = runHook({
+      CAPACITOR_PLATFORM_NAME: 'ios',
+      CAPACITOR_ROOT_DIR: inertRoot,
+      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+    });
+    assert(run1.status === 0, `${label} hook run 1 must exit 0`);
+    const after1 = fs.readFileSync(inertIndex, 'utf8');
+    const activeTag = '<head>\n    <script src="/capgo-webview-stats-bootstrap.js"></script>';
+    assert(
+      after1.includes(activeTag) &&
+        after1.indexOf(activeTag) < after1.indexOf('<script type="module" src="/src/main.js">'),
+      `${label} script must not suppress active bootstrap injection before entry script`,
+    );
+    const run2 = runHook({
+      CAPACITOR_PLATFORM_NAME: 'ios',
+      CAPACITOR_ROOT_DIR: inertRoot,
+      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+    });
+    assert(run2.status === 0, `${label} hook run 2 must exit 0`);
+    assert(fs.readFileSync(inertIndex, 'utf8') === after1, `${label} rerun must be idempotent`);
+  }
+
   console.log('builtin-hashes hook ok');
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

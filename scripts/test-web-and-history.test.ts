@@ -2343,7 +2343,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       expect(restoredView).toBeInstanceOf(Uint16Array);
       expect(restoredView.byteOffset).toBe(4);
       expect(restoredView.byteLength).toBe(4);
-      expect(restoredView.length).toBe(2);
+      expect(restoredView).toHaveLength(2);
       expect(restoredView.buffer).toBe(restoredBuffer);
       expect(restoredView[0]).toBe(0x1234);
       expect(restoredView[1]).toBe(0x5678);

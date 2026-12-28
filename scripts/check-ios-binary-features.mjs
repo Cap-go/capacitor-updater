@@ -41,7 +41,7 @@ function pluginHandler(name, absentNeedle = name) {
   return {
     label: absentNeedle,
     absentNeedle,
-    presentPattern: new RegExp(`\\s[Tt]\\s+[^\\n]*${name.length}${name}yy`),
+    presentPattern: new RegExp(String.raw`\s[Tt]\s+[^\n]*${name.length}${name}yy`),
     surface: 'defined',
   };
 }
@@ -54,7 +54,7 @@ function importedSymbol(name) {
   return {
     label: name,
     absentNeedle: name,
-    presentPattern: new RegExp(`(?:^|\\s)_?${name}(?:$|\\s)`),
+    presentPattern: new RegExp(String.raw`(?:^|\s)_?${name}(?:$|\s)`),
     surface: 'undefined',
   };
 }
@@ -300,7 +300,10 @@ function runSelfTest() {
   );
 
   const missingShakeHandler = evaluateBinaryFeatureSurfaces({
-    definedSymbols: fullDefined.replace(/.*12setShakeMenuyy.*\n/, ''),
+    definedSymbols: fullDefined
+      .split('\n')
+      .filter((line) => !line.includes('12setShakeMenuyy'))
+      .join('\n'),
     undefinedSymbols: fullUndefined,
     stringsDump: 'setShakeMenu',
     dataSelrefs: '',

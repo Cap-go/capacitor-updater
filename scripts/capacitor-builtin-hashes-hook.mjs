@@ -27,39 +27,243 @@ const EXECUTABLE_SCRIPT_TYPES = new Set([
   'text/x-javascript',
 ]);
 
+function isHtmlWhitespace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function isTagNameChar(ch) {
+  if (!ch) {
+    return false;
+  }
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    ch === '-' ||
+    ch === '_' ||
+    ch === ':'
+  );
+}
+
+function findTagEnd(html, start) {
+  let quote = '';
+  for (let i = start + 1; i < html.length; i += 1) {
+    const ch = html[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function readTagName(html, nameStart) {
+  let end = nameStart;
+  while (end < html.length && isTagNameChar(html[end])) {
+    end += 1;
+  }
+  return { name: html.slice(nameStart, end).toLowerCase(), end };
+}
+
+function findClosingTagEnd(html, searchFrom, tagName) {
+  let i = searchFrom;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      return html.length;
+    }
+    if (html[lt + 1] === '/') {
+      const { name, end } = readTagName(html, lt + 2);
+      if (name === tagName) {
+        const gt = findTagEnd(html, end - 1);
+        return gt === -1 ? html.length : gt + 1;
+      }
+    }
+    i = lt + 1;
+  }
+  return html.length;
+}
+
 function parseHtmlAttributes(attrs) {
   const attrsMap = new Map();
-  const attrRe = /(?:^|[\s/])([A-Za-z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\`]+)))?/g;
-  for (const match of attrs.matchAll(attrRe)) {
-    const name = match[1].toLowerCase();
-    if (!attrsMap.has(name)) {
-      attrsMap.set(name, match[2] ?? match[3] ?? match[4] ?? '');
+  let i = 0;
+  while (i < attrs.length) {
+    while (i < attrs.length && (isHtmlWhitespace(attrs[i]) || attrs[i] === '/')) {
+      i += 1;
+    }
+    if (i >= attrs.length) {
+      break;
+    }
+    const nameStart = i;
+    while (i < attrs.length && !isHtmlWhitespace(attrs[i]) && attrs[i] !== '=' && attrs[i] !== '/') {
+      i += 1;
+    }
+    const name = attrs.slice(nameStart, i).toLowerCase();
+    while (i < attrs.length && isHtmlWhitespace(attrs[i])) {
+      i += 1;
+    }
+    let value = '';
+    if (i < attrs.length && attrs[i] === '=') {
+      i += 1;
+      while (i < attrs.length && isHtmlWhitespace(attrs[i])) {
+        i += 1;
+      }
+      if (i < attrs.length && (attrs[i] === '"' || attrs[i] === "'")) {
+        const quote = attrs[i];
+        i += 1;
+        const valStart = i;
+        while (i < attrs.length && attrs[i] !== quote) {
+          i += 1;
+        }
+        value = attrs.slice(valStart, i);
+        if (i < attrs.length) {
+          i += 1;
+        }
+      } else {
+        const valStart = i;
+        while (i < attrs.length && !isHtmlWhitespace(attrs[i])) {
+          i += 1;
+        }
+        value = attrs.slice(valStart, i);
+      }
+    }
+    if (name && !attrsMap.has(name)) {
+      attrsMap.set(name, value);
     }
   }
   return attrsMap;
 }
 
+function isExecutableBootstrapAttrMap(attrMap) {
+  const rawSrc = attrMap.get('src');
+  if (!rawSrc) {
+    return false;
+  }
+  const cleanSrc = rawSrc.trim().split(/[?#]/, 1)[0];
+  if (cleanSrc !== BOOTSTRAP_PUBLIC_FILE_NAME && !cleanSrc.endsWith(`/${BOOTSTRAP_PUBLIC_FILE_NAME}`)) {
+    return false;
+  }
+  const rawType = attrMap.has('type') ? attrMap.get('type') : null;
+  const normalizedType = rawType ? rawType.trim().toLowerCase().split(';', 1)[0].trim() : '';
+  if (normalizedType !== '' && !EXECUTABLE_SCRIPT_TYPES.has(normalizedType)) {
+    return false;
+  }
+  // Classic nomodule scripts do not execute in module-capable iOS WebKit.
+  if (normalizedType !== 'module' && attrMap.has('nomodule')) {
+    return false;
+  }
+  return true;
+}
+
+function findRealHeadEnd(html) {
+  let templateDepth = 0;
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      return -1;
+    }
+    if (html.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      i = endComment === -1 ? html.length : endComment + 3;
+      continue;
+    }
+    if (html[lt + 1] === '/') {
+      const { name } = readTagName(html, lt + 2);
+      const gt = findTagEnd(html, lt);
+      if (gt === -1) {
+        return -1;
+      }
+      if (name === 'template' && templateDepth > 0) {
+        templateDepth -= 1;
+      }
+      i = gt + 1;
+      continue;
+    }
+    const { name, end } = readTagName(html, lt + 1);
+    const gt = findTagEnd(html, lt);
+    if (gt === -1) {
+      return -1;
+    }
+    if (name === 'template') {
+      templateDepth += 1;
+      i = gt + 1;
+      continue;
+    }
+    if (templateDepth === 0 && name === 'head') {
+      const nextCh = html[end];
+      if (!nextCh || isHtmlWhitespace(nextCh) || nextCh === '/' || nextCh === '>') {
+        return gt + 1;
+      }
+    }
+    if (name === 'script' || name === 'style') {
+      i = findClosingTagEnd(html, gt + 1, name);
+      continue;
+    }
+    i = gt + 1;
+  }
+  return -1;
+}
+
 function hasExecutableBootstrapScriptTag(html) {
-  const withoutComments = html.replace(/<!--[\s\S]*?-->/g, '');
-  const scriptTagRe = /<script\b([^>]*)>/gi;
-  for (const match of withoutComments.matchAll(scriptTagRe)) {
-    const attrMap = parseHtmlAttributes(match[1] ?? '');
-    const rawSrc = attrMap.get('src');
-    if (!rawSrc) {
+  let templateDepth = 0;
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      return false;
+    }
+    if (html.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      i = endComment === -1 ? html.length : endComment + 3;
       continue;
     }
-    const cleanSrc = rawSrc.trim().replace(/[?#].*$/, '');
-    if (cleanSrc !== BOOTSTRAP_PUBLIC_FILE_NAME && !cleanSrc.endsWith(`/${BOOTSTRAP_PUBLIC_FILE_NAME}`)) {
+    if (html[lt + 1] === '/') {
+      const { name } = readTagName(html, lt + 2);
+      const gt = findTagEnd(html, lt);
+      if (gt === -1) {
+        return false;
+      }
+      if (name === 'template' && templateDepth > 0) {
+        templateDepth -= 1;
+      }
+      i = gt + 1;
       continue;
     }
-    const rawType = attrMap.has('type') ? attrMap.get('type') : null;
-    if (rawType === null || rawType.trim() === '') {
-      return true;
+    const { name, end } = readTagName(html, lt + 1);
+    const gt = findTagEnd(html, lt);
+    if (gt === -1) {
+      return false;
     }
-    const normalizedType = rawType.trim().toLowerCase().split(';', 1)[0].trim();
-    if (EXECUTABLE_SCRIPT_TYPES.has(normalizedType)) {
-      return true;
+    if (name === 'template') {
+      templateDepth += 1;
+      i = gt + 1;
+      continue;
     }
+    if (name === 'script') {
+      const nextCh = html[end];
+      if (templateDepth === 0 && (!nextCh || isHtmlWhitespace(nextCh) || nextCh === '/' || nextCh === '>')) {
+        const attrMap = parseHtmlAttributes(html.slice(end, gt));
+        if (isExecutableBootstrapAttrMap(attrMap)) {
+          return true;
+        }
+      }
+      i = findClosingTagEnd(html, gt + 1, 'script');
+      continue;
+    }
+    if (name === 'style') {
+      i = findClosingTagEnd(html, gt + 1, 'style');
+      continue;
+    }
+    i = gt + 1;
   }
   return false;
 }
@@ -105,15 +309,13 @@ function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
   }
 
   const html = fs.readFileSync(indexPath, 'utf8');
-  const htmlWithoutComments = html.replace(/<!--[\s\S]*?-->/g, (comment) => ' '.repeat(comment.length));
-  const headMatch = /<head(?:\s[^>]*)?>/i.exec(htmlWithoutComments);
-  if (!headMatch) {
+  const insertAt = findRealHeadEnd(html);
+  if (insertAt === -1) {
     return;
   }
 
   fs.copyFileSync(bootstrapSrc, destPath);
   if (!hasExecutableBootstrapScriptTag(html)) {
-    const insertAt = headMatch.index + headMatch[0].length;
     const updatedHtml = `${html.slice(0, insertAt)}\n    ${BOOTSTRAP_SCRIPT_TAG}${html.slice(insertAt)}`;
     fs.writeFileSync(indexPath, updatedHtml, 'utf8');
   }

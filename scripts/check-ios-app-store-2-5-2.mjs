@@ -407,9 +407,27 @@ function findBalancedParenEnd(text, openIndex) {
   return -1;
 }
 
+function parseCompoundMethodRefLabels(argsText) {
+  const trimmed = argsText.trim();
+  if (!trimmed.endsWith(':')) {
+    return null;
+  }
+  const parts = trimmed.slice(0, -1).split(':');
+  const labels = [];
+  for (const part of parts) {
+    const token = part.trim();
+    if (!/^[A-Za-z_]\w*$/.test(token)) {
+      return null;
+    }
+    labels.push(token);
+  }
+  return labels;
+}
+
 function extractTopLevelArgLabels(argsText) {
-  if (/^(?:\s*(?:_|[A-Za-z_]\w*)\s*:)+\s*$/.test(argsText)) {
-    return [...argsText.matchAll(/([A-Za-z_]\w*)\s*:/g)].map((m) => m[1]);
+  const compound = parseCompoundMethodRefLabels(argsText);
+  if (compound) {
+    return compound;
   }
   const labels = [];
   let paren = 0;
