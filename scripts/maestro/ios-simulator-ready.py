@@ -399,13 +399,11 @@ def isolated_read_pause(misses, elapsed):
     if misses < 3:
         return HOSTED_STAGE_LIMIT
     if elapsed < HOSTED_STAGE_LIMIT and short_probe_window():
-        if misses < 6:
+        # Near misses can persist after a stall. Keep a full quiet
+        # second after each reply, reserving longer pauses for slower
+        # reads. The 500 ms gate still applies to every sample.
+        if misses < 6 or elapsed < 1.5 * preference_stage_limit():
             return HOSTED_STAGE_LIMIT
-        # A long boot left 62s, with repeated 560–630ms reads. Keep
-        # backoff, but space near misses by two stages instead of three.
-        # This affects pacing only. A 500ms read still fails the gate.
-        if elapsed < 1.5 * preference_stage_limit():
-            return 2 * HOSTED_STAGE_LIMIT - elapsed
     return max(HOSTED_STAGE_LIMIT, MAX_LATENCY - elapsed)
 
 

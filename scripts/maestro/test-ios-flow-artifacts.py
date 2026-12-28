@@ -1634,7 +1634,7 @@ select_for_bootstrap
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         clock = mock.Mock()
         clock.monotonic.return_value = 0
-        durations = iter([1] * 5 + [0.625, 0.5, 0.75, 0.375])
+        durations = iter([1] * 5 + [0.625, 0.5, 0.75, 0.625, 0.375])
 
         def read(*_):
             clock.monotonic.return_value += next(durations)
@@ -1643,7 +1643,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='62', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
                 mock.patch.dict(recover.__globals__, time=clock, sample=read):
             recover('device', None)
-        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 1.375, 1.5, 2.25, 1)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 1, 1, 2.25, 1, 1)])
 
     def test_short_window_rescans_during_sustained_isolated_misses_without_extra_sleep(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
