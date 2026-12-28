@@ -1143,7 +1143,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true', CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), mock.patch.dict(
             wait.__globals__, drain_boot_surge=lambda _: events.append('drain'),
             time=mock.Mock(monotonic=lambda: 0, sleep=lambda delay: events.append(f'pause {delay:g}')),
-            deprioritize_simulator_background_services=lambda: events.append('priority'),
+            deprioritize_simulator_background_services=lambda *, previous: events.append('priority'),
             ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
         ):
@@ -1197,6 +1197,21 @@ select_for_bootstrap
             child.wait.side_effect = [subprocess.TimeoutExpired('bootstatus', 15)] * len(snapshots) + [0]
             self.assertEqual(wait('device'), 0)
             self.assertEqual([call.args[1] for call in priority.call_args_list], [2, 3, 3, 4, 2, 2, 3])
+
+    def test_readiness_scans_reuse_only_continuous_successes(self):
+        scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_background_services']
+        base = '1 0 launchd_sim\n2 1 CalendarWidgetEx\n3 1 triald\n'
+        snapshots = [base, base, base.replace('triald', 'assetsd'), OSError(), base]
+        lower = mock.Mock(side_effect=[True, False] + [True] * 6)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(scan.__globals__, lower_service_priority=lower), \
+                mock.patch.object(subprocess, 'check_output', side_effect=snapshots):
+            for _ in snapshots:
+                scan()
+        self.assertEqual(lower.call_args_list, [
+            mock.call(2, 'CalendarWidgetEx'), mock.call(3, 'triald'), mock.call(3, 'triald'),
+            mock.call(3, 'assetsd'), mock.call(2, 'CalendarWidgetEx'), mock.call(3, 'triald'),
+        ])
 
     def test_hosted_driver_followup_scans_only_target_late_background_services(self):
         scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_during_driver_startup']
@@ -1434,7 +1449,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=write, time=clock,
             responsive_appearance=lambda _: True, responsive_preferences=read,
-            deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
+            deprioritize_simulator_background_services=lambda *, previous: scans.append(clock.monotonic()),
         ):
             wait('device')
         write.assert_called_once_with('device')
@@ -1462,7 +1477,7 @@ select_for_bootstrap
             with self.subTest(runner=runner), mock.patch.dict(
                 os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner, GITHUB_ACTIONS='true'
             ), mock.patch.dict(wait.__globals__, time=clock, confirm_readback=check,
-                               deprioritize_simulator_background_services=lambda: advance(0.25)):
+                               deprioritize_simulator_background_services=lambda *, previous: advance(0.25)):
                 wait('device', True, 2, 1)
                 self.assertEqual(starts, expected)
 
@@ -1698,7 +1713,7 @@ select_for_bootstrap
                 advance(next(durations))
                 return 'ok'
 
-            def scan():
+            def scan(*, previous):
                 scans.append(clock.monotonic())
                 advance(0.25)
 
@@ -1885,7 +1900,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=lambda *_: events.pair(), responsive_appearance=lambda _: events.ui(),
             drain_boot_surge=lambda *args, **kwargs: events.drain(*args, **kwargs),
-            deprioritize_simulator_background_services=events.priority,
+            deprioritize_simulator_background_services=lambda *, previous: events.priority(),
             time=mock.Mock(sleep=events.pause, monotonic=lambda: 0),
         ):
             wait('device', 2)
@@ -1909,7 +1924,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=pair, responsive_appearance=lambda _: True, time=clock,
             drain_boot_surge=mock.Mock(),
-            deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
+            deprioritize_simulator_background_services=lambda *, previous: scans.append(clock.monotonic()),
         ):
             wait('device', 2)
         self.assertEqual(scans, [0, 15])
@@ -1926,7 +1941,7 @@ select_for_bootstrap
             clock.monotonic.return_value = now
             return ready
 
-        def scan():
+        def scan(*, previous):
             scans.append(clock.monotonic())
             clock.monotonic.return_value += {0: 0, 15: 0.5, 31: 2}[scans[-1]]
 
@@ -1944,7 +1959,7 @@ select_for_bootstrap
             clock.monotonic.return_value = 0
             with self.subTest(duration=duration), mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
                 recover.__globals__, time=clock, responsive_appearance=lambda _: True,
-                deprioritize_simulator_background_services=lambda: setattr(clock.monotonic, 'return_value', duration),
+                deprioritize_simulator_background_services=lambda *, previous: setattr(clock.monotonic, 'return_value', duration),
             ):
                 self.assertEqual(recover('device', None, True), duration + 15)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(3 - duration)] if duration < 3 else [])
@@ -1975,7 +1990,7 @@ select_for_bootstrap
             recover.__globals__, responsive_appearance=ui, time=clock, deprioritize_simulator_background_services=adjust,
         ):
             next_scan = recover('device', None, True)
-        adjust.assert_called_once_with()
+        adjust.assert_called_once_with(previous=frozenset())
         self.assertEqual(next_scan, 18)
         self.assertEqual(ui.call_count, 5)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)

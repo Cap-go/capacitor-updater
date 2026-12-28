@@ -308,8 +308,14 @@ def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES, *, 
     return adjusted
 
 
+# Each readiness process handles one simulator. Only the caller scans,
+# and the next snapshot replaces the set even when discovery fails.
+_readiness_services = frozenset()
+
+
 def scan_background_services():
-    deprioritize_simulator_background_services()
+    global _readiness_services
+    _readiness_services = deprioritize_simulator_background_services(previous=_readiness_services)
     return time.monotonic() + 5 * MAX_LATENCY
 
 
