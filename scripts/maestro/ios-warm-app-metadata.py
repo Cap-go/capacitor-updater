@@ -24,18 +24,33 @@ def warm_apps(inventory, selected):
     return 0
 
 
+def warm_file(path):
+    try:
+        with path.open("rb") as stream:
+            stream.read(65536)
+        return True
+    except OSError:
+        return False
+
+
 def read_metadata(root):
     count = 0
     # LaunchServices also registers bundled extensions. Keep the main apps
     # first so an expensive PlugIns scan cannot displace their reads.
     apps = root / "Applications"
     for info in chain(apps.glob("*.app/Info.plist"), apps.glob("*.app/PlugIns/*.appex/Info.plist")):
-        try:
-            with info.open("rb") as stream:
-                stream.read(65536)
-            count += 1
-        except OSError:
-            continue
+        count += warm_file(info)
+
+    # These plugins dominated first boot. Some runtimes omit standalone
+    # binaries. Keep their optional reads last under the same supervisor.
+    folder = root / "System/Library/DataClassMigrators"
+    warmed = 0
+    for name in ("00LaunchServicesMigrator", "CoreLocationMigrator"):
+        bundle = folder / f"{name}.migrator"
+        if bundle.is_dir():
+            warmed += warm_file(bundle / "Info.plist")
+            warmed += warm_file(bundle / name)
+    print(f"[bootstrap] read {warmed} migration files before boot")
     return count
 
 

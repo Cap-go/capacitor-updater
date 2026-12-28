@@ -984,6 +984,26 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(opened.call_args_list[-1].args[0], apps / paths[1])
             self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 3)
 
+    def test_metadata_warms_only_observed_migration_files_after_apps(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        folder = self.root / 'System/Library/DataClassMigrators'
+        app = self.root / 'Applications/Maps.app/Info.plist'
+        app.parent.mkdir(parents=True)
+        app.touch()
+        files = [app]
+        for name in ('00LaunchServicesMigrator', 'CoreLocationMigrator', 'Other'):
+            bundle = folder / f'{name}.migrator'
+            bundle.mkdir(parents=True)
+            for leaf in ('Info.plist', name, 'OtherResource'):
+                path = bundle / leaf
+                path.touch()
+                if name != 'Other' and leaf != 'OtherResource':
+                    files.append(path)
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 1)
+            self.assertEqual([call.args[0] for call in opened.call_args_list], files)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 5)
+
     def test_metadata_read_follows_successful_discovery_and_preserves_selection_result(self):
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
         start = script.index('select_for_bootstrap() {')
