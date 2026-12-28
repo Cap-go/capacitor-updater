@@ -435,15 +435,33 @@ try {
   assert(bootQuotedGtRun2.status === 0, 'quoted gt hook run 2 must exit 0');
   assert(fs.readFileSync(bootQuotedGtIndex, 'utf8') === quotedGtAfter1, 'quoted gt rerun must be idempotent');
 
-  // Inert <template> scripts and classic nomodule scripts must not suppress active bootstrap injection.
-  for (const [label, htmlFixture] of [
+  // Inert <template>, classic nomodule, raw-text (<textarea>, <noscript>), and comment bootstrap references
+  // must not suppress active bootstrap injection, and disabling stats must restore the original HTML byte-for-byte.
+  for (const [label, htmlFixture, entryMarker] of [
     [
       'template',
       '<!doctype html><html><head><template><script src="/capgo-webview-stats-bootstrap.js"></script></template></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+      '<script type="module" src="/src/main.js">',
     ],
     [
       'nomodule',
       '<!doctype html><html><head><script nomodule src="/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+      '<script type="module" src="/src/main.js">',
+    ],
+    [
+      'textarea',
+      '<!doctype html><html><head></head><body><textarea><script src="/capgo-webview-stats-bootstrap.js"></script></textarea><script src="/main.js"></script></body></html>\n',
+      '<script src="/main.js">',
+    ],
+    [
+      'noscript',
+      '<!doctype html><html><head></head><body><noscript><script src="/capgo-webview-stats-bootstrap.js"></script></noscript><script src="/main.js"></script></body></html>\n',
+      '<script src="/main.js">',
+    ],
+    [
+      'comment',
+      '<!doctype html><html><head><!-- <script src="/capgo-webview-stats-bootstrap.js"></script> --><title>App</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+      '<script type="module" src="/src/main.js">',
     ],
   ]) {
     const inertRoot = path.join(tmp, `boot-ios-inert-${label}-root`);
@@ -457,6 +475,7 @@ try {
       'utf8',
     );
     const inertIndex = path.join(inertPublic, 'index.html');
+    const inertAsset = path.join(inertPublic, 'capgo-webview-stats-bootstrap.js');
     fs.writeFileSync(inertIndex, htmlFixture, 'utf8');
     const run1 = runHook({
       CAPACITOR_PLATFORM_NAME: 'ios',
@@ -468,8 +487,7 @@ try {
     const after1 = fs.readFileSync(inertIndex, 'utf8');
     const activeTag = '<head>\n    <script src="/capgo-webview-stats-bootstrap.js"></script>';
     assert(
-      after1.includes(activeTag) &&
-        after1.indexOf(activeTag) < after1.indexOf('<script type="module" src="/src/main.js">'),
+      after1.includes(activeTag) && after1.indexOf(activeTag) < after1.indexOf(entryMarker),
       `${label} script must not suppress active bootstrap injection before entry script`,
     );
     const run2 = runHook({
@@ -480,6 +498,19 @@ try {
     });
     assert(run2.status === 0, `${label} hook run 2 must exit 0`);
     assert(fs.readFileSync(inertIndex, 'utf8') === after1, `${label} rerun must be idempotent`);
+
+    const runDisable = runHook({
+      CAPACITOR_PLATFORM_NAME: 'ios',
+      CAPACITOR_ROOT_DIR: inertRoot,
+      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' }, plugins: { CapacitorUpdater: { statsUrl: '' } } }),
+      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+    });
+    assert(runDisable.status === 0, `${label} disable run must exit 0`);
+    assert(!fs.existsSync(inertAsset), `${label} disable run must remove capgo-webview-stats-bootstrap.js`);
+    assert(
+      fs.readFileSync(inertIndex, 'utf8') === htmlFixture,
+      `${label} disable run must restore the original HTML byte-for-byte`,
+    );
   }
 
   console.log('builtin-hashes hook ok');

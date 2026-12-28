@@ -27,8 +27,30 @@ const EXECUTABLE_SCRIPT_TYPES = new Set([
   'text/x-javascript',
 ]);
 
+const RAW_TEXT_ELEMENTS = new Set(['style', 'textarea', 'title', 'noscript', 'xmp', 'iframe', 'noembed', 'noframes']);
+
 function isHtmlWhitespace(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function isAsciiLetter(ch) {
+  if (!ch) {
+    return false;
+  }
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagBoundary(ch) {
+  return !ch || isHtmlWhitespace(ch) || ch === '/' || ch === '>';
+}
+
+function isTagStartAt(html, lt) {
+  const next = html[lt + 1];
+  if (isAsciiLetter(next)) {
+    return true;
+  }
+  return next === '/' && isAsciiLetter(html[lt + 2]);
 }
 
 function isTagNameChar(ch) {
@@ -82,14 +104,79 @@ function findClosingTagEnd(html, searchFrom, tagName) {
     }
     if (html[lt + 1] === '/') {
       const { name, end } = readTagName(html, lt + 2);
-      if (name === tagName) {
-        const gt = findTagEnd(html, end - 1);
+      if (name === tagName && isTagBoundary(html[end])) {
+        const gt = html.indexOf('>', end);
         return gt === -1 ? html.length : gt + 1;
       }
     }
     i = lt + 1;
   }
   return html.length;
+}
+
+function advanceSpecialMarkup(html, lt) {
+  if (html.startsWith('<!--', lt)) {
+    const endComment = html.indexOf('-->', lt + 4);
+    return endComment === -1 ? html.length : endComment + 3;
+  }
+  if (html[lt + 1] === '!' || html[lt + 1] === '?') {
+    const gt = html.indexOf('>', lt + 2);
+    return gt === -1 ? html.length : gt + 1;
+  }
+  return -1;
+}
+
+function parseTagAt(html, lt) {
+  const isClosing = html[lt + 1] === '/';
+  const { name, end } = readTagName(html, lt + (isClosing ? 2 : 1));
+  const gt = findTagEnd(html, lt);
+  return { isClosing, name, end, gt };
+}
+
+function nextTemplateDepth(depth, tag) {
+  if (tag.name !== 'template') {
+    return depth;
+  }
+  if (tag.isClosing) {
+    return depth > 0 ? depth - 1 : 0;
+  }
+  return depth + 1;
+}
+
+function nextIndexAfterTag(html, tag, gt) {
+  if (!tag.isClosing && (tag.name === 'script' || RAW_TEXT_ELEMENTS.has(tag.name))) {
+    return findClosingTagEnd(html, gt + 1, tag.name);
+  }
+  return gt + 1;
+}
+
+function scanActiveOpenTags(html, visitor) {
+  let templateDepth = 0;
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      return;
+    }
+    const specialEnd = advanceSpecialMarkup(html, lt);
+    if (specialEnd !== -1) {
+      i = specialEnd;
+      continue;
+    }
+    if (!isTagStartAt(html, lt)) {
+      i = lt + 1;
+      continue;
+    }
+    const tag = parseTagAt(html, lt);
+    if (tag.gt === -1) {
+      return;
+    }
+    templateDepth = nextTemplateDepth(templateDepth, tag);
+    if (!tag.isClosing && templateDepth === 0 && isTagBoundary(html[tag.end]) && visitor(tag)) {
+      return;
+    }
+    i = nextIndexAfterTag(html, tag, tag.gt);
+  }
 }
 
 function parseHtmlAttributes(attrs) {
@@ -164,115 +251,44 @@ function isExecutableBootstrapAttrMap(attrMap) {
 }
 
 function findRealHeadEnd(html) {
-  let templateDepth = 0;
-  let i = 0;
-  while (i < html.length) {
-    const lt = html.indexOf('<', i);
-    if (lt === -1) {
-      return -1;
+  let headEnd = -1;
+  scanActiveOpenTags(html, (tag) => {
+    if (tag.name === 'head') {
+      headEnd = tag.gt + 1;
+      return true;
     }
-    if (html.startsWith('<!--', lt)) {
-      const endComment = html.indexOf('-->', lt + 4);
-      i = endComment === -1 ? html.length : endComment + 3;
-      continue;
-    }
-    if (html[lt + 1] === '/') {
-      const { name } = readTagName(html, lt + 2);
-      const gt = findTagEnd(html, lt);
-      if (gt === -1) {
-        return -1;
-      }
-      if (name === 'template' && templateDepth > 0) {
-        templateDepth -= 1;
-      }
-      i = gt + 1;
-      continue;
-    }
-    const { name, end } = readTagName(html, lt + 1);
-    const gt = findTagEnd(html, lt);
-    if (gt === -1) {
-      return -1;
-    }
-    if (name === 'template') {
-      templateDepth += 1;
-      i = gt + 1;
-      continue;
-    }
-    if (templateDepth === 0 && name === 'head') {
-      const nextCh = html[end];
-      if (!nextCh || isHtmlWhitespace(nextCh) || nextCh === '/' || nextCh === '>') {
-        return gt + 1;
-      }
-    }
-    if (name === 'script' || name === 'style') {
-      i = findClosingTagEnd(html, gt + 1, name);
-      continue;
-    }
-    i = gt + 1;
-  }
-  return -1;
+    return false;
+  });
+  return headEnd;
 }
 
 function hasExecutableBootstrapScriptTag(html) {
-  let templateDepth = 0;
-  let i = 0;
-  while (i < html.length) {
-    const lt = html.indexOf('<', i);
-    if (lt === -1) {
-      return false;
-    }
-    if (html.startsWith('<!--', lt)) {
-      const endComment = html.indexOf('-->', lt + 4);
-      i = endComment === -1 ? html.length : endComment + 3;
-      continue;
-    }
-    if (html[lt + 1] === '/') {
-      const { name } = readTagName(html, lt + 2);
-      const gt = findTagEnd(html, lt);
-      if (gt === -1) {
-        return false;
+  let found = false;
+  scanActiveOpenTags(html, (tag) => {
+    if (tag.name === 'script') {
+      const attrMap = parseHtmlAttributes(html.slice(tag.end, tag.gt));
+      if (isExecutableBootstrapAttrMap(attrMap)) {
+        found = true;
+        return true;
       }
-      if (name === 'template' && templateDepth > 0) {
-        templateDepth -= 1;
-      }
-      i = gt + 1;
-      continue;
     }
-    const { name, end } = readTagName(html, lt + 1);
-    const gt = findTagEnd(html, lt);
-    if (gt === -1) {
-      return false;
-    }
-    if (name === 'template') {
-      templateDepth += 1;
-      i = gt + 1;
-      continue;
-    }
-    if (name === 'script') {
-      const nextCh = html[end];
-      if (templateDepth === 0 && (!nextCh || isHtmlWhitespace(nextCh) || nextCh === '/' || nextCh === '>')) {
-        const attrMap = parseHtmlAttributes(html.slice(end, gt));
-        if (isExecutableBootstrapAttrMap(attrMap)) {
-          return true;
-        }
-      }
-      i = findClosingTagEnd(html, gt + 1, 'script');
-      continue;
-    }
-    if (name === 'style') {
-      i = findClosingTagEnd(html, gt + 1, 'style');
-      continue;
-    }
-    i = gt + 1;
-  }
-  return false;
+    return false;
+  });
+  return found;
 }
 
 function stripBootstrapScriptTag(html) {
-  return html
-    .replaceAll(`\r\n    ${BOOTSTRAP_SCRIPT_TAG}`, '')
-    .replaceAll(`\n    ${BOOTSTRAP_SCRIPT_TAG}`, '')
-    .replaceAll(BOOTSTRAP_SCRIPT_TAG, '');
+  const insertAt = findRealHeadEnd(html);
+  if (insertAt === -1) {
+    return html;
+  }
+  const tail = html.slice(insertAt);
+  for (const candidate of [`\r\n    ${BOOTSTRAP_SCRIPT_TAG}`, `\n    ${BOOTSTRAP_SCRIPT_TAG}`, BOOTSTRAP_SCRIPT_TAG]) {
+    if (tail.startsWith(candidate)) {
+      return `${html.slice(0, insertAt)}${tail.slice(candidate.length)}`;
+    }
+  }
+  return html;
 }
 
 function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
