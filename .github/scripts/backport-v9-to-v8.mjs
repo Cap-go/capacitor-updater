@@ -1422,6 +1422,73 @@ function doesPrConflictWithBase(repoRoot, repoSlug, pr, baseTargetSha, ghEnv) {
   return false;
 }
 
+function isBotAuthorOrCommitter(name, email) {
+  const cleanName = String(name || '').trim();
+  const cleanEmail = String(email || '').trim();
+  return (
+    cleanName === 'github-actions[bot]' &&
+    /^(?:41898282\+)?github-actions\[bot\]@users\.noreply\.github\.com$/i.test(cleanEmail)
+  );
+}
+
+function isUntouchedBotBackportHead(repoRoot, repoSlug, pr, baseTargetSha, targetBranch, ghEnv) {
+  const prefix = `backport/v9-to-${targetBranch}-`;
+  const branchName = String(pr?.headRefName || '');
+  if (!branchName.startsWith(prefix)) return false;
+  const sourcePrefix = branchName.slice(prefix.length);
+  if (!/^[0-9a-f]{7,40}$/i.test(sourcePrefix)) return false;
+  if (!VALID_SHA_RE.test(String(pr?.headRefOid || ''))) return false;
+
+  const hasBotTrailers = (message) => {
+    const msg = String(message || '');
+    if (!/^Backport-method:[ \t]+\S+/im.test(msg)) return false;
+    return isShaInSet(sourcePrefix, extractBackportedShas(msg));
+  };
+
+  if (repoSlug && pr.number) {
+    const commitsRes = tryRun(
+      'gh',
+      ['api', `repos/${repoSlug}/pulls/${pr.number}/commits?per_page=2`],
+      { env: ghEnv, timeout: 30_000 },
+    );
+    if (!commitsRes.ok) {
+      return false;
+    }
+    let commits;
+    try {
+      commits = JSON.parse(commitsRes.stdout || '[]');
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(commits) || commits.length !== 1) return false;
+    const only = commits[0];
+    if (only?.sha !== pr.headRefOid) return false;
+    if (!Array.isArray(only?.parents) || only.parents.length !== 1) return false;
+    if (only?.author?.login !== 'github-actions[bot]' || only?.committer?.login !== 'github-actions[bot]') {
+      return false;
+    }
+    return hasBotTrailers(only?.commit?.message);
+  }
+
+  if (!baseTargetSha) return false;
+  if (!tryRunGit(['cat-file', '-e', `${baseTargetSha}^{commit}`], { cwd: repoRoot }).ok) return false;
+  if (!tryRunGit(['cat-file', '-e', `${pr.headRefOid}^{commit}`], { cwd: repoRoot }).ok) return false;
+  const revListRes = tryRunGit(['rev-list', `${baseTargetSha}..${pr.headRefOid}`], { cwd: repoRoot });
+  if (!revListRes.ok) return false;
+  const shas = revListRes.stdout.trim().split('\n').filter(Boolean);
+  if (shas.length !== 1 || shas[0] !== pr.headRefOid) return false;
+  const parentsRes = tryRunGit(['rev-list', '--parents', '-n', '1', pr.headRefOid], { cwd: repoRoot });
+  if (!parentsRes.ok) return false;
+  if (parentsRes.stdout.trim().split(/\s+/).filter(Boolean).length !== 2) return false;
+  const logRes = tryRunGit(['log', '-1', '--format=%an%x1f%ae%x1f%cn%x1f%ce%x1f%B', pr.headRefOid], { cwd: repoRoot });
+  if (!logRes.ok) return false;
+  const parts = logRes.stdout.split('\x1f');
+  if (parts.length < 5) return false;
+  const [an, ae, cn, ce, ...msgParts] = parts;
+  if (!isBotAuthorOrCommitter(an, ae) || !isBotAuthorOrCommitter(cn, ce)) return false;
+  return hasBotTrailers(msgParts.join('\x1f'));
+}
+
 function findOpenManagedBackportPrs(repoSlug, targetBranch, ghEnv, secretsToRedact, resolutions, repoRoot, baseTargetSha = '') {
   const res = tryRun(
     'gh',
@@ -1452,7 +1519,18 @@ function findOpenManagedBackportPrs(repoSlug, targetBranch, ghEnv, secretsToReda
   for (const pr of managed) {
     if (!pr.headRefName.startsWith(branchPrefix)) continue;
     if (baseTargetSha) {
-      pr.needsRefresh = doesPrConflictWithBase(repoRoot, repoSlug, pr, baseTargetSha, ghEnv);
+      const conflicts = doesPrConflictWithBase(repoRoot, repoSlug, pr, baseTargetSha, ghEnv);
+      if (conflicts) {
+        const botOnly = isUntouchedBotBackportHead(repoRoot, repoSlug, pr, baseTargetSha, targetBranch, ghEnv);
+        pr.needsRefresh = botOnly;
+        if (!botOnly) {
+          console.log(
+            `Leaving conflicting PR #${pr.number || '?'} (${pr.headRefName}) untouched because head is not an unmodified single-commit bot backport.`,
+          );
+        }
+      } else {
+        pr.needsRefresh = false;
+      }
     }
   }
   return managed;
@@ -2897,7 +2975,8 @@ export function commitPushAndOpenPr({
     ghToken,
     secretsToRedact,
   });
-  const draftHead = method === 'conflict' ? runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim() : null;
+  const pushedHeadOid = runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim();
+  const draftHead = method === 'conflict' ? pushedHeadOid : null;
   return openBackportPr({
     repoRoot,
     branchName,
@@ -2914,6 +2993,7 @@ export function commitPushAndOpenPr({
     draftHead,
     requireExistingPr,
     expectedPrNumber,
+    expectedHeadOid: requireExistingPr ? pushedHeadOid : '',
   });
 }
 
@@ -3002,6 +3082,89 @@ function openBackportPr({
   if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead, branchName, targetBranch);
   console.log(`Opened/updated v8 backport PR #${prNumber || '(unknown)'} from ${branchName}.`);
   return { ...result, prNumber };
+}
+
+function closeObsoleteBackportPr({
+  repoRoot,
+  repoSlug,
+  targetBranch,
+  closePr,
+  ghToken,
+  ghEnv,
+  secretsToRedact,
+  skipPush,
+}) {
+  const prNumber = String(closePr?.prNumber || '').trim();
+  const branchName = String(closePr?.branchName || '');
+  const expectedHeadOid = String(closePr?.expectedRemoteHeadSha || '').trim();
+  if (skipPush) {
+    console.log(
+      `[dry-run] Would close obsolete PR #${prNumber || '?'} (${branchName}) for ${String(closePr?.sha || '').slice(0, 8)} (${closePr?.reason || 'no-effective-changes'}).`,
+    );
+    return { prNumber, branch: branchName, sha: closePr?.sha, reason: closePr?.reason || 'no-effective-changes', dryRun: true };
+  }
+  if (!ghToken || !repoSlug) {
+    throw new Error(`Cannot close obsolete PR #${prNumber || '?'} (${branchName}) without GitHub credentials`);
+  }
+  if (!/^\d+$/.test(prNumber)) {
+    throw new Error(`Cannot close obsolete PR for ${branchName}: invalid PR number "${prNumber}"`);
+  }
+  const options = { cwd: repoRoot, env: ghEnv, timeout: 30_000 };
+  const fields = 'state,baseRefName,headRefName,headRefOid,isCrossRepository';
+  const viewPr = (phase) => {
+    const res = tryRun('gh', ['pr', 'view', prNumber, '--repo', repoSlug, '--json', fields], options);
+    if (!res.ok) {
+      throw new Error(
+        `Failed to inspect PR #${prNumber} ${phase} close: ${redactSecrets(formatCommandOutput(res, 500), secretsToRedact)}`,
+      );
+    }
+    return JSON.parse(res.stdout || '{}');
+  };
+  const before = viewPr('before');
+  if (
+    before.baseRefName !== targetBranch ||
+    before.headRefName !== branchName ||
+    before.isCrossRepository !== false
+  ) {
+    throw new Error(
+      `Refusing to close PR #${prNumber}: branch/base mismatch (${before.baseRefName} <- ${before.headRefName})`,
+    );
+  }
+  if (before.state === 'MERGED') {
+    throw new Error(`Refusing to record ${branchName} as skipped: PR #${prNumber} was already merged`);
+  }
+  if (before.state === 'CLOSED') {
+    if (expectedHeadOid && before.headRefOid !== expectedHeadOid) {
+      throw new Error(
+        `Refusing to acknowledge already-closed PR #${prNumber} (${branchName}): head changed (${expectedHeadOid.slice(0, 8)} -> ${String(before.headRefOid || '').slice(0, 8)})`,
+      );
+    }
+    return { prNumber, branch: branchName, sha: closePr.sha, reason: closePr.reason || 'no-effective-changes', alreadyClosed: true };
+  }
+  if (before.state !== 'OPEN') {
+    throw new Error(`Refusing to close PR #${prNumber} (${branchName}): unexpected state ${before.state}`);
+  }
+  if (expectedHeadOid && before.headRefOid !== expectedHeadOid) {
+    throw new Error(
+      `Refusing to close PR #${prNumber} (${branchName}): head changed (${expectedHeadOid.slice(0, 8)} -> ${String(before.headRefOid || '').slice(0, 8)})`,
+    );
+  }
+  const comment = String(
+    closePr.comment ||
+      `Closing obsolete backport PR: \`${closePr.sha}\` has no effective changes onto \`${targetBranch}\` after restoring protected paths.`,
+  );
+  const closeRes = tryRun('gh', ['pr', 'close', prNumber, '--repo', repoSlug, '--comment', comment], options);
+  if (!closeRes.ok) {
+    throw new Error(
+      `Failed to close obsolete PR #${prNumber} (${branchName}): ${redactSecrets(formatCommandOutput(closeRes, 500), secretsToRedact)}`,
+    );
+  }
+  const after = viewPr('after');
+  if (after.state !== 'CLOSED') {
+    throw new Error(`Expected PR #${prNumber} (${branchName}) to be CLOSED after close call, saw ${after.state}`);
+  }
+  console.log(`Closed obsolete v8 backport PR #${prNumber} (${branchName}).`);
+  return { prNumber, branch: branchName, sha: closePr.sha, reason: closePr.reason || 'no-effective-changes' };
 }
 
 const PREPARED_ARTIFACT_TYPE = 'capgo-v9-backport-prepared';
@@ -3358,6 +3521,7 @@ export function runBackportV9ToV8(options = {}) {
   let stateChanged = false;
   let openPrFound = null;
   let preparedPr = null;
+  let preparedClosePr = null;
   let preparedPatchText = null;
   let preparedIssue = null;
   const missingTrailers = [];
@@ -3858,6 +4022,56 @@ export function runBackportV9ToV8(options = {}) {
             errorMessage: `Refusing to reuse checkout after no-effective-changes check for ${sha.slice(0, 8)}${cleanupRes.errSuffix}`,
           });
           break;
+        }
+        if (isRefreshCandidate) {
+          const closePrPayload = {
+            sha,
+            subject,
+            branchName,
+            prNumber: String(existingOpenManaged.number || ''),
+            expectedRemoteHeadSha: existingOpenManaged.headRefOid,
+            reason: 'no-effective-changes',
+            targetBranch,
+            baseV8Sha: runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim(),
+            comment: `Closing obsolete backport PR: \`${sha}\` (${subject}) has no effective changes onto \`${targetBranch}\` after restoring protected paths.`,
+          };
+          if (dryRun) {
+            console.log(
+              `[dry-run] Would close obsolete PR #${closePrPayload.prNumber || '?'} (${branchName}) for ${sha.slice(0, 8)} (no-effective-changes onto ${targetBranch}) and record it as skipped.`,
+            );
+            const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+            if (!restoreRes.ok) {
+              if (prepareOnly) {
+                recordRecoveryFailure(restoreRes.error);
+                break;
+              }
+              throw new Error(`Dry-run obsolete PR close for ${sha.slice(0, 8)} left checkout unrecovered: ${restoreRes.error}`);
+            }
+            skipped.push({ sha, reason: 'no-effective-changes', closedPrNumber: closePrPayload.prNumber, dryRun: true });
+            continue;
+          }
+          if (prepareOnly) {
+            preparedClosePr = closePrPayload;
+            const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+            if (!restoreRes.ok) {
+              recordRecoveryFailure(restoreRes.error);
+            }
+            break;
+          }
+          closeObsoleteBackportPr({
+            repoRoot,
+            repoSlug,
+            targetBranch,
+            closePr: closePrPayload,
+            ghToken,
+            ghEnv,
+            secretsToRedact,
+            skipPush,
+          });
+          openManagedByBranch.delete(branchName);
+          const openIdx = openManagedPrs.findIndex((p) => p.headRefName === branchName);
+          if (openIdx !== -1) openManagedPrs.splice(openIdx, 1);
+          resolutions.delete(branchName);
         }
         recordStateEntry(sha, {
           status: 'skipped',
@@ -4385,6 +4599,9 @@ export function runBackportV9ToV8(options = {}) {
         refreshed: true,
         dryRun: true,
       });
+      if (createdPrs.length >= maxCommitsPerRun) {
+        break;
+      }
       continue;
     }
 
@@ -4433,7 +4650,7 @@ export function runBackportV9ToV8(options = {}) {
   }
 
   if (prepareOnly) {
-    if (!dryRun && (stateChanged || preparedPr || preparedIssue || missingTrailers.length || preparedFatalError || preparedRecoveryError)) {
+    if (!dryRun && (stateChanged || preparedPr || preparedClosePr || preparedIssue || missingTrailers.length || preparedFatalError || preparedRecoveryError)) {
       const deltaEntries = {};
       const baseDeltaEntries = {};
       for (const changedSha of changedEntryShas) {
@@ -4460,6 +4677,7 @@ export function runBackportV9ToV8(options = {}) {
         skippedCount: skipped.length,
         deferredCount: deferred.length,
         pr: preparedPr,
+        ...(preparedClosePr ? { closePr: preparedClosePr } : {}),
         patchFile: preparedPatchText ? 'candidate.patch' : null,
         issue: preparedIssue,
         missingTrailers,
@@ -4480,6 +4698,10 @@ export function runBackportV9ToV8(options = {}) {
       status = 'prepared-pr-recovery-failed';
     } else if (preparedPr) {
       status = 'prepared-pr';
+    } else if (preparedClosePr && preparedRecoveryError) {
+      status = 'prepared-close-pr-recovery-failed';
+    } else if (preparedClosePr) {
+      status = 'prepared-close-pr';
     } else if (openPrFound) {
       status = 'open-pr-exists';
     } else if (dryRunNeedsCodex.length > 0) {
@@ -4500,7 +4722,7 @@ export function runBackportV9ToV8(options = {}) {
       skipped,
       deferred,
       dryRunNeedsCodex,
-      hasArtifact: !dryRun && Boolean(stateChanged || preparedPr || preparedIssue || missingTrailers.length || preparedFatalError || preparedRecoveryError),
+      hasArtifact: !dryRun && Boolean(stateChanged || preparedPr || preparedClosePr || preparedIssue || missingTrailers.length || preparedFatalError || preparedRecoveryError),
     };
   }
 
@@ -4817,7 +5039,9 @@ function updatePublicationQueue(context) {
   const { artifact, repoRoot, stateBranch, targetBranch, stateFile, skipPush } = context;
   const incomingState = artifact.stateDelta || artifact.state;
   const needRemoteQueueState = Boolean(
-    (artifact.stateChanged && incomingState) || (artifact.pr && artifact.pr.explicitDispatch !== true),
+    (artifact.stateChanged && incomingState) ||
+      (artifact.pr && artifact.pr.explicitDispatch !== true) ||
+      artifact.closePr,
   );
   const existingRemoteState = needRemoteQueueState
     ? readCurrentRemoteQueueState({ repoRoot, stateBranch, targetBranch, stateFile, skipPush })
@@ -4988,7 +5212,13 @@ function publicationBlocker(context, ref) {
       }
     }
   }
-  if (pr.baseV8Sha !== currentTargetSha) {
+  const maybeExactReplay = Boolean(
+    refreshExistingPr &&
+      ref.matchedRefreshPr?.headRefOid &&
+      ref.expectedRemoteHeadSha &&
+      ref.matchedRefreshPr.headRefOid !== ref.expectedRemoteHeadSha,
+  );
+  if (!maybeExactReplay && pr.baseV8Sha !== currentTargetSha) {
     throw new Error(
       `Target branch origin/${targetBranch} advanced (${pr.baseV8Sha.slice(0, 8)} -> ${currentTargetSha.slice(0, 8)}) since preparation; rerun to reprepare against current tip`,
     );
@@ -5229,17 +5459,86 @@ function publicationResult(artifact, queue, publishedPr) {
   };
 }
 
+function validateClosePrArtifact(closePr, targetBranch) {
+  if (!VALID_SHA_RE.test(String(closePr.sha || '')) || !VALID_SHA_RE.test(String(closePr.baseV8Sha || ''))) {
+    throw new Error(`Invalid SHAs in closePr artifact: sha=${closePr.sha} baseV8Sha=${closePr.baseV8Sha}`);
+  }
+  const expectedBranch = `backport/v9-to-${targetBranch}-${closePr.sha.slice(0, 8)}`;
+  if (!isSafeRef(closePr.branchName) || closePr.branchName !== expectedBranch) {
+    throw new Error(`Invalid branchName in closePr artifact: ${closePr.branchName}`);
+  }
+  const prNumber = String(closePr.prNumber || '').trim();
+  if (!/^\d+$/.test(prNumber)) {
+    throw new Error(`Invalid prNumber in closePr artifact: ${closePr.prNumber}`);
+  }
+  const expectedRemoteHeadSha = String(closePr.expectedRemoteHeadSha || '').trim();
+  if (!VALID_SHA_RE.test(expectedRemoteHeadSha)) {
+    throw new Error(`Invalid expectedRemoteHeadSha in closePr artifact: ${closePr.expectedRemoteHeadSha}`);
+  }
+  return { ...closePr, prNumber, expectedRemoteHeadSha };
+}
+
+function publishClosePrArtifact(context, queue) {
+  const { artifact, options, repoRoot, repoSlug, targetBranch, ghToken, ghEnv, secretsToRedact, skipPush, findOpenPrs } = context;
+  const closePr = validateClosePrArtifact(artifact.closePr, targetBranch);
+  const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
+  if (!skipPush || options.findOpenPrs) {
+    const openManagedPrs = findOpenPrs(targetBranch, currentTargetSha);
+    const openMatch = openManagedPrs.find(
+      (p) => p.headRefName === closePr.branchName && String(p.number) === closePr.prNumber,
+    );
+    if (openMatch && openMatch.headRefOid !== closePr.expectedRemoteHeadSha) {
+      throw new Error(
+        `Refusing to close PR #${closePr.prNumber} (${closePr.branchName}): head advanced (${closePr.expectedRemoteHeadSha.slice(0, 8)} -> ${String(openMatch.headRefOid || '').slice(0, 8)})`,
+      );
+    }
+  }
+  const closeFn = options.closePr || closeObsoleteBackportPr;
+  const closedPr = closeFn({
+    repoRoot,
+    repoSlug,
+    targetBranch,
+    closePr,
+    ghToken,
+    ghEnv,
+    secretsToRedact,
+    skipPush,
+  });
+  const baseState = queue.effectiveQueueState;
+  const skipDelta = {
+    baseLastReviewedMainSha: baseState?.lastReviewedMainSha || context.v9Cfg.startAfter,
+    lastReviewedMainSha: null,
+    updatedAt: new Date().toISOString(),
+    baseEntries: { [closePr.sha]: baseState?.entries?.[closePr.sha] ?? null },
+    entries: {
+      [closePr.sha]: {
+        status: 'skipped',
+        method: 'skip',
+        reason: closePr.reason || 'no-effective-changes',
+        subject: closePr.subject || '',
+        updatedAt: new Date().toISOString(),
+      },
+    },
+  };
+  persistPublicationDelta(context, skipDelta, baseState);
+  return { status: 'closed-pr', closedPr, createdPrs: [] };
+}
+
 function publishBackportArtifact(options, failedNotices) {
   const context = publicationContext(options);
   const { artifact, targetBranch, secretsToRedact } = context;
   fetchPublicationRefs(context);
   const queue = updatePublicationQueue(context);
   publishNotices(context, queue.escalationCheck, failedNotices);
-  const { pr } = artifact;
+  const { pr, closePr } = artifact;
+  if (pr && closePr) {
+    throw new Error('Prepared artifact cannot specify both pr and closePr');
+  }
   if (artifact.fatalError && !queue.escalationCheck.superseded) {
-    const prefix = pr ? 'Refusing to publish PR artifact with publish-blocking fatalError: ' : '';
+    const prefix = pr || closePr ? 'Refusing to publish PR artifact with publish-blocking fatalError: ' : '';
     throw new Error(prefix + redactSecrets(artifact.fatalError, secretsToRedact));
   }
+  if (closePr) return publishClosePrArtifact(context, queue);
   if (!pr) return publicationResult(artifact, queue, null);
   const ref = validatePublicationRef(pr, targetBranch);
   const status = queue.effectiveQueueState?.entries?.[pr.sha]?.status;
@@ -9956,6 +10255,49 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
     'clean branch on latest origin/v8 must not be flagged conflicting',
   );
 
+  // (c.0) Unattended refresh ownership guard accepts only single-commit bot backports matching branch source SHA
+  runGit(['checkout', '-B', 'tmp-bot-head', 'v8~1'], { cwd: fx.workDir });
+  fx.write('src/bot-only.ts', 'export const botOnly = true;\n');
+  runGit(['add', 'src/bot-only.ts'], { cwd: fx.workDir });
+  runGit(
+    ['-c', 'user.name=github-actions[bot]', '-c', 'user.email=github-actions[bot]@users.noreply.github.com', 'commit', '-m', `chore(backport): add bot file (v8)\n\nBackported-from: ${sha1}\nBackport-method: cherry-pick`],
+    { cwd: fx.workDir },
+  );
+  const botOnlyHead = runGit(['rev-parse', 'HEAD'], { cwd: fx.workDir }).trim();
+  assert.equal(
+    isUntouchedBotBackportHead(
+      fx.workDir,
+      '',
+      { number: '101', headRefName: branch1, headRefOid: botOnlyHead },
+      baseV8TipAfterAdvance,
+      'v8',
+      process.env,
+    ),
+    true,
+    'single-commit github-actions[bot] head with matching trailers must be eligible for refresh',
+  );
+  fx.write('src/maintainer-edit.ts', 'export const maintainerEdit = true;\n');
+  runGit(['add', 'src/maintainer-edit.ts'], { cwd: fx.workDir });
+  runGit(
+    ['-c', 'user.name=Maintainer', '-c', 'user.email=maintainer@example.invalid', 'commit', '-m', 'docs: maintainer follow-up'],
+    { cwd: fx.workDir },
+  );
+  const maintainerHead = runGit(['rev-parse', 'HEAD'], { cwd: fx.workDir }).trim();
+  assert.equal(
+    isUntouchedBotBackportHead(
+      fx.workDir,
+      '',
+      { number: '101', headRefName: branch1, headRefOid: maintainerHead },
+      baseV8TipAfterAdvance,
+      'v8',
+      process.env,
+    ),
+    false,
+    'PR head with a maintainer commit on top must never be replaced by unattended refresh',
+  );
+  runGit(['checkout', 'v8'], { cwd: fx.workDir });
+  runGit(['branch', '-D', 'tmp-bot-head'], { cwd: fx.workDir });
+
   // (c) Stale/conflicting open PR is prioritized and auto-refreshed with expectedRemoteHeadSha = old head and own-branch exclusion above floor
   const artRefresh = path.join(dir, 'art-refresh');
   const prepRefresh = runBackportV9ToV8({
@@ -10000,6 +10342,28 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
   });
   assert.equal(pubRefreshReplayExact.status, 'created-pr', 'replaying exact pushed refresh commit must reconcile PR metadata cleanly even with higher peer reservation');
   assert.equal(pubRefreshReplayExact.createdPrs[0].dryRun, true, 'exact replay must preserve skipPush dry-run semantics');
+
+  // Exact replay must still succeed even if origin/v8 advances by an unrelated commit
+  runGit(['checkout', 'v8'], { cwd: fx.workDir });
+  fx.write('src/unrelated-v8-advance.ts', 'export const unrelated = true;\n');
+  runGit(['add', 'src/unrelated-v8-advance.ts'], { cwd: fx.workDir });
+  runGit(['commit', '-m', 'chore: unrelated advance on v8'], { cwd: fx.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fx.workDir });
+  const pubRefreshReplayAfterAdvance = publishPreparedBackport({
+    repoRoot: fx.workDir,
+    artifactDir: artRefresh,
+    configPath: fx.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+    maxOpenPrs: 1,
+    openResolutions: [[branch1, '8.54.6'], ['backport/v9-to-v8-peer0001', '8.54.9']],
+    findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: exactRefreshedHead, needsRefresh: false }],
+  });
+  assert.equal(pubRefreshReplayAfterAdvance.status, 'created-pr', 'exact replay must pass earlier target-freshness gate even after unrelated v8 advance');
+  assert.equal(pubRefreshReplayAfterAdvance.createdPrs[0].dryRun, true);
+  // Restore v8 to pre-advance commit so subsequent assertions keep matching expected base
+  runGit(['reset', '--hard', baseV8TipAfterAdvance], { cwd: fx.workDir });
+  runGit(['push', '--force', 'origin', 'v8'], { cwd: fx.workDir });
   assert.throws(
     () =>
       publishPreparedBackport({
@@ -10078,6 +10442,60 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
   });
   assert.equal(allDeferred.status, 'prepared-deferred');
   assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fx.workDir }).trim(), 'main', 'must restore starting branch when all refreshes fail');
+
+  // (e) Dry-run refresh honors maxCommitsPerRun: 1
+  const dryRunRefreshLimited = runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    dryRun: true,
+    skipPush: true,
+    skipBuildChecks: true,
+    maxOpenPrs: 3,
+    maxCommitsPerRun: 1,
+    openResolutions: [[branch1, '8.54.3'], [branch2, '8.54.4']],
+    findOpenPrs: () => [
+      { number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: true },
+      { number: '102', headRefName: branch2, headRefOid: 'e'.repeat(40), needsRefresh: true },
+    ],
+  });
+  assert.equal(dryRunRefreshLimited.createdPrs.length, 1, 'dry-run refresh must stop after maxCommitsPerRun');
+
+  // (f) Empty refresh emits prepared-close-pr without recording skipped until publish closes the PR
+  runGit(['checkout', 'v8'], { cwd: fx.workDir });
+  fx.write('src/first.ts', 'export const first = 1;\n');
+  runGit(['add', 'src/first.ts'], { cwd: fx.workDir });
+  runGit(['commit', '-m', 'chore: already apply first.ts without trailer'], { cwd: fx.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fx.workDir });
+  const artClosePr = path.join(dir, 'art-close-pr');
+  const prepClosePr = runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    prepareOnly: true,
+    outputDir: artClosePr,
+    skipPush: true,
+    skipBuildChecks: true,
+    maxOpenPrs: 2,
+    openResolutions: [[branch1, '8.54.6']],
+    findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: true }],
+  });
+  assert.equal(prepClosePr.status, 'prepared-close-pr');
+  assert.equal(prepClosePr.hasArtifact, true);
+  assert.equal(prepClosePr.skipped.length, 0, 'empty refresh must not mark source skipped before closing PR');
+  const closePayload = JSON.parse(fs.readFileSync(path.join(artClosePr, 'result.json'), 'utf8'));
+  assert.equal(closePayload.stateChanged, false);
+  assert.equal(closePayload.closePr.prNumber, '101');
+  assert.equal(closePayload.closePr.branchName, branch1);
+  const pubClosePr = publishPreparedBackport({
+    repoRoot: fx.workDir,
+    artifactDir: artClosePr,
+    configPath: fx.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+    findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: true }],
+  });
+  assert.equal(pubClosePr.status, 'closed-pr');
+  assert.equal(pubClosePr.closedPr.dryRun, true);
+  assert.equal(pubClosePr.closedPr.prNumber, '101');
 }
 
 function consumeOptionValue(argv, index, flagName) {
