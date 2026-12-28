@@ -4990,7 +4990,10 @@ class CapacitorUpdaterTests: XCTestCase {
             completion: { _, error in successResults.append(error) }
         )
         XCTAssertTrue(capturedScript.contains("capgoSplashscreenResult"))
-        XCTAssertTrue(capturedScript.contains("id: \(successId)"))
+        XCTAssertTrue(capturedScript.contains("id: '\(successId)'"))
+        // Subframe message carrying the live nonce must be ignored so the main-frame result still completes.
+        plugin.handleLegacySplashscreenMessage(["id": successId, "ok": false, "error": "spoofed subframe"], isMainFrame: false)
+        XCTAssertEqual(successResults.count, 0)
         plugin.handleLegacySplashscreenMessage(["id": successId, "ok": true])
         plugin.handleLegacySplashscreenMessage(["id": successId, "ok": false, "error": "late duplicate"])
         XCTAssertEqual(successResults.count, 1)

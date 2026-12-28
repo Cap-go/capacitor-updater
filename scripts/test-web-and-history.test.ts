@@ -2285,7 +2285,12 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       const regex = /abc/gi;
       regex.lastIndex = 2;
       const bytes = new Uint8Array([1, 2, 3]);
-      const circular: Record<string, unknown> = { date, map, set, regex, bytes };
+      const sharedBuffer = new ArrayBuffer(8);
+      const view = new Uint16Array(sharedBuffer, 4, 2);
+      view[0] = 0x1234;
+      view[1] = 0x5678;
+      const dataView = new DataView(sharedBuffer, 2, 4);
+      const circular: Record<string, unknown> = { date, map, set, regex, bytes, view, viewAlias: view, dataView };
       circular.self = circular;
 
       env.history.pushState(circular, '', '/c');
@@ -2294,6 +2299,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       map.set('k', 'mutated');
       set.add('three');
       bytes[0] = 9;
+      view[0] = 0xffff;
 
       getCallback()!({ enabled: true });
       await env.flushPendingGoPopstates();
@@ -2310,6 +2316,20 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       expect((restored.regex as RegExp).lastIndex).toBe(2);
       expect(restored.bytes).toBeInstanceOf(Uint8Array);
       expect(Array.from(restored.bytes as Uint8Array)).toEqual([1, 2, 3]);
+      const restoredView = restored.view as Uint16Array;
+      const restoredDataView = restored.dataView as DataView;
+      expect(restoredView).toBeInstanceOf(Uint16Array);
+      expect(restoredView.byteOffset).toBe(4);
+      expect(restoredView.byteLength).toBe(4);
+      expect(restoredView.length).toBe(2);
+      expect(restoredView.buffer.byteLength).toBe(8);
+      expect(restoredView[0]).toBe(0x1234);
+      expect(restoredView[1]).toBe(0x5678);
+      expect(restored.viewAlias).toBe(restoredView);
+      expect(restoredDataView).toBeInstanceOf(DataView);
+      expect(restoredDataView.byteOffset).toBe(2);
+      expect(restoredDataView.byteLength).toBe(4);
+      expect(restoredDataView.buffer).toBe(restoredView.buffer);
       expect(restored.self).toBe(restored);
     } finally {
       Object.defineProperty(globalThis, 'structuredClone', {
@@ -2318,6 +2338,48 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
         writable: true,
       });
     }
+  });
+
+  it('releases startup state snapshots when native disables history or enables without saved history', async () => {
+    // Use an object property that makes structuredClone throw so cloneHistoryState keeps the exact object reference.
+    const createSnapshot = () => ({ payload: new Uint8Array(64).fill(7), nonCloneable: () => undefined });
+    const runGcIfAvailable = () => {
+      const gc = (globalThis as { Bun?: { gc?: (sync?: boolean) => void } }).Bun?.gc;
+      gc?.(true);
+    };
+
+    // 1. Native reports enabled: false while featureActive is already false.
+    const envDisabled = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
+    installIosUpdater(envDisabled);
+    const listenerDisabled = captureKeepUrlPathListener(envDisabled);
+    await loadHistoryFresh();
+    let disabledRef: WeakRef<object>;
+    {
+      const snap = createSnapshot();
+      disabledRef = new WeakRef(snap);
+      envDisabled.history.pushState(snap, '', '/pushed');
+    }
+    listenerDisabled.getCallback()!({ enabled: false });
+    envDisabled.history.replaceState(null, '', '/pushed');
+    runGcIfAvailable();
+    expect(disabledRef.deref()).toBeUndefined();
+
+    // 2. Native reports enabled: true with no saved history.
+    restoreGlobals();
+    const envEmpty = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
+    installIosUpdater(envEmpty);
+    const listenerEmpty = captureKeepUrlPathListener(envEmpty);
+    await loadHistoryFresh();
+    let emptyRef: WeakRef<object>;
+    {
+      const snap = createSnapshot();
+      emptyRef = new WeakRef(snap);
+      envEmpty.history.pushState(snap, '', '/pushed');
+    }
+    listenerEmpty.getCallback()!({ enabled: true });
+    envEmpty.history.replaceState(null, '', '/pushed');
+    runGcIfAvailable();
+    expect(emptyRef.deref()).toBeUndefined();
   });
 
   it('keeps stored index aligned when pushState, replaceState, early popstate push, or throwing push runs during a pending restore traversal', async () => {

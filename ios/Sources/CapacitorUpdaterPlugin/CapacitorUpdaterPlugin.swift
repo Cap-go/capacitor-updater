@@ -53,7 +53,7 @@ private final class CapgoLegacySplashscreenMessageHandler: NSObject, WKScriptMes
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        self.plugin?.handleLegacySplashscreenMessage(message.body)
+        self.plugin?.handleLegacySplashscreenMessage(message.body, isMainFrame: message.frameInfo.isMainFrame)
     }
 }
 #endif
@@ -400,8 +400,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
     private static let legacySplashscreenResultHandlerName = "capgoSplashscreenResult"
     private weak var legacySplashscreenWebView: WKWebView?
-    private var legacySplashscreenInvocationCounter = 0
-    private var legacySplashscreenCompletions: [Int: (Any?, Error?) -> Void] = [:]
+    private var legacySplashscreenCompletions: [String: (Any?, Error?) -> Void] = [:]
     private let legacySplashscreenTimeoutSeconds: TimeInterval = 2.0
     #endif
     private var autoDeleteFailed = false
@@ -4055,15 +4054,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     // iOS < 14 fallback for v5/v6 LTS branches (deployment target 13.4), which have no awaitable JS API.
-    // Posts success/error back through a WKScriptMessageHandler so failed or stalled hides trigger retrySplashscreenAction.
-    private func splashscreenLegacyBridgeScript(for action: SplashscreenAction, invocationId: Int) -> String {
+    // Posts success/error back through a main-frame-checked WKScriptMessageHandler keyed by a per-call UUID nonce.
+    private func splashscreenLegacyBridgeScript(for action: SplashscreenAction, invocationId: String) -> String {
         let optionsJSON = self.splashscreenOptionsJSON(methodName: action.methodName)
         return """
         (function() {
           var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.legacySplashscreenResultHandlerName);
           function report(ok, error) {
             if (handler && typeof handler.postMessage === 'function') {
-              handler.postMessage({ id: \(invocationId), ok: ok, error: error || '' });
+              handler.postMessage({ id: '\(invocationId)', ok: ok, error: error || '' });
             }
           }
           try {
@@ -4099,23 +4098,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.legacySplashscreenWebView = webView
     }
 
-    func handleLegacySplashscreenMessage(_ body: Any) {
+    func handleLegacySplashscreenMessage(_ body: Any, isMainFrame: Bool = true) {
         let process = { [weak self] in
-            guard let self else {
+            guard let self, isMainFrame else {
                 return
             }
             guard let dict = body as? [String: Any] else {
                 return
             }
-            let invocationId: Int?
-            if let intId = dict["id"] as? Int {
-                invocationId = intId
-            } else if let numberId = dict["id"] as? NSNumber {
-                invocationId = numberId.intValue
-            } else {
-                invocationId = nil
-            }
-            guard let id = invocationId,
+            guard let id = dict["id"] as? String,
+                  !id.isEmpty,
                   let completion = self.legacySplashscreenCompletions.removeValue(forKey: id) else {
                 return
             }
@@ -4142,9 +4134,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         timeoutSeconds: TimeInterval,
         evalScript: (String) -> Void,
         completion: @escaping (Any?, Error?) -> Void
-    ) -> Int {
-        self.legacySplashscreenInvocationCounter += 1
-        let invocationId = self.legacySplashscreenInvocationCounter
+    ) -> String {
+        let invocationId = UUID().uuidString
         self.legacySplashscreenCompletions[invocationId] = completion
         let script = self.splashscreenLegacyBridgeScript(for: action, invocationId: invocationId)
         evalScript(script)

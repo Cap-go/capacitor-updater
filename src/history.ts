@@ -131,16 +131,30 @@ function cloneHistoryStateFallback(value: unknown, seen = new WeakMap<object, un
     });
     return copy;
   }
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+    return value;
+  }
   if (value instanceof ArrayBuffer) {
-    return value.slice(0);
+    const copy = value.slice(0);
+    seen.set(value, copy);
+    return copy;
   }
   if (ArrayBuffer.isView(value)) {
-    const bufferCopy = value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    const bufferCopy = cloneHistoryStateFallback(value.buffer, seen) as ArrayBufferLike;
     if (value instanceof DataView) {
-      return new DataView(bufferCopy);
+      const copy = new DataView(bufferCopy, value.byteOffset, value.byteLength);
+      seen.set(value, copy);
+      return copy;
     }
-    const ViewCtor = value.constructor as new (buffer: ArrayBufferLike) => ArrayBufferView;
-    return new ViewCtor(bufferCopy);
+    const ViewCtor = value.constructor as new (
+      buffer: ArrayBufferLike,
+      byteOffset: number,
+      length: number,
+    ) => ArrayBufferView;
+    const elementSize = (value as Uint8Array).BYTES_PER_ELEMENT || 1;
+    const copy = new ViewCtor(bufferCopy, value.byteOffset, value.byteLength / elementSize);
+    seen.set(value, copy);
+    return copy;
   }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
@@ -1412,6 +1426,7 @@ if (isBrowser) {
         if (wasPending) {
           if (!hadSaved) {
             clearPhysicalTracking();
+            clearStartupMetadata();
             if (bufferedHistory.stack.length > 0) {
               writeStored(bufferedHistory.stack, bufferedHistory.index);
               hasRestored = true;
@@ -1427,6 +1442,7 @@ if (isBrowser) {
       delete win.__capgoKeepUrlPathAfterReload;
       clearPhysicalTracking();
       clearPendingRewind();
+      clearStartupMetadata();
       setFeatureActive(false);
       if (wasPending) {
         unpatchHistory();
