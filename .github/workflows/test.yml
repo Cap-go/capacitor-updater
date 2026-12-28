@@ -319,17 +319,23 @@ jobs:
           CAPGO_IOS_STRIPPED: '1'
           CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '18.5'
         run: |
-          ./scripts/test-ios.sh COMPILER_INDEX_STORE_ENABLE=NO \
-            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupClearsRestoredPreviewSnapshot \
-            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupReportsStateWriteFailure \
-            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelPreviewSnapshotStatesRoundTrip \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testExplicitChannelChangeSupersedesPendingSnapshot \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeChangeInvalidatesPreviewQueue \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeUpgradeKeepsSavedLiveQueueWithoutReset \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedChannelWriteFailureKeepsLiveChannelUntilRetry \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedUpgradeRestoresLiveIdAndKeepsCatalog \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedGesturesKeepDisabledPublicInterface \
+          args=(
+            COMPILER_INDEX_STORE_ENABLE=NO
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupClearsRestoredPreviewSnapshot
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupReportsStateWriteFailure
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelPreviewSnapshotStatesRoundTrip
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testExplicitChannelChangeSupersedesPendingSnapshot
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeChangeInvalidatesPreviewQueue
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeUpgradeKeepsSavedLiveQueueWithoutReset
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedChannelWriteFailureKeepsLiveChannelUntilRetry
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedUpgradeRestoresLiveIdAndKeepsCatalog
             -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testRestoringQueuedBundleHonorsNativeMinimum
+          )
+          # Capacitor 5 skips plugin hooks, so shakeMenu stays compiled on v5 (LAST_MAJOR_WITHOUT_PLUGIN_HOOKS = 5).
+          if [ "$(node -e 'console.log(Number.parseInt(require("./package.json").version.split(".")[0], 10))')" -gt 5 ]; then
+            args+=(-only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedGesturesKeepDisabledPublicInterface)
+          fi
+          ./scripts/test-ios.sh "${args[@]}"
 
   test_ios_setup:
     permissions:
