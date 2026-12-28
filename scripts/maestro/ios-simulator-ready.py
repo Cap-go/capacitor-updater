@@ -408,11 +408,13 @@ def isolated_read_pause(misses, elapsed):
     if misses < 3:
         return HOSTED_STAGE_LIMIT
     if elapsed < HOSTED_STAGE_LIMIT and short_probe_window():
-        # Near misses can persist after a stall. Keep a full quiet
-        # second after each reply, reserving longer pauses for slower
-        # reads. The 500 ms gate still applies to every sample.
-        if misses < 6 or elapsed < 1.5 * preference_stage_limit():
+        # Ramp from one quiet second at 750 ms to the normal two at
+        # 1 s. A few milliseconds of jitter must not add a whole second.
+        start = 1.5 * preference_stage_limit()
+        if misses < 6 or elapsed <= start:
             return HOSTED_STAGE_LIMIT
+        fraction = (elapsed - start) / (HOSTED_STAGE_LIMIT - start)
+        return HOSTED_STAGE_LIMIT * (1 + fraction)
     return max(HOSTED_STAGE_LIMIT, MAX_LATENCY - elapsed)
 
 

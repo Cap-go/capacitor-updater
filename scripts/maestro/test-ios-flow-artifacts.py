@@ -1685,6 +1685,16 @@ select_for_bootstrap
                 recover('device', None)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in pauses])
 
+    def test_sustained_isolated_backoff_has_no_cliff_at_750_ms(self):
+        pause = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['isolated_read_pause']
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='88', CAPGO_IOS_SELECTION_SECONDS='57',
+                             CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            for milliseconds, expected in [(740, 1), (750, 1), (760, 1.04), (875, 1.5), (1000, 2), (1250, 1.75)]:
+                self.assertAlmostEqual(pause(6, milliseconds / 1000), expected)
+            self.assertEqual(pause(5, 0.875), 1)
+            os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '90'
+            self.assertEqual(pause(6, 0.75), 2.25)
+
     def test_short_window_restores_spacing_during_persistent_guest_stalls(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         clock = mock.Mock()
@@ -1698,7 +1708,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='60', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
                 mock.patch.dict(recover.__globals__, time=clock, sample=read):
             recover('device', None)
-        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 1, 1, 1, 2.125, 2.25, 1)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 1, 1, 1, 1.5, 1, 1)])
 
     def test_short_window_paces_near_misses_without_crediting_them(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
@@ -1713,7 +1723,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='62', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
                 mock.patch.dict(recover.__globals__, time=clock, sample=read):
             recover('device', None)
-        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 1, 1, 2.25, 1, 1)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 1, 1, 1, 1, 1)])
 
     def test_short_window_rescans_during_sustained_isolated_misses_without_extra_sleep(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
