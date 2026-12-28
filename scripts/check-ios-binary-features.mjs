@@ -7,6 +7,7 @@
  *   node scripts/check-ios-binary-features.mjs <derived-data-dir> <absent|present>
  */
 
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,32 +37,62 @@ const ALWAYS_FORBIDDEN_SYMBOLS = [
 // symbol tables, selector refs, and disassembly instead of raw strings for these.
 const ALWAYS_FORBIDDEN_CALL_SELECTORS = ['performSelector'];
 
+function pluginHandler(name, absentNeedle = name) {
+  return {
+    label: absentNeedle,
+    absentNeedle,
+    presentPattern: new RegExp(String.raw`\s[Tt]\s+[^\n]*${name.length}${name}yy`),
+    surface: 'defined',
+  };
+}
+
+function definedSymbol(name) {
+  return { label: name, absentNeedle: name, presentNeedle: name, surface: 'defined' };
+}
+
+function importedSymbol(name) {
+  return {
+    label: name,
+    absentNeedle: name,
+    presentPattern: new RegExp(String.raw`(?:^|\s)_?${name}(?:$|\s)`),
+    surface: 'undefined',
+  };
+}
+
+function importedCall(name) {
+  return { label: name, absentNeedle: name, presentNeedle: name, surface: 'importCall' };
+}
+
 const OPTIONAL_FEATURE_GROUPS = {
   shakeMenu: [
-    'ThreeFingerPinchGestureRecognizer',
-    'handleShakeMenuPinch',
-    'setShakeMenu',
-    'setShakeChannelSelector',
+    definedSymbol('ThreeFingerPinchGestureRecognizer'),
+    definedSymbol('handleShakeMenuPinch'),
+    pluginHandler('setShakeMenu'),
+    pluginHandler('setShakeChannelSelector'),
   ],
   preview: [
-    'startPreviewSession',
-    'handleOpenURLForPreviewSession',
-    'listPreviews',
-    'checkPreviewUpdate',
-    'setPreview:',
-    'deletePreview:',
-    'updatePreview:',
+    pluginHandler('startPreviewSession'),
+    definedSymbol('handleOpenURLForPreviewSession'),
+    pluginHandler('listPreviews'),
+    pluginHandler('checkPreviewUpdate'),
+    pluginHandler('setPreview', 'setPreview:'),
+    pluginHandler('deletePreview', 'deletePreview:'),
+    pluginHandler('updatePreview', 'updatePreview:'),
   ],
-  allowModifyUrl: ['setUpdateUrl:', 'setStatsUrl:', 'setChannelUrl:'],
-  allowModifyAppId: ['setAppId:'],
-  autoSplashscreen: ['capgo_callAsyncJavaScriptInPage', 'callAsyncJavaScript'],
+  allowModifyUrl: [
+    pluginHandler('setUpdateUrl', 'setUpdateUrl:'),
+    pluginHandler('setStatsUrl', 'setStatsUrl:'),
+    pluginHandler('setChannelUrl', 'setChannelUrl:'),
+  ],
+  allowModifyAppId: [pluginHandler('setAppId', 'setAppId:')],
+  autoSplashscreen: [definedSymbol('capgo_callAsyncJavaScriptInPage'), importedCall('callAsyncJavaScript')],
   encryption: [
-    'CCCrypt',
-    'CCCryptorCreate',
-    'CapgoRawRsa',
-    'RSAPublicKey',
-    'AES128Key',
-    'SecKeyCreateEncryptedData',
+    importedSymbol('CCCrypt'),
+    importedSymbol('CCCryptorCreate'),
+    definedSymbol('CapgoRawRsa'),
+    definedSymbol('RSAPublicKey'),
+    definedSymbol('AES128Key'),
+    importedSymbol('SecKeyCreateEncryptedData'),
   ],
 };
 
@@ -125,10 +156,204 @@ function matchesNeedle(text, needle) {
   return new RegExp(`(?<![A-Za-z0-9_])${escaped}`).test(text);
 }
 
+function matchesPresentSpec(spec, surfaces) {
+  const surfaceText = surfaces[spec.surface];
+  if (spec.presentPattern) {
+    return spec.presentPattern.test(surfaceText);
+  }
+  return surfaceText.includes(spec.presentNeedle);
+}
+
+export function evaluateBinaryFeatureSurfaces({
+  definedSymbols,
+  undefinedSymbols,
+  stringsDump,
+  dataSelrefs,
+  dataConstSelrefs,
+  expectedMode,
+  strippedFlags,
+  objectCount = 0,
+}) {
+  const symbolsOnly = `${definedSymbols}\n${undefinedSymbols}`;
+  const combined = `${symbolsOnly}\n${stringsDump}`;
+  const callCheckSurface = `${symbolsOnly}\n${dataSelrefs}\n${dataConstSelrefs}`;
+  const importCallSurface = `${undefinedSymbols}\n${dataSelrefs}\n${dataConstSelrefs}`;
+  const presentSurfaces = {
+    defined: definedSymbols,
+    undefined: undefinedSymbols,
+    importCall: importCallSurface,
+  };
+
+  const alwaysForbiddenFound = [
+    ...ALWAYS_FORBIDDEN_SYMBOLS.filter((needle) => matchesNeedle(combined, needle)),
+    ...ALWAYS_FORBIDDEN_CALL_SELECTORS.filter((needle) => matchesNeedle(callCheckSurface, needle)),
+  ];
+  if (alwaysForbiddenFound.length > 0) {
+    return {
+      ok: false,
+      forbiddenFound: alwaysForbiddenFound,
+      errorMessage: `[check-ios-binary-features] FAIL: forbidden App Store 2.5.2 symbols present in iOS build: ${alwaysForbiddenFound.join(', ')}`,
+    };
+  }
+
+  if (expectedMode === 'absent') {
+    const expectedAbsent = Object.entries(OPTIONAL_FEATURE_GROUPS)
+      .filter(([key]) => !strippedFlags[key])
+      .flatMap(([, specs]) => specs);
+    const expectedPresent = Object.entries(OPTIONAL_FEATURE_GROUPS)
+      .filter(([key]) => strippedFlags[key])
+      .flatMap(([, specs]) => specs);
+    const unexpectedFound = expectedAbsent
+      .filter((spec) => matchesNeedle(combined, spec.absentNeedle))
+      .map((spec) => spec.label);
+    const missingRetained = expectedPresent
+      .filter((spec) => !matchesPresentSpec(spec, presentSurfaces))
+      .map((spec) => spec.label);
+    if (unexpectedFound.length > 0) {
+      return {
+        ok: false,
+        unexpectedFound,
+        errorMessage: `[check-ios-binary-features] FAIL: expected optional symbols to be absent from stripped iOS build, found: ${unexpectedFound.join(', ')}`,
+      };
+    }
+    if (missingRetained.length > 0) {
+      return {
+        ok: false,
+        missingRetained,
+        errorMessage: `[check-ios-binary-features] FAIL: expected hook-exempt optional symbols to remain present on this major, missing: ${missingRetained.join(', ')}`,
+      };
+    }
+    const retainedSummary =
+      expectedPresent.length > 0 ? ` and ${expectedPresent.length} hook-exempt optional symbols are retained` : '';
+    return {
+      ok: true,
+      okMessage: `[check-ios-binary-features] OK: verified ${ALWAYS_FORBIDDEN_SYMBOLS.length + ALWAYS_FORBIDDEN_CALL_SELECTORS.length} forbidden and ${expectedAbsent.length} optional symbols are absent${retainedSummary} across ${objectCount} object files.`,
+    };
+  }
+
+  const missing = OPTIONAL_FEATURE_SYMBOLS.filter((spec) => !matchesPresentSpec(spec, presentSurfaces)).map(
+    (spec) => spec.label,
+  );
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      missing,
+      errorMessage: `[check-ios-binary-features] FAIL: expected optional symbols to be present when enabled, missing: ${missing.join(', ')}`,
+    };
+  }
+  return {
+    ok: true,
+    okMessage: `[check-ios-binary-features] OK: verified ${ALWAYS_FORBIDDEN_SYMBOLS.length + ALWAYS_FORBIDDEN_CALL_SELECTORS.length} forbidden symbols are absent and all ${OPTIONAL_FEATURE_SYMBOLS.length} optional symbols are present across ${objectCount} object files.`,
+  };
+}
+
+function runSelfTest() {
+  const fullDefined = [
+    '0001 t _$s22CapacitorUpdaterPlugin33ThreeFingerPinchGestureRecognizerC',
+    '0002 T _$s22CapacitorUpdaterPluginAAC20handleShakeMenuPinch',
+    '0003 T _$s22CapacitorUpdaterPluginAAC12setShakeMenuyySo13CAPPluginCallCF',
+    '0004 T _$s22CapacitorUpdaterPluginAAC23setShakeChannelSelectoryySo13CAPPluginCallCF',
+    '0005 T _$s22CapacitorUpdaterPluginAAC19startPreviewSessionyySo13CAPPluginCallCF',
+    '0006 T _$s22CapacitorUpdaterPluginAAC30handleOpenURLForPreviewSession',
+    '0007 T _$s22CapacitorUpdaterPluginAAC12listPreviewsyySo13CAPPluginCallCF',
+    '0008 T _$s22CapacitorUpdaterPluginAAC18checkPreviewUpdateyySo13CAPPluginCallCF',
+    '0009 T _$s22CapacitorUpdaterPluginAAC10setPreviewyySo13CAPPluginCallCF',
+    '0010 T _$s22CapacitorUpdaterPluginAAC13deletePreviewyySo13CAPPluginCallCF',
+    '0011 T _$s22CapacitorUpdaterPluginAAC13updatePreviewyySo13CAPPluginCallCF',
+    '0012 T _$s22CapacitorUpdaterPluginAAC12setUpdateUrlyySo13CAPPluginCallCF',
+    '0013 T _$s22CapacitorUpdaterPluginAAC11setStatsUrlyySo13CAPPluginCallCF',
+    '0014 T _$s22CapacitorUpdaterPluginAAC13setChannelUrlyySo13CAPPluginCallCF',
+    '0015 T _$s22CapacitorUpdaterPluginAAC8setAppIdyySo13CAPPluginCallCF',
+    '0016 T _$sSo9WKWebViewC22CapacitorUpdaterPluginE31capgo_callAsyncJavaScriptInPage',
+    '0017 T _$s22CapacitorUpdaterPlugin11CapgoRawRsaO',
+    '0018 t _$s22CapacitorUpdaterPlugin12RSAPublicKeyV',
+    '0019 t _$s22CapacitorUpdaterPlugin12CryptoCipherV9AES128Key',
+  ].join('\n');
+  const fullUndefined = [
+    '_CCCrypt',
+    '_CCCryptorCreate',
+    '_SecKeyCreateEncryptedData',
+    '_objc_msgSend$callAsyncJavaScript:arguments:inFrame:inContentWorld:completionHandler:',
+  ].join('\n');
+  const allOff = {
+    shakeMenu: false,
+    preview: false,
+    allowModifyUrl: false,
+    allowModifyAppId: false,
+    autoSplashscreen: false,
+    encryption: false,
+  };
+
+  assert.equal(
+    evaluateBinaryFeatureSurfaces({
+      definedSymbols: fullDefined,
+      undefinedSymbols: fullUndefined,
+      stringsDump: '',
+      dataSelrefs: '',
+      dataConstSelrefs: '',
+      expectedMode: 'present',
+      strippedFlags: allOff,
+      objectCount: 1,
+    }).ok,
+    true,
+    'present mode must pass when handlers are defined and imported APIs are undefined symbols',
+  );
+
+  const missingShakeHandler = evaluateBinaryFeatureSurfaces({
+    definedSymbols: fullDefined
+      .split('\n')
+      .filter((line) => !line.includes('12setShakeMenuyy'))
+      .join('\n'),
+    undefinedSymbols: fullUndefined,
+    stringsDump: 'setShakeMenu',
+    dataSelrefs: '',
+    dataConstSelrefs: '',
+    expectedMode: 'present',
+    strippedFlags: allOff,
+    objectCount: 1,
+  });
+  assert.equal(missingShakeHandler.ok, false, 'registration string alone must not satisfy setShakeMenu');
+  assert.deepEqual(missingShakeHandler.missing, ['setShakeMenu']);
+
+  const missingCcCryptImport = evaluateBinaryFeatureSurfaces({
+    definedSymbols: fullDefined,
+    undefinedSymbols: fullUndefined.replace('_CCCrypt\n', ''),
+    stringsDump: 'CCCrypt',
+    dataSelrefs: '',
+    dataConstSelrefs: '',
+    expectedMode: 'present',
+    strippedFlags: allOff,
+    objectCount: 1,
+  });
+  assert.equal(missingCcCryptImport.ok, false, 'string literal alone must not satisfy imported CCCrypt');
+  assert.deepEqual(missingCcCryptImport.missing, ['CCCrypt']);
+
+  const absentLeak = evaluateBinaryFeatureSurfaces({
+    definedSymbols: '',
+    undefinedSymbols: '',
+    stringsDump: 'setShakeMenu',
+    dataSelrefs: '',
+    dataConstSelrefs: '',
+    expectedMode: 'absent',
+    strippedFlags: allOff,
+    objectCount: 1,
+  });
+  assert.equal(absentLeak.ok, false, 'absent mode must still fail if optional symbol leaks into strings');
+  assert.deepEqual(absentLeak.unexpectedFound, ['setShakeMenu']);
+
+  console.log('[check-ios-binary-features] Self-test passed.');
+}
+
 function main() {
+  if (process.argv.includes('--self-test')) {
+    runSelfTest();
+    return;
+  }
+
   const [derivedDataDir, expectedMode] = process.argv.slice(2);
   if (!derivedDataDir || (expectedMode !== 'absent' && expectedMode !== 'present')) {
     console.error('Usage: node scripts/check-ios-binary-features.mjs <derived-data-dir> <absent|present>');
+    console.error('       node scripts/check-ios-binary-features.mjs --self-test');
     process.exit(1);
   }
 
@@ -141,9 +366,6 @@ function main() {
   const definedSymbols = execFileSync(NM_BIN, ['-U', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const undefinedSymbols = execFileSync(NM_BIN, ['-u', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const stringsDump = execFileSync(STRINGS_BIN, ['-', ...objects], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  const symbolsOnly = `${definedSymbols}\n${undefinedSymbols}`;
-  const combined = `${symbolsOnly}\n${stringsDump}`;
-
   const dataSelrefs = execFileSync(OTOOL_BIN, ['-v', '-s', '__DATA', '__objc_selrefs', ...objects], {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
@@ -152,63 +374,27 @@ function main() {
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
   });
-  const callCheckSurface = `${symbolsOnly}\n${dataSelrefs}\n${dataConstSelrefs}`;
-
-  const alwaysForbiddenFound = [
-    ...ALWAYS_FORBIDDEN_SYMBOLS.filter((needle) => matchesNeedle(combined, needle)),
-    ...ALWAYS_FORBIDDEN_CALL_SELECTORS.filter((needle) => matchesNeedle(callCheckSurface, needle)),
-  ];
-  if (alwaysForbiddenFound.length > 0) {
-    console.error(
-      `[check-ios-binary-features] FAIL: forbidden App Store 2.5.2 symbols present in iOS build: ${alwaysForbiddenFound.join(', ')}`,
-    );
-    process.exit(1);
-  }
-
-  if (expectedMode === 'absent') {
-    const strippedFlags = readFeatureFlags(
-      JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true } } }),
-      readPluginMajor(ROOT),
-    );
-    const expectedAbsent = Object.entries(OPTIONAL_FEATURE_GROUPS)
-      .filter(([key]) => !strippedFlags[key])
-      .flatMap(([, syms]) => syms);
-    const expectedPresent = Object.entries(OPTIONAL_FEATURE_GROUPS)
-      .filter(([key]) => strippedFlags[key])
-      .flatMap(([, syms]) => syms);
-    const unexpectedFound = expectedAbsent.filter((needle) => matchesNeedle(combined, needle));
-    const missingRetained = expectedPresent.filter((needle) => !matchesNeedle(combined, needle));
-    if (unexpectedFound.length > 0) {
-      console.error(
-        `[check-ios-binary-features] FAIL: expected optional symbols to be absent from stripped iOS build, found: ${unexpectedFound.join(', ')}`,
-      );
-      process.exit(1);
-    }
-    if (missingRetained.length > 0) {
-      console.error(
-        `[check-ios-binary-features] FAIL: expected hook-exempt optional symbols to remain present on this major, missing: ${missingRetained.join(', ')}`,
-      );
-      process.exit(1);
-    }
-    const retainedSummary =
-      expectedPresent.length > 0 ? ` and ${expectedPresent.length} hook-exempt optional symbols are retained` : '';
-    console.log(
-      `[check-ios-binary-features] OK: verified ${ALWAYS_FORBIDDEN_SYMBOLS.length + ALWAYS_FORBIDDEN_CALL_SELECTORS.length} forbidden and ${expectedAbsent.length} optional symbols are absent${retainedSummary} across ${objects.length} object files.`,
-    );
-    return;
-  }
-
-  const missing = OPTIONAL_FEATURE_SYMBOLS.filter((needle) => !matchesNeedle(combined, needle));
-
-  if (missing.length > 0) {
-    console.error(
-      `[check-ios-binary-features] FAIL: expected optional symbols to be present when enabled, missing: ${missing.join(', ')}`,
-    );
-    process.exit(1);
-  }
-  console.log(
-    `[check-ios-binary-features] OK: verified ${ALWAYS_FORBIDDEN_SYMBOLS.length + ALWAYS_FORBIDDEN_CALL_SELECTORS.length} forbidden symbols are absent and all ${OPTIONAL_FEATURE_SYMBOLS.length} optional symbols are present across ${objects.length} object files.`,
+  const strippedFlags = readFeatureFlags(
+    JSON.stringify({ plugins: { CapacitorUpdater: { stripShakeMenu: true } } }),
+    readPluginMajor(ROOT),
   );
+  const result = evaluateBinaryFeatureSurfaces({
+    definedSymbols,
+    undefinedSymbols,
+    stringsDump,
+    dataSelrefs,
+    dataConstSelrefs,
+    expectedMode,
+    strippedFlags,
+    objectCount: objects.length,
+  });
+  if (!result.ok) {
+    console.error(result.errorMessage);
+    process.exit(1);
+  }
+  console.log(result.okMessage);
 }
 
-main();
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  main();
+}
