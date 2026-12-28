@@ -1018,7 +1018,6 @@ jobs:
           - manual-zip-no-persist
           - manual-zip-config-guards
     steps:
-      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1031,6 +1030,8 @@ jobs:
           CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # Overlap Spotlight setup with discovery. Boot still waits for staged assets.
+      - *ios_host_indexing
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -1146,7 +1147,6 @@ jobs:
           - legacy-true
           - on-launch
     steps:
-      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1159,6 +1159,8 @@ jobs:
           CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # Overlap Spotlight setup with discovery. Boot still waits for staged assets.
+      - *ios_host_indexing
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -1326,7 +1328,6 @@ jobs:
             app: edge-direct
             edge_case_retries: 1
     steps:
-      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1339,6 +1340,8 @@ jobs:
           CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # Overlap Spotlight setup with discovery. Boot still waits for staged assets.
+      - *ios_host_indexing
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
