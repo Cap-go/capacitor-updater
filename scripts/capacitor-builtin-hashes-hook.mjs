@@ -230,13 +230,22 @@ function parseHtmlAttributes(attrs) {
   return attrsMap;
 }
 
-function isExecutableBootstrapAttrMap(attrMap) {
-  const rawSrc = attrMap.get('src');
-  if (!rawSrc) {
+function isRootBootstrapScriptSrc(rawSrc) {
+  const trimmed = rawSrc.trim();
+  if (!trimmed) {
     return false;
   }
-  const cleanSrc = rawSrc.trim().split(/[?#]/, 1)[0];
-  if (cleanSrc !== BOOTSTRAP_PUBLIC_FILE_NAME && !cleanSrc.endsWith(`/${BOOTSTRAP_PUBLIC_FILE_NAME}`)) {
+  try {
+    const resolved = new URL(trimmed, 'http://capgo.local/');
+    return resolved.origin === 'http://capgo.local' && resolved.pathname === `/${BOOTSTRAP_PUBLIC_FILE_NAME}`;
+  } catch {
+    return false;
+  }
+}
+
+function isExecutableBootstrapAttrMap(attrMap) {
+  const rawSrc = attrMap.get('src');
+  if (!rawSrc || !isRootBootstrapScriptSrc(rawSrc)) {
     return false;
   }
   const rawType = attrMap.has('type') ? attrMap.get('type') : null;
@@ -304,11 +313,12 @@ function isHookManagedBootstrapAsset(destPath) {
 
 function writeManagedBootstrapAsset(destPath, bootstrapSrc) {
   if (fs.existsSync(destPath) && !isHookManagedBootstrapAsset(destPath)) {
-    return;
+    return false;
   }
   const content = fs.readFileSync(bootstrapSrc, 'utf8');
   const payload = content.startsWith(BOOTSTRAP_ASSET_MARKER) ? content : `${BOOTSTRAP_ASSET_MARKER}${content}`;
   fs.writeFileSync(destPath, payload, 'utf8');
+  return true;
 }
 
 function stripBootstrapScriptTag(html) {
@@ -366,7 +376,10 @@ function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
     return;
   }
 
-  writeManagedBootstrapAsset(destPath, bootstrapSrc);
+  if (!writeManagedBootstrapAsset(destPath, bootstrapSrc)) {
+    console.warn(`[capgo] Skipping iOS webview stats bootstrap injection: ${BOOTSTRAP_PUBLIC_FILE_NAME} is app-supplied`);
+    return;
+  }
   if (!hasExecutableBootstrapScriptTag(html)) {
     const updatedHtml = `${html.slice(0, insertAt)}\n    ${BOOTSTRAP_SCRIPT_TAG}${html.slice(insertAt)}`;
     fs.writeFileSync(indexPath, updatedHtml, 'utf8');
