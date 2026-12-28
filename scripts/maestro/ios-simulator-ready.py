@@ -512,19 +512,28 @@ def wait_for_confirmations(device, hosted, required, responsive):
     # Widgets can start after preflight. Charge the first scan to the
     # first failed round's pause, never to a successful confirmation.
     next_scan = time.monotonic() if hosted and os.environ.get("GITHUB_ACTIONS") == "true" else None
+    pace_recovery = hosted and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted"
+    recovering = not responsive
+    started = None
     while responsive < required:
         if hosted:
-            # A fast read during recovery can still leave the next spawn
-            # queued. Space both samples inside the existing boot deadline.
-            # The pause is outside the measured round. Never repeat the write.
+            # After a miss, match preflight's two-second start spacing
+            # through both confirmations. Keep a quiet second even after
+            # a slow round and charge any scan to the pause.
+            finished = time.monotonic()
+            pause = HOSTED_STAGE_LIMIT
+            if pace_recovery and recovering and started is not None:
+                pause = max(pause, 2 * HOSTED_STAGE_LIMIT - (finished - started))
             if responsive:
-                time.sleep(HOSTED_STAGE_LIMIT)
+                time.sleep(pause)
             else:
-                next_scan = pause_between_probes(time.monotonic(), next_scan)
+                next_scan = pause_between_probes(finished, next_scan, pause=pause)
+            started = time.monotonic()
         if confirm_readback(device, hosted):
             responsive += 1
         else:
             responsive = 0
+            recovering = True
 
 
 def wait_for_boot(device):

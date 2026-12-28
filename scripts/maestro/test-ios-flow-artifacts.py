@@ -1388,6 +1388,31 @@ select_for_bootstrap
         self.assertEqual(scans, [0, 15])
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
 
+    def test_hosted_readback_recovery_spaces_starts_and_charges_scan_time(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_confirmations']
+        for runner, expected in [('github-hosted', [1, 3, 5, 7.25, 9.25]), ('self-hosted', [1, 2.5, 4.25, 6.5, 8.125])]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            starts = []
+            replies = iter([(0.5, False), (0.75, True), (1.25, False), (0.625, True), (0.625, True)])
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+
+            def check(*_):
+                starts.append(clock.monotonic())
+                elapsed, ready = next(replies)
+                advance(elapsed)
+                return ready
+
+            clock.sleep.side_effect = advance
+            with self.subTest(runner=runner), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner, GITHUB_ACTIONS='true'
+            ), mock.patch.dict(wait.__globals__, time=clock, confirm_readback=check,
+                               deprioritize_simulator_background_services=lambda: advance(0.25)):
+                wait('device', True, 2, 1)
+                self.assertEqual(starts, expected)
+
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
         check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
         for hosted, duration, expected in [(True, 1.28, False), (True, 1, False), (True, 0.85, True), (False, 1.28, True)]:
