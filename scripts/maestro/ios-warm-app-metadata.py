@@ -42,7 +42,7 @@ def read_metadata(root):
         count += warm_file(info)
 
     # These plugins dominated first boot. Some runtimes omit standalone
-    # binaries. Keep their optional reads last under the same supervisor.
+    # binaries. Keep app metadata ahead of these optional reads.
     folder = root / "System/Library/DataClassMigrators"
     warmed = 0
     for name in ("00LaunchServicesMigrator", "CoreLocationMigrator"):
@@ -51,6 +51,13 @@ def read_metadata(root):
             warmed += warm_file(bundle / "Info.plist")
             warmed += warm_file(bundle / name)
     print(f"[bootstrap] read {warmed} migration files before boot")
+
+    # Standalone system extensions are outside Applications. Only use
+    # what remains of the same two-second budget for their manifests.
+    library = root / "System/Library"
+    directories = (library / "ExtensionKit/Extensions", library / "PlugIns")
+    extensions = sum(warm_file(info) for directory in directories for info in directory.glob("*.appex/Info.plist"))
+    print(f"[bootstrap] read {extensions} system extension manifests before boot")
     return count
 
 
