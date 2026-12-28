@@ -948,69 +948,52 @@ run_edge_case_once edge-direct-network-drop
         events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
         self.assertEqual(events, ['recovery', 'reset', 'recovery'])
 
-    def test_metadata_warmup_only_reads_matching_stock_apps_until_ready(self):
+    def test_metadata_warmup_uses_available_ios_runtime_root(self):
         warm = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['warm_apps']
-        ready = self.root / 'ready'
-        runtime = self.root / 'iOS_fixture/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS.simruntime/Contents/Resources/RuntimeRoot'
-        version = runtime / 'System/Library/CoreServices/SystemVersion.plist'
-        version.parent.mkdir(parents=True)
-        version.write_bytes(b'invalid plist')
-        self.assertEqual(warm(self.root, '18.5', ready), 0)
-        version.write_text('<plist><dict><key>ProductVersion</key><string>18.5</string></dict></plist>')
+        runtime = self.root / 'mounted after discovery'
         for name in ('Calendar.app', 'Other.bundle'):
             info = runtime / 'Applications' / name / 'Info.plist'
             info.parent.mkdir(parents=True)
             info.write_bytes(b'fixture')
-        volumes = mock.Mock()
-        broken = self.root / 'broken'
-        malformed = broken / version.relative_to(runtime)
-        malformed.parent.mkdir(parents=True)
-        volumes.glob.return_value = [broken, runtime]
-        for data in (b'<?xml version="1.0"?><plist><dict>', b'<plist><array/></plist>'):
-            malformed.write_bytes(data)
-            self.assertEqual(warm(volumes, '18.5', ready), 1)
-        self.assertEqual(warm(self.root, '26.2', ready), 0)
-        self.assertEqual(warm(self.root, '18.5', ready), 1)
-        ready.touch()
-        self.assertEqual(warm(self.root, '18.5', ready), 0)
+        ios = dict(identifier='com.apple.CoreSimulator.SimRuntime.iOS-18-5', isAvailable=True)
+        invalid = [None, ios, dict(ios, runtimeRoot='relative'), dict(ios, runtimeRoot=str(runtime), isAvailable=False),
+                   dict(ios, runtimeRoot=str(runtime), identifier='com.apple.CoreSimulator.SimRuntime.tvOS-18-5')]
+        self.assertEqual(warm(invalid, '18.5'), 0)
+        runtimes = invalid + [dict(ios, runtimeRoot=str(runtime))]
+        self.assertEqual(warm(runtimes, '26.2'), 0)
+        self.assertEqual(warm(runtimes, '18.5'), 1)
 
-    def test_metadata_read_overlaps_discovery_and_preserves_selection_result(self):
+    def test_metadata_read_follows_successful_discovery_and_preserves_selection_result(self):
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
         start = script.index('select_for_bootstrap() {')
         select = script[start:script.index('\n}\n', start) + 3]
         chooser = self.root / 'scripts/maestro/select-ios-simulator.sh'
         chooser.parent.mkdir(parents=True)
         chooser.write_text("""#!/bin/bash
-touch selecting
-if [[ $CAPGO_IOS_RUNNER_ENVIRONMENT == github-hosted ]]; then
-  for i in {1..100}; do [[ -f warming ]] && break; sleep 0.01; done
-  [[ -f warming ]] || exit 99
-fi
 echo device
+touch selected
 exit "$STATUS"
 """)
         chooser.chmod(0o755)
         fixture = select + """
 ROOT_DIR=$PWD
-MAESTRO_READY_FILE=$PWD/ready
 CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS=1
-exec_ios_supervisor() {
-  for i in {1..100}; do [[ -f selecting ]] && break; sleep 0.01; done
-  [[ -f selecting ]] || return 98
+run_with_timeout() {
+  [[ -f selected && $1 == 2 ]] || return 98
   echo diagnostic
-  touch warming
+  touch warmed
   return 124
 }
 select_for_bootstrap
 """
         for runner, status in [('github-hosted', 0), ('github-hosted', 17), ('self-hosted', 0)]:
-            for marker in ('selecting', 'warming'):
+            for marker in ('selected', 'warmed'):
                 (self.root / marker).unlink(missing_ok=True)
             result = subprocess.run(['bash', '-ec', fixture], cwd=self.root, capture_output=True, text=True,
                                     env=dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner, STATUS=str(status)))
             self.assertEqual(result.returncode, status, result.stderr)
             self.assertEqual(result.stdout.strip(), 'device')
-            self.assertEqual((self.root / 'warming').exists(), runner == 'github-hosted')
+            self.assertEqual((self.root / 'warmed').exists(), runner == 'github-hosted' and status == 0)
 
     def test_hosted_selection_overlaps_setup_but_boot_requires_assets(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='stage-assets')

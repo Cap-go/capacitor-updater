@@ -141,19 +141,14 @@ cache_bootstrap_developer_dir() {
 }
 
 select_for_bootstrap() {
-  local warm_pid="" selection_status=0
-  # Assets can finish before discovery returns. Overlap the bounded read
-  # with discovery, keeping its output out of the selected UUID.
-  if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" == 1 && ! -f "$MAESTRO_READY_FILE" &&
+  "$ROOT_DIR/scripts/maestro/select-ios-simulator.sh" || return $?
+  # Cold hosts can have no runtime volumes until discovery completes.
+  # Keep the optional lookup and reads within the same two-second budget.
+  if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" == 1 &&
         "${CAPGO_IOS_RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
-    exec_ios_supervisor 2 command python3 "$ROOT_DIR/scripts/maestro/ios-warm-app-metadata.py" "$MAESTRO_READY_FILE" >&2 &
-    warm_pid=$!
+    run_with_timeout 2 python3 "$ROOT_DIR/scripts/maestro/ios-warm-app-metadata.py" >&2 ||
+      echo "[bootstrap] optional metadata read incomplete" >&2
   fi
-  "$ROOT_DIR/scripts/maestro/select-ios-simulator.sh" || selection_status=$?
-  if [[ -n "$warm_pid" ]]; then
-    wait "$warm_pid" || echo "[bootstrap] optional metadata read incomplete" >&2
-  fi
-  return "$selection_status"
 }
 
 run_bootstrap() {
