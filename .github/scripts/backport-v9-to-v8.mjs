@@ -4446,10 +4446,12 @@ export function runBackportV9ToV8(options = {}) {
       const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
       if (!restoreRes.ok) {
         const targetLabel = startingHeadState?.branch || startingHeadState?.sha?.slice(0, 8) || 'HEAD';
-        recordRecoveryFailure(
-          `Deferred stale PR refresh for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`,
-        );
-        break;
+        const msg = `Deferred stale PR refresh for ${sha.slice(0, 8)}, but failed to restore starting checkout ${targetLabel}: ${restoreRes.error}`;
+        if (prepareOnly) {
+          recordRecoveryFailure(msg);
+          break;
+        }
+        throw new Error(msg);
       }
       continue;
     }
@@ -5744,7 +5746,7 @@ function validateClosePrArtifact(closePr, targetBranch) {
 }
 
 function publishClosePrArtifact(context, queue) {
-  const { artifact, options, repoRoot, repoSlug, targetBranch, ghToken, ghEnv, secretsToRedact, skipPush, findOpenPrs } = context;
+  const { artifact, options, repoRoot, repoSlug, targetBranch, ghToken, ghEnv, secretsToRedact, skipPush, findOpenPrs, resolutions, v9Cfg } = context;
   const closePr = validateClosePrArtifact(artifact.closePr, targetBranch);
   const existingStatus = queue.effectiveQueueState?.entries?.[closePr.sha]?.status;
   if (!closePr.wasAlreadyRecorded && ['skipped', 'rejected', 'backported'].includes(existingStatus)) {
@@ -5767,6 +5769,22 @@ function publishClosePrArtifact(context, queue) {
         `Refusing to close PR #${closePr.prNumber} (${closePr.branchName}): head advanced (${closePr.expectedRemoteHeadSha.slice(0, 8)} -> ${String(openMatch.headRefOid || '').slice(0, 8)})`,
       );
     }
+  }
+  const conflictBranch = `${closePr.branchName}-conflict`;
+  let conflictDraftOpen = resolutions.has(conflictBranch);
+  if (!conflictDraftOpen && (options.conflictDrafts ?? v9Cfg.conflictDrafts)) {
+    if (options.lookupPrState) {
+      conflictDraftOpen = options.lookupPrState(conflictBranch).status === 'open';
+    } else if (!skipPush && ghToken && repoSlug) {
+      conflictDraftOpen =
+        lookupBackportPrState(repoSlug, targetBranch, conflictBranch, ghEnv, secretsToRedact).status === 'open';
+    }
+  }
+  if (conflictDraftOpen) {
+    console.log(
+      `Skipping obsolete PR close for ${closePr.sha.slice(0, 8)} because open resolution draft ${conflictBranch} owns it.`,
+    );
+    return { status: 'pr-exists', createdPrs: [] };
   }
   const closeFn = options.closePr || closeObsoleteBackportPr;
   const closedPr = closeFn({
@@ -10887,6 +10905,25 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
   assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fx.workDir }).trim(), 'main', 'must restore starting branch when PR history lookup fails during empty refresh retirement');
   runGit(['checkout', 'v8'], { cwd: fx.workDir });
 
+  // Open conflict draft between prepare and publish must block closing and terminal state persistence
+  const blockedByConflictDraft = publishPreparedBackport({
+    repoRoot: fx.workDir,
+    artifactDir: artClosePr,
+    configPath: fx.cfgPath,
+    skipRemoteFetch: true,
+    skipPush: true,
+    conflictDrafts: true,
+    openResolutions: [[`${branch1}-conflict`, '8.54.6']],
+    findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: true }],
+    lookupPrState: () => ({ status: 'open', prNumber: '202' }),
+    closePr: () => {
+      throw new Error('must not close PR when conflict draft is open');
+    },
+  });
+  assert.deepEqual(blockedByConflictDraft, { status: 'pr-exists', createdPrs: [] });
+  const stateAfterConflictBlock = readJsonFromGitRef(fx.workDir, 'backport/v9-to-v8-state', '.github/v9-backport-state.json');
+  assert.equal(stateAfterConflictBlock?.entries?.[sha1], undefined, 'must not persist terminal status while conflict draft owns PR');
+
   const pubClosePr = publishPreparedBackport({
     repoRoot: fx.workDir,
     artifactDir: artClosePr,
@@ -11197,6 +11234,52 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
     findOpenPrs: () => [{ number: '301', headRefName: branchH, headRefOid: prHHead, needsRefresh: false, untouchedBotHead: true }],
   });
   assert.equal(scanAfterRecordedSkip.status, 'nothing-new', 'previously recorded skip must not auto-close an explicit retry PR');
+
+  // (i) Direct mode must throw when a failed stale refresh cannot restore starting branch (competing worktree)
+  const dirI = path.join(tmpRoot, 'case-direct-refresh-restore-fail');
+  fs.mkdirSync(dirI, { recursive: true });
+  const fxI = createFixtureRepo(dirI);
+  runGit(['checkout', 'main'], { cwd: fxI.workDir });
+  fxI.write('src/plugin.ts', 'export const emit = () => "updaterEvent";\n');
+  runGit(['add', 'src/plugin.ts'], { cwd: fxI.workDir });
+  runGit(['commit', '-m', 'feat!: v9-only marker on stale refresh'], { cwd: fxI.workDir });
+  const shaI = runGit(['rev-parse', 'HEAD'], { cwd: fxI.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxI.workDir });
+  const branchI = `backport/v9-to-v8-${shaI.slice(0, 8)}`;
+  const competingWtI = path.join(dirI, 'competing-wt-i');
+  let lockedMainOnce = false;
+  try {
+    assert.throws(
+      () =>
+        runBackportV9ToV8({
+          repoRoot: fxI.workDir,
+          configPath: fxI.cfgPath,
+          dryRun: false,
+          skipPush: true,
+          skipBuildChecks: true,
+          maxOpenPrs: 2,
+          openResolutions: [
+            [
+              'backport/v9-to-v8-peer9999',
+              () => {
+                if (!lockedMainOnce) {
+                  lockedMainOnce = true;
+                  runGit(['worktree', 'add', competingWtI, 'main'], { cwd: fxI.workDir });
+                }
+                return '8.54.3';
+              },
+            ],
+          ],
+          findOpenPrs: () => [{ number: '401', headRefName: branchI, headRefOid: 'c'.repeat(40), needsRefresh: true, untouchedBotHead: true }],
+        }),
+      /Deferred stale PR refresh for .*failed to restore starting checkout main:/,
+      'direct mode must throw when failed stale refresh cannot restore starting checkout',
+    );
+    assert.equal(lockedMainOnce, true, 'must have triggered competing worktree lock while detached');
+  } finally {
+    tryRunGit(['worktree', 'remove', '--force', competingWtI], { cwd: fxI.workDir });
+    tryRunGit(['worktree', 'prune'], { cwd: fxI.workDir });
+  }
 }
 
 function consumeOptionValue(argv, index, flagName) {
