@@ -17,7 +17,9 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
 # These stock extensions can start late in boot and relaunch during
 # driver installation. Match only their exact, truncated ps names.
-LATE_WIDGETS = frozenset(("HealthCycleTrack", "HealthMentalHeal", "HealthMedication", "ShortcutsWidgetE"))
+LATE_WIDGETS = frozenset((
+    "HealthCycleTrack", "HealthMentalHeal", "HealthMedication", "PhotosReliveWidg", "ShortcutsWidgetE",
+))
 # Stock wallpaper extensions can compete with both boot and XCTest.
 # Match only observed ps names, never PosterBoard or SpringBoard.
 WALLPAPER_EXTENSIONS = frozenset((
