@@ -3086,6 +3086,26 @@ function openBackportPr({
   return { ...result, prNumber };
 }
 
+function hasPrBeenReopened(repoSlug, prNumber, ghEnv, secretsToRedact, runCommand = tryRun) {
+  const eventsRes = runCommand(
+    'gh',
+    ['api', '--paginate', '--slurp', `repos/${repoSlug}/issues/${prNumber}/events?per_page=100`],
+    { env: ghEnv, timeout: 30_000 },
+  );
+  if (!eventsRes.ok) {
+    return {
+      ok: false,
+      error: redactSecrets(formatCommandOutput(eventsRes, 500), secretsToRedact),
+    };
+  }
+  try {
+    const prEvents = flattenPaginatedJsonPages(eventsRes.stdout || '[]');
+    return { ok: true, reopened: prEvents.some((ev) => ev?.event === 'reopened') };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 function closeObsoleteBackportPr({
   repoRoot,
   repoSlug,
@@ -3152,26 +3172,42 @@ function closeObsoleteBackportPr({
       `Refusing to close PR #${prNumber} (${branchName}): head changed (${expectedHeadOid.slice(0, 8)} -> ${String(before.headRefOid || '').slice(0, 8)})`,
     );
   }
-  const eventsRes = runCommand(
-    'gh',
-    ['api', '--paginate', '--slurp', `repos/${repoSlug}/issues/${prNumber}/events?per_page=100`],
-    options,
-  );
-  if (!eventsRes.ok) {
+  const reopenCheck = hasPrBeenReopened(repoSlug, prNumber, ghEnv, secretsToRedact, runCommand);
+  if (!reopenCheck.ok) {
     throw new Error(
-      `Refusing to close PR #${prNumber} (${branchName}): could not verify reopen history: ${redactSecrets(formatCommandOutput(eventsRes, 500), secretsToRedact)}`,
+      `Refusing to close PR #${prNumber} (${branchName}): could not verify reopen history: ${reopenCheck.error}`,
     );
   }
-  let prEvents;
-  try {
-    prEvents = flattenPaginatedJsonPages(eventsRes.stdout || '[]');
-  } catch (err) {
-    throw new Error(
-      `Refusing to close PR #${prNumber} (${branchName}): could not verify reopen history: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-  if (prEvents.some((ev) => ev?.event === 'reopened')) {
+  if (reopenCheck.reopened) {
     throw new Error(`Refusing to close PR #${prNumber} (${branchName}): PR was previously reopened by a maintainer`);
+  }
+  if (closePr.baseV8Sha) {
+    const refRes = runCommand(
+      'gh',
+      ['api', `repos/${repoSlug}/git/ref/heads/${encodeURIComponent(targetBranch)}`],
+      options,
+    );
+    if (!refRes.ok) {
+      throw new Error(
+        `Refusing to close PR #${prNumber} (${branchName}): could not verify live origin/${targetBranch} tip: ${redactSecrets(formatCommandOutput(refRes, 500), secretsToRedact)}`,
+      );
+    }
+    let liveTargetSha = '';
+    try {
+      liveTargetSha = String(JSON.parse(refRes.stdout || '{}')?.object?.sha || '').trim();
+    } catch {
+      liveTargetSha = '';
+    }
+    if (!VALID_SHA_RE.test(liveTargetSha)) {
+      throw new Error(
+        `Refusing to close PR #${prNumber} (${branchName}): invalid live origin/${targetBranch} tip response`,
+      );
+    }
+    if (liveTargetSha !== closePr.baseV8Sha) {
+      throw new Error(
+        `Refusing to close PR #${prNumber} (${branchName}): live origin/${targetBranch} advanced (${closePr.baseV8Sha.slice(0, 8)} -> ${liveTargetSha.slice(0, 8)}); reprepare before closing`,
+      );
+    }
   }
   const comment = String(
     closePr.comment ||
@@ -3551,17 +3587,35 @@ export function runBackportV9ToV8(options = {}) {
   const isRetirableOpenPr = (pr) => {
     if (!pr?.headRefName?.startsWith(managedBranchPrefix)) return false;
     if (!VALID_SHA_RE.test(String(pr?.headRefOid || ''))) return false;
-    if (pr.needsRefresh === true || pr.untouchedBotHead === true) return true;
     if (pr.untouchedBotHead === false) return false;
-    pr.untouchedBotHead = isUntouchedBotBackportHead(
-      repoRoot,
-      !skipPush && ghToken && repoSlug ? repoSlug : '',
-      pr,
-      baseTargetShaForPrCheck,
-      targetBranch,
-      ghEnv,
-    );
-    return pr.untouchedBotHead;
+    if (pr.needsRefresh !== true && pr.untouchedBotHead !== true) {
+      pr.untouchedBotHead = isUntouchedBotBackportHead(
+        repoRoot,
+        !skipPush && ghToken && repoSlug ? repoSlug : '',
+        pr,
+        baseTargetShaForPrCheck,
+        targetBranch,
+        ghEnv,
+      );
+      if (!pr.untouchedBotHead) return false;
+    }
+    if (pr.wasReopened === true) return false;
+    if (pr.wasReopened === undefined) {
+      if (typeof options.checkPrReopened === 'function') {
+        pr.wasReopened = Boolean(options.checkPrReopened(pr));
+      } else if (!skipPush && ghToken && repoSlug && pr.number) {
+        const reopenCheck = hasPrBeenReopened(repoSlug, pr.number, ghEnv, secretsToRedact);
+        pr.wasReopened = !reopenCheck.ok || reopenCheck.reopened;
+      } else {
+        pr.wasReopened = false;
+      }
+      if (pr.wasReopened) {
+        console.log(
+          `Leaving obsolete PR #${pr.number || '?'} (${pr.headRefName}) open because it was previously reopened or reopen history could not be verified.`,
+        );
+      }
+    }
+    return !pr.wasReopened;
   };
 
   const retirableObsoleteBranches = new Set();
@@ -3570,12 +3624,7 @@ export function runBackportV9ToV8(options = {}) {
       if (!pr.headRefName.startsWith(managedBranchPrefix)) continue;
       const sourcePrefix = pr.headRefName.slice(managedBranchPrefix.length);
       if (!/^[0-9a-f]{7,40}$/i.test(sourcePrefix)) continue;
-      const alreadyRecorded = Object.entries(state.entries).some(
-        ([entrySha, entry]) =>
-          entrySha.toLowerCase().startsWith(sourcePrefix.toLowerCase()) &&
-          ['backported', 'skipped'].includes(entry?.status),
-      );
-      if ((isShaInSet(sourcePrefix, backportedShas) || alreadyRecorded) && isRetirableOpenPr(pr)) {
+      if (isShaInSet(sourcePrefix, backportedShas) && isRetirableOpenPr(pr)) {
         retirableObsoleteBranches.add(pr.headRefName);
       }
     }
@@ -3758,6 +3807,16 @@ export function runBackportV9ToV8(options = {}) {
     wasAlreadyRecorded = false,
     restoreAfter = false,
   }) => {
+    if (restoreAfter) {
+      const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+      if (!restoreRes.ok) {
+        if (prepareOnly) {
+          recordRecoveryFailure(restoreRes.error);
+          return 'prepared-break';
+        }
+        throw new Error(`Obsolete PR retirement for ${sha.slice(0, 8)} left checkout unrecovered: ${restoreRes.error}`);
+      }
+    }
     if (options.conflictDrafts ?? v9Cfg.conflictDrafts) {
       try {
         if (lookupPrState(branchName + '-conflict').status === 'open') {
@@ -3792,27 +3851,11 @@ export function runBackportV9ToV8(options = {}) {
       console.log(
         `[dry-run] Would close obsolete PR #${closePrPayload.prNumber || '?'} (${branchName}) for ${sha.slice(0, 8)} (${reason}).`,
       );
-      if (restoreAfter) {
-        const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
-        if (!restoreRes.ok) {
-          if (prepareOnly) {
-            recordRecoveryFailure(restoreRes.error);
-            return 'prepared-break';
-          }
-          throw new Error(`Dry-run obsolete PR close for ${sha.slice(0, 8)} left checkout unrecovered: ${restoreRes.error}`);
-        }
-      }
       skipped.push({ sha, reason, closedPrNumber: closePrPayload.prNumber, dryRun: true });
       return 'dry-run';
     }
     if (prepareOnly) {
       preparedClosePr = closePrPayload;
-      if (restoreAfter) {
-        const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
-        if (!restoreRes.ok) {
-          recordRecoveryFailure(restoreRes.error);
-        }
-      }
       return 'prepared-break';
     }
     closeObsoleteBackportPr({
@@ -3853,18 +3896,18 @@ export function runBackportV9ToV8(options = {}) {
       // A retry can merge after an earlier rejection. Only target history proves delivery.
       const prior = state.entries[sha];
       const delivered = isShaInSet(sha, backportedShas);
-      if (existingOpenManaged && (delivered || ['backported', 'skipped'].includes(prior.status)) && isRetirableOpenPr(existingOpenManaged)) {
+      if (existingOpenManaged && delivered && isRetirableOpenPr(existingOpenManaged)) {
         const priorSubject = prior.subject || runGit(['log', '-1', '--format=%s', sha], { cwd: repoRoot }).trim();
         const retireOutcome = retireObsoleteOpenPr({
           sha,
           subject: priorSubject,
           branchName,
           existingOpenManaged,
-          reason: delivered ? 'already-in-v8' : prior.reason || 'obsolete',
-          recordStatus: delivered ? 'backported' : 'skipped',
-          recordMethod: delivered ? 'git' : 'skip',
+          reason: 'already-in-v8',
+          recordStatus: 'backported',
+          recordMethod: 'git',
           wasAlreadyRecorded: true,
-          comment: `Closing obsolete backport PR: \`${sha}\` (${priorSubject}) is already ${delivered ? `delivered on \`${targetBranch}\`` : `recorded as ${prior.status}`}.`,
+          comment: `Closing obsolete backport PR: \`${sha}\` (${priorSubject}) is already delivered on \`${targetBranch}\`.`,
         });
         if (retireOutcome === 'prepared-break') break;
         if (retireOutcome === 'dry-run' || retireOutcome === 'deferred') continue;
@@ -3918,20 +3961,27 @@ export function runBackportV9ToV8(options = {}) {
     if (skipDecision.skip) {
       console.log(`Skipping ${sha.slice(0, 8)} (${skipDecision.reason}): ${subject}`);
       const isInV8 = skipDecision.reason === 'already-in-v8';
-      if (!resolvedExplicitSha && existingOpenManaged && isRetirableOpenPr(existingOpenManaged)) {
-        const retireOutcome = retireObsoleteOpenPr({
-          sha,
-          subject,
-          branchName,
-          existingOpenManaged,
-          reason: skipDecision.reason,
-          recordStatus: isInV8 ? 'backported' : 'skipped',
-          recordMethod: isInV8 ? 'git' : 'skip',
-          wasAlreadyRecorded: false,
-          comment: `Closing obsolete backport PR: \`${sha}\` (${subject}) is skipped (${skipDecision.reason}) on \`${targetBranch}\`.`,
-        });
-        if (retireOutcome === 'prepared-break') break;
-        if (retireOutcome === 'dry-run' || retireOutcome === 'deferred' || retireOutcome === 'leave-open') continue;
+      if (!resolvedExplicitSha && existingOpenManaged) {
+        if (isInV8 && isRetirableOpenPr(existingOpenManaged)) {
+          const retireOutcome = retireObsoleteOpenPr({
+            sha,
+            subject,
+            branchName,
+            existingOpenManaged,
+            reason: skipDecision.reason,
+            recordStatus: 'backported',
+            recordMethod: 'git',
+            wasAlreadyRecorded: false,
+            comment: `Closing obsolete backport PR: \`${sha}\` (${subject}) is already delivered on \`${targetBranch}\`.`,
+          });
+          if (retireOutcome === 'prepared-break') break;
+          if (retireOutcome === 'dry-run' || retireOutcome === 'deferred' || retireOutcome === 'leave-open') continue;
+        } else {
+          console.log(
+            `Leaving open PR #${existingOpenManaged.number || '?'} (${branchName}) untouched (${isInV8 ? 'not retirable' : `skip reason ${skipDecision.reason} may be an explicit retry`}).`,
+          );
+          continue;
+        }
       }
       const existing = state.entries[sha];
       if (!existing || existing.status === 'deferred' || (isInV8 && existing.status !== 'backported')) {
@@ -4244,6 +4294,17 @@ export function runBackportV9ToV8(options = {}) {
           break;
         }
         if (isRefreshCandidate) {
+          if (!isRetirableOpenPr(existingOpenManaged)) {
+            const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
+            if (!restoreRes.ok) {
+              if (prepareOnly) {
+                recordRecoveryFailure(restoreRes.error);
+                break;
+              }
+              throw new Error(`Could not restore checkout after skipping reopened PR ${sha.slice(0, 8)}: ${restoreRes.error}`);
+            }
+            continue;
+          }
           const retireOutcome = retireObsoleteOpenPr({
             sha,
             subject,
@@ -10777,6 +10838,55 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
   runGit(['reset', '--hard', closePayload.closePr.baseV8Sha], { cwd: fx.workDir });
   runGit(['push', '--force', 'origin', 'v8'], { cwd: fx.workDir });
 
+  // Early exits from empty-refresh retirement (open conflict draft / lookup error) must restore starting branch
+  runGit(['checkout', 'main'], { cwd: fx.workDir });
+  let openDraftLookupCalls = 0;
+  runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    prepareOnly: true,
+    outputDir: path.join(dir, 'art-close-early-open'),
+    skipPush: true,
+    skipBuildChecks: true,
+    conflictDrafts: true,
+    maxOpenPrs: 1,
+    openResolutions: [[branch1, '8.54.6']],
+    findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: true }],
+    lookupPrState: (branch) => {
+      if (branch === `${branch1}-conflict`) {
+        openDraftLookupCalls += 1;
+        if (openDraftLookupCalls >= 2) return { status: 'open', prNumber: '202' };
+      }
+      return { status: 'none', prNumber: null };
+    },
+  });
+  assert.ok(openDraftLookupCalls >= 2, 'must exercise second lookupPrState inside retireObsoleteOpenPr after empty refresh');
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fx.workDir }).trim(), 'main', 'must restore starting branch when conflict draft owns empty refresh PR');
+  let lookupErrCalls = 0;
+  const earlyExitLookupErr = runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    prepareOnly: true,
+    outputDir: path.join(dir, 'art-close-early-err'),
+    skipPush: true,
+    skipBuildChecks: true,
+    conflictDrafts: true,
+    maxOpenPrs: 1,
+    openResolutions: [[branch1, '8.54.6']],
+    findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: true }],
+    lookupPrState: (branch) => {
+      if (branch === `${branch1}-conflict`) {
+        lookupErrCalls += 1;
+        if (lookupErrCalls >= 2) throw new Error('lookup unavailable');
+      }
+      return { status: 'none', prNumber: null };
+    },
+  });
+  assert.ok(lookupErrCalls >= 2, 'must exercise second lookupPrState error inside retireObsoleteOpenPr after empty refresh');
+  assert.ok(earlyExitLookupErr.deferred.some((d) => d.sha === sha1 && d.reason === 'pr-history-unavailable'));
+  assert.equal(runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: fx.workDir }).trim(), 'main', 'must restore starting branch when PR history lookup fails during empty refresh retirement');
+  runGit(['checkout', 'v8'], { cwd: fx.workDir });
+
   const pubClosePr = publishPreparedBackport({
     repoRoot: fx.workDir,
     artifactDir: artClosePr,
@@ -10818,6 +10928,9 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
         secretsToRedact: ['test-token'],
         skipPush: false,
         runCommand: (_cmd, args) => {
+          if (args[0] === 'api' && String(args[1] || '').includes('/git/ref/heads/')) {
+            return { ok: true, stdout: JSON.stringify({ object: { sha: closePayload.closePr.baseV8Sha } }), stderr: '' };
+          }
           if (args[0] === 'api') {
             return { ok: true, stdout: '[]', stderr: '' };
           }
@@ -10850,6 +10963,45 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
   );
   assert.equal(reopenCalled, true, 'post-close head drift must attempt to reopen the PR');
 
+  // Live target tip check must refuse closing when remote target advanced after preparation
+  assert.throws(
+    () =>
+      closeObsoleteBackportPr({
+        repoRoot: fx.workDir,
+        repoSlug: 'Cap-go/capacitor-updater',
+        targetBranch: 'v8',
+        closePr: closePayload.closePr,
+        ghToken: 'test-token',
+        ghEnv: process.env,
+        secretsToRedact: ['test-token'],
+        skipPush: false,
+        runCommand: (_cmd, args) => {
+          if (args[0] === 'api' && String(args[1] || '').includes('/git/ref/heads/')) {
+            return { ok: true, stdout: JSON.stringify({ object: { sha: 'a'.repeat(40) } }), stderr: '' };
+          }
+          if (args[0] === 'api') {
+            return { ok: true, stdout: '[]', stderr: '' };
+          }
+          if (args[1] === 'view') {
+            return {
+              ok: true,
+              stdout: JSON.stringify({
+                state: 'OPEN',
+                baseRefName: 'v8',
+                headRefName: branch1,
+                headRefOid: pr1Head,
+                isCrossRepository: false,
+              }),
+              stderr: '',
+            };
+          }
+          throw new Error('must not close PR after live target branch advanced');
+        },
+      }),
+    /live origin\/v8 advanced/,
+    'shared close path must verify live target tip before closing',
+  );
+
   // Reopen history check must refuse closing a PR previously reopened by a maintainer
   assert.throws(
     () =>
@@ -10863,6 +11015,9 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
         secretsToRedact: ['test-token'],
         skipPush: false,
         runCommand: (_cmd, args) => {
+          if (args[0] === 'api' && String(args[1] || '').includes('/git/ref/heads/')) {
+            return { ok: true, stdout: JSON.stringify({ object: { sha: closePayload.closePr.baseV8Sha } }), stderr: '' };
+          }
           if (args[0] === 'api') {
             return { ok: true, stdout: JSON.stringify([[{ event: 'reopened' }]]), stderr: '' };
           }
@@ -10958,6 +11113,90 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
     findOpenPrs: () => [{ number: '201', headRefName: branchG, headRefOid: prGHead, needsRefresh: false, untouchedBotHead: true }],
   });
   assert.equal(pubRecordedClose.status, 'closed-pr');
+
+  // Reopened obsolete bot PR must be skipped during preparation on repeated runs so later commits still progress
+  runGit(['checkout', 'main'], { cwd: fxG.workDir });
+  fxG.write('src/after-reopened.ts', 'export const afterReopened = true;\n');
+  runGit(['add', 'src/after-reopened.ts'], { cwd: fxG.workDir });
+  runGit(['commit', '-m', 'feat: independent after reopened'], { cwd: fxG.workDir });
+  const shaG2 = runGit(['rev-parse', 'HEAD'], { cwd: fxG.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxG.workDir });
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const prepReopenedSkipped = runBackportV9ToV8({
+      repoRoot: fxG.workDir,
+      configPath: fxG.cfgPath,
+      prepareOnly: true,
+      outputDir: path.join(dirG, `art-reopened-${attempt}`),
+      skipPush: true,
+      skipBuildChecks: true,
+      maxOpenPrs: 2,
+      checkPrReopened: (pr) => pr.number === '201',
+      findOpenPrs: () => [{ number: '201', headRefName: branchG, headRefOid: prGHead, needsRefresh: true, untouchedBotHead: true }],
+    });
+    assert.equal(prepReopenedSkipped.status, 'prepared-pr', `reopened obsolete PR must be skipped on scan ${attempt}`);
+    assert.equal(prepReopenedSkipped.createdPrs[0].sha, shaG2, `scan ${attempt} must advance to independent commit shaG2`);
+  }
+
+  // (h) Explicit retry of a previously skipped or skip-listed commit must not be auto-closed as obsolete
+  const dirH = path.join(tmpRoot, 'case-preserve-explicit-retry');
+  fs.mkdirSync(dirH, { recursive: true });
+  const fxH = createFixtureRepo(dirH);
+  runGit(['checkout', 'main'], { cwd: fxH.workDir });
+  fxH.write('src/explicit-retry.ts', 'export const retry = true;\n');
+  runGit(['add', 'src/explicit-retry.ts'], { cwd: fxH.workDir });
+  runGit(['commit', '-m', 'feat: explicit retry target'], { cwd: fxH.workDir });
+  const shaH = runGit(['rev-parse', 'HEAD'], { cwd: fxH.workDir }).trim();
+  runGit(['push', 'origin', 'main'], { cwd: fxH.workDir });
+  const branchH = `backport/v9-to-v8-${shaH.slice(0, 8)}`;
+  runGit(['checkout', '-B', branchH, 'origin/v8'], { cwd: fxH.workDir });
+  fxH.write('src/explicit-retry.ts', 'export const retry = true;\n');
+  runGit(['add', 'src/explicit-retry.ts'], { cwd: fxH.workDir });
+  runGit(['commit', '-m', 'chore: explicit retry bot pr'], { cwd: fxH.workDir });
+  const prHHead = runGit(['rev-parse', 'HEAD'], { cwd: fxH.workDir }).trim();
+  runGit(['checkout', 'v8'], { cwd: fxH.workDir });
+  const cfgSkipList = JSON.parse(fs.readFileSync(fxH.cfgPath, 'utf8'));
+  cfgSkipList.v9Backport.skipCommits = [shaH];
+  fs.writeFileSync(fxH.cfgPath, `${JSON.stringify(cfgSkipList, null, 2)}\n`);
+  const scanSkipList = runBackportV9ToV8({
+    repoRoot: fxH.workDir,
+    configPath: fxH.cfgPath,
+    prepareOnly: true,
+    outputDir: path.join(dirH, 'art-skip-list'),
+    skipPush: true,
+    skipBuildChecks: true,
+    maxOpenPrs: 2,
+    findOpenPrs: () => [{ number: '301', headRefName: branchH, headRefOid: prHHead, needsRefresh: false, untouchedBotHead: true }],
+  });
+  assert.equal(scanSkipList.status, 'nothing-new', 'skip-list entry without target delivery must not auto-close an explicit retry PR');
+  assert.equal(scanSkipList.skipped.length, 0, 'skip-list entry with open explicit retry PR must leave it untouched without recording skip');
+  cfgSkipList.v9Backport.skipCommits = [];
+  fs.writeFileSync(fxH.cfgPath, `${JSON.stringify(cfgSkipList, null, 2)}\n`);
+  persistStateToStateBranch({
+    repoRoot: fxH.workDir,
+    stateBranch: 'backport/v9-to-v8-state',
+    targetBranch: 'v8',
+    stateFile: '.github/v9-backport-state.json',
+    state: {
+      lastReviewedMainSha: fxH.startAfterSha,
+      updatedAt: new Date().toISOString(),
+      entries: {
+        [shaH]: { status: 'skipped', method: 'skip', reason: 'no-effective-changes', subject: 'feat: explicit retry target' },
+      },
+    },
+    skipPush: true,
+    secretsToRedact: [],
+  });
+  const scanAfterRecordedSkip = runBackportV9ToV8({
+    repoRoot: fxH.workDir,
+    configPath: fxH.cfgPath,
+    prepareOnly: true,
+    outputDir: path.join(dirH, 'art-recorded-skip'),
+    skipPush: true,
+    skipBuildChecks: true,
+    maxOpenPrs: 2,
+    findOpenPrs: () => [{ number: '301', headRefName: branchH, headRefOid: prHHead, needsRefresh: false, untouchedBotHead: true }],
+  });
+  assert.equal(scanAfterRecordedSkip.status, 'nothing-new', 'previously recorded skip must not auto-close an explicit retry PR');
 }
 
 function consumeOptionValue(argv, index, flagName) {
