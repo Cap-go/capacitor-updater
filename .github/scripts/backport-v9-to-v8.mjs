@@ -2944,6 +2944,7 @@ function openBackportPr({
   draftHead,
   requireExistingPr = false,
   expectedPrNumber = '',
+  expectedHeadOid = '',
 }) {
   const result = { branch: branchName, sha, method, version: versionInfo?.toVersion || null };
   if (!ghToken || !repoSlug) return result;
@@ -2959,6 +2960,22 @@ function openBackportPr({
     }
     return response.stdout.trim();
   };
+  const verifyPrHeadOid = (num, phase) => {
+    const fields = 'state,baseRefName,headRefName,headRefOid,isCrossRepository';
+    const actual = JSON.parse(runPr(['view', String(num), '--repo', repoSlug, '--json', fields],
+      `Failed to verify PR #${num} head ${phase} metadata update`));
+    if (
+      actual.state !== 'OPEN' ||
+      actual.baseRefName !== targetBranch ||
+      actual.headRefName !== branchName ||
+      actual.isCrossRepository !== false ||
+      actual.headRefOid !== expectedHeadOid
+    ) {
+      throw new Error(
+        `Refusing metadata update for PR #${num} (${branchName}) ${phase} edit: expected open head ${expectedHeadOid.slice(0, 8)}, saw ${actual.state} ${String(actual.headRefOid || '').slice(0, 8)}`,
+      );
+    }
+  };
   const lookup = ['list', ...branchArgs, '--state', 'open', '--json', 'number,isCrossRepository', '-q', '[.[] | select(.isCrossRepository == false)][0].number // empty'];
   let prNumber = runPr(lookup, `Pushed backport branch ${branchName}, but failed to query existing open PRs`);
   if (requireExistingPr && (!prNumber || (expectedPrNumber && String(prNumber) !== String(expectedPrNumber)))) {
@@ -2968,10 +2985,12 @@ function openBackportPr({
   }
   if (prNumber) {
     if (method === 'conflict') verifyDraftHead(runPr, repoSlug, prNumber, draftHead, branchName, targetBranch);
+    if (expectedHeadOid) verifyPrHeadOid(prNumber, 'before');
     const editArgs = ['edit', prNumber, '--repo', repoSlug, ...metadata];
     if (!tryRun('gh', ['pr', ...editArgs], options).ok) {
       runPr(editArgs, `Pushed backport branch ${branchName}, but failed to update metadata for existing PR #${prNumber}`);
     }
+    if (expectedHeadOid) verifyPrHeadOid(prNumber, 'after');
   } else {
     const create = ['create', ...(method === 'conflict' ? ['--draft'] : []), ...branchArgs, ...metadata];
     const labels = ['--label', 'lts-backport', '--label', 'automated', '--label', 'v9-backport'];
@@ -5064,19 +5083,6 @@ function publishValidatedPatch(context, ref) {
   try {
     runGit(['apply', '--index', '--binary', patchPath], { cwd: repoRoot });
 
-    const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
-    const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
-    const stagedPkg = JSON.parse(stagedPkgText);
-    assertPreparedTargetFresh({
-      repoRoot,
-      targetBranch,
-      targetConfig,
-      baseV8Sha: pr.baseV8Sha,
-      basePkg,
-      stagedPkg,
-      resolutions,
-      excludeBranch: pr.refreshExistingPr === true || pr.explicitDispatch === true ? pr.branchName : null,
-    });
     if (
       ref.refreshExistingPr &&
       ref.matchedRefreshPr?.headRefOid &&
@@ -5112,13 +5118,44 @@ function publishValidatedPatch(context, ref) {
         );
       }
     }
-    allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
+
+    if (!alreadyPublishedExact) {
+      const basePkg = readJsonFromGitRef(repoRoot, pr.baseV8Sha, 'package.json');
+      const stagedPkgText = runGit(['show', ':package.json'], { cwd: repoRoot });
+      const stagedPkg = JSON.parse(stagedPkgText);
+      assertPreparedTargetFresh({
+        repoRoot,
+        targetBranch,
+        targetConfig,
+        baseV8Sha: pr.baseV8Sha,
+        basePkg,
+        stagedPkg,
+        resolutions,
+        excludeBranch: pr.refreshExistingPr === true || pr.explicitDispatch === true ? pr.branchName : null,
+      });
+      allowRootLockfile = packageDepsSnapshot(basePkg) !== packageDepsSnapshot(stagedPkg);
+    }
   } catch (err) {
     rollbackStagedPublish(repoRoot, pr.baseV8Sha, err);
   }
 
   if (alreadyPublishedExact) {
-    tryRunGit(['reset', '--hard', pr.baseV8Sha], { cwd: repoRoot });
+    const resetRes = tryRunGit(['reset', '--hard', pr.baseV8Sha], { cwd: repoRoot });
+    if (!resetRes.ok) {
+      throw new Error(
+        `Exact replay for ${pr.branchName} could not reset checkout to ${pr.baseV8Sha.slice(0, 8)}: ${formatCommandOutput(resetRes, 500)}`,
+      );
+    }
+    if (skipPush) {
+      console.log(`[dry-run] Reconciled exact replay on ${pr.branchName} (${pr.method}, ${pr.versionInfo?.toVersion})`);
+      return {
+        branch: pr.branchName,
+        sha: pr.sha,
+        method: pr.method,
+        version: pr.versionInfo?.toVersion || null,
+        dryRun: true,
+      };
+    }
     return openBackportPr({
       repoRoot,
       branchName: pr.branchName,
@@ -5135,6 +5172,7 @@ function publishValidatedPatch(context, ref) {
       draftHead: null,
       requireExistingPr: true,
       expectedPrNumber: ref.refreshPrNumber || String(ref.matchedRefreshPr?.number || ''),
+      expectedHeadOid: ref.matchedRefreshPr.headRefOid,
     });
   }
 
@@ -9957,10 +9995,11 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
     skipRemoteFetch: true,
     skipPush: true,
     maxOpenPrs: 1,
-    openResolutions: [[branch1, '8.54.6']],
+    openResolutions: [[branch1, '8.54.6'], ['backport/v9-to-v8-peer0001', '8.54.9']],
     findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: exactRefreshedHead, needsRefresh: false }],
   });
-  assert.equal(pubRefreshReplayExact.status, 'created-pr', 'replaying exact pushed refresh commit must reconcile PR metadata cleanly');
+  assert.equal(pubRefreshReplayExact.status, 'created-pr', 'replaying exact pushed refresh commit must reconcile PR metadata cleanly even with higher peer reservation');
+  assert.equal(pubRefreshReplayExact.createdPrs[0].dryRun, true, 'exact replay must preserve skipPush dry-run semantics');
   assert.throws(
     () =>
       publishPreparedBackport({
