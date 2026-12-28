@@ -1315,17 +1315,18 @@ select_for_bootstrap
                     '5 2 SpringBoard\n6 2 PosterBoard\n7 2 MercuryPosterExt\n8 2 OtherPoster\n9 2 diagnosticd\n'
                     '10 1 assistantd\n11 1 assistant_servic\n12 2 assistantd\n13 2 assistant_servic\n'
                     '14 2 assistant_other\n15 2 MTLCompilerServi\n16 1 MercuryPosterExt')
-        lower = mock.Mock()
-        with mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
-                mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
-                mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
-            adjust(module['BACKGROUND_SERVICES'])
-            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
-                                                mock.call(9, 'diagnosticd'), mock.call(12, 'assistantd')])
-            lower.reset_mock()
-            adjust(module['DRIVER_BACKGROUND_SERVICES'])
-            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
-                                                mock.call(12, 'assistantd'), mock.call(13, 'assistant_servic')])
+        for stage, expected, background_pids in (
+            ('BACKGROUND_SERVICES', [4, 7, 9, 12], [4, 7, 9]),
+            ('DRIVER_BACKGROUND_SERVICES', [4, 7, 12, 13], [4, 7]),
+        ):
+            background = mock.Mock(return_value=True)
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in expected])
+                self.assertEqual(background.call_args_list, [mock.call(pid) for pid in background_pids])
 
     def test_background_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']

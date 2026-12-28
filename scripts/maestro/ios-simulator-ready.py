@@ -30,8 +30,8 @@ WALLPAPER_EXTENSIONS = frozenset((
     "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
     "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
 ))
-# Nice alone left Health and asset work competing with preference reads.
-BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | frozenset((
+# Nice alone left wallpaper work competing with system app startup.
+BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
     # iOS 18.5 can still start searchd despite the boot exclusion.
     "searchd", "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
     # CloudKit sync competes with guest preference readback on cold boot.
@@ -44,7 +44,7 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | fro
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
     "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit", "PeopleWidget_iOS",
 ))
-BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | WALLPAPER_EXTENSIONS | frozenset((
+BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # assistantd can already be busy during guest preference preflight.
     "assistantd",
     # The engagement extension runs independently of amsengagementd.
