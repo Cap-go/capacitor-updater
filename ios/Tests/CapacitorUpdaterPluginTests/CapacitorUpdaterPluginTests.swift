@@ -4716,7 +4716,7 @@ class CapacitorUpdaterTests: XCTestCase {
             decisionHandler(.cancel)
         }
 
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        func webViewWebContentProcessDidTerminate(_: WKWebView) {
             onTerminate?()
         }
     }

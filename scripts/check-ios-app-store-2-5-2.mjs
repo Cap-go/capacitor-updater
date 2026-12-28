@@ -33,7 +33,7 @@ const DEFAULT_EXCLUDED_FILES = [
   'WKWebView+CapgoObjcBridge.swift',
 ];
 
-const STRIPPED_EXCLUDED_FILES = [...DEFAULT_EXCLUDED_FILES, 'ShakeMenu.swift'].sort();
+const STRIPPED_EXCLUDED_FILES = [...DEFAULT_EXCLUDED_FILES, 'ShakeMenu.swift'].sort((a, b) => a.localeCompare(b));
 
 const FORBIDDEN_RULES = [
   { id: 'dlopen', pattern: /\bdlopen\s*\(/g },
