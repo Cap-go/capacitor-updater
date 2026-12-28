@@ -386,11 +386,16 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
 
 
 def isolated_read_pause(misses, elapsed):
-    # Allow two groups of three probes to catch a brief recovery in a
-    # short window. Sustained misses need the normal spacing even when
-    # individual reads finish in under a second.
-    if misses < 3 or (misses < 6 and elapsed < HOSTED_STAGE_LIMIT and short_probe_window()):
+    if misses < 3:
         return HOSTED_STAGE_LIMIT
+    if elapsed < HOSTED_STAGE_LIMIT and short_probe_window():
+        if misses < 6:
+            return HOSTED_STAGE_LIMIT
+        # A long boot left 62s, with repeated 560–630ms reads. Keep
+        # backoff, but space near misses by two stages instead of three.
+        # This affects pacing only. A 500ms read still fails the gate.
+        if elapsed < 1.5 * preference_stage_limit():
+            return 2 * HOSTED_STAGE_LIMIT - elapsed
     return max(HOSTED_STAGE_LIMIT, MAX_LATENCY - elapsed)
 
 
