@@ -1263,6 +1263,20 @@ select_for_bootstrap
             priority.assert_called_once_with(os.PRIO_PROCESS, 4, 19)
             background.assert_called_once_with(4)
 
+    def test_pairing_priority_only_targets_simulator_children_in_both_stages(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = '1 0 launchd\n2 1 launchd_sim\n3 1 pairedsyncd\n4 2 pairedsyncd_alt\n5 2 pairedsyncd\n6 2 App\n7 2 com.apple.WebKit'
+        for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
+            background = mock.Mock(return_value=True)
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                priority.assert_called_once_with(os.PRIO_PROCESS, 5, 19)
+                background.assert_called_once_with(5)
+
     def test_health_priority_only_targets_simulator_children_in_both_stages(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']

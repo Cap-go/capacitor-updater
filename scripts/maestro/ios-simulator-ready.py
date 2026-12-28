@@ -16,6 +16,8 @@ HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 # Match ps ucomm exactly, including its truncated extraction service name.
 # Health indexing can start during boot or later during driver installation.
 HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
+# Watch sync can compete with WebKit even after driver installation.
+PAIRING_SERVICES = frozenset(("pairedsyncd",))
 # These stock extensions can start late in boot and relaunch during
 # driver installation. Match only their exact, truncated ps names.
 LATE_WIDGETS = frozenset((
@@ -29,7 +31,7 @@ WALLPAPER_EXTENSIONS = frozenset((
     "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
 ))
 # Nice alone left Health and asset work competing with preference reads.
-BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
+BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | frozenset((
     # iOS 18.5 can still start searchd despite the boot exclusion.
     "searchd", "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
     # CloudKit sync competes with guest preference readback on cold boot.
@@ -51,7 +53,7 @@ BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | WALLPAPER_EXTENSIONS | frozenset(
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
-DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
+DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
     "assistantd", "assistant_servic",
     "AegirPoster", "nanotimekitcompa",
 ))
