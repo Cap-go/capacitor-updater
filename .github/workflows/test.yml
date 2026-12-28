@@ -440,13 +440,14 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ListChannelsTests
               -only-testing:CapacitorUpdaterPluginTests/LoggerSecurityTests
               -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
+              -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
+          # Keep the network suite separate from the RSA tests to leave room for cold simulator discovery.
           - shard: rest-c
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/NativeContractTests
               -only-testing:CapacitorUpdaterPluginTests/NetworkTransportTests
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
-              -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
           - shard: rest-d
             parallel_testing: '0'
             select: >-
