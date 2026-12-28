@@ -2,8 +2,10 @@
 import PackageDescription
 
 // `cap sync` rewrites the capgo-updater-features blocks below via
-// scripts/configure-dependencies.mjs. Runtime gesture setters remain available
-// unless stripShakeMenu is explicitly enabled. Preview and mutation code opt in.
+// scripts/configure-dependencies.mjs from capacitor.config: gestures, preview,
+// mutation, autoSplashscreen and decryption code are compiled only when enabled.
+// The checked-in block is the state used when that hook never runs, so it keeps
+// gestures, autoSplashscreen and decryption compiled for existing apps.
 let package = Package(
     name: "CapgoCapacitorUpdater",
     platforms: [.iOS("13.4")],
@@ -24,13 +26,15 @@ let package = Package(
             ],
             path: "ios/Sources/CapacitorUpdaterPlugin",
             // capgo-updater-features:begin
-            // capgo-updater-features: shakeMenu=true, preview=true, allowModifyUrl=true, allowModifyAppId=true
+            // capgo-updater-features: shakeMenu=true, preview=true, allowModifyUrl=true, allowModifyAppId=true, autoSplashscreen=true, encryption=true
             exclude: [],
             swiftSettings: [
                 .define("CAPGO_UPDATER_SHAKE_MENU"),
                 .define("CAPGO_UPDATER_PREVIEW"),
                 .define("CAPGO_UPDATER_ALLOW_MODIFY_URL"),
-                .define("CAPGO_UPDATER_ALLOW_MODIFY_APP_ID")
+                .define("CAPGO_UPDATER_ALLOW_MODIFY_APP_ID"),
+                .define("CAPGO_UPDATER_AUTO_SPLASHSCREEN"),
+                .define("CAPGO_UPDATER_ENCRYPTION")
             ]
             // capgo-updater-features:end
         ),
@@ -41,12 +45,14 @@ let package = Package(
             ],
             path: "ios/Tests/CapacitorUpdaterPluginTests",
             // capgo-updater-test-features:begin
-            // capgo-updater-test-features: shakeMenu=true, preview=true, allowModifyUrl=true, allowModifyAppId=true
+            // capgo-updater-test-features: shakeMenu=true, preview=true, allowModifyUrl=true, allowModifyAppId=true, autoSplashscreen=true, encryption=true
             swiftSettings: [
                 .define("CAPGO_UPDATER_SHAKE_MENU"),
                 .define("CAPGO_UPDATER_PREVIEW"),
                 .define("CAPGO_UPDATER_ALLOW_MODIFY_URL"),
-                .define("CAPGO_UPDATER_ALLOW_MODIFY_APP_ID")
+                .define("CAPGO_UPDATER_ALLOW_MODIFY_APP_ID"),
+                .define("CAPGO_UPDATER_AUTO_SPLASHSCREEN"),
+                .define("CAPGO_UPDATER_ENCRYPTION")
             ]
             // capgo-updater-test-features:end
         )
