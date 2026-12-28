@@ -1520,6 +1520,7 @@ function findOpenManagedBackportPrs(repoSlug, targetBranch, ghEnv, secretsToReda
     if (!pr.headRefName.startsWith(branchPrefix)) continue;
     if (baseTargetSha) {
       const conflicts = doesPrConflictWithBase(repoRoot, repoSlug, pr, baseTargetSha, ghEnv);
+      pr.hasConflicts = conflicts;
       if (conflicts) {
         const botOnly = isUntouchedBotBackportHead(repoRoot, repoSlug, pr, baseTargetSha, targetBranch, ghEnv);
         pr.needsRefresh = botOnly;
@@ -3093,6 +3094,7 @@ function closeObsoleteBackportPr({
   ghEnv,
   secretsToRedact,
   skipPush,
+  runCommand = tryRun,
 }) {
   const prNumber = String(closePr?.prNumber || '').trim();
   const branchName = String(closePr?.branchName || '');
@@ -3112,7 +3114,7 @@ function closeObsoleteBackportPr({
   const options = { cwd: repoRoot, env: ghEnv, timeout: 30_000 };
   const fields = 'state,baseRefName,headRefName,headRefOid,isCrossRepository';
   const viewPr = (phase) => {
-    const res = tryRun('gh', ['pr', 'view', prNumber, '--repo', repoSlug, '--json', fields], options);
+    const res = runCommand('gh', ['pr', 'view', prNumber, '--repo', repoSlug, '--json', fields], options);
     if (!res.ok) {
       throw new Error(
         `Failed to inspect PR #${prNumber} ${phase} close: ${redactSecrets(formatCommandOutput(res, 500), secretsToRedact)}`,
@@ -3153,15 +3155,23 @@ function closeObsoleteBackportPr({
     closePr.comment ||
       `Closing obsolete backport PR: \`${closePr.sha}\` has no effective changes onto \`${targetBranch}\` after restoring protected paths.`,
   );
-  const closeRes = tryRun('gh', ['pr', 'close', prNumber, '--repo', repoSlug, '--comment', comment], options);
+  const closeRes = runCommand('gh', ['pr', 'close', prNumber, '--repo', repoSlug, '--comment', comment], options);
   if (!closeRes.ok) {
     throw new Error(
       `Failed to close obsolete PR #${prNumber} (${branchName}): ${redactSecrets(formatCommandOutput(closeRes, 500), secretsToRedact)}`,
     );
   }
   const after = viewPr('after');
-  if (after.state !== 'CLOSED') {
-    throw new Error(`Expected PR #${prNumber} (${branchName}) to be CLOSED after close call, saw ${after.state}`);
+  if (
+    after.state !== 'CLOSED' ||
+    after.baseRefName !== targetBranch ||
+    after.headRefName !== branchName ||
+    after.isCrossRepository !== false ||
+    (expectedHeadOid && after.headRefOid !== expectedHeadOid)
+  ) {
+    throw new Error(
+      `Expected PR #${prNumber} (${branchName}) to be CLOSED at prepared head ${expectedHeadOid.slice(0, 8)}, saw ${after.state} ${String(after.headRefOid || '').slice(0, 8)} (${after.baseRefName} <- ${after.headRefName})`,
+    );
   }
   console.log(`Closed obsolete v8 backport PR #${prNumber} (${branchName}).`);
   return { prNumber, branch: branchName, sha: closePr.sha, reason: closePr.reason || 'no-effective-changes' };
@@ -3462,7 +3472,16 @@ export function runBackportV9ToV8(options = {}) {
       );
       return { status: 'open-pr-exists', prNumber: String(openPr.number || ''), createdPrs: [] };
     }
-  } else if (!resolvedExplicitSha && openManagedPrs.length >= maxOpenPrs && staleRefreshBranches.size === 0) {
+  } else if (resolvedExplicitSha) {
+    const expectedExplicitBranch = `${managedBranchPrefix}${resolvedExplicitSha.slice(0, 8)}`;
+    if (!openManagedByBranch.has(expectedExplicitBranch) && openManagedPrs.length >= maxOpenPrs) {
+      const firstOpen = openManagedPrs[0];
+      console.log(
+        `Open v9-backport PR count reached maxOpenPrs (${openManagedPrs.length}/${maxOpenPrs}) targeting ${targetBranch} (first: #${firstOpen?.number || '?'} ${firstOpen?.headRefName}); skipping explicit dispatch for ${resolvedExplicitSha.slice(0, 8)}.`,
+      );
+      return { status: 'open-pr-exists', prNumber: String(firstOpen?.number || ''), createdPrs: [] };
+    }
+  } else if (openManagedPrs.length >= maxOpenPrs && staleRefreshBranches.size === 0) {
     const firstOpen = openManagedPrs[0];
     console.log(
       `Open v9-backport PR count reached maxOpenPrs (${openManagedPrs.length}/${maxOpenPrs}) targeting ${targetBranch} (first: #${firstOpen?.number || '?'} ${firstOpen?.headRefName}); skipping.`,
@@ -3737,11 +3756,11 @@ export function runBackportV9ToV8(options = {}) {
 
     if (!resolvedExplicitSha && existingOpenManaged && !isRefreshCandidate) {
       console.log(
-        `Open v9-backport PR #${existingOpenManaged.number || '?'} (${branchName}) is already open and mergeable; continuing.`,
+        `Open v9-backport PR #${existingOpenManaged.number || '?'} (${branchName}) is already open (${existingOpenManaged.hasConflicts ? 'leaving untouched' : 'mergeable'}); continuing.`,
       );
       continue;
     }
-    if (!resolvedExplicitSha && !existingOpenManaged && openManagedPrs.length + newPrsOpenedInRun >= maxOpenPrs) {
+    if (!existingOpenManaged && openManagedPrs.length + newPrsOpenedInRun >= maxOpenPrs) {
       console.log(
         `Open v9-backport PR count reached maxOpenPrs (${openManagedPrs.length + newPrsOpenedInRun}/${maxOpenPrs}) targeting ${targetBranch}; stopping before ${sha.slice(0, 8)}.`,
       );
@@ -4599,6 +4618,9 @@ export function runBackportV9ToV8(options = {}) {
         refreshed: true,
         dryRun: true,
       });
+      if (versionInfo?.toVersion) {
+        resolutions.set(branchName, versionInfo.toVersion);
+      }
       if (createdPrs.length >= maxCommitsPerRun) {
         break;
       }
@@ -5482,6 +5504,11 @@ function publishClosePrArtifact(context, queue) {
   const { artifact, options, repoRoot, repoSlug, targetBranch, ghToken, ghEnv, secretsToRedact, skipPush, findOpenPrs } = context;
   const closePr = validateClosePrArtifact(artifact.closePr, targetBranch);
   const currentTargetSha = runGit(['rev-parse', `origin/${targetBranch}`], { cwd: repoRoot }).trim();
+  if (closePr.baseV8Sha !== currentTargetSha) {
+    throw new Error(
+      `Target branch origin/${targetBranch} advanced (${closePr.baseV8Sha.slice(0, 8)} -> ${currentTargetSha.slice(0, 8)}) since preparation; rerun to reprepare before closing PR #${closePr.prNumber}`,
+    );
+  }
   if (!skipPush || options.findOpenPrs) {
     const openManagedPrs = findOpenPrs(targetBranch, currentTargetSha);
     const openMatch = openManagedPrs.find(
@@ -10460,6 +10487,48 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
   });
   assert.equal(dryRunRefreshLimited.createdPrs.length, 1, 'dry-run refresh must stop after maxCommitsPerRun');
 
+  const dryRunRefreshReserved = runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    dryRun: true,
+    skipPush: true,
+    skipBuildChecks: true,
+    maxOpenPrs: 3,
+    maxCommitsPerRun: 2,
+    openResolutions: [[branch1, '8.54.3'], [branch2, '8.54.4']],
+    findOpenPrs: () => [
+      { number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: true },
+      { number: '102', headRefName: branch2, headRefOid: 'e'.repeat(40), needsRefresh: true },
+    ],
+  });
+  assert.equal(dryRunRefreshReserved.createdPrs.length, 2, 'dry-run refresh must preview both candidates when maxCommitsPerRun is 2');
+  assert.equal(dryRunRefreshReserved.createdPrs[0].version, '8.54.6');
+  assert.equal(dryRunRefreshReserved.createdPrs[1].version, '8.54.7', 'dry-run refresh must reserve simulated versions before moving to the next candidate');
+
+  // Explicit dispatch respects maxOpenPrs for new PRs while still permitting updates to an existing open PR
+  const explicitBlocked = runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    commitSha: sha2,
+    dryRun: true,
+    skipPush: true,
+    skipBuildChecks: true,
+    maxOpenPrs: 1,
+    findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: false }],
+  });
+  assert.equal(explicitBlocked.status, 'open-pr-exists', 'explicit dispatch for a new PR must respect maxOpenPrs');
+  const explicitExistingAllowed = runBackportV9ToV8({
+    repoRoot: fx.workDir,
+    configPath: fx.cfgPath,
+    commitSha: sha1,
+    dryRun: true,
+    skipPush: true,
+    skipBuildChecks: true,
+    maxOpenPrs: 1,
+    findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: false }],
+  });
+  assert.equal(explicitExistingAllowed.createdPrs.length, 1, 'explicit dispatch targeting an existing open PR must remain allowed at maxOpenPrs');
+
   // (f) Empty refresh emits prepared-close-pr without recording skipped until publish closes the PR
   runGit(['checkout', 'v8'], { cwd: fx.workDir });
   fx.write('src/first.ts', 'export const first = 1;\n');
@@ -10496,6 +10565,74 @@ function assertMultiOpenPrAndRefreshSupport(tmpRoot) {
   assert.equal(pubClosePr.status, 'closed-pr');
   assert.equal(pubClosePr.closedPr.dryRun, true);
   assert.equal(pubClosePr.closedPr.prNumber, '101');
+
+  // Closing an obsolete PR must fail if target advanced since preparation
+  runGit(['checkout', 'v8'], { cwd: fx.workDir });
+  fx.write('src/post-close-prep-advance.ts', 'export const advanced = true;\n');
+  runGit(['add', 'src/post-close-prep-advance.ts'], { cwd: fx.workDir });
+  runGit(['commit', '-m', 'chore: advance v8 after close artifact prepared'], { cwd: fx.workDir });
+  runGit(['push', 'origin', 'v8'], { cwd: fx.workDir });
+  assert.throws(
+    () =>
+      publishPreparedBackport({
+        repoRoot: fx.workDir,
+        artifactDir: artClosePr,
+        configPath: fx.cfgPath,
+        skipRemoteFetch: true,
+        skipPush: true,
+        findOpenPrs: () => [{ number: '101', headRefName: branch1, headRefOid: pr1Head, needsRefresh: true }],
+      }),
+    /Target branch origin\/v8 advanced/,
+    'closePr publication must reject stale target branch tip',
+  );
+
+  // Post-close validation must reject if PR head changed before closure completed
+  let closeStubStep = 0;
+  assert.throws(
+    () =>
+      closeObsoleteBackportPr({
+        repoRoot: fx.workDir,
+        repoSlug: 'Cap-go/capacitor-updater',
+        targetBranch: 'v8',
+        closePr: closePayload.closePr,
+        ghToken: 'test-token',
+        ghEnv: process.env,
+        secretsToRedact: ['test-token'],
+        skipPush: false,
+        runCommand: (_cmd, args) => {
+          closeStubStep += 1;
+          if (args[1] === 'view' && closeStubStep === 1) {
+            return {
+              ok: true,
+              stdout: JSON.stringify({
+                state: 'OPEN',
+                baseRefName: 'v8',
+                headRefName: branch1,
+                headRefOid: pr1Head,
+                isCrossRepository: false,
+              }),
+              stderr: '',
+            };
+          }
+          if (args[1] === 'close') {
+            return { ok: true, stdout: '', stderr: '' };
+          }
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              state: 'CLOSED',
+              baseRefName: 'v8',
+              headRefName: branch1,
+              headRefOid: 'f'.repeat(40),
+              isCrossRepository: false,
+            }),
+            stderr: '',
+          };
+        },
+      }),
+    /CLOSED at prepared head/,
+    'post-close verification must reject PR head drift during closure',
+  );
 }
 
 function consumeOptionValue(argv, index, flagName) {
