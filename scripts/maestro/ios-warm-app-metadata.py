@@ -4,12 +4,18 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 
-def warm_apps(runtimes, version):
-    identifier = "com.apple.CoreSimulator.SimRuntime.iOS-" + version.replace(".", "-")
-    for runtime in runtimes:
-        if not isinstance(runtime, dict) or runtime.get("identifier") != identifier or not runtime.get("isAvailable"):
+def warm_apps(inventory, selected):
+    devices = inventory["devices"]
+    for runtime in inventory["runtimes"]:
+        if not isinstance(runtime, dict) or not runtime.get("isAvailable"):
+            continue
+        identifier = runtime.get("identifier")
+        if not isinstance(identifier, str) or not identifier.startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
+            continue
+        if not any(device.get("udid") == selected for device in devices.get(identifier, [])):
             continue
         root = runtime.get("runtimeRoot")
         if isinstance(root, str) and Path(root).is_absolute():
@@ -30,8 +36,7 @@ def read_metadata(root):
 
 
 if __name__ == "__main__":
-    version = os.environ.get("CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME")
-    if version and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
-        output = subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "--json"])
-        warmed = warm_apps(json.loads(output)["runtimes"], version)
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+        output = subprocess.check_output(["xcrun", "simctl", "list", "--json"])
+        warmed = warm_apps(json.loads(output), sys.argv[1])
         print(f"[bootstrap] read metadata for {warmed} stock apps before boot")

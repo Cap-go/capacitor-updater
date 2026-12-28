@@ -958,10 +958,15 @@ run_edge_case_once edge-direct-network-drop
         ios = dict(identifier='com.apple.CoreSimulator.SimRuntime.iOS-18-5', isAvailable=True)
         invalid = [None, ios, dict(ios, runtimeRoot='relative'), dict(ios, runtimeRoot=str(runtime), isAvailable=False),
                    dict(ios, runtimeRoot=str(runtime), identifier='com.apple.CoreSimulator.SimRuntime.tvOS-18-5')]
-        self.assertEqual(warm(invalid, '18.5'), 0)
+        devices = {ios['identifier']: [dict(udid='selected')]}
+        self.assertEqual(warm(dict(devices=devices, runtimes=invalid), 'selected'), 0)
         runtimes = invalid + [dict(ios, runtimeRoot=str(runtime))]
-        self.assertEqual(warm(runtimes, '26.2'), 0)
-        self.assertEqual(warm(runtimes, '18.5'), 1)
+        preferred = 'com.apple.CoreSimulator.SimRuntime.iOS-26-2'
+        devices[preferred] = [dict(udid='ipad')]
+        runtimes.insert(0, dict(ios, identifier=preferred, runtimeRoot=str(self.root / 'other')))
+        inventory = dict(devices=devices, runtimes=runtimes)
+        self.assertEqual(warm(inventory, 'missing'), 0)
+        self.assertEqual(warm(inventory, 'selected'), 1)
 
     def test_metadata_read_follows_successful_discovery_and_preserves_selection_result(self):
         script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
@@ -979,7 +984,7 @@ exit "$STATUS"
 ROOT_DIR=$PWD
 CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS=1
 run_with_timeout() {
-  [[ -f selected && $1 == 2 ]] || return 98
+  [[ -f selected && $1 == 2 && $4 == device ]] || return 98
   echo diagnostic
   touch warmed
   return 124
@@ -992,7 +997,7 @@ select_for_bootstrap
             result = subprocess.run(['bash', '-ec', fixture], cwd=self.root, capture_output=True, text=True,
                                     env=dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner, STATUS=str(status)))
             self.assertEqual(result.returncode, status, result.stderr)
-            self.assertEqual(result.stdout.strip(), 'device')
+            self.assertEqual(result.stdout.strip(), '' if status else 'device')
             self.assertEqual((self.root / 'warmed').exists(), runner == 'github-hosted' and status == 0)
 
     def test_hosted_selection_overlaps_setup_but_boot_requires_assets(self):
