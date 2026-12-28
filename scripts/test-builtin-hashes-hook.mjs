@@ -189,7 +189,7 @@ try {
   const bootIosFile = path.join(bootIosPublic, 'capgo-webview-stats-bootstrap.js');
   assert(fs.existsSync(bootIosFile), 'ios hook must copy capgo-webview-stats-bootstrap.js');
   const updatedHtml = fs.readFileSync(bootIosIndex, 'utf8');
-  const scriptIdx = updatedHtml.indexOf('<script src="/capgo-webview-stats-bootstrap.js"></script>');
+  const scriptIdx = updatedHtml.indexOf('<script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>');
   const entryIdx = updatedHtml.indexOf('<script type="module" src="/src/main.js"></script>');
   assert(
     scriptIdx > updatedHtml.indexOf('<head>') && scriptIdx < entryIdx,
@@ -329,7 +329,7 @@ try {
   assert(bootNonExecRun.status === 0, 'non-exec reference hook run must exit 0');
   const nonExecUpdated = fs.readFileSync(bootNonExecIndex, 'utf8');
   assert(
-    nonExecUpdated.includes('<script src="/capgo-webview-stats-bootstrap.js"></script>'),
+    nonExecUpdated.includes('<script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>'),
     'preload/comment/json/data-src/quoted-attr references must not suppress executable bootstrap script tag insertion',
   );
 
@@ -385,7 +385,9 @@ try {
   const commentHeadAfter1 = fs.readFileSync(bootCommentHeadIndex, 'utf8');
   assert(commentHeadAfter1.startsWith('<!-- <head> -->'), 'commented <head> must remain untouched');
   const realHeadIdx = commentHeadAfter1.indexOf('<html><head>');
-  const insertedIdx = commentHeadAfter1.indexOf('<script src="/capgo-webview-stats-bootstrap.js"></script>');
+  const insertedIdx = commentHeadAfter1.indexOf(
+    '<script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>',
+  );
   assert(insertedIdx > realHeadIdx, 'bootstrap script must be inserted inside the real <head>');
   const bootCommentHeadRun2 = runHook({
     CAPACITOR_PLATFORM_NAME: 'ios',
@@ -423,7 +425,9 @@ try {
   assert(bootQuotedGtRun1.status === 0, 'quoted gt hook run 1 must exit 0');
   const quotedGtAfter1 = fs.readFileSync(bootQuotedGtIndex, 'utf8');
   assert(
-    quotedGtAfter1.includes('<head data-title="A > B">\n    <script src="/capgo-webview-stats-bootstrap.js"></script>'),
+    quotedGtAfter1.includes(
+      '<head data-title="A > B">\n    <script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>',
+    ),
     'opening <head data-title="A > B"> must remain intact with bootstrap inserted after it',
   );
   const bootQuotedGtRun2 = runHook({
@@ -485,7 +489,7 @@ try {
     });
     assert(run1.status === 0, `${label} hook run 1 must exit 0`);
     const after1 = fs.readFileSync(inertIndex, 'utf8');
-    const activeTag = '<head>\n    <script src="/capgo-webview-stats-bootstrap.js"></script>';
+    const activeTag = '<head>\n    <script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>';
     assert(
       after1.includes(activeTag) && after1.indexOf(activeTag) < after1.indexOf(entryMarker),
       `${label} script must not suppress active bootstrap injection before entry script`,
@@ -510,6 +514,78 @@ try {
     assert(
       fs.readFileSync(inertIndex, 'utf8') === htmlFixture,
       `${label} disable run must restore the original HTML byte-for-byte`,
+    );
+  }
+
+  // App-supplied bootstrap tags and assets must remain untouched across enable and disable runs.
+  const customAssetContent = '/* app-supplied bootstrap */\n';
+  for (const [label, htmlFixture, expectTagInjected] of [
+    [
+      'app-plain-tag',
+      '<!doctype html><html><head><script src="/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+      false,
+    ],
+    [
+      'app-deferred-tag',
+      '<!doctype html><html><head>\n  <script defer src="/capgo-webview-stats-bootstrap.js?v=1"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+      false,
+    ],
+    [
+      'app-asset-only',
+      '<!doctype html><html><head><title>App</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
+      true,
+    ],
+  ]) {
+    const appRoot = path.join(tmp, `boot-ios-${label}-root`);
+    const appPublic = path.join(appRoot, 'ios', 'App', 'public');
+    const appPbx = path.join(appRoot, 'ios', 'App', 'App.xcodeproj');
+    fs.mkdirSync(appPublic, { recursive: true });
+    fs.mkdirSync(appPbx, { recursive: true });
+    fs.writeFileSync(
+      path.join(appPbx, 'project.pbxproj'),
+      '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
+      'utf8',
+    );
+    const appIndex = path.join(appPublic, 'index.html');
+    const appAsset = path.join(appPublic, 'capgo-webview-stats-bootstrap.js');
+    fs.writeFileSync(appIndex, htmlFixture, 'utf8');
+    fs.writeFileSync(appAsset, customAssetContent, 'utf8');
+
+    const enableRun = runHook({
+      CAPACITOR_PLATFORM_NAME: 'ios',
+      CAPACITOR_ROOT_DIR: appRoot,
+      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+    });
+    assert(enableRun.status === 0, `${label} enable run must exit 0`);
+    assert(
+      fs.readFileSync(appAsset, 'utf8') === customAssetContent,
+      `${label} enable run must not overwrite app-supplied bootstrap asset`,
+    );
+    const afterEnableHtml = fs.readFileSync(appIndex, 'utf8');
+    if (expectTagInjected) {
+      assert(
+        afterEnableHtml.includes('<script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>'),
+        `${label} enable run must inject marked bootstrap tag when no active tag exists`,
+      );
+    } else {
+      assert(afterEnableHtml === htmlFixture, `${label} enable run must preserve app-supplied tag byte-for-byte`);
+    }
+
+    const disableRun = runHook({
+      CAPACITOR_PLATFORM_NAME: 'ios',
+      CAPACITOR_ROOT_DIR: appRoot,
+      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' }, plugins: { CapacitorUpdater: { statsUrl: '' } } }),
+      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+    });
+    assert(disableRun.status === 0, `${label} disable run must exit 0`);
+    assert(
+      fs.readFileSync(appAsset, 'utf8') === customAssetContent,
+      `${label} disable run must preserve app-supplied bootstrap asset byte-for-byte`,
+    );
+    assert(
+      fs.readFileSync(appIndex, 'utf8') === htmlFixture,
+      `${label} disable run must restore original HTML byte-for-byte`,
     );
   }
 
