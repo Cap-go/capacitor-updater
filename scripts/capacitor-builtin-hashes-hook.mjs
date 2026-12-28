@@ -16,6 +16,53 @@ import {
 
 const BOOTSTRAP_PUBLIC_FILE_NAME = 'capgo-webview-stats-bootstrap.js';
 const BOOTSTRAP_SCRIPT_TAG = `<script src="/${BOOTSTRAP_PUBLIC_FILE_NAME}"></script>`;
+const EXECUTABLE_SCRIPT_TYPES = new Set([
+  'module',
+  'text/javascript',
+  'application/javascript',
+  'text/ecmascript',
+  'application/ecmascript',
+  'text/jscript',
+  'application/x-javascript',
+  'text/x-javascript',
+]);
+
+function parseHtmlAttributes(attrs) {
+  const attrsMap = new Map();
+  const attrRe = /(?:^|[\s/])([A-Za-z_:][\w:.-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>\`]+)))?/g;
+  for (const match of attrs.matchAll(attrRe)) {
+    const name = match[1].toLowerCase();
+    if (!attrsMap.has(name)) {
+      attrsMap.set(name, match[2] ?? match[3] ?? match[4] ?? '');
+    }
+  }
+  return attrsMap;
+}
+
+function hasExecutableBootstrapScriptTag(html) {
+  const withoutComments = html.replace(/<!--[\s\S]*?-->/g, '');
+  const scriptTagRe = /<script\b([^>]*)>/gi;
+  for (const match of withoutComments.matchAll(scriptTagRe)) {
+    const attrMap = parseHtmlAttributes(match[1] ?? '');
+    const rawSrc = attrMap.get('src');
+    if (!rawSrc) {
+      continue;
+    }
+    const cleanSrc = rawSrc.trim().replace(/[?#].*$/, '');
+    if (cleanSrc !== BOOTSTRAP_PUBLIC_FILE_NAME && !cleanSrc.endsWith(`/${BOOTSTRAP_PUBLIC_FILE_NAME}`)) {
+      continue;
+    }
+    const rawType = attrMap.has('type') ? attrMap.get('type') : null;
+    if (rawType === null || rawType.trim() === '') {
+      return true;
+    }
+    const normalizedType = rawType.trim().toLowerCase().split(';', 1)[0].trim();
+    if (EXECUTABLE_SCRIPT_TYPES.has(normalizedType)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function stripBootstrapScriptTag(html) {
   return html
@@ -64,7 +111,7 @@ function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
   }
 
   fs.copyFileSync(bootstrapSrc, destPath);
-  if (!html.includes(BOOTSTRAP_PUBLIC_FILE_NAME)) {
+  if (!hasExecutableBootstrapScriptTag(html)) {
     const insertAt = headMatch.index + headMatch[0].length;
     const updatedHtml = `${html.slice(0, insertAt)}\n    ${BOOTSTRAP_SCRIPT_TAG}${html.slice(insertAt)}`;
     fs.writeFileSync(indexPath, updatedHtml, 'utf8');

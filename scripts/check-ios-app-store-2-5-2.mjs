@@ -49,7 +49,7 @@ const FORBIDDEN_RULES = [
   { id: 'object_setClass', pattern: /\bobject_setClass\s*\(/g },
   { id: 'imp_implementationWithBlock', pattern: /\bimp_implementationWithBlock\s*\(/g },
   { id: 'objc_msgSend', pattern: /\bobjc_msgSend\b/g },
-  { id: 'Mirror', pattern: /\bMirror\s*\(/g },
+  { id: 'Mirror', pattern: /\bMirror(?:\s*\.\s*init)?\s*\(/g },
   { id: 'WKUserScript', pattern: /\bWKUserScript\b/g },
   { id: 'evaluateJavaScript', pattern: /\bevaluateJavaScript\s*\(/g },
 ];
@@ -465,8 +465,12 @@ function findKvcViolations(codeOnly, lines, fileName) {
   return violations;
 }
 
+function normalizeEscapedSwiftIdentifiers(codeOnly) {
+  return codeOnly.replace(/`([A-Za-z_]\w*)`/g, ' $1 ');
+}
+
 export function scanSwiftSource(source, fileName) {
-  const codeOnly = maskSwift(source, true);
+  const codeOnly = normalizeEscapedSwiftIdentifiers(maskSwift(source, true));
   const lines = source.split(/\r?\n/);
   const violations = [];
 
@@ -688,6 +692,26 @@ function runSelfTest() {
 
   const bridgeAllowed = `webView.__callAsyncJavaScript("1", arguments: [:], inFrame: nil, in: .page, completionHandler: nil)`;
   assert.deepEqual(scanSwiftSource(bridgeAllowed, OBJC_BRIDGE_FILE), []);
+
+  const mirrorAndEscaped = [
+    'let a = Mirror(reflecting: self)',
+    'let b = Mirror.init(reflecting: self)',
+    'let c = `Mirror`.init(reflecting: self)',
+    'obj.`setValue`("v", forKey: "k")',
+    'let v = obj.`value`(`forKey`: "k")',
+    'let f = `NSSelectorFromString`("foo")',
+  ].join('\n');
+  assert.deepEqual(
+    scanSwiftSource(mirrorAndEscaped, 'Escaped.swift').map((v) => ({ line: v.line, rule: v.rule })),
+    [
+      { line: 1, rule: 'Mirror' },
+      { line: 2, rule: 'Mirror' },
+      { line: 3, rule: 'Mirror' },
+      { line: 4, rule: 'kvcSetValueForKey' },
+      { line: 5, rule: 'kvcValueForKey' },
+      { line: 6, rule: 'NSSelectorFromString' },
+    ],
+  );
 
   const bogusPkg = `
     // "AES.swift" "CapgoRawRsa.swift" "PreviewSession.swift" "RSA.swift" "ShakeMenu.swift" "WKWebView+CapgoObjcBridge.swift"
