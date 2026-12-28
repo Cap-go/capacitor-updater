@@ -161,9 +161,9 @@ public struct CapgoSemanticVersion: Comparable, Hashable, CustomStringConvertibl
         return tokens
     }
 
-    /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors Android's
-    /// `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first `-`, then
-    /// read the leading digits of the first three dot-separated tokens.
+    /// Major, minor and patch digit strings without leading zeros (missing components are "0"). Drops build
+    /// metadata and whitespace, cuts the prerelease at the first `-`, then reads the leading digits of the first three
+    /// dot-separated tokens. As in v8, Android's `parseCoreVersionComponents` does not cut at the `-`.
     private static func numericCore(_ string: String) -> [String]? {
         let compact = floorVersionPrefix(string)
         guard let firstScalar = compact.unicodeScalars.first, isFloorAsciiDigitScalar(firstScalar) else {

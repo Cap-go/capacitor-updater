@@ -1407,18 +1407,13 @@ public class CapgoUpdater {
         return compact.toString();
     }
 
-    /** Numeric-core floor parser: strip build metadata, whitespace, then prerelease suffix before reading M.m.p. */
+    /**
+     * Label read for the floor: build metadata and whitespace are dropped. A hyphen does not end it, because v8 split
+     * the whole label on dots: "2.0-1.5" reads as 2.0.5.
+     */
     static String stripFloorNumericCore(final String version) {
         final String withoutBuild = stripBuildMetadata(version);
-        if (withoutBuild == null) {
-            return null;
-        }
-        final String compact = stripFloorWhitespace(withoutBuild, false);
-        if (compact.isEmpty()) {
-            return null;
-        }
-        final int dash = compact.indexOf('-');
-        return dash >= 0 ? compact.substring(0, dash) : compact;
+        return withoutBuild == null ? null : stripFloorWhitespace(withoutBuild, false);
     }
 
     /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */

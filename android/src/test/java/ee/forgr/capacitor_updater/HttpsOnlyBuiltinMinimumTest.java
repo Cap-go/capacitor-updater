@@ -118,7 +118,8 @@ public class HttpsOnlyBuiltinMinimumTest {
         BigInteger[] prereleaseSuffix = CapgoUpdater.parseCoreVersionComponents("1.2-beta.4");
         assertEquals(BigInteger.ONE, prereleaseSuffix[0]);
         assertEquals(BigInteger.valueOf(2), prereleaseSuffix[1]);
-        assertEquals(BigInteger.ZERO, prereleaseSuffix[2]);
+        // Android keeps v8's reading of digits after a dot in the suffix; iOS has always cut at the hyphen.
+        assertEquals(BigInteger.valueOf(4), prereleaseSuffix[2]);
         assertEquals(-1, CapgoUpdater.compareCoreVersionStrings("1.2-beta.4", "2.0.0"));
         assertEquals(0, CapgoUpdater.compareCoreVersionStrings("2.0.0-beta.1", "2.0.0"));
 
@@ -679,6 +680,61 @@ public class HttpsOnlyBuiltinMinimumTest {
             assertThrows(CapgoUpdater.VersionBelowNativeException.class, () -> updater.requireVersionNotBelowBuiltin("2." + space + "0.9"));
         }
         assertEquals(25, checked);
+    }
+
+    /** v8 split the whole label on dots, so digits leading a dot-separated part after a hyphen still count. */
+    @Test
+    public void hyphenatedLabelsKeepV8Components() {
+        String[][] labels = {
+            { "2.0-1.5", "2.0.5" },
+            { "2-1.5", "2.5.0" },
+            { "2-1.5.7", "2.5.7" },
+            { "2.0-rc.5", "2.0.5" },
+            { "2.0-rc-1.5", "2.0.5" },
+            { "2-rc.1.4", "2.1.4" },
+            { "2.-1.5", "2.0.5" },
+            { "2.0-1.5+7.9", "2.0.5" },
+            { "2.0.1-beta.5", "2.0.1" },
+            { "1.2.3-4", "1.2.3" },
+            { "2.0-5", "2.0.0" },
+            { "2-5", "2.0.0" }
+        };
+        for (String[] label : labels) {
+            assertEquals(
+                label[0],
+                label[1],
+                java.util.Arrays.stream(CapgoUpdater.parseCoreVersionComponents(label[0]))
+                    .map(BigInteger::toString)
+                    .collect(java.util.stream.Collectors.joining("."))
+            );
+        }
+        assertNull(CapgoUpdater.parseCoreVersionComponents("-1.5"));
+    }
+
+    @Test
+    public void hyphenatedNativeLabelKeepsV8Floor() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "2.0-1.5";
+        assertThrows(CapgoUpdater.VersionBelowNativeException.class, () ->
+            updater.runPreDownloadSecurityGates("https://example.com/a.zip", "2.0.3", null)
+        );
+        assertFalse(updater.set(retainedBundle(updater, "older00001", "2.0.3")));
+        assertTrue(updater.isUsingBuiltin());
+        updater.requireVersionNotBelowBuiltin("2.0.5");
+        updater.versionBuild = "2-1.5";
+        assertThrows(CapgoUpdater.VersionBelowNativeException.class, () -> updater.requireVersionNotBelowBuiltin("2.4.9"));
+        updater.requireVersionNotBelowBuiltin("2.5.0");
+    }
+
+    @Test
+    public void hyphenatedOfferKeepsV8Components() throws IOException {
+        StatsCapturingUpdater updater = activationUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "2.0.3";
+        updater.requireVersionNotBelowBuiltin("2.0-rc.5");
+        updater.requireVersionNotBelowBuiltin("2.0-1.5");
+        assertThrows(CapgoUpdater.VersionBelowNativeException.class, () -> updater.requireVersionNotBelowBuiltin("2.0-rc.2"));
     }
 
     @Test
