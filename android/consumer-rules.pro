@@ -27,13 +27,16 @@
     <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
-# Document start script support reflects WebViewFeature and WebViewCompat by name on older API levels.
+# Document start script support reflects WebViewFeature, WebViewCompat, and ScriptHandler by name on older API levels.
 -keep class androidx.webkit.WebViewFeature {
     public static final java.lang.String DOCUMENT_START_SCRIPT;
     public static boolean isFeatureSupported(java.lang.String);
 }
 -keep class androidx.webkit.WebViewCompat {
-    public static void addDocumentStartJavaScript(android.webkit.WebView, java.lang.String, java.util.Set);
+    public static androidx.webkit.ScriptHandler addDocumentStartJavaScript(android.webkit.WebView, java.lang.String, java.util.Set);
+}
+-keepclassmembers class * implements androidx.webkit.ScriptHandler {
+    public void remove();
 }
 
 # WorkManager constructs these worker classes by class object or class name at runtime.
