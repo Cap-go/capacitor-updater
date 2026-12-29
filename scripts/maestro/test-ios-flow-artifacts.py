@@ -1433,7 +1433,7 @@ select_for_bootstrap
                 self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8, 14, 17, 21, 24)])
                 self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8, 14, 17, 21, 24)])
 
-    def test_boot_and_driver_scans_ignore_host_services_and_simulator_ui(self):
+    def test_boot_and_driver_scans_ignore_host_services_and_reserve_assistant_changes_for_driver(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
         snapshot = ('1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 Unity2025Poster\n4 2 19 Unity2025Poster\n'
@@ -1441,7 +1441,7 @@ select_for_bootstrap
                     '10 1 19 assistantd\n11 1 19 assistant_servic\n12 2 19 assistantd\n13 2 19 assistant_servic\n'
                     '14 2 19 assistant_other\n15 2 19 MTLCompilerServi\n16 1 19 MercuryPosterExt')
         for stage, expected, background_pids in (
-            ('BACKGROUND_SERVICES', [4, 7, 9, 12], [4, 7, 9]),
+            ('BACKGROUND_SERVICES', [4, 7, 9], [4, 7, 9]),
             ('DRIVER_BACKGROUND_SERVICES', [4, 7, 12, 13], [4, 7]),
         ):
             background = mock.Mock(return_value=True)

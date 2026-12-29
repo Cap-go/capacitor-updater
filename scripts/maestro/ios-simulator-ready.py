@@ -48,8 +48,6 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WAL
     "FitnessWidget", "com.apple.MapKit", "PeopleWidget_iOS",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
-    # assistantd can already be busy during guest preference preflight.
-    "assistantd",
     # The engagement extension runs independently of amsengagementd.
     "AMDEngagementExt",
     "NewsTag", "BatteriesAvocado",
@@ -57,6 +55,7 @@ BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
 DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
+    # Leave Siri services at normal priority while first-boot widgets initialize.
     "assistantd", "assistant_servic",
     "AegirPoster", "nanotimekitcompa",
 ))
