@@ -1644,7 +1644,7 @@ select_for_bootstrap
             pause = module['isolated_read_pause']
             self.assertEqual(pause(6, 0.625), 2.375)
             now.return_value += 2.81
-            self.assertEqual(pause(6, 0.625), 1)
+            self.assertEqual(pause(6, 0.625), 0.75)
             self.assertTrue(module['should_isolate_guest'](4, 0, 2))
             del os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS']
             self.assertEqual(pause(6, 0.625), 2.375)
@@ -1718,7 +1718,7 @@ select_for_bootstrap
         pause = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['isolated_read_pause']
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='88', CAPGO_IOS_SELECTION_SECONDS='57',
                              CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
-            for milliseconds, expected in [(740, 1), (750, 1), (760, 1.04), (875, 1.5), (1000, 2), (1250, 1.75)]:
+            for milliseconds, expected in [(500, 0.5), (625, 0.75), (740, 0.98), (750, 1), (760, 1.04), (875, 1.5), (1000, 2), (1250, 1.75)]:
                 self.assertAlmostEqual(pause(6, milliseconds / 1000), expected)
             self.assertEqual(pause(5, 0.875), 1)
             os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '90'
@@ -1752,7 +1752,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='62', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
                 mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
             recover('device', None)
-        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 1, 1, 1, 1, 1)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 0.75, 0.5, 1, 0.75, 1)])
 
     def test_short_window_rescans_during_sustained_isolated_misses_without_extra_sleep(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']

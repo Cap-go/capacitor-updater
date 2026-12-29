@@ -415,11 +415,14 @@ def isolated_read_pause(misses, elapsed):
     if misses < 3:
         return HOSTED_STAGE_LIMIT
     if elapsed < HOSTED_STAGE_LIMIT and short_probe_window():
-        # Ramp from one quiet second at 750 ms to the normal two at
-        # 1 s. A few milliseconds of jitter must not add a whole second.
-        start = 1.5 * preference_stage_limit()
-        if misses < 6 or elapsed <= start:
+        if misses < 6:
             return HOSTED_STAGE_LIMIT
+        # After sustained misses, keep starts at least a second apart.
+        # Ramp quiet time from 500 ms to 1 s, then to 2 s for slower reads.
+        limit = preference_stage_limit()
+        start = 1.5 * limit
+        if elapsed <= start:
+            return max(limit, 2 * elapsed - limit)
         fraction = (elapsed - start) / (HOSTED_STAGE_LIMIT - start)
         return HOSTED_STAGE_LIMIT * (1 + fraction)
     return max(HOSTED_STAGE_LIMIT, MAX_LATENCY - elapsed)
