@@ -38,6 +38,8 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WAL
     # guest preference reads during first boot.
     # Leave shared network, trust and push services at normal priority.
     "cloudd", "swcd",
+    # Match the observed truncated guest name, not the shared accountsd.
+    "AccountSubscribe",
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     # Calendar, wallpaper and watch assets can load before bootstatus returns.
