@@ -87,6 +87,10 @@ const DETERMINISTIC_JOB_PATTERNS = [
 const TRANSIENT_JOB_NAME_RE = /^iOS example app Maestro\b/;
 const TRANSIENT_STEP_PATTERNS = [
   /^Wait for the iOS simulator to boot$/,
+  /^Boot iOS simulator in background$/,
+  /^Select simulator while preparing Maestro$/,
+  /^Allow simulator boot after asset extraction$/,
+  /^Run Maestro smoke tests$/,
   /^Run .* Maestro flows$/,
   /^Upload .* artifacts$/,
 ];
@@ -221,6 +225,12 @@ export function evaluateBackportPrForReconcile(pr, context) {
   const expectedShaPrefix = branchMatch[1].toLowerCase();
   if (pr.commitCount !== 1) {
     return { action: 'skip', reason: 'not-single-commit' };
+  }
+  if (pr.commit?.parentCount !== undefined && pr.commit.parentCount !== 1) {
+    return { action: 'skip', reason: 'not-single-parent' };
+  }
+  if (pr.commit?.sha && pr.headRefOid && pr.commit.sha !== pr.headRefOid) {
+    return { action: 'skip', reason: 'commit-sha-mismatch' };
   }
   if (!isBotSingleCommit(pr.commit)) {
     return { action: 'skip', reason: 'not-bot-authored' };
@@ -555,11 +565,11 @@ async function fetchNpmPackageMetadata(pkgName) {
 }
 
 function summarizeRunJobs(repoSlug, runId, ghEnv, secrets) {
-  const payload = runGhJson([
-    'api',
-    `repos/${repoSlug}/actions/runs/${runId}/jobs?per_page=100`,
-  ], { env: ghEnv, secrets });
-  const jobs = Array.isArray(payload?.jobs) ? payload.jobs : [];
+  const pages = runGhPaginatedArray(
+    `repos/${repoSlug}/actions/runs/${runId}/jobs?filter=latest&per_page=100`,
+    { env: ghEnv, secrets },
+  );
+  const jobs = pages.flatMap((page) => (Array.isArray(page?.jobs) ? page.jobs : []));
   return jobs
     .filter((job) => FAILED_RUN_CONCLUSIONS.has(String(job?.conclusion || '').toLowerCase()))
     .map((job) => ({
@@ -575,11 +585,12 @@ function summarizeRunJobs(repoSlug, runId, ghEnv, secrets) {
 function countChecksOnCommit(repoSlug, headSha, ghEnv, secrets) {
   let failingChecks = 0;
   let pendingChecks = 0;
-  const checkRunsPayload = runGhJson([
-    'api',
-    `repos/${repoSlug}/commits/${headSha}/check-runs?per_page=100`,
-  ], { env: ghEnv, secrets });
-  for (const run of checkRunsPayload?.check_runs || []) {
+  const checkPages = runGhPaginatedArray(
+    `repos/${repoSlug}/commits/${headSha}/check-runs?filter=latest&per_page=100`,
+    { env: ghEnv, secrets },
+  );
+  const checkRuns = checkPages.flatMap((page) => (Array.isArray(page?.check_runs) ? page.check_runs : []));
+  for (const run of checkRuns) {
     if (String(run.status || '').toLowerCase() !== 'completed') {
       pendingChecks += 1;
       continue;
@@ -699,7 +710,7 @@ function reconcileOpenBackportPrs({
   }
 
   const rawPrs = runGhPaginatedArray(
-    `repos/${repoSlug}/pulls?state=open&base=${encodeURIComponent(targetBranch)}&per_page=100`,
+    `repos/${repoSlug}/pulls?state=open&base=${encodeURIComponent(targetBranch)}&sort=created&direction=asc&per_page=100`,
     { env: ghEnv, secrets },
   );
   const candidatePrs = rawPrs.filter(
@@ -779,13 +790,15 @@ function reconcileOpenBackportPrs({
         commitCount: commits.length,
         commit: singleCommit
           ? {
+              sha: singleCommit.sha || '',
+              parentCount: Array.isArray(singleCommit.parents) ? singleCommit.parents.length : 0,
               message: singleCommit.commit?.message || '',
               authorLogin: singleCommit.author?.login || '',
               authorName: singleCommit.commit?.author?.name || '',
               authorEmail: singleCommit.commit?.author?.email || '',
               committerLogin: singleCommit.committer?.login || '',
-              committerName: singleCommit.committer?.name || '',
-              committerEmail: singleCommit.committer?.email || '',
+              committerName: singleCommit.commit?.committer?.name || '',
+              committerEmail: singleCommit.commit?.committer?.email || '',
             }
           : null,
         changedFiles: files.map((f) => f.filename),
@@ -906,6 +919,7 @@ export async function reconcileLtsReleases(options = {}) {
   const existingTags = listExistingTags(repoRoot);
 
   // Phase 1: Reconcile open automated v9 -> v8 backport PRs
+  let mergedPrOntoV8 = null;
   if (branchFilter === 'all' || branchFilter === 'v8') {
     const prOutcome = reconcileOpenBackportPrs({
       repoRoot,
@@ -918,9 +932,8 @@ export async function reconcileLtsReleases(options = {}) {
       maxRerunAttempts,
     });
     if (prOutcome.merged && !dryRun) {
-      // Wait briefly for GitHub to register the push-triggered Bump version run on v8
-      // after merging; Phase 2 also guards via recentCommitGraceMs.
-      console.log(`Merged PR #${prOutcome.merged} onto v8; continuing to branch reconciliation.`);
+      mergedPrOntoV8 = prOutcome.merged;
+      console.log(`Merged PR #${prOutcome.merged} onto v8; continuing to remaining LTS branches.`);
     }
   }
 
@@ -932,6 +945,10 @@ export async function reconcileLtsReleases(options = {}) {
 
   const results = [];
   for (const branch of orderedBranches) {
+    if (mergedPrOntoV8 && branch === 'v8') {
+      console.log(`v8: skipping Phase 2 (just merged PR #${mergedPrOntoV8}; awaiting push-triggered Bump version).`);
+      continue;
+    }
     const targetCfg = config.targets[branch];
     const npmTag = targetCfg.npmTag;
     const headShaRes = runGit(['rev-parse', `origin/${branch}`], { cwd: repoRoot });
@@ -1108,6 +1125,12 @@ function runSelfTest() {
   );
   assert.equal(
     isTransientFlakeFailure([
+      { name: 'iOS example app Maestro smoke / manual-zip-config-guards', steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }] },
+    ]),
+    true,
+  );
+  assert.equal(
+    isTransientFlakeFailure([
       { name: 'test / iOS example app Maestro live update / always', steps: [] },
     ]),
     true,
@@ -1169,6 +1192,8 @@ function runSelfTest() {
     mergeStateStatus: 'CLEAN',
     commitCount: 1,
     commit: {
+      sha: 'a'.repeat(40),
+      parentCount: 1,
       message: `chore(backport): fix(android): test (v8)\n\nBackported-from: ${srcSha}\nBackport-method: cherry-pick`,
       authorLogin: '',
       authorName: BOT_NAME,
@@ -1200,6 +1225,20 @@ function runSelfTest() {
   assert.equal(evaluateBackportPrForReconcile(basePr, baseCtx).action, 'merge');
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, isDraft: true }, baseCtx).reason, 'draft-pr');
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, commitCount: 2 }, baseCtx).reason, 'not-single-commit');
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, commit: { ...basePr.commit, parentCount: 2 } },
+      baseCtx,
+    ).reason,
+    'not-single-parent',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, commit: { ...basePr.commit, sha: 'c'.repeat(40) } },
+      baseCtx,
+    ).reason,
+    'commit-sha-mismatch',
+  );
   assert.equal(
     evaluateBackportPrForReconcile(
       { ...basePr, commit: { ...basePr.commit, authorName: 'Human', authorEmail: 'human@example.com' } },
