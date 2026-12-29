@@ -453,12 +453,13 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started, *, isolati
 def isolated_read_pause(misses, elapsed):
     if elapsed < HOSTED_STAGE_LIMIT and short_probe_window():
         limit = preference_stage_limit()
-        if misses >= 10 and limit < HOSTED_STAGE_LIMIT:
+        if misses >= 10 and elapsed >= limit:
             # Track recovery across the whole subsecond range. Reserve
             # full stall spacing for reads taking a stage or longer.
             fraction = max(0, elapsed - limit) / (HOSTED_STAGE_LIMIT - limit)
             spacing = HOSTED_STAGE_LIMIT + fraction * (MAX_LATENCY - HOSTED_STAGE_LIMIT)
-            return spacing - elapsed
+            # Sustained near misses need a quiet stage even as reads speed up.
+            return max(HOSTED_STAGE_LIMIT, spacing - elapsed)
         # Charge read duration toward the one-second start spacing.
         start = 1.5 * limit
         if elapsed <= start:

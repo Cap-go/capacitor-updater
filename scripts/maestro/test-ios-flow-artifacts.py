@@ -1926,7 +1926,7 @@ select_for_bootstrap
         pause = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['isolated_read_pause']
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='71', CAPGO_IOS_SELECTION_SECONDS='48',
                              CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
-            for elapsed, spacing in [(0.49, 1), (0.50, 1), (0.51, 1.04), (0.625, 1.5), (0.75, 2), (0.875, 2.5), (1, 3), (1.25, 3)]:
+            for elapsed, spacing in [(0.49, 1), (0.50, 1.5), (0.51, 1.51), (0.625, 1.625), (0.75, 2), (0.875, 2.5), (1, 3), (1.25, 3)]:
                 self.assertAlmostEqual(elapsed + pause(14, elapsed), spacing)
             os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '200'
             self.assertAlmostEqual(0.51 + pause(14, 0.51), 3)
@@ -1952,7 +1952,7 @@ select_for_bootstrap
             recover('device', None)
             recover('device', None)
         self.assertEqual(len(starts), 16)
-        self.assertEqual([b - a for a, b in zip(starts, starts[1:])], [1.375] * 9 + [3, 2.5, 2, 1.5, 2, 1.375])
+        self.assertEqual([b - a for a, b in zip(starts, starts[1:])], [1.375] * 9 + [3, 2.5, 2, 1.625, 2, 1.375])
 
     def test_rejoining_ui_after_sustained_misses_charges_scan_to_recovery_spacing(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
