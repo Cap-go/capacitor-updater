@@ -636,7 +636,10 @@ def wait_for_boot(device):
     # A missing process drops out of the next snapshot. Readiness starts
     # with a fresh scan even if the simulator reused a process ID.
     previous = set()
-    with subprocess.Popen([*XCRUN_SIMCTL, "bootstatus", device], stdout=output) as child:
+    # Limit unified logging on the long-lived read-only monitor too.
+    # Its progress stream and the simulator launch environment stay intact.
+    with subprocess.Popen([*XCRUN_SIMCTL, "bootstatus", device], stdout=output,
+                          env=probe_environment("bootstatus")) as child:
         while True:
             try:
                 return child.wait(timeout=5 * MAX_LATENCY if hosted else None)

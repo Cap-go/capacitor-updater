@@ -1296,13 +1296,16 @@ select_for_bootstrap
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_boot']
         for runner, waits, scans in [('self-hosted', [0], 0), ('github-hosted', [0], 0),
                                      ('github-hosted', [subprocess.TimeoutExpired('bootstatus', 15)] * 2 + [17], 2)]:
-            with self.subTest(runner=runner, scans=scans), mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner), \
+            with self.subTest(runner=runner, scans=scans), mock.patch.dict(os.environ, clear=True, CAPGO_IOS_RUNNER_ENVIRONMENT=runner), \
                     mock.patch.object(subprocess, 'Popen') as launch, mock.patch.dict(
                         wait.__globals__, deprioritize_simulator_background_services=mock.Mock()):
                 child = launch.return_value.__enter__.return_value
                 child.wait.side_effect = waits
                 self.assertEqual(wait('device'), waits[-1])
-                launch.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'device'],
+                expected_env = os.environ.copy() if runner == 'github-hosted' else None
+                if expected_env is not None:
+                    expected_env.setdefault('OS_ACTIVITY_MODE', 'disable')
+                launch.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'device'], env=expected_env,
                                                stdout=None if runner == 'github-hosted' else subprocess.DEVNULL)
                 self.assertEqual(wait.__globals__['deprioritize_simulator_background_services'].call_count, scans)
                 self.assertEqual(child.wait.call_args_list, [mock.call(timeout=15 if runner == 'github-hosted' else None)] * len(waits))
