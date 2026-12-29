@@ -575,10 +575,13 @@ def wait_before_launch(device):
     wait_for_confirmations(device, True, 2, responsive)
 
 
-def confirmation_pause(started, finished, recovering):
-    # After a miss, match preflight's two-second start spacing through
-    # both confirmations. Keep a quiet second even after a slow round.
+def confirmation_pause(started, finished, recovering, responsive):
+    # Keep two seconds between successful recovery confirmations.
     if not recovering or started is None or os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
+        return HOSTED_STAGE_LIMIT
+    # In a short boot window a failed round has no streak to protect.
+    # Preserve the quiet second and charge any process scan to it.
+    if not responsive and short_probe_window():
         return HOSTED_STAGE_LIMIT
     return max(HOSTED_STAGE_LIMIT, 2 * HOSTED_STAGE_LIMIT - (finished - started))
 
@@ -592,7 +595,7 @@ def wait_for_confirmations(device, hosted, required, responsive):
     while responsive < required:
         if hosted:
             finished = time.monotonic()
-            pause = confirmation_pause(started, finished, recovering)
+            pause = confirmation_pause(started, finished, recovering, responsive)
             if responsive:
                 time.sleep(pause)
             else:
