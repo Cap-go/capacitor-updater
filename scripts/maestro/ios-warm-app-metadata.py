@@ -45,10 +45,9 @@ def read_metadata(root):
     # binaries. Keep app metadata ahead of these optional reads.
     folder = root / "System/Library/DataClassMigrators"
     warmed = 0
-    # Later migration samples still showed FaceTime, Preferences and
-    # HAENDataMigrator after CoreLocation. Keep the same supervisor cap.
-    for name in ("00LaunchServicesMigrator", "CoreLocationMigrator", "FaceTimeMigrator",
-                 "PreferencesMigrator", "HAENDataMigrator"):
+    observed = ("00LaunchServicesMigrator", "CoreLocationMigrator", "FaceTimeMigrator",
+                "PreferencesMigrator", "HAENDataMigrator", "MCMDM", "MessageAccountsMigrator")
+    for name in observed:
         bundle = folder / f"{name}.migrator"
         if bundle.is_dir():
             warmed += warm_file(bundle / "Info.plist")
@@ -61,6 +60,12 @@ def read_metadata(root):
     directories = (library / "ExtensionKit/Extensions", library / "PlugIns")
     extensions = sum(warm_file(info) for directory in directories for info in directory.glob("*.appex/Info.plist"))
     print(f"[bootstrap] read {extensions} system extension manifests before boot")
+
+    # Boot status samples only show a subset of migration plugins. Use
+    # leftover time for the rest of their manifests, skipping prior reads.
+    remaining = sum(warm_file(info) for info in folder.glob("*.migrator/Info.plist")
+                    if info.parent.stem not in observed)
+    print(f"[bootstrap] read {remaining} additional migration manifests before boot")
     return count
 
 
