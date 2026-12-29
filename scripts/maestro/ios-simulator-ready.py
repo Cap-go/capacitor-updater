@@ -286,9 +286,12 @@ def request_background_scheduling(pid):
     return True
 
 
+BACKGROUND_NICE = 19
+
+
 def lower_service_priority(pid, name):
     try:
-        os.setpriority(os.PRIO_PROCESS, pid, 19)
+        os.setpriority(os.PRIO_PROCESS, pid, BACKGROUND_NICE)
         applied = True
         if name in BACKGROUND_IO_SERVICES:
             applied = request_background_scheduling(pid)
@@ -310,15 +313,20 @@ def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES, *, 
     adjusted = set()
     try:
         snapshot = subprocess.check_output(
-            ["/bin/ps", "-A", "-o", "pid=,ppid=,ucomm="], text=True, timeout=MAX_LATENCY
+            ["/bin/ps", "-A", "-o", "pid=,ppid=,nice=,ucomm="], text=True, timeout=MAX_LATENCY
         )
-        rows = [line.rstrip().split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
-        processes = {pid: (parent, name) for pid, parent, name in rows if pid.isdecimal() and pid != "0"}
-        for pid, (parent, name) in processes.items():
-            if name not in services or processes.get(parent, (None, None))[1] != "launchd_sim":
+        rows = [line.rstrip().split(maxsplit=3) for line in snapshot.splitlines() if line.strip()]
+        processes = {pid: (parent, name, nice) for pid, parent, nice, name in rows if pid.isdecimal() and pid != "0"}
+        for pid, (parent, name, nice) in processes.items():
+            if name not in services or processes.get(parent, (None, None, None))[1] != "launchd_sim":
                 continue
             identity = (pid, parent, name)
-            if identity in previous or lower_service_priority(int(pid), name):
+            # A service can regain foreground priority without changing PID.
+            # Check the same snapshot used for parent and name matching.
+            cached = identity in previous and nice == str(BACKGROUND_NICE)
+            if identity in previous and not cached:
+                print(f"[bootstrap] simulator {name} nice changed to {nice}")
+            if cached or lower_service_priority(int(pid), name):
                 adjusted.add(identity)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"[bootstrap] skipped simulator process scan: {type(error).__name__}")

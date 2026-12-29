@@ -1265,8 +1265,8 @@ select_for_bootstrap
 
     def test_boot_scans_skip_only_successful_continuously_present_services(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_boot']
-        base = '1 0 launchd_sim\n2 1 healthd\n3 1 diagnosticd\n'
-        snapshots = [base, base + '4 1 healthd\n', '1 0 launchd_sim\n2 1 healthappd\n', base]
+        base = '1 0 19 launchd_sim\n2 1 19 healthd\n3 1 19 diagnosticd\n'
+        snapshots = [base, base + '4 1 19 healthd\n', '1 0 19 launchd_sim\n2 1 19 healthappd\n', base]
         with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
                 mock.patch.object(subprocess, 'Popen') as launch, \
                 mock.patch.object(subprocess, 'check_output', side_effect=snapshots), \
@@ -1278,9 +1278,24 @@ select_for_bootstrap
             self.assertEqual(wait('device'), 0)
             self.assertEqual([call.args[1] for call in priority.call_args_list], [2, 3, 3, 4, 2, 2, 3])
 
+    def test_cached_guest_priority_is_rechecked_after_a_reset(self):
+        adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
+        base = '1 0 0 launchd_sim\n2 1 19 CalendarWidgetEx\n3 1 19 triald\n4 0 0 CalendarWidgetEx\n'
+        reset = base.replace('2 1 19', '2 1 0')
+        lower = mock.Mock(return_value=True)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
+                mock.patch.object(subprocess, 'check_output', side_effect=[base, base, reset, base]):
+            previous = set()
+            for _ in range(4):
+                previous = adjust(previous=previous)
+        self.assertEqual(lower.call_args_list, [
+            mock.call(2, 'CalendarWidgetEx'), mock.call(3, 'triald'), mock.call(2, 'CalendarWidgetEx'),
+        ])
+
     def test_readiness_scans_reuse_only_continuous_successes(self):
         scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_background_services']
-        base = '1 0 launchd_sim\n2 1 CalendarWidgetEx\n3 1 triald\n'
+        base = '1 0 19 launchd_sim\n2 1 19 CalendarWidgetEx\n3 1 19 triald\n'
         snapshots = [base, base, base.replace('triald', 'assetsd'), OSError(), base]
         lower = mock.Mock(side_effect=[True, False] + [True] * 6)
         with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
@@ -1311,9 +1326,9 @@ select_for_bootstrap
     def test_cloud_domain_and_account_priority_only_targets_hosted_guest_in_boot_service_set(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
-        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 cloudd\n4 2 cloudd\n5 2 cloudd_helper\n'
-                    '6 2 nsurlsessiond\n7 2 apsd\n8 2 trustd\n9 1 swcd\n10 2 swcd\n11 2 swcd_helper\n'
-                    '12 1 AccountSubscribe\n13 2 AccountSubscribe\n14 2 AccountSubscribeX\n15 2 accountsd')
+        snapshot = ('1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 cloudd\n4 2 19 cloudd\n5 2 19 cloudd_helper\n'
+                    '6 2 19 nsurlsessiond\n7 2 19 apsd\n8 2 19 trustd\n9 1 19 swcd\n10 2 19 swcd\n11 2 19 swcd_helper\n'
+                    '12 1 19 AccountSubscribe\n13 2 19 AccountSubscribe\n14 2 19 AccountSubscribeX\n15 2 19 accountsd')
         background = mock.Mock(return_value=True)
         with mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
                 mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
@@ -1330,7 +1345,7 @@ select_for_bootstrap
     def test_pairing_priority_only_targets_simulator_children_in_both_stages(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
-        snapshot = '1 0 launchd\n2 1 launchd_sim\n3 1 pairedsyncd\n4 2 pairedsyncd_alt\n5 2 pairedsyncd\n6 2 App\n7 2 com.apple.WebKit'
+        snapshot = '1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 pairedsyncd\n4 2 19 pairedsyncd_alt\n5 2 19 pairedsyncd\n6 2 19 App\n7 2 19 com.apple.WebKit'
         for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
             background = mock.Mock(return_value=True)
             with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
@@ -1344,7 +1359,7 @@ select_for_bootstrap
     def test_health_priority_only_targets_simulator_children_in_both_stages(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
-        snapshot = '1 0 launchd\n2 1 launchd_sim\n3 1 healthd\n4 1 healthappd\n5 2 healthd\n6 2 healthappd\n7 2 Health'
+        snapshot = '1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 healthd\n4 1 19 healthappd\n5 2 19 healthd\n6 2 19 healthappd\n7 2 19 Health'
         for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
             background = mock.Mock(return_value=True)
             with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
@@ -1358,13 +1373,13 @@ select_for_bootstrap
     def test_late_widgets_are_scoped_to_simulator_children_through_driver_startup(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
-        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 HealthMedication\n4 2 HealthMedication\n'
-                    '5 1 HealthMentalHeal\n6 2 HealthMentalHeal\n7 1 ShortcutsWidgetE\n8 2 ShortcutsWidgetE\n'
-                    '9 2 Health\n10 2 Shortcuts\n11 2 chronod\n12 2 HealthMedicationX\n'
-                    '13 1 HealthCycleTrack\n14 2 HealthCycleTrack\n15 2 HealthCycleTrackX\n'
-                    '16 1 PhotosReliveWidg\n17 2 PhotosReliveWidg\n18 2 PhotosReliveWidgX\n19 2 Photos\n'
-                    '20 1 SleepWidgetExten\n21 2 SleepWidgetExten\n22 2 SleepWidgetExtenX\n'
-                    '23 1 HealthBalanceWid\n24 2 HealthBalanceWid\n25 2 HealthBalanceWidX')
+        snapshot = ('1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 HealthMedication\n4 2 19 HealthMedication\n'
+                    '5 1 19 HealthMentalHeal\n6 2 19 HealthMentalHeal\n7 1 19 ShortcutsWidgetE\n8 2 19 ShortcutsWidgetE\n'
+                    '9 2 19 Health\n10 2 19 Shortcuts\n11 2 19 chronod\n12 2 19 HealthMedicationX\n'
+                    '13 1 19 HealthCycleTrack\n14 2 19 HealthCycleTrack\n15 2 19 HealthCycleTrackX\n'
+                    '16 1 19 PhotosReliveWidg\n17 2 19 PhotosReliveWidg\n18 2 19 PhotosReliveWidgX\n19 2 19 Photos\n'
+                    '20 1 19 SleepWidgetExten\n21 2 19 SleepWidgetExten\n22 2 19 SleepWidgetExtenX\n'
+                    '23 1 19 HealthBalanceWid\n24 2 19 HealthBalanceWid\n25 2 19 HealthBalanceWidX')
         for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
             with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
                     mock.patch.dict(adjust.__globals__, request_background_scheduling=mock.Mock()) as scope, \
@@ -1377,10 +1392,10 @@ select_for_bootstrap
     def test_boot_and_driver_scans_ignore_host_services_and_simulator_ui(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
-        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 Unity2025Poster\n4 2 Unity2025Poster\n'
-                    '5 2 SpringBoard\n6 2 PosterBoard\n7 2 MercuryPosterExt\n8 2 OtherPoster\n9 2 diagnosticd\n'
-                    '10 1 assistantd\n11 1 assistant_servic\n12 2 assistantd\n13 2 assistant_servic\n'
-                    '14 2 assistant_other\n15 2 MTLCompilerServi\n16 1 MercuryPosterExt')
+        snapshot = ('1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 Unity2025Poster\n4 2 19 Unity2025Poster\n'
+                    '5 2 19 SpringBoard\n6 2 19 PosterBoard\n7 2 19 MercuryPosterExt\n8 2 19 OtherPoster\n9 2 19 diagnosticd\n'
+                    '10 1 19 assistantd\n11 1 19 assistant_servic\n12 2 19 assistantd\n13 2 19 assistant_servic\n'
+                    '14 2 19 assistant_other\n15 2 19 MTLCompilerServi\n16 1 19 MercuryPosterExt')
         for stage, expected, background_pids in (
             ('BACKGROUND_SERVICES', [4, 7, 9, 12], [4, 7, 9]),
             ('DRIVER_BACKGROUND_SERVICES', [4, 7, 12, 13], [4, 7]),
@@ -1396,25 +1411,25 @@ select_for_bootstrap
 
     def test_background_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
-        snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
-                    '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd\n8 1 diagnosticd\n'
-                    '9 1 mobileassetd\n10 3 mobileassetd\n11 3 mobileassetd2\n'
-                    '12 3 MobileCal\n13 3 PeopleWidget_iOS\n14 3 STExtractionServ\n'
-                    '15 1 MobileCal\n16 1 PeopleWidget_iOS\n17 1 STExtractionServ\n18 3 MobileCalendar\n'
-                    '19 3 NewsTag\n20 3 CalendarWidgetEx\n21 3 BatteriesAvocado\n'
-                    '22 1 NewsTag\n23 1 CalendarWidgetEx\n24 1 BatteriesAvocado\n'
-                    '25 3 SpringBoard\n26 3 PosterBoard\n27 3 chronod\n28 3 extensionkitserv\n'
-                    '29 3 AMDEngagementExt\n30 1 AMDEngagementExt\n31 3 AMDEngagementEx\n32 1 WeatherWidget\n'
-                    '33 3 SleepWidgetExten\n34 1 SleepWidgetExten\n35 3 SleepWidget\n'
-                    '36 3 com.apple.MapKit\n37 1 com.apple.MapKit\n38 3 NewsToday2\n39 1 NewsToday2\n'
-                    '40 3 ScreenTimeWidget\n41 1 ScreenTimeWidget\n42 3 ScreenTime\n'
-                    '43 3 GeneralMapsWidge\n44 1 GeneralMapsWidge\n45 3 HealthBalanceWid\n46 1 HealthBalanceWid\n'
-                    '47 3 FitnessWidget\n48 1 FitnessWidget\n49 3 Fitness\n50 3 HealthBalance\n'
-                    '51 3 HealthMentalHeal\n52 1 HealthMentalHeal\n'
-                    '53 3 assetsd\n54 1 assetsd\n55 3 triald\n56 1 triald\n'
-                    '57 3 AegirPoster\n58 1 AegirPoster\n59 3 nanotimekitcompa\n60 1 nanotimekitcompa\n'
-                    '61 3 WatchEnrollmentS\n62 1 WatchEnrollmentS\n63 3 WatchEnrollment\n'
-                    '64 3 searchd\n65 1 searchd\n66 3 searchd_helper\n67 3 PeopleWidget_iOS2')
+        snapshot = ('1 0 19 launchd\n2 1 19 amsengagementd\n3 1 19 launchd_sim\n4 3 19 amsengagementd\n'
+                    '5 3 19 diagnosticd\n6 3 19 other process\n7 9 19 amsengagementd\n0 3 19 amsengagementd\n8 1 19 diagnosticd\n'
+                    '9 1 19 mobileassetd\n10 3 19 mobileassetd\n11 3 19 mobileassetd2\n'
+                    '12 3 19 MobileCal\n13 3 19 PeopleWidget_iOS\n14 3 19 STExtractionServ\n'
+                    '15 1 19 MobileCal\n16 1 19 PeopleWidget_iOS\n17 1 19 STExtractionServ\n18 3 19 MobileCalendar\n'
+                    '19 3 19 NewsTag\n20 3 19 CalendarWidgetEx\n21 3 19 BatteriesAvocado\n'
+                    '22 1 19 NewsTag\n23 1 19 CalendarWidgetEx\n24 1 19 BatteriesAvocado\n'
+                    '25 3 19 SpringBoard\n26 3 19 PosterBoard\n27 3 19 chronod\n28 3 19 extensionkitserv\n'
+                    '29 3 19 AMDEngagementExt\n30 1 19 AMDEngagementExt\n31 3 19 AMDEngagementEx\n32 1 19 WeatherWidget\n'
+                    '33 3 19 SleepWidgetExten\n34 1 19 SleepWidgetExten\n35 3 19 SleepWidget\n'
+                    '36 3 19 com.apple.MapKit\n37 1 19 com.apple.MapKit\n38 3 19 NewsToday2\n39 1 19 NewsToday2\n'
+                    '40 3 19 ScreenTimeWidget\n41 1 19 ScreenTimeWidget\n42 3 19 ScreenTime\n'
+                    '43 3 19 GeneralMapsWidge\n44 1 19 GeneralMapsWidge\n45 3 19 HealthBalanceWid\n46 1 19 HealthBalanceWid\n'
+                    '47 3 19 FitnessWidget\n48 1 19 FitnessWidget\n49 3 19 Fitness\n50 3 19 HealthBalance\n'
+                    '51 3 19 HealthMentalHeal\n52 1 19 HealthMentalHeal\n'
+                    '53 3 19 assetsd\n54 1 19 assetsd\n55 3 19 triald\n56 1 19 triald\n'
+                    '57 3 19 AegirPoster\n58 1 19 AegirPoster\n59 3 19 nanotimekitcompa\n60 1 19 nanotimekitcompa\n'
+                    '61 3 19 WatchEnrollmentS\n62 1 19 WatchEnrollmentS\n63 3 19 WatchEnrollment\n'
+                    '64 3 19 searchd\n65 1 19 searchd\n66 3 19 searchd_helper\n67 3 19 PeopleWidget_iOS2')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1428,7 +1443,7 @@ select_for_bootstrap
             ps.assert_not_called()
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
-            ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
+            ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,nice=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
             self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 13, 14, 20, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)])
             expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)]
