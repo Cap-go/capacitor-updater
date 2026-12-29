@@ -382,6 +382,9 @@ pub struct PluginState {
     pub cycle_download: Option<CycleDownload>,
     /// Bundle id currently undergoing rollback to prevent concurrent double-rollback (PR #986).
     pub rolling_back_bundle_id: Option<String>,
+    /// Incremented on `appTerminate` so previously queued `background_work` tasks cannot restore
+    /// a stale background timestamp after termination cleared it to `0`.
+    pub terminated_generation: u64,
 }
 
 /// Download of the running update cycle.

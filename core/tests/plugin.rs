@@ -11388,3 +11388,155 @@ fn app_foreground_captures_timestamp_so_queue_latency_does_not_clear_background_
         "expected background 300ms delay to remain intact, got {conditions}"
     );
 }
+
+#[test]
+fn app_terminate_invalidates_queued_background_work_timestamp() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    struct PauseBgTrackTerminateHost {
+        inner: MemoryHost,
+        paused_once: AtomicBool,
+        track_writes: AtomicBool,
+        wrote_nonzero_after_terminate: AtomicBool,
+        pause_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        fg_cleared_tx: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl Host for PauseBgTrackTerminateHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, ns: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, ns)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            if key == "BACKGROUND_TIMESTAMP_KEY_CAPGO" && self.track_writes.load(Ordering::SeqCst) {
+                if let Some(v) = value {
+                    if v != "0" {
+                        self.wrote_nonzero_after_terminate.store(true, Ordering::SeqCst);
+                    }
+                } else if let Some(tx) = self.fg_cleared_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "backgroundTask"
+                && payload["name"] == "CapgoInstallNext"
+                && payload["action"] == "end"
+                && !self.paused_once.swap(true, Ordering::SeqCst)
+            {
+                if let Some(tx) = self.pause_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (pause_tx, pause_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (fg_cleared_tx, fg_cleared_rx) = mpsc::channel();
+    let host = Arc::new(PauseBgTrackTerminateHost {
+        inner: MemoryHost::default(),
+        paused_once: AtomicBool::new(false),
+        track_writes: AtomicBool::new(false),
+        wrote_nonzero_after_terminate: AtomicBool::new(false),
+        pause_tx: Mutex::new(Some(pause_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        fg_cleared_tx: Mutex::new(Some(fg_cleared_tx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-term-ts",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+
+    let set_delay = engine
+        .call(
+            "pluginMethod",
+            &json!({
+                "name": "setMultiDelay",
+                "args": { "delayConditions": [{ "kind": "background", "value": "0" }] },
+            }),
+        )
+        .unwrap();
+    assert!(set_delay.get("reject").is_none(), "setMultiDelay rejected: {set_delay}");
+
+    // Park lifecycle worker at end of background_work #1.
+    engine.call("appBackground", &json!({})).unwrap();
+    pause_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Queue background_work #2, wait briefly, then terminate.
+    engine.call("appBackground", &json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    engine.call("appTerminate", &json!({})).unwrap();
+    host.track_writes.store(true, Ordering::SeqCst);
+
+    // Release worker so queued background_work #2 runs, then foreground and verify.
+    let _ = release_tx.send(());
+    engine.call("appForeground", &json!({})).unwrap();
+    fg_cleared_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    assert!(
+        !host.wrote_nonzero_after_terminate.load(Ordering::SeqCst),
+        "queued background_work must not overwrite BACKGROUND_TIMESTAMP_KEY_CAPGO with a non-zero timestamp after appTerminate"
+    );
+    let raw = host
+        .inner
+        .kv_get("DELAY_CONDITION_PREFERENCES_CAPGO", None)
+        .expect("background 0ms delay must remain intact after appTerminate cleared timestamp");
+    let conditions: Value = serde_json::from_str(&raw).unwrap();
+    let arr = conditions.as_array().expect("delay conditions must be a JSON array");
+    assert!(
+        arr.iter().any(|c| c["kind"] == "background" && c["value"] == "0"),
+        "expected background 0ms delay to remain intact, got {conditions}"
+    );
+}

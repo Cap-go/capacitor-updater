@@ -77,8 +77,8 @@ impl Engine {
                 }
                 "appBackground" => {
                     let background_at_ms = super::plugin::now_ms();
-                    self.background_splash();
-                    self.spawn_plugin_task(move |engine| engine.background_work(background_at_ms));
+                    let bg_gen = self.background_splash();
+                    self.spawn_plugin_task(move |engine| engine.background_work(background_at_ms, bg_gen));
                     json!({})
                 }
                 "appTerminate" => {

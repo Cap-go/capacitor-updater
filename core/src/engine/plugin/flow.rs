@@ -377,12 +377,13 @@ impl Engine {
 
     /// Runs on the caller's thread (the host's background notification) so the
     /// splash screen is up before the OS snapshots the app.
-    pub(crate) fn background_splash(&self) {
-        {
+    pub(crate) fn background_splash(&self) -> u64 {
+        let bg_gen = {
             let mut state = self.plugin_state();
             state.in_background = true;
             state.foreground_handled = false;
-        }
+            state.terminated_generation
+        };
         // The page is paused: its readiness is checked again from the next foreground.
         self.invalidate_app_ready_check();
         self.mark_session_foreground(false);
@@ -417,10 +418,14 @@ impl Engine {
                 self.show_splashscreen_without_timeout();
             }
         }
+        bg_gen
     }
 
     /// Background bookkeeping and the pending install, kept alive with a background task.
-    pub(crate) fn background_work(&self, background_at_ms: i64) {
+    pub(crate) fn background_work(&self, background_at_ms: i64, bg_gen: u64) {
+        if self.plugin_state().terminated_generation != bg_gen {
+            return;
+        }
         let current = self.current_bundle();
         self.hook(
             hooks::BACKGROUND_TASK,
@@ -429,7 +434,22 @@ impl Engine {
         self.send_stats("app_moved_to_background", Some(current.version_name()), None, None);
         self.persist_stats(false);
         self.host.info("Checking for pending update");
+        if self.plugin_state().terminated_generation != bg_gen {
+            self.hook(
+                hooks::BACKGROUND_TASK,
+                json!({ "action": "end", "name": "CapgoInstallNext" }),
+            );
+            return;
+        }
         self.set_background_timestamp(background_at_ms);
+        if self.plugin_state().terminated_generation != bg_gen {
+            self.set_background_timestamp(0);
+            self.hook(
+                hooks::BACKGROUND_TASK,
+                json!({ "action": "end", "name": "CapgoInstallNext" }),
+            );
+            return;
+        }
         self.check_cancel_delay(DelaySource::Background);
         self.install_next();
         self.hook(
@@ -440,6 +460,10 @@ impl Engine {
 
     /// The app process is going away (Android `onDestroy`).
     pub(crate) fn app_terminated(&self) {
+        {
+            let mut state = self.plugin_state();
+            state.terminated_generation = state.terminated_generation.wrapping_add(1);
+        }
         self.mark_session_foreground(false);
         self.check_cancel_delay(DelaySource::Killed);
         self.set_background_timestamp(0);
