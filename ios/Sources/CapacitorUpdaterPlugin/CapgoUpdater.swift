@@ -786,8 +786,18 @@ import UIKit
             return hasher?.hex()
         }
 
-        func abort() {
+        func abort(flushPending: Bool = false) {
             guard !closed else { return }
+            if flushPending && filled > 0 {
+                var offset = 0
+                while offset < filled {
+                    let written = Darwin.write(fd, activeBuf.advanced(by: offset), filled - offset)
+                    if written < 0 && errno == EINTR { continue }
+                    if written <= 0 { break }
+                    offset += written
+                }
+                filled = 0
+            }
             hashQueue?.sync {}
             Darwin.close(fd)
             closed = true
@@ -946,14 +956,14 @@ import UIKit
 
         func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
             if outcome.isTimedOut {
-                blockWriter?.abort()
+                blockWriter?.abort(flushPending: failedIO == nil)
                 if !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
                     try? Self.writePartialMemory(memoryBuffer, to: plan.directFileURL)
                 }
                 return
             }
             if let error = error ?? failedIO {
-                blockWriter?.abort()
+                blockWriter?.abort(flushPending: failedIO == nil)
                 if !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
                     try? Self.writePartialMemory(memoryBuffer, to: plan.directFileURL)
                 }

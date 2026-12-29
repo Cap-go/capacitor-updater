@@ -1,8 +1,10 @@
 package ee.forgr.capacitor_updater;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
@@ -13,6 +15,8 @@ import androidx.work.Data;
 import com.google.common.util.concurrent.ListenableFuture;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.Field;
@@ -161,6 +165,111 @@ public class DownloadProgressTest {
             DownloadService.setHttpsOnly(true);
             server.close();
             responder.join(2000);
+            try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
+                files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
+            }
+        }
+    }
+
+    private static InputStream droppingStream(byte[] payload, int chunkSize) {
+        return new InputStream() {
+            private int pos = 0;
+
+            @Override
+            public int read() throws IOException {
+                byte[] single = new byte[1];
+                int n = read(single, 0, 1);
+                return n == -1 ? -1 : single[0] & 0xFF;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (pos >= payload.length) {
+                    throw new IOException("connection dropped");
+                }
+                int take = Math.min(Math.min(len, chunkSize), payload.length - pos);
+                System.arraycopy(payload, pos, b, off, take);
+                pos += take;
+                return take;
+            }
+        };
+    }
+
+    private static byte[] patternBytes(int size) {
+        byte[] data = new byte[size];
+        for (int i = 0; i < size; i++) {
+            data[i] = (byte) ((i * 31 + 17) & 0xFF);
+        }
+        return data;
+    }
+
+    @Test
+    public void writeHttpBodyHashedPreservesPartialBytesOnMidStreamDrop() throws Exception {
+        File root = Files.createTempDirectory("capgo-hashed-partial").toFile();
+        try {
+            // Sub-block drop: 100 KiB (< 256 KiB block size)
+            byte[] small = patternBytes(100 * 1024);
+            File smallDest = new File(root, "small.tmp");
+            try {
+                DownloadService.writeHttpBodyHashed(smallDest, droppingStream(small, 16 * 1024), 200, 0, () -> false, null, -1L);
+                fail("Expected IOException on mid-stream drop (100 KiB)");
+            } catch (IOException e) {
+                assertEquals("connection dropped", e.getMessage());
+            }
+            assertArrayEquals(small, Files.readAllBytes(smallDest.toPath()));
+
+            // Cross-block drop: 300 KiB (> 256 KiB block size)
+            byte[] large = patternBytes(300 * 1024);
+            File largeDest = new File(root, "large.tmp");
+            try {
+                DownloadService.writeHttpBodyHashed(largeDest, droppingStream(large, 32 * 1024), 200, 0, () -> false, null, -1L);
+                fail("Expected IOException on mid-stream drop (300 KiB)");
+            } catch (IOException e) {
+                assertEquals("connection dropped", e.getMessage());
+            }
+            assertArrayEquals(large, Files.readAllBytes(largeDest.toPath()));
+
+            // maxBytes enforcement: must fail without writing past maxBytes
+            byte[] tooBig = patternBytes(64 * 1024);
+            File cappedDest = new File(root, "capped.tmp");
+            try {
+                DownloadService.writeHttpBodyHashed(cappedDest, droppingStream(tooBig, 32 * 1024), 200, 0, () -> false, null, 16 * 1024L);
+                fail("Expected IOException when exceeding maxBytes");
+            } catch (IOException e) {
+                assertTrue(e.getMessage().contains("exceeds maximum uncompressed size"));
+            }
+            assertTrue("Must not write past maxBytes", cappedDest.length() <= 16 * 1024L);
+        } finally {
+            try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
+                files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
+            }
+        }
+    }
+
+    @Test
+    public void readInlineOrSpillDoesNotWrapSpilledIOException() throws Exception {
+        File root = Files.createTempDirectory("capgo-spill-partial").toFile();
+        try {
+            byte[] payload = patternBytes(600 * 1024);
+            File spilledFile = new File(root, "spilled.tmp");
+            try {
+                DownloadService.readInlineOrSpill(
+                    droppingStream(payload, 32 * 1024),
+                    payload.length,
+                    -1L,
+                    () -> false,
+                    (buffered, length) -> new DownloadService.SpillTarget(spilledFile, CryptoCipher.acquireSha256())
+                );
+                fail("Expected IOException on mid-stream drop after spill");
+            } catch (IOException e) {
+                assertFalse(
+                    "Post-spill IOException must not be wrapped in InlineTransferFailedException",
+                    e instanceof DownloadService.InlineTransferFailedException
+                );
+                assertEquals("connection dropped", e.getMessage());
+            }
+            assertArrayEquals(payload, Files.readAllBytes(spilledFile.toPath()));
+        } finally {
             try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                 files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
             }

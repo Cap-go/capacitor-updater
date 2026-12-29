@@ -3262,7 +3262,7 @@ public class DownloadService extends Worker {
         }
     }
 
-    private static final class SpillTarget {
+    static final class SpillTarget {
 
         final File file;
         final MessageDigest digest;
@@ -3274,11 +3274,11 @@ public class DownloadService extends Worker {
     }
 
     @FunctionalInterface
-    private interface SpillOpener {
+    interface SpillOpener {
         SpillTarget open(byte[] buffered, int length) throws IOException;
     }
 
-    private static final class InlineTransferFailedException extends IOException {
+    static final class InlineTransferFailedException extends IOException {
 
         final byte[] buffered;
         final int length;
@@ -3292,7 +3292,7 @@ public class DownloadService extends Worker {
         }
     }
 
-    private static byte[] readInlineOrSpill(
+    static byte[] readInlineOrSpill(
         InputStream body,
         long contentLength,
         long maxBytes,
@@ -3303,6 +3303,7 @@ public class DownloadService extends Worker {
         byte[] buf = new byte[initialCap];
         int len = 0;
         byte[] readScratch = new byte[Math.min(MANIFEST_INLINE_MAX_BYTES, Math.max(16 * 1024, initialCap > 0 ? initialCap : 16 * 1024))];
+        boolean spilled = false;
         try {
             while (true) {
                 if (shouldStopTransfer(shouldStop)) {
@@ -3321,6 +3322,7 @@ public class DownloadService extends Worker {
                 }
                 if (len + n > MANIFEST_INLINE_MAX_BYTES) {
                     SpillTarget target = spillOpener.open(buf, len);
+                    spilled = true;
                     try (FileOutputStream fos = new FileOutputStream(target.file, false)) {
                         if (len > 0) {
                             fos.write(buf, 0, len);
@@ -3357,8 +3359,10 @@ public class DownloadService extends Worker {
                 len += n;
             }
         } catch (IOException e) {
+            if (spilled) throw e;
             throw new InlineTransferFailedException(buf, len, e);
         } catch (RuntimeException e) {
+            if (spilled) throw e;
             throw new InlineTransferFailedException(buf, len, e);
         }
     }
@@ -3588,48 +3592,62 @@ public class DownloadService extends Worker {
             byte[] current = hashThread != null ? free.poll() : new byte[blockSize];
             if (current == null) current = new byte[blockSize];
             int filled = 0;
-            while (true) {
-                if (shouldStopTransfer(shouldStop)) {
-                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                }
-                int n = body.read(current, filled, blockSize - filled);
-                if (shouldStopTransfer(shouldStop)) {
-                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                }
-                if (n == -1) {
-                    if (filled > 0) {
-                        fos.write(current, 0, filled);
+            boolean flushPartialOnExit = true;
+            try {
+                while (true) {
+                    if (shouldStopTransfer(shouldStop)) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
+                    int n = body.read(current, filled, blockSize - filled);
+                    if (shouldStopTransfer(shouldStop)) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
+                    if (n == -1) {
+                        if (filled > 0) {
+                            int count = filled;
+                            filled = 0;
+                            fos.write(current, 0, count);
+                            if (hashThread != null) {
+                                work.put(new Object[] { current, count });
+                            } else {
+                                digest.update(current, 0, count);
+                            }
+                        }
+                        flushPartialOnExit = false;
+                        break;
+                    }
+                    if (maxBytes > 0 && written + n > maxBytes) {
+                        flushPartialOnExit = false;
+                        throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
+                    }
+                    filled += n;
+                    written += n;
+                    if (onProgress != null) {
+                        onProgress.accept(written);
+                    }
+                    if (filled == blockSize) {
+                        int count = filled;
+                        filled = 0;
+                        fos.write(current, 0, count);
                         if (hashThread != null) {
-                            work.put(new Object[] { current, filled });
+                            Throwable err = hashError.get();
+                            if (err != null) {
+                                hashThread = null;
+                                digest.update(current, 0, count);
+                            } else {
+                                work.put(new Object[] { current, count });
+                                current = free.take();
+                            }
                         } else {
-                            digest.update(current, 0, filled);
+                            digest.update(current, 0, count);
                         }
                     }
-                    break;
                 }
-                filled += n;
-                written += n;
-                if (maxBytes > 0 && written > maxBytes) {
-                    throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
-                }
-                if (onProgress != null) {
-                    onProgress.accept(written);
-                }
-                if (filled == blockSize) {
-                    fos.write(current, 0, filled);
-                    if (hashThread != null) {
-                        Throwable err = hashError.get();
-                        if (err != null) {
-                            hashThread = null;
-                            digest.update(current, 0, filled);
-                        } else {
-                            work.put(new Object[] { current, filled });
-                            current = free.take();
-                        }
-                    } else {
-                        digest.update(current, 0, filled);
-                    }
-                    filled = 0;
+            } finally {
+                if (flushPartialOnExit && filled > 0) {
+                    try {
+                        fos.write(current, 0, filled);
+                    } catch (IOException ignored) {}
                 }
             }
             if (hashThread != null) {
