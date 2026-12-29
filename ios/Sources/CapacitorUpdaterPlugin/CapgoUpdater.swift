@@ -141,11 +141,27 @@ import UIKit
     private var statsStopped = false
     private static let statsFlushInterval: TimeInterval = 1.0
     private static let maxPendingStats = 200
+    // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
+    private static let statsBackoffMax: TimeInterval = 5 * 60
+    // Guarded by statsQueueLock.
+    private var statsFailedAttempts = 0
+    private var statsRetryAt: TimeInterval = 0
+    /// Monotonic clock for the retry backoff, so wall clock changes cannot stretch it. Replaced in unit tests only.
+    internal var statsBackoffClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    // Guarded by statsPersistLock. This instance's last successful write, or nil.
+    private var persistedStats: (ids: [UUID], file: PersistedStatsFile)?
     private let pendingStatsFileName = "capgo_pending_stats.json"
     /// When set, pending stats persist under this directory instead of `libraryDir` (unit tests only).
     internal var pendingStatsDirectoryOverride: URL?
 
+    private struct PersistedStatsFile: Equatable {
+        let inode: UInt64
+        let size: UInt64
+        let modified: Date
+    }
+
     private struct QueuedStatsEvent {
+        let id = UUID()
         let event: StatsEvent
         let onSent: (() -> Void)?
     }
@@ -1483,7 +1499,7 @@ import UIKit
         // save finishes before releasing statsPersistLock.
         statsPersistLock.lock()
         defer { statsPersistLock.unlock() }
-        persistStatsQueueLocked()
+        persistStatsQueueLocked(force: true)
     }
 
     private func calcTotalPercent(percent: Int, min: Int, max: Int) -> Int {
@@ -6307,7 +6323,18 @@ import UIKit
         pendingStatsRootDirectory().appendingPathComponent(pendingStatsFileName)
     }
 
-    private func writePendingStatsFile(events: [StatsEvent]) {
+    private func persistedStatsFile(at url: URL) -> PersistedStatsFile? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+              let size = (attributes[.size] as? NSNumber)?.uint64Value,
+              let modified = attributes[.modificationDate] as? Date else {
+            return nil
+        }
+        return PersistedStatsFile(inode: inode, size: size, modified: modified)
+    }
+
+    /// Returns the identity of the written file, or nil when the write failed or the file is not provably ours.
+    private func writePendingStatsFile(events: [StatsEvent]) -> PersistedStatsFile? {
         let fileURL = pendingStatsFileURL()
         let root = pendingStatsRootDirectory()
         do {
@@ -6316,14 +6343,17 @@ import UIKit
             let temp = root.appendingPathComponent("\(pendingStatsFileName).\(UUID().uuidString).tmp")
             defer { self.removeFileIfPresent(at: temp) }
             try data.write(to: temp)
+            let written = persistedStatsFile(at: temp)
             try replaceItemAtomically(at: fileURL, withItemAt: temp)
             var resourceURL = fileURL
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try resourceURL.setResourceValues(values)
+            return persistedStatsFile(at: fileURL) == written ? written : nil
         } catch {
             logger.error("Failed to persist stats queue")
             logger.debug("Error: \(error.localizedDescription)")
+            return nil
         }
     }
 
@@ -6341,16 +6371,19 @@ import UIKit
         }
     }
 
-    /// Caller must hold statsPersistLock, including for the final shutdown snapshot.
-    private func persistStatsQueueLocked() {
+    /// Caller must hold statsPersistLock, including for the final shutdown snapshot, which is never skipped.
+    private func persistStatsQueueLocked(force: Bool = false) {
         statsQueueLock.lock()
-        var events = statsInFlight.map(\.event) + statsQueue.map(\.event)
+        let queued = (statsInFlight + statsQueue).suffix(CapgoUpdater.maxPendingStats)
         statsQueueLock.unlock()
-        if events.count > CapgoUpdater.maxPendingStats {
-            events = Array(events.suffix(CapgoUpdater.maxPendingStats))
-        }
 
-        writePendingStatsFile(events: events)
+        // Skip the write only when the file is still our last one and holds exactly these events.
+        let ids = queued.map(\.id)
+        if !force, let persisted = persistedStats, persisted.ids == ids,
+           persistedStatsFile(at: pendingStatsFileURL()) == persisted.file {
+            return
+        }
+        persistedStats = writePendingStatsFile(events: queued.map(\.event)).map { (ids: ids, file: $0) }
     }
 
     private func ensureStatsTimerStarted() {
@@ -6377,6 +6410,21 @@ import UIKit
         }
     }
 
+    /// Lets the next periodic flush send right away: the server answered, or the app returned to the foreground.
+    func resetStatsBackoff() {
+        statsQueueLock.lock()
+        statsFailedAttempts = 0
+        statsQueueLock.unlock()
+    }
+
+    /// Delays the next stats retry. Caller must hold statsQueueLock.
+    private func backOffStatsLocked() {
+        let ceiling = min(CapgoUpdater.statsBackoffMax, CapgoUpdater.statsFlushInterval * pow(2, Double(min(statsFailedAttempts, 20))))
+        statsFailedAttempts += 1
+        // Jitter keeps devices that failed together from retrying together.
+        statsRetryAt = statsBackoffClock() + Double.random(in: (ceiling / 2)...ceiling)
+    }
+
     internal func flushStatsQueue() {
         if isStatsStopped() {
             return
@@ -6390,6 +6438,12 @@ import UIKit
         statsQueueLock.lock()
         guard !statsStopped, statsInFlight.isEmpty, !statsQueue.isEmpty else {
             statsQueueLock.unlock()
+            return
+        }
+        // The backoff only delays the network call: save events queued since the last write, as a send would.
+        if statsFailedAttempts > 0, statsBackoffClock() < statsRetryAt {
+            statsQueueLock.unlock()
+            persistStatsQueueAsync()
             return
         }
         let queuedEvents = statsQueue
@@ -6474,6 +6528,12 @@ import UIKit
         operationQueue.addOperation(operation)
     }
 
+    /// Unit tests only: returns after the current send, if any, and every queued save have finished.
+    internal func waitForStatsIdleForTesting() {
+        operationQueue.waitUntilAllOperationsAreFinished()
+        statsPersistQueue.sync {}
+    }
+
     private func abandonStoppedStatsFlush() -> Bool {
         isStatsStopped()
     }
@@ -6491,10 +6551,15 @@ import UIKit
 
     private func requeueStatsEvents(_ events: [QueuedStatsEvent]) {
         guard !events.isEmpty else { return }
+        // Retry-After replaces the backoff when the server sent one.
+        let hasRetryAfter = isRemoteBlocked()
         statsQueueLock.lock()
         guard !statsStopped else {
             statsQueueLock.unlock()
             return
+        }
+        if !hasRetryAfter {
+            backOffStatsLocked()
         }
         statsInFlight.removeAll()
         statsQueue.insert(contentsOf: events, at: 0)
@@ -6509,6 +6574,7 @@ import UIKit
     private func clearStatsInFlight() {
         statsQueueLock.lock()
         let stopped = statsStopped
+        statsFailedAttempts = 0
         statsInFlight.removeAll()
         statsQueueLock.unlock()
         if !stopped {

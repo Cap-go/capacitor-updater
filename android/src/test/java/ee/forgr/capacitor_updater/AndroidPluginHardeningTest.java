@@ -1408,6 +1408,7 @@ public class AndroidPluginHardeningTest {
             plugin.appMovedToForeground();
             assertTrue((Boolean) getField(plugin, "autoSplashscreenTimedOut"));
             assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            verify(updater, org.mockito.Mockito.times(3)).resetStatsBackoff();
         }
     }
 

@@ -1955,6 +1955,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         self.implementation.statsUrl = url
+        self.implementation.resetStatsBackoff()
         call.resolve()
     }
 
@@ -7024,6 +7025,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.appInBackground = false
         appHealthTracker?.markForeground(true)
         let current: BundleInfo = self.implementation.getCurrentBundle()
+        self.implementation.resetStatsBackoff()
         self.implementation.sendStats(action: "app_moved_to_foreground", versionName: current.getVersionName())
         self.delayUpdateUtils.checkCancelDelay(source: .foreground)
         self.delayUpdateUtils.unsetBackgroundTimestamp()
