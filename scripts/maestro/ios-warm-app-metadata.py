@@ -52,7 +52,7 @@ def read_metadata(root):
             count += sum(pool.map(warm_file, manifests))
             bundles.extend(info.parent for info in manifests)
 
-        warm_system_metadata(root, pool)
+        system_extensions = warm_system_metadata(root, pool)
         # LaunchServices registers code as well as manifests. Use only the
         # remaining budget for app and bundled extension headers and signatures.
         # Skip nonstandard executable names instead of parsing arbitrary paths.
@@ -60,7 +60,11 @@ def read_metadata(root):
         # Limit concurrent disk reads and join both workers before boot.
         registration = sum(pool.map(warm_registration, (p for p in bundles if p.suffix == ".app")))
         registration += sum(pool.map(warm_registration, (p for p in bundles if p.suffix == ".appex")))
-    print(f"[bootstrap] read {registration} stock app registration files before boot", flush=True)
+        print(f"[bootstrap] read {registration} stock app registration files before boot", flush=True)
+        # Reuse the discovered system bundles only after app registration,
+        # within the same warmup deadline and worker limit.
+        system_files = sum(pool.map(warm_registration, system_extensions))
+        print(f"[bootstrap] read {system_files} system extension registration files before boot", flush=True)
     return count
 
 
@@ -83,7 +87,12 @@ def warm_system_metadata(root, pool):
     # what remains of the same two-second budget for their manifests.
     library = root / "System/Library"
     directories = (library / "ExtensionKit/Extensions", library / "PlugIns")
-    extensions = sum(sum(pool.map(warm_file, directory.glob("*.appex/Info.plist"))) for directory in directories)
+    system_extensions = []
+    extensions = 0
+    for directory in directories:
+        manifests = list(directory.glob("*.appex/Info.plist"))
+        extensions += sum(pool.map(warm_file, manifests))
+        system_extensions.extend(info.parent for info in manifests)
     print(f"[bootstrap] read {extensions} system extension manifests before boot", flush=True)
 
     # Boot status samples only show a subset of migration plugins. Use
@@ -91,6 +100,7 @@ def warm_system_metadata(root, pool):
     manifests = (info for info in folder.glob("*.migrator/Info.plist") if info.parent.stem not in observed)
     remaining = sum(pool.map(warm_file, manifests))
     print(f"[bootstrap] read {remaining} additional migration manifests before boot", flush=True)
+    return system_extensions
 
 
 if __name__ == "__main__":

@@ -989,9 +989,11 @@ run_edge_case_once edge-direct-network-drop
         app = self.root / 'Applications/Maps.app'
         migrator = self.root / 'System/Library/DataClassMigrators/Other.migrator/Info.plist'
         widget = app / 'PlugIns/Widget.appex'
-        expected = [app / 'Info.plist', widget / 'Info.plist', migrator, app / 'Maps', app / '_CodeSignature/CodeResources',
-                    widget / 'Widget', widget / '_CodeSignature/CodeResources']
-        for path in [*expected, app / 'Other', app / 'Assets.car', app / 'PlugIns/Other.bundle/Other', widget / 'Assets.car']:
+        system = self.root / 'System/Library/ExtensionKit/Extensions/People.appex'
+        expected = [app / 'Info.plist', widget / 'Info.plist', system / 'Info.plist', migrator,
+                    app / 'Maps', app / '_CodeSignature/CodeResources', widget / 'Widget', widget / '_CodeSignature/CodeResources',
+                    system / 'People', system / '_CodeSignature/CodeResources']
+        for path in [*expected, system / 'Assets.car', system.parent / 'Missing.appex/Missing', app / 'Other', app / 'Assets.car', app / 'PlugIns/Other.bundle/Other', widget / 'Assets.car']:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
         with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
