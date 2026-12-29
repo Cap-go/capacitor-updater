@@ -988,14 +988,16 @@ run_edge_case_once edge-direct-network-drop
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
         app = self.root / 'Applications/Maps.app'
         migrator = self.root / 'System/Library/DataClassMigrators/Other.migrator/Info.plist'
-        expected = [app / 'Info.plist', migrator, app / 'Maps', app / '_CodeSignature/CodeResources']
-        for path in [*expected, app / 'Other', app / 'Assets.car', app / 'PlugIns/Widget.appex/Widget']:
+        widget = app / 'PlugIns/Widget.appex'
+        expected = [app / 'Info.plist', widget / 'Info.plist', migrator, app / 'Maps', app / '_CodeSignature/CodeResources',
+                    widget / 'Widget', widget / '_CodeSignature/CodeResources']
+        for path in [*expected, app / 'Other', app / 'Assets.car', app / 'PlugIns/Other.bundle/Other', widget / 'Assets.car']:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
         with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
-            self.assertEqual(read(self.root), 1)
+            self.assertEqual(read(self.root), 2)
             self.assertEqual([call.args[0] for call in opened.call_args_list], expected)
-            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 4)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * len(expected))
 
     def test_metadata_warms_migration_manifests_but_only_observed_binaries(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
@@ -1005,7 +1007,8 @@ run_edge_case_once edge-direct-network-drop
         app.touch()
         files = [app]
         for name in ('00LaunchServicesMigrator', 'CoreLocationMigrator', 'FaceTimeMigrator',
-                     'PreferencesMigrator', 'HAENDataMigrator', 'MCMDM', 'MessageAccountsMigrator', 'Other'):
+                     'PreferencesMigrator', 'HAENDataMigrator', 'MCMDM', 'MessageAccountsMigrator',
+                     'AddressBookLegacy', 'CloudTabsMigrator', 'TVMigrator', 'Other'):
             bundle = folder / f'{name}.migrator'
             bundle.mkdir(parents=True)
             for leaf in ('Info.plist', name, 'OtherResource'):
@@ -1016,7 +1019,7 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
             self.assertEqual(read(self.root), 1)
             self.assertEqual([call.args[0] for call in opened.call_args_list], files)
-            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 16)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 22)
 
     def test_system_extension_manifests_follow_app_and_migrator_reads(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']

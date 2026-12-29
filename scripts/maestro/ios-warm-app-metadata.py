@@ -38,15 +38,18 @@ def read_metadata(root):
     # LaunchServices also registers bundled extensions. Keep the main apps
     # first so an expensive PlugIns scan cannot displace their reads.
     apps = root / "Applications"
+    bundles = []
     for info in chain(apps.glob("*.app/Info.plist"), apps.glob("*.app/PlugIns/*.appex/Info.plist")):
         count += warm_file(info)
+        bundles.append(info.parent)
 
     # These plugins dominated first boot. Some runtimes omit standalone
     # binaries. Keep app metadata ahead of these optional reads.
     folder = root / "System/Library/DataClassMigrators"
     warmed = 0
     observed = ("00LaunchServicesMigrator", "CoreLocationMigrator", "FaceTimeMigrator",
-                "PreferencesMigrator", "HAENDataMigrator", "MCMDM", "MessageAccountsMigrator")
+                "PreferencesMigrator", "HAENDataMigrator", "MCMDM", "MessageAccountsMigrator",
+                "AddressBookLegacy", "CloudTabsMigrator", "TVMigrator")
     for name in observed:
         bundle = folder / f"{name}.migrator"
         if bundle.is_dir():
@@ -67,11 +70,11 @@ def read_metadata(root):
                     if info.parent.stem not in observed)
     print(f"[bootstrap] read {remaining} additional migration manifests before boot")
     # LaunchServices registers code as well as manifests. Use only the
-    # remaining warmup budget for stock app executable headers and signatures.
+    # remaining budget for app and bundled extension headers and signatures.
     # Skip nonstandard executable names instead of parsing arbitrary paths.
     registration = 0
-    for app in apps.glob("*.app"):
-        for path in (app / app.stem, app / "_CodeSignature/CodeResources"):
+    for bundle in bundles:
+        for path in (bundle / bundle.stem, bundle / "_CodeSignature/CodeResources"):
             if path.is_file():
                 registration += warm_file(path)
     print(f"[bootstrap] read {registration} stock app registration files before boot")
