@@ -32,14 +32,11 @@ public class SetChannel: NSObject {
 }
 extension SetChannel {
     func toDict() -> [String: Any] {
-        var dict: [String: Any] = [String: Any]()
-        let otherSelf: Mirror = Mirror(reflecting: self)
-        for child: Mirror.Child in otherSelf.children {
-            if let key: String = child.label {
-                dict[key] = child.value
-            }
-        }
-        return dict
+        return [
+            "status": status,
+            "error": error,
+            "message": message
+        ]
     }
 }
 struct GetChannelDec: Decodable {
@@ -58,14 +55,13 @@ public class GetChannel: NSObject {
 }
 extension GetChannel {
     func toDict() -> [String: Any] {
-        var dict: [String: Any] = [String: Any]()
-        let otherSelf: Mirror = Mirror(reflecting: self)
-        for child: Mirror.Child in otherSelf.children {
-            if let key: String = child.label {
-                dict[key] = child.value
-            }
-        }
-        return dict
+        return [
+            "channel": channel,
+            "status": status,
+            "error": error,
+            "message": message,
+            "allowSet": allowSet
+        ]
     }
 }
 // swiftlint:disable identifier_name
@@ -105,14 +101,10 @@ public class ListChannels: NSObject {
 }
 extension ListChannels {
     func toDict() -> [String: Any] {
-        var dict: [String: Any] = [String: Any]()
-        let otherSelf: Mirror = Mirror(reflecting: self)
-        for child: Mirror.Child in otherSelf.children {
-            if let key: String = child.label {
-                dict[key] = child.value
-            }
-        }
-        return dict
+        return [
+            "channels": channels,
+            "error": error
+        ]
     }
 }
 // swiftlint:disable identifier_name
@@ -243,14 +235,11 @@ public struct ManifestEntry: Codable {
 
 extension ManifestEntry {
     func toDict() -> [String: Any] {
-        var dict: [String: Any] = [String: Any]()
-        let mirror = Mirror(reflecting: self)
-        for child in mirror.children {
-            if let key = child.label {
-                dict[key] = child.value
-            }
-        }
-        return dict
+        return [
+            "file_name": file_name as Any,
+            "file_hash": file_hash as Any,
+            "download_url": download_url as Any
+        ]
     }
 }
 
@@ -294,16 +283,47 @@ public class AppVersion: NSObject {
 
 extension AppVersion {
     func toDict() -> [String: Any] {
-        var dict: [String: Any] = [String: Any]()
-        let otherSelf: Mirror = Mirror(reflecting: self)
-        for child: Mirror.Child in otherSelf.children {
-            if let key: String = child.label {
-                if key == "manifest", let manifestEntries = child.value as? [ManifestEntry] {
-                    dict[key] = manifestEntries.map { $0.toDict() }
-                } else {
-                    dict[key] = child.value
-                }
-            }
+        var dict: [String: Any] = [
+            "version": version,
+            "checksum": checksum,
+            "url": url,
+            "statusCode": statusCode
+        ]
+        if let message {
+            dict["message"] = message
+        }
+        if let error {
+            dict["error"] = error
+        }
+        if let kind {
+            dict["kind"] = kind
+        }
+        if let sessionKey {
+            dict["sessionKey"] = sessionKey
+        }
+        if let major {
+            dict["major"] = major
+        }
+        if let breaking {
+            dict["breaking"] = breaking
+        }
+        if let data {
+            dict["data"] = data
+        }
+        if let manifest {
+            dict["manifest"] = manifest.map { $0.toDict() }
+        }
+        if let missing {
+            dict["missing"] = missing
+        }
+        if let downloadSize {
+            dict["downloadSize"] = downloadSize
+        }
+        if let link {
+            dict["link"] = link
+        }
+        if let comment {
+            dict["comment"] = comment
         }
         return dict
     }
