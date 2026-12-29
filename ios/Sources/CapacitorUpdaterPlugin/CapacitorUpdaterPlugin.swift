@@ -125,7 +125,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     let splashscreenMaxRetries = 20
     var splashscreenInvocationToken = 0
     var webViewStatsReporter: WebViewStatsReporter?
-    private var nativeUpdatePromptCoordinator: NativeUpdatePromptCoordinator?
+    var nativeUpdatePromptCoordinator: NativeUpdatePromptCoordinator?
     var navigationCommitProxy: CapgoNavigationCommitProxy?
     weak var observedWebView: WKWebView?
     var kvoIsLoadingObservation: NSKeyValueObservation?

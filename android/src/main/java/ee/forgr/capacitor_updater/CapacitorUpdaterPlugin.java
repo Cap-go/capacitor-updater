@@ -294,7 +294,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                 @Override
                 public String getNativeBuildVersion() {
-                    return versionName;
+                    return versionCode;
                 }
 
                 @Override
@@ -2015,6 +2015,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     result.put("installStatus", appUpdateInfo.installStatus());
 
                     call.resolve(result);
+                    if (
+                        appUpdateInfo.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
+                        CapacitorUpdaterPlugin.this.nativeUpdatePrompt != null
+                    ) {
+                        CapacitorUpdaterPlugin.this.nativeUpdatePrompt.maybeShowForStoreUpdateAvailable();
+                    }
                 })
                 .addOnFailureListener((e) -> {
                     logger.error("Failed to get app update info: " + e.getMessage());
