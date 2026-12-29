@@ -76,32 +76,18 @@ pub fn send(
         }
     }
     let agent = builder.build();
-    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut call = agent.request(request.method, request.url);
         for (name, value) in request.headers {
             call = call.set(name, value);
         }
-        let outcome = match request.body {
+        let result = match request.body {
             Some(body) => call.send_bytes(body),
             None => call.call(),
         };
-        outcome.map_err(Box::new)
-    })) {
-        Ok(result) => result,
-        Err(payload) => {
-            let message = payload
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "ureq panicked".to_string());
-            return failed("network", message);
-        }
-    };
-    let response = match result {
-        Ok(response) => response,
-        Err(error) => match *error {
-            ureq::Error::Status(_, response) => response,
-            ureq::Error::Transport(transport) => {
+        let response = match result {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(ureq::Error::Transport(transport)) => {
                 let message = transport.to_string();
                 let lower = message.to_ascii_lowercase();
                 let kind = match transport.kind() {
@@ -109,34 +95,38 @@ pub fn send(
                     _ if lower.contains("timed out") || lower.contains("timeout") => "timeout",
                     _ => "network",
                 };
-                return failed(kind, message);
+                return Err(failed(kind, message));
             }
-        },
-    };
-    let mut headers = Vec::new();
-    let mut names = response.headers_names();
-    names.dedup();
-    for name in names {
-        for value in response.all(&name) {
-            if !headers
-                .iter()
-                .any(|(seen, other): &(String, String)| *seen == name && other == value)
-            {
-                headers.push((name.clone(), value.to_string()));
+        };
+        let mut headers = Vec::new();
+        let mut names = response.headers_names();
+        names.dedup();
+        for name in names {
+            for value in response.all(&name) {
+                if !headers
+                    .iter()
+                    .any(|(seen, other): &(String, String)| *seen == name && other == value)
+                {
+                    headers.push((name.clone(), value.to_string()));
+                }
             }
         }
-    }
-    let gzip = response
-        .header("Content-Encoding")
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("gzip") || value.trim().eq_ignore_ascii_case("x-gzip"));
-    if !sink(HttpTransportEvent::Head {
-        status: response.status(),
-        headers,
-    }) {
+        let gzip = response.header("Content-Encoding").is_some_and(|value| {
+            value.trim().eq_ignore_ascii_case("gzip") || value.trim().eq_ignore_ascii_case("x-gzip")
+        });
+        let status = response.status();
+        Ok((status, headers, gzip, response.into_reader()))
+    }));
+    let (status, headers, gzip, reader_raw) = match parsed {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(outcome)) => return outcome,
+        Err(_) => return failed("network", "Invalid HTTP response header"),
+    };
+    if !sink(HttpTransportEvent::Head { status, headers }) {
         return failed("cancelled", "Request cancelled");
     }
     // An empty gzip-labelled body (e.g. 204) is just empty, as the platform stacks see it.
-    let mut raw = std::io::BufReader::new(response.into_reader());
+    let mut raw = std::io::BufReader::new(reader_raw);
     let empty = match std::io::BufRead::fill_buf(&mut raw) {
         Ok(bytes) => bytes.is_empty(),
         Err(error) => return failed(io_kind(&error), error.to_string()),

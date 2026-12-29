@@ -1,0 +1,1 @@
+HTTPS://api.capgo.app:8443/bundle.zip

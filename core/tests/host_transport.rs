@@ -16,9 +16,8 @@ use std::time::Duration;
 
 use capgo_updater_core::crypto::checksum::sha256_hex;
 use capgo_updater_core::host::{HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, MemoryHost};
-use capgo_updater_core::net::{Http, NetErrorKind};
 use serde_json::json;
-use support::{FakeServer, TestEngine};
+use support::{FakeServer, TestEngine, TestHttp};
 
 fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut buffer = std::io::Cursor::new(Vec::new());
@@ -247,13 +246,10 @@ fn https_only_blocks_host_redirect_downgrade_even_when_allow_redirect_is_true() 
             "h3",
         )
     });
-    let http = Http::new(host, "CapacitorUpdater/test".into(), Duration::from_secs(5));
-    http.set_https_only(true);
-    http.set_allow_https_to_http_redirect(true);
-    http.set_system_http(true);
+    let http = TestHttp::strict(host, "CapacitorUpdater/test", Duration::from_secs(5), true);
 
     let err = http.get("https://secure.example/start").unwrap_err();
-    assert_eq!(err.kind, NetErrorKind::InsecureRedirect);
+    assert_eq!(err.code, "insecure_redirect");
     assert_eq!(
         err.message,
         "httpsOnly is enabled and http://insecure.example/bundle.zip is not https"

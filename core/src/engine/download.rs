@@ -732,6 +732,7 @@ impl Engine {
         resumable: bool,
         start_reset_epoch: u64,
     ) -> CoreResult<BundleInfo> {
+        let _step = self.begin_native_step(super::crash_guard::STEP_DOWNLOAD, &request.version, record.id());
         match &request.manifest {
             Some(manifest) => {
                 self.download_manifest_inner(request, manifest, record, cancel, resumable, start_reset_epoch)

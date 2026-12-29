@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use capgo_updater_core::host::Host;
 use serde_json::{json, Value};
-use support::{FakeServer, TestEngine};
+use support::{AbiEngine, FakeServer, TestEngine};
 
 fn sha256(bytes: &[u8]) -> String {
     capgo_updater_core::crypto::checksum::sha256_hex(bytes)
@@ -40,6 +40,8 @@ struct Backend {
     latest: Arc<Mutex<Value>>,
     bundle: Arc<Mutex<Vec<u8>>>,
     channel_reply: Arc<Mutex<(u16, Value)>>,
+    /// While set, `/b.zip` requests wait.
+    hold: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Backend {
@@ -49,12 +51,16 @@ impl Backend {
         ));
         let bundle = Arc::new(Mutex::new(Vec::new()));
         let channel_reply = Arc::new(Mutex::new((200, json!({ "status": "ok" }))));
-        let (l, b, c) = (latest.clone(), bundle.clone(), channel_reply.clone());
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (l, b, c, h) = (latest.clone(), bundle.clone(), channel_reply.clone(), hold.clone());
         let server = FakeServer::start(move |request| {
             let path = request.url.split('?').next().unwrap_or_default().to_string();
             match path.as_str() {
                 "/updates" => FakeServer::json(200, l.lock().unwrap().clone()),
                 "/b.zip" => {
+                    while h.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     let body = b.lock().unwrap().clone();
                     // Resumed transfers (`Range: bytes=N-`) get the rest of the bundle.
                     let start = request
@@ -85,7 +91,12 @@ impl Backend {
             latest,
             bundle,
             channel_reply,
+            hold,
         }
+    }
+
+    fn hold_downloads(&self, hold: bool) {
+        self.hold.store(hold, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn offer(&self, version: &str, bundle: Vec<u8>) {
@@ -500,9 +511,9 @@ impl Plugin {
     }
 
     /// A new process: same preferences and files, new engine and plugin load.
-    fn relaunch(&self) -> Arc<capgo_updater_core::engine::Engine> {
+    fn relaunch(&self) -> Arc<AbiEngine> {
         let root = self.t.root();
-        let engine = capgo_updater_core::engine::Engine::new(
+        let engine = AbiEngine::new(
             self.t.host.clone(),
             &json!({
                 "platform": "ios",
@@ -931,20 +942,20 @@ fn update_requests(p: &Plugin, path: &str) -> usize {
 fn periodic_check_reports_errors_and_downloads_only_new_versions() {
     let p = Plugin::load(json!({}));
     *p.backend.latest.lock().unwrap() = json!({ "error": "server_down", "message": "try later", "version": "9.9.9", "url": format!("{}/b.zip", p.backend.server.url) });
-    p.t.engine.plugin_periodic_tick_for_tests();
+    p.t.call("test.pluginPeriodicTick", json!({}));
     let results = p.events("updateCheckResult");
     assert_eq!(results.len(), 1, "{results:?}");
     assert_eq!(results[0]["error"], "server_down");
     *p.backend.latest.lock().unwrap() =
         json!({ "error": "disabled_auto_update", "kind": "blocked", "message": "blocked" });
-    p.t.engine.plugin_periodic_tick_for_tests();
+    p.t.call("test.pluginPeriodicTick", json!({}));
     assert_eq!(p.events("updateCheckResult")[1]["kind"], "blocked");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(update_requests(&p, "/b.zip"), 0, "error responses never download");
 
     p.use_bundle("abcdefghij", "2.0.0");
     p.backend.offer("2.0.0", web_bundle("v2"));
-    p.t.engine.plugin_periodic_tick_for_tests();
+    p.t.call("test.pluginPeriodicTick", json!({}));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
         update_requests(&p, "/b.zip"),
@@ -953,7 +964,7 @@ fn periodic_check_reports_errors_and_downloads_only_new_versions() {
     );
 
     p.backend.offer("3.0.0", web_bundle("v3"));
-    p.t.engine.plugin_periodic_tick_for_tests();
+    p.t.call("test.pluginPeriodicTick", json!({}));
     wait_until("new version downloaded", || {
         p.events("updateAvailable")
             .iter()
@@ -1009,7 +1020,7 @@ fn background_delay_blocks_one_install() {
     assert!(p.events("set").is_empty(), "delayed");
     // Foreground clears the elapsed background condition, next background installs.
     std::thread::sleep(Duration::from_millis(5));
-    p.t.engine.plugin_foreground_for_tests();
+    p.t.call("test.pluginForeground", json!({}));
     assert!(p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").is_none());
     p.background();
     assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["id"], id);
@@ -1027,7 +1038,7 @@ fn malformed_stored_delay_conditions_are_ignored() {
         let id = "abcdefghij";
         p.t.install_bundle(id, "2.0.0", "pending");
         p.resolve("next", json!({ "id": id }));
-        p.t.engine.plugin_foreground_for_tests();
+        p.t.call("test.pluginForeground", json!({}));
         p.background();
         assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["id"], id, "{stored}");
     }
@@ -1040,7 +1051,7 @@ fn kill_and_date_delays() {
         "setMultiDelay",
         json!({ "delayConditions": [{ "kind": "kill" }, { "kind": "date", "value": "2000-01-01T00:00:00Z" }, { "kind": "date", "value": "2999-01-01T00:00:00Z" }, { "kind": "nativeVersion", "value": "0.9.0" }] }),
     );
-    p.t.engine.plugin_terminate_for_tests();
+    p.t.call("appTerminate", json!({}));
     let stored = p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").unwrap();
     assert!(!stored.contains("kill"));
     assert!(!stored.contains("2000-01-01"));
@@ -1060,7 +1071,7 @@ fn native_version_delay_orders_prerelease_numbers_numerically() {
         "setMultiDelay",
         json!({ "delayConditions": [{ "kind": "nativeVersion", "value": "1.0.0-beta.2" }, { "kind": "nativeVersion", "value": "1.0.0-beta.11" }] }),
     );
-    p.t.engine.plugin_foreground_for_tests();
+    p.t.call("test.pluginForeground", json!({}));
     let stored = p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").unwrap();
     assert!(!stored.contains("beta.2\""), "beta.10 reached beta.2: {stored}");
     assert!(stored.contains("beta.11"), "beta.10 has not reached beta.11: {stored}");
@@ -1082,7 +1093,7 @@ fn or_condition_mode_persists_handles_invalid_and_clears_on_cancel() {
     );
     assert_eq!(p.t.kv("DELAY_CONDITION_MODE_PREFERENCES_CAPGO").as_deref(), Some("or"));
     // An invalid background entry in OR mode must drop itself without canceling valid sibling delays.
-    p.t.engine.plugin_foreground_for_tests();
+    p.t.call("test.pluginForeground", json!({}));
     let remaining = p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").unwrap();
     assert!(!remaining.contains("invalid-number"), "{remaining}");
     assert!(remaining.contains("kill"), "{remaining}");
@@ -1117,15 +1128,15 @@ fn background_delay_preserved_when_background_timestamp_missing_or_zero() {
     );
     // Missing timestamp on cold launch preserves background delay.
     p.t.host.kv_set("BACKGROUND_TIMESTAMP_KEY_CAPGO", None);
-    p.t.engine.plugin_foreground_for_tests();
+    p.t.call("test.pluginForeground", json!({}));
     assert!(p
         .t
         .kv("DELAY_CONDITION_PREFERENCES_CAPGO")
         .is_some_and(|raw| raw.contains("background")));
 
     // After app termination sets timestamp to 0, foreground must still preserve the delay.
-    p.t.engine.plugin_terminate_for_tests();
-    p.t.engine.plugin_foreground_for_tests();
+    p.t.call("appTerminate", json!({}));
+    p.t.call("test.pluginForeground", json!({}));
     assert!(p
         .t
         .kv("DELAY_CONDITION_PREFERENCES_CAPGO")
@@ -1162,7 +1173,7 @@ fn direct_update_with_delay_condition_queues_and_installs_after_delay_clears() {
     assert_eq!(p.resolve("getNextBundle", json!({}))["version"], "2.0.0");
 
     // Killing clears the kill delay, then backgrounding installs the queued bundle.
-    p.t.engine.plugin_terminate_for_tests();
+    p.t.call("appTerminate", json!({}));
     assert!(p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").is_none());
     p.background();
     assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["version"], "2.0.0");
@@ -1281,7 +1292,7 @@ fn explicit_next_during_reload_is_preserved_on_success_and_failure() {
 
     struct ReloadNextHost {
         inner: MemoryHost,
-        engine: Mutex<Option<Weak<capgo_updater_core::engine::Engine>>>,
+        engine: Mutex<Option<Weak<AbiEngine>>>,
         apply_ok: AtomicBool,
         fire_next: AtomicBool,
     }
@@ -1330,7 +1341,7 @@ fn explicit_next_during_reload_is_preserved_on_success_and_failure() {
             apply_ok: AtomicBool::new(ok),
             fire_next: AtomicBool::new(false),
         });
-        let engine = capgo_updater_core::engine::Engine::new(
+        let engine = AbiEngine::new(
             host.clone(),
             &json!({
                 "platform": "ios",
@@ -1429,7 +1440,7 @@ fn explicit_next_during_reload_is_preserved_on_success_and_failure() {
             apply_ok: AtomicBool::new(ok),
             fire_next: AtomicBool::new(false),
         });
-        let engine = capgo_updater_core::engine::Engine::new(
+        let engine = AbiEngine::new(
             host.clone(),
             &json!({
                 "platform": "ios",
@@ -1534,7 +1545,7 @@ fn direct_update_to_builtin_honors_delay_conditions() {
     assert_eq!(p.resolve("getNextBundle", json!({}))["id"], "builtin");
 
     // Killing clears the kill delay, then backgrounding switches to builtin.
-    p.t.engine.plugin_terminate_for_tests();
+    p.t.call("appTerminate", json!({}));
     assert!(p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").is_none());
     p.background();
     assert_eq!(p.wait_for_event("set", 1)[0]["bundle"]["id"], "builtin");
@@ -2116,12 +2127,12 @@ fn default_channel_is_cleared_on_native_update_when_not_persisted() {
         json!({ "autoUpdate": false, "persistDefaultChannelOnReinstall": false, "defaultChannel": "prod" });
     let p = Plugin::load(backend_config.clone());
     p.resolve("setChannel", json!({ "channel": "beta" }));
-    assert_eq!(p.t.engine.config().default_channel, "beta");
+    assert_eq!(p.t.call("config", json!({}))["defaultChannel"], "beta");
     // Same storage, new native build.
     let native = json!({ "versionName": "1.1.0", "versionCode": "11", "noBackupDir": p.t.root().join("nobackup").to_string_lossy() });
     p.t.call("pluginLoad", json!({ "config": backend_config, "native": native }));
     assert!(p.t.kv("CapacitorUpdater.defaultChannel").is_none());
-    assert_eq!(p.t.engine.config().default_channel, "prod");
+    assert_eq!(p.t.call("config", json!({}))["defaultChannel"], "prod");
 }
 
 // ---- previews -----------------------------------------------------------------------------------
@@ -2488,7 +2499,7 @@ fn unexpired_background_delay_and_kill_delay() {
     );
     p.background();
     std::thread::sleep(Duration::from_millis(100));
-    p.t.engine.plugin_foreground_for_tests();
+    p.t.call("test.pluginForeground", json!({}));
     assert!(
         p.t.kv("DELAY_CONDITION_PREFERENCES_CAPGO").unwrap().contains("600000"),
         "kept"
@@ -2583,7 +2594,7 @@ fn background_resets_the_rollback_deadline() {
     std::thread::sleep(Duration::from_millis(300));
     p.background();
     std::thread::sleep(Duration::from_millis(200));
-    p.t.engine.plugin_foreground_for_tests();
+    p.t.call("test.pluginForeground", json!({}));
     let resumed_at = Instant::now();
     // The first deadline (set + 1 s) passes without a rollback.
     std::thread::sleep(Duration::from_millis(1100).saturating_sub(set_at.elapsed()));
@@ -2801,6 +2812,268 @@ fn apply_bundle_carries_the_ready_generation_script() {
     assert!(script.contains("next.loadGeneration=window.__CAPGO_READY_GEN"));
 }
 
+// ---- crash-loop breaker -----------------------------------------------------------------------
+
+const CRASH_GUARD: &str = "CapacitorUpdater.crashGuard";
+
+fn crash_guard(t: &TestEngine) -> Value {
+    t.kv(CRASH_GUARD)
+        .map(|text| serde_json::from_str(&text).expect("crash guard JSON"))
+        .unwrap_or(Value::Null)
+}
+
+/// What a process that died during `step` of `version` left in the storage: a running step of
+/// another process (`attempts` deaths counted before).
+fn died_in_step(t: &TestEngine, version: &str, step: &str, id: &str, attempts: u64, background: bool) {
+    let guard = json!({ version: {
+        "step": step, "id": id, "attempts": attempts, "active": 1, "process": "dead-process",
+        "pid": 4242, "background": background, "failed": false,
+    } });
+    t.host.kv_set(CRASH_GUARD, Some(&guard.to_string()));
+}
+
+fn zip_requests(p: &Plugin) -> usize {
+    p.backend
+        .server
+        .requests()
+        .iter()
+        .filter(|request| request.url.starts_with("/b.zip"))
+        .count()
+}
+
+/// A download (transfer, verification, extraction) is recorded while it runs, with the app's
+/// foreground state, and forgotten when it ends.
+#[test]
+fn a_download_leaves_a_crash_marker_until_it_ends() {
+    let p = Plugin::load(json!({}));
+    p.backend.hold_downloads(true);
+    p.backend.offer("2.0.0", web_bundle("v2"));
+    p.foreground();
+    wait_until("the download marker", || !crash_guard(&p.t).is_null());
+    let record = crash_guard(&p.t)["2.0.0"].clone();
+    let bundles = p.t.call("bundleList", json!({ "raw": true }));
+    let id = bundles
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|bundle| bundle["version"] == "2.0.0")
+        .map(|bundle| bundle["id"].clone())
+        .expect("the downloading record");
+    assert_eq!(p.t.call("bundleGet", json!({ "id": id }))["status"], "downloading");
+    assert_eq!(record["step"], "download", "{record}");
+    assert_eq!(record["id"], id);
+    assert_eq!(record["active"], 1);
+    assert_eq!(record["attempts"], 0);
+    assert_eq!(record["failed"], false);
+    assert_eq!(record["background"], false);
+    assert!(record["pid"].as_u64().unwrap() > 0);
+    assert!(!record["process"].as_str().unwrap().is_empty());
+    p.background();
+    wait_until("the background flag", || {
+        crash_guard(&p.t)["2.0.0"]["background"] == true
+    });
+    p.t.call("appForeground", json!({}));
+    wait_until("the foreground flag", || {
+        crash_guard(&p.t)["2.0.0"]["background"] == false
+    });
+    p.backend.hold_downloads(false);
+    wait_until("the end of the download", || crash_guard(&p.t).is_null());
+    wait_until("the downloaded bundle", || {
+        !p.resolve("getNextBundle", json!({})).is_null()
+    });
+}
+
+/// Applying a bundle (`set`) is recorded until the reload returns.
+#[test]
+fn applying_a_bundle_leaves_a_crash_marker_until_the_reload_returns() {
+    let p = Plugin::load(json!({ "autoUpdate": false }));
+    p.t.install_bundle("bundlebbbb", "2.0.0", "pending");
+    let seen: Arc<Mutex<Option<String>>> = Arc::default();
+    let (host, record) = (Arc::downgrade(&p.t.host), seen.clone());
+    *p.t.host.on_log.lock().unwrap() = Some(Arc::new(move |message: &str| {
+        if message.starts_with("Reloading: ") && message.ends_with("bundlebbbb") {
+            if let Some(host) = host.upgrade() {
+                *record.lock().unwrap() = host.store.lock().unwrap().get(CRASH_GUARD).cloned();
+            }
+        }
+    }));
+    p.resolve("set", json!({ "id": "bundlebbbb" }));
+    let during: Value = serde_json::from_str(&seen.lock().unwrap().clone().expect("marker during the reload")).unwrap();
+    assert_eq!(during["2.0.0"]["step"], "set", "{during}");
+    assert_eq!(during["2.0.0"]["id"], "bundlebbbb");
+    assert_eq!(during["2.0.0"]["active"], 1);
+    assert!(crash_guard(&p.t).is_null(), "{}", crash_guard(&p.t));
+    assert_eq!(p.current()["id"], "bundlebbbb");
+}
+
+/// One death is counted, the next launch downloads the version again, and the clean end
+/// forgets it.
+#[test]
+fn one_death_during_a_download_is_counted_and_the_download_retried() {
+    let t = Plugin::engine();
+    died_in_step(&t, "2.0.0", "download", "", 0, false);
+    let p = Plugin::launch(t, Backend::start(), json!({}), json!({}));
+    p.resolve("notifyAppReady", json!({}));
+    let record = crash_guard(&p.t)["2.0.0"].clone();
+    assert_eq!(record["attempts"], 1, "{record}");
+    assert_eq!(record["active"], 0);
+    assert_eq!(record["failed"], false);
+    assert_eq!(record["process"], "");
+    assert!(stat_events(&p, "download_fail").is_empty());
+    p.backend.offer("2.0.0", web_bundle("v2"));
+    p.foreground();
+    wait_until("the downloaded bundle", || {
+        !p.resolve("getNextBundle", json!({})).is_null()
+    });
+    wait_until("the end of the download", || crash_guard(&p.t).is_null());
+}
+
+/// Two deaths in a row during the download of the same version: its record is ERROR, a
+/// `download_fail` statistic says "native crash", and the update cycle skips the version until
+/// the server offers another one.
+#[test]
+fn two_deaths_in_a_row_during_a_download_skip_the_version() {
+    let t = Plugin::engine();
+    t.call(
+        "bundleSave",
+        json!({ "id": "deadbundl1", "bundle": { "id": "deadbundl1", "version": "2.0.0", "downloaded": "2024-01-01T00:00:00.000Z", "checksum": "", "status": "downloading" } }),
+    );
+    died_in_step(&t, "2.0.0", "download", "deadbundl1", 1, false);
+    let p = Plugin::launch(t, Backend::start(), json!({}), json!({}));
+    p.resolve("notifyAppReady", json!({}));
+    let record = crash_guard(&p.t)["2.0.0"].clone();
+    assert_eq!(record["attempts"], 2, "{record}");
+    assert_eq!(record["failed"], true);
+    assert_eq!(record["active"], 0);
+    assert_eq!(p.t.call("bundleGet", json!({ "id": "deadbundl1" }))["status"], "error");
+    let fails = stat_events(&p, "download_fail");
+    assert_eq!(fails.len(), 1, "{fails:?}");
+    assert_eq!(fails[0]["version_name"], "2.0.0");
+    assert_eq!(
+        fails[0]["metadata"]["message"],
+        "native crash during download (2 in a row)"
+    );
+    assert_eq!(fails[0]["metadata"]["step"], "download");
+    assert_eq!(fails[0]["metadata"]["attempts"], "2");
+
+    p.backend.offer("2.0.0", web_bundle("v2"));
+    p.foreground();
+    // appReady may come from another thread (it waits for the armed notifyAppReady).
+    wait_until("the skipped cycle", || {
+        p.events("appReady")
+            .iter()
+            .any(|ready| ready["status"] == "Latest version crashed the app natively. Aborting update.")
+    });
+    assert_eq!(p.events("downloadFailed").last().unwrap()["version"], "2.0.0");
+    assert_eq!(zip_requests(&p), 0, "the failed version is not downloaded again");
+    assert_eq!(p.current()["id"], "builtin");
+    assert_eq!(stat_events(&p, "download_fail").len(), 1, "reported once");
+
+    // Another version: downloaded normally, and the failed record is forgotten.
+    p.backend.offer("3.0.0", web_bundle("v3"));
+    p.background();
+    p.foreground();
+    wait_until("the downloaded bundle", || {
+        p.resolve("getNextBundle", json!({}))["version"] == "3.0.0"
+    });
+    wait_until("the forgotten record", || crash_guard(&p.t).is_null());
+}
+
+/// Two deaths in a row while applying a bundle: the app goes back to the bundle it ran before
+/// (no reload: the host applies the path the load returns), the bundle is ERROR, and a
+/// `set_fail` statistic says "native crash".
+#[test]
+fn two_deaths_in_a_row_applying_a_bundle_go_back_to_the_previous_one() {
+    let t = Plugin::engine();
+    t.install_bundle("bundleaaaa", "1.1.0", "success");
+    t.call("bundleSet", json!({ "id": "bundleaaaa" }));
+    t.call("bundleSetSuccess", json!({ "id": "bundleaaaa" }));
+    t.install_bundle("bundlebbbb", "2.0.0", "pending");
+    t.call("bundleSet", json!({ "id": "bundlebbbb" }));
+    t.call("bundleSetNext", json!({ "id": "bundlebbbb" }));
+    died_in_step(&t, "2.0.0", "set", "bundlebbbb", 1, false);
+    let p = Plugin::launch(t, Backend::start(), json!({ "autoUpdate": false }), json!({}));
+    assert_eq!(p.current()["id"], "bundleaaaa");
+    assert_eq!(p.t.call("bundleGet", json!({ "id": "bundlebbbb" }))["status"], "error");
+    assert!(p.resolve("getNextBundle", json!({})).is_null());
+    assert_eq!(crash_guard(&p.t)["2.0.0"]["failed"], true);
+    let fails = stat_events(&p, "set_fail");
+    assert_eq!(fails.len(), 1, "{fails:?}");
+    assert_eq!(fails[0]["version_name"], "2.0.0");
+    assert_eq!(fails[0]["metadata"]["message"], "native crash during set (2 in a row)");
+}
+
+/// Without a fallback bundle the app goes back to the builtin one.
+#[test]
+fn two_deaths_applying_the_only_bundle_go_back_to_builtin() {
+    let t = Plugin::engine();
+    t.install_bundle("bundlebbbb", "2.0.0", "pending");
+    t.call("bundleSet", json!({ "id": "bundlebbbb" }));
+    died_in_step(&t, "2.0.0", "set", "bundlebbbb", 1, false);
+    let p = Plugin::launch(t, Backend::start(), json!({ "autoUpdate": false }), json!({}));
+    assert_eq!(p.current()["id"], "builtin");
+    assert_eq!(p.t.call("bundleGet", json!({ "id": "bundlebbbb" }))["status"], "error");
+}
+
+/// Android reports how the previous processes ended: only crashes (crash, native crash, ANR)
+/// count, whatever the foreground state.
+#[test]
+fn only_exits_the_platform_reports_as_crashes_are_counted() {
+    for (reason, counted) in [(10, false), (3, false), (2, false), (4, true), (5, true), (6, true)] {
+        let t = Plugin::engine();
+        died_in_step(&t, "2.0.0", "download", "", 1, true);
+        let exits = json!([
+            { "pid": 4243, "reason": 5, "timestamp": 2 },
+            { "pid": 4242, "reason": reason, "timestamp": 1 },
+        ]);
+        let p = Plugin::launch(
+            t,
+            Backend::start(),
+            json!({ "autoUpdate": false }),
+            json!({ "previousExits": exits }),
+        );
+        let record = crash_guard(&p.t)["2.0.0"].clone();
+        assert_eq!(
+            record["attempts"],
+            if counted { 2 } else { 1 },
+            "reason {reason}: {record}"
+        );
+        assert_eq!(record["failed"], counted, "reason {reason}");
+        assert_eq!(record["active"], 0, "reason {reason}");
+    }
+}
+
+/// Without a report, a step that ran in the background is not counted (the OS stops
+/// background apps; a user closing the app sends it to the background first).
+#[test]
+fn a_death_in_the_background_without_a_crash_report_is_not_counted() {
+    let t = Plugin::engine();
+    died_in_step(&t, "2.0.0", "download", "", 1, true);
+    let p = Plugin::launch(t, Backend::start(), json!({ "autoUpdate": false }), json!({}));
+    let record = crash_guard(&p.t)["2.0.0"].clone();
+    assert_eq!(record["attempts"], 1, "{record}");
+    assert_eq!(record["failed"], false);
+    assert_eq!(record["active"], 0);
+}
+
+/// A step still running in this process (another engine of the same process) is not a death.
+#[test]
+fn a_step_of_a_live_engine_is_not_a_death() {
+    let p = Plugin::load(json!({}));
+    p.backend.hold_downloads(true);
+    p.backend.offer("2.0.0", web_bundle("v2"));
+    p.foreground();
+    wait_until("the download marker", || !crash_guard(&p.t).is_null());
+    // Another engine of this process loads the plugin on the same storage.
+    let engine = p.relaunch();
+    let record = crash_guard(&p.t)["2.0.0"].clone();
+    assert_eq!(record["active"], 1, "{record}");
+    assert_eq!(record["attempts"], 0);
+    drop(engine);
+    p.backend.hold_downloads(false);
+    wait_until("the end of the download", || crash_guard(&p.t).is_null());
+}
+
 #[test]
 fn background_cold_launch_defers_rollback_and_session_foreground_until_real_foreground() {
     let t = Plugin::engine();
@@ -2818,7 +3091,7 @@ fn background_cold_launch_defers_rollback_and_session_foreground_until_real_fore
     );
 
     // A second launch after a background-only launch must not report unclean_foreground_exit.
-    let second = capgo_updater_core::engine::Engine::new(
+    let second = AbiEngine::new(
         p.t.host.clone(),
         &json!({
             "platform": "ios",
@@ -2965,7 +3238,7 @@ fn foreground_return_aborts_pending_background_install() {
         end_tx: Mutex::new(Some(end_tx)),
         apply_calls: AtomicUsize::new(0),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "ios",
@@ -3083,7 +3356,7 @@ fn detach_unblocks_waiting_in_process_download_and_skips_install() {
     let storage_dir = tempfile::tempdir().unwrap();
     let root = storage_dir.path();
     let make_engine = || {
-        capgo_updater_core::engine::Engine::new(
+        AbiEngine::new(
             shared_host.clone(),
             &json!({
                 "platform": "android",
@@ -3247,7 +3520,7 @@ fn background_before_queued_foreground_task_keeps_background_state_and_installs_
         release_rx: Mutex::new(Some(release_rx)),
         second_end_tx: Mutex::new(Some(second_end_tx)),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "ios",
@@ -3432,7 +3705,7 @@ fn failed_direct_update_reload_does_not_overwrite_concurrent_set_bundle() {
         direct_apply_tx: Mutex::new(Some(direct_apply_tx)),
         chosen_apply_tx: Mutex::new(Some(chosen_apply_tx)),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "android",
@@ -3607,7 +3880,7 @@ fn watchdog_fallback_reset_superseded_by_set_does_not_fall_through_to_builtin() 
         fallback_apply_tx: Mutex::new(Some(fallback_apply_tx)),
         newer_apply_tx: Mutex::new(Some(newer_apply_tx)),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "android",
@@ -3794,7 +4067,7 @@ fn stale_check_app_ready_timer_skips_rollback_while_new_set_is_in_apply_bundle()
         in_apply_tx: Mutex::new(Some(in_apply_tx)),
         release_apply_rx: Mutex::new(Some(release_apply_rx)),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "ios",
@@ -3946,7 +4219,7 @@ fn restored_unconfirmed_bundle_rearms_check_app_ready_and_rolls_back() {
     let host = Arc::new(FailNextApplyHost {
         inner: MemoryHost::default(),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "ios",
@@ -4384,7 +4657,7 @@ fn native_update_prompt_hook_fires_for_auto_and_manual_breaking_responses() {
         "version": "4.1.0",
     });
     *p.backend.latest.lock().unwrap() = patch_block.clone();
-    p.t.engine.plugin_periodic_tick_for_tests();
+    p.t.call("test.pluginPeriodicTick", json!({}));
     assert_eq!(p.t.host.hooks_named("nativeUpdatePrompt").len(), 4);
     assert_eq!(
         p.t.host.hooks_named("nativeUpdatePrompt")[3],
@@ -4856,7 +5129,7 @@ fn failed_reload_restore_falls_back_to_builtin_when_previous_bundle_deleted() {
         staged_tx: Mutex::new(Some(staged_tx)),
         deleted_rx: Mutex::new(Some(deleted_rx)),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "ios",
@@ -5378,26 +5651,28 @@ fn native_build_upgrade_after_reset_preview_preserves_set_channel() {
     let backend = Backend::start();
 
     let make_engine = |version_build: &str, version_code: &str| {
-        capgo_updater_core::engine::Engine::new(
-            host.clone(),
-            &json!({
-                "platform": "ios",
-                "appId": "app.capgo.test",
-                "pluginVersion": "9.1.9",
-                "versionBuild": version_build,
-                "versionCode": version_code,
-                "versionOs": "16",
-                "deviceId": "device-preview-channel",
-                "builtinServerPath": "",
-                "bundleRoot": root.join("versions").to_string_lossy(),
-                "storageRoot": root.to_string_lossy(),
-                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
-                "httpsOnly": false,
-            }),
+        Arc::new(
+            AbiEngine::new(
+                host.clone(),
+                &json!({
+                    "platform": "ios",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "9.1.9",
+                    "versionBuild": version_build,
+                    "versionCode": version_code,
+                    "versionOs": "16",
+                    "deviceId": "device-preview-channel",
+                    "builtinServerPath": "",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                    "httpsOnly": false,
+                }),
+            )
+            .unwrap(),
         )
-        .unwrap()
     };
-    let load_engine = |engine: &capgo_updater_core::engine::Engine, version_name: &str, version_code: &str| {
+    let load_engine = |engine: &AbiEngine, version_name: &str, version_code: &str| {
         engine
             .call(
                 "pluginLoad",
@@ -5421,7 +5696,7 @@ fn native_build_upgrade_after_reset_preview_preserves_set_channel() {
             .unwrap();
         engine.wait_for_cleanup_for_tests();
     };
-    let call_method = |engine: &capgo_updater_core::engine::Engine, name: &str, args: Value| -> Value {
+    let call_method = |engine: &AbiEngine, name: &str, args: Value| -> Value {
         let res = engine
             .call("pluginMethod", &json!({ "name": name, "args": args }))
             .unwrap();
@@ -5513,7 +5788,7 @@ fn synchronous_reentry_in_set_next_listener_does_not_deadlock() {
 
     struct ReentrySetNextHost {
         inner: Arc<MemoryHost>,
-        engine: Mutex<Option<std::sync::Weak<capgo_updater_core::engine::Engine>>>,
+        engine: Mutex<Option<std::sync::Weak<AbiEngine>>>,
         reentered: std::sync::atomic::AtomicBool,
     }
 
@@ -5596,24 +5871,26 @@ fn synchronous_reentry_in_set_next_listener_does_not_deadlock() {
         engine: Mutex::new(None),
         reentered: std::sync::atomic::AtomicBool::new(false),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
-        host.clone(),
-        &json!({
-            "platform": "ios",
-            "appId": "app.capgo.test",
-            "pluginVersion": "9.1.9",
-            "versionBuild": "1.0.0",
-            "versionCode": "10",
-            "versionOs": "16",
-            "deviceId": "device-reentry-next",
-            "builtinServerPath": "",
-            "bundleRoot": root.join("versions").to_string_lossy(),
-            "storageRoot": root.to_string_lossy(),
-            "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
-            "httpsOnly": false,
-        }),
-    )
-    .unwrap();
+    let engine = Arc::new(
+        AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "9.1.9",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "16",
+                "deviceId": "device-reentry-next",
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap(),
+    );
     *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
 
     for (id, version) in [("reent00001", "2.0.0"), ("reent00002", "3.0.0")] {
@@ -5655,7 +5932,7 @@ fn synchronous_reentry_during_install_next_does_not_deadlock_or_strand_bundle() 
 
     struct ReentryInstallHost {
         inner: Arc<MemoryHost>,
-        engine: Mutex<Option<std::sync::Weak<capgo_updater_core::engine::Engine>>>,
+        engine: Mutex<Option<std::sync::Weak<AbiEngine>>>,
         armed: std::sync::atomic::AtomicBool,
     }
 
@@ -5790,24 +6067,26 @@ fn synchronous_reentry_during_install_next_does_not_deadlock_or_strand_bundle() 
         engine: Mutex::new(None),
         armed: std::sync::atomic::AtomicBool::new(false),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
-        host.clone(),
-        &json!({
-            "platform": "ios",
-            "appId": "app.capgo.test",
-            "pluginVersion": "9.1.9",
-            "versionBuild": "1.0.0",
-            "versionCode": "10",
-            "versionOs": "16",
-            "deviceId": "device-install-reentry",
-            "builtinServerPath": "",
-            "bundleRoot": root.join("versions").to_string_lossy(),
-            "storageRoot": root.to_string_lossy(),
-            "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
-            "httpsOnly": false,
-        }),
-    )
-    .unwrap();
+    let engine = Arc::new(
+        AbiEngine::new(
+            host.clone(),
+            &json!({
+                "platform": "ios",
+                "appId": "app.capgo.test",
+                "pluginVersion": "9.1.9",
+                "versionBuild": "1.0.0",
+                "versionCode": "10",
+                "versionOs": "16",
+                "deviceId": "device-install-reentry",
+                "builtinServerPath": "",
+                "bundleRoot": root.join("versions").to_string_lossy(),
+                "storageRoot": root.to_string_lossy(),
+                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap(),
+    );
     *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
 
     engine
@@ -5995,24 +6274,26 @@ fn clear_next_if_matches_preserves_peer_queued_next_on_shared_storage_root() {
         peer_tx: Mutex::new(None),
     });
     let make_engine = || {
-        capgo_updater_core::engine::Engine::new(
-            host.clone(),
-            &json!({
-                "platform": "ios",
-                "appId": "app.capgo.test",
-                "pluginVersion": "9.1.9",
-                "versionBuild": "1.0.0",
-                "versionCode": "10",
-                "versionOs": "16",
-                "deviceId": "device-clear-next-race",
-                "builtinServerPath": "",
-                "bundleRoot": root.join("versions").to_string_lossy(),
-                "storageRoot": root.to_string_lossy(),
-                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
-                "httpsOnly": false,
-            }),
+        Arc::new(
+            AbiEngine::new(
+                host.clone(),
+                &json!({
+                    "platform": "ios",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "9.1.9",
+                    "versionBuild": "1.0.0",
+                    "versionCode": "10",
+                    "versionOs": "16",
+                    "deviceId": "device-clear-next-race",
+                    "builtinServerPath": "",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                    "httpsOnly": false,
+                }),
+            )
+            .unwrap(),
         )
-        .unwrap()
     };
 
     let engine1 = make_engine();
@@ -6112,8 +6393,8 @@ fn make_shared_stats_engine(
     root: &std::path::Path,
     stats_url: &str,
     device_id: &str,
-) -> Arc<capgo_updater_core::engine::Engine> {
-    capgo_updater_core::engine::Engine::new(
+) -> Arc<AbiEngine> {
+    AbiEngine::new(
         host,
         &json!({
             "platform": "android",
@@ -6625,7 +6906,7 @@ fn set_preview_reload_failure_restores_state_and_superseding_skips_stale_restore
             release_rx: Mutex::new(None),
             reload_ok,
         });
-        let engine = capgo_updater_core::engine::Engine::new(
+        let engine = AbiEngine::new(
             host.clone(),
             &json!({
                 "platform": "ios",
@@ -7265,9 +7546,20 @@ fn peer_engine_activation_during_apply_bundle_prevents_stale_restore() {
             "httpsOnly": false,
         })
     };
-    let engine_a = capgo_updater_core::engine::Engine::new(host_a, &make_config()).unwrap();
-    let engine_b = capgo_updater_core::engine::Engine::new(inner.clone(), &make_config()).unwrap();
+    let engine_a = AbiEngine::new(host_a, &make_config()).unwrap();
+    let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
     let backend = Backend::start();
+    for (id, version) in [("cand000001", "2.0.0"), ("peer000002", "3.0.0")] {
+        let bundle_dir = root.join("versions").join(id);
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+        engine_a
+            .call(
+                "bundleSave",
+                &json!({ "id": id, "bundle": { "id": id, "version": version, "downloaded": "2024-01-01T00:00:00.000Z", "checksum": "abc", "status": "success" } }),
+            )
+            .unwrap();
+    }
     engine_a
         .call(
             "pluginLoad",
@@ -7290,17 +7582,6 @@ fn peer_engine_activation_during_apply_bundle_prevents_stale_restore() {
         )
         .unwrap();
     engine_a.wait_for_cleanup_for_tests();
-    for (id, version) in [("cand000001", "2.0.0"), ("peer000002", "3.0.0")] {
-        let bundle_dir = root.join("versions").join(id);
-        std::fs::create_dir_all(&bundle_dir).unwrap();
-        std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
-        engine_a
-            .call(
-                "bundleSave",
-                &json!({ "id": id, "bundle": { "id": id, "version": version, "downloaded": "2024-01-01T00:00:00.000Z", "checksum": "abc", "status": "success" } }),
-            )
-            .unwrap();
-    }
 
     let worker_a = engine_a.clone();
     let set_thread = std::thread::spawn(move || {
@@ -7339,7 +7620,7 @@ fn reentering_next_from_host_log_and_will_switch_bundle_does_not_deadlock() {
 
     struct ReentryHost {
         inner: Arc<MemoryHost>,
-        engine: Mutex<Option<std::sync::Weak<capgo_updater_core::engine::Engine>>>,
+        engine: Mutex<Option<std::sync::Weak<AbiEngine>>>,
         log_reentered: std::sync::atomic::AtomicBool,
         switch_reentered: std::sync::atomic::AtomicBool,
     }
@@ -7436,7 +7717,7 @@ fn reentering_next_from_host_log_and_will_switch_bundle_does_not_deadlock() {
         log_reentered: std::sync::atomic::AtomicBool::new(false),
         switch_reentered: std::sync::atomic::AtomicBool::new(false),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "ios",
@@ -7456,6 +7737,21 @@ fn reentering_next_from_host_log_and_will_switch_bundle_does_not_deadlock() {
     .unwrap();
     *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
     let backend = Backend::start();
+    for (id, version) in [
+        ("curr000001", "1.0.1"),
+        ("swnext0001", "2.0.0"),
+        ("lognext001", "3.0.0"),
+    ] {
+        let bundle_dir = root.join("versions").join(id);
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
+        engine
+            .call(
+                "bundleSave",
+                &json!({ "id": id, "bundle": { "id": id, "version": version, "downloaded": "2024-01-01T00:00:00.000Z", "checksum": "abc", "status": "success" } }),
+            )
+            .unwrap();
+    }
     engine
         .call(
             "pluginLoad",
@@ -7478,21 +7774,6 @@ fn reentering_next_from_host_log_and_will_switch_bundle_does_not_deadlock() {
         )
         .unwrap();
     engine.wait_for_cleanup_for_tests();
-    for (id, version) in [
-        ("curr000001", "1.0.1"),
-        ("swnext0001", "2.0.0"),
-        ("lognext001", "3.0.0"),
-    ] {
-        let bundle_dir = root.join("versions").join(id);
-        std::fs::create_dir_all(&bundle_dir).unwrap();
-        std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
-        engine
-            .call(
-                "bundleSave",
-                &json!({ "id": id, "bundle": { "id": id, "version": version, "downloaded": "2024-01-01T00:00:00.000Z", "checksum": "abc", "status": "success" } }),
-            )
-            .unwrap();
-    }
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let worker = engine.clone();
@@ -7656,7 +7937,7 @@ fn stopping_engine_before_plugin_load_stats_claim_preserves_live_owner_queue() {
         entered_tx: Mutex::new(Some(entered_tx)),
         release_rx: Mutex::new(Some(release_rx)),
     });
-    let engine_b = capgo_updater_core::engine::Engine::new(
+    let engine_b = AbiEngine::new(
         host_b,
         &json!({
             "platform": "android",
@@ -8154,7 +8435,7 @@ fn native_upgrade_clears_obsolete_preview_and_enforces_version_floor() {
     let backend = Backend::start();
 
     let make_engine = |version_build: &str, version_code: &str| {
-        capgo_updater_core::engine::Engine::new(
+        AbiEngine::new(
             host.clone(),
             &json!({
                 "platform": "ios",
@@ -8328,7 +8609,7 @@ fn reset_use_pending_bundle_timeout_during_preview_restores_previous_preview() {
 
 #[test]
 fn preview_fallback_below_native_version_falls_back_to_builtin() {
-    let seed_bundle = |root: &std::path::Path, engine: &capgo_updater_core::engine::Engine, id: &str, version: &str| {
+    let seed_bundle = |root: &std::path::Path, engine: &AbiEngine, id: &str, version: &str| {
         let dir = root.join("versions").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), format!("<html>{version}</html>")).unwrap();
@@ -8353,7 +8634,7 @@ fn preview_fallback_below_native_version_falls_back_to_builtin() {
                        version_build: &str,
                        version_code: &str,
                        device_id: &str| {
-        capgo_updater_core::engine::Engine::new(
+        AbiEngine::new(
             host.clone(),
             &json!({
                 "platform": "ios",
@@ -8372,7 +8653,7 @@ fn preview_fallback_below_native_version_falls_back_to_builtin() {
         )
         .unwrap()
     };
-    let load_engine = |engine: &capgo_updater_core::engine::Engine,
+    let load_engine = |engine: &AbiEngine,
                        root: &std::path::Path,
                        backend_url: &str,
                        version_build: &str,
@@ -8401,6 +8682,7 @@ fn preview_fallback_below_native_version_falls_back_to_builtin() {
                 }),
             )
             .unwrap();
+        engine.wait_for_cleanup_for_tests();
     };
     let backend = Backend::start();
     let live_id = "live000001";
@@ -8623,8 +8905,8 @@ fn superseded_set_reload_does_not_arm_watchdog_for_peer_bundle() {
             "httpsOnly": false,
         })
     };
-    let engine_a = capgo_updater_core::engine::Engine::new(host_a, &make_config()).unwrap();
-    let engine_b = capgo_updater_core::engine::Engine::new(inner.clone(), &make_config()).unwrap();
+    let engine_a = AbiEngine::new(host_a, &make_config()).unwrap();
+    let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
     for (id, version, status) in [("cand000001", "2.0.0", "pending"), ("peer000002", "3.0.0", "pending")] {
         let bundle_dir = root.join("versions").join(id);
         std::fs::create_dir_all(&bundle_dir).unwrap();
@@ -8670,6 +8952,7 @@ fn superseded_set_reload_does_not_arm_watchdog_for_peer_bundle() {
             }),
         )
         .unwrap();
+    engine_a.wait_for_cleanup_for_tests();
 
     let worker_a = engine_a.clone();
     let set_thread = std::thread::spawn(move || {
@@ -8822,8 +9105,8 @@ fn preview_exit_superseded_by_peer_does_not_restore_or_emit_set() {
                     "httpsOnly": false,
                 })
             };
-            let engine_a = capgo_updater_core::engine::Engine::new(host_a.clone(), &make_config()).unwrap();
-            let engine_b = capgo_updater_core::engine::Engine::new(inner.clone(), &make_config()).unwrap();
+            let engine_a = AbiEngine::new(host_a.clone(), &make_config()).unwrap();
+            let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
             for (id, version) in [
                 ("live000001", "1.0.1"),
                 ("prev000001", "2.0.0-preview"),
@@ -8871,6 +9154,7 @@ fn preview_exit_superseded_by_peer_does_not_restore_or_emit_set() {
                     }),
                 )
                 .unwrap();
+            engine_a.wait_for_cleanup_for_tests();
             engine_a
                 .call(
                     "pluginMethod",
@@ -8971,7 +9255,7 @@ fn reload_with_pending_preserves_peer_activated_before_staging_when_apply_reject
 
     struct PreStagePeerHost {
         inner: Arc<MemoryHost>,
-        peer: Mutex<Option<Arc<capgo_updater_core::engine::Engine>>>,
+        peer: Mutex<Option<Arc<AbiEngine>>>,
         peer_activated: std::sync::atomic::AtomicBool,
     }
 
@@ -9068,8 +9352,8 @@ fn reload_with_pending_preserves_peer_activated_before_staging_when_apply_reject
             "httpsOnly": false,
         })
     };
-    let engine_a = capgo_updater_core::engine::Engine::new(host_a.clone(), &make_config()).unwrap();
-    let engine_b = capgo_updater_core::engine::Engine::new(inner.clone(), &make_config()).unwrap();
+    let engine_a = AbiEngine::new(host_a.clone(), &make_config()).unwrap();
+    let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
     *host_a.peer.lock().unwrap() = Some(engine_b.clone());
     for (id, version) in [
         ("live000001", "1.0.1"),
@@ -9117,6 +9401,7 @@ fn reload_with_pending_preserves_peer_activated_before_staging_when_apply_reject
             }),
         )
         .unwrap();
+    engine_a.wait_for_cleanup_for_tests();
     engine_a
         .call(
             "pluginMethod",
@@ -9167,7 +9452,7 @@ fn reentrant_notify_app_ready_from_host_log_and_update_failed_does_not_deadlock(
 
     struct ReentrantReadyHost {
         inner: Arc<MemoryHost>,
-        engine: Mutex<Option<std::sync::Weak<capgo_updater_core::engine::Engine>>>,
+        engine: Mutex<Option<std::sync::Weak<AbiEngine>>>,
         success_log_reentered: std::sync::atomic::AtomicBool,
         rollback_log_reentered: std::sync::atomic::AtomicBool,
         update_failed_reentered: std::sync::atomic::AtomicBool,
@@ -9275,7 +9560,7 @@ fn reentrant_notify_app_ready_from_host_log_and_update_failed_does_not_deadlock(
             rollback_log_reentered: std::sync::atomic::AtomicBool::new(false),
             update_failed_reentered: std::sync::atomic::AtomicBool::new(false),
         });
-        let engine = capgo_updater_core::engine::Engine::new(
+        let engine = AbiEngine::new(
             host.clone(),
             &json!({
                 "platform": "ios",
@@ -9337,6 +9622,7 @@ fn reentrant_notify_app_ready_from_host_log_and_update_failed_does_not_deadlock(
                 }),
             )
             .unwrap();
+        engine.wait_for_cleanup_for_tests();
         (dir, backend, host, engine)
     };
 
@@ -9393,7 +9679,7 @@ fn rollback_reloading_same_confirmed_bundle_accepts_notify_app_ready() {
 
     struct SameBundleRollbackHost {
         inner: Arc<MemoryHost>,
-        engine: Mutex<Option<std::sync::Weak<capgo_updater_core::engine::Engine>>>,
+        engine: Mutex<Option<std::sync::Weak<AbiEngine>>>,
         apply_count: std::sync::atomic::AtomicUsize,
     }
 
@@ -9478,7 +9764,7 @@ fn rollback_reloading_same_confirmed_bundle_accepts_notify_app_ready() {
         engine: Mutex::new(None),
         apply_count: std::sync::atomic::AtomicUsize::new(0),
     });
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "android",
@@ -9542,6 +9828,7 @@ fn rollback_reloading_same_confirmed_bundle_accepts_notify_app_ready() {
             }),
         )
         .unwrap();
+    engine.wait_for_cleanup_for_tests();
 
     let first = engine
         .call(
@@ -9604,7 +9891,7 @@ fn persisted_active_error_bundle_rolls_back_on_next_launch() {
         })
     };
 
-    let engine1 = capgo_updater_core::engine::Engine::new(host.clone(), &make_config()).unwrap();
+    let engine1 = AbiEngine::new(host.clone(), &make_config()).unwrap();
     let bundle_dir = root.join("versions").join("err0000001");
     std::fs::create_dir_all(&bundle_dir).unwrap();
     std::fs::write(bundle_dir.join("index.html"), "<html></html>").unwrap();
@@ -9644,7 +9931,7 @@ fn persisted_active_error_bundle_rolls_back_on_next_launch() {
         .unwrap();
     drop(engine1);
 
-    let engine2 = capgo_updater_core::engine::Engine::new(host.clone(), &make_config()).unwrap();
+    let engine2 = AbiEngine::new(host.clone(), &make_config()).unwrap();
     let backend = Backend::start();
     engine2
         .call(
@@ -9670,6 +9957,7 @@ fn persisted_active_error_bundle_rolls_back_on_next_launch() {
             }),
         )
         .unwrap();
+    engine2.wait_for_cleanup_for_tests();
     engine2.call("appForeground", &json!({})).unwrap();
 
     wait_until("persisted active error bundle rolls back to builtin", || {
@@ -9768,7 +10056,7 @@ fn superseded_non_waiting_reload_preserves_newer_pending_ready_wait() {
             release_rx: Mutex::new(Some(release_rx)),
             reload_ok,
         });
-        let engine = capgo_updater_core::engine::Engine::new(
+        let engine = AbiEngine::new(
             host,
             &json!({
                 "platform": "ios",
@@ -9831,6 +10119,7 @@ fn superseded_non_waiting_reload_preserves_newer_pending_ready_wait() {
                 }),
             )
             .unwrap();
+        engine.wait_for_cleanup_for_tests();
 
         let worker = engine.clone();
         let set_a = std::thread::spawn(move || {
@@ -9995,7 +10284,7 @@ fn ios_insufficient_disk_space_suppresses_stats_and_recovers_after_retries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let host = Arc::new(capgo_updater_core::host::MemoryHost::default());
-    let engine = capgo_updater_core::engine::Engine::new(
+    let engine = AbiEngine::new(
         host.clone(),
         &json!({
             "platform": "ios",
@@ -10638,7 +10927,7 @@ fn set_custom_id_empty_clears_persisted_id_even_when_persistence_disabled() {
     });
 
     let make_engine = || {
-        capgo_updater_core::engine::Engine::new(
+        AbiEngine::new(
             host.clone(),
             &json!({
                 "platform": "ios",
@@ -10657,7 +10946,7 @@ fn set_custom_id_empty_clears_persisted_id_even_when_persistence_disabled() {
         )
         .unwrap()
     };
-    let load_with_persist = |engine: &Arc<capgo_updater_core::engine::Engine>, persist: bool| {
+    let load_with_persist = |engine: &Arc<AbiEngine>, persist: bool| {
         engine
             .call(
                 "pluginLoad",
@@ -10712,7 +11001,7 @@ fn set_custom_id_empty_clears_persisted_id_even_when_persistence_disabled() {
     // 4. Relaunch with persistCustomId: true and confirm "user-42" is not resurrected.
     let e3 = make_engine();
     load_with_persist(&e3, true);
-    assert_eq!(e3.config().custom_id, "");
+    assert_eq!(host.kv_get(custom_id_key, None), None);
     e3.call("pluginMethod", &json!({ "name": "getLatest", "args": {} }))
         .unwrap();
     assert_eq!(seen_custom_ids.lock().unwrap().last().map(String::as_str), Some(""));
@@ -10821,8 +11110,8 @@ fn plain_reload_superseded_by_peer_does_not_arm_watchdog_for_peer() {
             "httpsOnly": false,
         })
     };
-    let engine_a = capgo_updater_core::engine::Engine::new(host_a.clone(), &make_config()).unwrap();
-    let engine_b = capgo_updater_core::engine::Engine::new(inner.clone(), &make_config()).unwrap();
+    let engine_a = AbiEngine::new(host_a.clone(), &make_config()).unwrap();
+    let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
     for (id, version, status) in [("live000001", "1.5.0", "success"), ("peer000002", "2.0.0", "pending")] {
         let bundle_dir = root.join("versions").join(id);
         std::fs::create_dir_all(&bundle_dir).unwrap();
@@ -10868,6 +11157,7 @@ fn plain_reload_superseded_by_peer_does_not_arm_watchdog_for_peer() {
             }),
         )
         .unwrap();
+    engine_a.wait_for_cleanup_for_tests();
     engine_a
         .call(
             "pluginMethod",
@@ -10931,7 +11221,7 @@ fn watchdog_rollback_superseded_inside_resetting_log_preserves_peer() {
 
     struct ResettingLogPeerHost {
         inner: Arc<MemoryHost>,
-        peer: Mutex<Option<Arc<capgo_updater_core::engine::Engine>>>,
+        peer: Mutex<Option<Arc<AbiEngine>>>,
         peer_activated: std::sync::atomic::AtomicBool,
     }
 
@@ -11025,8 +11315,8 @@ fn watchdog_rollback_superseded_inside_resetting_log_preserves_peer() {
             "httpsOnly": false,
         })
     };
-    let engine_a = capgo_updater_core::engine::Engine::new(host_a.clone(), &make_config()).unwrap();
-    let engine_b = capgo_updater_core::engine::Engine::new(inner.clone(), &make_config()).unwrap();
+    let engine_a = AbiEngine::new(host_a.clone(), &make_config()).unwrap();
+    let engine_b = AbiEngine::new(inner.clone(), &make_config()).unwrap();
     *host_a.peer.lock().unwrap() = Some(engine_b.clone());
     for (id, version, status) in [
         ("fb00000001", "1.0.1", "success"),
@@ -11077,6 +11367,7 @@ fn watchdog_rollback_superseded_inside_resetting_log_preserves_peer() {
             }),
         )
         .unwrap();
+    engine_a.wait_for_cleanup_for_tests();
     engine_a
         .call(
             "pluginMethod",

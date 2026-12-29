@@ -179,6 +179,8 @@ impl Engine {
 
         self.prepare_default_channel(native_build_changed);
         self.claim_stats_ownership_and_restore();
+        // Before anything reads the current bundle: a bundle that crashed the app goes away.
+        self.account_native_deaths(native.get("previousExits").and_then(Value::as_array).map(Vec::as_slice));
         if config.persist_custom_id {
             if let Some(custom_id) = self.kv_text(keys::CUSTOM_ID).filter(|value| !value.is_empty()) {
                 self.config_mut().custom_id = custom_id;
@@ -293,8 +295,9 @@ impl Engine {
             engine.cleanup_orphaned_temp_folders(&|| false);
             engine.cleanup_download_temp_files();
             engine.persist_native_build_version();
-            engine.mark_cleanup(true);
+            // Logged before the gate opens: a waiting download logs right after it.
             engine.host.info("Cleanup complete");
+            engine.mark_cleanup(true);
             engine.hook(
                 hooks::BACKGROUND_TASK,
                 json!({ "action": "end", "name": "CapgoBundleCleanup" }),
@@ -320,6 +323,7 @@ impl Engine {
     }
 
     pub(crate) fn app_moved_to_foreground(&self, foreground_at_ms: i64) {
+        self.mark_native_steps_background(false);
         let current = self.current_bundle();
         self.send_stats("app_moved_to_foreground", Some(current.version_name()), None, None);
         self.check_cancel_delay_at(DelaySource::Foreground, foreground_at_ms);
@@ -384,6 +388,7 @@ impl Engine {
             state.foreground_handled = false;
             state.terminated_generation
         };
+        self.mark_native_steps_background(true);
         // The page is paused: its readiness is checked again from the next foreground.
         self.invalidate_app_ready_check();
         self.mark_session_foreground(false);
@@ -606,6 +611,13 @@ impl Engine {
                 .info("App returned to foreground, skipping background install");
             return InstallAttempt::NoWork;
         }
+        let _step = (!next.is_builtin()).then(|| {
+            self.begin_native_step(
+                crate::engine::crash_guard::STEP_SET,
+                crate::engine::crash_guard::step_version(&next),
+                next.id(),
+            )
+        });
         let initial_next_id = next.id().to_string();
         let staged = if next.is_builtin() {
             self.stage_reset_to_bundle_atomic(ID_BUILTIN, false)
@@ -1207,6 +1219,24 @@ impl Engine {
         }
         if let Err(error) = self.require_version_not_below_builtin(&latest_version) {
             let mut end = CycleEnd::new(&error.message, &latest_version, &current, true, planned);
+            end.send_stats = false;
+            self.end_update_cycle(end);
+            return;
+        }
+        // A version that crashed the app natively twice in a row waits for another one.
+        self.forget_native_steps_except(&latest_version);
+        if self.native_step_failed(&latest_version) {
+            self.host.error(format!(
+                "Latest bundle {latest_version} crashed the app natively twice in a row: skipped until the server offers another version"
+            ));
+            let mut end = CycleEnd::new(
+                "Latest version crashed the app natively. Aborting update.",
+                &latest_version,
+                &current,
+                true,
+                planned,
+            );
+            // Reported once, when it was marked failed.
             end.send_stats = false;
             self.end_update_cycle(end);
             return;
@@ -1971,6 +2001,18 @@ impl Engine {
         if let Err(error) = self.require_version_not_below_builtin(&latest_version) {
             self.flush_stats();
             return Ok(json!({ "status": "failed", "error": error.code, "message": error.message }));
+        }
+        // A version that crashed the app natively twice in a row waits for another one.
+        self.forget_native_steps_except(&latest_version);
+        if self.native_step_failed(&latest_version) {
+            self.host.error(format!(
+                "Latest bundle {latest_version} crashed the app natively twice in a row: skipped until the server offers another version"
+            ));
+            return Ok(json!({
+                "status": "failed",
+                "error": "native_crash_blocked",
+                "message": "Latest version crashed the app natively. Aborting update."
+            }));
         }
         let session_key = text(&response, "sessionKey").unwrap_or_default();
         let checksum = text(&response, "checksum").unwrap_or_default();

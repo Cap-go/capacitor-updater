@@ -1,0 +1,1 @@
+http://api.capgo.app/bundle.zip

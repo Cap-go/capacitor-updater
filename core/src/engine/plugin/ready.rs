@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use super::{hooks, keys};
 use crate::bundle::{BundleInfo, BundleStatus, ID_BUILTIN};
+use crate::engine::crash_guard::{step_version, STEP_SET};
 use crate::engine::Engine;
 use crate::host::HostLog;
 
@@ -638,6 +639,7 @@ impl Engine {
 
     /// Stages `bundle`, reloads, finalizes (or restores on host rejection / leaves to watchdog on timeout).
     pub(crate) fn apply_downloaded_bundle(&self, bundle: &BundleInfo) -> DirectApplyOutcome {
+        let _step = self.begin_native_step(STEP_SET, step_version(bundle), bundle.id());
         let Some(staged) = self.stage_pending_reload_atomic(bundle, false) else {
             self.host.error(format!(
                 "Direct update failed to stage downloaded bundle: {}",
@@ -777,6 +779,7 @@ impl Engine {
             self.require_version_not_below_builtin(candidate.version_name())
                 .map_err(|error| super::Rejection::with_code(error.message, "VERSION_BELOW_NATIVE"))?;
         }
+        let _step = (!candidate.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&candidate), id));
         let Some(attempt) = self.set_bundle_for_reload(id, true) else {
             return Err(super::Rejection::new(format!("Update failed, id {id} does not exist.")));
         };
@@ -838,6 +841,7 @@ impl Engine {
                 self.require_version_not_below_builtin(next.version_name())
                     .map_err(|error| super::Rejection::with_code(error.message, "VERSION_BELOW_NATIVE"))?;
             }
+            let _step = (!next.is_builtin()).then(|| self.begin_native_step(STEP_SET, step_version(&next), next.id()));
             let initial_next_id = next.id().to_string();
             self.host.info(format!(
                 "Applying pending bundle before reload: {}",

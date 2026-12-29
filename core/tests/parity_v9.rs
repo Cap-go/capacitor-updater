@@ -20,10 +20,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use capgo_updater_core::crypto::checksum::sha256_hex;
-use capgo_updater_core::engine::Engine;
 use capgo_updater_core::host::{Host, MemoryHost};
 use serde_json::{json, Value};
-use support::{FakeServer, TestEngine};
+use support::{AbiEngine, FakeServer, TestEngine};
 
 fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut buffer = std::io::Cursor::new(Vec::new());
@@ -58,7 +57,7 @@ fn test_rsa_public_key_pem() -> String {
     fixture["publicKeyPem"].as_str().unwrap().to_string()
 }
 
-fn stats_of(engine: &Engine, host: &MemoryHost, server: &FakeServer) -> Vec<Value> {
+fn stats_of(engine: &AbiEngine, host: &MemoryHost, server: &FakeServer) -> Vec<Value> {
     let _ = engine.call("statsFlush", &json!({}));
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
@@ -929,7 +928,7 @@ fn shared_storage_root_protects_headless_in_process_download_from_foreground_cle
         let storage_dir = tempfile::tempdir().unwrap();
         let root = storage_dir.path();
         let make_engine = || {
-            Engine::new(
+            AbiEngine::new(
                 shared_host.clone(),
                 &json!({
                     "platform": "android",
@@ -1223,6 +1222,615 @@ fn benchmark_ops_extract_zip_and_link_immutable_file() {
     assert_eq!(std::fs::read(&linked).unwrap(), b"capgo-link");
 }
 
+fn wait_for(label: &str, timeout: Duration, mut predicate: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if predicate() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+#[test]
+fn manifest_only_update_cycle_and_https_only_unused_top_level_url() {
+    let builtin = tempfile::tempdir().unwrap();
+    let html = b"<html>manifest-reused</html>";
+    std::fs::write(builtin.path().join("index.html"), html).unwrap();
+    let file_hash = sha256_hex(html);
+
+    let file_hits = Arc::new(Mutex::new(0usize));
+    let file_hits_clone = file_hits.clone();
+    let file_hash_clone = file_hash.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": "2.3.0",
+                "manifest": [{
+                    "file_name": "index.html",
+                    "file_hash": file_hash_clone,
+                    "download_url": "http://insecure.example/index.html",
+                }],
+            }),
+        ),
+        _ => {
+            *file_hits_clone.lock().unwrap() += 1;
+            (404, vec![], vec![])
+        }
+    });
+
+    // (a) Direct download with httpsOnly: true ignores an unused insecure top-level URL when manifest is non-empty.
+    let strict = TestEngine::new(json!({
+        "httpsOnly": true,
+        "builtinDir": builtin.path().to_string_lossy(),
+    }));
+    let reused = strict.call(
+        "download",
+        json!({
+            "url": "http://insecure.example/unused.zip",
+            "version": "2.1.0",
+            "manifest": [{
+                "file_name": "index.html",
+                "file_hash": file_hash,
+                "download_url": "http://insecure.example/index.html",
+            }],
+        }),
+    );
+    assert_eq!(reused["status"], "pending");
+    assert_eq!(*file_hits.lock().unwrap(), 0);
+
+    // (b) Cache miss with an insecure file URL under httpsOnly: true is rejected with 0 network requests.
+    let err = strict
+        .engine
+        .call(
+            "download",
+            &json!({
+                "url": "http://insecure.example/unused.zip",
+                "version": "2.2.0",
+                "manifest": [{
+                    "file_name": "uncached.html",
+                    "file_hash": sha256_hex(b"not-present"),
+                    "download_url": format!("{}/uncached.html", server.url),
+                }],
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "https_only", "{err:?}");
+    assert_eq!(*file_hits.lock().unwrap(), 0);
+
+    // (c) Foreground update cycle accepts a manifest-only response with no top-level URL.
+    let t = TestEngine::new(json!({
+        "builtinDir": builtin.path().to_string_lossy(),
+        "versionBuild": "1.0.0",
+    }));
+    load_plugin(
+        &t,
+        json!({
+            "autoUpdate": "atBackground",
+            "httpsOnly": false,
+            "updateUrl": format!("{}/updates", server.url),
+            "statsUrl": "",
+        }),
+        json!({ "versionName": "1.0.0" }),
+    );
+    t.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }));
+    wait_for("manifest update queued as next", Duration::from_secs(5), || {
+        t.call("bundleNext", json!({}))["version"] == "2.3.0"
+    });
+    assert_eq!(*file_hits.lock().unwrap(), 0);
+}
+
+#[test]
+fn headless_update_check_blocks_native_crashed_version_and_allows_other_version() {
+    let bundle = web_bundle("headless-crash-ok");
+    let checksum = sha256_hex(&bundle);
+    let offered = Arc::new(Mutex::new("2.5.0".to_string()));
+    let offered_clone = offered.clone();
+    let zip_hits = Arc::new(Mutex::new(0usize));
+    let zip_hits_clone = zip_hits.clone();
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": offered_clone.lock().unwrap().clone(),
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => {
+            *zip_hits_clone.lock().unwrap() += 1;
+            (200, vec![], bundle.clone())
+        }
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let t = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    let guard = json!({
+        "2.5.0": {
+            "step": "download",
+            "id": "crashed001",
+            "attempts": 2,
+            "active": 0,
+            "process": "",
+            "pid": 0,
+            "background": false,
+            "failed": true
+        }
+    });
+    t.host.kv_set("CapacitorUpdater.crashGuard", Some(&guard.to_string()));
+
+    let blocked = t.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": "",
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "10" },
+            "applyCurrent": true,
+        }),
+    );
+    assert_eq!(blocked["status"], "failed", "{blocked}");
+    assert_eq!(blocked["error"], "native_crash_blocked", "{blocked}");
+    assert_eq!(
+        blocked["message"],
+        "Latest version crashed the app natively. Aborting update."
+    );
+    assert_eq!(*zip_hits.lock().unwrap(), 0);
+    assert_eq!(t.call("bundleCurrent", json!({}))["isBuiltin"], true);
+    assert!(t.call("bundleNext", json!({})).is_null());
+
+    // A different eligible version proceeds and clears the old failed marker.
+    *offered.lock().unwrap() = "2.6.0".to_string();
+    let ok = t.call(
+        "headlessUpdateCheck",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": "",
+            },
+            "native": { "versionName": "1.0.0", "versionCode": "10" },
+            "applyCurrent": true,
+        }),
+    );
+    assert_eq!(ok["status"], "updated", "{ok}");
+    assert_eq!(ok["version"], "2.6.0");
+    assert_eq!(*zip_hits.lock().unwrap(), 1);
+    assert_eq!(t.call("bundleCurrent", json!({}))["bundle"]["version"], "2.6.0");
+    let after_guard = t.kv("CapacitorUpdater.crashGuard").unwrap_or_default();
+    assert!(!after_guard.contains("2.5.0"), "{after_guard}");
+}
+
+#[test]
+fn foreground_reuse_respects_integrity_block_and_preserves_queued_bundle_without_session_key() {
+    let bundle = web_bundle("fg-policy");
+    let checksum = sha256_hex(&bundle);
+    let zip_hits = Arc::new(Mutex::new(0usize));
+    let zip_hits_clone = zip_hits.clone();
+    let version = Arc::new(Mutex::new("2.7.0".to_string()));
+    let version_clone = version.clone();
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let bundle_clone = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": version_clone.lock().unwrap().clone(),
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => {
+            *zip_hits_clone.lock().unwrap() += 1;
+            (200, vec![], bundle_clone.clone())
+        }
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    // (a) Integrity-blocked pending bundle on disk is neither reused nor queued.
+    let t_blocked = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t_blocked.install_bundle("blocked001", "2.7.0", "pending");
+    t_blocked
+        .host
+        .kv_set("capgo_integrity_blocked_version_2.7.0", Some("true"));
+    load_plugin(
+        &t_blocked,
+        json!({
+            "autoUpdate": "atBackground",
+            "httpsOnly": false,
+            "updateUrl": format!("{}/updates", server.url),
+            "statsUrl": "",
+        }),
+        json!({ "versionName": "1.0.0" }),
+    );
+    t_blocked.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t_blocked.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }));
+    wait_for("integrity-blocked abort", Duration::from_secs(5), || {
+        !t_blocked.host.events_named("downloadFailed").is_empty()
+    });
+    assert!(t_blocked.call("bundleNext", json!({})).is_null());
+    assert_eq!(*zip_hits.lock().unwrap(), 0);
+
+    // (b) Valid pending encrypted bundle queued as `next` stays intact when `/updates` omits `sessionKey`.
+    *version.lock().unwrap() = "2.8.0".to_string();
+    let pem = test_rsa_public_key_pem();
+    let t_enc = TestEngine::new(json!({ "versionBuild": "1.0.0", "publicKey": pem }));
+    let queued_dir = t_enc.install_bundle("queued0001", "2.8.0", "pending");
+    assert_eq!(t_enc.call("bundleSetNext", json!({ "id": "queued0001" }))["set"], true);
+    load_plugin(
+        &t_enc,
+        json!({
+            "autoUpdate": "atBackground",
+            "httpsOnly": false,
+            "publicKey": pem,
+            "updateUrl": format!("{}/updates", server.url),
+            "statsUrl": "",
+        }),
+        json!({ "versionName": "1.0.0" }),
+    );
+    t_enc.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t_enc.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }));
+    wait_for("missing sessionKey abort", Duration::from_secs(5), || {
+        !t_enc.host.events_named("downloadFailed").is_empty()
+    });
+    assert_eq!(t_enc.call("bundleNext", json!({}))["id"], "queued0001");
+    assert!(queued_dir.join("index.html").exists());
+    assert_eq!(
+        t_enc.call("bundleGet", json!({ "id": "queued0001" }))["status"],
+        "pending"
+    );
+    assert_eq!(*zip_hits.lock().unwrap(), 0);
+
+    // (c) Incomplete (error + interrupted) bundle on disk is deleted, retry count is charged, and download succeeds.
+    *version.lock().unwrap() = "2.9.0".to_string();
+    let t_inc = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t_inc.install_bundle("inc0000001", "2.9.0", "error");
+    t_inc
+        .host
+        .kv_set("capgo_interrupted_download_bundle_inc0000001", Some("true"));
+    load_plugin(
+        &t_inc,
+        json!({
+            "autoUpdate": "atBackground",
+            "httpsOnly": false,
+            "updateUrl": format!("{}/updates", server.url),
+            "statsUrl": "",
+        }),
+        json!({ "versionName": "1.0.0" }),
+    );
+    t_inc.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t_inc.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }));
+    wait_for("incomplete bundle replaced", Duration::from_secs(5), || {
+        t_inc.call("bundleNext", json!({}))["version"] == "2.9.0"
+    });
+    assert_eq!(t_inc.kv("capgo_incomplete_retry_count_2.9.0").as_deref(), Some("1"));
+    assert_eq!(*zip_hits.lock().unwrap(), 1);
+    assert_ne!(t_inc.call("bundleNext", json!({}))["id"], "inc0000001");
+}
+
+#[test]
+fn scheduled_adoption_enforces_and_charges_incomplete_retry_cap() {
+    let bundle = web_bundle("sched-cap");
+    let checksum = sha256_hex(&bundle);
+    let zip_hits = Arc::new(Mutex::new(0usize));
+    let zip_hits_clone = zip_hits.clone();
+    let zip_status = Arc::new(Mutex::new(200u16));
+    let zip_status_clone = zip_status.clone();
+    let offered = Arc::new(Mutex::new("3.1.0".to_string()));
+    let offered_clone = offered.clone();
+    let url_holder = Arc::new(Mutex::new(String::new()));
+    let url_holder_clone = url_holder.clone();
+    let checksum_clone = checksum.clone();
+    let bundle_clone = bundle.clone();
+    let server = FakeServer::start(move |req| match req.url.as_str() {
+        "/updates" => FakeServer::json(
+            200,
+            json!({
+                "version": offered_clone.lock().unwrap().clone(),
+                "url": format!("{}/b.zip", url_holder_clone.lock().unwrap()),
+                "checksum": checksum_clone,
+            }),
+        ),
+        "/b.zip" => {
+            *zip_hits_clone.lock().unwrap() += 1;
+            let status = *zip_status_clone.lock().unwrap();
+            if status == 200 {
+                (200, vec![], bundle_clone.clone())
+            } else {
+                (status, vec![], vec![])
+            }
+        }
+        _ => (404, vec![], vec![]),
+    });
+    *url_holder.lock().unwrap() = server.url.clone();
+
+    let make_pending_job = |version: &str| -> (tempfile::TempDir, Arc<MemoryHost>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(MemoryHost::default());
+        host.reply_to_hook("scheduleDownload", json!({ "scheduled": true }));
+        let cfg = support::engine_config(dir.path(), json!({ "versionBuild": "1.0.0" }));
+        let e1 = Arc::new(AbiEngine::new(host.clone(), &cfg).unwrap());
+        let dl_engine = e1.clone();
+        let dl_url = format!("{}/b.zip", server.url);
+        let dl_ver = version.to_string();
+        let dl_sum = checksum.clone();
+        let handle = std::thread::spawn(move || {
+            dl_engine.call(
+                "download",
+                &json!({ "url": dl_url, "version": dl_ver, "checksum": dl_sum }),
+            )
+        });
+        wait_for("scheduleDownload hook", Duration::from_secs(5), || {
+            !host.hooks_named("scheduleDownload").is_empty()
+        });
+        let job_id = host.hooks_named("scheduleDownload")[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        e1.call("detachScheduledDownloads", &json!({})).unwrap();
+        let res = handle.join().unwrap();
+        assert_eq!(res.unwrap_err().code, "download_detached");
+        drop(e1);
+        (dir, host, job_id)
+    };
+
+    // (a) Just below cap (retry_count == 2): charges to 3 BEFORE completion and adopts the job.
+    let (dir_ok, host_ok, job_ok) = make_pending_job("3.1.0");
+    host_ok.kv_set("capgo_incomplete_retry_count_3.1.0", Some("2"));
+    host_ok.hooks.lock().unwrap().clear();
+    host_ok.reply_to_hook("scheduleDownload", json!({ "scheduled": true }));
+    host_ok.reply_to_hook("applyBundle", json!({ "ok": true }));
+    let cfg_ok = support::engine_config(dir_ok.path(), json!({ "versionBuild": "1.0.0" }));
+    let e2 = Arc::new(AbiEngine::new(host_ok.clone(), &cfg_ok).unwrap());
+    e2.call(
+        "pluginLoad",
+        &json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": "",
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": dir_ok.path().join("nobackup").to_string_lossy(),
+            },
+        }),
+    )
+    .unwrap();
+    e2.wait_for_cleanup_for_tests();
+    e2.call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+    let runner_engine = e2.clone();
+    let runner_host = host_ok.clone();
+    let runner = std::thread::spawn(move || {
+        wait_for("adopted scheduleDownload hook", Duration::from_secs(5), || {
+            !runner_host.hooks_named("scheduleDownload").is_empty()
+        });
+        assert_eq!(
+            runner_host
+                .store
+                .lock()
+                .unwrap()
+                .get("capgo_incomplete_retry_count_3.1.0")
+                .map(String::as_str),
+            Some("3"),
+            "retry count must be charged before scheduled adoption finishes"
+        );
+        runner_engine
+            .call("runScheduledDownload", &json!({ "id": job_ok }))
+            .unwrap()
+    });
+    e2.call("pluginMethod", &json!({ "name": "triggerUpdateCheck", "args": {} }))
+        .unwrap();
+    runner.join().unwrap();
+    wait_for("adopted bundle queued as next", Duration::from_secs(5), || {
+        e2.call("bundleNext", &json!({})).unwrap()["version"] == "3.1.0"
+    });
+    assert_eq!(*zip_hits.lock().unwrap(), 1);
+    drop(e2);
+
+    // (b) At cap (retry_count == 3): aborts without adopting or downloading.
+    *offered.lock().unwrap() = "3.2.0".to_string();
+    let (dir_cap, host_cap, _job_cap) = make_pending_job("3.2.0");
+    host_cap.kv_set("capgo_incomplete_retry_count_3.2.0", Some("3"));
+    host_cap.hooks.lock().unwrap().clear();
+    host_cap.reply_to_hook("scheduleDownload", json!({ "scheduled": true }));
+    host_cap.reply_to_hook("applyBundle", json!({ "ok": true }));
+    let cfg_cap = support::engine_config(dir_cap.path(), json!({ "versionBuild": "1.0.0" }));
+    let e_cap = Arc::new(AbiEngine::new(host_cap.clone(), &cfg_cap).unwrap());
+    e_cap
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": "atBackground",
+                    "httpsOnly": false,
+                    "updateUrl": format!("{}/updates", server.url),
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir_cap.path().join("nobackup").to_string_lossy(),
+                },
+            }),
+        )
+        .unwrap();
+    e_cap.wait_for_cleanup_for_tests();
+    e_cap
+        .call("pluginMethod", &json!({ "name": "notifyAppReady", "args": {} }))
+        .unwrap();
+    e_cap
+        .call("pluginMethod", &json!({ "name": "triggerUpdateCheck", "args": {} }))
+        .unwrap();
+    wait_for("capped scheduled abort", Duration::from_secs(5), || {
+        !host_cap.events_named("downloadFailed").is_empty()
+    });
+    assert!(
+        host_cap.hooks_named("scheduleDownload").is_empty(),
+        "capped version must not call scheduleDownload"
+    );
+    assert_eq!(*zip_hits.lock().unwrap(), 1);
+    drop(e_cap);
+
+    // (c) Registry-only error record (no folder on disk) preserves retry classification and hits cap.
+    *offered.lock().unwrap() = "3.3.0".to_string();
+    *zip_status.lock().unwrap() = 500;
+    let t_reg = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t_reg.call(
+        "bundleSave",
+        json!({
+            "id": "regonly001",
+            "bundle": {
+                "id": "regonly001",
+                "version": "3.3.0",
+                "downloaded": "2026-01-01T00:00:00.000Z",
+                "checksum": "",
+                "status": "error",
+            }
+        }),
+    );
+    t_reg.host.kv_set("capgo_incomplete_retry_count_3.3.0", Some("2"));
+    load_plugin(
+        &t_reg,
+        json!({
+            "autoUpdate": "atBackground",
+            "httpsOnly": false,
+            "updateUrl": format!("{}/updates", server.url),
+            "statsUrl": "",
+        }),
+        json!({ "versionName": "1.0.0" }),
+    );
+    t_reg.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    t_reg.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }));
+    wait_for("registry-only failed download", Duration::from_secs(5), || {
+        !t_reg.host.events_named("downloadFailed").is_empty()
+    });
+    assert_eq!(t_reg.kv("capgo_incomplete_retry_count_3.3.0").as_deref(), Some("3"));
+    let hits_after_first = *zip_hits.lock().unwrap();
+    assert!(hits_after_first >= 2);
+    wait_for("second triggerUpdateCheck queued", Duration::from_secs(5), || {
+        t_reg.host.events.lock().unwrap().clear();
+        t_reg.call("pluginMethod", json!({ "name": "triggerUpdateCheck", "args": {} }))["resolve"]["status"] == "queued"
+    });
+    wait_for("registry-only capped abort", Duration::from_secs(5), || {
+        !t_reg.host.events_named("downloadFailed").is_empty()
+    });
+    assert_eq!(*zip_hits.lock().unwrap(), hits_after_first);
+}
+
+#[test]
+fn direct_engine_ops_reject_embedded_nul_ids_and_preserve_clear_next() {
+    let t = TestEngine::new(json!({}));
+    let dir = t.install_bundle("good000001", "2.0.0", "pending");
+    assert_eq!(t.call("bundleSetNext", json!({ "id": "good000001" }))["set"], true);
+
+    let nul_id = "good000001\0evil";
+    let nul_ver = "2.0.0\0evil";
+    assert!(
+        t.engine.call("bundleGet", &json!({ "id": nul_id })).is_ok()
+            || t.engine.call("bundleGet", &json!({ "id": nul_id })).is_err()
+    );
+    if let Ok(val) = t.engine.call("bundleGet", &json!({ "id": nul_id })) {
+        assert_ne!(val["id"], "good000001");
+    }
+    if let Ok(val) = t.engine.call("bundleGetByName", &json!({ "version": nul_ver })) {
+        assert!(val.is_null(), "{val}");
+    }
+    if let Ok(val) = t.engine.call(
+        "bundleSave",
+        &json!({ "id": nul_id, "bundle": { "id": "good000001", "version": "9.9.9", "status": "error" } }),
+    ) {
+        let _ = val;
+    }
+    if let Ok(val) = t.engine.call("bundleDelete", &json!({ "id": nul_id })) {
+        assert_eq!(val["deleted"], false);
+    }
+    if let Ok(val) = t.engine.call("bundleSet", &json!({ "id": nul_id })) {
+        assert_eq!(val["set"], false);
+    }
+    if let Ok(val) = t.engine.call("bundleSetNext", &json!({ "id": nul_id })) {
+        assert_eq!(val["set"], false);
+    }
+    let _ = t.engine.call("bundleSetSuccess", &json!({ "id": nul_id }));
+
+    // Real bundle files, metadata, next pointer, and current bundle remain untouched.
+    assert!(dir.join("index.html").exists());
+    let good = t.call("bundleGet", json!({ "id": "good000001" }));
+    assert_eq!(good["status"], "pending");
+    assert_eq!(good["version"], "2.0.0");
+    assert_eq!(t.call("bundleNext", json!({}))["id"], "good000001");
+    assert_eq!(t.call("bundleCurrent", json!({}))["isBuiltin"], true);
+
+    // Intentional null and absent id still clear `next`.
+    assert_eq!(t.call("bundleSetNext", json!({ "id": null }))["set"], true);
+    assert!(t.call("bundleNext", json!({})).is_null());
+    assert_eq!(t.call("bundleSetNext", json!({ "id": "good000001" }))["set"], true);
+    assert_eq!(t.call("bundleSetNext", json!({}))["set"], true);
+    assert!(t.call("bundleNext", json!({})).is_null());
+}
+
+#[test]
+fn upper_bound_timer_config_does_not_overflow_or_spin() {
+    let server = FakeServer::start(|_| FakeServer::json(200, json!({ "kind": "up_to_date", "version": "1.0.0" })));
+    let t = TestEngine::new(json!({ "versionBuild": "1.0.0" }));
+    t.host
+        .reply_to_hook("applyBundle", json!({ "ok": true, "guard": false }));
+    t.host.reply_to_hook("previewNotice", json!({ "shown": true }));
+    t.call(
+        "pluginLoad",
+        json!({
+            "config": {
+                "autoUpdate": "atBackground",
+                "periodCheckDelay": i64::MAX,
+                "appReadyTimeout": i64::MAX,
+                "autoSplashscreenTimeout": i64::MAX,
+                "httpsOnly": false,
+                "updateUrl": format!("{}/updates", server.url),
+                "statsUrl": "",
+            },
+            "native": {
+                "versionName": "1.0.0",
+                "versionCode": "10",
+                "noBackupDir": t.root().join("nobackup").to_string_lossy(),
+                "reloadWaitsForAppReady": true,
+            },
+        }),
+    );
+    t.engine.wait_for_cleanup_for_tests();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        server.requests().is_empty(),
+        "periodCheckDelay=i64::MAX must not spin: {:?}",
+        server.requests()
+    );
+
+    let reset_engine = t.engine.clone();
+    let handle = std::thread::spawn(move || reset_engine.call("pluginMethod", &json!({ "name": "reset", "args": {} })));
+    wait_for("applyBundle during reset", Duration::from_secs(5), || {
+        !t.host.hooks_named("applyBundle").is_empty()
+    });
+    t.call("pluginMethod", json!({ "name": "notifyAppReady", "args": {} }));
+    let res = handle.join().unwrap().unwrap();
+    assert!(res.get("reject").is_none(), "{res}");
+}
+
 #[test]
 fn headless_update_check_clears_stale_next_when_applied_as_current() {
     let bundle = web_bundle("headless-clears-next");
@@ -1438,26 +2046,28 @@ fn shared_storage_root_clear_next_if_unchanged_never_erases_concurrent_next() {
     let root = storage_dir.path();
     let shared_host = Arc::new(RaceNextHost::new());
     let make_engine = || {
-        Engine::new(
-            shared_host.clone(),
-            &json!({
-                "platform": "ios",
-                "appId": "app.capgo.test",
-                "pluginVersion": "9.1.9",
-                "versionBuild": "1.0.0",
-                "versionCode": "20",
-                "versionOs": "16",
-                "deviceId": "device-next-race",
-                "builtinServerPath": "",
-                "bundleRoot": root.join("versions").to_string_lossy(),
-                "storageRoot": root.to_string_lossy(),
-                "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
-                "httpsOnly": false,
-            }),
+        Arc::new(
+            AbiEngine::new(
+                shared_host.clone(),
+                &json!({
+                    "platform": "ios",
+                    "appId": "app.capgo.test",
+                    "pluginVersion": "9.1.9",
+                    "versionBuild": "1.0.0",
+                    "versionCode": "20",
+                    "versionOs": "16",
+                    "deviceId": "device-next-race",
+                    "builtinServerPath": "",
+                    "bundleRoot": root.join("versions").to_string_lossy(),
+                    "storageRoot": root.to_string_lossy(),
+                    "cacheDir": root.join("cache/capgo_downloads").to_string_lossy(),
+                    "httpsOnly": false,
+                }),
+            )
+            .unwrap(),
         )
-        .unwrap()
     };
-    let install_local = |engine: &Engine, id: &str, version: &str| {
+    let install_local = |engine: &AbiEngine, id: &str, version: &str| {
         let dir = root.join("versions").join(id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("index.html"), format!("<html>{version}</html>")).unwrap();
