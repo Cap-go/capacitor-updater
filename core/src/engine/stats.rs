@@ -91,10 +91,10 @@ fn read_pending_stats_file(file: &Path) -> Result<Vec<Value>, &'static str> {
     if !file.exists() && backup.exists() && fs::rename(&backup, file).is_err() {
         return Err("Failed to restore stats backup");
     }
-    let Ok(raw) = fs::read_to_string(file) else {
+    let Ok(bytes) = super::fsutil::read_file_limited(file, super::fsutil::MAX_METADATA_FILE_BYTES) else {
         return Ok(Vec::new());
     };
-    let Ok(Value::Array(events)) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(Value::Array(events)) = serde_json::from_slice::<Value>(&bytes) else {
         return Err("Failed to restore pending stats");
     };
     let _ = fs::remove_file(&backup);
@@ -497,7 +497,7 @@ impl Engine {
             return;
         }
         let weak: Weak<Engine> = self.weak_self();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("capgo-stats".into())
             .spawn(move || loop {
                 std::thread::sleep(FLUSH_INTERVAL);
@@ -509,7 +509,10 @@ impl Engine {
                 }
                 engine.flush_stats();
             })
-            .ok();
+            .is_err()
+        {
+            self.stats.timer_started.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Sends queued events now (also called by the 1 s timer).

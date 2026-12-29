@@ -99,6 +99,122 @@ impl HttpProxy {
 thread_local! {
     /// Host whose method lane the detached plugin method running on this thread still holds.
     static METHOD_LANE: RefCell<Option<Arc<dyn Host>>> = const { RefCell::new(None) };
+    /// Engine instances currently executing a `kv_*` host callback on this thread.
+    static ACTIVE_KV_ENGINES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct KvCallbackGuard(usize);
+
+impl KvCallbackGuard {
+    fn enter(engine_id: usize) -> Self {
+        ACTIVE_KV_ENGINES.with(|stack| stack.borrow_mut().push(engine_id));
+        Self(engine_id)
+    }
+}
+
+impl Drop for KvCallbackGuard {
+    fn drop(&mut self) {
+        ACTIVE_KV_ENGINES.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|id| *id == self.0) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+pub(crate) fn is_in_kv_callback(engine_id: usize) -> bool {
+    ACTIVE_KV_ENGINES.with(|stack| stack.borrow().contains(&engine_id))
+}
+
+/// Wraps an engine's [`Host`] so same-engine reentrant calls from `kv_*` callbacks can be rejected.
+pub(crate) struct EngineHostGuard {
+    inner: Arc<dyn Host>,
+    engine_id: usize,
+}
+
+impl EngineHostGuard {
+    pub(crate) fn new(inner: Arc<dyn Host>, engine_id: usize) -> Self {
+        Self { inner, engine_id }
+    }
+}
+
+impl Host for EngineHostGuard {
+    fn log(&self, level: LogLevel, message: &str) {
+        self.inner.log(level, message);
+    }
+
+    fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+        let _guard = KvCallbackGuard::enter(self.engine_id);
+        self.inner.kv_get(key, default)
+    }
+
+    fn kv_contains(&self, key: &str) -> bool {
+        let _guard = KvCallbackGuard::enter(self.engine_id);
+        self.inner.kv_contains(key)
+    }
+
+    fn kv_set(&self, key: &str, value: Option<&str>) {
+        let _guard = KvCallbackGuard::enter(self.engine_id);
+        self.inner.kv_set(key, value);
+    }
+
+    fn kv_keys(&self) -> Vec<String> {
+        let _guard = KvCallbackGuard::enter(self.engine_id);
+        self.inner.kv_keys()
+    }
+
+    fn emit(&self, event: &str, payload: &Value) {
+        self.inner.emit(event, payload);
+    }
+
+    fn emit_retained(&self, event: &str, payload: &Value) {
+        self.inner.emit_retained(event, payload);
+    }
+
+    fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+        self.inner.hook(name, payload)
+    }
+
+    fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+        self.inner.cleartext_permitted(host)
+    }
+
+    fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+        self.inner.proxy_for_url(url)
+    }
+
+    fn will_switch_bundle(&self, path: &str) {
+        self.inner.will_switch_bundle(path);
+    }
+
+    fn cancel_version_download(&self, version: &str) -> bool {
+        self.inner.cancel_version_download(version)
+    }
+
+    fn before_download(&self) -> Result<(), String> {
+        self.inner.before_download()
+    }
+
+    fn cancel_all_downloads(&self) {
+        self.inner.cancel_all_downloads();
+    }
+
+    fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+        self.inner.send_stats(action, version_name, old_version_name)
+    }
+
+    fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+        self.inner.verify_server_certificate(chain, server_name)
+    }
+
+    fn http_request(
+        &self,
+        request: &HttpTransportRequest<'_>,
+        sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+    ) -> HttpTransportOutcome {
+        self.inner.http_request(request, sink)
+    }
 }
 
 /// Held while a detached plugin method runs: its host keeps the method lane until the

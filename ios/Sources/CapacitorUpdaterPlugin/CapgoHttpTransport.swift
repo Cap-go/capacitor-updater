@@ -342,11 +342,20 @@ private struct Delivery {
         }
         if let bodyPath {
             // The engine prepared the file (created, truncated or kept for a resume): append.
-            guard let handle = FileHandle(forWritingAtPath: bodyPath) else {
-                stop("Cannot open \(bodyPath) for writing")
+            let handle: FileHandle
+            do {
+                handle = try FileHandle(forWritingTo: URL(fileURLWithPath: bodyPath))
+            } catch {
+                stop("Cannot open \(bodyPath) for writing: \(error.localizedDescription)")
                 return
             }
-            handle.seekToEndOfFile()
+            do {
+                try handle.seekToEnd()
+            } catch {
+                try? handle.close()
+                stop("Cannot seek \(bodyPath): \(error.localizedDescription)")
+                return
+            }
             file = handle
         }
     }

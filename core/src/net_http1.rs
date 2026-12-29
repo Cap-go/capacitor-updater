@@ -877,6 +877,10 @@ impl Http1Body {
     }
 }
 
+fn clamp_read_limit(buf_len: usize, remaining: u64) -> usize {
+    buf_len.min(usize::try_from(remaining).unwrap_or(usize::MAX))
+}
+
 impl Read for Http1Body {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.done {
@@ -895,7 +899,7 @@ impl Read for Http1Body {
                     if buf.is_empty() {
                         return Ok(0);
                     }
-                    let limit = buf.len().min(remaining as usize);
+                    let limit = clamp_read_limit(buf.len(), remaining);
                     let Some(reader) = self.reader.as_mut() else {
                         self.done = true;
                         return Ok(0);
@@ -979,7 +983,7 @@ impl Read for Http1Body {
                     if buf.is_empty() {
                         return Ok(0);
                     }
-                    let limit = buf.len().min(remaining as usize);
+                    let limit = clamp_read_limit(buf.len(), remaining);
                     let Some(reader) = self.reader.as_mut() else {
                         self.done = true;
                         return Ok(0);
@@ -1441,5 +1445,12 @@ mod tests {
             })
         );
         assert_eq!(parse_env_proxy_value("socks5://127.0.0.1:1080"), None);
+    }
+
+    #[test]
+    fn clamp_read_limit_avoids_u32_truncation() {
+        assert_eq!(clamp_read_limit(4096, 100), 100);
+        assert_eq!(clamp_read_limit(4096, 1u64 << 32), 4096);
+        assert_eq!(clamp_read_limit(4096, u64::MAX), 4096);
     }
 }
