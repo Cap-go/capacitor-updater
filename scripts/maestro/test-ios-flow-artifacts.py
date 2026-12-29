@@ -1697,8 +1697,8 @@ select_for_bootstrap
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         # A slow selection can leave less foreground time than the boot supervisor reports.
         for remaining, selection, pauses in [
-            ('70', '0', (1, 1, 1, 2, 1, 1)), ('120', '60', (1, 1, 2.25, 2, 2.5, 1)),
-            ('122', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 1, 1)),
+            ('70', '0', (1, 1, 1, 2, 0.5, 0.625)), ('120', '60', (1, 1, 2.25, 2, 2.5, 1)),
+            ('122', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 0.5, 0.625)),
         ]:
             clock = mock.Mock()
             clock.monotonic.return_value = 0
@@ -1738,7 +1738,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='60', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
                 mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
             recover('device', None)
-        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 1, 1, 1, 1.5, 1, 1)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (0.75, 0.75, 0.75, 0.75, 0.75, 1.5, 1, 0.625)])
 
     def test_short_window_paces_near_misses_without_crediting_them(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
@@ -1753,7 +1753,7 @@ select_for_bootstrap
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='62', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
                 mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
             recover('device', None)
-        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 0.75, 0.5, 1, 0.75, 1)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 0.75, 0.5, 1, 0.75, 0.625)])
 
     def test_short_window_rescans_during_sustained_isolated_misses_without_extra_sleep(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
@@ -1780,7 +1780,7 @@ select_for_bootstrap
             ), mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read, deprioritize_simulator_background_services=scan):
                 recover('device', 15)
                 self.assertEqual(scans, expected)
-                self.assertEqual(clock.monotonic(), 17.25)
+                self.assertEqual(clock.monotonic(), 17 if remaining == '45' else 17.25)
 
     def test_isolated_reads_back_off_under_sustained_load_and_charge_scan_time(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']

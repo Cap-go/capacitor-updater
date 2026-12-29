@@ -412,19 +412,19 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
 
 
 def isolated_read_pause(misses, elapsed):
-    if misses < 3:
-        return HOSTED_STAGE_LIMIT
     if elapsed < HOSTED_STAGE_LIMIT and short_probe_window():
-        if misses < 6:
-            return HOSTED_STAGE_LIMIT
-        # After sustained misses, keep starts at least a second apart.
-        # Ramp quiet time from 500 ms to 1 s, then to 2 s for slower reads.
+        # A transient fast read can restart isolation repeatedly. Charge
+        # its duration toward the one-second spacing even on the first read.
         limit = preference_stage_limit()
         start = 1.5 * limit
         if elapsed <= start:
-            return max(limit, 2 * elapsed - limit)
+            return max(HOSTED_STAGE_LIMIT - elapsed, 2 * elapsed - limit)
+        if misses < 6:
+            return HOSTED_STAGE_LIMIT
         fraction = (elapsed - start) / (HOSTED_STAGE_LIMIT - start)
         return HOSTED_STAGE_LIMIT * (1 + fraction)
+    if misses < 3 or elapsed < preference_stage_limit():
+        return HOSTED_STAGE_LIMIT
     return max(HOSTED_STAGE_LIMIT, MAX_LATENCY - elapsed)
 
 
@@ -437,12 +437,10 @@ def wait_for_preference_recovery(device, next_scan):
         read = sample("spawn", device, "defaults", "read", "-g")
         finished = time.monotonic()
         elapsed = finished - started
+        pause = isolated_read_pause(misses + 1, elapsed)
         if read is not None and elapsed < preference_stage_limit():
-            return pause_between_probes(finished, next_scan)
-        # Repeated global reads can keep the guest busy throughout recovery.
-        # Count each read and scan toward the spacing between starts.
+            return pause_between_probes(finished, next_scan, pause=pause)
         misses += 1
-        pause = isolated_read_pause(misses, elapsed)
         # Stock widgets can launch between the usual 15s snapshots.
         # During sustained stalls after a long boot, check after 6s
         # instead. Keep the normal deadline for the next paired probe.
