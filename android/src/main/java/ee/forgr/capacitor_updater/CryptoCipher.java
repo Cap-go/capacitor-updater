@@ -40,6 +40,29 @@ public class CryptoCipher {
     private static volatile Logger logger;
     private static final Object LOGGER_LOCK = new Object();
     private static final String DOWNLOAD_STOPPED_ERROR = "download_stopped";
+    private static final long ASYNC_DECRYPT_THRESHOLD_BYTES = 512L * 1024L;
+    private static final ThreadLocal<MessageDigest> SHA256_CACHE = new ThreadLocal<>();
+
+    static MessageDigest acquireSha256() throws IOException {
+        MessageDigest cached = SHA256_CACHE.get();
+        if (cached != null) {
+            cached.reset();
+            return cached;
+        }
+        try {
+            MessageDigest created = MessageDigest.getInstance("SHA-256");
+            SHA256_CACHE.set(created);
+            return created;
+        } catch (NoSuchAlgorithmException error) {
+            throw new IOException("SHA-256 algorithm not available", error);
+        }
+    }
+
+    static String sha256Hex(final byte[] bytes, final int offset, final int length) throws IOException {
+        MessageDigest digest = acquireSha256();
+        digest.update(bytes, offset, length);
+        return digestToHex(digest);
+    }
 
     public static void setLogger(Logger loggerInstance) {
         synchronized (LOGGER_LOCK) {
@@ -206,11 +229,19 @@ public class CryptoCipher {
             throw new IOException("Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo CLI.");
         }
         final String actual = calcChecksumOrThrow(file, shouldStop);
-        if (!expectedCiphertextSha256.equalsIgnoreCase(actual)) {
+        verifyCiphertextDigest(actual, expectedCiphertextSha256);
+    }
+
+    /** Rejects unless {@code actualCiphertextSha256} matches the signed ciphertext checksum. Runs before decryption. */
+    static void verifyCiphertextDigest(final String actualCiphertextSha256, final String expectedCiphertextSha256) throws IOException {
+        if (!isSha256Hex(expectedCiphertextSha256)) {
+            throw new IOException("Encrypted bundle has no signed ciphertext checksum. Re-upload the bundle with a current Capgo CLI.");
+        }
+        if (actualCiphertextSha256 == null || !expectedCiphertextSha256.equalsIgnoreCase(actualCiphertextSha256)) {
             final Logger log = logger;
             if (log != null) {
                 log.error("Encrypted file checksum mismatch, refusing to decrypt");
-                log.debug("Expected: " + expectedCiphertextSha256 + ", Got: " + actual);
+                log.debug("Expected: " + expectedCiphertextSha256 + ", Got: " + actualCiphertextSha256);
             }
             throw new IOException(CIPHERTEXT_CHECKSUM_MISMATCH);
         }
@@ -299,6 +330,18 @@ public class CryptoCipher {
             BooleanSupplier shouldStop,
             MessageDigest plaintext
         ) throws IOException {
+            decryptFile(sourceFile, targetFile, expectedCiphertextSha256, allowEmptyOutput, shouldStop, plaintext, null);
+        }
+
+        void decryptFile(
+            File sourceFile,
+            File targetFile,
+            String expectedCiphertextSha256,
+            boolean allowEmptyOutput,
+            BooleanSupplier shouldStop,
+            MessageDigest plaintext,
+            String precomputedCiphertextSha256
+        ) throws IOException {
             if (!isEncrypted()) {
                 final Logger log = logger;
                 if (log != null) log.info("Encryption not set, no public key or session, ignored");
@@ -308,12 +351,61 @@ public class CryptoCipher {
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
             // Authenticate the encrypted bytes first: CBC padding is only ever checked on signed ciphertext.
-            verifyCiphertextChecksum(sourceFile, expectedCiphertextSha256, shouldStop);
+            if (precomputedCiphertextSha256 != null && !precomputedCiphertextSha256.isEmpty()) {
+                verifyCiphertextDigest(precomputedCiphertextSha256, expectedCiphertextSha256);
+            } else {
+                verifyCiphertextChecksum(sourceFile, expectedCiphertextSha256, shouldStop);
+            }
             if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
             PreparedKey key = key();
             decryptAesFile(sourceFile, targetFile, key.key, key.iv, allowEmptyOutput, shouldStop, plaintext);
+        }
+
+        byte[] decryptBytes(
+            byte[] cipherBytes,
+            int length,
+            String expectedCiphertextSha256,
+            String precomputedCiphertextSha256,
+            boolean allowEmptyOutput,
+            MessageDigest plaintext
+        ) throws IOException {
+            if (!isEncrypted()) {
+                final Logger log = logger;
+                if (log != null) log.info("Encryption not set, no public key or session, ignored");
+                byte[] copy = new byte[length];
+                System.arraycopy(cipherBytes, 0, copy, 0, length);
+                if (plaintext != null && length > 0) plaintext.update(copy, 0, length);
+                return copy;
+            }
+            String actualCipher =
+                precomputedCiphertextSha256 != null && !precomputedCiphertextSha256.isEmpty()
+                    ? precomputedCiphertextSha256
+                    : sha256Hex(cipherBytes, 0, length);
+            verifyCiphertextDigest(actualCipher, expectedCiphertextSha256);
+            if (length == 0) {
+                throw new IOException("Empty encrypted data");
+            }
+            PreparedKey key = key();
+            byte[] keyBytes = key.key.getEncoded();
+            if (keyBytes == null || keyBytes.length != 16) {
+                throw new IOException("AES file decryption failed: session key must be 16 bytes");
+            }
+            try {
+                Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+                cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(key.iv));
+                byte[] plain = cipher.doFinal(cipherBytes, 0, length);
+                if (!allowEmptyOutput && plain.length == 0) {
+                    throw new IOException("Empty decrypted data");
+                }
+                if (plaintext != null && plain.length > 0) {
+                    plaintext.update(plain, 0, plain.length);
+                }
+                return plain;
+            } catch (GeneralSecurityException e) {
+                throw new IOException("AES file decryption failed: " + e.getMessage(), e);
+            }
         }
     }
 
@@ -421,28 +513,100 @@ public class CryptoCipher {
         try {
             Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(iv));
-            byte[] inBuf = new byte[ioBufferBytes()];
-            // Reuse one output buffer. cipher.update(in) allocates a new byte[] per chunk.
-            byte[] outBuf = new byte[inBuf.length + 16];
+            final int bufSize = ioBufferBytes();
+            byte[] inBuf = new byte[bufSize];
+            final long inputLength = inputFile.length();
+            final boolean useAsyncWriter = inputLength > ASYNC_DECRYPT_THRESHOLD_BYTES;
             try (FileInputStream fis = new FileInputStream(inputFile); FileOutputStream fos = new FileOutputStream(tempFile)) {
-                int n;
-                while ((n = fis.read(inBuf)) != -1) {
-                    if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
-                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                if (useAsyncWriter) {
+                    // Overlap AES-CBC decrypt + SHA-256 with disk writes using two recycled buffers.
+                    final byte[] slotA = new byte[bufSize + 16];
+                    final byte[] slotB = new byte[bufSize + 16];
+                    final java.util.concurrent.ArrayBlockingQueue<Object> work = new java.util.concurrent.ArrayBlockingQueue<>(2);
+                    final java.util.concurrent.ArrayBlockingQueue<byte[]> free = new java.util.concurrent.ArrayBlockingQueue<>(2);
+                    free.add(slotA);
+                    free.add(slotB);
+                    final java.util.concurrent.atomic.AtomicReference<IOException> writeError =
+                        new java.util.concurrent.atomic.AtomicReference<>();
+                    final Object doneToken = new Object();
+                    Thread writerThread = null;
+                    try {
+                        writerThread = new Thread(() -> {
+                            try {
+                                while (true) {
+                                    Object item = work.take();
+                                    if (item == doneToken) break;
+                                    Object[] pair = (Object[]) item;
+                                    byte[] data = (byte[]) pair[0];
+                                    int len = (Integer) pair[1];
+                                    fos.write(data, 0, len);
+                                    free.put(data);
+                                }
+                            } catch (IOException ioe) {
+                                writeError.compareAndSet(null, ioe);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                                writeError.compareAndSet(null, new IOException(DOWNLOAD_STOPPED_ERROR, ie));
+                            }
+                        }, "capgo-aes-writer");
+                        writerThread.setDaemon(true);
+                        writerThread.start();
+                    } catch (Throwable spawnFailed) {
+                        writerThread = null;
                     }
-                    int outLen = cipher.update(inBuf, 0, n, outBuf, 0);
-                    if (outLen > 0) {
-                        fos.write(outBuf, 0, outLen);
-                        if (plaintext != null) plaintext.update(outBuf, 0, outLen);
+                    if (writerThread != null) {
+                        try {
+                            int n;
+                            while ((n = fis.read(inBuf)) != -1) {
+                                if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                                }
+                                IOException err = writeError.get();
+                                if (err != null) throw err;
+                                byte[] outBuf = free.take();
+                                int outLen = cipher.update(inBuf, 0, n, outBuf, 0);
+                                if (outLen > 0) {
+                                    if (plaintext != null) plaintext.update(outBuf, 0, outLen);
+                                    work.put(new Object[] { outBuf, outLen });
+                                } else {
+                                    free.put(outBuf);
+                                }
+                            }
+                            if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                            }
+                            IOException err = writeError.get();
+                            if (err != null) throw err;
+                            byte[] outBuf = free.take();
+                            int last = cipher.doFinal(outBuf, 0);
+                            if (last > 0) {
+                                if (plaintext != null) plaintext.update(outBuf, 0, last);
+                                work.put(new Object[] { outBuf, last });
+                            } else {
+                                free.put(outBuf);
+                            }
+                            work.put(doneToken);
+                            writerThread.join();
+                            err = writeError.get();
+                            if (err != null) throw err;
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(DOWNLOAD_STOPPED_ERROR, ie);
+                        } finally {
+                            if (writerThread.isAlive()) {
+                                writerThread.interrupt();
+                                try {
+                                    writerThread.join(2000L);
+                                } catch (InterruptedException ignored) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            }
+                        }
+                    } else {
+                        decryptAesInline(fis, fos, cipher, inBuf, new byte[bufSize + 16], shouldStop, plaintext);
                     }
-                }
-                if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
-                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                }
-                int last = cipher.doFinal(outBuf, 0);
-                if (last > 0) {
-                    fos.write(outBuf, 0, last);
-                    if (plaintext != null) plaintext.update(outBuf, 0, last);
+                } else {
+                    decryptAesInline(fis, fos, cipher, inBuf, new byte[bufSize + 16], shouldStop, plaintext);
                 }
             }
             if (!allowEmptyOutput && tempFile.length() == 0) {
@@ -456,6 +620,36 @@ public class CryptoCipher {
             if (tempFile != null && tempFile.exists()) {
                 tempFile.delete();
             }
+        }
+    }
+
+    private static void decryptAesInline(
+        FileInputStream fis,
+        FileOutputStream fos,
+        Cipher cipher,
+        byte[] inBuf,
+        byte[] outBuf,
+        BooleanSupplier shouldStop,
+        MessageDigest plaintext
+    ) throws IOException, GeneralSecurityException {
+        int n;
+        while ((n = fis.read(inBuf)) != -1) {
+            if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
+            int outLen = cipher.update(inBuf, 0, n, outBuf, 0);
+            if (outLen > 0) {
+                fos.write(outBuf, 0, outLen);
+                if (plaintext != null) plaintext.update(outBuf, 0, outLen);
+            }
+        }
+        if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+            throw new IOException(DOWNLOAD_STOPPED_ERROR);
+        }
+        int last = cipher.doFinal(outBuf, 0);
+        if (last > 0) {
+            fos.write(outBuf, 0, last);
+            if (plaintext != null) plaintext.update(outBuf, 0, last);
         }
     }
 

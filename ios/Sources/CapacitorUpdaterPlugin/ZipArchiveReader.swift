@@ -145,6 +145,191 @@ final class ZipArchiveReader {
         }
     }
 
+    private struct LocalHeader {
+        let flags: UInt16
+        let method: UInt16
+        let nameLength: UInt64
+        let extraLength: UInt64
+        let signature: UInt32
+    }
+
+    private func readLocalHeader(for entry: ZipEntry) throws -> LocalHeader {
+        var headerBuf = (
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0)
+        )
+        return try withUnsafeMutableBytes(of: &headerBuf) { raw in
+            guard entry.localHeaderOffset <= fileSize,
+                  UInt64(Self.localFileHeaderSize) <= fileSize - entry.localHeaderOffset else {
+                throw ZipError.invalidCentralDirectory
+            }
+            try ZipBytes.readExactly(
+                handle: fileHandle,
+                into: raw.baseAddress!,
+                at: entry.localHeaderOffset,
+                count: Self.localFileHeaderSize
+            )
+            func u16(_ off: Int) -> UInt16 { UInt16(raw[off]) | (UInt16(raw[off + 1]) << 8) }
+            func u32(_ off: Int) -> UInt32 {
+                UInt32(raw[off])
+                    | (UInt32(raw[off + 1]) << 8)
+                    | (UInt32(raw[off + 2]) << 16)
+                    | (UInt32(raw[off + 3]) << 24)
+            }
+            return LocalHeader(
+                flags: u16(6),
+                method: u16(8),
+                nameLength: UInt64(u16(26)),
+                extraLength: UInt64(u16(28)),
+                signature: u32(0)
+            )
+        }
+    }
+
+    private static func writeAllDescriptor(_ outFd: Int32, ptr: UnsafeRawPointer, count: Int) throws {
+        var writtenTotal = 0
+        while writtenTotal < count {
+            let written = Darwin.write(outFd, ptr.advanced(by: writtenTotal), count - writtenTotal)
+            if written < 0 && errno == EINTR { continue }
+            guard written > 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            writtenTotal += written
+        }
+    }
+
+    private func extractStoredToDescriptor(
+        _ entry: ZipEntry,
+        dataOffset: UInt64,
+        fd outFd: Int32,
+        readBuffer: UnsafeMutablePointer<UInt8>,
+        bufferSize: Int
+    ) throws {
+        guard entry.compressedSize == entry.uncompressedSize else { throw ZipError.corruptedEntryData }
+        guard entry.uncompressedSize <= fileSize, dataOffset <= fileSize - entry.uncompressedSize else {
+            throw ZipError.truncatedEntryData
+        }
+        var remaining = entry.uncompressedSize
+        var cursor = dataOffset
+        while remaining > 0 {
+            let chunk = Int(min(UInt64(bufferSize), remaining))
+            try ZipBytes.readExactly(
+                handle: fileHandle,
+                into: readBuffer,
+                at: cursor,
+                count: chunk,
+                eofError: .truncatedEntryData
+            )
+            try Self.writeAllDescriptor(outFd, ptr: readBuffer, count: chunk)
+            cursor += UInt64(chunk)
+            remaining -= UInt64(chunk)
+        }
+    }
+
+    private func extractDeflateToDescriptor(
+        _ entry: ZipEntry,
+        dataOffset: UInt64,
+        fd outFd: Int32,
+        readBuffer: UnsafeMutablePointer<UInt8>,
+        inflateBuffer: UnsafeMutablePointer<UInt8>,
+        bufferSize: Int
+    ) throws {
+        if entry.compressedSize == 0 && entry.uncompressedSize == 0 { return }
+        guard entry.compressedSize <= fileSize, dataOffset <= fileSize - entry.compressedSize else {
+            throw ZipError.truncatedEntryData
+        }
+        let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { stream.deallocate() }
+        guard compression_stream_init(
+            stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB
+        ) == COMPRESSION_STATUS_OK else {
+            throw ZipError.corruptedEntryData
+        }
+        defer { compression_stream_destroy(stream) }
+        var remaining = entry.compressedSize
+        var cursor = dataOffset
+        stream.pointee.src_ptr = UnsafePointer(readBuffer)
+        stream.pointee.src_size = 0
+        var producedTotal: UInt64 = 0
+        var finished = false
+        while !finished {
+            if stream.pointee.src_size == 0 && remaining > 0 {
+                let chunk = Int(min(UInt64(bufferSize), remaining))
+                try ZipBytes.readExactly(
+                    handle: fileHandle,
+                    into: readBuffer,
+                    at: cursor,
+                    count: chunk,
+                    eofError: .truncatedEntryData
+                )
+                stream.pointee.src_ptr = UnsafePointer(readBuffer)
+                stream.pointee.src_size = chunk
+                cursor += UInt64(chunk)
+                remaining -= UInt64(chunk)
+            }
+            stream.pointee.dst_ptr = inflateBuffer
+            stream.pointee.dst_size = bufferSize
+            let flags = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+            let status = compression_stream_process(stream, flags)
+            let produced = bufferSize - stream.pointee.dst_size
+            if produced > 0 {
+                let (nextProduced, addOverflow) = producedTotal.addingReportingOverflow(UInt64(produced))
+                guard !addOverflow, nextProduced <= entry.uncompressedSize else { throw ZipError.corruptedEntryData }
+                producedTotal = nextProduced
+                try Self.writeAllDescriptor(outFd, ptr: inflateBuffer, count: produced)
+            }
+            switch status {
+            case COMPRESSION_STATUS_END:
+                guard producedTotal == entry.uncompressedSize else { throw ZipError.corruptedEntryData }
+                finished = true
+            case COMPRESSION_STATUS_OK:
+                if remaining == 0 && stream.pointee.src_size == 0 && produced == 0 {
+                    throw ZipError.truncatedEntryData
+                }
+            default:
+                throw ZipError.corruptedEntryData
+            }
+        }
+    }
+
+    /// Zero-allocation extraction of a regular file entry straight to an open POSIX descriptor.
+    func extractToDescriptor(
+        _ entry: ZipEntry,
+        fd outFd: Int32,
+        readBuffer: UnsafeMutablePointer<UInt8>,
+        inflateBuffer: UnsafeMutablePointer<UInt8>,
+        bufferSize: Int
+    ) throws {
+        guard bufferSize > 0 else { throw ZipError.invalidBufferSize }
+        if entry.type == .directory { return }
+        if entry.isEncrypted { throw ZipError.encryptedEntry }
+        let header = try readLocalHeader(for: entry)
+        guard header.signature == Self.localFileHeaderSignature else { throw ZipError.invalidLocalFileHeader }
+        if header.flags & 0x0001 != 0 { throw ZipError.encryptedEntry }
+        let headerLength = UInt64(Self.localFileHeaderSize) + header.nameLength + header.extraLength
+        let (dataOffset, overflow) = entry.localHeaderOffset.addingReportingOverflow(headerLength)
+        guard !overflow, dataOffset <= fileSize else { throw ZipError.invalidLocalFileHeader }
+        switch header.method {
+        case Self.compressionMethodStored:
+            try extractStoredToDescriptor(
+                entry, dataOffset: dataOffset, fd: outFd, readBuffer: readBuffer, bufferSize: bufferSize
+            )
+        case Self.compressionMethodDeflate:
+            try extractDeflateToDescriptor(
+                entry,
+                dataOffset: dataOffset,
+                fd: outFd,
+                readBuffer: readBuffer,
+                inflateBuffer: inflateBuffer,
+                bufferSize: bufferSize
+            )
+        default:
+            throw ZipError.unsupportedCompressionMethod(header.method)
+        }
+    }
+
     /// Reads the full contents of a small entry (e.g. a symlink target), refusing entries larger than `maxBytes`.
     func readSmallEntry(_ entry: ZipEntry, maxBytes: Int, bufferSize: Int) throws -> Data {
         var result = Data()
