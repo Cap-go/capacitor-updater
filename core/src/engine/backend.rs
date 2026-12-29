@@ -347,21 +347,35 @@ impl Engine {
         }
     }
 
-    fn persist_default_channel_from_response(
+    fn persist_default_channel_from_response_inner(
         &self,
         persist_key: Option<&str>,
         config_default_channel: &str,
         channel: Option<&str>,
         status: Option<&str>,
+        on_commit: Option<&dyn Fn(bool)>,
     ) {
         let Some(channel_name) = channel
             .map(str::trim)
             .filter(|c| !c.is_empty() && *c != crate::bundle::ID_BUILTIN)
         else {
+            if status != Some("default") {
+                let _channel_guard = self
+                    .default_channel_lock
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if let Some(commit) = on_commit {
+                    commit(true);
+                }
+            }
             return;
         };
         if status == Some("default") {
             // Do NOT persist status="default". If a stale non-setChannel override matches, clear it.
+            let _channel_guard = self
+                .default_channel_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let persisted = persist_key
                 .filter(|k| !k.is_empty())
                 .and_then(|k| self.host.kv_get(k, None))
@@ -371,26 +385,43 @@ impl Engine {
                 .host
                 .kv_get(super::plugin::keys::DEFAULT_CHANNEL_FROM_SET_CHANNEL, None)
                 .is_some_and(|v| v == "true");
+            let mut cleared = false;
             if persisted.as_deref() == Some(channel_name) && !from_set_channel {
                 self.config_mut().default_channel = config_default_channel.to_string();
                 self.persist_default_channel(persist_key, None);
                 self.set_default_channel_from_set_channel(persist_key, None);
+                cleared = true;
+            }
+            if cleared {
+                if let Some(commit) = on_commit {
+                    commit(true);
+                }
+                drop(_channel_guard);
                 self.host.info(format!(
                     "defaultChannel cleared stale getChannel() fallback: {channel_name}"
                 ));
             }
             return;
         }
-        let current_channel = self.config().default_channel.clone();
-        let preserve_marker = self
-            .host
-            .kv_get(super::plugin::keys::DEFAULT_CHANNEL_FROM_SET_CHANNEL, None)
-            .is_some_and(|v| v == "true")
-            && channel_name == current_channel;
-        self.config_mut().default_channel = channel_name.to_string();
-        self.persist_default_channel(persist_key, Some(channel_name));
-        if !preserve_marker {
-            self.set_default_channel_from_set_channel(persist_key, Some("false"));
+        {
+            let _channel_guard = self
+                .default_channel_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let current_channel = self.config().default_channel.clone();
+            let preserve_marker = self
+                .host
+                .kv_get(super::plugin::keys::DEFAULT_CHANNEL_FROM_SET_CHANNEL, None)
+                .is_some_and(|v| v == "true")
+                && channel_name == current_channel;
+            self.config_mut().default_channel = channel_name.to_string();
+            self.persist_default_channel(persist_key, Some(channel_name));
+            if !preserve_marker {
+                self.set_default_channel_from_set_channel(persist_key, Some("false"));
+            }
+            if let Some(commit) = on_commit {
+                commit(true);
+            }
         }
         self.host
             .info(format!("defaultChannel synchronized from getChannel(): {channel_name}"));
@@ -402,14 +433,33 @@ impl Engine {
         config_default_channel: &str,
         allow_set_default_channel: bool,
     ) -> Json {
+        self.unset_channel_with_commit(persist_key, config_default_channel, allow_set_default_channel, None)
+    }
+
+    pub(crate) fn unset_channel_with_commit(
+        &self,
+        persist_key: Option<&str>,
+        config_default_channel: &str,
+        allow_set_default_channel: bool,
+        on_commit: Option<&dyn Fn(bool)>,
+    ) -> Json {
         if !allow_set_default_channel {
             self.host
                 .error("unsetChannel is disabled by allowSetDefaultChannel config");
             return error_map("disabled_by_config", "unsetChannel is disabled by configuration");
         }
-        self.persist_default_channel(persist_key, None);
-        self.set_default_channel_from_set_channel(persist_key, None);
-        self.config_mut().default_channel = config_default_channel.to_string();
+        {
+            let _channel_guard = self
+                .default_channel_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.persist_default_channel(persist_key, None);
+            self.set_default_channel_from_set_channel(persist_key, None);
+            self.config_mut().default_channel = config_default_channel.to_string();
+            if let Some(commit) = on_commit {
+                commit(true);
+            }
+        }
         self.host.info(format!(
             "Persisted defaultChannel cleared, reverted to config value: {config_default_channel}"
         ));
@@ -425,6 +475,23 @@ impl Engine {
         persist_key: Option<&str>,
         allow_set_default_channel: bool,
         config_default_channel: &str,
+    ) -> Json {
+        self.set_channel_with_commit(
+            channel,
+            persist_key,
+            allow_set_default_channel,
+            config_default_channel,
+            None,
+        )
+    }
+
+    pub(crate) fn set_channel_with_commit(
+        &self,
+        channel: &str,
+        persist_key: Option<&str>,
+        allow_set_default_channel: bool,
+        config_default_channel: &str,
+        on_commit: Option<&dyn Fn(bool)>,
     ) -> Json {
         if !allow_set_default_channel {
             self.host
@@ -444,15 +511,28 @@ impl Engine {
         if res.contains_key("error") {
             return res;
         }
-        if res.get("unset").and_then(Value::as_bool) == Some(true) {
-            self.persist_default_channel(persist_key, None);
-            self.set_default_channel_from_set_channel(persist_key, None);
-            self.config_mut().default_channel = config_default_channel.to_string();
+        let unset = res.get("unset").and_then(Value::as_bool) == Some(true);
+        {
+            let _channel_guard = self
+                .default_channel_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if unset {
+                self.persist_default_channel(persist_key, None);
+                self.set_default_channel_from_set_channel(persist_key, None);
+                self.config_mut().default_channel = config_default_channel.to_string();
+            } else {
+                self.config_mut().default_channel = channel.to_string();
+                self.persist_default_channel(persist_key, Some(channel));
+                self.set_default_channel_from_set_channel(persist_key, Some("true"));
+            }
+            if let Some(commit) = on_commit {
+                commit(true);
+            }
+        }
+        if unset {
             self.host.info("Public channel requested, channel override removed");
         } else {
-            self.config_mut().default_channel = channel.to_string();
-            self.persist_default_channel(persist_key, Some(channel));
-            self.set_default_channel_from_set_channel(persist_key, Some("true"));
             self.host.info(format!("defaultChannel persisted locally: {channel}"));
         }
         res
@@ -463,6 +543,15 @@ impl Engine {
     }
 
     pub fn get_channel_with_config_default(&self, persist_key: Option<&str>, config_default_channel: &str) -> Json {
+        self.get_channel_with_config_default_with_commit(persist_key, config_default_channel, None)
+    }
+
+    pub(crate) fn get_channel_with_config_default_with_commit(
+        &self,
+        persist_key: Option<&str>,
+        config_default_channel: &str,
+        on_commit: Option<&dyn Fn(bool)>,
+    ) -> Json {
         if self.is_remote_blocked() {
             return self.remote_blocked_error();
         }
@@ -511,11 +600,12 @@ impl Engine {
             );
             return ret;
         }
-        self.persist_default_channel_from_response(
+        self.persist_default_channel_from_response_inner(
             persist_key,
             config_default_channel,
             object.get("channel").and_then(Value::as_str),
             object.get("status").and_then(Value::as_str),
+            on_commit,
         );
         object
     }
