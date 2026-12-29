@@ -118,6 +118,25 @@ public class NativeContractTest {
         return comparison == 0 ? "same" : "above";
     }
 
+    /** Expected values for Android: {@code expect}, overridden by {@code platformExpect.android} where v8 platforms differ. */
+    private static JSONObject platformExpect(final JSONObject testCase) throws Exception {
+        JSONObject expect = testCase.getJSONObject("expect");
+        JSONObject overrides = testCase.optJSONObject("platformExpect");
+        JSONObject android = overrides == null ? null : overrides.optJSONObject("android");
+        return android == null ? expect : android;
+    }
+
+    /** Silent updater whose stats calls stay local (no prefs or network in unit tests). */
+    private static CapgoUpdater contractUpdater() {
+        return new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(final String action) {}
+
+            @Override
+            public void sendStats(final String action, final String versionName) {}
+        };
+    }
+
     @Test
     public void builtinMinimumMatchesNativeContract() throws Exception {
         JSONArray cases = contract().getJSONArray("builtinMinimum");
@@ -125,11 +144,20 @@ public class NativeContractTest {
             JSONObject testCase = cases.getJSONObject(index);
             String id = testCase.getString("id");
             JSONObject input = testCase.getJSONObject("input");
-            JSONObject expect = testCase.getJSONObject("expect");
+            JSONObject expect = platformExpect(testCase);
             String order = orderName(
                 CapgoUpdater.compareCoreVersionStrings(input.getString("bundleVersion"), input.getString("nativeVersion"))
             );
-            boolean blocked = input.getBoolean("builtinMinimum") && "below".equals(order);
+            CapgoUpdater updater = contractUpdater();
+            updater.builtinMinimum = input.getBoolean("builtinMinimum");
+            updater.versionBuild = input.getString("nativeVersion");
+            boolean blocked;
+            try {
+                updater.requireVersionNotBelowBuiltin(input.getString("bundleVersion"));
+                blocked = false;
+            } catch (IOException error) {
+                blocked = true;
+            }
 
             assertEquals(id, expect.getString("order"), order);
             assertEquals(id, expect.getBoolean("blocked"), blocked);
@@ -166,32 +194,35 @@ public class NativeContractTest {
             JSONObject input = testCase.getJSONObject("input");
             JSONObject expect = testCase.getJSONObject("expect");
             boolean valid = CryptoCipher.isValidSessionKey(input.getString("sessionKey"));
+            CapgoUpdater updater = contractUpdater();
+            // The gate only checks presence; a placeholder avoids needing a real RSA key here.
+            updater.publicKey = input.getBoolean("publicKeyPresent") ? "contract-public-key" : "";
+            boolean required;
+            try {
+                updater.requireSessionKeyForEncryptedUpdate(input.getString("sessionKey"));
+                required = false;
+            } catch (IOException error) {
+                required = true;
+            }
 
             assertEquals(id, expect.getBoolean("sessionKeyValid"), valid);
-            assertEquals(id, expect.getBoolean("required"), input.getBoolean("publicKeyPresent") && !valid);
+            assertEquals(id, expect.getBoolean("required"), required);
         }
     }
 
     @Test
-    public void ciphertextChecksumMatchesNativeContract() throws Exception {
-        JSONArray cases = contract().getJSONArray("ciphertextChecksum");
+    public void checksumDigestMatchesNativeContract() throws Exception {
+        JSONArray cases = contract().getJSONArray("checksumDigest");
         for (int index = 0; index < cases.length(); index++) {
             JSONObject testCase = cases.getJSONObject(index);
             String id = testCase.getString("id");
-            JSONObject input = testCase.getJSONObject("input");
             Path file = Files.createTempFile("native-contract-checksum", ".bin");
-            String result;
             try {
-                Files.write(file, input.getString("content").getBytes(StandardCharsets.UTF_8));
-                CryptoCipher.verifyCiphertextChecksum(file.toFile(), nullableString(input, "expectedSha256"));
-                result = "ok";
-            } catch (IOException error) {
-                result = CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH.equals(error.getMessage()) ? "mismatch" : "missing";
+                Files.write(file, testCase.getJSONObject("input").getString("content").getBytes(StandardCharsets.UTF_8));
+                assertEquals(id, testCase.getJSONObject("expect").getString("sha256"), CryptoCipher.calcChecksumOrThrow(file.toFile()));
             } finally {
                 Files.deleteIfExists(file);
             }
-
-            assertEquals(id, testCase.getJSONObject("expect").getString("result"), result);
         }
     }
 

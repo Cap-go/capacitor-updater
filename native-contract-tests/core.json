@@ -400,7 +400,14 @@
       "expect": {
         "order": "same",
         "blocked": false
-      }
+      },
+      "platformExpect": {
+        "ios": {
+          "order": "unparseable",
+          "blocked": false
+        }
+      },
+      "note": "v8 iOS parses the version with the strict semver grammar (Int components, at most three), so the gate is skipped there; v9 aligns iOS with Android."
     },
     {
       "id": "builtin-minimum.bundle-fourth-component-ignored",
@@ -412,17 +419,24 @@
       "expect": {
         "order": "below",
         "blocked": true
-      }
+      },
+      "platformExpect": {
+        "ios": {
+          "order": "unparseable",
+          "blocked": false
+        }
+      },
+      "note": "v8 iOS parses the version with the strict semver grammar (Int components, at most three), so the gate is skipped there; v9 aligns iOS with Android."
     },
     {
-      "id": "builtin-minimum.whitespace-ignored",
+      "id": "builtin-minimum.leading-whitespace-unparseable",
       "input": {
         "bundleVersion": " 2.0.0",
         "nativeVersion": "2.0.0",
         "builtinMinimum": true
       },
       "expect": {
-        "order": "same",
+        "order": "unparseable",
         "blocked": false
       }
     },
@@ -436,7 +450,14 @@
       "expect": {
         "order": "above",
         "blocked": false
-      }
+      },
+      "platformExpect": {
+        "ios": {
+          "order": "unparseable",
+          "blocked": false
+        }
+      },
+      "note": "v8 iOS parses the version with the strict semver grammar (Int components, at most three), so the gate is skipped there; v9 aligns iOS with Android."
     },
     {
       "id": "builtin-minimum.large-component-below",
@@ -448,7 +469,14 @@
       "expect": {
         "order": "below",
         "blocked": true
-      }
+      },
+      "platformExpect": {
+        "ios": {
+          "order": "unparseable",
+          "blocked": false
+        }
+      },
+      "note": "v8 iOS parses the version with the strict semver grammar (Int components, at most three), so the gate is skipped there; v9 aligns iOS with Android."
     },
     {
       "id": "builtin-minimum.bundle-unparseable",
@@ -690,98 +718,6 @@
       }
     }
   ],
-  "ciphertextChecksum": [
-    {
-      "id": "ciphertext-checksum.match",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b4717413012"
-      },
-      "expect": {
-        "result": "ok"
-      }
-    },
-    {
-      "id": "ciphertext-checksum.match-uppercase",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": "5D094A5315A88A74B04600DDAB277A16A6764F2D22C5A0291E563B4717413012"
-      },
-      "expect": {
-        "result": "ok"
-      }
-    },
-    {
-      "id": "ciphertext-checksum.mismatch",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000"
-      },
-      "expect": {
-        "result": "mismatch"
-      }
-    },
-    {
-      "id": "ciphertext-checksum.mismatch-one-nibble",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b4717413013"
-      },
-      "expect": {
-        "result": "mismatch"
-      }
-    },
-    {
-      "id": "ciphertext-checksum.null",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": null
-      },
-      "expect": {
-        "result": "missing"
-      }
-    },
-    {
-      "id": "ciphertext-checksum.empty",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": ""
-      },
-      "expect": {
-        "result": "missing"
-      }
-    },
-    {
-      "id": "ciphertext-checksum.too-short",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b471741301"
-      },
-      "expect": {
-        "result": "missing"
-      }
-    },
-    {
-      "id": "ciphertext-checksum.too-long",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b47174130120"
-      },
-      "expect": {
-        "result": "missing"
-      }
-    },
-    {
-      "id": "ciphertext-checksum.non-hex",
-      "input": {
-        "content": "capgo-contract",
-        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b471741301g"
-      },
-      "expect": {
-        "result": "missing"
-      }
-    }
-  ],
   "allowSetDefaultChannel": [
     {
       "id": "allow-set-default-channel.set-disabled",
@@ -805,6 +741,35 @@
       "expect": {
         "error": "disabled_by_config",
         "message": "unsetChannel is disabled by configuration"
+      }
+    }
+  ],
+  "checksumDigest": [
+    {
+      "id": "checksum-digest.ascii",
+      "input": {
+        "content": "capgo-contract"
+      },
+      "expect": {
+        "sha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b4717413012"
+      }
+    },
+    {
+      "id": "checksum-digest.empty",
+      "input": {
+        "content": ""
+      },
+      "expect": {
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "id": "checksum-digest.utf8",
+      "input": {
+        "content": "capgo ✓ 更新"
+      },
+      "expect": {
+        "sha256": "cdbf555312eab5bf5442cac03b9355860ffe796d3e59884f620835875a6ddc9a"
       }
     }
   ]
