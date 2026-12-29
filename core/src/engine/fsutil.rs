@@ -85,6 +85,26 @@ pub fn write_atomically(destination: &Path, data: &[u8]) -> io::Result<()> {
 
 /// Maximum uncompressed size accepted for a single manifest file (512 MiB).
 pub(crate) const MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum size accepted for small persisted/asset JSON metadata files (16 MiB).
+pub(crate) const MAX_METADATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn read_limited(reader: &mut dyn Read, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("File exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_file_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    read_limited(&mut { file }, max_bytes)
+}
 
 /// Streams `reader` into `destination` (temp + rename) and returns its SHA-256.
 /// With `expected`, the file is only put in place when the hash matches

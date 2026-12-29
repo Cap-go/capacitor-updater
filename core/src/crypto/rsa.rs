@@ -72,12 +72,19 @@ impl RsaPublicKey {
     }
 
     pub fn from_der(der: &[u8]) -> CoreResult<Self> {
+        Self::from_der_inner(der, true)
+    }
+
+    fn from_der_inner(der: &[u8], allow_spki: bool) -> CoreResult<Self> {
         let (sequence, trailing) = expect_tlv(der, TAG_SEQUENCE)?;
         if !trailing.is_empty() {
             return Err(invalid_key("Trailing data after public key"));
         }
         let (first_tag, _, _) = read_tlv(sequence)?;
         if first_tag == TAG_SEQUENCE {
+            if !allow_spki {
+                return Err(invalid_key("Nested SubjectPublicKeyInfo is not allowed"));
+            }
             // SubjectPublicKeyInfo { AlgorithmIdentifier, BIT STRING { RSAPublicKey } }
             let (algorithm, rest) = expect_tlv(sequence, TAG_SEQUENCE)?;
             let (oid_tag, oid, _) = read_tlv(algorithm)?;
@@ -89,7 +96,7 @@ impl RsaPublicKey {
             if unused_bits != 0 {
                 return Err(invalid_key("Unexpected key bit string padding"));
             }
-            return Self::from_der(pkcs1);
+            return Self::from_der_inner(pkcs1, false);
         }
 
         // RSAPublicKey { modulus INTEGER, publicExponent INTEGER }
@@ -336,5 +343,58 @@ mod tests {
             RsaPublicKey::from_der(&[0x30, 0x00]).unwrap_err().code,
             "invalid_public_key"
         );
+    }
+
+    fn wrap_spki(inner: &[u8]) -> Vec<u8> {
+        fn push_len(out: &mut Vec<u8>, len: usize) {
+            if len < 0x80 {
+                out.push(len as u8);
+            } else {
+                let mut bytes = len.to_be_bytes().to_vec();
+                while bytes.first() == Some(&0) {
+                    bytes.remove(0);
+                }
+                out.push(0x80 | bytes.len() as u8);
+                out.extend_from_slice(&bytes);
+            }
+        }
+        let mut alg = Vec::new();
+        alg.push(0x06);
+        push_len(&mut alg, RSA_ENCRYPTION_OID.len());
+        alg.extend_from_slice(RSA_ENCRYPTION_OID);
+        alg.extend_from_slice(&[0x05, 0x00]);
+        let mut alg_seq = vec![TAG_SEQUENCE];
+        push_len(&mut alg_seq, alg.len());
+        alg_seq.extend_from_slice(&alg);
+        let mut bits = vec![TAG_BIT_STRING];
+        push_len(&mut bits, 1 + inner.len());
+        bits.push(0x00);
+        bits.extend_from_slice(inner);
+        let mut seq = vec![TAG_SEQUENCE];
+        push_len(&mut seq, alg_seq.len() + bits.len());
+        seq.extend_from_slice(&alg_seq);
+        seq.extend_from_slice(&bits);
+        seq
+    }
+
+    #[test]
+    fn rejects_nested_spki_without_stack_overflow() {
+        let two_deep = wrap_spki(&wrap_spki(&[0x30, 0x00]));
+        assert_eq!(
+            RsaPublicKey::from_der(&two_deep).unwrap_err().code,
+            "invalid_public_key"
+        );
+
+        let mut der = vec![0x30, 0x00];
+        for _ in 0..4000 {
+            der = wrap_spki(&der);
+        }
+        let result = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || RsaPublicKey::from_der(&der).unwrap_err().code)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(result, "invalid_public_key");
     }
 }

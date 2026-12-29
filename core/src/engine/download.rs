@@ -1107,9 +1107,9 @@ impl Engine {
                     content_range = head.header("Content-Range").map(str::to_string);
                     body_len = head.content_length;
                     let append = crate::http::should_append_http_body(plan.response_code, existing as i64);
-                    expected_total = head
-                        .content_length
-                        .map(|length| if append { length + offset } else { length });
+                    expected_total =
+                        head.content_length
+                            .map(|length| if append { length.saturating_add(offset) } else { length });
                     if let (Some(total), Some(free)) = (expected_total, self.available_space_for(temp)) {
                         if free < total.saturating_mul(2) {
                             return Err(NetError {
@@ -1219,14 +1219,20 @@ impl Engine {
         let incomplete = |reason: &str| Err((CoreError::new("incomplete_download", reason.to_string()), true));
         if plan_status == 206 {
             match crate::http::parse_content_range(content_range.as_deref()) {
-                Some(range) if range.total >= 0 => {
-                    if range.start as u64 != offset {
+                Some(range) if range.total >= 0 && range.start >= 0 && range.end >= range.start => {
+                    let start = range.start as u64;
+                    let end = range.end as u64;
+                    let total = range.total as u64;
+                    if start != offset {
                         return incomplete("content_range_mismatch");
                     }
-                    if length - offset != (range.end - range.start + 1) as u64 {
+                    let Some(expected_chunk) = end.checked_sub(start).and_then(|diff| diff.checked_add(1)) else {
+                        return incomplete("incomplete_content_range");
+                    };
+                    if length.checked_sub(offset) != Some(expected_chunk) {
                         return incomplete("incomplete_content_range");
                     }
-                    if length != range.total as u64 {
+                    if length != total {
                         return incomplete("incomplete_download");
                     }
                 }
@@ -1466,5 +1472,57 @@ mod tests {
             android_actions.iter().any(|action| action == "insufficient_disk_space"),
             "expected Android insufficient_disk_space stat: {android_actions:?}"
         );
+    }
+
+    #[test]
+    fn partial_content_range_max_i64_and_shrunk_partial_do_not_overflow_or_panic() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\n\
+                 Content-Range: bytes 0-{0}/{0}\r\n\
+                 Content-Length: 4\r\n\
+                 Connection: close\r\n\r\ntest",
+                i64::MAX
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let host = Arc::new(MemoryHost::default());
+        let engine = Engine::new(
+            host,
+            &json!({
+                "platform": "ios",
+                "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                "storageRoot": dir.path().to_string_lossy(),
+                "cacheDir": dir.path().join("cache").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap();
+        let temp = dir.path().join("partial.tmp");
+        let cancel = Cancel::default();
+        let sink = fsutil::StreamSink::None;
+        let err = engine
+            .transfer_zip_once(
+                &format!("http://127.0.0.1:{port}/u.zip"),
+                "2.0.0",
+                "id-max",
+                &temp,
+                &cancel,
+                &sink,
+            )
+            .unwrap_err()
+            .0;
+        assert_eq!(err.code, "incomplete_download");
+        let _ = server.join();
     }
 }

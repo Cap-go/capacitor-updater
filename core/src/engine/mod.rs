@@ -201,21 +201,25 @@ impl Engine {
         let allow_downgrade = config.allow_https_to_http_redirect;
         let https_only = config.https_only;
         let http3 = config.http3;
-        let engine = Arc::new_cyclic(|weak| Self {
-            http: Http::new(host.clone(), user_agent, timeout),
-            host,
-            config: RwLock::new(Arc::new(config)),
-            stats: stats::StatsState::default(),
-            reset_epoch: std::sync::atomic::AtomicU64::new(0),
-            active_bundle_lock: Mutex::new(()),
-            active_bundle_generation: std::sync::atomic::AtomicU64::new(0),
-            storage_coord_cache: Mutex::new(None),
-            plugin: plugin::Plugin::default(),
-            downloads_detached: Default::default(),
-            last_version_floor_rejection: Mutex::new(None),
-            #[cfg(any(test, feature = "test-support"))]
-            free_space_override: Mutex::new(None),
-            weak: weak.clone(),
+        let engine = Arc::new_cyclic(|weak| {
+            let guarded_host: Arc<dyn Host> =
+                Arc::new(crate::host::EngineHostGuard::new(host.clone(), weak.as_ptr() as usize));
+            Self {
+                http: Http::new(host, user_agent, timeout),
+                host: guarded_host,
+                config: RwLock::new(Arc::new(config)),
+                stats: stats::StatsState::default(),
+                reset_epoch: std::sync::atomic::AtomicU64::new(0),
+                active_bundle_lock: Mutex::new(()),
+                active_bundle_generation: std::sync::atomic::AtomicU64::new(0),
+                storage_coord_cache: Mutex::new(None),
+                plugin: plugin::Plugin::default(),
+                downloads_detached: Default::default(),
+                last_version_floor_rejection: Mutex::new(None),
+                #[cfg(any(test, feature = "test-support"))]
+                free_space_override: Mutex::new(None),
+                weak: weak.clone(),
+            }
         });
         engine.http.set_allow_https_to_http_redirect(allow_downgrade);
         engine.http.set_https_only(https_only);
@@ -283,6 +287,12 @@ impl Engine {
     /// Runs one engine operation (see `ops.rs`); unknown names fall back to the
     /// stateless core operations of [`crate::api`].
     pub fn call(&self, operation: &str, input: &Value) -> CoreResult<Value> {
+        if crate::host::is_in_kv_callback(self as *const Self as usize) {
+            return Err(CoreError::new(
+                "reentrant_host_callback",
+                "Engine calls are not allowed from inside kv callbacks",
+            ));
+        }
         let empty = Value::Object(Default::default());
         let input = if input.is_null() { &empty } else { input };
         if !input.is_object() {
@@ -315,5 +325,78 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shutdown_stats();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::MemoryHost;
+    use serde_json::json;
+
+    struct ReentrantKvHost {
+        inner: MemoryHost,
+        engine: Mutex<Option<Weak<Engine>>>,
+        trigger_key: &'static str,
+        reentry_error: Mutex<Option<String>>,
+    }
+
+    impl Host for ReentrantKvHost {
+        fn log(&self, level: crate::host::LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            if key == self.trigger_key {
+                if let Some(engine) = self.engine.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+                    if let Err(err) = engine.call("bundleSet", &json!({ "id": "builtin" })) {
+                        *self.reentry_error.lock().unwrap() = Some(err.code.to_string());
+                    }
+                }
+            }
+            self.inner.kv_get(key, default)
+        }
+
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+    }
+
+    #[test]
+    fn reentrant_kv_get_during_bundle_reset_is_rejected_without_deadlock() {
+        for key in ["pastVersion", "serverBasePath"] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = Arc::new(ReentrantKvHost {
+                inner: MemoryHost::default(),
+                engine: Mutex::new(None),
+                trigger_key: key,
+                reentry_error: Mutex::new(None),
+            });
+            let engine = Engine::new(
+                host.clone(),
+                &json!({
+                    "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                    "storageRoot": dir.path().to_string_lossy(),
+                    "cacheDir": dir.path().join("cache").to_string_lossy(),
+                    "httpsOnly": false,
+                }),
+            )
+            .unwrap();
+            *host.engine.lock().unwrap() = Some(engine.weak_self());
+            let _ = engine.call("bundleReset", &json!({}));
+            assert_eq!(
+                host.reentry_error.lock().unwrap().as_deref(),
+                Some("reentrant_host_callback"),
+                "expected reentrancy guard for {key}"
+            );
+        }
     }
 }

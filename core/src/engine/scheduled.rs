@@ -163,7 +163,7 @@ impl Engine {
 
     /// Job `id` downloads a manifest (its partial files are named by file, not job).
     pub(crate) fn job_has_manifest(&self, id: &str) -> bool {
-        fs::read(self.job_path(id))
+        fsutil::read_file_limited(&self.job_path(id), fsutil::MAX_METADATA_FILE_BYTES)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .is_some_and(|job| job["request"]["manifest"].is_array())
@@ -247,7 +247,7 @@ impl Engine {
     /// such job or nobody runs it; the caller then downloads again.
     pub(crate) fn adopt_scheduled_download(&self, version: &str) -> Option<CoreResult<BundleInfo>> {
         let (record, request) = self.pending_job_ids().into_iter().find_map(|id| {
-            let request = fs::read(self.job_path(&id))
+            let request = fsutil::read_file_limited(&self.job_path(&id), fsutil::MAX_METADATA_FILE_BYTES)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                 .and_then(|job| DownloadRequest::from_json(&job["request"]).ok())
@@ -346,7 +346,7 @@ impl Engine {
         }
         let start_reset_epoch = self.reset_epoch.load(Ordering::SeqCst);
         let job_file = self.job_path(id);
-        let job = fs::read(&job_file)
+        let job = fsutil::read_file_limited(&job_file, fsutil::MAX_METADATA_FILE_BYTES)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         let request = job

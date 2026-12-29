@@ -121,9 +121,7 @@ impl ApkAssets {
         let hashes = super::apk::ApkIndex::shared(&path)
             .and_then(|index| {
                 index.with_entry(&format!("assets/public/{BUILTIN_HASHES_FILE}"), |reader| {
-                    let mut buf = Vec::new();
-                    reader.read_to_end(&mut buf)?;
-                    Ok(buf)
+                    fsutil::read_limited(reader, fsutil::MAX_METADATA_FILE_BYTES)
                 })
             })
             .map(|bytes| parse_builtin_hashes(&bytes))
