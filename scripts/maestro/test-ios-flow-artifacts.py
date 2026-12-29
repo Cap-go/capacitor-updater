@@ -2130,6 +2130,21 @@ select_for_bootstrap
             mock.call(n) for n in (1.25, 1.25, 1, 1, 1.75, 1.75, 1, 1.25, 1.75, 1.75)
         ])
 
+    def test_slow_pair_scan_consumes_quiet_time_without_changing_probe_latency(self):
+        pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
+        clock = mock.Mock()
+        with mock.patch.dict(pace.__globals__, time=clock, READINESS_STARTED=0), mock.patch.dict(
+            os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='76'
+        ):
+            for isolated, pause in [(True, 0.25), (False, 0.5)]:
+                clock.monotonic.return_value = 1.125
+                self.assertEqual(pace(False, 2, True, 2, 0, isolating=isolated, finished=0.625), 3)
+                clock.sleep.assert_called_once_with(pause)
+                clock.sleep.reset_mock()
+            clock.monotonic.return_value = 2
+            pace(False, 2, True, 2, 0, finished=0.625)
+            clock.sleep.assert_not_called()
+
     def test_slow_pairs_credit_probe_time_but_preserve_a_quiet_stage(self):
         pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
         clock = mock.Mock()

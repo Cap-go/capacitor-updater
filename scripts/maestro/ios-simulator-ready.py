@@ -373,6 +373,12 @@ def pause_between_probes(finished, next_scan, *, pause=HOSTED_STAGE_LIMIT, scan_
     return next_scan
 
 
+def sleep_after_scan(finished, pause):
+    remaining = pause - (time.monotonic() - finished)
+    if remaining > 0:
+        time.sleep(remaining)
+
+
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
     drain_until = time.monotonic() + MAX_LATENCY if both_stalled else None
     hosted = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -404,9 +410,11 @@ def short_probe_window():
     return int(remaining) - selection_overrun() - elapsed < PROBE_RESERVE_SECONDS
 
 
-def pace_recovery_sample(started, interval, *, slow_pairs=0):
+def pace_recovery_sample(started, interval, *, slow_pairs=0, finished=None):
     # Space sample starts while guaranteeing a quiet stage after each reply.
-    elapsed = time.monotonic() - started
+    if finished is None:
+        finished = time.monotonic()
+    elapsed = finished - started
     # Repeated subsecond misses can consume the whole boot budget in
     # pauses. After three misses, keep just the quiet stage for these
     # replies. Preserve full backoff for stalls and spacing for successes.
@@ -417,26 +425,28 @@ def pace_recovery_sample(started, interval, *, slow_pairs=0):
             interval = HOSTED_STAGE_LIMIT
         else:
             interval = min(interval, 2 * HOSTED_STAGE_LIMIT)
-    time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
+    sleep_after_scan(finished, max(HOSTED_STAGE_LIMIT, interval - elapsed))
 
 
-def pace_slow_pairs(ready, required, recovering, slow_pairs, started, *, isolating=False):
+def pace_slow_pairs(ready, required, recovering, slow_pairs, started, *, isolating=False, finished=None):
     # Double stalls already pause and wait for UI recovery.
     if required == 1 or ready is None:
         return 0
     slow_pairs += 1
+    if finished is None:
+        finished = time.monotonic()
     if recovering and isolating and short_probe_window():
         # The next sample launches only the guest. Apply its existing
         # cadence to near misses, keeping ordinary pair spacing for stalls.
-        elapsed = time.monotonic() - started
+        elapsed = finished - started
         if preference_stage_limit() <= elapsed <= 1.5 * preference_stage_limit():
-            time.sleep(isolated_read_pause(1, elapsed))
+            sleep_after_scan(finished, isolated_read_pause(1, elapsed))
             return slow_pairs
     if recovering:
         # A slow pair already spaces out requests. Keep one quiet stage
         # after it, but do not add a full probe budget to a near-timeout.
         interval = min(slow_pairs * HOSTED_STAGE_LIMIT, MAX_LATENCY)
-        pace_recovery_sample(started, interval, slow_pairs=slow_pairs)
+        pace_recovery_sample(started, interval, slow_pairs=slow_pairs, finished=finished)
     return slow_pairs
 
 
@@ -524,11 +534,15 @@ def sample_preflight(device, required, worker):
             isolating = ready is not None and required > 1 and should_isolate_guest(
                 slow_pairs + 1, streak, required, was_isolating=isolating
             )
-            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started, isolating=isolating)
+            # Process scans submit no simulator work. Run them during the
+            # quiet interval, keeping their cost out of the probe duration.
+            finished = time.monotonic()
+            next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
+            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started,
+                                         isolating=isolating, finished=finished)
             # Two fast pairs can be a brief lull after either a double
             # timeout or repeated slow pairs. Confirm recovery before writing.
             needs_confirmation = needs_confirmation or ready is None or slow_pairs >= 2
-            next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
             # A fast isolated read can be followed by another run of slow
             # pairs. Only a fast pair or a double stall resets the counter.
             if isolating:
