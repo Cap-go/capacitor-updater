@@ -434,13 +434,16 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started, *, isolati
 
 
 def isolated_read_pause(misses, elapsed):
-    # A cold guest can miss 18 isolated reads in a row while diagnostics stay busy.
-    # After ten consecutive misses, use normal stall spacing even for
-    # subsecond replies. A fast read still returns to paired probes promptly.
-    if elapsed < HOSTED_STAGE_LIMIT and (misses < 10 or elapsed < preference_stage_limit()) and short_probe_window():
-        # A transient fast read can restart isolation repeatedly. Charge
-        # its duration toward the one-second spacing even on the first read.
+    if elapsed < HOSTED_STAGE_LIMIT and short_probe_window():
         limit = preference_stage_limit()
+        if misses >= 10:
+            # After a long stall, a read just over the gate used to cost
+            # two extra seconds versus one just under it. Ramp from normal
+            # sampling to stall spacing over the first 25% of overshoot.
+            fraction = min(1, max(0, (elapsed - limit) / (limit / 4)))
+            spacing = HOSTED_STAGE_LIMIT + fraction * (MAX_LATENCY - HOSTED_STAGE_LIMIT)
+            return spacing - elapsed
+        # Charge read duration toward the one-second start spacing.
         start = 1.5 * limit
         if elapsed <= start:
             return max(HOSTED_STAGE_LIMIT - elapsed, 2 * elapsed - limit)

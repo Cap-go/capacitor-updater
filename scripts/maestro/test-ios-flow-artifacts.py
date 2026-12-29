@@ -1820,6 +1820,15 @@ select_for_bootstrap
             recover('device', None)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 0.75, 0.5, 1, 0.75, 0.625)])
 
+    def test_prolonged_near_misses_ramp_back_to_full_spacing(self):
+        pause = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['isolated_read_pause']
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='71', CAPGO_IOS_SELECTION_SECONDS='48',
+                             CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            for elapsed, spacing in [(0.49, 1), (0.50, 1), (0.51, 1.16), (0.5625, 2), (0.625, 3), (0.83, 3)]:
+                self.assertAlmostEqual(elapsed + pause(14, elapsed), spacing)
+            os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '200'
+            self.assertAlmostEqual(0.51 + pause(14, 0.51), 3)
+
     def test_prolonged_guest_misses_restore_normal_spacing_until_recovery(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         clock = mock.Mock()
