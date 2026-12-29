@@ -7279,11 +7279,21 @@ static void *spki_thread_main(void *arg) {
 
 typedef struct {
     pthread_mutex_t lock;
+    pthread_cond_t released_cv;
+    bool released;
     cj *kv;
     CapgoEngine *eng;
     const char *trigger_key;
     char *reentry_code;
 } reentrant_kv_ctx;
+
+static void rkv_release(void *ctx) {
+    reentrant_kv_ctx *r = ctx;
+    pthread_mutex_lock(&r->lock);
+    r->released = true;
+    pthread_cond_broadcast(&r->released_cv);
+    pthread_mutex_unlock(&r->lock);
+}
 
 static void rkv_log(void *ctx, int level, const char *msg) {
     (void)ctx;
@@ -7322,6 +7332,67 @@ static void rkv_set(void *ctx, const char *key, const char *val) {
 }
 
 static char *rkv_keys(void *ctx) {
+    (void)ctx;
+    return cg_strdup("[]");
+}
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t released_cv;
+    bool released;
+    cj *kv;
+    CapgoEngine *eng;
+    const char *trigger_msg;
+    bool triggered;
+    bool ok;
+} reentrant_log_ctx;
+
+static void rlog_release(void *ctx) {
+    reentrant_log_ctx *r = ctx;
+    pthread_mutex_lock(&r->lock);
+    r->released = true;
+    pthread_cond_broadcast(&r->released_cv);
+    pthread_mutex_unlock(&r->lock);
+}
+
+static void rlog_log(void *ctx, int level, const char *msg) {
+    (void)level;
+    reentrant_log_ctx *r = ctx;
+    if (!msg || !r->trigger_msg || !strstr(msg, r->trigger_msg)) return;
+    pthread_mutex_lock(&r->lock);
+    bool should_fire = !r->triggered && r->eng != NULL;
+    if (should_fire) r->triggered = true;
+    CapgoEngine *eng = r->eng;
+    pthread_mutex_unlock(&r->lock);
+    if (!should_fire) return;
+    cj *res = engine_call_take(
+        eng, "pluginMethod",
+        cj_objv("name", cj_str("unsetChannel"), "args", cj_objv("triggerAutoUpdate", cj_bool(false), NULL), NULL));
+    const cj *val = cj_get(res, "value");
+    bool ok = cj_get_bool(res, "ok", false) && !cj_has(val, "reject") && streq(cj_get_str(cj_get(val, "resolve"), "status"), "ok");
+    cj_free(res);
+    pthread_mutex_lock(&r->lock);
+    r->ok = ok;
+    pthread_mutex_unlock(&r->lock);
+}
+
+static char *rlog_get(void *ctx, const char *key) {
+    reentrant_log_ctx *r = ctx;
+    pthread_mutex_lock(&r->lock);
+    const char *v = cj_get_str(r->kv, key);
+    char *out = v ? cg_strdup(v) : NULL;
+    pthread_mutex_unlock(&r->lock);
+    return out;
+}
+
+static void rlog_set(void *ctx, const char *key, const char *val) {
+    reentrant_log_ctx *r = ctx;
+    pthread_mutex_lock(&r->lock);
+    cj_set(r->kv, key, val ? cj_str(val) : cj_null());
+    pthread_mutex_unlock(&r->lock);
+}
+
+static char *rlog_keys(void *ctx) {
     (void)ctx;
     return cg_strdup("[]");
 }
@@ -7383,29 +7454,36 @@ static bool test_46_torture_hardening(void) {
     const char *keys[2] = {"pastVersion", "serverBasePath"};
     for (int i = 0; i < 2; i++) {
         char *rdir = make_subdir("torture46-rkv");
-        reentrant_kv_ctx r = {0};
-        pthread_mutex_init(&r.lock, NULL);
-        r.kv = cj_obj();
-        r.trigger_key = keys[i];
+        reentrant_kv_ctx *r = cg_calloc(1, sizeof *r);
+        pthread_mutex_init(&r->lock, NULL);
+        pthread_cond_init(&r->released_cv, NULL);
+        r->kv = cj_obj();
+        r->trigger_key = keys[i];
         CapgoHostCallbacks cb = {
-            .context = &r,
+            .context = r,
             .log = rkv_log,
             .kv_get = rkv_get,
             .kv_set = rkv_set,
             .kv_keys = rkv_keys,
             .free_string = rkv_free_str,
+            .release = rkv_release,
         };
         char *cfg = cg_fmt("{\"bundleRoot\":\"%s/versions\",\"storageRoot\":\"%s\",\"cacheDir\":\"%s/cache\","
                            "\"httpsOnly\":false}",
                            rdir, rdir, rdir);
-        r.eng = capgo_engine_new(cfg, cb);
+        r->eng = capgo_engine_new(cfg, cb);
         free(cfg);
-        cj_free(engine_call_take(r.eng, "bundleReset", cj_obj()));
-        bool rkv_ok = streq(r.reentry_code, "reentrant_host_callback");
-        capgo_engine_free(r.eng);
-        free(r.reentry_code);
-        cj_free(r.kv);
-        pthread_mutex_destroy(&r.lock);
+        cj_free(engine_call_take(r->eng, "bundleReset", cj_obj()));
+        capgo_engine_free(r->eng);
+        pthread_mutex_lock(&r->lock);
+        while (!r->released) pthread_cond_wait(&r->released_cv, &r->lock);
+        bool rkv_ok = streq(r->reentry_code, "reentrant_host_callback");
+        pthread_mutex_unlock(&r->lock);
+        free(r->reentry_code);
+        cj_free(r->kv);
+        pthread_cond_destroy(&r->released_cv);
+        pthread_mutex_destroy(&r->lock);
+        free(r);
         rm_tree_shell(rdir);
         free(rdir);
         CHECK(rkv_ok, "reentrant kv_get(%s) must reject with reentrant_host_callback", keys[i]);
@@ -7436,6 +7514,61 @@ static bool test_46_torture_hardening(void) {
     int status_b = 0;
     CHECK(pid_b > 0 && waitpid(pid_b, &status_b, 0) == pid_b && WIFSIGNALED(status_b) && WTERMSIG(status_b) == SIGABRT,
           "cg_buf_reserve cap-doubling overflow guard must abort with SIGABRT instead of wrapping or hanging");
+
+    /* 5. Reentrant host log callback calling pluginMethod("unsetChannel") during pluginLoad must not deadlock. */
+    {
+        char *ldir = make_subdir("torture46-rlog");
+        mock_server *csrv = server_start();
+        server_push_reply(csrv, 200, "Content-Type: application/json\r\n", "{\"status\":\"ok\"}", 15);
+        char *channel_url = cg_fmt("http://127.0.0.1:%u/channel", (unsigned)csrv->port);
+        reentrant_log_ctx *rl = cg_calloc(1, sizeof *rl);
+        pthread_mutex_init(&rl->lock, NULL);
+        pthread_cond_init(&rl->released_cv, NULL);
+        rl->kv = cj_objv("CapacitorUpdater.defaultChannel", cj_str("beta"), NULL);
+        rl->trigger_msg = "Loaded persisted defaultChannel from setChannel()";
+        CapgoHostCallbacks cb = {
+            .context = rl,
+            .log = rlog_log,
+            .kv_get = rlog_get,
+            .kv_set = rlog_set,
+            .kv_keys = rlog_keys,
+            .free_string = rkv_free_str,
+            .release = rlog_release,
+        };
+        char *cfg = cg_fmt("{\"bundleRoot\":\"%s/versions\",\"storageRoot\":\"%s\",\"cacheDir\":\"%s/cache\","
+                           "\"httpsOnly\":false}",
+                           ldir, ldir, ldir);
+        rl->eng = capgo_engine_new(cfg, cb);
+        free(cfg);
+        cj *pl = cj_objv("config",
+                         cj_objv("appId", cj_str("com.test.app"), "httpsOnly", cj_bool(false), "autoUpdate",
+                                 cj_bool(false), "resetWhenUpdate", cj_bool(false), "allowSetDefaultChannel",
+                                 cj_bool(true), "defaultChannel", cj_str("prod"), "channelUrl", cj_str(channel_url),
+                                 "statsUrl", cj_str(""), NULL),
+                         "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("1"), NULL), NULL);
+        cj *pl_res = engine_call_take(rl->eng, "pluginLoad", pl);
+        bool pl_ok = cj_get_bool(pl_res, "ok", false);
+        cj_free(pl_res);
+        capgo_engine_free(rl->eng);
+        pthread_mutex_lock(&rl->lock);
+        while (!rl->released) pthread_cond_wait(&rl->released_cv, &rl->lock);
+        bool triggered = rl->triggered;
+        bool ok = rl->ok;
+        const char *after_ch = cj_get_str(rl->kv, "CapacitorUpdater.defaultChannel");
+        bool cleared = after_ch == NULL || after_ch[0] == '\0';
+        pthread_mutex_unlock(&rl->lock);
+        cj_free(rl->kv);
+        pthread_cond_destroy(&rl->released_cv);
+        pthread_mutex_destroy(&rl->lock);
+        free(rl);
+        free(channel_url);
+        server_stop(csrv);
+        rm_tree_shell(ldir);
+        free(ldir);
+        CHECK(pl_ok && triggered && ok && cleared,
+              "reentrant unsetChannel from log during pluginLoad must succeed without deadlock (pl_ok=%d triggered=%d ok=%d cleared=%d)",
+              pl_ok, triggered, ok, cleared);
+    }
     return true;
 }
 
