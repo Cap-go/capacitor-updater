@@ -280,5 +280,532 @@
         "kind": "failed"
       }
     }
+  ],
+  "builtinMinimum": [
+    {
+      "id": "builtin-minimum.same",
+      "input": {
+        "bundleVersion": "1.2.3",
+        "nativeVersion": "1.2.3",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "same",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.patch-below",
+      "input": {
+        "bundleVersion": "1.2.2",
+        "nativeVersion": "1.2.3",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "below",
+        "blocked": true
+      }
+    },
+    {
+      "id": "builtin-minimum.patch-above",
+      "input": {
+        "bundleVersion": "1.2.4",
+        "nativeVersion": "1.2.3",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "above",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.numeric-not-lexical",
+      "input": {
+        "bundleVersion": "2.0.0",
+        "nativeVersion": "10.0.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "below",
+        "blocked": true
+      }
+    },
+    {
+      "id": "builtin-minimum.prerelease-ignored",
+      "input": {
+        "bundleVersion": "1.2.3-beta.1",
+        "nativeVersion": "1.2.3",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "same",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.prerelease-below",
+      "input": {
+        "bundleVersion": "1.2.2-rc.9",
+        "nativeVersion": "1.2.3",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "below",
+        "blocked": true
+      }
+    },
+    {
+      "id": "builtin-minimum.build-metadata-ignored",
+      "input": {
+        "bundleVersion": "1.2.3+build.9",
+        "nativeVersion": "1.2.3",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "same",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.missing-components-zero",
+      "input": {
+        "bundleVersion": "1.2",
+        "nativeVersion": "1.2.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "same",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.leading-zeros",
+      "input": {
+        "bundleVersion": "1.02.0",
+        "nativeVersion": "1.2.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "same",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.native-fourth-component-ignored",
+      "input": {
+        "bundleVersion": "2.0.0",
+        "nativeVersion": "2.0.0.4",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "same",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.bundle-fourth-component-ignored",
+      "input": {
+        "bundleVersion": "1.2.3.9",
+        "nativeVersion": "1.2.4",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "below",
+        "blocked": true
+      }
+    },
+    {
+      "id": "builtin-minimum.whitespace-ignored",
+      "input": {
+        "bundleVersion": " 2.0.0",
+        "nativeVersion": "2.0.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "same",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.large-component",
+      "input": {
+        "bundleVersion": "99999999999999999999.0.0",
+        "nativeVersion": "1.0.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "above",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.large-component-below",
+      "input": {
+        "bundleVersion": "1.0.0",
+        "nativeVersion": "99999999999999999999.0.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "below",
+        "blocked": true
+      }
+    },
+    {
+      "id": "builtin-minimum.bundle-unparseable",
+      "input": {
+        "bundleVersion": "v1.2.3",
+        "nativeVersion": "1.0.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "unparseable",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.native-unparseable",
+      "input": {
+        "bundleVersion": "1.0.0",
+        "nativeVersion": "release",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "unparseable",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.disabled",
+      "input": {
+        "bundleVersion": "1.0.0",
+        "nativeVersion": "2.0.0",
+        "builtinMinimum": false
+      },
+      "expect": {
+        "order": "below",
+        "blocked": false
+      }
+    }
+  ],
+  "httpsOnly": [
+    {
+      "id": "https-only.https",
+      "input": {
+        "url": "https://api.capgo.app/bundle.zip",
+        "httpsOnly": true
+      },
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "id": "https-only.https-uppercase-scheme",
+      "input": {
+        "url": "HTTPS://api.capgo.app/bundle.zip",
+        "httpsOnly": true
+      },
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "id": "https-only.https-with-port",
+      "input": {
+        "url": "https://api.capgo.app:8443/bundle.zip",
+        "httpsOnly": true
+      },
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "id": "https-only.http",
+      "input": {
+        "url": "http://api.capgo.app/bundle.zip",
+        "httpsOnly": true
+      },
+      "expect": {
+        "allowed": false
+      }
+    },
+    {
+      "id": "https-only.http-uppercase-scheme",
+      "input": {
+        "url": "HTTP://api.capgo.app/bundle.zip",
+        "httpsOnly": true
+      },
+      "expect": {
+        "allowed": false
+      }
+    },
+    {
+      "id": "https-only.ftp",
+      "input": {
+        "url": "ftp://api.capgo.app/bundle.zip",
+        "httpsOnly": true
+      },
+      "expect": {
+        "allowed": false
+      }
+    },
+    {
+      "id": "https-only.file",
+      "input": {
+        "url": "file:///data/bundle.zip",
+        "httpsOnly": true
+      },
+      "expect": {
+        "allowed": false
+      }
+    },
+    {
+      "id": "https-only.lookalike-scheme",
+      "input": {
+        "url": "httpsx://api.capgo.app/bundle.zip",
+        "httpsOnly": true
+      },
+      "expect": {
+        "allowed": false
+      }
+    },
+    {
+      "id": "https-only.disabled-http",
+      "input": {
+        "url": "http://api.capgo.app/bundle.zip",
+        "httpsOnly": false
+      },
+      "expect": {
+        "allowed": true
+      }
+    },
+    {
+      "id": "https-only.disabled-https",
+      "input": {
+        "url": "https://api.capgo.app/bundle.zip",
+        "httpsOnly": false
+      },
+      "expect": {
+        "allowed": true
+      }
+    }
+  ],
+  "sessionKeyRequired": [
+    {
+      "id": "session-key.valid",
+      "input": {
+        "publicKeyPresent": true,
+        "sessionKey": "iv:key"
+      },
+      "expect": {
+        "sessionKeyValid": true,
+        "required": false
+      }
+    },
+    {
+      "id": "session-key.empty",
+      "input": {
+        "publicKeyPresent": true,
+        "sessionKey": ""
+      },
+      "expect": {
+        "sessionKeyValid": false,
+        "required": true
+      }
+    },
+    {
+      "id": "session-key.no-separator",
+      "input": {
+        "publicKeyPresent": true,
+        "sessionKey": "ivkey"
+      },
+      "expect": {
+        "sessionKeyValid": false,
+        "required": true
+      }
+    },
+    {
+      "id": "session-key.missing-key-part",
+      "input": {
+        "publicKeyPresent": true,
+        "sessionKey": "iv:"
+      },
+      "expect": {
+        "sessionKeyValid": false,
+        "required": true
+      }
+    },
+    {
+      "id": "session-key.missing-iv-part",
+      "input": {
+        "publicKeyPresent": true,
+        "sessionKey": ":key"
+      },
+      "expect": {
+        "sessionKeyValid": false,
+        "required": true
+      }
+    },
+    {
+      "id": "session-key.separator-only",
+      "input": {
+        "publicKeyPresent": true,
+        "sessionKey": ":"
+      },
+      "expect": {
+        "sessionKeyValid": false,
+        "required": true
+      }
+    },
+    {
+      "id": "session-key.extra-part",
+      "input": {
+        "publicKeyPresent": true,
+        "sessionKey": "iv:key:extra"
+      },
+      "expect": {
+        "sessionKeyValid": false,
+        "required": true
+      }
+    },
+    {
+      "id": "session-key.no-public-key-empty",
+      "input": {
+        "publicKeyPresent": false,
+        "sessionKey": ""
+      },
+      "expect": {
+        "sessionKeyValid": false,
+        "required": false
+      }
+    },
+    {
+      "id": "session-key.no-public-key-valid",
+      "input": {
+        "publicKeyPresent": false,
+        "sessionKey": "iv:key"
+      },
+      "expect": {
+        "sessionKeyValid": true,
+        "required": false
+      }
+    }
+  ],
+  "ciphertextChecksum": [
+    {
+      "id": "ciphertext-checksum.match",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b4717413012"
+      },
+      "expect": {
+        "result": "ok"
+      }
+    },
+    {
+      "id": "ciphertext-checksum.match-uppercase",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": "5D094A5315A88A74B04600DDAB277A16A6764F2D22C5A0291E563B4717413012"
+      },
+      "expect": {
+        "result": "ok"
+      }
+    },
+    {
+      "id": "ciphertext-checksum.mismatch",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expect": {
+        "result": "mismatch"
+      }
+    },
+    {
+      "id": "ciphertext-checksum.mismatch-one-nibble",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b4717413013"
+      },
+      "expect": {
+        "result": "mismatch"
+      }
+    },
+    {
+      "id": "ciphertext-checksum.null",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": null
+      },
+      "expect": {
+        "result": "missing"
+      }
+    },
+    {
+      "id": "ciphertext-checksum.empty",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": ""
+      },
+      "expect": {
+        "result": "missing"
+      }
+    },
+    {
+      "id": "ciphertext-checksum.too-short",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b471741301"
+      },
+      "expect": {
+        "result": "missing"
+      }
+    },
+    {
+      "id": "ciphertext-checksum.too-long",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b47174130120"
+      },
+      "expect": {
+        "result": "missing"
+      }
+    },
+    {
+      "id": "ciphertext-checksum.non-hex",
+      "input": {
+        "content": "capgo-contract",
+        "expectedSha256": "5d094a5315a88a74b04600ddab277a16a6764f2d22c5a0291e563b471741301g"
+      },
+      "expect": {
+        "result": "missing"
+      }
+    }
+  ],
+  "allowSetDefaultChannel": [
+    {
+      "id": "allow-set-default-channel.set-disabled",
+      "input": {
+        "operation": "set",
+        "channel": "beta",
+        "allowSetDefaultChannel": false
+      },
+      "expect": {
+        "error": "disabled_by_config",
+        "message": "setChannel is disabled by configuration"
+      }
+    },
+    {
+      "id": "allow-set-default-channel.unset-disabled",
+      "input": {
+        "operation": "unset",
+        "channel": "beta",
+        "allowSetDefaultChannel": false
+      },
+      "expect": {
+        "error": "disabled_by_config",
+        "message": "unsetChannel is disabled by configuration"
+      }
+    }
   ]
 }
