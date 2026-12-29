@@ -435,7 +435,9 @@ def pace_slow_pairs(ready, required, recovering, slow_pairs, started, *, isolati
     slow_pairs += 1
     if finished is None:
         finished = time.monotonic()
-    if recovering and isolating and short_probe_window():
+    # A fast pair resets slow_pairs. If the next pair breaks the streak,
+    # keep the full quiet stage before probing the guest alone.
+    if recovering and isolating and slow_pairs > 1 and short_probe_window():
         # The next sample launches only the guest. Apply its existing
         # cadence to near misses, keeping ordinary pair spacing for stalls.
         elapsed = finished - started
