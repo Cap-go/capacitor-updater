@@ -138,7 +138,23 @@ def observed_preference_key(domain):
     return None
 
 
-def sample(*args):
+def launch_paired_read(command, options, after_launch, started):
+    # Submit the UI query once the slower guest client has actually started.
+    # Both processes still share the original preflight deadline.
+    with subprocess.Popen(command, **options) as child:
+        try:
+            after_launch()
+            remaining = max(0, MAX_LATENCY - (time.monotonic() - started))
+            stdout, _ = child.communicate(timeout=remaining)
+        except BaseException:
+            child.kill()
+            raise
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, command)
+        return subprocess.CompletedProcess(command, 0, stdout)
+
+
+def sample(*args, after_launch=None):
     # A late response cannot count. Reap the stale client before sampling
     # again, staying in the supervisor's process group for cancellation.
     # Keep a pipe even for the latency-only global read. On older Python,
@@ -154,11 +170,13 @@ def sample(*args):
         args = (*args, key)
     start = time.monotonic()
     try:
-        result = subprocess.run(
-            [*SIMCTL, *args], check=True, stdout=subprocess.PIPE,
-            text=not discard, timeout=MAX_LATENCY, env=probe_environment(args[0]),
-            **PROBE_LAUNCH_OPTIONS,
-        )
+        command = [*SIMCTL, *args]
+        options = dict(stdout=subprocess.PIPE, text=not discard, env=probe_environment(args[0]),
+                       **PROBE_LAUNCH_OPTIONS)
+        if after_launch is None:
+            result = subprocess.run(command, check=True, timeout=MAX_LATENCY, **options)
+        else:
+            result = launch_paired_read(command, options, after_launch, start)
     except subprocess.TimeoutExpired:
         print(f"[bootstrap] {args[0]} probe exceeded {MAX_LATENCY}s")
         return None
@@ -221,10 +239,18 @@ def responsive_preferences(device, started, hosted):
 def ready_to_write(device, started, worker):
     # Only the two independent, read-only preflight probes overlap.
     # Join both before mutating preferences and propagate either failure.
-    # Keep the slower guest spawn on the caller. A fixed head start
-    # can push an otherwise responsive UI past the shared deadline.
-    appearance = worker.submit(responsive_appearance, device)
-    read = sample("spawn", device, "defaults", "read", "-g")
+    appearance = None
+
+    def start_ui():
+        nonlocal appearance
+        appearance = worker.submit(responsive_appearance, device)
+
+    args = ("spawn", device, "defaults", "read", "-g")
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+        read = sample(*args, after_launch=start_ui)
+    else:
+        start_ui()
+        read = sample(*args)
     ui_ready = appearance.result()
     if not ui_ready and read is None:
         print("[bootstrap] both probes stalled, pausing before the next sample")

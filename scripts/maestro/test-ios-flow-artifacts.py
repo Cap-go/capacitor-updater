@@ -1731,6 +1731,23 @@ select_for_bootstrap
             ), mock.patch.dict(check.__globals__, time=clock, sample=lambda *_: '1'):
                 self.assertEqual(check('device', 0, True), expected)
 
+    def test_hosted_preflight_starts_guest_before_ui_and_reaps_stalls(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        events = []
+        child = mock.MagicMock()
+        child.__enter__.side_effect = lambda: events.append('guest') or child
+        child.communicate.side_effect = subprocess.TimeoutExpired('simctl', 3)
+        worker = mock.Mock()
+        worker.submit.side_effect = lambda *_: events.append('ui') or mock.Mock(result=lambda: True)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            ready.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'Popen', return_value=child):
+            self.assertFalse(ready('device', time.monotonic(), worker))
+        self.assertEqual(events, ['guest', 'ui'])
+        child.kill.assert_called_once()
+        child.__exit__.assert_called_once()
+        self.assertLessEqual(child.communicate.call_args.kwargs['timeout'], 3)
+
     def test_hosted_preflight_gives_both_clients_the_full_pair_window(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         caller = threading.current_thread()
@@ -1744,7 +1761,7 @@ select_for_bootstrap
 
         with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
             ready.__globals__, responsive_appearance=lambda _: probe('ui', True),
-            sample=lambda *_: probe('preferences', 'ok'), time=mock.Mock(monotonic=lambda: 0.48)
+            sample=lambda *_, after_launch: (after_launch(), probe('preferences', 'ok'))[1], time=mock.Mock(monotonic=lambda: 0.48)
         ), ThreadPoolExecutor(max_workers=1) as worker:
             self.assertTrue(ready('device', 0, worker))
         self.assertIs(threads['preferences'], caller)
@@ -1752,7 +1769,12 @@ select_for_bootstrap
 
     def test_preflight_reserves_time_for_write_and_readback(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
-        with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=lambda *_: 'ok',
+        def sample(*_, after_launch=None):
+            if after_launch:
+                after_launch()
+            return 'ok'
+
+        with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=sample,
                              time=mock.Mock(monotonic=mock.Mock(return_value=10))), ThreadPoolExecutor(max_workers=1) as worker:
             self.assertFalse(ready('device', 8.61, worker))
             self.assertFalse(ready('device', 9, worker))
