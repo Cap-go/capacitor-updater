@@ -89,7 +89,12 @@ cg_reader *cg_brotli_reader(cg_reader *inner, size_t buffer_size) {
     reader->cap = buffer_size ? buffer_size : CG_IO_BUFFER_BYTES;
     reader->input = cg_malloc(reader->cap);
     reader->state = BrotliDecoderCreateInstance(NULL, NULL, NULL);
-    if (!reader->state) abort(); /* allocation failure, like Rust */
+    if (!reader->state) {
+        cg_reader_free(reader->inner);
+        free(reader->input);
+        free(reader);
+        return NULL;
+    }
     return &reader->base;
 }
 
@@ -143,6 +148,7 @@ bool cg_brotli_decode_file_limited(const char *source, const char *target, const
             return failed;
         }
         reader = cg_brotli_reader(cg_fsutil_fd_reader(fd, true, UINT64_MAX), CG_IO_BUFFER_BYTES);
+        if (!reader) return cg_fsutil_io_error(err, CG_IO_OTHER, "Brotli decoder initialization failed");
     }
     bool ok = cg_fsutil_write_verified_limited(reader, target, expected, max_bytes, hash, err);
     cg_reader_free(reader);

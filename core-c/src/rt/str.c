@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,8 +26,11 @@ void *cg_malloc(size_t size) {
 }
 
 void *cg_calloc(size_t count, size_t size) {
-    void *ptr = calloc(count ? count : 1, size ? size : 1);
-    if (!ptr) out_of_memory(count * size);
+    size_t c = count ? count : 1;
+    size_t s = size ? size : 1;
+    if (s > SIZE_MAX / c) out_of_memory(SIZE_MAX);
+    void *ptr = calloc(c, s);
+    if (!ptr) out_of_memory(c * s);
     return ptr;
 }
 
@@ -285,10 +289,18 @@ bool cg_parse_u64(const char *value, uint64_t *out) {
 }
 
 void cg_buf_reserve(cg_buf *buf, size_t extra) {
+    if (buf->len >= SIZE_MAX - 1 || extra > SIZE_MAX - 1 - buf->len) out_of_memory(SIZE_MAX);
     size_t needed = buf->len + extra + 1;
     if (needed <= buf->cap) return;
+    if (needed > SIZE_MAX / 2) out_of_memory(needed);
     size_t cap = buf->cap ? buf->cap : 64;
-    while (cap < needed) cap *= 2;
+    while (cap < needed) {
+        if (cap > SIZE_MAX / 2) {
+            cap = needed;
+            break;
+        }
+        cap *= 2;
+    }
     buf->data = cg_realloc(buf->data, cap);
     buf->cap = cap;
 }

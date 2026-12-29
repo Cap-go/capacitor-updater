@@ -233,7 +233,7 @@ static void key_free(cg_rsa_public_key *key) {
     free(key);
 }
 
-cg_rsa_public_key *cg_rsa_from_der(const uint8_t *der, size_t len, cg_error *err) {
+static cg_rsa_public_key *rsa_from_der_inner(const uint8_t *der, size_t len, bool allow_spki, cg_error *err) {
     bytes sequence, trailing;
     if (!expect_tlv((bytes){der, len}, TAG_SEQUENCE, &sequence, &trailing, err)) return NULL;
     if (trailing.len) {
@@ -244,6 +244,10 @@ cg_rsa_public_key *cg_rsa_from_der(const uint8_t *der, size_t len, cg_error *err
     bytes ignored_content, ignored_rest;
     if (!read_tlv(sequence, &first_tag, &ignored_content, &ignored_rest, err)) return NULL;
     if (first_tag == TAG_SEQUENCE) {
+        if (!allow_spki) {
+            invalid_key(err, "Nested SubjectPublicKeyInfo is not allowed");
+            return NULL;
+        }
         /* SubjectPublicKeyInfo { AlgorithmIdentifier, BIT STRING { RSAPublicKey } } */
         bytes algorithm, rest, oid, oid_rest, bits, bits_rest;
         uint8_t oid_tag;
@@ -263,7 +267,7 @@ cg_rsa_public_key *cg_rsa_from_der(const uint8_t *der, size_t len, cg_error *err
             invalid_key(err, "Unexpected key bit string padding");
             return NULL;
         }
-        return cg_rsa_from_der(bits.ptr + 1, bits.len - 1, err);
+        return rsa_from_der_inner(bits.ptr + 1, bits.len - 1, false, err);
     }
 
     /* RSAPublicKey { modulus INTEGER, publicExponent INTEGER } */
@@ -287,6 +291,10 @@ cg_rsa_public_key *cg_rsa_from_der(const uint8_t *der, size_t len, cg_error *err
         return NULL;
     }
     return key_from_parts(modulus, exponent);
+}
+
+cg_rsa_public_key *cg_rsa_from_der(const uint8_t *der, size_t len, cg_error *err) {
+    return rsa_from_der_inner(der, len, true, err);
 }
 
 cg_rsa_public_key *cg_rsa_from_pem(const char *pem, cg_error *err) {

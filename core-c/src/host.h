@@ -27,7 +27,10 @@ typedef enum { CG_DEBUG = 0, CG_INFO = 1, CG_WARN = 2, CG_ERROR = 3 } cg_log_lev
 
 typedef struct cg_host {
     CapgoHostCallbacks cb;
+    const void *owner;
 } cg_host;
+
+bool cg_host_in_kv_callback(const void *owner);
 
 /* Releases the host context (callbacks.release), once. */
 void cg_host_release(cg_host *host);

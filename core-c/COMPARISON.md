@@ -4,7 +4,7 @@ For the optimized C/Rust and Java/Swift comparison, including CPU, sampled memor
 
 ## v9.1.9 / Capacitor 9 Head-to-Head (December 2026)
 
-Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`7a3bbc46f`).
+Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`cd86583e5`).
 
 No iOS Simulator or Android Emulator was booted for this pass (remote device host unreachable); all numbers below are host, cross-compile, static-analysis, JVM, and Xcode device-compile measurements.
 

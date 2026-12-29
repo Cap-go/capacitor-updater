@@ -33,6 +33,7 @@
 #define CG_IO_UNEXPECTED_EOF "unexpected_eof"
 #define CG_IO_FILE_TOO_LARGE "file_too_large"
 #define CG_MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES (512ULL * 1024ULL * 1024ULL)
+#define CG_MAX_METADATA_FILE_BYTES (16ULL * 1024ULL * 1024ULL)
 
 /* Sets an OS error (errno): code CG_IO_NOT_FOUND for ENOENT, CG_IO_OTHER otherwise. Returns false. */
 bool cg_fsutil_os_error(cg_error *err, int errnum);

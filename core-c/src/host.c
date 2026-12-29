@@ -43,9 +43,55 @@ void cg_host_logf(const cg_host *host, cg_log_level level, const char *format, .
     free(message);
 }
 
+/* Thread-local stack of engine owners executing a kv_* host callback. */
+typedef struct {
+    const void **items;
+    size_t len;
+    size_t cap;
+} kv_owner_stack;
+
+static _Thread_local kv_owner_stack g_kv_owners;
+
+static void kv_owner_push(const void *owner) {
+    if (!owner) return;
+    if (g_kv_owners.len == g_kv_owners.cap) {
+        size_t new_cap = g_kv_owners.cap ? g_kv_owners.cap * 2 : 8;
+        g_kv_owners.items = cg_realloc(g_kv_owners.items, new_cap * sizeof(const void *));
+        g_kv_owners.cap = new_cap;
+    }
+    g_kv_owners.items[g_kv_owners.len++] = owner;
+}
+
+static void kv_owner_pop(const void *owner) {
+    if (!owner) return;
+    for (size_t i = g_kv_owners.len; i > 0; i--) {
+        if (g_kv_owners.items[i - 1] == owner) {
+            memmove(&g_kv_owners.items[i - 1], &g_kv_owners.items[i], (g_kv_owners.len - i) * sizeof(const void *));
+            g_kv_owners.len--;
+            break;
+        }
+    }
+    if (g_kv_owners.len == 0 && g_kv_owners.items) {
+        free(g_kv_owners.items);
+        g_kv_owners.items = NULL;
+        g_kv_owners.cap = 0;
+    }
+}
+
+bool cg_host_in_kv_callback(const void *owner) {
+    if (!owner) return false;
+    for (size_t i = 0; i < g_kv_owners.len; i++) {
+        if (g_kv_owners.items[i] == owner) return true;
+    }
+    return false;
+}
+
 char *cg_host_kv_get(const cg_host *host, const char *key, const char *fallback) {
     if (host && host->cb.kv_get) {
-        char *value = take_string(host, host->cb.kv_get(host->cb.context, key));
+        kv_owner_push(host->owner);
+        char *raw = host->cb.kv_get(host->cb.context, key);
+        kv_owner_pop(host->owner);
+        char *value = take_string(host, raw);
         if (value) return value;
     }
     return cg_strdup(fallback);
@@ -59,13 +105,20 @@ bool cg_host_kv_contains(const cg_host *host, const char *key) {
 }
 
 void cg_host_kv_set(const cg_host *host, const char *key, const char *value) {
-    if (host && host->cb.kv_set) host->cb.kv_set(host->cb.context, key, value);
+    if (host && host->cb.kv_set) {
+        kv_owner_push(host->owner);
+        host->cb.kv_set(host->cb.context, key, value);
+        kv_owner_pop(host->owner);
+    }
 }
 
 cg_strs cg_host_kv_keys(const cg_host *host) {
     cg_strs keys = {0};
     if (!host || !host->cb.kv_keys) return keys;
-    char *json = take_string(host, host->cb.kv_keys(host->cb.context));
+    kv_owner_push(host->owner);
+    char *raw = host->cb.kv_keys(host->cb.context);
+    kv_owner_pop(host->owner);
+    char *json = take_string(host, raw);
     cj *parsed = json ? cj_parse(json, NULL) : NULL;
     free(json);
     /* serde: Vec<String> or nothing at all. */

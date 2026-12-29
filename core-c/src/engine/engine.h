@@ -67,6 +67,9 @@ struct cg_engine {
      * Strictly below storage_lock, next_bundle_lock, install_lock, and plugin.state_lock. */
     cg_mutex active_bundle_lock;
     atomic_uint_fast64_t active_bundle_generation;
+    /* Serializes default-channel config, KV, snapshot, and state-file commits across detached calls.
+     * Never held across HTTP requests, hooks that reenter the engine, or background download triggers. */
+    cg_mutex default_channel_lock;
     /* Serializes version-floor rejection latching and incomplete-retry accounting. */
     cg_mutex floor_lock;
     char *last_version_floor_rejection;

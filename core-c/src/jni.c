@@ -468,9 +468,14 @@ static int32_t cb_http_request(void *context, const CapgoHttpRequest *request, c
     bool ready = headers != NULL;
     jbyteArray body = NULL;
     if (ready && request->body) {
-        body = (*s.env)->NewByteArray(s.env, (jsize)request->body_length);
-        if (body) (*s.env)->SetByteArrayRegion(s.env, body, 0, (jsize)request->body_length, (const jbyte *)request->body);
-        ready = body && !(*s.env)->ExceptionCheck(s.env);
+        if (request->body_length > (size_t)INT32_MAX) {
+            ready = false;
+        } else {
+            body = (*s.env)->NewByteArray(s.env, (jsize)request->body_length);
+            if (body)
+                (*s.env)->SetByteArrayRegion(s.env, body, 0, (jsize)request->body_length, (const jbyte *)request->body);
+            ready = body && !(*s.env)->ExceptionCheck(s.env);
+        }
     }
     jstring path = NULL;
     if (ready && request->body_path) {

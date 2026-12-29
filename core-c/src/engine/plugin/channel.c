@@ -209,9 +209,8 @@ char *cg_channel_persisted_default_channel(cg_engine *engine) {
     return cg_plugin_kv_text(engine, CG_KEY_DEFAULT_CHANNEL);
 }
 
-/* Mirrors the key/value channel into the state file (falls back to the store when it cannot
- * be written). */
-bool cg_channel_persist_default_channel_state_from_store(cg_engine *engine) {
+/* Caller must hold engine->default_channel_lock. */
+static bool persist_default_channel_state_from_store_unlocked(cg_engine *engine) {
     char *channel = cg_plugin_kv_text(engine, CG_KEY_DEFAULT_CHANNEL);
     cg_error err = CG_ERROR_INIT;
     bool written = write_default_channel_state(engine, channel, &err);
@@ -229,6 +228,15 @@ bool cg_channel_persist_default_channel_state_from_store(cg_engine *engine) {
             err.message);
     cg_err_clear(&err);
     return true;
+}
+
+/* Mirrors the key/value channel into the state file (falls back to the store when it cannot
+ * be written). */
+bool cg_channel_persist_default_channel_state_from_store(cg_engine *engine) {
+    cg_lock(&engine->default_channel_lock);
+    bool ok = persist_default_channel_state_from_store_unlocked(engine);
+    cg_unlock(&engine->default_channel_lock);
+    return ok;
 }
 
 static bool clear_persisted_default_channel(cg_engine *engine) {
@@ -289,8 +297,11 @@ static bool cleanup_must_retry(cg_engine *engine) {
     return retry;
 }
 
+static void restore_preview_previous_default_channel_unlocked(cg_engine *engine);
+
 /* Reinstall handling and default channel resolution at load. */
 void cg_channel_prepare_default_channel(cg_engine *engine, bool native_build_changed) {
+    cg_lock(&engine->default_channel_lock);
     const cg_host *host = &engine->host;
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
@@ -325,7 +336,7 @@ void cg_channel_prepare_default_channel(cg_engine *engine, bool native_build_cha
     bool retry = cleanup_must_retry(engine);
     bool in_preview = config.allow_preview && kv_flag_or(engine, CG_KEY_PREVIEW_SESSION, false);
     if (!in_preview && !retry && has_pending_channel_snapshot(engine))
-        cg_channel_restore_preview_previous_default_channel(engine);
+        restore_preview_previous_default_channel_unlocked(engine);
 
     cg_channel_state state;
     cg_channel_default_channel_state(engine, &state);
@@ -351,15 +362,22 @@ void cg_channel_prepare_default_channel(cg_engine *engine, bool native_build_cha
         }
     }
     if (!retry && (!state.exists || (!disabled && !state.readable)))
-        cg_channel_persist_default_channel_state_from_store(engine);
+        persist_default_channel_state_from_store_unlocked(engine);
     set_config_default_channel(engine, channel);
     free(channel);
     cg_channel_state_clear(&state);
     cg_plugin_config_clear(&config);
+    cg_unlock(&engine->default_channel_lock);
 }
 
 /* Restores the channel saved when the preview session started. */
 void cg_channel_restore_preview_previous_default_channel(cg_engine *engine) {
+    cg_lock(&engine->default_channel_lock);
+    restore_preview_previous_default_channel_unlocked(engine);
+    cg_unlock(&engine->default_channel_lock);
+}
+
+static void restore_preview_previous_default_channel_unlocked(cg_engine *engine) {
     const cg_host *host = &engine->host;
     if (cleanup_must_retry(engine)) return;
     cg_plugin_config config;
@@ -406,7 +424,7 @@ void cg_channel_restore_preview_previous_default_channel(cg_engine *engine) {
     set_config_default_channel(engine, previous && *previous ? previous : config_channel);
     free(previous);
     free(config_channel);
-    if (!cg_channel_persist_default_channel_state_from_store(engine)) {
+    if (!persist_default_channel_state_from_store_unlocked(engine)) {
         cg_host_log(host, CG_WARN, "Default channel preview restore will retry on next launch");
         return;
     }
@@ -432,6 +450,7 @@ void cg_channel_restore_preview_previous_default_channel(cg_engine *engine) {
 
 /* Saves the channel to restore when the preview ends. */
 bool cg_channel_snapshot_default_channel_for_preview(cg_engine *engine) {
+    cg_lock(&engine->default_channel_lock);
     char *channel = cg_channel_persisted_default_channel(engine);
     cg_channel_snapshot snapshot = {CG_CHANNEL_SNAPSHOT_SNAPSHOT, channel};
     cg_error err = CG_ERROR_INIT;
@@ -439,6 +458,7 @@ bool cg_channel_snapshot_default_channel_for_preview(cg_engine *engine) {
         cg_error_log(&engine->host, "Could not durably save the default channel preview snapshot: %s", err.message);
         cg_err_clear(&err);
         free(channel);
+        cg_unlock(&engine->default_channel_lock);
         return false;
     }
     if (channel) {
@@ -449,6 +469,7 @@ bool cg_channel_snapshot_default_channel_for_preview(cg_engine *engine) {
         cg_plugin_kv_write_flag(engine, CG_KEY_PREVIEW_PREVIOUS_DEFAULT_CHANNEL_WAS_SET, false);
     }
     free(channel);
+    cg_unlock(&engine->default_channel_lock);
     return true;
 }
 
@@ -462,10 +483,13 @@ static cj *channel_error(const cj *result, const char *code, cg_rejection *rejec
     return cg_rejection_coded(rejection, message, code, error);
 }
 
-/* The server call succeeded: a failed state-file write only affects the reinstall restore
- * (stored preferences still hold the channel), so it is logged, not rejected. */
-static void persist_channel_state_after(cg_engine *engine, const char *method) {
-    if (!cg_channel_persist_default_channel_state_from_store(engine))
+static void channel_commit_state(cg_engine *engine, void *ctx) {
+    bool *ok = ctx;
+    *ok = persist_default_channel_state_from_store_unlocked(engine);
+}
+
+static void log_channel_state_persist_result(cg_engine *engine, const char *method, bool ok) {
+    if (!ok)
         cg_error_log(&engine->host,
                      "%s: the default channel state file could not be updated; a reinstall may restore an older "
                      "channel",
@@ -493,8 +517,10 @@ cj *cg_channel_method_set_channel(cg_engine *engine, const cj *args, cg_rejectio
     }
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
-    cj *result = cg_backend_set_channel(engine, channel, CG_KEY_DEFAULT_CHANNEL, config.allow_set_default_channel,
-                                        config.default_channel);
+    bool state_ok = true;
+    cj *result = cg_backend_set_channel_with_commit(engine, channel, CG_KEY_DEFAULT_CHANNEL,
+                                                    config.allow_set_default_channel, config.default_channel,
+                                                    channel_commit_state, &state_ok);
     cg_plugin_config_clear(&config);
     if (cj_has(result, "error")) {
         channel_error(result, "SETCHANNEL_FAILED", rejection);
@@ -507,7 +533,7 @@ cj *cg_channel_method_set_channel(cg_engine *engine, const cj *args, cg_rejectio
         cj_free(result);
         return NULL;
     }
-    persist_channel_state_after(engine, "setChannel");
+    log_channel_state_persist_result(engine, "setChannel", state_ok);
     trigger_after_channel_change(engine, arg_bool(args, "triggerAutoUpdate"));
     /* Every server field, plus the status / message the previous iOS plugin always set. */
     bool unset = false;
@@ -524,15 +550,17 @@ cj *cg_channel_method_set_channel(cg_engine *engine, const cj *args, cg_rejectio
 cj *cg_channel_method_unset_channel(cg_engine *engine, const cj *args, cg_rejection *rejection) {
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
-    cj *result = cg_backend_unset_channel(engine, CG_KEY_DEFAULT_CHANNEL, config.default_channel,
-                                          config.allow_set_default_channel);
+    bool state_ok = true;
+    cj *result = cg_backend_unset_channel_with_commit(engine, CG_KEY_DEFAULT_CHANNEL, config.default_channel,
+                                                      config.allow_set_default_channel, channel_commit_state,
+                                                      &state_ok);
     cg_plugin_config_clear(&config);
     if (cj_has(result, "error")) {
         channel_error(result, "UNSETCHANNEL_FAILED", rejection);
         cj_free(result);
         return NULL;
     }
-    persist_channel_state_after(engine, "unsetChannel");
+    log_channel_state_persist_result(engine, "unsetChannel", state_ok);
     trigger_after_channel_change(engine, arg_bool(args, "triggerAutoUpdate"));
     return result;
 }
@@ -540,14 +568,16 @@ cj *cg_channel_method_unset_channel(cg_engine *engine, const cj *args, cg_reject
 cj *cg_channel_method_get_channel(cg_engine *engine, cg_rejection *rejection) {
     cg_plugin_config config;
     cg_plugin_plugin_config(engine, &config);
-    cj *result = cg_backend_get_channel(engine, CG_KEY_DEFAULT_CHANNEL, config.default_channel);
+    bool state_ok = true;
+    cj *result = cg_backend_get_channel_with_commit(engine, CG_KEY_DEFAULT_CHANNEL, config.default_channel,
+                                                    channel_commit_state, &state_ok);
     cg_plugin_config_clear(&config);
     if (cj_has(result, "error")) {
         channel_error(result, "GETCHANNEL_FAILED", rejection);
         cj_free(result);
         return NULL;
     }
-    persist_channel_state_after(engine, "getChannel");
+    log_channel_state_persist_result(engine, "getChannel", state_ok);
     /* Every server field; allowSet defaults to true when the server omits it. */
     if (!cj_is_bool(cj_get(result, "allowSet"))) cj_set(result, "allowSet", cj_bool(true));
     return result;

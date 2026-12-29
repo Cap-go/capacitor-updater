@@ -269,6 +269,11 @@ static char *read_to_string(const char *path, size_t *len) {
             return NULL;
         }
         if (read_bytes == 0) break;
+        if (buf.len > CG_MAX_METADATA_FILE_BYTES || (size_t)read_bytes > CG_MAX_METADATA_FILE_BYTES - buf.len) {
+            close(fd);
+            cg_buf_free(&buf);
+            return NULL;
+        }
         cg_buf_put(&buf, chunk, (size_t)read_bytes);
     }
     close(fd);
@@ -375,7 +380,10 @@ static void ensure_stats_timer(cg_engine *engine) {
     if (atomic_load(&engine->stats.stopped) || atomic_exchange(&engine->stats.timer_started, true)) return;
     /* Rust spawns this thread directly (no log when the OS refuses). */
     cg_engine_weak *weak = cg_engine_downgrade(engine);
-    if (!cg_spawn("stats", stats_timer, weak)) cg_engine_weak_release(weak);
+    if (!cg_spawn("stats", stats_timer, weak)) {
+        atomic_store(&engine->stats.timer_started, false);
+        cg_engine_weak_release(weak);
+    }
 }
 
 /* Safe origin only (PR #990): scheme://host[:non-default-port], never path/query/userinfo. */

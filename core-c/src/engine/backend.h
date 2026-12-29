@@ -41,11 +41,21 @@ void cg_backend_handle_rate_limit(cg_engine *engine, const cg_net_response *resp
 /* Asks the backend for the latest bundle of this device's channel. NULL arguments = None. */
 cj *cg_backend_get_latest(cg_engine *engine, const char *update_url, const char *channel,
                           const char *app_id_override);
+typedef void (*cg_channel_commit_fn)(cg_engine *engine, void *ctx);
+
 cj *cg_backend_unset_channel(cg_engine *engine, const char *persist_key, const char *config_default_channel,
                              bool allow_set_default_channel);
+cj *cg_backend_unset_channel_with_commit(cg_engine *engine, const char *persist_key,
+                                         const char *config_default_channel, bool allow_set_default_channel,
+                                         cg_channel_commit_fn on_commit, void *commit_ctx);
 cj *cg_backend_set_channel(cg_engine *engine, const char *channel, const char *persist_key,
                            bool allow_set_default_channel, const char *config_default_channel);
+cj *cg_backend_set_channel_with_commit(cg_engine *engine, const char *channel, const char *persist_key,
+                                       bool allow_set_default_channel, const char *config_default_channel,
+                                       cg_channel_commit_fn on_commit, void *commit_ctx);
 cj *cg_backend_get_channel(cg_engine *engine, const char *persist_key, const char *config_default_channel);
+cj *cg_backend_get_channel_with_commit(cg_engine *engine, const char *persist_key, const char *config_default_channel,
+                                       cg_channel_commit_fn on_commit, void *commit_ctx);
 cj *cg_backend_list_channels(cg_engine *engine);
 /* Asks `<updateUrl>/manifest_size` how much a manifest download weighs. `manifest`: a JSON
  * array (borrowed; NULL reads as []). version NULL = None. */

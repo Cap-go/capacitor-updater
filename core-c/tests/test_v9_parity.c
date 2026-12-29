@@ -1261,28 +1261,28 @@ static bool test_2_builtin_minimum(void) {
 
     /* Seed a stored 1.5.0 bundle on disk, verify bundleSet refuses and bundleAutoReset resets without deleting. */
     char *vdir2 = cg_fmt("%s/versions", dir2);
-    char *bdir = cg_fmt("%s/old-id", vdir2);
+    char *bdir = cg_fmt("%s/oldbundle1", vdir2);
     mkdir(vdir2, 0700);
     free(vdir2);
     mkdir(bdir, 0700);
     char *idx = cg_fmt("%s/index.html", bdir);
     write_all_file(idx, "hi", 2);
     free(idx);
-    cj *save = cj_objv("id", cj_str("old-id"), "bundle",
-                       cj_objv("id", cj_str("old-id"), "version", cj_str("1.5.0"), "status", cj_str("success"),
+    cj *save = cj_objv("id", cj_str("oldbundle1"), "bundle",
+                       cj_objv("id", cj_str("oldbundle1"), "version", cj_str("1.5.0"), "status", cj_str("success"),
                                NULL),
                        NULL);
     cj_free(engine_call(eng2, "bundleSave", save));
     cj_free(save);
-    cj *set_in = cj_objv("id", cj_str("old-id"), NULL);
+    cj *set_in = cj_objv("id", cj_str("oldbundle1"), NULL);
     cj *set_env = engine_call(eng2, "bundleSet", set_in);
     CHECK(!cj_get_bool(cj_get(set_env, "value"), "set", true), "bundleSet refuses below-native bundle");
     cj_free(set_env);
     cj_free(set_in);
 
-    /* Force current path to old-id and run pluginLoad; startup floor moves active to builtin and keeps files! */
+    /* Force current path to oldbundle1 and run pluginLoad; startup floor moves active to builtin and keeps files! */
     mh_kv_set(h2, "capgo_bundle_path", bdir);
-    mh_kv_set(h2, "capgo_next_bundle", "old-id");
+    mh_kv_set(h2, "capgo_next_bundle", "oldbundle1");
     cj *pl = cj_objv("config",
                      cj_objv("autoUpdate", cj_bool(false), "resetWhenUpdate", cj_bool(false), "builtinMinimum",
                              cj_bool(true), "statsUrl", cj_str(""), NULL),
@@ -1295,6 +1295,15 @@ static bool test_2_builtin_minimum(void) {
     cj *nxt = engine_call(eng2, "bundleNext", NULL);
     CHECK(cj_is_null(cj_get(nxt, "value")), "startup floor cleared next pointing to rejected bundle");
     cj_free(nxt);
+    bool cleanup_done = false;
+    for (int elapsed = 0; elapsed <= 5000; elapsed += 10) {
+        if (has_log_substring(h2, "Cleanup complete")) {
+            cleanup_done = true;
+            break;
+        }
+        usleep(10000);
+    }
+    CHECK(cleanup_done, "launch cleanup completed after startup floor reset");
     struct stat st;
     CHECK(stat(bdir, &st) == 0, "startup floor did NOT delete retained below-native bundle files");
     free(bdir);
@@ -7161,6 +7170,275 @@ static bool test_44_atomic_retry_charge_flag(void) {
     return true;
 }
 
+/* ---- test 46: torture hardening (nested SPKI, Content-Range overflow, reentrant KV, buf reserve) ---- */
+
+static void der_push_len(uint8_t **buf, size_t *len, size_t *cap, size_t n) {
+    uint8_t tmp[1 + sizeof(size_t)];
+    size_t count = 0;
+    if (n < 0x80) {
+        tmp[count++] = (uint8_t)n;
+    } else {
+        uint8_t be[sizeof(size_t)];
+        size_t be_n = 0;
+        size_t v = n;
+        while (v > 0) {
+            be[be_n++] = (uint8_t)(v & 0xff);
+            v >>= 8;
+        }
+        tmp[count++] = (uint8_t)(0x80 | be_n);
+        for (size_t i = be_n; i > 0; i--) tmp[count++] = be[i - 1];
+    }
+    if (*len + count > *cap) {
+        *cap = (*cap ? *cap * 2 : 64) + count;
+        *buf = cg_realloc(*buf, *cap);
+    }
+    memcpy(*buf + *len, tmp, count);
+    *len += count;
+}
+
+static uint8_t *wrap_spki_once(const uint8_t *inner, size_t inner_len, size_t *out_len) {
+    static const uint8_t oid_alg[] = {0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+                                      0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00};
+    uint8_t *bits = NULL;
+    size_t bits_len = 0, bits_cap = 0;
+    bits = cg_malloc(1);
+    bits_cap = 1;
+    bits[bits_len++] = 0x03;
+    der_push_len(&bits, &bits_len, &bits_cap, 1 + inner_len);
+    bits = cg_realloc(bits, bits_len + 1 + inner_len);
+    bits[bits_len++] = 0x00;
+    memcpy(bits + bits_len, inner, inner_len);
+    bits_len += inner_len;
+
+    uint8_t *seq = cg_malloc(1);
+    size_t seq_len = 0, seq_cap = 1;
+    seq[seq_len++] = 0x30;
+    der_push_len(&seq, &seq_len, &seq_cap, sizeof(oid_alg) + bits_len);
+    seq = cg_realloc(seq, seq_len + sizeof(oid_alg) + bits_len);
+    memcpy(seq + seq_len, oid_alg, sizeof(oid_alg));
+    seq_len += sizeof(oid_alg);
+    memcpy(seq + seq_len, bits, bits_len);
+    seq_len += bits_len;
+    free(bits);
+    *out_len = seq_len;
+    return seq;
+}
+
+typedef struct {
+    const uint8_t *der;
+    size_t der_len;
+    char *code;
+} spki_thread_args;
+
+static char *local_b64_encode(const uint8_t *src, size_t len) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out_len = ((len + 2) / 3) * 4;
+    char *out = cg_malloc(out_len + 1);
+    size_t i = 0, j = 0;
+    while (i < len) {
+        uint32_t a = src[i++];
+        uint32_t b = i < len ? src[i++] : 0;
+        uint32_t c = i < len ? src[i++] : 0;
+        uint32_t t = (a << 16) | (b << 8) | c;
+        out[j++] = tbl[(t >> 18) & 0x3f];
+        out[j++] = tbl[(t >> 12) & 0x3f];
+        out[j++] = (i > len + 1) ? '=' : tbl[(t >> 6) & 0x3f];
+        out[j++] = (i > len) ? '=' : tbl[t & 0x3f];
+    }
+    if (len % 3 == 1) {
+        out[out_len - 2] = '=';
+        out[out_len - 1] = '=';
+    } else if (len % 3 == 2) {
+        out[out_len - 1] = '=';
+    }
+    out[out_len] = 0;
+    return out;
+}
+
+static void *spki_thread_main(void *arg) {
+    spki_thread_args *a = arg;
+    char *dir = make_subdir("torture46-spki");
+    mock_host *h = mock_host_new();
+    CapgoEngine *eng = make_engine(dir, h, NULL);
+    if (eng) {
+        char *b64 = local_b64_encode(a->der, a->der_len);
+        cj *res = engine_call_take(eng, "configure", cj_objv("publicKey", cj_str(b64), NULL));
+        free(b64);
+        const char *code = cj_get_str(cj_get(res, "error"), "code");
+        a->code = code ? cg_strdup(code) : NULL;
+        cj_free(res);
+        h->free_on_release = true;
+        capgo_engine_free(eng);
+    } else {
+        mh_release(h);
+    }
+    rm_tree_shell(dir);
+    free(dir);
+    return NULL;
+}
+
+typedef struct {
+    pthread_mutex_t lock;
+    cj *kv;
+    CapgoEngine *eng;
+    const char *trigger_key;
+    char *reentry_code;
+} reentrant_kv_ctx;
+
+static void rkv_log(void *ctx, int level, const char *msg) {
+    (void)ctx;
+    (void)level;
+    (void)msg;
+}
+
+static void rkv_free_str(void *ctx, char *s) {
+    (void)ctx;
+    free(s);
+}
+
+static char *rkv_get(void *ctx, const char *key) {
+    reentrant_kv_ctx *r = ctx;
+    if (key && r->trigger_key && strcmp(key, r->trigger_key) == 0 && r->eng) {
+        cj *res = engine_call_take(r->eng, "bundleSet", cj_objv("id", cj_str("builtin"), NULL));
+        const char *code = cj_get_str(cj_get(res, "error"), "code");
+        pthread_mutex_lock(&r->lock);
+        free(r->reentry_code);
+        r->reentry_code = code ? cg_strdup(code) : NULL;
+        pthread_mutex_unlock(&r->lock);
+        cj_free(res);
+    }
+    pthread_mutex_lock(&r->lock);
+    const char *v = cj_get_str(r->kv, key);
+    char *out = v ? cg_strdup(v) : NULL;
+    pthread_mutex_unlock(&r->lock);
+    return out;
+}
+
+static void rkv_set(void *ctx, const char *key, const char *val) {
+    reentrant_kv_ctx *r = ctx;
+    pthread_mutex_lock(&r->lock);
+    cj_set(r->kv, key, val ? cj_str(val) : cj_null());
+    pthread_mutex_unlock(&r->lock);
+}
+
+static char *rkv_keys(void *ctx) {
+    (void)ctx;
+    return cg_strdup("[]");
+}
+
+static bool test_46_torture_hardening(void) {
+    /* 1. 4,000 nested SPKI wrappers on a 512 KiB stack thread must reject cleanly. */
+    uint8_t *der = cg_malloc(2);
+    der[0] = 0x30;
+    der[1] = 0x00;
+    size_t der_len = 2;
+    for (int i = 0; i < 4000; i++) {
+        size_t next_len = 0;
+        uint8_t *next = wrap_spki_once(der, der_len, &next_len);
+        free(der);
+        der = next;
+        der_len = next_len;
+    }
+    spki_thread_args args = {.der = der, .der_len = der_len, .code = NULL};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    pthread_t th;
+    bool created = pthread_create(&th, &attr, spki_thread_main, &args) == 0;
+    pthread_attr_destroy(&attr);
+    if (created) pthread_join(th, NULL);
+    free(der);
+    bool spki_ok = created && streq(args.code, "invalid_public_key");
+    free(args.code);
+    CHECK(spki_ok, "nested SPKI (4000 levels, 512 KiB stack) must fail with invalid_public_key");
+
+    /* 2. 206 Content-Range with INT64_MAX must fail as incomplete_download without overflow. */
+    char *dir = make_subdir("torture46");
+    mock_host *h = mock_host_new();
+    cj *extra = cj_objv("httpsOnly", cj_bool(false), NULL);
+    CapgoEngine *eng = make_engine(dir, h, extra);
+    cj_free(extra);
+    mock_server *srv = server_start();
+    char *hdrs = cg_fmt("Content-Range: bytes 0-%" PRId64 "/%" PRId64 "\r\n",
+                        (int64_t)INT64_MAX, (int64_t)INT64_MAX);
+    server_push_str(srv, 206, hdrs, "test");
+    free(hdrs);
+    char *url = cg_fmt("http://127.0.0.1:%u/max.zip", (unsigned)srv->port);
+    cj *dl = engine_call_take(
+        eng, "download",
+        cj_objv("url", cj_str(url), "version", cj_str("2.0.0"), "checksum", cj_str("0000"), "inProcess",
+                cj_bool(true), "attempts", cj_u64(2), NULL));
+    bool range_ok = !cj_get_bool(dl, "ok", true) &&
+                    streq(cj_get_str(cj_get(dl, "error"), "code"), "incomplete_download");
+    cj_free(dl);
+    free(url);
+    server_stop(srv);
+    h->free_on_release = true;
+    capgo_engine_free(eng);
+    rm_tree_shell(dir);
+    free(dir);
+    CHECK(range_ok, "206 Content-Range INT64_MAX must return incomplete_download without UBSan overflow");
+
+    /* 3. Reentrant kv_get("pastVersion" / "serverBasePath") -> bundleSet("builtin") must reject without deadlock. */
+    const char *keys[2] = {"pastVersion", "serverBasePath"};
+    for (int i = 0; i < 2; i++) {
+        char *rdir = make_subdir("torture46-rkv");
+        reentrant_kv_ctx r = {0};
+        pthread_mutex_init(&r.lock, NULL);
+        r.kv = cj_obj();
+        r.trigger_key = keys[i];
+        CapgoHostCallbacks cb = {
+            .context = &r,
+            .log = rkv_log,
+            .kv_get = rkv_get,
+            .kv_set = rkv_set,
+            .kv_keys = rkv_keys,
+            .free_string = rkv_free_str,
+        };
+        char *cfg = cg_fmt("{\"bundleRoot\":\"%s/versions\",\"storageRoot\":\"%s\",\"cacheDir\":\"%s/cache\","
+                           "\"httpsOnly\":false}",
+                           rdir, rdir, rdir);
+        r.eng = capgo_engine_new(cfg, cb);
+        free(cfg);
+        cj_free(engine_call_take(r.eng, "bundleReset", cj_obj()));
+        bool rkv_ok = streq(r.reentry_code, "reentrant_host_callback");
+        capgo_engine_free(r.eng);
+        free(r.reentry_code);
+        cj_free(r.kv);
+        pthread_mutex_destroy(&r.lock);
+        rm_tree_shell(rdir);
+        free(rdir);
+        CHECK(rkv_ok, "reentrant kv_get(%s) must reject with reentrant_host_callback", keys[i]);
+    }
+
+    /* 4. cg_buf_reserve overflow guards must fail fast (never wrap or loop forever). */
+    pid_t pid_a = fork();
+    if (pid_a == 0) {
+        alarm(2);
+        freopen("/dev/null", "w", stderr);
+        cg_buf b = {0};
+        b.len = 10;
+        cg_buf_reserve(&b, SIZE_MAX - 10);
+        _exit(0);
+    }
+    int status_a = 0;
+    CHECK(pid_a > 0 && waitpid(pid_a, &status_a, 0) == pid_a && WIFSIGNALED(status_a) && WTERMSIG(status_a) == SIGABRT,
+          "cg_buf_reserve len+extra overflow guard must abort with SIGABRT");
+
+    pid_t pid_b = fork();
+    if (pid_b == 0) {
+        alarm(2);
+        freopen("/dev/null", "w", stderr);
+        cg_buf b = {0};
+        cg_buf_reserve(&b, SIZE_MAX - 10);
+        _exit(0);
+    }
+    int status_b = 0;
+    CHECK(pid_b > 0 && waitpid(pid_b, &status_b, 0) == pid_b && WIFSIGNALED(status_b) && WTERMSIG(status_b) == SIGABRT,
+          "cg_buf_reserve cap-doubling overflow guard must abort with SIGABRT instead of wrapping or hanging");
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -7229,6 +7507,7 @@ int main(int argc, char **argv) {
         {"43_http_overall_resource_deadline", test_42_http_overall_resource_deadline},
         {"44_atomic_retry_charge_flag", test_44_atomic_retry_charge_flag},
         {"45_connect_framing_and_env_proxy", test_45_connect_framing_and_env_proxy},
+        {"46_torture_hardening", test_46_torture_hardening},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

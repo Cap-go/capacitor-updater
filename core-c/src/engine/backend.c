@@ -374,21 +374,32 @@ static void set_default_channel(cg_engine *engine, const char *channel) {
     cg_engine_config_commit(engine, config);
 }
 
-cj *cg_backend_unset_channel(cg_engine *engine, const char *persist_key, const char *config_default_channel,
-                             bool allow_set_default_channel) {
+cj *cg_backend_unset_channel_with_commit(cg_engine *engine, const char *persist_key,
+                                         const char *config_default_channel, bool allow_set_default_channel,
+                                         cg_channel_commit_fn on_commit, void *commit_ctx) {
     if (!allow_set_default_channel) {
         cg_host_log(&engine->host, CG_ERROR, "unsetChannel is disabled by allowSetDefaultChannel config");
         return error_map("disabled_by_config", "unsetChannel is disabled by configuration");
     }
+    cg_lock(&engine->default_channel_lock);
     persist_default_channel(engine, persist_key, NULL);
     persist_from_set_channel(engine, persist_key, NULL);
     set_default_channel(engine, config_default_channel);
+    if (on_commit) on_commit(engine, commit_ctx);
+    cg_unlock(&engine->default_channel_lock);
     cg_info(&engine->host, "Persisted defaultChannel cleared, reverted to config value: %s", config_default_channel);
     return cj_objv("status", cj_str("ok"), "message", cj_str("Channel override removed"), NULL);
 }
 
-cj *cg_backend_set_channel(cg_engine *engine, const char *channel, const char *persist_key,
-                           bool allow_set_default_channel, const char *config_default_channel) {
+cj *cg_backend_unset_channel(cg_engine *engine, const char *persist_key, const char *config_default_channel,
+                             bool allow_set_default_channel) {
+    return cg_backend_unset_channel_with_commit(engine, persist_key, config_default_channel, allow_set_default_channel,
+                                                NULL, NULL);
+}
+
+cj *cg_backend_set_channel_with_commit(cg_engine *engine, const char *channel, const char *persist_key,
+                                       bool allow_set_default_channel, const char *config_default_channel,
+                                       cg_channel_commit_fn on_commit, void *commit_ctx) {
     if (!allow_set_default_channel) {
         cg_host_log(&engine->host, CG_ERROR, "setChannel is disabled by allowSetDefaultChannel config");
         return error_map("disabled_by_config", "setChannel is disabled by configuration");
@@ -404,18 +415,30 @@ cj *cg_backend_set_channel(cg_engine *engine, const char *channel, const char *p
     free(url);
     if (cj_has(res, "error")) return res;
     bool unset = false;
-    if (cj_as_bool(cj_get(res, "unset"), &unset) && unset) {
+    unset = cj_as_bool(cj_get(res, "unset"), &unset) && unset;
+    cg_lock(&engine->default_channel_lock);
+    if (unset) {
         persist_default_channel(engine, persist_key, NULL);
         persist_from_set_channel(engine, persist_key, NULL);
         set_default_channel(engine, config_default_channel);
-        cg_host_log(&engine->host, CG_INFO, "Public channel requested, channel override removed");
     } else {
         set_default_channel(engine, channel);
         persist_default_channel(engine, persist_key, channel);
         persist_from_set_channel(engine, persist_key, "true");
-        cg_info(&engine->host, "defaultChannel persisted locally: %s", channel);
     }
+    if (on_commit) on_commit(engine, commit_ctx);
+    cg_unlock(&engine->default_channel_lock);
+    if (unset)
+        cg_host_log(&engine->host, CG_INFO, "Public channel requested, channel override removed");
+    else
+        cg_info(&engine->host, "defaultChannel persisted locally: %s", channel);
     return res;
+}
+
+cj *cg_backend_set_channel(cg_engine *engine, const char *channel, const char *persist_key,
+                           bool allow_set_default_channel, const char *config_default_channel) {
+    return cg_backend_set_channel_with_commit(engine, channel, persist_key, allow_set_default_channel,
+                                              config_default_channel, NULL, NULL);
 }
 
 /* `body.get(key).and_then(as_str).filter(non-empty)` (borrowed). */
@@ -442,6 +465,11 @@ static cj *channel_status_error(const cg_net_response *response) {
 }
 
 cj *cg_backend_get_channel(cg_engine *engine, const char *persist_key, const char *config_default_channel) {
+    return cg_backend_get_channel_with_commit(engine, persist_key, config_default_channel, NULL, NULL);
+}
+
+cj *cg_backend_get_channel_with_commit(cg_engine *engine, const char *persist_key, const char *config_default_channel,
+                                       cg_channel_commit_fn on_commit, void *commit_ctx) {
     if (cg_backend_is_remote_blocked(engine)) return remote_blocked_error();
     cj *error_out = NULL;
     char *url = channel_url(engine, "Channel URL is not set", &error_out);
@@ -489,28 +517,61 @@ cj *cg_backend_get_channel(cg_engine *engine, const char *persist_key, const cha
             /* Do not persist status="default" responses; migrate stale pre-marker fallbacks. */
             if (raw_channel) {
                 char *channel = cg_trim(raw_channel);
+                char *cleared_channel = NULL;
+                cg_lock(&engine->default_channel_lock);
+                char *cur_default = CG_CONFIG_DUP(engine, default_channel);
                 char *persisted = persist_key && *persist_key ? cg_host_kv_get(&engine->host, persist_key, NULL) : NULL;
-                bool matches = *channel && (strcmp(channel, default_channel) == 0 ||
+                bool matches = *channel && (strcmp(channel, cur_default) == 0 ||
                                             (persisted && strcmp(channel, persisted) == 0));
                 if (matches && !kv_bool_flag(engine, FROM_SET_CHANNEL_KEY)) {
                     set_default_channel(engine, config_default_channel ? config_default_channel : "");
                     persist_default_channel(engine, persist_key, NULL);
                     persist_from_set_channel(engine, persist_key, NULL);
-                    cg_info(&engine->host, "defaultChannel cleared stale getChannel() fallback: %s", channel);
+                    if (on_commit) on_commit(engine, commit_ctx);
+                    cleared_channel = cg_strdup(channel);
+                }
+                cg_unlock(&engine->default_channel_lock);
+                if (cleared_channel) {
+                    cg_info(&engine->host, "defaultChannel cleared stale getChannel() fallback: %s", cleared_channel);
+                    free(cleared_channel);
                 }
                 free(persisted);
+                free(cur_default);
                 free(channel);
             }
-        } else if (raw_channel) {
-            char *channel = cg_trim(raw_channel);
-            if (*channel && strcmp(channel, CG_BUNDLE_ID_BUILTIN) != 0) {
-                bool preserve_marker = kv_bool_flag(engine, FROM_SET_CHANNEL_KEY) && strcmp(channel, default_channel) == 0;
-                set_default_channel(engine, channel);
-                persist_default_channel(engine, persist_key, channel);
-                if (!preserve_marker) persist_from_set_channel(engine, persist_key, "false");
-                cg_info(&engine->host, "defaultChannel synchronized from getChannel(): %s", channel);
+        } else {
+            char *sync_channel = NULL;
+            if (raw_channel) {
+                char *channel = cg_trim(raw_channel);
+                if (*channel && strcmp(channel, CG_BUNDLE_ID_BUILTIN) != 0) {
+                    cg_lock(&engine->default_channel_lock);
+                    char *cur_default = CG_CONFIG_DUP(engine, default_channel);
+                    bool preserve_marker =
+                        kv_bool_flag(engine, FROM_SET_CHANNEL_KEY) && strcmp(channel, cur_default) == 0;
+                    set_default_channel(engine, channel);
+                    persist_default_channel(engine, persist_key, channel);
+                    if (!preserve_marker) persist_from_set_channel(engine, persist_key, "false");
+                    if (on_commit) on_commit(engine, commit_ctx);
+                    cg_unlock(&engine->default_channel_lock);
+                    free(cur_default);
+                    sync_channel = channel;
+                } else {
+                    free(channel);
+                    if (on_commit) {
+                        cg_lock(&engine->default_channel_lock);
+                        on_commit(engine, commit_ctx);
+                        cg_unlock(&engine->default_channel_lock);
+                    }
+                }
+            } else if (on_commit) {
+                cg_lock(&engine->default_channel_lock);
+                on_commit(engine, commit_ctx);
+                cg_unlock(&engine->default_channel_lock);
             }
-            free(channel);
+            if (sync_channel) {
+                cg_info(&engine->host, "defaultChannel synchronized from getChannel(): %s", sync_channel);
+                free(sync_channel);
+            }
         }
         ret = object;
         object = NULL;

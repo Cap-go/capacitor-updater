@@ -769,7 +769,7 @@ typedef struct {
     uint64_t offset;
     int64_t last_percent;
     bool emitted_one_percent;
-    uint16_t plan_status;
+    uint16_t head_status;
     char *content_range;
     bool has_body_len;
     uint64_t body_len;
@@ -785,14 +785,19 @@ static bool zip_head(zip_transfer *t, const cg_net_stream_head *head, cg_net_err
     const char *code = NULL;
     if (!cg_http_plan_zip_resume_write(head->status, (int64_t)t->existing, content_range, &plan, &code))
         return cg_net_error_set(err, CG_NET_NETWORK, "%s", code ? code : "");
-    t->plan_status = (uint16_t)plan.response_code;
+    t->head_status = head->status;
     t->offset = (uint64_t)plan.write_offset;
     cg_replace(&t->content_range, content_range ? cg_strdup(content_range) : NULL);
     t->has_body_len = head->has_content_length;
     t->body_len = head->content_length;
     bool append = cg_http_should_append_http_body(plan.response_code, (int64_t)t->existing);
     t->has_expected_total = head->has_content_length;
-    t->expected_total = append ? head->content_length + t->offset : head->content_length;
+    if (append) {
+        t->expected_total =
+            head->content_length > UINT64_MAX - t->offset ? UINT64_MAX : head->content_length + t->offset;
+    } else {
+        t->expected_total = head->content_length;
+    }
     uint64_t free_bytes;
     if (t->has_expected_total && engine_available_space(t->engine, t->temp, &free_bytes)) {
         uint64_t wanted = t->expected_total > UINT64_MAX / 2 ? UINT64_MAX : t->expected_total * 2;
@@ -918,14 +923,19 @@ static bool transfer_zip_once(cg_engine *engine, const char *url, const char *ve
     /* Completeness checks (resume safety). */
     uint64_t length = file_len(temp);
     const char *incomplete = NULL;
-    if (t.plan_status == 206) {
+    if (t.head_status == 206) {
         cg_content_range range_value;
-        if (cg_http_parse_content_range(t.content_range, &range_value) && range_value.total >= 0) {
-            if ((uint64_t)range_value.start != t.offset) {
+        if (cg_http_parse_content_range(t.content_range, &range_value) && range_value.total >= 0 &&
+            range_value.start >= 0 && range_value.end >= range_value.start) {
+            uint64_t r_start = (uint64_t)range_value.start;
+            uint64_t r_end = (uint64_t)range_value.end;
+            uint64_t r_total = (uint64_t)range_value.total;
+            uint64_t span = r_end - r_start;
+            if (r_start != t.offset) {
                 incomplete = "content_range_mismatch";
-            } else if (length - t.offset != (uint64_t)(range_value.end - range_value.start + 1)) {
+            } else if (span == UINT64_MAX || length < t.offset || (length - t.offset) != span + 1) {
                 incomplete = "incomplete_content_range";
-            } else if (length != (uint64_t)range_value.total) {
+            } else if (length != r_total) {
                 incomplete = "incomplete_download";
             }
         } else {

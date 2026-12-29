@@ -200,6 +200,11 @@ static cj *read_json(const char *path) {
             return NULL;
         }
         if (read_bytes == 0) break;
+        if (buf.len > CG_MAX_METADATA_FILE_BYTES || (size_t)read_bytes > CG_MAX_METADATA_FILE_BYTES - buf.len) {
+            close(fd);
+            cg_buf_free(&buf);
+            return NULL;
+        }
         cg_buf_put(&buf, chunk, (size_t)read_bytes);
     }
     close(fd);

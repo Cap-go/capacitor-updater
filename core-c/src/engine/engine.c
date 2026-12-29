@@ -98,6 +98,7 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     atomic_init(&engine->strong, 1);
     atomic_init(&engine->weak, 1);
     engine->host.cb = *callbacks;
+    engine->host.owner = engine;
     char *user_agent;
     http_settings(config, &user_agent);
     engine->http = cg_http_new(&engine->host, user_agent, config->timeout_ms);
@@ -113,6 +114,7 @@ cg_engine *cg_engine_create(const char *config_json, const CapgoHostCallbacks *c
     atomic_init(&engine->reset_epoch, 0);
     cg_mutex_init(&engine->active_bundle_lock);
     atomic_init(&engine->active_bundle_generation, 0);
+    cg_mutex_init(&engine->default_channel_lock);
     cg_mutex_init(&engine->floor_lock);
     cg_mutex_init(&engine->retry_lock);
     cg_plugin_init(&engine->plugin);
@@ -139,6 +141,7 @@ static void engine_drop(cg_engine *engine) {
     free(engine->last_version_floor_rejection);
     engine->last_version_floor_rejection = NULL;
     cg_mutex_destroy(&engine->floor_lock);
+    cg_mutex_destroy(&engine->default_channel_lock);
     cg_mutex_destroy(&engine->active_bundle_lock);
     storage_coord_release(engine->storage_coord);
     engine->storage_coord = NULL;
@@ -423,6 +426,10 @@ bool cg_engine_spawn_weak(cg_engine *engine, const char *name, void (*run)(cg_en
 /* ---------------------------------------------------------------- calls */
 
 cj *cg_engine_call(cg_engine *engine, const char *operation, const cj *input, cg_error *err) {
+    if (cg_host_in_kv_callback(engine)) {
+        cg_err_set(err, "reentrant_host_callback", "Engine calls are not allowed from inside kv callbacks");
+        return NULL;
+    }
     cj empty = {.type = CJ_OBJECT};
     if (cj_is_null(input)) input = &empty;
     if (!cj_is_obj(input)) {
