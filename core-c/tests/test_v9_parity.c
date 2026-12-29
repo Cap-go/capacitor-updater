@@ -7339,12 +7339,18 @@ static char *rkv_keys(void *ctx) {
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t released_cv;
+    pthread_cond_t done_cv;
     bool released;
+    bool done;
+    bool pl_ok;
     cj *kv;
     CapgoEngine *eng;
     const char *trigger_msg;
     bool triggered;
     bool ok;
+    bool hook_triggered;
+    bool hook_ok;
+    cj *load_input;
 } reentrant_log_ctx;
 
 static void rlog_release(void *ctx) {
@@ -7353,6 +7359,42 @@ static void rlog_release(void *ctx) {
     r->released = true;
     pthread_cond_broadcast(&r->released_cv);
     pthread_mutex_unlock(&r->lock);
+}
+
+static char *rlog_hook(void *ctx, const char *name, const char *payload_json) {
+    (void)payload_json;
+    reentrant_log_ctx *r = ctx;
+    if (!name || strcmp(name, "excludeFromBackup") != 0) return NULL;
+    pthread_mutex_lock(&r->lock);
+    bool should_fire = !r->hook_triggered && r->eng != NULL;
+    if (should_fire) r->hook_triggered = true;
+    CapgoEngine *eng = r->eng;
+    pthread_mutex_unlock(&r->lock);
+    if (!should_fire) return NULL;
+    cj *res = engine_call_take(
+        eng, "pluginMethod",
+        cj_objv("name", cj_str("unsetChannel"), "args", cj_objv("triggerAutoUpdate", cj_bool(false), NULL), NULL));
+    const cj *val = cj_get(res, "value");
+    bool ok = cj_get_bool(res, "ok", false) && !cj_has(val, "reject") && streq(cj_get_str(cj_get(val, "resolve"), "status"), "ok");
+    cj_free(res);
+    pthread_mutex_lock(&r->lock);
+    r->hook_ok = ok;
+    pthread_mutex_unlock(&r->lock);
+    return NULL;
+}
+
+static void *rlog_worker(void *arg) {
+    reentrant_log_ctx *rl = arg;
+    cj *pl_res = engine_call_take(rl->eng, "pluginLoad", rl->load_input);
+    bool pl_ok = cj_get_bool(pl_res, "ok", false);
+    cj_free(pl_res);
+    pthread_mutex_lock(&rl->lock);
+    rl->load_input = NULL;
+    rl->pl_ok = pl_ok;
+    rl->done = true;
+    pthread_cond_broadcast(&rl->done_cv);
+    pthread_mutex_unlock(&rl->lock);
+    return NULL;
 }
 
 static void rlog_log(void *ctx, int level, const char *msg) {
@@ -7515,15 +7557,19 @@ static bool test_46_torture_hardening(void) {
     CHECK(pid_b > 0 && waitpid(pid_b, &status_b, 0) == pid_b && WIFSIGNALED(status_b) && WTERMSIG(status_b) == SIGABRT,
           "cg_buf_reserve cap-doubling overflow guard must abort with SIGABRT instead of wrapping or hanging");
 
-    /* 5. Reentrant host log callback calling pluginMethod("unsetChannel") during pluginLoad must not deadlock. */
+    /* 5. Reentrant host log and excludeFromBackup hook calling pluginMethod("unsetChannel") during pluginLoad must not deadlock (bounded wait). */
     {
         char *ldir = make_subdir("torture46-rlog");
+        char *no_backup = cg_fmt("%s/no_backup", ldir);
+        mkdir(no_backup, 0700);
         mock_server *csrv = server_start();
+        server_push_reply(csrv, 200, "Content-Type: application/json\r\n", "{\"status\":\"ok\"}", 15);
         server_push_reply(csrv, 200, "Content-Type: application/json\r\n", "{\"status\":\"ok\"}", 15);
         char *channel_url = cg_fmt("http://127.0.0.1:%u/channel", (unsigned)csrv->port);
         reentrant_log_ctx *rl = cg_calloc(1, sizeof *rl);
         pthread_mutex_init(&rl->lock, NULL);
         pthread_cond_init(&rl->released_cv, NULL);
+        pthread_cond_init(&rl->done_cv, NULL);
         rl->kv = cj_objv("CapacitorUpdater.defaultChannel", cj_str("beta"), NULL);
         rl->trigger_msg = "Loaded persisted defaultChannel from setChannel()";
         CapgoHostCallbacks cb = {
@@ -7532,6 +7578,7 @@ static bool test_46_torture_hardening(void) {
             .kv_get = rlog_get,
             .kv_set = rlog_set,
             .kv_keys = rlog_keys,
+            .hook = rlog_hook,
             .free_string = rkv_free_str,
             .release = rlog_release,
         };
@@ -7540,34 +7587,58 @@ static bool test_46_torture_hardening(void) {
                            ldir, ldir, ldir);
         rl->eng = capgo_engine_new(cfg, cb);
         free(cfg);
-        cj *pl = cj_objv("config",
-                         cj_objv("appId", cj_str("com.test.app"), "httpsOnly", cj_bool(false), "autoUpdate",
-                                 cj_bool(false), "resetWhenUpdate", cj_bool(false), "allowSetDefaultChannel",
-                                 cj_bool(true), "defaultChannel", cj_str("prod"), "channelUrl", cj_str(channel_url),
-                                 "statsUrl", cj_str(""), NULL),
-                         "native", cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("1"), NULL), NULL);
-        cj *pl_res = engine_call_take(rl->eng, "pluginLoad", pl);
-        bool pl_ok = cj_get_bool(pl_res, "ok", false);
-        cj_free(pl_res);
-        capgo_engine_free(rl->eng);
+        rl->load_input = cj_objv(
+            "config",
+            cj_objv("appId", cj_str("com.test.app"), "httpsOnly", cj_bool(false), "autoUpdate", cj_bool(false),
+                    "resetWhenUpdate", cj_bool(false), "persistDefaultChannelOnReinstall", cj_bool(false),
+                    "allowSetDefaultChannel", cj_bool(true), "defaultChannel", cj_str("prod"), "channelUrl",
+                    cj_str(channel_url), "statsUrl", cj_str(""), NULL),
+            "native",
+            cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("1"), "noBackupDir", cj_str(no_backup),
+                    NULL),
+            NULL);
+        pthread_t th;
+        bool created = pthread_create(&th, NULL, rlog_worker, rl) == 0;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 5;
         pthread_mutex_lock(&rl->lock);
-        while (!rl->released) pthread_cond_wait(&rl->released_cv, &rl->lock);
+        while (created && !rl->done) {
+            if (pthread_cond_timedwait(&rl->done_cv, &rl->lock, &ts) == ETIMEDOUT) break;
+        }
+        bool completed = created && rl->done;
+        bool pl_ok = rl->pl_ok;
         bool triggered = rl->triggered;
         bool ok = rl->ok;
+        bool hook_triggered = rl->hook_triggered;
+        bool hook_ok = rl->hook_ok;
         const char *after_ch = cj_get_str(rl->kv, "CapacitorUpdater.defaultChannel");
         bool cleared = after_ch == NULL || after_ch[0] == '\0';
         pthread_mutex_unlock(&rl->lock);
+        if (!completed) {
+            free(no_backup);
+            free(channel_url);
+            server_stop(csrv);
+            CHECK(false, "reentrant log/excludeFromBackup unsetChannel during pluginLoad timed out (deadlock)");
+        }
+        pthread_join(th, NULL);
+        capgo_engine_free(rl->eng);
+        pthread_mutex_lock(&rl->lock);
+        while (!rl->released) pthread_cond_wait(&rl->released_cv, &rl->lock);
+        pthread_mutex_unlock(&rl->lock);
         cj_free(rl->kv);
+        pthread_cond_destroy(&rl->done_cv);
         pthread_cond_destroy(&rl->released_cv);
         pthread_mutex_destroy(&rl->lock);
         free(rl);
+        free(no_backup);
         free(channel_url);
         server_stop(csrv);
         rm_tree_shell(ldir);
         free(ldir);
-        CHECK(pl_ok && triggered && ok && cleared,
-              "reentrant unsetChannel from log during pluginLoad must succeed without deadlock (pl_ok=%d triggered=%d ok=%d cleared=%d)",
-              pl_ok, triggered, ok, cleared);
+        CHECK(pl_ok && triggered && ok && hook_triggered && hook_ok && cleared,
+              "reentrant unsetChannel from log/excludeFromBackup during pluginLoad must succeed (pl_ok=%d triggered=%d ok=%d hook_triggered=%d hook_ok=%d cleared=%d)",
+              pl_ok, triggered, ok, hook_triggered, hook_ok, cleared);
     }
     return true;
 }

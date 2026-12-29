@@ -49,7 +49,66 @@ static char *no_backup_file(cg_engine *engine, const char *name) {
     return path;
 }
 
-static bool write_no_backup_file(cg_engine *engine, const char *path, const void *data, size_t len, cg_error *err) {
+typedef struct {
+    bool exclude_hook;
+    cg_log_level level;
+    char *message;
+} chan_log_entry;
+
+typedef struct {
+    chan_log_entry *items;
+    size_t len;
+    size_t cap;
+} chan_logs;
+
+static void chan_logs_push_entry(chan_logs *logs, bool exclude_hook, cg_log_level level, char *message) {
+    if (logs->len == logs->cap) {
+        logs->cap = logs->cap ? logs->cap * 2 : 4;
+        logs->items = cg_realloc(logs->items, logs->cap * sizeof *logs->items);
+    }
+    logs->items[logs->len].exclude_hook = exclude_hook;
+    logs->items[logs->len].level = level;
+    logs->items[logs->len].message = message;
+    logs->len++;
+}
+
+static void chan_logs_push(chan_logs *logs, cg_log_level level, char *message) {
+    chan_logs_push_entry(logs, false, level, message);
+}
+
+static void chan_logs_push_exclude(chan_logs *logs, const char *path) {
+    chan_logs_push_entry(logs, true, CG_INFO, cg_strdup(path));
+}
+
+static void chan_logs_push_copy(chan_logs *logs, cg_log_level level, const char *message) {
+    chan_logs_push(logs, level, cg_strdup(message));
+}
+
+static void chan_logs_pushf(chan_logs *logs, cg_log_level level, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    char *message = cg_vfmt(fmt, args);
+    va_end(args);
+    chan_logs_push(logs, level, message);
+}
+
+static void chan_logs_flush(cg_engine *engine, chan_logs *logs) {
+    for (size_t i = 0; i < logs->len; i++) {
+        if (logs->items[i].exclude_hook) {
+            cj_free(cg_plugin_hook(engine, CG_HOOK_EXCLUDE_FROM_BACKUP,
+                                   cj_objv("path", cj_str(logs->items[i].message), NULL)));
+        } else {
+            cg_host_log(&engine->host, logs->items[i].level, logs->items[i].message);
+        }
+        free(logs->items[i].message);
+    }
+    free(logs->items);
+    logs->items = NULL;
+    logs->len = 0;
+    logs->cap = 0;
+}
+
+static bool write_no_backup_file(const char *path, const void *data, size_t len, chan_logs *logs, cg_error *err) {
     char *parent = cg_fsutil_parent(path);
     if (parent && *parent && !cg_fsutil_create_dir_all_err(parent, err)) {
         free(parent);
@@ -57,7 +116,7 @@ static bool write_no_backup_file(cg_engine *engine, const char *path, const void
     }
     free(parent);
     if (!cg_fsutil_write_atomically(path, data, len, err)) return false;
-    cj_free(cg_plugin_hook(engine, CG_HOOK_EXCLUDE_FROM_BACKUP, cj_objv("path", cj_str(path), NULL)));
+    chan_logs_push_exclude(logs, path);
     return true;
 }
 
@@ -88,50 +147,6 @@ static bool read_file(const char *path, char **data, size_t *len, cg_error *err)
 
 /* fs::remove_file: false with errno. */
 static bool remove_file(const char *path) { return unlink(path) == 0; }
-
-typedef struct {
-    cg_log_level level;
-    char *message;
-} chan_log_entry;
-
-typedef struct {
-    chan_log_entry *items;
-    size_t len;
-    size_t cap;
-} chan_logs;
-
-static void chan_logs_push(chan_logs *logs, cg_log_level level, char *message) {
-    if (logs->len == logs->cap) {
-        logs->cap = logs->cap ? logs->cap * 2 : 4;
-        logs->items = cg_realloc(logs->items, logs->cap * sizeof *logs->items);
-    }
-    logs->items[logs->len].level = level;
-    logs->items[logs->len].message = message;
-    logs->len++;
-}
-
-static void chan_logs_push_copy(chan_logs *logs, cg_log_level level, const char *message) {
-    chan_logs_push(logs, level, cg_strdup(message));
-}
-
-static void chan_logs_pushf(chan_logs *logs, cg_log_level level, const char *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    char *message = cg_vfmt(fmt, args);
-    va_end(args);
-    chan_logs_push(logs, level, message);
-}
-
-static void chan_logs_flush(const cg_host *host, chan_logs *logs) {
-    for (size_t i = 0; i < logs->len; i++) {
-        cg_host_log(host, logs->items[i].level, logs->items[i].message);
-        free(logs->items[i].message);
-    }
-    free(logs->items);
-    logs->items = NULL;
-    logs->len = 0;
-    logs->cap = 0;
-}
 
 static void default_channel_state_logged(cg_engine *engine, cg_channel_state *out, chan_logs *logs) {
     memset(out, 0, sizeof *out);
@@ -171,14 +186,14 @@ static void default_channel_state_logged(cg_engine *engine, cg_channel_state *ou
 void cg_channel_default_channel_state(cg_engine *engine, cg_channel_state *out) {
     chan_logs logs = {0};
     default_channel_state_logged(engine, out, &logs);
-    chan_logs_flush(&engine->host, &logs);
+    chan_logs_flush(engine, &logs);
 }
 
-static bool write_default_channel_state(cg_engine *engine, const char *channel, cg_error *err) {
+static bool write_default_channel_state(cg_engine *engine, const char *channel, chan_logs *logs, cg_error *err) {
     char *path = no_backup_file(engine, CG_KEY_DEFAULT_CHANNEL_STATE_FILE);
     if (!path) return true;
     const char *data = channel ? channel : "";
-    bool ok = write_no_backup_file(engine, path, data, strlen(data), err);
+    bool ok = write_no_backup_file(path, data, strlen(data), logs, err);
     free(path);
     return ok;
 }
@@ -212,7 +227,8 @@ void cg_channel_channel_snapshot(cg_engine *engine, cg_channel_snapshot *out) {
     free(data);
 }
 
-bool cg_channel_write_channel_snapshot(cg_engine *engine, const cg_channel_snapshot *snapshot, cg_error *err) {
+static bool write_channel_snapshot_deferred(cg_engine *engine, const cg_channel_snapshot *snapshot, chan_logs *logs,
+                                            cg_error *err) {
     char *path = no_backup_file(engine, CG_KEY_DEFAULT_CHANNEL_SNAPSHOT_FILE);
     if (!path) return true;
     cg_buf data = {0};
@@ -224,9 +240,16 @@ bool cg_channel_write_channel_snapshot(cg_engine *engine, const cg_channel_snaps
     } else {
         cg_buf_putc(&data, 0);
     }
-    bool ok = write_no_backup_file(engine, path, data.data, data.len, err);
+    bool ok = write_no_backup_file(path, data.data, data.len, logs, err);
     cg_buf_free(&data);
     free(path);
+    return ok;
+}
+
+bool cg_channel_write_channel_snapshot(cg_engine *engine, const cg_channel_snapshot *snapshot, cg_error *err) {
+    chan_logs logs = {0};
+    bool ok = write_channel_snapshot_deferred(engine, snapshot, &logs, err);
+    chan_logs_flush(engine, &logs);
     return ok;
 }
 
@@ -262,7 +285,7 @@ static char *persisted_default_channel_logged(cg_engine *engine, chan_logs *logs
 char *cg_channel_persisted_default_channel(cg_engine *engine) {
     chan_logs logs = {0};
     char *channel = persisted_default_channel_logged(engine, &logs);
-    chan_logs_flush(&engine->host, &logs);
+    chan_logs_flush(engine, &logs);
     return channel;
 }
 
@@ -270,7 +293,7 @@ char *cg_channel_persisted_default_channel(cg_engine *engine) {
 static bool persist_default_channel_state_from_store_unlocked(cg_engine *engine, chan_logs *logs) {
     char *channel = cg_plugin_kv_text(engine, CG_KEY_DEFAULT_CHANNEL);
     cg_error err = CG_ERROR_INIT;
-    bool written = write_default_channel_state(engine, channel, &err);
+    bool written = write_default_channel_state(engine, channel, logs, &err);
     free(channel);
     if (written) return true;
     char *path = no_backup_file(engine, CG_KEY_DEFAULT_CHANNEL_STATE_FILE);
@@ -294,15 +317,15 @@ bool cg_channel_persist_default_channel_state_from_store(cg_engine *engine) {
     cg_lock(&engine->default_channel_lock);
     bool ok = persist_default_channel_state_from_store_unlocked(engine, &logs);
     cg_unlock(&engine->default_channel_lock);
-    chan_logs_flush(&engine->host, &logs);
+    chan_logs_flush(engine, &logs);
     return ok;
 }
 
 static bool clear_persisted_default_channel(cg_engine *engine, chan_logs *logs) {
     cg_error err = CG_ERROR_INIT;
     cg_channel_snapshot invalidated = {CG_CHANNEL_SNAPSHOT_INVALIDATED, NULL};
-    if (!write_default_channel_state(engine, NULL, &err) ||
-        !cg_channel_write_channel_snapshot(engine, &invalidated, &err)) {
+    if (!write_default_channel_state(engine, NULL, logs, &err) ||
+        !write_channel_snapshot_deferred(engine, &invalidated, logs, &err)) {
         chan_logs_pushf(logs, CG_WARN, "Cannot persist cleared default channel state: %s", err.message);
         cg_err_clear(&err);
         return false;
@@ -328,10 +351,10 @@ static void prepare_install_marker(cg_engine *engine, chan_logs *logs) {
     cg_error err = CG_ERROR_INIT;
     bool ok;
     if (cg_fsutil_exists(marker)) {
-        cj_free(cg_plugin_hook(engine, CG_HOOK_EXCLUDE_FROM_BACKUP, cj_objv("path", cj_str(marker), NULL)));
+        chan_logs_push_exclude(logs, marker);
         ok = true;
     } else {
-        ok = write_no_backup_file(engine, marker, "", 0, &err);
+        ok = write_no_backup_file(marker, "", 0, logs, &err);
     }
     if (ok) {
         if (!created) cg_plugin_kv_write_flag(engine, CG_KEY_INSTALL_MARKER_CREATED, true);
@@ -429,7 +452,7 @@ void cg_channel_prepare_default_channel(cg_engine *engine, bool native_build_cha
     cg_channel_state_clear(&state);
     cg_plugin_config_clear(&config);
     cg_unlock(&engine->default_channel_lock);
-    chan_logs_flush(&engine->host, &logs);
+    chan_logs_flush(engine, &logs);
 }
 
 /* Restores the channel saved when the preview session started. */
@@ -438,7 +461,7 @@ void cg_channel_restore_preview_previous_default_channel(cg_engine *engine) {
     cg_lock(&engine->default_channel_lock);
     restore_preview_previous_default_channel_unlocked(engine, &logs);
     cg_unlock(&engine->default_channel_lock);
-    chan_logs_flush(&engine->host, &logs);
+    chan_logs_flush(engine, &logs);
 }
 
 static void restore_preview_previous_default_channel_unlocked(cg_engine *engine, chan_logs *logs) {
@@ -495,7 +518,7 @@ static void restore_preview_previous_default_channel_unlocked(cg_engine *engine,
      * it again over a later setChannel. Retry then, like the previous iOS plugin. */
     cg_channel_snapshot invalidated = {CG_CHANNEL_SNAPSHOT_INVALIDATED, NULL};
     cg_error err = CG_ERROR_INIT;
-    if (!cg_channel_write_channel_snapshot(engine, &invalidated, &err)) {
+    if (!write_channel_snapshot_deferred(engine, &invalidated, logs, &err)) {
         cg_err_clear(&err);
         cg_channel_snapshot current;
         cg_channel_channel_snapshot(engine, &current);
@@ -518,13 +541,13 @@ bool cg_channel_snapshot_default_channel_for_preview(cg_engine *engine) {
     char *channel = persisted_default_channel_logged(engine, &logs);
     cg_channel_snapshot snapshot = {CG_CHANNEL_SNAPSHOT_SNAPSHOT, channel};
     cg_error err = CG_ERROR_INIT;
-    if (!cg_channel_write_channel_snapshot(engine, &snapshot, &err)) {
+    if (!write_channel_snapshot_deferred(engine, &snapshot, &logs, &err)) {
         chan_logs_pushf(&logs, CG_ERROR, "Could not durably save the default channel preview snapshot: %s",
                         err.message);
         cg_err_clear(&err);
         free(channel);
         cg_unlock(&engine->default_channel_lock);
-        chan_logs_flush(&engine->host, &logs);
+        chan_logs_flush(engine, &logs);
         return false;
     }
     if (channel) {
@@ -536,7 +559,7 @@ bool cg_channel_snapshot_default_channel_for_preview(cg_engine *engine) {
     }
     free(channel);
     cg_unlock(&engine->default_channel_lock);
-    chan_logs_flush(&engine->host, &logs);
+    chan_logs_flush(engine, &logs);
     return true;
 }
 
@@ -594,7 +617,7 @@ cj *cg_channel_method_set_channel(cg_engine *engine, const cj *args, cg_rejectio
                                                     config.allow_set_default_channel, config.default_channel,
                                                     channel_commit_state, &commit);
     cg_plugin_config_clear(&config);
-    chan_logs_flush(&engine->host, &commit.logs);
+    chan_logs_flush(engine, &commit.logs);
     if (cj_has(result, "error")) {
         channel_error(result, "SETCHANNEL_FAILED", rejection);
         const char *error = cg_or_empty(cj_get_str(result, "error"));
@@ -628,7 +651,7 @@ cj *cg_channel_method_unset_channel(cg_engine *engine, const cj *args, cg_reject
                                                       config.allow_set_default_channel, channel_commit_state,
                                                       &commit);
     cg_plugin_config_clear(&config);
-    chan_logs_flush(&engine->host, &commit.logs);
+    chan_logs_flush(engine, &commit.logs);
     if (cj_has(result, "error")) {
         channel_error(result, "UNSETCHANNEL_FAILED", rejection);
         cj_free(result);
@@ -646,7 +669,7 @@ cj *cg_channel_method_get_channel(cg_engine *engine, cg_rejection *rejection) {
     cj *result = cg_backend_get_channel_with_commit(engine, CG_KEY_DEFAULT_CHANNEL, config.default_channel,
                                                     channel_commit_state, &commit);
     cg_plugin_config_clear(&config);
-    chan_logs_flush(&engine->host, &commit.logs);
+    chan_logs_flush(engine, &commit.logs);
     if (cj_has(result, "error")) {
         channel_error(result, "GETCHANNEL_FAILED", rejection);
         cj_free(result);
