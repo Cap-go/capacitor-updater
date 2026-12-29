@@ -1889,17 +1889,17 @@ select_for_bootstrap
         pause = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['isolated_read_pause']
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='71', CAPGO_IOS_SELECTION_SECONDS='48',
                              CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
-            for elapsed, spacing in [(0.49, 1), (0.50, 1), (0.51, 1.16), (0.5625, 2), (0.625, 3), (0.83, 3)]:
+            for elapsed, spacing in [(0.49, 1), (0.50, 1), (0.51, 1.04), (0.625, 1.5), (0.75, 2), (0.875, 2.5), (1, 3), (1.25, 3)]:
                 self.assertAlmostEqual(elapsed + pause(14, elapsed), spacing)
             os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '200'
             self.assertAlmostEqual(0.51 + pause(14, 0.51), 3)
 
-    def test_prolonged_guest_misses_restore_normal_spacing_until_recovery(self):
+    def test_prolonged_guest_misses_track_latency_until_recovery(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         clock = mock.Mock()
         clock.monotonic.return_value = 0
         starts = []
-        durations = iter([0.625] * 11 + [0.375, 0.625, 0.375])
+        durations = iter([0.625] * 9 + [1, 0.875, 0.75, 0.625, 0.375, 0.625, 0.375])
 
         def advance(seconds):
             clock.monotonic.return_value += seconds
@@ -1914,8 +1914,8 @@ select_for_bootstrap
                 mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
             recover('device', None)
             recover('device', None)
-        self.assertEqual(len(starts), 14)
-        self.assertEqual([b - a for a, b in zip(starts, starts[1:])], [1.375] * 9 + [3, 3, 1, 1.375])
+        self.assertEqual(len(starts), 16)
+        self.assertEqual([b - a for a, b in zip(starts, starts[1:])], [1.375] * 9 + [3, 2.5, 2, 1.5, 1, 1.375])
 
     def test_short_window_rescans_during_sustained_isolated_misses_without_extra_sleep(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
