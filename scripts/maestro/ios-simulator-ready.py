@@ -475,6 +475,12 @@ def isolated_read_pause(misses, elapsed):
     return max(HOSTED_STAGE_LIMIT, MAX_LATENCY - elapsed)
 
 
+def recovery_scan_ahead(misses):
+    # Check for late first-boot services after six seconds instead of
+    # fifteen during sustained guest stalls. Scans consume the quiet pause.
+    return 3 * MAX_LATENCY if misses >= 3 and short_probe_window() else 0
+
+
 def wait_for_preference_recovery(device, next_scan):
     # Avoid competing UI requests while guest process startup is slow.
     # This read is never credited toward the paired readiness streak.
@@ -493,10 +499,7 @@ def wait_for_preference_recovery(device, next_scan):
                 pause = 2 * HOSTED_STAGE_LIMIT - elapsed
             return pause_between_probes(finished, next_scan, pause=pause)
         misses += 1
-        # Stock widgets can launch between the usual 15s snapshots.
-        # During sustained stalls after a long boot, check after 6s
-        # instead. Keep the normal deadline for the next paired probe.
-        scan_ahead = 3 * MAX_LATENCY if misses >= 3 and short_probe_window() else 0
+        scan_ahead = recovery_scan_ahead(misses)
         next_scan = pause_between_probes(finished, next_scan, pause=pause, scan_ahead=scan_ahead)
 
 
@@ -611,6 +614,7 @@ def wait_for_confirmations(device, hosted, required, responsive):
     # first failed round's pause, never to a successful confirmation.
     next_scan = time.monotonic() if hosted and os.environ.get("GITHUB_ACTIONS") == "true" else None
     recovering = not responsive
+    misses = 0
     started = None
     while responsive < required:
         if hosted:
@@ -619,9 +623,12 @@ def wait_for_confirmations(device, hosted, required, responsive):
             if responsive:
                 time.sleep(pause)
             else:
-                next_scan = pause_between_probes(finished, next_scan, pause=pause)
+                misses += 1
+                next_scan = pause_between_probes(finished, next_scan, pause=pause,
+                                                 scan_ahead=recovery_scan_ahead(misses))
             started = time.monotonic()
         if confirm_readback(device, hosted):
+            misses = 0
             responsive += 1
         else:
             responsive = 0

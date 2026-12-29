@@ -1682,6 +1682,35 @@ select_for_bootstrap
             wait('device', True, 2, 0)
         self.assertEqual(starts, [1, 2.625, 4.125, 6.125])
 
+    def test_stalled_confirmation_rescans_during_quiet_time_only_in_short_window(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_confirmations']
+        for remaining, expected in [('58', [0, 6.5]), ('120', [0])]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            scans = []
+            replies = iter([False] * 4 + [True, True])
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+
+            def check(*_):
+                advance(0.625)
+                return next(replies)
+
+            def scan(*, previous):
+                scans.append(clock.monotonic())
+                advance(0.25)
+
+            clock.sleep.side_effect = advance
+            with self.subTest(remaining=remaining), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining, GITHUB_ACTIONS='true'
+            ), mock.patch.dict(wait.__globals__, time=clock, READINESS_STARTED=0, confirm_readback=check,
+                               deprioritize_simulator_background_services=scan):
+                wait('device', True, 2, 0)
+                self.assertEqual(scans, expected)
+                self.assertEqual(clock.monotonic(), 10.125 if remaining == '58' else 11.625)
+
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
         check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
         for hosted, duration, expected in [(True, 1.28, False), (True, 1, False), (True, 0.85, True), (False, 1.28, True)]:
