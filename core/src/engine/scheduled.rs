@@ -43,6 +43,7 @@ pub(crate) enum Scheduled {
 }
 
 struct Waiter {
+    storage_root: PathBuf,
     version: String,
     /// Failed attempts the scheduler will retry.
     retries: u32,
@@ -50,6 +51,7 @@ struct Waiter {
 }
 
 struct RunningJob {
+    storage_root: PathBuf,
     version: String,
     cancel: Cancel,
 }
@@ -221,9 +223,11 @@ impl Engine {
     /// scheduler to replace an orphaned queued job unless one is already running).
     /// `false`: the host does not schedule downloads.
     fn hand_to_scheduler(&self, id: &str, version: &str, replace: bool) -> bool {
+        let storage_root = self.effective_storage_root();
         jobs().waiters.insert(
             id.to_string(),
             Waiter {
+                storage_root,
                 version: version.to_string(),
                 retries: 0,
                 outcome: None,
@@ -390,6 +394,7 @@ impl Engine {
             None
         };
         let cancel = Cancel::default();
+        let storage_root = self.effective_storage_root();
         {
             // Never let two overlapping attempts of the same job share `temp_{id}.tmp`.
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -424,6 +429,7 @@ impl Engine {
             state.running.insert(
                 id.to_string(),
                 RunningJob {
+                    storage_root,
                     version: request.version.clone(),
                     cancel: cancel.clone(),
                 },
@@ -510,9 +516,16 @@ impl Engine {
         {
             return true;
         }
+        let root = self.effective_storage_root();
         let state = jobs();
-        state.waiters.values().any(|waiter| waiter.version == version)
-            || state.running.values().any(|entry| entry.version == version)
+        state
+            .waiters
+            .values()
+            .any(|waiter| waiter.storage_root == root && waiter.version == version)
+            || state
+                .running
+                .values()
+                .any(|entry| entry.storage_root == root && entry.version == version)
     }
 
     /// True if another bundle id (not `exclude_id`) has a pending job, waiter, or running attempt for `version`.
@@ -525,15 +538,16 @@ impl Engine {
         {
             return true;
         }
+        let root = self.effective_storage_root();
         let state = jobs();
         state
             .waiters
             .iter()
-            .any(|(id, waiter)| id != exclude_id && waiter.version == version)
+            .any(|(id, waiter)| id != exclude_id && waiter.storage_root == root && waiter.version == version)
             || state
                 .running
                 .iter()
-                .any(|(id, entry)| id != exclude_id && entry.version == version)
+                .any(|(id, entry)| id != exclude_id && entry.storage_root == root && entry.version == version)
     }
 
     /// Cancels in-process and scheduled downloads of bundle `id` only, waiting (bounded) until
@@ -669,6 +683,7 @@ mod tests {
         jobs().running.insert(
             id.to_string(),
             RunningJob {
+                storage_root: engine.effective_storage_root(),
                 version: "2.0.0".into(),
                 cancel: new_cancel.clone(),
             },
@@ -690,5 +705,63 @@ mod tests {
             .is_some_and(|current| std::sync::Arc::ptr_eq(&current.cancel.0, &new_cancel.0)));
         jobs().running.remove(id);
         let _ = engine;
+    }
+
+    #[test]
+    fn pending_job_checks_are_scoped_by_storage_root() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let engine_a = Engine::new(
+            Arc::new(MemoryHost::default()),
+            &json!({
+                "bundleRoot": dir_a.path().join("versions").to_string_lossy(),
+                "storageRoot": dir_a.path().to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        let engine_b = Engine::new(
+            Arc::new(MemoryHost::default()),
+            &json!({
+                "bundleRoot": dir_b.path().join("versions").to_string_lossy(),
+                "storageRoot": dir_b.path().to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        let root_a = engine_a.effective_storage_root();
+        let waiter_id = "scope_waiter_01";
+        let running_id = "scope_running_01";
+        {
+            let mut state = jobs();
+            state.waiters.insert(
+                waiter_id.to_string(),
+                Waiter {
+                    storage_root: root_a.clone(),
+                    version: "2.0.0".into(),
+                    retries: 0,
+                    outcome: None,
+                },
+            );
+            state.running.insert(
+                running_id.to_string(),
+                RunningJob {
+                    storage_root: root_a,
+                    version: "2.0.0".into(),
+                    cancel: Cancel::default(),
+                },
+            );
+        }
+        let a_pending = engine_a.has_pending_job_for_version("2.0.0");
+        let a_other = engine_a.has_other_scheduled_download_for_version("2.0.0", "other");
+        let b_pending = engine_b.has_pending_job_for_version("2.0.0");
+        let b_other = engine_b.has_other_scheduled_download_for_version("2.0.0", "other");
+        {
+            let mut state = jobs();
+            state.waiters.remove(waiter_id);
+            state.running.remove(running_id);
+        }
+        assert!(a_pending);
+        assert!(a_other);
+        assert!(!b_pending);
+        assert!(!b_other);
     }
 }
