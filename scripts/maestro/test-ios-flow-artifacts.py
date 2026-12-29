@@ -1827,9 +1827,9 @@ select_for_bootstrap
         self.assertEqual(isolated, [3, 6])
         self.assertEqual(pairs.call_count, 13)
 
-    def test_short_window_avoids_repeated_ui_work_until_a_pair_recovers(self):
+    def test_short_window_isolates_guest_again_after_transient_fast_pair(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
-        for remaining, expected in [('89', [3, 4, 5]), ('90', [3])]:
+        for remaining, expected in [('89', [3, 4, 5, 7]), ('90', [3])]:
             pairs = mock.Mock(side_effect=[False] * 5 + [True, False, True, True, True])
             isolated = []
 

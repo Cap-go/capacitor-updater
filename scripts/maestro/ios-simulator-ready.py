@@ -460,10 +460,9 @@ def should_isolate_guest(slow_pairs, streak, required):
     # Double stalls reset slow_pairs and already have a UI recovery path.
     if not slow_pairs or os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
         return False
-    # In a short window, a fast isolated read followed by a slow pair
-    # should not trigger another burst of concurrent UI requests.
-    # A successful pair resets slow_pairs and restores normal sampling.
-    if slow_pairs >= 3 and short_probe_window():
+    # In a short window, a single fast pair can be a transient lull.
+    # If the streak breaks, check guest recovery before adding UI work.
+    if (slow_pairs >= 3 or streak > 0) and short_probe_window():
         return True
     # Isolate a missed final confirmation or every third consecutive miss.
     return streak >= required or slow_pairs % 3 == 0
