@@ -11544,3 +11544,138 @@ fn app_background_captures_timestamp_before_queued_lifecycle_work_runs() {
         "expected stored background timestamp ({stored}) in [{t0}, {t_before_release}), not worker execution time"
     );
 }
+
+#[test]
+fn app_foreground_captures_timestamp_so_queue_latency_does_not_clear_background_delay() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    struct PauseBgThenSignalFgHost {
+        inner: MemoryHost,
+        paused_once: AtomicBool,
+        pause_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        fg_cleared_tx: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl Host for PauseBgThenSignalFgHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, ns: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, ns)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+            if key == "BACKGROUND_TIMESTAMP_KEY_CAPGO" && value.is_none() {
+                if let Some(tx) = self.fg_cleared_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "backgroundTask"
+                && payload["name"] == "CapgoInstallNext"
+                && payload["action"] == "end"
+                && !self.paused_once.swap(true, Ordering::SeqCst)
+            {
+                if let Some(tx) = self.pause_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (pause_tx, pause_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (fg_cleared_tx, fg_cleared_rx) = mpsc::channel();
+    let host = Arc::new(PauseBgThenSignalFgHost {
+        inner: MemoryHost::default(),
+        paused_once: AtomicBool::new(false),
+        pause_tx: Mutex::new(Some(pause_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        fg_cleared_tx: Mutex::new(Some(fg_cleared_tx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-fg-ts",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+
+    let set_delay = engine
+        .call(
+            "pluginMethod",
+            &json!({
+                "name": "setMultiDelay",
+                "args": { "delayConditions": [{ "kind": "background", "value": "300" }] },
+            }),
+        )
+        .unwrap();
+    assert!(set_delay.get("reject").is_none(), "setMultiDelay rejected: {set_delay}");
+
+    // Background #1 stores the timestamp and then parks the lifecycle worker.
+    engine.call("appBackground", &json!({})).unwrap();
+    pause_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Immediately return to foreground, then hold the worker past the 300 ms limit.
+    engine.call("appForeground", &json!({})).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let _ = release_tx.send(());
+    fg_cleared_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let raw = host
+        .inner
+        .kv_get("DELAY_CONDITION_PREFERENCES_CAPGO", None)
+        .expect("background delay condition must be preserved when foreground arrived immediately");
+    let conditions: Value = serde_json::from_str(&raw).unwrap();
+    let arr = conditions.as_array().expect("delay conditions must be a JSON array");
+    assert!(
+        arr.iter().any(|c| c["kind"] == "background" && c["value"] == "300"),
+        "expected background 300ms delay to remain intact, got {conditions}"
+    );
+}

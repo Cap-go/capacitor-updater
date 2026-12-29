@@ -379,6 +379,10 @@ impl Engine {
 
     /// Evaluates delay conditions against `source` in AND or OR mode.
     pub(crate) fn check_cancel_delay(&self, source: DelaySource) {
+        self.check_cancel_delay_at(source, super::now_ms());
+    }
+
+    pub(crate) fn check_cancel_delay_at(&self, source: DelaySource, now: i64) {
         let conditions = self.delay_conditions();
         if conditions.is_empty() {
             return;
@@ -386,7 +390,6 @@ impl Engine {
         let use_or_mode = self.is_or_condition_mode();
         let conditions_len = conditions.len();
         let native = NativeVersion::parse(&self.plugin_config().native_version);
-        let now = super::now_ms();
         let mut kept = Vec::new();
         let mut any_met = false;
         for (index, condition) in conditions.into_iter().enumerate() {
