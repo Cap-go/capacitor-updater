@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -294,6 +295,18 @@ public class DownloadProgressTest {
         Cipher dec = Cipher.getInstance("AES/CBC/PKCS5Padding");
         dec.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(ivBytes));
 
+        AtomicInteger chunksRead = new AtomicInteger(0);
+        InputStream countingIn = new ByteArrayInputStream(ciphertext) {
+            @Override
+            public int read(byte[] b, int off, int len) {
+                int n = super.read(b, off, len);
+                if (n > 0) chunksRead.incrementAndGet();
+                return n;
+            }
+        };
+
+        AtomicReference<Thread> runnerRef = new AtomicReference<>();
+        AtomicBoolean observedWait = new AtomicBoolean(false);
         OutputStream failingOut = new OutputStream() {
             @Override
             public void write(int b) throws IOException {
@@ -302,10 +315,23 @@ public class DownloadProgressTest {
 
             @Override
             public void write(byte[] b, int off, int len) throws IOException {
-                try {
-                    Thread.sleep(100L);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (System.nanoTime() < deadline) {
+                    Thread producer = runnerRef.get();
+                    if (
+                        chunksRead.get() >= 3 &&
+                        producer != null &&
+                        (producer.getState() == Thread.State.WAITING || producer.getState() == Thread.State.TIMED_WAITING)
+                    ) {
+                        observedWait.set(true);
+                        break;
+                    }
+                    try {
+                        Thread.sleep(5L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 }
                 throw new IOException("simulated disk full");
             }
@@ -314,11 +340,12 @@ public class DownloadProgressTest {
         AtomicReference<Throwable> thrown = new AtomicReference<>();
         Thread runner = new Thread(() -> {
             try {
-                CryptoCipher.decryptAesStream(new ByteArrayInputStream(ciphertext), failingOut, ciphertext.length, dec, () -> false, null);
+                CryptoCipher.decryptAesStream(countingIn, failingOut, ciphertext.length, dec, () -> false, null);
             } catch (Throwable t) {
                 thrown.set(t);
             }
         });
+        runnerRef.set(runner);
         runner.start();
         runner.join(5000L);
         if (runner.isAlive()) {
@@ -326,8 +353,83 @@ public class DownloadProgressTest {
             runner.join(1000L);
             fail("decryptAesStream hung waiting for free buffer after async writer failure");
         }
+        assertTrue("Expected producer to reach buffer wait before writer failed", observedWait.get());
         assertTrue("Expected IOException, got " + thrown.get(), thrown.get() instanceof IOException);
         assertEquals("simulated disk full", thrown.get().getMessage());
+    }
+
+    @Test
+    public void decryptAesStreamHonorsCancellationWhileWaitingForWriter() throws Exception {
+        byte[] keyBytes = patternBytes(16);
+        byte[] ivBytes = patternBytes(16);
+        byte[] plain = patternBytes(768 * 1024);
+        Cipher enc = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        enc.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(ivBytes));
+        byte[] ciphertext = enc.doFinal(plain);
+
+        Cipher dec = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        dec.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(ivBytes));
+
+        CountDownLatch allInputRead = new CountDownLatch(1);
+        CountDownLatch enteredFinalWrite = new CountDownLatch(1);
+        CountDownLatch releaseWrite = new CountDownLatch(1);
+        AtomicBoolean stopped = new AtomicBoolean(false);
+
+        InputStream trackingIn = new ByteArrayInputStream(ciphertext) {
+            @Override
+            public int read(byte[] b, int off, int len) {
+                int n = super.read(b, off, len);
+                if (n == -1) allInputRead.countDown();
+                return n;
+            }
+        };
+
+        OutputStream gatedOut = new OutputStream() {
+            private int written = 0;
+
+            @Override
+            public void write(int b) {}
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                written += len;
+                if (written >= 768 * 1024) {
+                    enteredFinalWrite.countDown();
+                    try {
+                        releaseWrite.await(3L, TimeUnit.SECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("download_stopped", ie);
+                    }
+                }
+            }
+        };
+
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread runner = new Thread(() -> {
+            try {
+                CryptoCipher.decryptAesStream(trackingIn, gatedOut, ciphertext.length, dec, stopped::get, null);
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        runner.start();
+        try {
+            assertTrue("Expected writer to enter gated write", enteredFinalWrite.await(3L, TimeUnit.SECONDS));
+            assertTrue("Expected producer to finish reading input", allInputRead.await(3L, TimeUnit.SECONDS));
+            stopped.set(true);
+            runner.join(3000L);
+            if (runner.isAlive()) {
+                runner.interrupt();
+                runner.join(1000L);
+                fail("decryptAesStream did not observe cancellation while waiting for writer");
+            }
+            assertTrue("Expected IOException, got " + thrown.get(), thrown.get() instanceof IOException);
+            assertEquals("download_stopped", thrown.get().getMessage());
+        } finally {
+            releaseWrite.countDown();
+            runner.join(2000L);
+        }
     }
 
     @Test

@@ -520,6 +520,9 @@ public class CryptoCipher {
             if (!allowEmptyOutput && tempFile.length() == 0) {
                 throw new IOException("Empty decrypted data");
             }
+            if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
             replaceFile(tempFile, target);
             tempFile = null;
         } catch (GeneralSecurityException e) {
@@ -608,7 +611,15 @@ public class CryptoCipher {
                         free.put(outBuf);
                     }
                     work.put(doneToken);
-                    writerThread.join();
+                    while (writerThread.isAlive()) {
+                        if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                            throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                        }
+                        writerThread.join(100L);
+                    }
+                    if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
                     throwIfWriteError(writeError);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();

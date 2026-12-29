@@ -999,7 +999,7 @@ import UIKit
                 if !revoked && !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
                     try? Self.writePartialMemory(memoryBuffer, to: plan.directFileURL)
                 }
-            } else if let error = error ?? failedIO {
+            } else if let error = failedIO ?? error {
                 blockWriter?.abort(flushPending: !revoked && failedIO == nil)
                 blockWriter = nil
                 if !revoked && !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
@@ -2260,6 +2260,7 @@ import UIKit
                     lock.withLock { if failure == nil { failure = CustomError.cannotUnzip } }
                     return
                 }
+                var descriptorClosed = false
                 do {
                     try archive.extractToDescriptor(
                         entry,
@@ -2268,7 +2269,9 @@ import UIKit
                         inflateBuffer: inflateBuffer,
                         bufferSize: bufferSize
                     )
-                    if Darwin.close(descriptor) != 0 {
+                    let closeStatus = Darwin.close(descriptor)
+                    descriptorClosed = true
+                    if closeStatus != 0 {
                         throw CustomError.cannotUnzip
                     }
                     localDone += 1
@@ -2281,7 +2284,9 @@ import UIKit
                         }
                     }
                 } catch {
-                    Darwin.close(descriptor)
+                    if !descriptorClosed {
+                        Darwin.close(descriptor)
+                    }
                     lock.withLock { if failure == nil { failure = error } }
                     return
                 }

@@ -3667,7 +3667,12 @@ public class DownloadService extends Worker {
             }
             if (hashThread != null) {
                 work.put(doneToken);
-                hashThread.join();
+                while (hashThread.isAlive()) {
+                    if (shouldStopTransfer(shouldStop)) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
+                    hashThread.join(100L);
+                }
                 finishedCleanly = hashError.get() == null;
             } else {
                 finishedCleanly = hashError.get() == null;
