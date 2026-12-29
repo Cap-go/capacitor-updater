@@ -927,7 +927,7 @@ jobs:
     needs: maestro_ios_apps
     timeout-minutes: 10
     # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
       CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
@@ -998,7 +998,7 @@ jobs:
     needs: maestro_ios_apps
     timeout-minutes: 10
     # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
@@ -1158,7 +1158,7 @@ jobs:
       - maestro_ios_edge_apps
     timeout-minutes: 10
     # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
