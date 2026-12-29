@@ -236,23 +236,31 @@ def responsive_preferences(device, started, hosted):
     return read is not None
 
 
+class AppearanceProbe:
+    def __init__(self, worker, device):
+        self.worker = worker
+        self.device = device
+        self.future = None
+
+    def submit(self):
+        self.future = self.worker.submit(responsive_appearance, self.device)
+
+    def result(self):
+        if self.future is None:
+            raise RuntimeError("Preflight did not submit the simulator UI probe")
+        return self.future.result()
+
+
 def ready_to_write(device, started, worker):
     # Only the two independent, read-only preflight probes overlap.
     # Join both before mutating preferences and propagate either failure.
-    appearance = None
-
-    def start_ui():
-        nonlocal appearance
-        appearance = worker.submit(responsive_appearance, device)
-
+    appearance = AppearanceProbe(worker, device)
     args = ("spawn", device, "defaults", "read", "-g")
     if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
-        read = sample(*args, after_launch=start_ui)
+        read = sample(*args, after_launch=appearance.submit)
     else:
-        start_ui()
+        appearance.submit()
         read = sample(*args)
-    if appearance is None:
-        raise RuntimeError("Preflight did not submit the simulator UI probe")
     ui_ready = appearance.result()
     if not ui_ready and read is None:
         print("[bootstrap] both probes stalled, pausing before the next sample")
