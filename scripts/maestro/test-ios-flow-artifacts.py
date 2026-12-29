@@ -1798,6 +1798,29 @@ select_for_bootstrap
             recover('device', None)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 0.75, 0.5, 1, 0.75, 0.625)])
 
+    def test_prolonged_guest_misses_restore_normal_spacing_until_recovery(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        starts = []
+        durations = iter([0.625] * 11 + [0.375, 0.625, 0.375])
+
+        def advance(seconds):
+            clock.monotonic.return_value += seconds
+
+        def read(*_):
+            starts.append(clock.monotonic())
+            advance(next(durations))
+            return 'ok'
+
+        clock.sleep.side_effect = advance
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='75', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
+            recover('device', None)
+            recover('device', None)
+        self.assertEqual(len(starts), 14)
+        self.assertEqual([b - a for a, b in zip(starts, starts[1:])], [1.375] * 9 + [3, 3, 1, 1.375])
+
     def test_short_window_rescans_during_sustained_isolated_misses_without_extra_sleep(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         for remaining, expected in [('45', [8]), ('120', [16.25])]:
