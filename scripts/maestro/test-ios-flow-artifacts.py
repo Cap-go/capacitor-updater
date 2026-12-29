@@ -1840,6 +1840,28 @@ select_for_bootstrap
         self.assertEqual(isolated, [3, 6])
         self.assertEqual(pairs.call_count, 13)
 
+    def test_short_window_paces_transition_to_isolation_without_crediting_misses(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([0.625, 0.625, 0.625, 0.875, 0.25, 0.5, 0.25, 0.25, 0.25])
+        isolated = []
+
+        def pair(*_):
+            elapsed = next(durations)
+            clock.monotonic.return_value += elapsed
+            return elapsed < 0.5
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                             CAPGO_IOS_BOOT_REMAINING_SECONDS='56'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), READINESS_STARTED=0, time=clock,
+            wait_for_preference_recovery=lambda *_: isolated.append(clock.sleep.call_count)
+        ):
+            wait('device', 2)
+        self.assertEqual(list(durations), [])
+        self.assertEqual(isolated, [2, 3, 5])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 0.75, 1, 1.75, 0.5, 1.75, 1.75)])
+
     def test_short_window_isolates_guest_again_after_transient_fast_pair(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
         for remaining, expected in [('89', [3, 4, 5, 7]), ('90', [3])]:

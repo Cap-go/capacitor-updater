@@ -398,11 +398,18 @@ def pace_recovery_sample(started, interval, *, slow_pairs=0):
     time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
 
 
-def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
+def pace_slow_pairs(ready, required, recovering, slow_pairs, started, *, isolating=False):
     # Double stalls already pause and wait for UI recovery.
     if required == 1 or ready is None:
         return 0
     slow_pairs += 1
+    if recovering and isolating and short_probe_window():
+        # The next sample launches only the guest. Apply its existing
+        # cadence to near misses, keeping ordinary pair spacing for stalls.
+        elapsed = time.monotonic() - started
+        if preference_stage_limit() <= elapsed <= 1.5 * preference_stage_limit():
+            time.sleep(isolated_read_pause(1, elapsed))
+            return slow_pairs
     if recovering:
         # A slow pair already spaces out requests. Keep one quiet stage
         # after it, but do not add a full probe budget to a near-timeout.
@@ -479,14 +486,15 @@ def sample_preflight(device, required, worker):
         started = time.monotonic()
         ready = ready_to_write(device, started, worker) if required > 1 else responsive_appearance(device)
         if not ready:
-            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started)
+            isolating = ready is not None and required > 1 and should_isolate_guest(slow_pairs + 1, streak, required)
+            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started, isolating=isolating)
             # Two fast pairs can be a brief lull after either a double
             # timeout or repeated slow pairs. Confirm recovery before writing.
             needs_confirmation = needs_confirmation or ready is None or slow_pairs >= 2
             next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
             # A fast isolated read can be followed by another run of slow
             # pairs. Only a fast pair or a double stall resets the counter.
-            if should_isolate_guest(slow_pairs, streak, required):
+            if isolating:
                 next_scan = wait_for_preference_recovery(device, next_scan)
             surge_start = None
             recovering = True
