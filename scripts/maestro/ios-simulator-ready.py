@@ -21,7 +21,7 @@ PAIRING_SERVICES = frozenset(("pairedsyncd",))
 # These stock extensions can start late in boot and relaunch during
 # driver installation. Match only their exact, truncated ps names.
 LATE_WIDGETS = frozenset((
-    "HealthCycleTrack", "HealthMentalHeal", "HealthMedication", "PhotosReliveWidg", "ShortcutsWidgetE",
+    "SleepWidgetExten", "HealthBalanceWid", "HealthCycleTrack", "HealthMentalHeal", "HealthMedication", "PhotosReliveWidg", "ShortcutsWidgetE",
 ))
 # Stock wallpaper extensions can compete with both boot and XCTest.
 # Match only observed ps names, never PosterBoard or SpringBoard.
@@ -42,14 +42,14 @@ BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WAL
     # Calendar, wallpaper and watch assets can load before bootstatus returns.
     "MobileCal", "AegirPoster", "nanotimekitcompa", "WatchEnrollmentS",
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
-    "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit", "PeopleWidget_iOS",
+    "FitnessWidget", "com.apple.MapKit", "PeopleWidget_iOS",
 ))
 BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # assistantd can already be busy during guest preference preflight.
     "assistantd",
     # The engagement extension runs independently of amsengagementd.
     "AMDEngagementExt",
-    "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
+    "NewsTag", "BatteriesAvocado",
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.

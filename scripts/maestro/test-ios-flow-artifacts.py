@@ -999,6 +999,31 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual([call.args[0] for call in opened.call_args_list], expected)
             self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * len(expected))
 
+    def test_registration_overlaps_independent_bundles_after_manifest_reads(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))
+        read = module['read_metadata']
+        apps = self.root / 'Applications'
+        manifests = set()
+        completed = mock.Mock()
+        barrier = threading.Barrier(2, action=completed, timeout=2)
+        for name in ['Maps', 'Calendar']:
+            folder = apps / f'{name}.app'
+            folder.mkdir(parents=True)
+            (folder / 'Info.plist').touch()
+            (folder / name).touch()
+
+        def warm(path):
+            if path.name == 'Info.plist':
+                manifests.add(path.parent.stem)
+            else:
+                self.assertEqual(manifests, {'Maps', 'Calendar'})
+                barrier.wait()
+            return True
+
+        with mock.patch.dict(read.__globals__, warm_file=warm):
+            self.assertEqual(read(self.root), 2)
+        completed.assert_called_once_with()
+
     def test_metadata_warms_migration_manifests_but_only_observed_binaries(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
         folder = self.root / 'System/Library/DataClassMigrators'
@@ -1315,15 +1340,17 @@ select_for_bootstrap
                     '5 1 HealthMentalHeal\n6 2 HealthMentalHeal\n7 1 ShortcutsWidgetE\n8 2 ShortcutsWidgetE\n'
                     '9 2 Health\n10 2 Shortcuts\n11 2 chronod\n12 2 HealthMedicationX\n'
                     '13 1 HealthCycleTrack\n14 2 HealthCycleTrack\n15 2 HealthCycleTrackX\n'
-                    '16 1 PhotosReliveWidg\n17 2 PhotosReliveWidg\n18 2 PhotosReliveWidgX\n19 2 Photos')
+                    '16 1 PhotosReliveWidg\n17 2 PhotosReliveWidg\n18 2 PhotosReliveWidgX\n19 2 Photos\n'
+                    '20 1 SleepWidgetExten\n21 2 SleepWidgetExten\n22 2 SleepWidgetExtenX\n'
+                    '23 1 HealthBalanceWid\n24 2 HealthBalanceWid\n25 2 HealthBalanceWidX')
         for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
             with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
                     mock.patch.dict(adjust.__globals__, request_background_scheduling=mock.Mock()) as scope, \
                     mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
                     mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
                 adjust(module[stage])
-                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8, 14, 17)])
-                self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8, 14, 17)])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8, 14, 17, 21, 24)])
+                self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8, 14, 17, 21, 24)])
 
     def test_boot_and_driver_scans_ignore_host_services_and_simulator_ui(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
@@ -1381,7 +1408,7 @@ select_for_bootstrap
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 13, 14, 20, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)])
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 13, 14, 20, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)])
             expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
