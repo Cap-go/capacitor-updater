@@ -43,21 +43,6 @@ extension WKWebView: CapgoNavigationObservableWebView {
     }
 }
 
-#if CAPGO_UPDATER_AUTO_SPLASHSCREEN
-// Weakly forwards legacy (iOS < 14) splashscreen bridge results without retaining the plugin.
-private final class CapgoLegacySplashscreenMessageHandler: NSObject, WKScriptMessageHandler {
-    private weak var plugin: CapacitorUpdaterPlugin?
-
-    init(plugin: CapacitorUpdaterPlugin) {
-        self.plugin = plugin
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        self.plugin?.handleLegacySplashscreenMessage(message.body, isMainFrame: message.frameInfo.isMainFrame)
-    }
-}
-#endif
-
 // Wraps Capacitor's own navigation delegate to observe commits. The target is typed as a plain
 // WKNavigationDelegate and every call is forwarded through the protocol, because the LTS branches
 // cascaded from v8 build against Capacitor 5 (where WebViewDelegationHandler is internal) and
@@ -261,23 +246,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             navigationCommitProxy = nil
         }
-        #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
-        let legacyWebView = self.legacySplashscreenWebView
-        self.legacySplashscreenWebView = nil
-        self.legacySplashscreenCompletions.removeAll()
-        if let legacyWebView {
-            if Thread.isMainThread {
-                legacyWebView.configuration.userContentController.removeScriptMessageHandler(forName: Self.legacySplashscreenResultHandlerName)
-            } else {
-                DispatchQueue.main.async {
-                    legacyWebView.configuration.userContentController.removeScriptMessageHandler(forName: Self.legacySplashscreenResultHandlerName)
-                }
-            }
-        }
-        #endif
         implementation.shutdown()
     }
-    private let pluginVersion: String = "5.54.20"
+    private let pluginVersion: String = "8.54.13"
     private let launchStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
     static let updateUrlDefault = "https://plugin.capgo.app/updates"
     static let statsUrlDefault = "https://plugin.capgo.app/stats"
@@ -648,17 +619,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         syncKeepUrlPathFlag(enabled: keepUrlPathAfterReload)
 
         autoSplashscreen = getConfig().getBoolean("autoSplashscreen", false)
-        #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
-        if autoSplashscreen {
-            if #available(iOS 14.0, *) {
-                // iOS 14+ uses the awaitable WebKit bridge helper directly.
-            } else if let webView = self.bridge?.webView {
-                DispatchQueue.main.async { [weak self] in
-                    self?.ensureLegacySplashscreenMessageHandler(for: webView)
-                }
-            }
-        }
-        #else
+        #if !CAPGO_UPDATER_AUTO_SPLASHSCREEN
         if autoSplashscreen {
             logger.error(Self.autoSplashscreenNotCompiledMessage)
         }
@@ -4054,42 +4015,29 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     // iOS < 14 fallback for v5/v6 LTS branches (deployment target 13.4), which have no awaitable JS API.
-    // Posts success/error back through a main-frame-checked WKScriptMessageHandler keyed by a per-call UUID nonce.
-    private func splashscreenLegacyBridgeScript(for action: SplashscreenAction, invocationId: String, requestToken: Int) -> String {
+    // Capacitor's bridge runs it fire-and-forget, so the script waits for window.Capacitor itself
+    // (up to 10 s) instead of relying on a native retry. Keeping cancelSplashscreenTimeout()
+    // on .hide avoids falsely setting autoSplashscreenTimedOut and disabling direct updates.
+    private func splashscreenLegacyBridgeScript(for action: SplashscreenAction) -> String {
         let optionsJSON = self.splashscreenOptionsJSON(methodName: action.methodName)
         return """
         (function() {
-          var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(Self.legacySplashscreenResultHandlerName);
-          function report(ok, error) {
-            if (handler && typeof handler.postMessage === 'function') {
-              handler.postMessage({ id: '\(invocationId)', ok: ok, error: error || '' });
-            }
-          }
-          try {
-            var latest = window.__capgoSplashscreenToken || 0;
-            if (\(requestToken) < latest) {
-              report(false, 'Superseded splashscreen request');
-              return;
-            }
-            window.__capgoSplashscreenToken = \(requestToken);
+          var attempts = 0;
+          function run() {
             var cap = window.Capacitor;
-            if (!cap || typeof cap.nativePromise !== 'function') {
-              report(false, 'Capacitor bridge not ready');
+            if (cap && typeof cap.nativePromise === 'function') {
+              Promise.resolve(cap.nativePromise('\(self.splashscreenPluginName)', '\(action.methodName)', \(optionsJSON))).catch(function() {});
               return;
             }
-            Promise.resolve(cap.nativePromise('\(self.splashscreenPluginName)', '\(action.methodName)', \(optionsJSON)))
-              .then(function() {
-                report(true, '');
-              })
-              .catch(function(err) {
-                report(false, (err && err.message) ? String(err.message) : String(err || 'SplashScreen invocation failed'));
-              });
-          } catch (err) {
-            report(false, (err && err.message) ? String(err.message) : String(err || 'SplashScreen invocation failed'));
+            if (++attempts < 100) {
+              setTimeout(run, 100);
+            }
           }
+          run();
         })();
         """
     }
+    #endif
 
     private func ensureLegacySplashscreenMessageHandler(for webView: WKWebView) {
         if self.legacySplashscreenWebView === webView {
@@ -4248,14 +4196,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 let script = self.splashscreenBridgeScript(for: action)
                 webView.capgo_callAsyncJavaScriptInPage(script, arguments: [:], completionHandler: handleCompletion)
             } else {
-                self.ensureLegacySplashscreenMessageHandler(for: webView)
-                self.dispatchLegacySplashscreenInvocation(
-                    for: action,
-                    requestToken: requestToken,
-                    timeoutSeconds: self.legacySplashscreenTimeoutSeconds,
-                    evalScript: { bridge.eval(js: $0) },
-                    completion: handleCompletion
-                )
+                bridge.eval(js: self.splashscreenLegacyBridgeScript(for: action))
+                handleCompletion(nil, nil)
             }
         }
 

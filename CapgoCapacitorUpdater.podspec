@@ -18,8 +18,10 @@ Pod::Spec.new do |s|
   # Optional features are compiled only when enabled in capacitor.config. The checked-in block is used when
   # the hook never runs and keeps gestures, autoSplashscreen and decryption compiled for existing apps.
   # capgo-updater-features:begin
-  # capgo-updater-features: shakeMenu=true, preview=true, allowModifyUrl=true, allowModifyAppId=true, autoSplashscreen=true, encryption=true
-  s.exclude_files = []
-  s.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited) CAPGO_UPDATER_SHAKE_MENU CAPGO_UPDATER_PREVIEW CAPGO_UPDATER_ALLOW_MODIFY_URL CAPGO_UPDATER_ALLOW_MODIFY_APP_ID CAPGO_UPDATER_AUTO_SPLASHSCREEN CAPGO_UPDATER_ENCRYPTION' }
+  # capgo-updater-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=true, encryption=true
+  s.exclude_files = [
+    'ios/Sources/CapacitorUpdaterPlugin/PreviewSession.swift',
+  ]
+  s.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited) CAPGO_UPDATER_SHAKE_MENU CAPGO_UPDATER_AUTO_SPLASHSCREEN CAPGO_UPDATER_ENCRYPTION' }
   # capgo-updater-features:end
 end
