@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "90b0f1e6c756d46bfb55f74c0a070fc511848531",
-  "updatedAt": "2026-12-29T18:45:09.763Z",
+  "lastReviewedMainSha": "85f45b89f629817f947fe8fbe8ea726a1f6cb30b",
+  "updatedAt": "2026-12-29T18:47:45.506Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -127,6 +127,13 @@
       "reason": "release-or-ci-chore",
       "subject": "chore(release): 9.1.4",
       "updatedAt": "2026-12-29T18:45:09.762Z"
+    },
+    "85f45b89f629817f947fe8fbe8ea726a1f6cb30b": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "skip-backport-trailer",
+      "subject": "fix(ci): queue v9 backport conflicts as nonblocking drafts without Codex (#1087)",
+      "updatedAt": "2026-12-29T18:47:45.506Z"
     }
   }
 }
