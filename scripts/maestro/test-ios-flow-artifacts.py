@@ -2207,6 +2207,25 @@ select_for_bootstrap
         self.assertEqual([call.args[0] for call in run.call_args_list], [full, full, narrow, ['simctl', *other], narrow])
         self.assertTrue(all(call.kwargs['check'] for call in run.call_args_list))
 
+    def test_hosted_probe_uses_only_observed_top_level_keys_without_logging_values(self):
+        sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
+        full = ('spawn', 'device', 'defaults', 'read', '-g')
+        unknown = b'{\n        AppleLocale = nested;\n    AppleLanguagesOther = secret;\n}'
+        languages = b'{\n    AppleLanguages = (secret);\n}'
+        locale = b'{\n    AppleLanguages = (secret);\n    "AppleLocale" = secret;\n}'
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            sample.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'run', side_effect=[
+            mock.Mock(stdout=value) for value in (unknown, languages, b'secret', locale, b'secret')
+        ]) as run, mock.patch('sys.stdout', new_callable=io.StringIO) as log:
+            for device in ('device', 'device', 'device', 'second', 'second'):
+                sample('spawn', device, *full[2:])
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list],
+                         ['-g', '-g', 'AppleLanguages', '-g', 'AppleLocale'])
+        self.assertIn('full domain', log.getvalue())
+        self.assertIn('AppleLanguages', log.getvalue())
+        self.assertNotIn('secret', log.getvalue())
+
     def test_global_probe_waits_for_eof_without_decoding_preferences(self):
         sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
         with mock.patch.dict(sample.__globals__, SIMCTL=('simctl',)), mock.patch.object(

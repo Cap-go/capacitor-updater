@@ -125,7 +125,16 @@ def probe_environment(command):
 
 # Only the caller samples guest preferences. The concurrent worker probes UI.
 # Remember key availability for this bootstrap process, never a probe result.
-_devices_with_locale = set()
+_preference_keys = {}
+
+
+def observed_preference_key(domain):
+    # Match the top-level indentation in defaults output. Never pass an
+    # arbitrary key from the guest to simctl or print preference values.
+    for key in ("AppleLocale", "AppleLanguages"):
+        if any(f"\n    {name} = ".encode() in domain for name in (key, f'"{key}"')):
+            return key
+    return None
 
 
 def sample(*args):
@@ -137,11 +146,11 @@ def sample(*args):
     # Only decode UI and write confirmation values.
     discard = args[-3:] == ("defaults", "read", "-g")
     # Avoid serializing the entire global domain on every hosted guest
-    # launch. Read a single scalar only if this device reported it first.
+    # launch. Read a single key only if this device reported it first.
     hosted_read = discard and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted"
-    narrow = hosted_read and args[1] in _devices_with_locale
-    if narrow:
-        args = (*args, "AppleLocale")
+    key = _preference_keys.get(args[1]) if hosted_read else None
+    if key:
+        args = (*args, key)
     start = time.monotonic()
     try:
         result = subprocess.run(
@@ -156,8 +165,11 @@ def sample(*args):
     print(f"[bootstrap] {args[0]} probe took {elapsed:.2f}s")
     if elapsed >= MAX_LATENCY:
         return None
-    if hosted_read and not narrow and b"\n    AppleLocale = " in result.stdout:
-        _devices_with_locale.add(args[1])
+    if hosted_read and not key:
+        key = observed_preference_key(result.stdout)
+        if args[1] not in _preference_keys or key:
+            print(f"[bootstrap] subsequent preference probes use {key or 'full domain'}")
+        _preference_keys[args[1]] = key
     return "" if discard else result.stdout.strip()
 
 
