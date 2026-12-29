@@ -490,13 +490,15 @@ def wait_for_preflight(device, required):
         return sample_preflight(device, required, worker)
 
 
-def should_isolate_guest(slow_pairs, streak, required):
+def should_isolate_guest(slow_pairs, streak, required, *, was_isolating=False):
     # Double stalls reset slow_pairs and already have a UI recovery path.
     if not slow_pairs or os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
         return False
     # In a short window, a single fast pair can be a transient lull.
     # If the streak breaks, check guest recovery before adding UI work.
-    if (slow_pairs >= 3 or streak > 0) and short_probe_window():
+    # A fast isolated read does not prove the guest can handle concurrent
+    # UI work. Keep isolating after a failed pair until both recover.
+    if (was_isolating or slow_pairs >= 3 or streak > 0) and short_probe_window():
         return True
     # Isolate a missed final confirmation or every third consecutive miss.
     return streak >= required or slow_pairs % 3 == 0
@@ -508,6 +510,7 @@ def sample_preflight(device, required, worker):
     needs_confirmation = False
     next_scan = None
     recovering = False
+    isolating = False
     slow_pairs = 0
     # Only paired probes have a one-time boot surge window.
     surge_start = time.monotonic() if required > 1 else None
@@ -515,7 +518,9 @@ def sample_preflight(device, required, worker):
         started = time.monotonic()
         ready = ready_to_write(device, started, worker) if required > 1 else responsive_appearance(device)
         if not ready:
-            isolating = ready is not None and required > 1 and should_isolate_guest(slow_pairs + 1, streak, required)
+            isolating = ready is not None and required > 1 and should_isolate_guest(
+                slow_pairs + 1, streak, required, was_isolating=isolating
+            )
             slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started, isolating=isolating)
             # Two fast pairs can be a brief lull after either a double
             # timeout or repeated slow pairs. Confirm recovery before writing.
@@ -529,6 +534,7 @@ def sample_preflight(device, required, worker):
             recovering = True
             streak = 0
             continue
+        isolating = False
         slow_pairs = 0
         streak += 1
         if streak == required + int(needs_confirmation):
