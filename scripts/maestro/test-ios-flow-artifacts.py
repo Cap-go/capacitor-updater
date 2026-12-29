@@ -1071,14 +1071,15 @@ run_edge_case_once edge-direct-network-drop
         library = self.root / 'System/Library'
         springboard = library / 'CoreServices/SpringBoard.app'
         expected = [self.root / 'usr/libexec/locationd', library / 'LaunchDaemons/com.apple.locationd.plist',
-                    springboard / 'Info.plist', springboard / 'SpringBoard']
+                    springboard / 'Info.plist', springboard / 'SpringBoard',
+                    self.root / 'usr/libexec/lsd', library / 'LaunchDaemons/com.apple.lsd.plist']
         for path in [*expected, springboard / 'Other', self.root / 'usr/libexec/unrelated']:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
         with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
             self.assertEqual(read(self.root), 0)
             self.assertCountEqual([call.args[0] for call in opened.call_args_list], expected)
-            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 4)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * len(expected))
 
     def test_metadata_warms_migration_manifests_but_only_observed_binaries(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
@@ -1089,7 +1090,7 @@ run_edge_case_once edge-direct-network-drop
         files = [app]
         for name in ('00LaunchServicesMigrator', 'CoreLocationMigrator', 'FaceTimeMigrator',
                      'PreferencesMigrator', 'HAENDataMigrator', 'MCMDM', 'MessageAccountsMigrator',
-                     'AddressBookLegacy', 'CloudTabsMigrator', 'TVMigrator', 'Other'):
+                     'AddressBookLegacy', 'CloudTabsMigrator', 'TVMigrator', 'MCProfile', 'Other'):
             bundle = folder / f'{name}.migrator'
             bundle.mkdir(parents=True)
             for leaf in ('Info.plist', name, 'OtherResource'):
@@ -1100,7 +1101,7 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
             self.assertEqual(read(self.root), 1)
             self.assertEqual([call.args[0] for call in opened.call_args_list], files)
-            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 22)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 24)
 
     def test_system_extension_reads_overlap_and_finish_before_remaining_migrations(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']

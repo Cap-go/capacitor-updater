@@ -84,7 +84,7 @@ def warm_system_metadata(root, pool):
     warmed = 0
     observed = ("00LaunchServicesMigrator", "CoreLocationMigrator", "FaceTimeMigrator",
                 "PreferencesMigrator", "HAENDataMigrator", "MCMDM", "MessageAccountsMigrator",
-                "AddressBookLegacy", "CloudTabsMigrator", "TVMigrator")
+                "AddressBookLegacy", "CloudTabsMigrator", "TVMigrator", "MCProfile")
     for name in observed:
         bundle = folder / f"{name}.migrator"
         if bundle.is_dir():
@@ -93,10 +93,11 @@ def warm_system_metadata(root, pool):
     print(f"[bootstrap] read {warmed} migration files before boot", flush=True)
 
     library = root / "System/Library"
-    # CoreLocation migration and the subsequent system app launch can
+    # LaunchServices, CoreLocation and the subsequent system app launch can
     # dominate cold boots. These files sit outside the Applications scan.
     springboard = library / "CoreServices/SpringBoard.app"
-    startup = (root / "usr/libexec/locationd", library / "LaunchDaemons/com.apple.locationd.plist",
+    startup = (root / "usr/libexec/lsd", library / "LaunchDaemons/com.apple.lsd.plist",
+               root / "usr/libexec/locationd", library / "LaunchDaemons/com.apple.locationd.plist",
                springboard / "Info.plist", springboard / "SpringBoard", springboard / "_CodeSignature/CodeResources")
     services = sum(pool.map(warm_file, (path for path in startup if path.is_file())))
     print(f"[bootstrap] read {services} boot service files before boot", flush=True)
