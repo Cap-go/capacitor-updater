@@ -840,6 +840,7 @@ public class BundleDeletionCoordinationTest {
         assertEquals("bundleA001", plugin.getNextBundle().getId());
     }
 
+    @SuppressWarnings("deprecation")
     private static void awaitBlockedOrFinished(final Thread contender, final Thread owner, final CountDownLatch finished) throws Exception {
         // Management APIs are available on the test JVM, but absent from Android's compile stubs.
         final Object threads = Class.forName("java.lang.management.ManagementFactory").getMethod("getThreadMXBean").invoke(null);
@@ -848,11 +849,11 @@ public class BundleDeletionCoordinationTest {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
         while (System.nanoTime() < deadline) {
             if (finished.getCount() == 0) return;
-            final Object info = getInfo.invoke(threads, contender.threadId());
+            final Object info = getInfo.invoke(threads, contender.getId());
             if (
                 info != null &&
                 infoClass.getMethod("getThreadState").invoke(info) == Thread.State.BLOCKED &&
-                (long) infoClass.getMethod("getLockOwnerId").invoke(info) == owner.threadId()
+                (long) infoClass.getMethod("getLockOwnerId").invoke(info) == owner.getId()
             ) return;
             java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
         }

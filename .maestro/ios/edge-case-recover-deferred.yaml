@@ -2,32 +2,83 @@ appId: app.capgo.updater
 ---
 # One Maestro run per edge case: every extra run pays the XCTest driver startup again, which a
 # hosted macOS runner cannot afford inside the 10 minute job cap.
+# These launches need no privacy grants. An empty map avoids Maestro running
+# applesimutils and simctl privacy on each foreground or cold start.
+# After the verified kill and disconnect, attach XCTest before the recovery
+# WebView starts. Keep the recovered process alive through the queued check.
+- runFlow:
+    when:
+      true: '${EDGE_CASE_ID == "edge-kill-download"}'
+    commands:
+      - runScript: edge-case-mark-launch.js
+      - launchApp:
+          stopApp: false
+          permissions: {}
+      - runScript:
+          file: edge-case-wait-launch.js
+          env:
+            WAIT_STAGE: queued
+            SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
+            HOST_SERVER_URL: '${HOST_SERVER_URL}'
+            SCENARIO_ID: '${SCENARIO_ID}'
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:
       SUMMARY_PATTERN: '${BUILTIN_PATTERN}'
+      CAPGO_MAESTRO_SUMMARY_WAIT_MS: '${EDGE_CASE_ID == "edge-kill-download" ? output.remainingSummaryMs : (CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000)}'
 - runScript:
     file: edge-case-clear-faults.js
     env:
       HOST_SERVER_URL: '${HOST_SERVER_URL}'
       SCENARIO_ID: '${SCENARIO_ID}'
-# Cold launch: the launch check downloads the release and queues it as next.
-- runFlow: ../helpers/cold-launch-app.yaml
-# Wait for the launch transition before XCTest queries the app hierarchy.
-- waitForAnimationToEnd:
-    timeout: 5000
+- runScript: edge-case-mark-launch.js
+# Only the other cases need a clean launch after clearing faults.
+- runFlow:
+    when:
+      true: '${EDGE_CASE_ID != "edge-kill-download"}'
+    file: ../helpers/cold-launch-app.yaml
+# A served ZIP alone does not mean the recovery WebView is ready for XCTest.
+- runScript:
+    file: edge-case-wait-launch.js
+    env:
+      WAIT_STAGE: '${EDGE_CASE_ID == "edge-kill-download" ? "resumed" : "queued"}'
+      SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:
       SUMMARY_PATTERN: '${DOWNLOADED_PATTERN}'
-# Background applies the queued release; the next launch runs it.
+      CAPGO_MAESTRO_SUMMARY_WAIT_MS: '${output.remainingSummaryMs}'
+# Home starts activation. After a killed transfer, let the recovered process
+# acknowledge the update before the cold launch checks persistence.
 - pressKey: Home
+- runFlow:
+    when:
+      true: '${EDGE_CASE_ID == "edge-kill-download"}'
+    commands:
+      - launchApp:
+          stopApp: false
+          permissions: {}
+      - extendedWaitUntil:
+          visible: '${APPLIED_PATTERN}'
+          timeout: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
+# The previous process may already have acknowledged this same release.
+- runScript: edge-case-mark-launch.js
 - launchApp:
+    permissions: {}
     arguments:
       isE2E: true
-- waitForAnimationToEnd:
-    timeout: 5000
+# Let the new WebView acknowledge the installed release before polling its hierarchy.
+- runScript:
+    file: edge-case-wait-launch.js
+    env:
+      WAIT_STAGE: applied
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
+      SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}'
 - runFlow:
     file: edge-case-wait-summary.yaml
     env:
       SUMMARY_PATTERN: '${APPLIED_PATTERN}'
+      CAPGO_MAESTRO_SUMMARY_WAIT_MS: '${output.remainingSummaryMs}'

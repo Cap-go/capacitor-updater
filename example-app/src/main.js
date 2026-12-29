@@ -305,6 +305,23 @@ const smokeSequenceActionIdsByScenario = {
   ],
 };
 
+// One token per WebView page session: a bundle reload in the same WebView keeps it, a new app process starts
+// without it. E2E flows compare it across a background install to prove the app was resumed, not relaunched.
+// Only a 32-hex token is valid: the 'unavailable' fallback never matches, so a flow cannot pass without storage.
+const WEB_SESSION_STORAGE_KEY = 'capgo-e2e-web-session';
+const webSessionId = (() => {
+  try {
+    let id = window.sessionStorage.getItem(WEB_SESSION_STORAGE_KEY);
+    if (!id) {
+      id = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      window.sessionStorage.setItem(WEB_SESSION_STORAGE_KEY, id);
+    }
+    return id;
+  } catch {
+    return 'unavailable';
+  }
+})();
+
 const state = {
   autoUpdateAvailable: 'loading',
   autoUpdateEnabled: 'loading',
@@ -914,7 +931,10 @@ function renderState() {
   elements.demoLastDownload.textContent = `Last download: ${state.lastDownload}`;
   renderDemoActionButtons();
 
+  // Web session comes first: Maestro's copyTextFrom keeps only the first 512 characters of an iOS element,
+  // and the full summary is longer than that.
   elements.e2eSummary.textContent =
+    `Web session: ${webSessionId} | ` +
     `Smoke sequence: ${smokeSequenceStatus} | ` +
     `Action marker: ${state.lastActionMarker} | ` +
     `M:${state.lastActionMarker} | ` +
@@ -3504,6 +3524,14 @@ function startStateRefreshWatchers() {
   });
 }
 
+async function notifyDuringBootstrap() {
+  try {
+    await performNotifyAppReady();
+  } catch (error) {
+    console.error('notifyAppReady() bootstrap failed', error);
+  }
+}
+
 async function bootstrap() {
   if ('scrollRestoration' in window.history) {
     window.history.scrollRestoration = 'manual';
@@ -3522,16 +3550,23 @@ async function bootstrap() {
   renderActions();
   bindDemoActions();
   renderState();
-  await attachListeners();
 
-  if (!skipNotifyAppReady) {
-    try {
-      await performNotifyAppReady();
-    } catch (error) {
-      console.error('notifyAppReady() bootstrap failed', error);
-    }
+  // Once the downloaded page has rendered, let iOS acknowledge it without
+  // waiting for every diagnostic listener to round-trip through the bridge.
+  const directRelease =
+    isMaestroE2E &&
+    platform === 'ios' &&
+    ['always', 'legacy-true', 'at-install', 'on-launch'].includes(scenarioId) &&
+    buildLabel.startsWith(`${scenarioId}-v`);
+  if (directRelease && !skipNotifyAppReady) {
+    await Promise.all([attachListeners(), notifyDuringBootstrap()]);
   } else {
-    addEvent('notifyAppReady skipped', { message: 'disabled by VITE_CAPGO_SKIP_NOTIFY_APP_READY' });
+    await attachListeners();
+    if (skipNotifyAppReady) {
+      addEvent('notifyAppReady skipped', { message: 'disabled by VITE_CAPGO_SKIP_NOTIFY_APP_READY' });
+    } else {
+      await notifyDuringBootstrap();
+    }
   }
 
   await refreshState();
@@ -3599,6 +3634,13 @@ async function bootstrap() {
   await attachMaestroDeepLinks();
 }
 
+// Let module evaluation finish while the native bridge initializes.
+function startBootstrap() {
+  return bootstrap().catch((error) => {
+    console.error('Example app bootstrap failed', error);
+  });
+}
+
 bindActionButton(elements.refreshButton, () => {
   if (shouldIgnoreActionTrigger()) {
     return;
@@ -3624,4 +3666,4 @@ bindActionButton(elements.quickRunSmokeSequenceButton, () => {
   });
 });
 
-void bootstrap();
+void startBootstrap();

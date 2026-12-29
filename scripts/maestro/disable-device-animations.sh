@@ -6,12 +6,32 @@ ANDROID_ANIMATION_ORIGINAL_VALUES=()
 ANDROID_ANIMATION_DEVICE_ID=""
 
 run_animation_setting() {
+  # The command runs in its own process group, and a timeout kills the whole group. subprocess.run(timeout=)
+  # kills only the direct child and then waits for the output pipes, which `simctl spawn` helpers keep open:
+  # on loaded CI runners one "10s" call took about 110s.
   python3 - "$@" <<'PYTHON'
+import os
+import signal
 import subprocess
 import sys
+
+TIMEOUT_SECONDS = 10
 try:
-    result = subprocess.run(sys.argv[1:], check=True, timeout=10, capture_output=True, text=True)
-    sys.stdout.write(result.stdout)
+    process = subprocess.Popen(
+        sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        raise subprocess.TimeoutExpired(sys.argv[1:], TIMEOUT_SECONDS)
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(process.returncode, sys.argv[1:], stdout, stderr)
+    sys.stdout.write(stdout)
 except (OSError, subprocess.SubprocessError) as error:
     print(f"Could not access device animation settings: {error}", file=sys.stderr)
     sys.exit(1)
@@ -89,6 +109,11 @@ disable_ios_simulator_animations() {
   local simulator_id="${1:-${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-}}"
 
   if [[ -z "$simulator_id" ]]; then
+    return 0
+  fi
+  # The CI bootstrap already disabled animations on this simulator right after booting it, and nothing erases
+  # it afterwards. Each extra `simctl spawn` costs seconds on a runner saturated by the simulator's first boot.
+  if [[ "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" && "$simulator_id" == "${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-}" ]]; then
     return 0
   fi
 

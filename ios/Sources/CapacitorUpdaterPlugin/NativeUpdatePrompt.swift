@@ -181,3 +181,27 @@ final class NativeUpdatePromptCoordinator {
         return Locale.current.regionCode ?? ""
     }
 }
+
+extension UIApplication {
+    public class func topViewController(_ base: UIViewController? = nil) -> UIViewController? {
+        let resolvedBase = base ?? keyWindowRootViewController
+        if let nav = resolvedBase as? UINavigationController {
+            return topViewController(nav.visibleViewController)
+        }
+        if let tab = resolvedBase as? UITabBarController, let selected = tab.selectedViewController {
+            return topViewController(selected)
+        }
+        if let presented = resolvedBase?.presentedViewController {
+            return topViewController(presented)
+        }
+        return resolvedBase
+    }
+
+    private static var keyWindowRootViewController: UIViewController? {
+        let scenes = shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let foregroundScenes = scenes.filter { $0.activationState == .foregroundActive }
+        let candidates = foregroundScenes.isEmpty ? scenes : foregroundScenes
+        let window = candidates.flatMap(\.windows).first(where: \.isKeyWindow) ?? candidates.first?.windows.first
+        return window?.rootViewController
+    }
+}

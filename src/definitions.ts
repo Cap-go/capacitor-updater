@@ -131,6 +131,12 @@ declare module '@capacitor/cli' {
        * `metadata.error` and optional `metadata.status_code`, not as `download_fail`.
        * Self-hosted Capgo backends must allow the `update_check_error` stats action.
        *
+       * On iOS, `cap copy` / `cap sync` automatically copies `capgo-webview-stats-bootstrap.js`
+       * into the native `public` folder and injects it into `<head>` (when `statsUrl` is not `""`)
+       * so entry-script resource failures are captured without native `WKUserScript` injection.
+       * Standalone or OTA web builds can also load `dist/webview-stats-bootstrap.js` before their
+       * entry script.
+       *
        * @default https://plugin.capgo.app/stats
        * @example https://example.com/api/stats
        */
@@ -145,6 +151,12 @@ declare module '@capacitor/cli' {
        * ships inside the app, and anyone holding the app can recover the session key and read the bundle. If you
        * also need Capgo to be unable to find your app (and so its public key), use a Capgo app id that is not your
        * store bundle id (`appId` in this plugin config) so the app is not identifiable from the dashboard.
+       *
+       * On iOS, `cap sync` compiles native decryption code (`AES.swift`, `RSA.swift`, `CapgoRawRsa.swift`) only when a
+       * non-empty `publicKey` is set in `capacitor.config`. Builds where the sync hook never ran (Capacitor 5, or no
+       * `cap sync`) keep it compiled. If a non-empty key reaches a build without it (for example `cap copy` after adding
+       * the key, or a key injected through a custom `instanceDescriptor`), every encrypted update is rejected: run
+       * `cap sync` and rebuild.
        *
        * Only available for Android and iOS.
        *
@@ -189,6 +201,11 @@ declare module '@capacitor/cli' {
        * Required when using instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`), including the deprecated `directUpdate` values `"atInstall"`, `"onLaunch"`, `"always"`, and `true`.
        * `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`.
        * This removes the need to manually listen for appReady events and call SplashScreen.hide().
+       *
+       * On iOS, `cap sync` compiles the native splashscreen WebView bridge only when this option is `true` in
+       * `capacitor.config`. Builds where the sync hook never ran (Capacitor 5, or no `cap sync`) keep it compiled.
+       * If it is enabled at runtime in a build without it, the plugin logs an error and cannot hide the splashscreen:
+       * run `cap sync` and rebuild.
        *
        * Only available for Android and iOS.
        *
@@ -303,6 +320,8 @@ declare module '@capacitor/cli' {
       /**
        * Allow the plugin to modify the updateUrl, statsUrl and channelUrl dynamically from the JavaScript side.
        *
+       * On iOS, native URL mutation code is excluded from compilation by default and compiled in only when this option
+       * is set to `true` in `capacitor.config` before running `cap sync`.
        *
        * @default false
        * @since  5.4.0
@@ -386,6 +405,8 @@ declare module '@capacitor/cli' {
       /**
        * Allow the plugin to modify the appId dynamically from the JavaScript side.
        *
+       * On iOS, native appId mutation code is excluded from compilation by default and compiled in only when this
+       * option is set to `true` in `capacitor.config` before running `cap sync`.
        *
        * @default false
        * @since  7.14.0
@@ -404,6 +425,10 @@ declare module '@capacitor/cli' {
       /**
        * Allow JavaScript to start a native preview session and temporarily request updates for another app id.
        * This is intended for trusted container apps that implement Expo Go-style preview flows.
+       *
+       * On iOS, native preview session code (`PreviewSession.swift`) is excluded from
+       * compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before
+       * running `cap sync`.
        *
        * Only available for Android and iOS.
        *
@@ -514,10 +539,20 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
+       * Native gesture support is included by default so runtime setters work even when disabled at launch.
+       *
        * @default false
        * @since  7.5.0
        */
       shakeMenu?: boolean;
+
+      /**
+       * Exclude native gesture code from iOS and Android during `cap sync` when the app never uses
+       * the runtime menu setters. Enabling shakeMenu, allowShakeChannelSelector or allowPreview overrides this flag.
+       * Capacitor 5 keeps gesture support compiled because its CLI skips plugin sync hooks.
+       * @default false
+       */
+      stripShakeMenu?: boolean;
 
       /**
        * Choose which native gesture opens the preview/channel menu.
@@ -536,6 +571,8 @@ declare module '@capacitor/cli' {
        * If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active,
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
+       *
+       * Native gesture support is included by default so runtime setters work even when disabled at launch.
        *
        * Only available for Android and iOS.
        *

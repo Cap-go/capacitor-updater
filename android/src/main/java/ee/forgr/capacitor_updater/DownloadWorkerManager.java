@@ -261,6 +261,29 @@ public class DownloadWorkerManager {
         throw new IllegalStateException("Timed out waiting for version download cancel: " + version);
     }
 
+    /**
+     * Whether any work of this bundle attempt (tagged with its id) has not finished yet, for example a cancelled worker
+     * still returning from doWork. Unknown state counts as unfinished so callers keep their cleanup records.
+     */
+    public static boolean isBundleWorkUnfinished(Context context, String id) {
+        if (context == null || id == null || id.isEmpty()) {
+            return false;
+        }
+        initializeIfNeeded(context.getApplicationContext());
+        try {
+            return WorkManager.getInstance(context)
+                .getWorkInfosByTag(id)
+                .get()
+                .stream()
+                .anyMatch((workInfo) -> !workInfo.getState().isFinished());
+        } catch (Exception e) {
+            if (logger != null) {
+                logger.error("Error checking bundle work status: " + e.getMessage());
+            }
+            return true;
+        }
+    }
+
     public static void cancelBundleDownload(Context context, String id, String version) {
         String uniqueWorkName = "bundle_" + id + "_" + version;
         initializeIfNeeded(context.getApplicationContext());

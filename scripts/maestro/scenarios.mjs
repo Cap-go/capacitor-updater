@@ -39,6 +39,31 @@ const sharedMutableConfig = {
   CAPGO_PERSIST_MODIFY_URL: 'true',
 };
 
+// Flows that assert a direct install on first launch must not race the 10s default splash deadline:
+// on a cold CI simulator that deadline can expire before the first download finishes, and the plugin
+// then correctly queues the bundle as "next" instead. These scenarios turn the deadline off
+// (autoSplashscreenTimeout 0, documented as "disable the timeout") so the path under test is
+// deterministic rather than timing-dependent. edge-direct keeps the default deadline because its flows
+// exercise the queued path; on-launch's queued-then-relaunch branch is only a fallback here.
+const directInstallConfig = {
+  CAPGO_AUTO_SPLASHSCREEN_TIMEOUT: '0',
+};
+
+// Auto-update scenario whose first release installs directly at launch, followed by later releases.
+const directInstallScenario = (id, directUpdate, releaseCount = 2) => ({
+  id,
+  mode: 'auto',
+  delivery: 'zip',
+  autoUpdate: true,
+  directUpdate,
+  builtinLabel: `${id}-builtin`,
+  env: { ...directInstallConfig },
+  releases: Array.from({ length: releaseCount }, (_, index) => ({
+    version: `${id}-v${index + 1}`,
+    label: `${id}-v${index + 1}`,
+  })),
+});
+
 export const scenarios = {
   deferred: {
     id: 'deferred',
@@ -49,55 +74,10 @@ export const scenarios = {
     builtinLabel: 'deferred-builtin',
     releases: [{ version: 'deferred-v1', label: 'deferred-v1' }],
   },
-  always: {
-    id: 'always',
-    mode: 'auto',
-    delivery: 'zip',
-    autoUpdate: true,
-    directUpdate: 'always',
-    builtinLabel: 'always-builtin',
-    releases: [
-      { version: 'always-v1', label: 'always-v1' },
-      { version: 'always-v2', label: 'always-v2' },
-    ],
-  },
-  'legacy-true': {
-    id: 'legacy-true',
-    mode: 'auto',
-    delivery: 'zip',
-    autoUpdate: true,
-    directUpdate: 'true',
-    builtinLabel: 'legacy-true-builtin',
-    releases: [
-      { version: 'legacy-true-v1', label: 'legacy-true-v1' },
-      { version: 'legacy-true-v2', label: 'legacy-true-v2' },
-    ],
-  },
-  'at-install': {
-    id: 'at-install',
-    mode: 'auto',
-    delivery: 'zip',
-    autoUpdate: true,
-    directUpdate: 'atInstall',
-    builtinLabel: 'at-install-builtin',
-    releases: [
-      { version: 'at-install-v1', label: 'at-install-v1' },
-      { version: 'at-install-v2', label: 'at-install-v2' },
-    ],
-  },
-  'on-launch': {
-    id: 'on-launch',
-    mode: 'auto',
-    delivery: 'zip',
-    autoUpdate: true,
-    directUpdate: 'onLaunch',
-    builtinLabel: 'on-launch-builtin',
-    releases: [
-      { version: 'on-launch-v1', label: 'on-launch-v1' },
-      { version: 'on-launch-v2', label: 'on-launch-v2' },
-      { version: 'on-launch-v3', label: 'on-launch-v3' },
-    ],
-  },
+  always: directInstallScenario('always', 'always'),
+  'legacy-true': directInstallScenario('legacy-true', 'true'),
+  'at-install': directInstallScenario('at-install', 'atInstall'),
+  'on-launch': directInstallScenario('on-launch', 'onLaunch', 3),
   'manual-zip': {
     id: 'manual-zip',
     mode: 'manual',

@@ -4,6 +4,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MAESTRO_WORKSPACE_CONFIG="$ROOT_DIR/.maestro/config.yaml"
+# Only CI bootstrap guarantees a fresh driver. A local simulator may retain an earlier session.
+WAIT_FOR_BOOT="${CAPGO_MAESTRO_IOS_WAIT_FOR_BOOT:-0}"
+IOS_DRIVER_USED_BY_FLOW=1
+if [[ "$WAIT_FOR_BOOT" == "1" || "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" ]]; then
+  IOS_DRIVER_USED_BY_FLOW=0
+fi
+IOS_LIVE_DRIVER_READY=0
 # shellcheck source=scripts/maestro/start-fake-server.sh
 source "$ROOT_DIR/scripts/maestro/start-fake-server.sh"
 EXAMPLE_DIR="$ROOT_DIR/example-app"
@@ -34,6 +41,8 @@ EDGE_CASE_RETRIES="${CAPGO_MAESTRO_EDGE_CASE_RETRIES:-2}"
 source "$ROOT_DIR/scripts/maestro/edge-cases.sh"
 # shellcheck source=scripts/maestro/maestro-cli-pass.sh
 source "$ROOT_DIR/scripts/maestro/maestro-cli-pass.sh"
+# shellcheck source=scripts/maestro/ios-example-container.sh
+source "$ROOT_DIR/scripts/maestro/ios-example-container.sh"
 SCENARIO_SEQUENCE+=("${EDGE_CASE_IDS[@]}")
 APP_MARKETING_VERSION=""
 readonly ASSERT_AUTO_UPDATE_ENABLED='Auto update enabled: true'
@@ -92,13 +101,18 @@ fi
 
 export CAPGO_MAESTRO_DEVICE_BASE_URL="$DEVICE_SERVER_URL"
 
+if [[ "$WAIT_FOR_BOOT" == "1" ]]; then
+  SIMULATOR_ID=""
+else
+  SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
+fi
+
 if [[ -n "${CAPGO_MAESTRO_IOS_DERIVED_DATA_PATH:-}" ]]; then
   DERIVED_DATA_PATH="$CAPGO_MAESTRO_IOS_DERIVED_DATA_PATH"
 else
   DERIVED_DATA_PATH="$(mktemp -d "${TMPDIR:-/tmp}/capgo-maestro-ios-derived-data.XXXXXX")"
 fi
 
-SIMULATOR_ID="${CAPGO_MAESTRO_IOS_SIMULATOR_ID:-$(default_simulator_id)}"
 APP_PATH="${CAPGO_MAESTRO_IOS_APP_PATH:-$DERIVED_DATA_PATH/Build/Products/Debug-iphonesimulator/App.app}"
 
 maestro_runtime_js() {
@@ -109,7 +123,15 @@ maestro_runtime_js() {
   node "$@"
 }
 
+IOS_MAESTRO_BIN_DIR=""
 cleanup() {
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" && -f "$IOS_MAESTRO_BIN_DIR/driver-started" ]]; then
+    run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
+  fi
+  if [[ -n "$IOS_MAESTRO_BIN_DIR" ]]; then
+    rm -rf "$IOS_MAESTRO_BIN_DIR"
+  fi
+
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" >/dev/null 2>&1; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -124,26 +146,10 @@ cleanup() {
 
 trap cleanup EXIT
 
-run_with_timeout() {
-  local timeout_seconds="$1"
-  shift
-
-  python3 - "$timeout_seconds" "$@" <<'PY'
-import subprocess
-import sys
-
-timeout_seconds = int(sys.argv[1])
-command = sys.argv[2:]
-
-try:
-    completed = subprocess.run(command, timeout=timeout_seconds)
-except subprocess.TimeoutExpired:
-    sys.exit(124)
-
-sys.exit(completed.returncode)
-PY
-  return $?
-}
+# shellcheck source=scripts/maestro/ios-driver-timeout.sh
+source "$ROOT_DIR/scripts/maestro/ios-driver-timeout.sh"
+# shellcheck source=scripts/maestro/ios-maestro-env.sh
+source "$ROOT_DIR/scripts/maestro/ios-maestro-env.sh"
 
 run_cleanup_command() {
   local timeout_seconds="$1"
@@ -357,12 +363,19 @@ reinstall_example_app() {
     run_cleanup_command 20 xcrun simctl uninstall "$SIMULATOR_ID" "$APP_ID"
   fi
 
-  xcrun simctl install "$SIMULATOR_ID" "$APP_PATH"
+  if (( $# )); then
+    local install_timeout="$1"
+    run_ios_cancellable "$install_timeout" startup xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
+  else
+    xcrun simctl install "$SIMULATOR_ID" "$APP_PATH" || return $?
+  fi
   echo "Installed iOS app in $((SECONDS - started))s."
   ASSUME_CLEAN_INSTALL=0
 }
 
 reset_ios_maestro_driver() {
+  IOS_LIVE_DRIVER_READY=0
+  IOS_DRIVER_USED_BY_FLOW=0
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests.xctrunner
   run_cleanup_command 10 xcrun simctl terminate "$SIMULATOR_ID" dev.mobile.maestro-driver-iosUITests
   run_cleanup_command 5 pkill -f 'maestro-driver-iosUITests'
@@ -419,9 +432,10 @@ read_app_marketing_version() {
     fi
   fi
 
+  set_ios_example_container "$EXAMPLE_DIR"
   APP_MARKETING_VERSION="$(
     xcodebuild \
-      -project "$EXAMPLE_DIR/ios/App/App.xcodeproj" \
+      "${IOS_EXAMPLE_CONTAINER[@]}" \
       -scheme App \
       -configuration Debug \
       -showBuildSettings 2>/dev/null |
@@ -435,6 +449,43 @@ read_app_marketing_version() {
   fi
 
   printf '%s\n' "$APP_MARKETING_VERSION"
+  return 0
+}
+
+# In CI the bootstrap may still be starting the Maestro driver when this script begins: the app install
+# and fault setup do not need it, so wait for it only right before the first app launch or Maestro
+# command.
+await_ios_bootstrap_driver() {
+  if [[ "${CAPGO_MAESTRO_IOS_DRIVER_PENDING:-0}" == "1" ]]; then
+    "$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait "${CAPGO_MAESTRO_IOS_DRIVER_WAIT_SECONDS:-300}" || return 1
+    CAPGO_MAESTRO_IOS_DRIVER_PENDING=0
+  fi
+}
+
+start_live_driver() {
+  local flow_seconds="$1"
+  # Use the same private xcrun wrapper for driver setup and the Maestro CLI.
+  PATH="$IOS_MAESTRO_BIN_DIR:$PATH" CAPGO_DRIVER_LOG_DIR="$RESULTS_DIR" run_ios_driver_startup "$flow_seconds" bash \
+    "$ROOT_DIR/scripts/maestro/start-ios-smoke-driver.sh" "$SIMULATOR_ID" "$IOS_MAESTRO_BIN_DIR" \
+    "$CAPGO_MAESTRO_LIVE_DRIVER_DIR" || return $?
+  IOS_LIVE_DRIVER_READY=1
+}
+
+wait_for_direct_webview() {
+  local scenario="$1" after="$2" poll state
+  local url="$HOST_SERVER_URL/api/control/state?scenario=$scenario&waitForAppliedBundle=1&readyAfterMs=$after"
+  # Give the first WebView the CPU during the example app's 20s ready
+  # window. The server long-polls for up to 5s. Missing telemetry must
+  # still reach the real UI assertion, never stand in for it.
+  local end=$((SECONDS + 20))
+  for ((poll=0; poll<4; poll++)); do
+    local remaining=$((end - SECONDS))
+    (( remaining > 0 )) || break
+    state=$(curl -fsS --max-time "$remaining" "$url") || break
+    if jq -e --argjson after "$after" '.debug.readyLaunchMs > $after and .debug.lastReadyVersion == .activeRelease' <<<"$state" >/dev/null; then
+      break
+    fi
+  done
   return 0
 }
 
@@ -457,42 +508,78 @@ run_flow() {
   done
 
   mkdir -p "$flow_results_root"
+  await_ios_bootstrap_driver || return 1
+  local -a flow_env=("${IOS_MAESTRO_ENV[@]}")
+  local flow_timeout
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
+    flow_env+=("USE_XCODE_TEST_RUNNER=1")
+    # The cold WebView must acknowledge the direct update while the JVM
+    # starts. Yield CPU in the CLI only, leaving XCTest and the app alone.
+    if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted && "$label" == *-first-release ]]; then
+      # Darwin background policy also yields disk I/O while WebKit loads
+      # the downloaded resources. Keep nice as the portable fallback.
+      if [[ -x /usr/sbin/taskpolicy ]]; then
+        flow_env+=(/usr/sbin/taskpolicy -b)
+      else
+        flow_env+=(nice -n 10)
+      fi
+    fi
+  fi
   while [[ $attempt -le $MAESTRO_TEST_RETRIES ]]; do
+    flow_timeout=$MAESTRO_TIMEOUT_SECONDS
+    if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "${IOS_LIVE_DRIVER_READY:-0}" != 1 ]]; then
+      local driver_start=$SECONDS
+      start_live_driver "$flow_timeout" || return $?
+      flow_timeout=$((flow_timeout - (SECONDS - driver_start)))
+      (( flow_timeout > 0 )) || return 124
+    fi
+    if [[ "${install_after_driver:-0}" == 1 ]]; then
+      local install_start=$SECONDS
+      reinstall_example_app "$flow_timeout" || return $?
+      install_after_driver=0
+      flow_timeout=$((flow_timeout - (SECONDS - install_start)))
+      (( flow_timeout > 0 )) || return 124
+      # Both installs can leave WebKit competing with first-boot services.
+      # Recheck before starting the updater's non-repeatable launch window.
+      if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+        local check_start=$SECONDS
+        run_ios_cancellable "$flow_timeout" startup env CAPGO_IOS_RUNNER_ENVIRONMENT=github-hosted python3 -u \
+          "$ROOT_DIR/scripts/maestro/ios-simulator-ready.py" --before-launch "$SIMULATOR_ID" || return $?
+        flow_timeout=$((flow_timeout - (SECONDS - check_start)))
+        (( flow_timeout > 0 )) || return 124
+      fi
+    fi
+    # Fresh direct-update installs need no privacy grants. Start the update
+    # after XCTest is ready and charge prelaunch to the same budget.
+    local launch_ms=0
+    if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$label" == *-first-release ]]; then
+      local launch_start=$SECONDS
+      launch_ms=$(python3 -c 'import time; print(time.time_ns() // 1000000)') || return 1
+      launch_example_app "$flow_timeout" || return $?
+      if [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] && (( flow_timeout - (SECONDS - launch_start) > 20 )); then
+        wait_for_direct_webview "${label%-first-release}" "$launch_ms"
+      fi
+      flow_timeout=$((flow_timeout - (SECONDS - launch_start)))
+      (( flow_timeout > 0 )) || return 124
+    fi
     # Keep earlier failures even when a retry or an outer edge-case attempt is cancelled.
     flow_results_dir="$(mktemp -d "$flow_results_root/attempt-${attempt}.XXXXXX")"
     output_file="$flow_results_dir/console.log"
 
     echo "Running iOS Maestro flow: ${label} (attempt ${attempt}/${MAESTRO_TEST_RETRIES})"
 
+    IOS_DRIVER_USED_BY_FLOW=1
     set +e
+    local -a test_args=(--config "$MAESTRO_WORKSPACE_CONFIG" -p ios --device "$SIMULATOR_ID" --no-reinstall-driver)
     if ((${#maestro_args[@]} > 0)); then
-      run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
-          --config "$MAESTRO_WORKSPACE_CONFIG" \
-          -p ios \
-          --device "$SIMULATOR_ID" \
-          --no-reinstall-driver \
-          "${maestro_args[@]}" \
-          "$flow_path" \
-          --format junit \
-          --output "$flow_results_dir/junit.xml" \
-          --debug-output "$flow_results_dir/debug" \
-          --flatten-debug-output \
-          --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
-    else
-      run_with_timeout "$MAESTRO_TIMEOUT_SECONDS" \
-        maestro test \
-          --config "$MAESTRO_WORKSPACE_CONFIG" \
-          -p ios \
-          --device "$SIMULATOR_ID" \
-          --no-reinstall-driver \
-          "$flow_path" \
-          --format junit \
-          --output "$flow_results_dir/junit.xml" \
-          --debug-output "$flow_results_dir/debug" \
-          --flatten-debug-output \
-          --test-output-dir "$flow_results_dir/artifacts" 2>&1 | tee "$output_file"
+      test_args+=("${maestro_args[@]}")
     fi
+    if [[ "$label" == *-first-release ]]; then
+      test_args+=(-e "PRELAUNCH_MS=$launch_ms")
+    fi
+    test_args+=("$flow_path" --format junit --output "$flow_results_dir/junit.xml"
+      --debug-output "$flow_results_dir/debug" --flatten-debug-output --test-output-dir "$flow_results_dir/artifacts")
+    run_with_timeout "$flow_timeout" "${flow_env[@]}" maestro test "${test_args[@]}" 2>&1 | tee "$output_file"
     status=${PIPESTATUS[0]}
     set -e
 
@@ -500,14 +587,14 @@ run_flow() {
       return 0
     fi
 
-    if [[ $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
-      echo "Maestro flow passed but CLI teardown exceeded ${MAESTRO_TIMEOUT_SECONDS}s; resetting iOS driver." >&2
+    if [[ "$label" != edge-kill-download-recovery && $status -eq 124 ]] && maestro_cli_reported_pass "$output_file"; then
+      echo "Maestro flow passed but CLI teardown exceeded ${flow_timeout}s; resetting iOS driver." >&2
       reset_ios_maestro_driver
       return 0
     fi
 
     if [[ $status -eq 124 ]]; then
-      echo "Maestro flow timed out after ${MAESTRO_TIMEOUT_SECONDS} seconds: ${flow_path}" >&2
+      echo "Maestro flow timed out after ${flow_timeout} seconds: ${flow_path}" >&2
     fi
 
     if [[ $attempt -lt $MAESTRO_TEST_RETRIES ]] && {
@@ -561,11 +648,13 @@ run_core_assert() {
     "$auto_update_available_line" \
     "$notify_ready_line" \
     "$current_source_line" \
-    "$current_version_line")"
+    "$current_version_line")" || return 1
 
   run_flow \
     "$label" \
     "$ROOT_DIR/.maestro/ios/assert-live-update-summary.yaml" \
+    "HOST_SERVER_URL=$HOST_SERVER_URL" \
+    "SCENARIO_ID=$scenario_id" \
     "SUMMARY_PATTERN=$summary_pattern"
 }
 
@@ -585,7 +674,7 @@ run_on_launch_assert() {
     "Notify app ready: ok ($first_release)" \
     "$ASSERT_SOURCE_DOWNLOADED" \
     "Current bundle version: $first_release" \
-    'Next bundle version: none')"
+    'Next bundle version: none')" || return 1
   queued_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
     'Scenario: on-launch' \
@@ -596,12 +685,13 @@ run_on_launch_assert() {
     "$ASSERT_SOURCE_BUILTIN" \
     "Current bundle version: $builtin_version" \
     "Next bundle version: $first_release" \
-    "Last completed download: $first_release")"
+    "Last completed download: $first_release")" || return 1
 
   run_flow \
     'on-launch-first-release' \
     "$ROOT_DIR/.maestro/ios/live-update-on-launch.yaml" \
     "APPLIED_PATTERN=$applied_pattern" \
+    "HOST_SERVER_URL=$HOST_SERVER_URL" \
     "QUEUED_PATTERN=$queued_pattern"
 }
 
@@ -667,8 +757,9 @@ build_and_install_scenario() {
     bun "$ROOT_DIR/scripts/maestro/prepare-ios-scenario.mjs" "$scenario_id"
     clear_swiftpm_capacitor_artifact_cache
 
+    set_ios_example_container "$EXAMPLE_DIR"
     xcodebuild \
-      -project "$EXAMPLE_DIR/ios/App/App.xcodeproj" \
+      "${IOS_EXAMPLE_CONTAINER[@]}" \
       -scheme App \
       -configuration Debug \
       -destination "id=$SIMULATOR_ID" \
@@ -680,7 +771,26 @@ build_and_install_scenario() {
 }
 
 launch_example_app() {
-  xcrun simctl launch "$SIMULATOR_ID" "$APP_ID" >/dev/null
+  # The app's first launch must not race the driver prewarm: while the XCUITest runner was still
+  # starting, the app's update check and stats reached the fake server about a minute late, the
+  # plugin reported timeout_error, and edge-kill-download never saw the bundle download start.
+  await_ios_bootstrap_driver || return 1
+  # A blocked launch can otherwise consume the entire recovery window.
+  local started_at=$SECONDS
+  # Install can return before the device resolves the bundle ID. Poll only
+  # registration, then launch once under the same deadline, even on failure.
+  echo "Waiting for $APP_ID registration on $SIMULATOR_ID"
+  local limit=90 remaining_seconds="${1:-90}"
+  if (( remaining_seconds < limit )); then limit=$remaining_seconds; fi
+  run_ios_cancellable "$limit" startup bash -ec '
+    until app=$(xcrun simctl get_app_container "$1" "$2" app 2>/dev/null) &&
+      [[ -n "$app" && -f "$app/Info.plist" ]]; do
+      sleep 0.5
+    done
+    echo "Registered $2 after ${SECONDS}s, launching on $1"
+    exec xcrun simctl launch "$1" "$2"
+  ' edge-launch "$SIMULATOR_ID" "$APP_ID" || return $?
+  echo "Launched $APP_ID in $((SECONDS - started_at))s"
 }
 
 # Simulator apps are host processes under the device's data directory.
@@ -715,14 +825,13 @@ kill_example_app() {
 
 # Builds a Maestro regex over the pinned E2E summary line; fragments must follow its field order.
 edge_summary_pattern() {
-  local pattern='.*Harness: ready'
-  local fragment
+  # Start one interpreter per summary, not one per field on a busy simulator host.
+  python3 - "$@" <<'PYTHON'
+import re
+import sys
 
-  for fragment in "$@"; do
-    pattern="${pattern}.*$(regex_escape_for_maestro "$fragment")"
-  done
-
-  printf '%s.*' "$pattern"
+print(".*Harness: ready.*" + "".join(re.escape(field) + ".*" for field in sys.argv[1:]))
+PYTHON
 }
 
 run_edge_case_once() {
@@ -746,13 +855,44 @@ run_edge_case_once() {
 
   control_server reset "$app_scenario" || return 1
   apply_edge_case_fault "$edge_case_id" "$app_scenario" || return 1
-  reinstall_example_app || return 1
+  # On a fresh hosted simulator let XCTest take the first foreground
+  # launch before installing another bundle into LaunchServices.
+  local defer_install=0
+  if [[ "${ASSUME_CLEAN_INSTALL:-0}" == 1 && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
+    defer_install=1
+  else
+    reinstall_example_app || return 1
+  fi
+  # Replace a used session before the first launch. Resetting after the
+  # kill-download relaunch can crash the app during recovery.
+  if [[ "$IOS_DRIVER_USED_BY_FLOW" == 1 ]]; then
+    reset_ios_maestro_driver || return 1
+  fi
+  # Registration alone does not establish foreground readiness. Start
+  # XCTest before launching the app and reuse it across the app kill.
+  local recovery_timeout="$MAESTRO_TIMEOUT_SECONDS"
+  if [[ -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" && "$IOS_LIVE_DRIVER_READY" == 0 ]]; then
+    await_ios_bootstrap_driver || return 1
+    local driver_start=$SECONDS
+    start_live_driver "$recovery_timeout" || return $?
+    recovery_timeout=$((recovery_timeout - (SECONDS - driver_start)))
+    (( recovery_timeout > 0 )) || return 124
+  fi
+  if (( defer_install )); then
+    local install_start=$SECONDS
+    reinstall_example_app "$recovery_timeout" || return $?
+    recovery_timeout=$((recovery_timeout - (SECONDS - install_start)))
+    (( recovery_timeout > 0 )) || return 124
+  fi
   launch_example_app || return 1
-
   wait_for_edge_case_fault_hit "$edge_case_id" "$app_scenario" || return 1
   assert_edge_case_failure_contained "$edge_case_id" "$app_scenario" || return 1
 
-  if [[ "$edge_case_id" == "edge-network-drop" ]]; then
+  if [[ "$edge_case_id" == "edge-kill-download" ]]; then
+    kill_example_app || return 1
+    wait_for_server_condition "$app_scenario" 'server saw the killed download disconnect' 'downloads.aborted >= 1' 60 || return 1
+    set_server_fault "$app_scenario" bundle none || return 1
+  elif [[ "$edge_case_id" == "edge-network-drop" ]]; then
     # Restore the bundle endpoint before the recovery flow so the deferred download can finish
     # inside the Maestro flow timeout (same timing as the Android edge-network-drop path).
     set_server_fault "$app_scenario" bundle none || return 1
@@ -772,15 +912,9 @@ run_edge_case_once() {
     "$direct_update_line" \
     "Notify app ready: ok ($builtin_version)" \
     "$ASSERT_SOURCE_BUILTIN" \
-    "Current bundle version: $builtin_version")"
+    "Current bundle version: $builtin_version")" || return 1
 
-  if [[ "$edge_case_id" == "edge-kill-download" ]]; then
-    # Kill the app while the bundle is still streaming, then bring the network back.
-    kill_example_app || return 1
-    wait_for_server_condition "$app_scenario" 'server saw the killed download disconnect' 'downloads.aborted >= 1' 60 || return 1
-    set_server_fault "$app_scenario" bundle none || return 1
-    launch_example_app || return 1
-  else
+  if [[ "$edge_case_id" != "edge-kill-download" ]]; then
     # The failed update must leave the builtin bundle running with nothing queued.
     builtin_pattern="${builtin_pattern}$(regex_escape_for_maestro 'Next bundle version: none').*"
   fi
@@ -792,22 +926,17 @@ run_edge_case_once() {
     "$direct_update_line" \
     "Notify app ready: ok ($first_release)" \
     "$ASSERT_SOURCE_DOWNLOADED" \
-    "Current bundle version: $first_release")"
-
-  # kill-download just relaunched the app; resetting the XCTest driver here can crash it mid-recovery.
-  if [[ "$edge_case_id" != "edge-kill-download" ]]; then
-    reset_ios_maestro_driver
-  fi
+    "Current bundle version: $first_release")" || return 1
 
   local downloaded_pattern=""
   downloaded_pattern="$(edge_summary_pattern \
     "Build label: $builtin_label" \
     "Scenario: $app_scenario" \
     "$ASSERT_SOURCE_BUILTIN" \
-    "Next bundle version: $first_release")"
+    "Next bundle version: $first_release")" || return 1
 
   if [[ "$app_scenario" == "edge-direct" ]]; then
-    run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-direct.yaml" \
+    MAESTRO_TIMEOUT_SECONDS="$recovery_timeout" run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-direct.yaml" \
       "CAPGO_MAESTRO_SUMMARY_WAIT_MS=$CAPGO_MAESTRO_SUMMARY_WAIT_MS" \
       "HOST_SERVER_URL=$HOST_SERVER_URL" \
       "SCENARIO_ID=$app_scenario" \
@@ -815,9 +944,10 @@ run_edge_case_once() {
       "DOWNLOADED_PATTERN=$downloaded_pattern" \
       "APPLIED_PATTERN=$applied_pattern" || return 1
   else
-    run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-deferred.yaml" \
+    MAESTRO_TIMEOUT_SECONDS="$recovery_timeout" run_flow "${edge_case_id}-recovery" "$ROOT_DIR/.maestro/ios/edge-case-recover-deferred.yaml" \
       "CAPGO_MAESTRO_SUMMARY_WAIT_MS=$CAPGO_MAESTRO_SUMMARY_WAIT_MS" \
       "HOST_SERVER_URL=$HOST_SERVER_URL" \
+      "EDGE_CASE_ID=$edge_case_id" \
       "SCENARIO_ID=$app_scenario" \
       "BUILTIN_PATTERN=$builtin_pattern" \
       "DOWNLOADED_PATTERN=$downloaded_pattern" \
@@ -893,7 +1023,22 @@ run_scenario() {
   echo "=== Running iOS Maestro scenario: $scenario_id ==="
 
   control_server reset "$scenario_id"
-  build_and_install_scenario "$scenario_id"
+  # Give XCTest the first install on a fresh hosted simulator. The direct
+  # flow owns both installs so their elapsed time comes out of one budget.
+  local install_after_driver
+  case "$scenario_id" in
+    always|legacy-true|on-launch|at-install)
+      if [[ "$SKIP_BUILD" == 1 && "$ASSUME_CLEAN_INSTALL" == 1 && -n "${CAPGO_MAESTRO_LIVE_DRIVER_DIR:-}" ]]; then
+        install_after_driver=1
+      else
+        install_after_driver=0
+      fi
+      ;;
+    *) install_after_driver=0 ;;
+  esac
+  if [[ "$install_after_driver" == 0 ]]; then
+    build_and_install_scenario "$scenario_id"
+  fi
 
   case "$scenario_id" in
     deferred)
@@ -1081,7 +1226,7 @@ if [[ "$SCENARIO_SELECTION" != "all" ]] && ! is_supported_scenario "$SCENARIO_SE
   exit 1
 fi
 
-if [[ -z "${SIMULATOR_ID:-}" ]]; then
+if [[ "$WAIT_FOR_BOOT" != "1" && -z "${SIMULATOR_ID:-}" ]]; then
   echo "No available iPhone simulator found. Please install one via Xcode." >&2
   exit 1
 fi
@@ -1093,7 +1238,10 @@ mkdir -p "$RESULTS_DIR"
 
 echo "Using iOS device server URL: $DEVICE_SERVER_URL"
 
-if [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
+if [[ "$WAIT_FOR_BOOT" == "1" || "${CAPGO_MAESTRO_IOS_BOOTSTRAPPED:-0}" == "1" ]]; then
+  # The CI bootstrap owns simulator startup and animation settings.
+  :
+elif [[ "${CAPGO_MAESTRO_IOS_SKIP_BOOT:-0}" == "1" ]]; then
   xcrun simctl boot "$SIMULATOR_ID" >/dev/null 2>&1 || true
   "$ROOT_DIR/scripts/maestro/disable-device-animations.sh" ios "$SIMULATOR_ID"
 else
@@ -1116,6 +1264,12 @@ else
   bun "$ROOT_DIR/scripts/maestro/build-bundles.mjs" "$SCENARIO_SELECTION"
 fi
 
+# Prepare the server and assets while CoreSimulator starts. Only installation needs the device.
 start_fake_server
+if [[ "$WAIT_FOR_BOOT" == "1" ]]; then
+  SIMULATOR_ID="$("$ROOT_DIR/scripts/maestro/ios-ci-bootstrap.sh" wait-boot-id 300)"
+  [[ -n "$SIMULATOR_ID" ]] || exit 1
+  CAPGO_MAESTRO_IOS_DRIVER_PENDING=1
+fi
 
 run_selected_scenarios
