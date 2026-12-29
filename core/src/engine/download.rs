@@ -1077,7 +1077,7 @@ impl Engine {
         let mut offset: u64 = 0;
         let mut last_percent = 0;
         let mut emitted_one_percent = false;
-        let mut plan_status = 0u16;
+        let mut head_status = 0u16;
         let mut content_range = None;
         let mut body_len: Option<u64> = None;
         let stopped = || NetError {
@@ -1103,7 +1103,7 @@ impl Engine {
                         kind: crate::net::NetErrorKind::Network,
                         message: code.to_string(),
                     })?;
-                    plan_status = plan.response_code as u16;
+                    head_status = head.status;
                     offset = plan.write_offset as u64;
                     content_range = head.header("Content-Range").map(str::to_string);
                     body_len = head.content_length;
@@ -1218,7 +1218,7 @@ impl Engine {
         // Completeness checks (resume safety).
         let length = fs::metadata(temp).map(|metadata| metadata.len()).unwrap_or(0);
         let incomplete = |reason: &str| Err((CoreError::new("incomplete_download", reason.to_string()), true));
-        if plan_status == 206 {
+        if head_status == 206 {
             match crate::http::parse_content_range(content_range.as_deref()) {
                 Some(range) if range.total >= 0 && range.start >= 0 && range.end >= range.start => {
                     let start = range.start as u64;
@@ -1525,5 +1525,37 @@ mod tests {
             .0;
         assert_eq!(err.code, "incomplete_download");
         let _ = server.join();
+
+        // Retry with pre-existing 4-byte partial: plan_zip_resume_write downgrades response_code
+        // to 200 (write_offset = 0), but head_status is still 206 so Content-Range must still reject.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = std::thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\n\
+                 Content-Range: bytes 0-{0}/{0}\r\n\
+                 Content-Length: 4\r\n\
+                 Connection: close\r\n\r\ntest",
+                i64::MAX
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        assert_eq!(fs::metadata(&temp).unwrap().len(), 4);
+        let err2 = engine
+            .transfer_zip_once(
+                &format!("http://127.0.0.1:{port2}/u.zip"),
+                "2.0.0",
+                "id-max-retry",
+                &temp,
+                &cancel,
+                &sink,
+            )
+            .unwrap_err()
+            .0;
+        assert_eq!(err2.code, "incomplete_download");
+        let _ = server2.join();
     }
 }
