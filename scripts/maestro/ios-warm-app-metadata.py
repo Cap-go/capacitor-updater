@@ -66,6 +66,15 @@ def read_metadata(root):
     remaining = sum(warm_file(info) for info in folder.glob("*.migrator/Info.plist")
                     if info.parent.stem not in observed)
     print(f"[bootstrap] read {remaining} additional migration manifests before boot")
+    # LaunchServices registers code as well as manifests. Use only the
+    # remaining warmup budget for stock app executable headers and signatures.
+    # Skip nonstandard executable names instead of parsing arbitrary paths.
+    registration = 0
+    for app in apps.glob("*.app"):
+        for path in (app / app.stem, app / "_CodeSignature/CodeResources"):
+            if path.is_file():
+                registration += warm_file(path)
+    print(f"[bootstrap] read {registration} stock app registration files before boot")
     return count
 
 

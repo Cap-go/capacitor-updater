@@ -984,6 +984,19 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(opened.call_args_list[-1].args[0], apps / paths[1])
             self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 3)
 
+    def test_stock_registration_reads_are_bounded_and_last(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        app = self.root / 'Applications/Maps.app'
+        migrator = self.root / 'System/Library/DataClassMigrators/Other.migrator/Info.plist'
+        expected = [app / 'Info.plist', migrator, app / 'Maps', app / '_CodeSignature/CodeResources']
+        for path in [*expected, app / 'Other', app / 'Assets.car', app / 'PlugIns/Widget.appex/Widget']:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 1)
+            self.assertEqual([call.args[0] for call in opened.call_args_list], expected)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 4)
+
     def test_metadata_warms_migration_manifests_but_only_observed_binaries(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
         folder = self.root / 'System/Library/DataClassMigrators'
