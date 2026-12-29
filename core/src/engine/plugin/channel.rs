@@ -29,28 +29,43 @@ pub(crate) struct ChannelState {
     pub readable: bool,
 }
 
+enum ChannelEffect {
+    Log(crate::host::LogLevel, String),
+    ExcludeFromBackup(String),
+}
+
 impl Engine {
     fn no_backup_file(&self, name: &str) -> Option<PathBuf> {
         let dir = self.plugin_config().no_backup_dir;
         (!dir.as_os_str().is_empty()).then(|| dir.join(name))
     }
 
-    fn write_no_backup_file(&self, path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    fn write_no_backup_file(
+        &self,
+        path: &std::path::Path,
+        data: &[u8],
+        effects: &mut Vec<ChannelEffect>,
+    ) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         crate::engine::fsutil::write_atomically(path, data)?;
-        self.hook(hooks::EXCLUDE_FROM_BACKUP, json!({ "path": path.to_string_lossy() }));
+        effects.push(ChannelEffect::ExcludeFromBackup(path.to_string_lossy().into_owned()));
         Ok(())
     }
 
-    fn flush_logs(&self, logs: Vec<(crate::host::LogLevel, String)>) {
-        for (level, message) in logs {
-            self.host.log(level, &message);
+    fn flush_effects(&self, effects: Vec<ChannelEffect>) {
+        for effect in effects {
+            match effect {
+                ChannelEffect::Log(level, message) => self.host.log(level, &message),
+                ChannelEffect::ExcludeFromBackup(path) => {
+                    self.hook(hooks::EXCLUDE_FROM_BACKUP, json!({ "path": path }));
+                }
+            }
         }
     }
 
-    fn default_channel_state_logged(&self, logs: &mut Vec<(crate::host::LogLevel, String)>) -> ChannelState {
+    fn default_channel_state_logged(&self, effects: &mut Vec<ChannelEffect>) -> ChannelState {
         let Some(path) = self.no_backup_file(keys::DEFAULT_CHANNEL_STATE_FILE) else {
             return ChannelState {
                 exists: false,
@@ -78,7 +93,7 @@ impl Engine {
                     readable: true,
                 },
                 Err(_) => {
-                    logs.push((
+                    effects.push(ChannelEffect::Log(
                         crate::host::LogLevel::Warn,
                         "Cannot decode persisted default channel state".to_string(),
                     ));
@@ -90,7 +105,7 @@ impl Engine {
                 }
             },
             Err(error) => {
-                logs.push((
+                effects.push(ChannelEffect::Log(
                     crate::host::LogLevel::Warn,
                     format!("Cannot read persisted default channel state: {error}"),
                 ));
@@ -103,9 +118,13 @@ impl Engine {
         }
     }
 
-    fn write_default_channel_state(&self, channel: Option<&str>) -> std::io::Result<()> {
+    fn write_default_channel_state(
+        &self,
+        channel: Option<&str>,
+        effects: &mut Vec<ChannelEffect>,
+    ) -> std::io::Result<()> {
         match self.no_backup_file(keys::DEFAULT_CHANNEL_STATE_FILE) {
-            Some(path) => self.write_no_backup_file(&path, channel.unwrap_or_default().as_bytes()),
+            Some(path) => self.write_no_backup_file(&path, channel.unwrap_or_default().as_bytes(), effects),
             None => Ok(()),
         }
     }
@@ -130,7 +149,11 @@ impl Engine {
         }
     }
 
-    pub(crate) fn write_channel_snapshot(&self, snapshot: &ChannelSnapshot) -> std::io::Result<()> {
+    fn write_channel_snapshot_deferred(
+        &self,
+        snapshot: &ChannelSnapshot,
+        effects: &mut Vec<ChannelEffect>,
+    ) -> std::io::Result<()> {
         let Some(path) = self.no_backup_file(keys::DEFAULT_CHANNEL_SNAPSHOT_FILE) else {
             return Ok(());
         };
@@ -143,7 +166,7 @@ impl Engine {
             ChannelSnapshot::Snapshot(None) => vec![1u8],
             _ => vec![0u8],
         };
-        self.write_no_backup_file(&path, &data)
+        self.write_no_backup_file(&path, &data, effects)
     }
 
     fn has_pending_channel_snapshot(&self) -> bool {
@@ -154,8 +177,8 @@ impl Engine {
     }
 
     /// The channel that `setChannel` persisted (state file first, then the key/value store).
-    fn persisted_default_channel_logged(&self, logs: &mut Vec<(crate::host::LogLevel, String)>) -> Option<String> {
-        let state = self.default_channel_state_logged(logs);
+    fn persisted_default_channel_logged(&self, effects: &mut Vec<ChannelEffect>) -> Option<String> {
+        let state = self.default_channel_state_logged(effects);
         if state.exists {
             if state.readable {
                 return state.channel;
@@ -169,24 +192,21 @@ impl Engine {
 
     /// Mirrors the key/value channel into the state file (falls back to the store when it cannot be written).
     /// Caller must hold `self.default_channel_lock`.
-    fn persist_default_channel_state_from_store_unlocked(
-        &self,
-        logs: &mut Vec<(crate::host::LogLevel, String)>,
-    ) -> bool {
+    fn persist_default_channel_state_from_store_unlocked(&self, effects: &mut Vec<ChannelEffect>) -> bool {
         let channel = self.kv_text(keys::DEFAULT_CHANNEL);
-        match self.write_default_channel_state(channel.as_deref()) {
+        match self.write_default_channel_state(channel.as_deref(), effects) {
             Ok(()) => true,
             Err(error) => {
                 if let Some(path) = self.no_backup_file(keys::DEFAULT_CHANNEL_STATE_FILE) {
                     if path.exists() && fs::remove_file(&path).is_err() {
-                        logs.push((
+                        effects.push(ChannelEffect::Log(
                             crate::host::LogLevel::Warn,
                             format!("Cannot persist or invalidate default channel state: {error}"),
                         ));
                         return false;
                     }
                 }
-                logs.push((
+                effects.push(ChannelEffect::Log(
                     crate::host::LogLevel::Warn,
                     format!("Cannot persist default channel state; falling back to stored preferences: {error}"),
                 ));
@@ -195,12 +215,12 @@ impl Engine {
         }
     }
 
-    fn clear_persisted_default_channel(&self, logs: &mut Vec<(crate::host::LogLevel, String)>) -> bool {
+    fn clear_persisted_default_channel(&self, effects: &mut Vec<ChannelEffect>) -> bool {
         if let Err(error) = self
-            .write_default_channel_state(None)
-            .and_then(|_| self.write_channel_snapshot(&ChannelSnapshot::Invalidated))
+            .write_default_channel_state(None, effects)
+            .and_then(|_| self.write_channel_snapshot_deferred(&ChannelSnapshot::Invalidated, effects))
         {
-            logs.push((
+            effects.push(ChannelEffect::Log(
                 crate::host::LogLevel::Warn,
                 format!("Cannot persist cleared default channel state: {error}"),
             ));
@@ -216,16 +236,16 @@ impl Engine {
         self.no_backup_file(keys::INSTALL_MARKER_FILE)
     }
 
-    fn prepare_install_marker(&self, logs: &mut Vec<(crate::host::LogLevel, String)>) {
+    fn prepare_install_marker(&self, effects: &mut Vec<ChannelEffect>) {
         let Some(marker) = self.install_marker() else {
             return;
         };
         let created = self.kv_flag(keys::INSTALL_MARKER_CREATED).unwrap_or(false);
         let result = if marker.exists() {
-            self.hook(hooks::EXCLUDE_FROM_BACKUP, json!({ "path": marker.to_string_lossy() }));
+            effects.push(ChannelEffect::ExcludeFromBackup(marker.to_string_lossy().into_owned()));
             Ok(())
         } else {
-            self.write_no_backup_file(&marker, b"")
+            self.write_no_backup_file(&marker, b"", effects)
         };
         match result {
             Ok(()) if !created => self.kv_write_flag(keys::INSTALL_MARKER_CREATED, true),
@@ -233,7 +253,7 @@ impl Engine {
             Err(error) => {
                 let _ = fs::remove_file(&marker);
                 self.kv_write_flag(keys::INSTALL_MARKER_CREATED, false);
-                logs.push((
+                effects.push(ChannelEffect::Log(
                     crate::host::LogLevel::Warn,
                     format!("Cannot prepare default channel install marker: {error}"),
                 ));
@@ -243,7 +263,7 @@ impl Engine {
 
     /// Reinstall handling and default channel resolution at load.
     pub(crate) fn prepare_default_channel(&self, native_build_changed: bool) {
-        let mut logs = Vec::new();
+        let mut effects = Vec::new();
         {
             let _guard = self
                 .default_channel_lock
@@ -261,13 +281,13 @@ impl Engine {
                 native_build_changed,
                 restored_reinstall,
             ) {
-                if self.clear_persisted_default_channel(&mut logs) {
-                    logs.push((
+                if self.clear_persisted_default_channel(&mut effects) {
+                    effects.push(ChannelEffect::Log(
                         crate::host::LogLevel::Info,
                         "Cleared persisted defaultChannel because reinstall persistence is disabled".to_string(),
                     ));
                 } else {
-                    logs.push((
+                    effects.push(ChannelEffect::Log(
                         crate::host::LogLevel::Warn,
                         "Cannot durably clear persisted defaultChannel".to_string(),
                     ));
@@ -275,7 +295,7 @@ impl Engine {
                     marker_can_be_prepared = false;
                     if let Some(marker) = self.install_marker().filter(|marker| marker.exists()) {
                         if let Err(error) = fs::remove_file(marker) {
-                            logs.push((
+                            effects.push(ChannelEffect::Log(
                                 crate::host::LogLevel::Warn,
                                 format!("Cannot invalidate default channel install marker for cleanup retry: {error}"),
                             ));
@@ -284,17 +304,17 @@ impl Engine {
                 }
             }
             if disabled && marker_can_be_prepared {
-                self.prepare_install_marker(&mut logs);
+                self.prepare_install_marker(&mut effects);
             }
             let retry = self.plugin_state().default_channel_cleanup_must_retry;
             let in_preview = config.allow_preview && self.kv_flag(keys::PREVIEW_SESSION).unwrap_or(false);
             if !in_preview && !retry && self.has_pending_channel_snapshot() {
-                self.restore_preview_previous_default_channel_unlocked(&mut logs);
+                self.restore_preview_previous_default_channel_unlocked(&mut effects);
             }
 
-            let state = self.default_channel_state_logged(&mut logs);
+            let state = self.default_channel_state_logged(&mut effects);
             let channel = if retry {
-                logs.push((
+                effects.push(ChannelEffect::Log(
                     crate::host::LogLevel::Info,
                     "Using configured defaultChannel until persisted cleanup can retry".to_string(),
                 ));
@@ -310,7 +330,7 @@ impl Engine {
                     .filter(|channel| !channel.is_empty())
                     .unwrap_or_else(|| config.default_channel.clone())
             } else if disabled && state.exists {
-                logs.push((
+                effects.push(ChannelEffect::Log(
                     crate::host::LogLevel::Warn,
                     "Ignoring unreadable persisted defaultChannel while reinstall persistence is disabled".to_string(),
                 ));
@@ -321,7 +341,7 @@ impl Engine {
                     .filter(|channel| !channel.is_empty())
                 {
                     Some(channel) => {
-                        logs.push((
+                        effects.push(ChannelEffect::Log(
                             crate::host::LogLevel::Info,
                             "Loaded persisted defaultChannel from setChannel()".to_string(),
                         ));
@@ -331,28 +351,28 @@ impl Engine {
                 }
             };
             if !retry && (!state.exists || (!disabled && !state.readable)) {
-                self.persist_default_channel_state_from_store_unlocked(&mut logs);
+                self.persist_default_channel_state_from_store_unlocked(&mut effects);
             }
             self.config_mut().default_channel = channel;
         }
-        self.flush_logs(logs);
+        self.flush_effects(effects);
     }
 
     /// Restores the channel saved when the preview session started.
     pub(crate) fn restore_preview_previous_default_channel(&self) {
-        let mut logs = Vec::new();
+        let mut effects = Vec::new();
         {
             let _guard = self
                 .default_channel_lock
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            self.restore_preview_previous_default_channel_unlocked(&mut logs);
+            self.restore_preview_previous_default_channel_unlocked(&mut effects);
         }
-        self.flush_logs(logs);
+        self.flush_effects(effects);
     }
 
     /// Caller must hold `self.default_channel_lock`.
-    fn restore_preview_previous_default_channel_unlocked(&self, logs: &mut Vec<(crate::host::LogLevel, String)>) {
+    fn restore_preview_previous_default_channel_unlocked(&self, effects: &mut Vec<ChannelEffect>) {
         if self.plugin_state().default_channel_cleanup_must_retry {
             return;
         }
@@ -362,7 +382,7 @@ impl Engine {
             ChannelSnapshot::Snapshot(channel) => Some(channel),
             ChannelSnapshot::Invalidated => None,
             ChannelSnapshot::Unreadable => {
-                logs.push((
+                effects.push(ChannelEffect::Log(
                     crate::host::LogLevel::Warn,
                     "Default channel preview restore will retry on next launch".to_string(),
                 ));
@@ -396,8 +416,8 @@ impl Engine {
             .clone()
             .filter(|channel| !channel.is_empty())
             .unwrap_or(config_channel);
-        if !self.persist_default_channel_state_from_store_unlocked(logs) {
-            logs.push((
+        if !self.persist_default_channel_state_from_store_unlocked(effects) {
+            effects.push(ChannelEffect::Log(
                 crate::host::LogLevel::Warn,
                 "Default channel preview restore will retry on next launch".to_string(),
             ));
@@ -405,10 +425,12 @@ impl Engine {
         }
         // Until the snapshot is invalidated the restore is not final: the next launch would
         // apply it again over a later setChannel. Retry then, like the previous iOS plugin.
-        if self.write_channel_snapshot(&ChannelSnapshot::Invalidated).is_err()
+        if self
+            .write_channel_snapshot_deferred(&ChannelSnapshot::Invalidated, effects)
+            .is_err()
             && !matches!(self.channel_snapshot(), ChannelSnapshot::Invalidated)
         {
-            logs.push((
+            effects.push(ChannelEffect::Log(
                 crate::host::LogLevel::Warn,
                 "Default channel preview restore will retry on next launch".to_string(),
             ));
@@ -416,7 +438,7 @@ impl Engine {
         }
         self.kv_write(keys::PREVIEW_PREVIOUS_DEFAULT_CHANNEL, None);
         self.kv_write(keys::PREVIEW_PREVIOUS_DEFAULT_CHANNEL_WAS_SET, None);
-        logs.push((
+        effects.push(ChannelEffect::Log(
             crate::host::LogLevel::Info,
             "Restored defaultChannel after preview".to_string(),
         ));
@@ -424,15 +446,17 @@ impl Engine {
 
     /// Saves the channel to restore when the preview ends.
     pub(crate) fn snapshot_default_channel_for_preview(&self) -> bool {
-        let mut logs = Vec::new();
+        let mut effects = Vec::new();
         let saved = {
             let _guard = self
                 .default_channel_lock
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let channel = self.persisted_default_channel_logged(&mut logs);
-            if let Err(error) = self.write_channel_snapshot(&ChannelSnapshot::Snapshot(channel.clone())) {
-                logs.push((
+            let channel = self.persisted_default_channel_logged(&mut effects);
+            if let Err(error) =
+                self.write_channel_snapshot_deferred(&ChannelSnapshot::Snapshot(channel.clone()), &mut effects)
+            {
+                effects.push(ChannelEffect::Log(
                     crate::host::LogLevel::Error,
                     format!("Could not durably save the default channel preview snapshot: {error}"),
                 ));
@@ -451,7 +475,7 @@ impl Engine {
                 true
             }
         };
-        self.flush_logs(logs);
+        self.flush_effects(effects);
         saved
     }
 
@@ -500,10 +524,10 @@ impl Engine {
         };
         let config = self.plugin_config();
         let state_ok = std::cell::Cell::new(true);
-        let commit_logs = std::cell::RefCell::new(Vec::new());
+        let commit_effects = std::cell::RefCell::new(Vec::new());
         let commit = |should_persist: bool| {
             if should_persist {
-                state_ok.set(self.persist_default_channel_state_from_store_unlocked(&mut commit_logs.borrow_mut()));
+                state_ok.set(self.persist_default_channel_state_from_store_unlocked(&mut commit_effects.borrow_mut()));
             }
         };
         let result = self.set_channel_with_commit(
@@ -513,7 +537,7 @@ impl Engine {
             &config.default_channel,
             Some(&commit),
         );
-        self.flush_logs(commit_logs.into_inner());
+        self.flush_effects(commit_effects.into_inner());
         if result.contains_key("error") {
             let rejection = self.channel_error(&result, "SETCHANNEL_FAILED");
             let error = result.get("error").and_then(Value::as_str).unwrap_or_default();
@@ -549,10 +573,10 @@ impl Engine {
     pub(crate) fn method_unset_channel(&self, args: &Value) -> MethodResult {
         let config = self.plugin_config();
         let state_ok = std::cell::Cell::new(true);
-        let commit_logs = std::cell::RefCell::new(Vec::new());
+        let commit_effects = std::cell::RefCell::new(Vec::new());
         let commit = |should_persist: bool| {
             if should_persist {
-                state_ok.set(self.persist_default_channel_state_from_store_unlocked(&mut commit_logs.borrow_mut()));
+                state_ok.set(self.persist_default_channel_state_from_store_unlocked(&mut commit_effects.borrow_mut()));
             }
         };
         let result = self.unset_channel_with_commit(
@@ -561,7 +585,7 @@ impl Engine {
             config.allow_set_default_channel,
             Some(&commit),
         );
-        self.flush_logs(commit_logs.into_inner());
+        self.flush_effects(commit_effects.into_inner());
         if result.contains_key("error") {
             return Err(self.channel_error(&result, "UNSETCHANNEL_FAILED"));
         }
@@ -573,10 +597,10 @@ impl Engine {
     pub(crate) fn method_get_channel(&self) -> MethodResult {
         let config_default = self.plugin_config().default_channel;
         let state_ok = std::cell::Cell::new(true);
-        let commit_logs = std::cell::RefCell::new(Vec::new());
+        let commit_effects = std::cell::RefCell::new(Vec::new());
         let commit = |should_persist: bool| {
             if should_persist {
-                state_ok.set(self.persist_default_channel_state_from_store_unlocked(&mut commit_logs.borrow_mut()));
+                state_ok.set(self.persist_default_channel_state_from_store_unlocked(&mut commit_effects.borrow_mut()));
             }
         };
         let result = self.get_channel_with_config_default_with_commit(
@@ -584,7 +608,7 @@ impl Engine {
             &config_default,
             Some(&commit),
         );
-        self.flush_logs(commit_logs.into_inner());
+        self.flush_effects(commit_effects.into_inner());
         if result.contains_key("error") {
             return Err(self.channel_error(&result, "GETCHANNEL_FAILED"));
         }
@@ -1124,6 +1148,131 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(3))
             .expect("prepare_default_channel deadlocked on reentrant unsetChannel from log");
+        assert!(host.done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(host.result_ok.load(std::sync::atomic::Ordering::SeqCst));
+        *host.engine.lock().unwrap() = None;
+    }
+
+    struct ReentrantExcludeHookHost {
+        inner: MemoryHost,
+        engine: Mutex<Option<std::sync::Weak<Engine>>>,
+        triggered: std::sync::atomic::AtomicBool,
+        done: std::sync::atomic::AtomicBool,
+        result_ok: std::sync::atomic::AtomicBool,
+    }
+
+    impl ReentrantExcludeHookHost {
+        fn new() -> Self {
+            Self {
+                inner: MemoryHost::default(),
+                engine: Mutex::new(None),
+                triggered: std::sync::atomic::AtomicBool::new(false),
+                done: std::sync::atomic::AtomicBool::new(false),
+                result_ok: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Host for ReentrantExcludeHookHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_contains(&self, key: &str) -> bool {
+            self.inner.kv_contains(key)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == hooks::EXCLUDE_FROM_BACKUP && !self.triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let weak = self.engine.lock().unwrap().clone();
+                if let Some(eng) = weak.and_then(|w| w.upgrade()) {
+                    let res = eng.method_unset_channel(&json!({ "triggerAutoUpdate": false }));
+                    self.result_ok.store(res.is_ok(), std::sync::atomic::Ordering::SeqCst);
+                }
+                self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+                return None;
+            }
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
+
+    #[test]
+    fn reentrant_unset_channel_from_exclude_from_backup_hook_does_not_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_backup = dir.path().join("no_backup");
+        fs::create_dir_all(&no_backup).unwrap();
+        let host = Arc::new(ReentrantExcludeHookHost::new());
+        host.kv_set(keys::DEFAULT_CHANNEL, Some("beta"));
+        let engine = Engine::new(
+            host.clone(),
+            &json!({
+                "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                "storageRoot": dir.path().to_string_lossy(),
+                "cacheDir": dir.path().join("cache").to_string_lossy(),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap();
+        *host.engine.lock().unwrap() = Some(Arc::downgrade(&engine));
+        {
+            let mut state = engine.plugin_state();
+            state.config.allow_set_default_channel = true;
+            state.config.default_channel = "prod".to_string();
+            state.config.no_backup_dir = no_backup;
+            state.config.persist_default_channel_on_reinstall = false;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let eng = engine.clone();
+        std::thread::spawn(move || {
+            eng.prepare_default_channel(false);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("prepare_default_channel deadlocked on reentrant unsetChannel from excludeFromBackup hook");
         assert!(host.done.load(std::sync::atomic::Ordering::SeqCst));
         assert!(host.result_ok.load(std::sync::atomic::Ordering::SeqCst));
         *host.engine.lock().unwrap() = None;
