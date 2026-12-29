@@ -32,8 +32,8 @@ WALLPAPER_EXTENSIONS = frozenset((
 ))
 # Nice alone left wallpaper work competing with system app startup.
 BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
-    # iOS 18.5 can still start searchd despite the boot exclusion.
-    "searchd", "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
+    # iOS 18.5 can still start searchd and parsecd despite boot exclusions.
+    "searchd", "parsecd", "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
     # CloudKit sync and associated domain registration compete with
     # guest preference reads during first boot.
     # Leave shared network, trust and push services at normal priority.

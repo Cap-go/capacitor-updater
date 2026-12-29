@@ -1473,7 +1473,8 @@ select_for_bootstrap
                     '53 3 19 assetsd\n54 1 19 assetsd\n55 3 19 triald\n56 1 19 triald\n'
                     '57 3 19 AegirPoster\n58 1 19 AegirPoster\n59 3 19 nanotimekitcompa\n60 1 19 nanotimekitcompa\n'
                     '61 3 19 WatchEnrollmentS\n62 1 19 WatchEnrollmentS\n63 3 19 WatchEnrollment\n'
-                    '64 3 19 searchd\n65 1 19 searchd\n66 3 19 searchd_helper\n67 3 19 PeopleWidget_iOS2')
+                    '64 3 19 searchd\n65 1 19 searchd\n66 3 19 searchd_helper\n67 3 19 PeopleWidget_iOS2\n'
+                    '68 3 19 parsecd\n69 1 19 parsecd\n70 3 19 parsecd_helper')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1489,8 +1490,8 @@ select_for_bootstrap
             adjust()
             ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,nice=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 13, 14, 20, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)]
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 13, 14, 20, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64, 68)])
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64, 68)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
