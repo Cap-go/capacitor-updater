@@ -1,7 +1,6 @@
 """Read stock app metadata after CoreSimulator has mounted the runtime."""
 
 from concurrent.futures import ThreadPoolExecutor
-from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -45,9 +44,13 @@ def read_metadata(root):
     # first so an expensive PlugIns scan cannot displace their reads.
     apps = root / "Applications"
     bundles = []
-    for info in chain(apps.glob("*.app/Info.plist"), apps.glob("*.app/PlugIns/*.appex/Info.plist")):
-        count += warm_file(info)
-        bundles.append(info.parent)
+    # Overlap independent reads on cold mounts, keeping the same two-reader
+    # cap as registration. Drain each phase before scanning the next one.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for pattern in ("*.app/Info.plist", "*.app/PlugIns/*.appex/Info.plist"):
+            manifests = list(apps.glob(pattern))
+            count += sum(pool.map(warm_file, manifests))
+            bundles.extend(info.parent for info in manifests)
 
     # These plugins dominated first boot. Some runtimes omit standalone
     # binaries. Keep app metadata ahead of these optional reads.

@@ -999,6 +999,27 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual([call.args[0] for call in opened.call_args_list], expected)
             self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * len(expected))
 
+    def test_app_manifests_overlap_and_finish_before_extension_scan(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        apps = self.root / 'Applications'
+        paths = ['Maps.app', 'Calendar.app', 'Maps.app/PlugIns/Widget.appex']
+        for name in paths:
+            (apps / name).mkdir(parents=True)
+            (apps / name / 'Info.plist').touch()
+        barrier = threading.Barrier(2, timeout=2)
+        completed = []
+
+        def warm(path):
+            if path.parent.suffix == '.app':
+                barrier.wait()
+                completed.append(path.parent.name)
+            else:
+                self.assertCountEqual(completed, paths[:2])
+            return True
+
+        with mock.patch.dict(read.__globals__, warm_file=warm):
+            self.assertEqual(read(self.root), 3)
+
     def test_registration_overlaps_independent_bundles_after_manifest_reads(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))
         read = module['read_metadata']
