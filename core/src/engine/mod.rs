@@ -58,6 +58,9 @@ pub struct Engine {
     /// Leaf lock serializing `server_path` writes and `active_bundle_generation` bumps.
     /// Strictly below `storage_coord.lock`, `next_bundle_lock`, `install_state`, and `plugin_state`.
     pub(crate) active_bundle_lock: Mutex<()>,
+    /// Serializes default-channel config, KV, snapshot, and state-file commits across detached channel calls.
+    /// Never held across HTTP requests, hooks that reenter the engine, or `trigger_after_channel_change`.
+    pub(crate) default_channel_lock: Mutex<()>,
     /// Monotonically incremented whenever the active bundle path (`server_path`) changes.
     pub(crate) active_bundle_generation: std::sync::atomic::AtomicU64,
     /// Cached per-storage-root coordinator so it stays alive while this engine lives.
@@ -211,6 +214,7 @@ impl Engine {
                 stats: stats::StatsState::default(),
                 reset_epoch: std::sync::atomic::AtomicU64::new(0),
                 active_bundle_lock: Mutex::new(()),
+                default_channel_lock: Mutex::new(()),
                 active_bundle_generation: std::sync::atomic::AtomicU64::new(0),
                 storage_coord_cache: Mutex::new(None),
                 plugin: plugin::Plugin::default(),

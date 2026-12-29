@@ -157,7 +157,8 @@ impl Engine {
     }
 
     /// Mirrors the key/value channel into the state file (falls back to the store when it cannot be written).
-    pub(crate) fn persist_default_channel_state_from_store(&self) -> bool {
+    /// Caller must hold `self.default_channel_lock`.
+    fn persist_default_channel_state_from_store_unlocked(&self) -> bool {
         let channel = self.kv_text(keys::DEFAULT_CHANNEL);
         match self.write_default_channel_state(channel.as_deref()) {
             Ok(()) => true,
@@ -221,6 +222,10 @@ impl Engine {
 
     /// Reinstall handling and default channel resolution at load.
     pub(crate) fn prepare_default_channel(&self, native_build_changed: bool) {
+        let _guard = self
+            .default_channel_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let config = self.plugin_config();
         let disabled = !config.persist_default_channel_on_reinstall;
         let restored_reinstall = disabled
@@ -255,7 +260,7 @@ impl Engine {
         let retry = self.plugin_state().default_channel_cleanup_must_retry;
         let in_preview = config.allow_preview && self.kv_flag(keys::PREVIEW_SESSION).unwrap_or(false);
         if !in_preview && !retry && self.has_pending_channel_snapshot() {
-            self.restore_preview_previous_default_channel();
+            self.restore_preview_previous_default_channel_unlocked();
         }
 
         let state = self.default_channel_state();
@@ -290,13 +295,22 @@ impl Engine {
             }
         };
         if !retry && (!state.exists || (!disabled && !state.readable)) {
-            self.persist_default_channel_state_from_store();
+            self.persist_default_channel_state_from_store_unlocked();
         }
         self.config_mut().default_channel = channel;
     }
 
     /// Restores the channel saved when the preview session started.
     pub(crate) fn restore_preview_previous_default_channel(&self) {
+        let _guard = self
+            .default_channel_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.restore_preview_previous_default_channel_unlocked();
+    }
+
+    /// Caller must hold `self.default_channel_lock`.
+    fn restore_preview_previous_default_channel_unlocked(&self) {
         if self.plugin_state().default_channel_cleanup_must_retry {
             return;
         }
@@ -338,7 +352,7 @@ impl Engine {
             .clone()
             .filter(|channel| !channel.is_empty())
             .unwrap_or(config_channel);
-        if !self.persist_default_channel_state_from_store() {
+        if !self.persist_default_channel_state_from_store_unlocked() {
             self.host
                 .warn("Default channel preview restore will retry on next launch");
             return;
@@ -359,6 +373,10 @@ impl Engine {
 
     /// Saves the channel to restore when the preview ends.
     pub(crate) fn snapshot_default_channel_for_preview(&self) -> bool {
+        let _guard = self
+            .default_channel_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let channel = self.persisted_default_channel();
         if let Err(error) = self.write_channel_snapshot(&ChannelSnapshot::Snapshot(channel.clone())) {
             self.host.error(format!(
@@ -396,10 +414,10 @@ impl Engine {
         Rejection::coded(message, code, &error)
     }
 
-    /// The server call succeeded: a failed state-file write only affects the reinstall
-    /// restore (stored preferences still hold the channel), so it is logged, not rejected.
-    fn persist_channel_state_after(&self, method: &str) {
-        if !self.persist_default_channel_state_from_store() {
+    /// Called after releasing `default_channel_lock`: a failed state-file write only affects
+    /// reinstall restore (stored preferences still hold the channel), so it is logged, not rejected.
+    fn log_channel_state_persist_result(&self, method: &str, ok: bool) {
+        if !ok {
             self.host.error(format!(
                 "{method}: the default channel state file could not be updated; a reinstall may restore an older channel"
             ));
@@ -423,11 +441,18 @@ impl Engine {
             ));
         };
         let config = self.plugin_config();
-        let result = self.set_channel(
+        let state_ok = std::cell::Cell::new(true);
+        let commit = |should_persist: bool| {
+            if should_persist {
+                state_ok.set(self.persist_default_channel_state_from_store_unlocked());
+            }
+        };
+        let result = self.set_channel_with_commit(
             channel,
             Some(keys::DEFAULT_CHANNEL),
             config.allow_set_default_channel,
             &config.default_channel,
+            Some(&commit),
         );
         if result.contains_key("error") {
             let rejection = self.channel_error(&result, "SETCHANNEL_FAILED");
@@ -440,7 +465,7 @@ impl Engine {
             }
             return Err(rejection);
         }
-        self.persist_channel_state_after("setChannel");
+        self.log_channel_state_persist_result("setChannel", state_ok.get());
         self.trigger_after_channel_change(args.get("triggerAutoUpdate").and_then(Value::as_bool).unwrap_or(false));
         // Every server field, plus the status / message the previous iOS plugin always set.
         let mut result = result;
@@ -463,31 +488,43 @@ impl Engine {
 
     pub(crate) fn method_unset_channel(&self, args: &Value) -> MethodResult {
         let config = self.plugin_config();
-        let result = self.unset_channel(
+        let state_ok = std::cell::Cell::new(true);
+        let commit = |should_persist: bool| {
+            if should_persist {
+                state_ok.set(self.persist_default_channel_state_from_store_unlocked());
+            }
+        };
+        let result = self.unset_channel_with_commit(
             Some(keys::DEFAULT_CHANNEL),
             &config.default_channel,
             config.allow_set_default_channel,
+            Some(&commit),
         );
         if result.contains_key("error") {
             return Err(self.channel_error(&result, "UNSETCHANNEL_FAILED"));
         }
-        self.persist_channel_state_after("unsetChannel");
+        self.log_channel_state_persist_result("unsetChannel", state_ok.get());
         self.trigger_after_channel_change(args.get("triggerAutoUpdate").and_then(Value::as_bool).unwrap_or(false));
         Ok(Value::Object(result))
     }
 
     pub(crate) fn method_get_channel(&self) -> MethodResult {
-        let before = self.kv_text(keys::DEFAULT_CHANNEL);
         let config_default = self.plugin_config().default_channel;
-        let result = self.get_channel_with_config_default(Some(keys::DEFAULT_CHANNEL), &config_default);
+        let state_ok = std::cell::Cell::new(true);
+        let commit = |should_persist: bool| {
+            if should_persist {
+                state_ok.set(self.persist_default_channel_state_from_store_unlocked());
+            }
+        };
+        let result = self.get_channel_with_config_default_with_commit(
+            Some(keys::DEFAULT_CHANNEL),
+            &config_default,
+            Some(&commit),
+        );
         if result.contains_key("error") {
             return Err(self.channel_error(&result, "GETCHANNEL_FAILED"));
         }
-        let after = self.kv_text(keys::DEFAULT_CHANNEL);
-        let status = result.get("status").and_then(Value::as_str);
-        if status != Some("default") || before != after {
-            self.persist_channel_state_after("getChannel");
-        }
+        self.log_channel_state_persist_result("getChannel", state_ok.get());
         // Every server field; allowSet defaults to true when the server omits it.
         let mut result = result;
         if !result.get("allowSet").is_some_and(Value::is_boolean) {
@@ -669,5 +706,102 @@ impl Engine {
             "bundleId": bundle_id,
             "version": version,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::host::MemoryHost;
+
+    #[test]
+    fn concurrent_set_channel_keeps_config_kv_and_state_file_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_backup = dir.path().join("no_backup");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..40 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut req = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&req[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some(val) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                        content_len = val.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        let host = Arc::new(MemoryHost::default());
+        let engine = Engine::new(
+            host,
+            &json!({
+                "bundleRoot": dir.path().join("versions").to_string_lossy(),
+                "storageRoot": dir.path().to_string_lossy(),
+                "cacheDir": dir.path().join("cache").to_string_lossy(),
+                "channelUrl": format!("http://127.0.0.1:{port}/channel"),
+                "httpsOnly": false,
+            }),
+        )
+        .unwrap();
+        {
+            let mut state = engine.plugin_state();
+            state.config.allow_set_default_channel = true;
+            state.config.no_backup_dir = no_backup.clone();
+        }
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let eng = engine.clone();
+                std::thread::spawn(move || {
+                    for i in 0..5 {
+                        let ch = format!("ch-{t}-{i}");
+                        let res = eng.method_set_channel(&json!({ "channel": ch }));
+                        assert!(res.is_ok(), "setChannel({ch}) failed: {res:?}");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let _ = server.join();
+        let kv = engine.kv_text(keys::DEFAULT_CHANNEL).unwrap();
+        let cfg = engine.config().default_channel.clone();
+        let file = fs::read_to_string(no_backup.join(keys::DEFAULT_CHANNEL_STATE_FILE)).unwrap();
+        assert_eq!(kv, cfg, "kv and config diverged");
+        assert_eq!(file, cfg, "state file and config diverged");
     }
 }
