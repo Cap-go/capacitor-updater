@@ -1482,16 +1482,10 @@ extension CapacitorUpdaterPlugin {
             self.previewTransitionLoaderTimeoutWorkItem?.cancel()
             self.schedulePreviewTransitionLoaderTimeout()
 
-            let indicatorColor: UIColor?
-            if #available(iOS 13.0, *) {
-                indicatorColor = UIColor.white
-            } else {
-                indicatorColor = nil
-            }
             let overlay = self.createLoaderOverlay(
                 backgroundColor: UIColor.black.withAlphaComponent(0.18),
                 isUserInteractionEnabled: true,
-                indicatorColor: indicatorColor
+                indicatorColor: UIColor.white
             )
             self.attachLoaderOverlay(overlay, to: rootView)
             self.previewTransitionLoaderContainer = overlay.container

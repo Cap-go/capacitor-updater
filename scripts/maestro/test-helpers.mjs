@@ -75,6 +75,31 @@ try {
   ).json();
   assert.deepEqual(recoveryUpdate, update, 'Recovery must offer the same release and original checksum');
   assert.deepEqual(Buffer.from(await (await request('/bundles/edge-deferred-v1.zip')).arrayBuffer()), bytes);
+  // Checking for updates and acknowledging the builtin page are both too early.
+  const reportLaunch = (version, started = 300) =>
+    request('/api/stats?scenario=edge-deferred', {
+      method: 'POST',
+      body: JSON.stringify([{ action: 'app_launch_ready', version_name: version, metadata: { launch_started_at: String(started) } }]),
+    });
+  await reportLaunch('1.0');
+  await request('/api/updates/edge-deferred', { method: 'POST', body: JSON.stringify({ version_name: 'edge-deferred-v1' }) });
+  await reportLaunch('edge-deferred-v1', 100);
+  const appliedPath = '/api/control/state?scenario=edge-deferred&waitForAppliedBundle=1&readyAfterMs=200';
+  const expired = await request('/api/control/state?scenario=edge-deferred&deadlineMs=1&waitForAppliedBundle=1&readyAfterMs=200');
+  assert.equal((await expired.json()).debug.readyLaunchMs, 100, 'An expired poll returns immediately with stale state');
+  const appliedState = request(appliedPath).then((r) => r.json());
+  const appliedSignal = AbortSignal.timeout(2000);
+  while (!logs.includes(appliedPath)) {
+    await once(server.stdout, 'data', { signal: appliedSignal });
+  }
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await reportLaunch('edge-deferred-v1');
+  assert.equal((await appliedState).debug.readyLaunchMs, 300, 'An earlier launch of the same version cannot release the wait');
+  await reportLaunch('edge-deferred-v1', 100);
+  await reportLaunch('1.0');
+  const lateBuiltin = await (await request('/api/control/state?scenario=edge-deferred')).json();
+  assert.equal(lateBuiltin.debug.readyLaunchMs, 300, 'A late event cannot move readiness backwards');
+  assert.equal(lateBuiltin.debug.lastReadyVersion, 'edge-deferred-v1', 'A delayed builtin event must not erase readiness');
   const manifestUpdate = await (
     await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) })
   ).json();
@@ -205,6 +230,18 @@ try {
   const unsettled = await debugState('manual-manifest', '&settleReleaseOffersMs=400');
   assert.deepEqual([unsettled.releaseOffers, unsettled.unansweredUpdateChecks], [2, 1]);
   assert.ok(Date.now() - unsettledStarted >= 350, 'The settle wait holds the read while an offer is unexplained');
+  const baseline = (await (await request('/api/control/state?scenario=manual-manifest')).json()).serverTimeMs;
+  const launch = (started) =>
+    request('/api/stats?scenario=manual-manifest', {
+      method: 'POST',
+      body: JSON.stringify([{ action: 'app_launch_start', metadata: { launch_started_at: String(started) } }]),
+    });
+  const relaunch = debugState('manual-manifest', `&afterLaunchMs=${baseline}`);
+  await request('/api/updates/manual-manifest', { method: 'POST', body: JSON.stringify({ version_name: '1.0' }) });
+  await launch(baseline - 1);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await launch(baseline + 1);
+  assert.equal((await relaunch).latestLaunchMs, baseline + 1, 'Only the new process releases the cold-launch wait');
   const conditions = new Map([
     ['downloads.aborted >= 1', { bundleDownloads: { aborted: 1 } }],
     ['downloads.ranged >= 1', { bundleDownloads: { ranged: 1 } }],

@@ -112,7 +112,13 @@ final class HttpEngineTransport implements Http3.Transport {
     @NonNull
     @Override
     public Response execute(@NonNull Request request, int connectTimeoutMs, int readTimeoutMs, @Nullable Call call) throws IOException {
-        EngineCall engineCall = new EngineCall(request.url().toString(), call, liveness, Http3.STALL_MS);
+        EngineCall engineCall = new EngineCall(
+            request.url().toString(),
+            call,
+            liveness,
+            Http3.STALL_MS,
+            request.tag(DownloadService.ManifestTransport.class)
+        );
         UrlRequest.Builder builder = engine.newUrlRequestBuilder(request.url().toString(), callbackExecutor, engineCall);
         builder.setHttpMethod("GET");
         Headers headers = request.headers();
@@ -325,12 +331,24 @@ final class HttpEngineTransport implements Http3.Transport {
 
         private final Liveness liveness;
         private final long stallNanos;
+        private final DownloadService.ManifestTransport policy;
 
         EngineCall(String url, @Nullable Call call) {
             this(url, call, new Liveness(), Http3.STALL_MS);
         }
 
         EngineCall(String url, @Nullable Call call, @NonNull Liveness liveness, long stallMs) {
+            this(url, call, liveness, stallMs, null);
+        }
+
+        EngineCall(
+            String url,
+            @Nullable Call call,
+            @NonNull Liveness liveness,
+            long stallMs,
+            @Nullable DownloadService.ManifestTransport policy
+        ) {
+            this.policy = policy;
             this.url = url;
             this.currentUrl = url;
             this.currentConnection = Http3.connectionKey(url);
@@ -350,7 +368,10 @@ final class HttpEngineTransport implements Http3.Transport {
             synchronized (liveness) {
                 liveness.mark(currentConnection);
             }
-            IOException error = Http3.redirectError(currentUrl, newLocationUrl);
+            IOException error =
+                policy == null
+                    ? Http3.redirectError(currentUrl, newLocationUrl)
+                    : Http3.redirectError(currentUrl, newLocationUrl, policy.httpsOnly, policy.allowDowngrade);
             if (error != null) {
                 redirectError = error;
                 urlRequest.cancel();

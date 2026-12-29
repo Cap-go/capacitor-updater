@@ -20,10 +20,14 @@ Pod::Spec.new do |s|
   # `cap sync` rewrites this block via scripts/configure-dependencies.mjs.
   # By default, optional internal/dev-only features are excluded from compilation.
   # capgo-updater-features:begin
-  # capgo-updater-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false
+  # capgo-updater-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=false, encryption=false
   s.exclude_files = [
+    'ios/Sources/CapacitorUpdaterPlugin/AES.swift',
+    'ios/Sources/CapacitorUpdaterPlugin/CapgoRawRsa.swift',
+    'ios/Sources/CapacitorUpdaterPlugin/RSA.swift',
     'ios/Sources/CapacitorUpdaterPlugin/PreviewSession.swift',
     'ios/Sources/CapacitorUpdaterPlugin/ShakeMenu.swift',
+    'ios/Sources/CapacitorUpdaterPlugin/WKWebView+CapgoObjcBridge.swift',
   ]
   s.pod_target_xcconfig = { 'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited)' }
   # capgo-updater-features:end

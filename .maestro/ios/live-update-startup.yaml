@@ -62,9 +62,23 @@ appId: app.capgo.updater
 - runScript:
     file: extract-web-session.js
 - stopApp
-- launchApp
+- runScript:
+    file: cold-launch-check.js
+    env:
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
+      PHASE: before
+- launchApp:
+    stopApp: false
+# Use up to 7s of the original 30s for the new process to contact the server.
+- runScript:
+    file: cold-launch-check.js
+    env:
+      HOST_SERVER_URL: '${HOST_SERVER_URL}'
+      SCENARIO_ID: '${SCENARIO_ID}'
+      PHASE: after
 - extendedWaitUntil:
     visible: '${APPLIED_PATTERN}'
-    timeout: 30000
+    timeout: 23000
 - assertVisible: '.*Web session: [a-f0-9]{32} .*'
 - assertNotVisible: '.*Web session: ${output.webSession} .*'

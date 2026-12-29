@@ -1,4 +1,5 @@
 import XCTest
+import WebKit
 @testable import CapacitorUpdaterPlugin
 import Capacitor
 
@@ -35,6 +36,11 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
     private(set) var notifiedEventRetainValues: [String: Bool] = [:]
     /// Raw bridge calls, before decoding the `updaterEvent` envelope.
     private(set) var notifiedEvents: [(name: String, data: [String: Any]?, retain: Bool)] = []
+    private(set) var emittedWindowEvents: [(name: String, data: String)] = []
+
+    override func emitWindowJSEvent(eventName: String, data: String) {
+        emittedWindowEvents.append((name: eventName, data: data))
+    }
 
     /// Records the decoded updaterEvent type and payload; `notifiedEvents` keeps the raw bridge call.
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
@@ -61,6 +67,18 @@ private class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
 
     override func sendReadyToJs(current: BundleInfo, msg: String) {
         // Intentionally blank: tests assert native state transitions without JS bridge side effects.
+    }
+}
+
+private final class ManifestReusePlugin: TestableCapacitorUpdaterPlugin {
+    private(set) var readyCount = 0
+
+    override func beginDownloadBackgroundTask() {
+        // The test controls the download lifecycle without requesting background time from UIKit.
+    }
+
+    override func sendReadyToJs(current _: BundleInfo, msg _: String) {
+        readyCount += 1
     }
 }
 
@@ -347,7 +365,9 @@ private final class SplashTimeoutCapacitorUpdaterPlugin: TestableCapacitorUpdate
     var reloadCalls = 0
     var resetCalls = 0
 
-    override func beginDownloadBackgroundTask() {}
+    override func beginDownloadBackgroundTask() {
+        // The test controls the download lifecycle without requesting background time from UIKit.
+    }
     override func checkAppReady() {}
 
     var onReload: (() -> Void)?
@@ -1033,18 +1053,6 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(metadata["previous_href"], "app.js")
         XCTAssertFalse(metadata["source"]?.contains(sourceQuery) ?? true)
         XCTAssertFalse(metadata["href"]?.contains(hrefQuery) ?? true)
-    }
-
-    func testWebViewStatsReporterScriptCapturesRuntimeAndRestartSignals() {
-        let script = WebViewStatsReporter.script
-
-        XCTAssertTrue(script.contains("unhandledrejection"))
-        XCTAssertTrue(script.contains("resource_error"))
-        XCTAssertTrue(script.contains("securitypolicyviolation"))
-        XCTAssertTrue(script.contains("webview_unclean_restart"))
-        XCTAssertTrue(script.contains("webview_dom_content_loaded"))
-        XCTAssertTrue(script.contains("webview_page_loaded"))
-        XCTAssertTrue(script.contains("reportWebViewError"))
     }
 
     private func makeDelayConditionsJSON() throws -> String {
@@ -4696,10 +4704,560 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: nil))
         XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: 1))
         XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(guardArmed: true, expectedGeneration: 2, reportedGeneration: 2))
-        let script = CapacitorUpdaterPlugin.readyGenerationScript(2)
-        XCTAssertTrue(script.contains("window.__CAPGO_READY_GEN=2"))
-        XCTAssertTrue(script.contains("cap.nativePromise"))
-        XCTAssertFalse(script.contains("plugin.notifyAppReady="))
+
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                stalePage: true
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-token",
+                stalePageTokens: ["old-token"]
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-origin-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "clock-jump-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 5_000,
+                nowMonoMs: 750
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-origin-token",
+                pageOriginMs: 2_010,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(pageToken: "fresh-token")
+        ))
+        // When navigation commit tracking is active, outgoing-page calls before didCommit are rejected
+        // even with a fresh token, wall-clock discontinuity, or missing metadata.
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "clock-jump-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 5_000,
+                nowMonoMs: 750,
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                navigationTracked: true,
+                navigationCommitted: false
+            )
+        ))
+        // Once the replacement WKNavigation commits, legacy earlier-v9 OTA bundles sending no metadata
+        // are accepted, while stale tokens and stale origin timestamps remain rejected.
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-token",
+                stalePageTokens: ["old-token"],
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertFalse(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "old-origin-token",
+                pageOriginMs: 1_900,
+                reloadStartedAtWallMs: 2_000,
+                reloadStartedAtMonoMs: 500,
+                nowWallMs: 2_250,
+                nowMonoMs: 750,
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+        XCTAssertTrue(CapacitorUpdaterPlugin.shouldAcceptReadyCall(
+            guardArmed: true,
+            expectedGeneration: 2,
+            reportedGeneration: nil,
+            context: CapacitorUpdaterPlugin.ReadyCallContext(
+                pageToken: "fresh-token",
+                navigationTracked: true,
+                navigationCommitted: true
+            )
+        ))
+    }
+
+    private final class RecordingDelegationHandler: WebViewDelegationHandler {
+        var didCommitCount = 0
+        var decidePolicyCount = 0
+        var onTerminate: (() -> Void)?
+
+        func webView(_: WKWebView, didCommit _: WKNavigation!) {
+            didCommitCount += 1
+        }
+
+        override func webView(
+            _: WKWebView,
+            decidePolicyFor _: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            decidePolicyCount += 1
+            decisionHandler(.cancel)
+        }
+
+        override func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onTerminate?()
+        }
+    }
+
+    private final class FakeObservableWebView: CapgoNavigationObservableWebView {
+        var navigationDelegate: WKNavigationDelegate?
+        var loadingObserversInstalled = 0
+        var progressObserversInstalled = 0
+        var loadingObserversInvalidated = 0
+        var progressObserversInvalidated = 0
+        private var loadingHandler: ((Bool?, Bool?, Double) -> Void)?
+        private var progressHandler: ((Double?, Double?) -> Void)?
+
+        func observeNavigationLoading(
+            _ handler: @escaping (_ oldValue: Bool?, _ newValue: Bool?, _ estimatedProgress: Double) -> Void
+        ) -> () -> Void {
+            loadingObserversInstalled += 1
+            loadingHandler = handler
+            return { [weak self] in
+                self?.loadingObserversInvalidated += 1
+                self?.loadingHandler = nil
+            }
+        }
+
+        func observeNavigationProgress(
+            _ handler: @escaping (_ oldValue: Double?, _ newValue: Double?) -> Void
+        ) -> () -> Void {
+            progressObserversInstalled += 1
+            progressHandler = handler
+            return { [weak self] in
+                self?.progressObserversInvalidated += 1
+                self?.progressHandler = nil
+            }
+        }
+
+        func fireLoading(old: Bool?, new: Bool?, estimatedProgress: Double) {
+            loadingHandler?(old, new, estimatedProgress)
+        }
+
+        func fireProgress(old: Double?, new: Double?) {
+            progressHandler?(old, new)
+        }
+    }
+
+    func testNavigationCommitProxyWeakTargetAndDelegateConformance() {
+        let ignoreNavigation: (WKNavigation?) -> Void = { _ in /* intentionally unused in unit test */ }
+        var proxy: CapgoNavigationCommitProxy?
+        do {
+            let scopedHandler = WebViewDelegationHandler()
+            proxy = CapgoNavigationCommitProxy(
+                target: scopedHandler,
+                onDidCommit: ignoreNavigation,
+                onDidFail: ignoreNavigation
+            )
+            XCTAssertTrue(proxy?.target === scopedHandler)
+            scopedHandler.cleanUp()
+        }
+        XCTAssertNil(proxy?.target)
+
+        let selectors: [Selector] = [
+            #selector(CapgoNavigationCommitProxy.webView(_:didCommit:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:decidePolicyFor:decisionHandler:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:didFail:withError:)),
+            #selector(CapgoNavigationCommitProxy.webView(_:didFailProvisionalNavigation:withError:)),
+            #selector(CapgoNavigationCommitProxy.webViewWebContentProcessDidTerminate(_:))
+        ]
+        for selector in selectors {
+            XCTAssertTrue(proxy?.responds(to: selector) == true, "Missing delegate selector: \(selector)")
+        }
+    }
+
+    func testInstallNavigationCommitProxyUsesKvoForCustomDelegationHandlerSubclass() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let exactHandler = WebViewDelegationHandler()
+        let customHandler = RecordingDelegationHandler()
+        defer {
+            exactHandler.cleanUp()
+            customHandler.cleanUp()
+        }
+
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: nil), .none)
+
+        let exactWebView = FakeObservableWebView()
+        exactWebView.navigationDelegate = exactHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: exactWebView), .delegate)
+        let installedProxy = try XCTUnwrap(exactWebView.navigationDelegate as? CapgoNavigationCommitProxy)
+        XCTAssertTrue(installedProxy.target === exactHandler)
+        XCTAssertEqual(exactWebView.loadingObserversInstalled, 0)
+        XCTAssertEqual(exactWebView.progressObserversInstalled, 0)
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: exactWebView), .delegate)
+        XCTAssertTrue(exactWebView.navigationDelegate === installedProxy)
+
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        installedProxy.onDidTerminate?()
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        installedProxy.onDidCommit?(nil)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+
+        let customWebView = FakeObservableWebView()
+        customWebView.navigationDelegate = customHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: customWebView), .kvo)
+        XCTAssertTrue(customWebView.navigationDelegate === customHandler)
+        XCTAssertEqual(customWebView.loadingObserversInstalled, 1)
+        XCTAssertEqual(customWebView.progressObserversInstalled, 1)
+
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+        customWebView.fireProgress(old: 0.5, new: 0.1)
+        customWebView.fireProgress(old: 0.1, new: 0.4)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+
+        customWebView.navigationDelegate = exactHandler
+        XCTAssertEqual(plugin.installNavigationCommitProxyIfNeeded(webView: customWebView), .delegate)
+        XCTAssertEqual(customWebView.loadingObserversInvalidated, 1)
+        XCTAssertEqual(customWebView.progressObserversInvalidated, 1)
+    }
+
+    func testNotifyAppReadyReplaysKeepUrlPathWindowEventForLegacyBundles() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let implementation = HealthStatsCapgoUpdater()
+        implementation.setLogger(Logger.quietForTests())
+        plugin.implementation = implementation
+        plugin.setKeepUrlPathAfterReloadForTesting(true)
+
+        let callEnabled = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-keep-enabled",
+            options: [:],
+            success: { _, _ in /* verified via emittedWindowEvents */ },
+            error: { _ in XCTFail("notifyAppReady should resolve") }
+        ))
+        plugin.notifyAppReady(callEnabled)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 1)
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.name, "CapacitorUpdaterKeepUrlPathAfterReload")
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.data, "{\"detail\":{\"enabled\":true}}")
+
+        plugin.setKeepUrlPathAfterReloadForTesting(false)
+        let callDisabled = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-keep-disabled",
+            options: [:],
+            success: { _, _ in /* verified via emittedWindowEvents */ },
+            error: { _ in XCTFail("notifyAppReady should resolve") }
+        ))
+        plugin.notifyAppReady(callDisabled)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 2)
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.name, "CapacitorUpdaterKeepUrlPathAfterReload")
+        XCTAssertEqual(plugin.emittedWindowEvents.last?.data, "{\"detail\":{\"enabled\":false}}")
+
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        let staleCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "ready-stale",
+            options: [:],
+            success: { _, _ in /* ignored stale call still resolves */ },
+            error: { _ in XCTFail("stale notifyAppReady should resolve without error") }
+        ))
+        plugin.notifyAppReady(staleCall)
+        XCTAssertEqual(plugin.emittedWindowEvents.count, 2)
+    }
+
+    func testReadyGuardAcceptsReplacementCommitAfterContentProcessTermination() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let initialNav = NSObject()
+        let unrelatedNav = NSObject()
+        let replacementNav = NSObject()
+
+        plugin.armReadyGuardForTesting(navigationTracked: true)
+        plugin.recordPendingReloadNavigationTokenForTesting(initialNav)
+
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+        plugin.handleNavigationCommittedToken(unrelatedNav)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+
+        plugin.handleWebContentProcessDidTerminate()
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+
+        plugin.handleNavigationCommittedToken(replacementNav)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
+    }
+
+    private func assertStrippedShakeSetters(_ plugin: CapacitorUpdaterPlugin) throws {
+        for (name, setter) in [
+            ("setShakeMenu", plugin.setShakeMenu),
+            ("setShakeChannelSelector", plugin.setShakeChannelSelector)
+        ] {
+            for enabled in [true, false] {
+                var resolved = false
+                setter(try XCTUnwrap(CAPPluginCall(
+                    callbackId: "shake-setter",
+                    methodName: name,
+                    options: ["enabled": enabled],
+                    success: { _, _ in resolved = true },
+                    error: { _ in XCTFail("Stripped shake setter should resolve") }
+                )))
+                XCTAssertTrue(resolved)
+            }
+            var rejected = false
+            setter(try XCTUnwrap(CAPPluginCall(
+                callbackId: "missing-enabled",
+                methodName: name,
+                options: [:],
+                success: { _, _ in XCTFail("Missing enabled should reject") },
+                error: { _ in rejected = true }
+            )))
+            XCTAssertTrue(rejected)
+        }
+    }
+
+    #if !CAPGO_UPDATER_SHAKE_MENU
+    private func assertStrippedPinchGesture() throws {
+        final class PinchPlugin: TestableCapacitorUpdaterPlugin {
+            override func getStringConfig(_ key: String, defaultValue: String) -> String {
+                key == "shakeMenuGesture" ? "threeFingerPinch" : defaultValue
+            }
+        }
+
+        var status: [String: Any]?
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-menu-pinch",
+            methodName: "isShakeMenuEnabled",
+            options: [:],
+            success: { result, _ in status = result?.data },
+            error: { _ in XCTFail("Stripped pinch status should resolve") }
+        ))
+        PinchPlugin().isShakeMenuEnabled(call)
+        XCTAssertEqual(status?["enabled"] as? Bool, false)
+        XCTAssertEqual(status?["gesture"] as? String, "threeFingerPinch")
+    }
+    #endif
+
+    func testStrippedBuildDisabledFeatureCompatibilityStubs() throws {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        let methodNames = Set(plugin.pluginMethods.map(\.name))
+        XCTAssertTrue(methodNames.contains("setShakeMenu"))
+        XCTAssertTrue(methodNames.contains("setShakeChannelSelector"))
+        XCTAssertTrue(methodNames.contains("isShakeMenuEnabled"))
+        XCTAssertTrue(methodNames.contains("isShakeChannelSelectorEnabled"))
+        XCTAssertTrue(methodNames.contains("resetPreview"))
+
+        #if !CAPGO_UPDATER_SHAKE_MENU
+        var warnings: [String] = []
+        plugin.logger.level = .warn
+        plugin.logger.setJSLogHandler { level, message in
+            if level == "warn" { warnings.append(message) }
+        }
+        plugin.logger.setJSLogListenerReady(true)
+        try assertStrippedShakeSetters(plugin)
+        try assertStrippedPinchGesture()
+
+        var shakeMenuResult: [String: Any]?
+        let shakeMenuCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-menu-stub",
+            options: [:],
+            success: { result, _ in shakeMenuResult = result?.data },
+            error: { _ in XCTFail("isShakeMenuEnabled stub should resolve") }
+        ))
+        plugin.isShakeMenuEnabled(shakeMenuCall)
+        XCTAssertEqual(shakeMenuResult?["enabled"] as? Bool, false)
+        XCTAssertEqual(shakeMenuResult?["gesture"] as? String, "shake")
+        XCTAssertEqual(warnings.count, 5)
+        XCTAssertTrue(warnings.allSatisfy { $0.contains("keepShakeMenu") && $0.contains("stripShakeMenu") })
+
+        var selectorResult: [String: Any]?
+        let selectorCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-selector-stub",
+            options: [:],
+            success: { result, _ in selectorResult = result?.data },
+            error: { _ in XCTFail("isShakeChannelSelectorEnabled stub should resolve") }
+        ))
+        plugin.isShakeChannelSelectorEnabled(selectorCall)
+        XCTAssertEqual(selectorResult?["enabled"] as? Bool, false)
+        #endif
+
+        #if !CAPGO_UPDATER_PREVIEW
+        var resetResolved = false
+        let resetCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "reset-preview-stub",
+            options: [:],
+            success: { _, _ in resetResolved = true },
+            error: { _ in XCTFail("resetPreview stub should resolve") }
+        ))
+        plugin.resetPreview(resetCall)
+        XCTAssertTrue(resetResolved)
+        #endif
+    }
+
+    func testReadyGuardKvoFallbackTracksCommitForCustomDelegates() {
+        let plugin = TestableCapacitorUpdaterPlugin()
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
+
+        // Under approximate KVO fallback, fresh-token calls must not wait for WebKit KVO ordering,
+        // while stale-page calls remain rejected and legacy untagged calls wait for observed commit.
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token", stalePage: true))
+
+        // Provisional progress (<= 0.1) must not commit the replacement navigation for legacy untagged calls.
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.0, newValue: 0.1)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+
+        // Failed provisional load (0.1 -> 0.0, isLoading true -> false) must not commit.
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.0)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 0.0)
+        XCTAssertFalse(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertFalse(plugin.acceptsReadyCallForTesting())
+
+        // Advancing progress past 0.1 after reload start commits the load for legacy untagged calls.
+        plugin.handleKvoEstimatedProgressChange(oldValue: 0.1, newValue: 0.5)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+
+        // Fast completion transitioning isLoading true -> false at 1.0 also commits.
+        plugin.armReadyGuardForTesting(navigationTracked: false, kvoTracked: true)
+        plugin.handleKvoIsLoadingChange(oldValue: false, newValue: true, estimatedProgress: 0.1)
+        plugin.handleKvoIsLoadingChange(oldValue: true, newValue: false, estimatedProgress: 1.0)
+        XCTAssertTrue(plugin.isReadyNavigationCommittedForTesting)
+        XCTAssertTrue(plugin.acceptsReadyCallForTesting())
+    }
+
+    func testToDictBuildersWithoutMirror() {
+        let scheme = "https"
+        let host = "example.com"
+        let indexUrl = "\(scheme)://\(host)/index.html"
+        let bundleUrl = "\(scheme)://\(host)/bundle.zip"
+
+        let setChannel = SetChannel()
+        setChannel.status = "ok"
+        setChannel.error = "none"
+        setChannel.message = "saved"
+        XCTAssertEqual(setChannel.toDict() as? [String: String], [
+            "status": "ok",
+            "error": "none",
+            "message": "saved"
+        ])
+
+        let getChannel = GetChannel()
+        getChannel.channel = "beta"
+        getChannel.status = "ok"
+        getChannel.error = ""
+        getChannel.message = "active"
+        getChannel.allowSet = false
+        let getChannelDict = getChannel.toDict()
+        XCTAssertEqual(getChannelDict["channel"] as? String, "beta")
+        XCTAssertEqual(getChannelDict["status"] as? String, "ok")
+        XCTAssertEqual(getChannelDict["error"] as? String, "")
+        XCTAssertEqual(getChannelDict["message"] as? String, "active")
+        XCTAssertEqual(getChannelDict["allowSet"] as? Bool, false)
+
+        let listChannels = ListChannels()
+        listChannels.channels = [["name": "prod"]]
+        listChannels.error = "err"
+        let listChannelsDict = listChannels.toDict()
+        XCTAssertEqual((listChannelsDict["channels"] as? [[String: String]])?.first?["name"], "prod")
+        XCTAssertEqual(listChannelsDict["error"] as? String, "err")
+
+        let partialEntry = ManifestEntry(file_name: "index.html", file_hash: nil, download_url: indexUrl)
+        let partialDict = partialEntry.toDict()
+        XCTAssertEqual(Set(partialDict.keys), Set(["file_name", "file_hash", "download_url"]))
+        XCTAssertEqual(partialDict["file_name"] as? String, "index.html")
+        XCTAssertEqual(partialDict["download_url"] as? String, indexUrl)
+        XCTAssertNil(partialDict["file_hash"] as? String)
+
+        let appVersion = AppVersion()
+        appVersion.version = "1.2.3"
+        appVersion.checksum = "abc"
+        appVersion.url = bundleUrl
+        appVersion.statusCode = 200
+        appVersion.sessionKey = "key"
+        appVersion.major = true
+        appVersion.manifest = [partialEntry]
+        appVersion.comment = "release"
+        let versionDict = appVersion.toDict()
+        XCTAssertEqual(versionDict["version"] as? String, "1.2.3")
+        XCTAssertEqual(versionDict["checksum"] as? String, "abc")
+        XCTAssertEqual(versionDict["url"] as? String, bundleUrl)
+        XCTAssertEqual(versionDict["statusCode"] as? Int, 200)
+        XCTAssertEqual(versionDict["sessionKey"] as? String, "key")
+        XCTAssertEqual(versionDict["major"] as? Bool, true)
+        XCTAssertEqual(versionDict["comment"] as? String, "release")
+        XCTAssertNil(versionDict["message"])
+        XCTAssertNil(versionDict["breaking"])
+        let manifestArray = versionDict["manifest"] as? [[String: Any]]
+        XCTAssertEqual(manifestArray?.count, 1)
+        XCTAssertEqual(manifestArray?.first?["file_name"] as? String, "index.html")
     }
 
     func testRunGetLatestWorkUsesUserInitiatedQoS() {
@@ -5805,7 +6363,9 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.latestResponse = latest
         updater.manifestDownloadBundles = [manifestABundle, manifestBBundle]
 
-        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        // These checks are sequential. Run the mocked transfers inline so queue latency
+        // cannot determine whether the second check observes the completed bundle.
+        let testPlugin = ManifestReusePlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
@@ -5821,24 +6381,16 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.manifestDownloadCalls, 1)
         updater.existingBundleValue = manifestABundle
 
-        let mismatchHandled = expectation(description: "backgroundDownload downloaded manifest B instead of reusing manifest A")
-        testPlugin.onSendReadyToJs = { _ in
-            mismatchHandled.fulfill()
-        }
-        testPlugin.backgroundDownload()
-        wait(for: [mismatchHandled], timeout: 5.0)
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
 
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
 
         // A subsequent backgroundDownload requesting the same manifest B should reuse it.
         updater.existingBundleValue = manifestBBundle
-        let matchReused = expectation(description: "backgroundDownload reused matching manifest B")
-        testPlugin.onSendReadyToJs = { _ in
-            matchReused.fulfill()
-        }
-        testPlugin.backgroundDownload()
-        wait(for: [matchReused], timeout: 5.0)
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 2)
 
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-id")
@@ -6041,6 +6593,195 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
     }
 
+    func testBackgroundDownloadDoesNotReuseManifestBundlePublishedAfterSnapshot() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+        let manifestABundle = BundleInfo(id: "late-manifest-a", version: "9.4.1", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestBBundle = BundleInfo(id: "late-manifest-b", version: "9.4.1", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestA = [
+            ManifestEntry(file_name: "index.html", file_hash: "late-hash-a", download_url: "https://example.com/a/index.html")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "late-hash-b", download_url: "https://example.com/b/index.html")
+        ]
+        let latest = AppVersion()
+        latest.version = "9.4.1"
+        latest.url = "https://example.com/manifest-9.4.1"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestBundlesByFirstHash = [
+            "late-hash-a": manifestABundle,
+            "late-hash-b": manifestBBundle
+        ]
+
+        let testPlugin = ManifestReusePlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        // The snapshot sees no stored bundle and no flight. Manifest A then completes in full, fingerprint included,
+        // right before the lookup that selects the bundle to reuse, so only a live fingerprint read can reject it.
+        var snapshotLookups = 0
+        updater.onVersionLookup = { snapshotLookups += 1 }
+        var snapshotLookupsBeforePublish: Int?
+        var publishedBundleId: String?
+        updater.onStoredBundleLookup = { [weak updater, weak testPlugin] in
+            guard let updater, let testPlugin, snapshotLookupsBeforePublish == nil else {
+                return
+            }
+            snapshotLookupsBeforePublish = snapshotLookups
+            publishedBundleId = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/manifest-9.4.1",
+                version: "9.4.1",
+                sessionKey: "",
+                checksum: "",
+                manifestEntries: manifestA
+            ).getId()
+            updater.existingBundleValue = manifestABundle
+        }
+
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
+
+        XCTAssertEqual(snapshotLookupsBeforePublish, 1)
+        XCTAssertEqual(publishedBundleId, "late-manifest-a")
+        XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.lastSetNextBundleId, "late-manifest-b")
+    }
+
+    func testBackgroundDownloadKeepsMatchingManifestOverQueuedBundleWithOtherManifest() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+        let manifestABundle = BundleInfo(id: "queued-manifest-a", version: "9.4.2", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestBBundle = BundleInfo(id: "queued-manifest-b", version: "9.4.2", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestA = [
+            ManifestEntry(file_name: "index.html", file_hash: "queued-hash-a", download_url: "https://example.com/a/index.html")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "queued-hash-b", download_url: "https://example.com/b/index.html")
+        ]
+        let latest = AppVersion()
+        latest.version = "9.4.2"
+        latest.url = "https://example.com/manifest-9.4.2"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestBundlesByFirstHash = [
+            "queued-hash-a": manifestABundle,
+            "queued-hash-b": manifestBBundle
+        ]
+
+        let testPlugin = ManifestReusePlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        // Manifest A is stored and queued when the snapshot runs.
+        _ = try testPlugin.downloadBundleForTesting(
+            urlString: "https://example.com/manifest-9.4.2",
+            version: "9.4.2",
+            sessionKey: "",
+            checksum: "",
+            manifestEntries: manifestA
+        )
+        updater.existingBundleValue = manifestABundle
+        updater.queuedBundleValue = manifestABundle
+
+        // The requested manifest B completes after the snapshot and is what the lookup returns.
+        var published = false
+        updater.onStoredBundleLookup = { [weak updater, weak testPlugin] in
+            guard let updater, let testPlugin, !published else {
+                return
+            }
+            published = true
+            _ = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/manifest-9.4.2",
+                version: "9.4.2",
+                sessionKey: "",
+                checksum: "",
+                manifestEntries: manifestB
+            )
+            updater.existingBundleValue = manifestBBundle
+            updater.additionalVersionBundles = [manifestABundle]
+        }
+
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
+        XCTAssertTrue(published)
+        XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.lastSetNextBundleId, "queued-manifest-b")
+    }
+
+    func testBackgroundDownloadDoesNotReplaceDeletingManifestBundlePastRetryCap() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+        let manifestABundle = BundleInfo(id: "capped-manifest-a", version: "9.4.3", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestBBundle = BundleInfo(id: "capped-manifest-b", version: "9.4.3", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestA = [
+            ManifestEntry(file_name: "index.html", file_hash: "capped-hash-a", download_url: "https://example.com/a/index.html")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "capped-hash-b", download_url: "https://example.com/b/index.html")
+        ]
+        let latest = AppVersion()
+        latest.version = "9.4.3"
+        latest.url = "https://example.com/manifest-9.4.3"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestBundlesByFirstHash = [
+            "capped-hash-a": manifestABundle,
+            "capped-hash-b": manifestBBundle
+        ]
+
+        let testPlugin = ManifestReusePlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        defer { updater.resetIncompleteDownloadRetryCount(version: "9.4.3") }
+
+        // Manifest A completed, then its deletion failed and left the row DELETING with its fingerprint recorded.
+        _ = try testPlugin.downloadBundleForTesting(
+            urlString: "https://example.com/manifest-9.4.3",
+            version: "9.4.3",
+            sessionKey: "",
+            checksum: "",
+            manifestEntries: manifestA
+        )
+        updater.existingBundleValue = BundleInfo(
+            id: "capped-manifest-a",
+            version: "9.4.3",
+            status: .DELETING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        updater.resetIncompleteDownloadRetryCount(version: "9.4.3")
+        for _ in 0..<CapgoUpdater.maxIncompleteDownloadRetries {
+            updater.incrementIncompleteDownloadRetryCount(version: "9.4.3")
+        }
+
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
+        XCTAssertEqual(updater.manifestDownloadCalls, 1)
+        XCTAssertEqual(updater.setNextBundleCalls, 0)
+    }
+
     func testBackgroundDownloadDoesNotReuseCompletedZipForManifestRequest() throws {
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
@@ -6157,8 +6898,7 @@ class CapacitorUpdaterTests: XCTestCase {
     func testBackgroundDownloadRejectsVersionMarkedErrorWhileWaitingOnSharedDownload() throws {
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
-        let downloadEntered = OnceSignal()
-        let waiterJoined = OnceSignal()
+        let waiterJoined = expectation(description: "background check joined the JS download")
         let allowFinish = OnceSignal()
 
         let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
@@ -6174,16 +6914,22 @@ class CapacitorUpdaterTests: XCTestCase {
         updater.currentBundleValue = current
         updater.latestResponse = latest
         updater.downloadedBundleValue = jsBundle
-        updater.onDownloadStart = {
-            downloadEntered.signal()
-            _ = allowFinish.wait(timeout: .now() + 5.0)
-        }
 
         let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
         testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
-        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
+        updater.onDownloadStart = { [weak testPlugin] in
+            _ = testPlugin?.backgroundDownload()
+            XCTAssertEqual(allowFinish.wait(timeout: .now() + 5.0), .success)
+        }
+        testPlugin.onCoalesceWaiterJoinedForTesting = { [weak updater] _ in
+            // Change the version after the waiter captures the flight and before the owner can finish.
+            updater?.additionalVersionBundles = [markedError]
+            updater?.existingBundleValue = jsBundle
+            allowFinish.signal()
+            waiterJoined.fulfill()
+        }
 
         let bgRejected = expectation(description: "backgroundDownload rejected the version marked ERROR during the wait")
         testPlugin.onSendReadyToJs = { msg in
@@ -6193,7 +6939,7 @@ class CapacitorUpdaterTests: XCTestCase {
         }
 
         let jsDone = expectation(description: "JS download finished")
-        DispatchQueue.global(qos: .userInitiated).async {
+        Thread.detachNewThread {
             defer { jsDone.fulfill() }
             _ = try? testPlugin.downloadBundleForTesting(
                 urlString: "https://example.com/update-9.7.0.zip",
@@ -6203,16 +6949,7 @@ class CapacitorUpdaterTests: XCTestCase {
                 manifestEntries: nil
             )
         }
-        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
-
-        testPlugin.backgroundDownload()
-        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
-        // Another copy of the version is marked ERROR (e.g. via setBundleError) while the check waits.
-        updater.additionalVersionBundles = [markedError]
-        updater.existingBundleValue = jsBundle
-        allowFinish.signal()
-
-        wait(for: [bgRejected, jsDone], timeout: 5.0)
+        wait(for: [waiterJoined, bgRejected, jsDone], timeout: 5.0)
         XCTAssertEqual(updater.setNextBundleCalls, 0)
         XCTAssertEqual(updater.downloadCalls, 1)
     }
@@ -6410,6 +7147,9 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     var manifestBundlesByFirstHash: [String: BundleInfo] = [:]
     var onManifestDownload: (([ManifestEntry]) -> Void)?
     var onVersionLookup: (() -> Void)?
+    /// Runs before the single-bundle lookup, which an automatic check performs right after its download snapshot.
+    var onStoredBundleLookup: (() -> Void)?
+    var queuedBundleValue: BundleInfo?
     var zipDownloadBundles: [BundleInfo?] = []
     private var manifestCallCount = 0
 
@@ -6504,6 +7244,19 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
             return bundle
         }
         throw NSError(domain: "CapacitorUpdaterPluginTests", code: 1)
+    }
+
+    override func getNextBundle() -> BundleInfo? {
+        queuedBundleValue ?? super.getNextBundle()
+    }
+
+    override func isBundleOnDisk(id: String) -> Bool {
+        queuedBundleValue?.getId() == id || super.isBundleOnDisk(id: id)
+    }
+
+    override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
+        onStoredBundleLookup?()
+        return super.getBundleInfoByVersionName(version: version)
     }
 
     override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {

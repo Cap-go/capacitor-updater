@@ -5,11 +5,13 @@
  * Reads `plugins.CapacitorUpdater` from `CAPACITOR_CONFIG` and excludes optional
  * internal/dev-only native features from compilation unless explicitly enabled
  * in `capacitor.config`:
- * - `shakeMenu` / `allowShakeChannelSelector` (also enabled when `allowPreview` is true)
+ * - `shakeMenu`, `allowShakeChannelSelector`, `allowPreview`, `keepShakeMenu`, or `stripShakeMenu: false`
  *   -> iOS `ShakeMenu.swift` + `CAPGO_UPDATER_SHAKE_MENU`, Android `ShakeMenu`/`ShakeDetector`/`ThreeFingerPinchDetector`
  * - `allowPreview` -> iOS `PreviewSession.swift` + `CAPGO_UPDATER_PREVIEW`
  * - `allowModifyUrl` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_URL`
  * - `allowModifyAppId` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_APP_ID`
+ * - `autoSplashscreen` -> iOS `WKWebView+CapgoObjcBridge.swift` + `CAPGO_UPDATER_AUTO_SPLASHSCREEN`
+ * - `publicKey` (non-empty) -> iOS `AES.swift`, `RSA.swift`, `CapgoRawRsa.swift` + `CAPGO_UPDATER_ENCRYPTION`
  *
  * Capacitor runs this hook with cwd set to the plugin root.
  */
@@ -31,10 +33,13 @@ const GRADLE_BLOCK_PATTERN =
 
 const BOOLEAN_KEYS = [
   'shakeMenu',
+  'keepShakeMenu',
+  'stripShakeMenu',
   'allowShakeChannelSelector',
   'allowPreview',
   'allowModifyUrl',
   'allowModifyAppId',
+  'autoSplashscreen',
 ];
 
 export const DEFAULT_FEATURE_FLAGS = Object.freeze({
@@ -42,6 +47,8 @@ export const DEFAULT_FEATURE_FLAGS = Object.freeze({
   preview: false,
   allowModifyUrl: false,
   allowModifyAppId: false,
+  autoSplashscreen: false,
+  encryption: false,
 });
 
 export function readFeatureFlags(configJson) {
@@ -65,17 +72,29 @@ export function readFeatureFlags(configJson) {
     }
   }
 
+  if (pluginConfig.publicKey !== undefined && typeof pluginConfig.publicKey !== 'string') {
+    throw new Error('CapacitorUpdater.publicKey must be a string.');
+  }
+
   const preview = pluginConfig.allowPreview === true;
   const shakeMenu =
-    pluginConfig.shakeMenu === true || pluginConfig.allowShakeChannelSelector === true || preview;
+    pluginConfig.shakeMenu === true ||
+    pluginConfig.allowShakeChannelSelector === true ||
+    preview ||
+    pluginConfig.keepShakeMenu === true ||
+    pluginConfig.stripShakeMenu === false;
   const allowModifyUrl = pluginConfig.allowModifyUrl === true;
   const allowModifyAppId = pluginConfig.allowModifyAppId === true;
+  const autoSplashscreen = pluginConfig.autoSplashscreen === true;
+  const encryption = typeof pluginConfig.publicKey === 'string' && pluginConfig.publicKey.trim().length > 0;
 
   return {
     shakeMenu,
     preview,
     allowModifyUrl,
     allowModifyAppId,
+    autoSplashscreen,
+    encryption,
   };
 }
 
@@ -93,22 +112,34 @@ function activeSwiftDefines(flags) {
   if (flags.allowModifyAppId) {
     defines.push('CAPGO_UPDATER_ALLOW_MODIFY_APP_ID');
   }
+  if (flags.autoSplashscreen) {
+    defines.push('CAPGO_UPDATER_AUTO_SPLASHSCREEN');
+  }
+  if (flags.encryption) {
+    defines.push('CAPGO_UPDATER_ENCRYPTION');
+  }
   return defines;
 }
 
 function excludedIosFiles(flags) {
   const files = [];
+  if (!flags.encryption) {
+    files.push('AES.swift', 'CapgoRawRsa.swift', 'RSA.swift');
+  }
   if (!flags.preview) {
     files.push('PreviewSession.swift');
   }
   if (!flags.shakeMenu) {
     files.push('ShakeMenu.swift');
   }
+  if (!flags.autoSplashscreen) {
+    files.push('WKWebView+CapgoObjcBridge.swift');
+  }
   return files;
 }
 
 function summaryComment(flags) {
-  return `shakeMenu=${flags.shakeMenu}, preview=${flags.preview}, allowModifyUrl=${flags.allowModifyUrl}, allowModifyAppId=${flags.allowModifyAppId}`;
+  return `shakeMenu=${flags.shakeMenu}, preview=${flags.preview}, allowModifyUrl=${flags.allowModifyUrl}, allowModifyAppId=${flags.allowModifyAppId}, autoSplashscreen=${flags.autoSplashscreen}, encryption=${flags.encryption}`;
 }
 
 export function renderPackageSwift(content, flags) {
