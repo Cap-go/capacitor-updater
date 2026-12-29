@@ -1067,6 +1067,29 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual([call.args[0] for call in opened.call_args_list], files)
             self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 22)
 
+    def test_system_extension_reads_overlap_and_finish_before_remaining_migrations(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        library = self.root / 'System/Library'
+        extensions = [library / f'PlugIns/{name}.appex/Info.plist' for name in ('One', 'Two')]
+        other = library / 'DataClassMigrators/Other.migrator/Info.plist'
+        for info in [*extensions, other]:
+            info.parent.mkdir(parents=True)
+            info.touch()
+        barrier = threading.Barrier(2, timeout=2)
+        completed = []
+
+        def warm(path):
+            if path in extensions:
+                barrier.wait()
+            else:
+                self.assertCountEqual(completed, extensions)
+            completed.append(path)
+            return True
+
+        with mock.patch.dict(read.__globals__, warm_file=warm):
+            read(self.root)
+        self.assertCountEqual(completed, [*extensions, other])
+
     def test_system_extension_manifests_follow_app_and_migrator_reads(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
         library = self.root / 'System/Library'

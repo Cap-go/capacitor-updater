@@ -52,6 +52,19 @@ def read_metadata(root):
             count += sum(pool.map(warm_file, manifests))
             bundles.extend(info.parent for info in manifests)
 
+        warm_system_metadata(root, pool)
+        # LaunchServices registers code as well as manifests. Use only the
+        # remaining budget for app and bundled extension headers and signatures.
+        # Skip nonstandard executable names instead of parsing arbitrary paths.
+        # Keep stock apps ahead of extensions even on cold runtime mounts.
+        # Limit concurrent disk reads and join both workers before boot.
+        registration = sum(pool.map(warm_registration, (p for p in bundles if p.suffix == ".app")))
+        registration += sum(pool.map(warm_registration, (p for p in bundles if p.suffix == ".appex")))
+    print(f"[bootstrap] read {registration} stock app registration files before boot", flush=True)
+    return count
+
+
+def warm_system_metadata(root, pool):
     # These plugins dominated first boot. Some runtimes omit standalone
     # binaries. Keep app metadata ahead of these optional reads.
     folder = root / "System/Library/DataClassMigrators"
@@ -70,24 +83,14 @@ def read_metadata(root):
     # what remains of the same two-second budget for their manifests.
     library = root / "System/Library"
     directories = (library / "ExtensionKit/Extensions", library / "PlugIns")
-    extensions = sum(warm_file(info) for directory in directories for info in directory.glob("*.appex/Info.plist"))
+    extensions = sum(sum(pool.map(warm_file, directory.glob("*.appex/Info.plist"))) for directory in directories)
     print(f"[bootstrap] read {extensions} system extension manifests before boot", flush=True)
 
     # Boot status samples only show a subset of migration plugins. Use
     # leftover time for the rest of their manifests, skipping prior reads.
-    remaining = sum(warm_file(info) for info in folder.glob("*.migrator/Info.plist")
-                    if info.parent.stem not in observed)
+    manifests = (info for info in folder.glob("*.migrator/Info.plist") if info.parent.stem not in observed)
+    remaining = sum(pool.map(warm_file, manifests))
     print(f"[bootstrap] read {remaining} additional migration manifests before boot", flush=True)
-    # LaunchServices registers code as well as manifests. Use only the
-    # remaining budget for app and bundled extension headers and signatures.
-    # Skip nonstandard executable names instead of parsing arbitrary paths.
-    # Keep stock apps ahead of extensions even on cold runtime mounts.
-    # Limit concurrent disk reads and join both workers before boot.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        registration = sum(pool.map(warm_registration, (p for p in bundles if p.suffix == ".app")))
-        registration += sum(pool.map(warm_registration, (p for p in bundles if p.suffix == ".appex")))
-    print(f"[bootstrap] read {registration} stock app registration files before boot", flush=True)
-    return count
 
 
 if __name__ == "__main__":
