@@ -1266,12 +1266,7 @@ jobs:
           rm -rf "$artifact_root" "$derived_data_path"
           mkdir -p "$artifact_root"
 
-          # Reuse the build job's Bun so each edge job avoids a separate runtime cache restore.
-          mkdir -p "$artifact_root/runtime"
-          cp -L "$(command -v bun)" "$artifact_root/runtime/bun"
-          ln -s bun "$artifact_root/runtime/bunx"
-          tar -czf "$artifact_root/bun-runtime.tar.gz" -C "$artifact_root" runtime
-
+          # Prebuilt edge flows run their helpers with Node. Keep Bun in this build job.
           for scenario in "${scenarios[@]}"; do
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
             # shellcheck source=scripts/maestro/ios-example-container.sh
@@ -1291,11 +1286,18 @@ jobs:
               -C "$RUNNER_TEMP" "maestro-ios-edge-apps/$scenario/App.app" \
               -C "$GITHUB_WORKSPACE" dist .maestro-artifacts
           done
-      - name: Upload iOS apps
+      - name: Upload iOS edge app (deferred)
         uses: actions/upload-artifact@v7
         with:
-          name: maestro-ios-edge-apps
-          path: ${{ runner.temp }}/maestro-ios-edge-apps/*.tar.gz
+          name: maestro-ios-edge-deferred
+          path: ${{ runner.temp }}/maestro-ios-edge-apps/edge-deferred.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload iOS edge app (direct)
+        uses: actions/upload-artifact@v7
+        with:
+          name: maestro-ios-edge-direct
+          path: ${{ runner.temp }}/maestro-ios-edge-apps/edge-direct.tar.gz
           compression-level: 0
           if-no-files-found: error
 
@@ -1357,19 +1359,11 @@ jobs:
           driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
           bash scripts/maestro/start-ios-smoke-driver.sh --extract "$driver_dir"
           echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
-      - name: Download iOS apps and Bun runtime
+      - name: Download selected iOS edge app and web fixtures
         uses: actions/download-artifact@v8
         with:
-          name: maestro-ios-edge-apps
+          name: maestro-ios-${{ matrix.app }}
           path: maestro-ios-edge-apps
-      - name: Restore Bun runtime from app artifact
-        run: |
-          set -euo pipefail
-          tar -xzf maestro-ios-edge-apps/bun-runtime.tar.gz -C maestro-ios-edge-apps
-          runtime_bin="$GITHUB_WORKSPACE/maestro-ios-edge-apps/runtime"
-          test "$("$runtime_bin/bun" --version)" = "$BUN_VERSION"
-          echo "$runtime_bin" >> "$GITHUB_PATH"
-          "$runtime_bin/bun" --revision
       - name: Extract selected iOS app
         env:
           APP_SCENARIO: ${{ matrix.app }}
