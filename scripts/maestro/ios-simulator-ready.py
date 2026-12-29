@@ -474,6 +474,11 @@ def wait_for_preference_recovery(device, next_scan):
         elapsed = finished - started
         pause = isolated_read_pause(misses + 1, elapsed)
         if read is not None and elapsed < preference_stage_limit():
+            # After sustained misses, switching straight from a fast solo
+            # read to two clients can stall both again. Match the paired
+            # recovery cadence without counting this read as a pair.
+            if misses >= 3 and short_probe_window() and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+                pause = 2 * HOSTED_STAGE_LIMIT - elapsed
             return pause_between_probes(finished, next_scan, pause=pause)
         misses += 1
         # Stock widgets can launch between the usual 15s snapshots.
