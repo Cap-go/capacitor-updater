@@ -4748,26 +4748,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func createLoaderOverlay(
         backgroundColor: UIColor,
         isUserInteractionEnabled: Bool,
-        indicatorColor: UIColor?
+        indicatorColor: UIColor
     ) -> (container: UIView, indicator: UIActivityIndicatorView) {
         let container = UIView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.backgroundColor = backgroundColor
         container.isUserInteractionEnabled = isUserInteractionEnabled
 
-        let indicatorStyle: UIActivityIndicatorView.Style
-        if #available(iOS 13.0, *) {
-            indicatorStyle = .large
-        } else {
-            indicatorStyle = .whiteLarge
-        }
-
-        let indicator = UIActivityIndicatorView(style: indicatorStyle)
+        let indicator = UIActivityIndicatorView(style: .large)
         indicator.translatesAutoresizingMaskIntoConstraints = false
         indicator.hidesWhenStopped = false
-        if let indicatorColor = indicatorColor {
-            indicator.color = indicatorColor
-        }
+        indicator.color = indicatorColor
         indicator.startAnimating()
 
         return (container, indicator)
@@ -4804,16 +4795,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
-            let indicatorColor: UIColor?
-            if #available(iOS 13.0, *) {
-                indicatorColor = UIColor.label
-            } else {
-                indicatorColor = nil
-            }
             let overlay = self.createLoaderOverlay(
                 backgroundColor: UIColor.clear,
                 isUserInteractionEnabled: false,
-                indicatorColor: indicatorColor
+                indicatorColor: UIColor.label
             )
             self.attachLoaderOverlay(overlay, to: rootView)
             self.splashscreenLoaderContainer = overlay.container

@@ -2935,11 +2935,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         };
 
         this.bridge.addWebViewListener(this.webViewStatsListener);
-        // Keep RenderProcessGoneDetail off the Plugin class method table and off this
-        // listener so Android < 8 (API 26) does not crash during plugin reflection.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            this.installWebViewRenderProcessGoneReporter();
-        }
+        this.installWebViewRenderProcessGoneReporter();
         this.evaluateWebViewStatsReporterScript(webView, script);
     }
 
@@ -3082,9 +3078,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         metadata.put("error_type", "render_process_gone");
         metadata.put("source", "android_on_render_process_gone");
         metadata.put("timestamp", Long.toString(System.currentTimeMillis()));
-        // Parameter typed as Object so Android < 8 ART does not resolve
-        // RenderProcessGoneDetail while reflecting CapacitorUpdaterPlugin methods.
-        if (detailObj != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (detailObj instanceof RenderProcessGoneDetail) {
             final RenderProcessGoneDetail detail = (RenderProcessGoneDetail) detailObj;
             metadata.put("did_crash", Boolean.toString(detail.didCrash()));
             metadata.put("renderer_priority_at_exit", Integer.toString(detail.rendererPriorityAtExit()));
