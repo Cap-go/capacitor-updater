@@ -26,12 +26,13 @@ let package = Package(
             ],
             path: "ios/Sources/CapacitorUpdaterPlugin",
             // capgo-updater-features:begin
-            // capgo-updater-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=true, encryption=true
-            exclude: [
-                "PreviewSession.swift"
-            ],
+            // capgo-updater-features: shakeMenu=true, preview=true, allowModifyUrl=true, allowModifyAppId=true, autoSplashscreen=true, encryption=true
+            exclude: [],
             swiftSettings: [
                 .define("CAPGO_UPDATER_SHAKE_MENU"),
+                .define("CAPGO_UPDATER_PREVIEW"),
+                .define("CAPGO_UPDATER_ALLOW_MODIFY_URL"),
+                .define("CAPGO_UPDATER_ALLOW_MODIFY_APP_ID"),
                 .define("CAPGO_UPDATER_AUTO_SPLASHSCREEN"),
                 .define("CAPGO_UPDATER_ENCRYPTION")
             ]
@@ -44,9 +45,12 @@ let package = Package(
             ],
             path: "ios/Tests/CapacitorUpdaterPluginTests",
             // capgo-updater-test-features:begin
-            // capgo-updater-test-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=true, encryption=true
+            // capgo-updater-test-features: shakeMenu=true, preview=true, allowModifyUrl=true, allowModifyAppId=true, autoSplashscreen=true, encryption=true
             swiftSettings: [
                 .define("CAPGO_UPDATER_SHAKE_MENU"),
+                .define("CAPGO_UPDATER_PREVIEW"),
+                .define("CAPGO_UPDATER_ALLOW_MODIFY_URL"),
+                .define("CAPGO_UPDATER_ALLOW_MODIFY_APP_ID"),
                 .define("CAPGO_UPDATER_AUTO_SPLASHSCREEN"),
                 .define("CAPGO_UPDATER_ENCRYPTION")
             ]
