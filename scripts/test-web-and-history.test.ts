@@ -2294,6 +2294,9 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       view[1] = 0x5678;
       const dataView = new DataView(sharedBuffer, 2, 4);
       const ownProto = JSON.parse('{"__proto__":{"route":"detail"},"ok":1}') as Record<string, unknown>;
+      const sparse = new Array<unknown>(4);
+      sparse[2] = 'detail';
+      (sparse as unknown as Record<string, unknown>).route = 'home';
       const circular: Record<string, unknown> = {
         date,
         regex,
@@ -2306,6 +2309,7 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
         viewAlias: view,
         dataView,
         ownProto,
+        sparse,
       };
       circular.self = circular;
 
@@ -2356,6 +2360,15 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       expect(Object.prototype.hasOwnProperty.call(restoredProto, '__proto__')).toBe(true);
       expect(Object.getOwnPropertyDescriptor(restoredProto, '__proto__')?.value).toEqual({ route: 'detail' });
       expect(restoredProto.ok).toBe(1);
+      const restoredSparse = restored.sparse as unknown[];
+      expect(Array.isArray(restoredSparse)).toBe(true);
+      expect(restoredSparse).toHaveLength(4);
+      expect(0 in restoredSparse).toBe(false);
+      expect(1 in restoredSparse).toBe(false);
+      expect(2 in restoredSparse).toBe(true);
+      expect(restoredSparse[2]).toBe('detail');
+      expect(3 in restoredSparse).toBe(false);
+      expect((restoredSparse as unknown as Record<string, unknown>).route).toBe('home');
       expect(restored.self).toBe(restored);
     } finally {
       Object.defineProperty(globalThis, 'structuredClone', {
