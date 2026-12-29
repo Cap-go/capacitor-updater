@@ -171,7 +171,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             // Read-only / no-op compatibility stubs stay registered even in stripped builds
             // so earlier-v9 OTA bundles awaiting them at startup do not abort before notifyAppReady().
             CAPPluginMethod(name: "resetPreview", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setShakeMenu", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "isShakeMenuEnabled", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "isShakeChannelSelectorEnabled", returnType: CAPPluginReturnPromise),
             // App Store update methods
             CAPPluginMethod(name: "getAppUpdateInfo", returnType: CAPPluginReturnPromise),
@@ -198,12 +200,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             CAPPluginMethod(name: "deletePreview", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "checkPreviewUpdate", returnType: CAPPluginReturnPromise),
             CAPPluginMethod(name: "updatePreview", returnType: CAPPluginReturnPromise)
-        ])
-        #endif
-        #if CAPGO_UPDATER_SHAKE_MENU
-        methods.append(contentsOf: [
-            CAPPluginMethod(name: "setShakeMenu", returnType: CAPPluginReturnPromise),
-            CAPPluginMethod(name: "setShakeChannelSelector", returnType: CAPPluginReturnPromise)
         ])
         #endif
         return methods
@@ -280,10 +276,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let autoUpdateModeLaunch = "onLaunch"
     static let autoUpdateModeAlways = "always"
     static let autoUpdateModeOnlyDownload = "onlyDownload"
-    #if CAPGO_UPDATER_SHAKE_MENU
     static let shakeMenuGestureShake = "shake"
     static let shakeMenuGestureThreeFingerPinch = "threeFingerPinch"
-    #endif
     #if CAPGO_UPDATER_PREVIEW
     static let previewLoaderTimeoutMs = 60000
     #endif
@@ -4770,26 +4764,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func createLoaderOverlay(
         backgroundColor: UIColor,
         isUserInteractionEnabled: Bool,
-        indicatorColor: UIColor?
+        indicatorColor: UIColor
     ) -> (container: UIView, indicator: UIActivityIndicatorView) {
         let container = UIView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.backgroundColor = backgroundColor
         container.isUserInteractionEnabled = isUserInteractionEnabled
 
-        let indicatorStyle: UIActivityIndicatorView.Style
-        if #available(iOS 13.0, *) {
-            indicatorStyle = .large
-        } else {
-            indicatorStyle = .whiteLarge
-        }
-
-        let indicator = UIActivityIndicatorView(style: indicatorStyle)
+        let indicator = UIActivityIndicatorView(style: .large)
         indicator.translatesAutoresizingMaskIntoConstraints = false
         indicator.hidesWhenStopped = false
-        if let indicatorColor = indicatorColor {
-            indicator.color = indicatorColor
-        }
+        indicator.color = indicatorColor
         indicator.startAnimating()
 
         return (container, indicator)
@@ -4826,16 +4811,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
-            let indicatorColor: UIColor?
-            if #available(iOS 13.0, *) {
-                indicatorColor = UIColor.label
-            } else {
-                indicatorColor = nil
-            }
             let overlay = self.createLoaderOverlay(
                 backgroundColor: UIColor.clear,
                 isUserInteractionEnabled: false,
-                indicatorColor: indicatorColor
+                indicatorColor: UIColor.label
             )
             self.attachLoaderOverlay(overlay, to: rootView)
             self.splashscreenLoaderContainer = overlay.container
@@ -5079,7 +5058,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    #if CAPGO_UPDATER_SHAKE_MENU
     static func normalizedShakeMenuGesture(_ value: String?) -> String {
         guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return shakeMenuGestureShake
@@ -5091,6 +5069,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return shakeMenuGestureShake
     }
 
+    #if CAPGO_UPDATER_SHAKE_MENU
     static func isSupportedShakeMenuGesture(_ value: String?) -> Bool {
         guard let value else {
             return true
@@ -5182,11 +5161,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return queued
     }
 
+    private func recordedDownloadFingerprint(bundleId: String) -> CompletedDownloadFingerprint? {
+        self.downloadLock.lock()
+        defer { self.downloadLock.unlock() }
+        return self.completedDownloadFingerprintsByBundleId[bundleId]
+    }
+
     private func preferredAutoUpdateBundle(
         existing: BundleInfo?,
         latestVersionName: String,
         offeredZipChecksum: String? = nil,
-        requestedManifestEntries: [ManifestFingerprintEntry]? = nil
+        requestedManifest: [ManifestFingerprintEntry]? = nil
     ) -> BundleInfo? {
         guard let existing else {
             return nil
@@ -5199,26 +5184,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
            self.implementation.isBundleOnDisk(id: existing.getId()) {
             return existing
         }
-        if let requestedManifestEntries,
+        // Same rule for a manifest offer: a usable lookup result recorded with that exact manifest is the right bundle.
+        if let requestedManifest,
+           self.recordedDownloadFingerprint(bundleId: existing.getId()) == .manifest(requestedManifest),
            !existing.isErrorStatus(), !existing.isDeleted(), !existing.isDeleting(), !existing.isDownloading(),
            self.implementation.isBundleOnDisk(id: existing.getId()) {
-            self.downloadLock.lock()
-            let existingRecorded = self.completedDownloadFingerprintsByBundleId[existing.getId()]
-            self.downloadLock.unlock()
-            if existingRecorded == .manifest(requestedManifestEntries) {
-                return existing
-            }
+            return existing
         }
-        // Prefer the queued bundle only when it is usable and does not carry a different manifest/ZIP fingerprint.
+        // Prefer the queued bundle only when it is usable; an errored or missing queued bundle must not
+        // displace a usable lookup result, nor may one recorded in this process with other content than the
+        // requested manifest. A queued bundle with no record keeps the legacy version-name reuse.
         if let queued = self.usableQueuedBundle(latestVersionName: latestVersionName, excluding: existing.getId()) {
-            if let requestedManifestEntries {
-                self.downloadLock.lock()
-                let queuedRecorded = self.completedDownloadFingerprintsByBundleId[queued.getId()]
-                self.downloadLock.unlock()
-                if queuedRecorded == nil || queuedRecorded == .manifest(requestedManifestEntries) {
-                    return queued
-                }
-            } else {
+            let recorded = self.recordedDownloadFingerprint(bundleId: queued.getId())
+            if requestedManifest == nil || recorded == nil || recorded == requestedManifest.map({ .manifest($0) }) {
                 return queued
             }
         }
@@ -6265,21 +6243,41 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     } ?? self.shouldRetryDownloadForMissingBundle(latestVersionName: latestVersionName)
                     // A copy whose recorded in-process manifest matches this request is complete, even when a
                     // disk lookup does not see that later same-version row. Do not take a download slot for it.
-                    // Conversely, a copy completed in this process for a different manifest or ZIP is a mismatch;
-                    // a copy with no record predates this process and keeps the legacy version-name reuse.
-                    var hasMismatchedManifestFingerprint = false
-                    if let existing = nextImpl,
+                    if let nextImpl,
                        let requestedManifestEntries,
-                       !existing.isErrorStatus(),
-                       !Self.shouldRetryDownloadForExistingBundle(existing) {
+                       !nextImpl.isErrorStatus(),
+                       !Self.shouldRetryDownloadForExistingBundle(nextImpl) {
                         self.downloadLock.lock()
-                        let currentRecorded = self.completedDownloadFingerprintsByBundleId[existing.getId()]
+                        let nextImplRecordedFingerprint = self.completedDownloadFingerprintsByBundleId[nextImpl.getId()]
                         self.downloadLock.unlock()
-                        if currentRecorded == .manifest(requestedManifestEntries) {
+                        if nextImplRecordedFingerprint == .manifest(requestedManifestEntries) {
                             prNeedsDownload = false
-                        } else if let recorded = currentRecorded ?? versionSnapshot.recordedFingerprint {
-                            hasMismatchedManifestFingerprint = recorded != .manifest(requestedManifestEntries)
                         }
+                    }
+                    // A copy completed in this process for a manifest request must carry the same manifest; a ZIP
+                    // or a different manifest is a mismatch. A copy with no record predates this process and keeps
+                    // the legacy version-name reuse.
+                    let hasMismatchedManifestFingerprint: Bool
+                    // The instance check also returns false once retries are exhausted, so incomplete rows are excluded
+                    // explicitly: a mismatch on one must not start an uncharged download past the retry cap.
+                    if let existing = nextImpl,
+                       !existing.isErrorStatus(),
+                       !Self.shouldRetryDownloadForExistingBundle(existing),
+                       !self.shouldRetryDownloadForExistingBundle(
+                           existing,
+                           latestVersionName: latestVersionName,
+                           current: current
+                       ),
+                       let requestedManifestEntries {
+                        let recorded = self.recordedDownloadFingerprint(bundleId: existing.getId())
+                            ?? versionSnapshot.recordedFingerprint
+                        if let recorded {
+                            hasMismatchedManifestFingerprint = recorded != .manifest(requestedManifestEntries)
+                        } else {
+                            hasMismatchedManifestFingerprint = false
+                        }
+                    } else {
+                        hasMismatchedManifestFingerprint = false
                     }
                     if effectiveManifest == nil && res.checksum.isEmpty && !retainedErrorBlocksAutoUpdate {
                         self.deleteStaleIncompleteBundleIfIdle(version: latestVersionName)
@@ -6344,7 +6342,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             existing: existing,
                             latestVersionName: latestVersionName,
                             offeredZipChecksum: offeredZipChecksum,
-                            requestedManifestEntries: requestedManifestEntries
+                            requestedManifest: requestedManifestEntries
                         )
                     }
                     if !needsDownload, !inFlightDownload, let active = nextImpl, active.isDownloading() {
@@ -7218,7 +7216,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         ])
     }
 
-    #if CAPGO_UPDATER_SHAKE_MENU
+    #if !CAPGO_UPDATER_SHAKE_MENU
+    private static let shakeMenuExcluded =
+        "Shake menu gestures were excluded at cap sync. Set keepShakeMenu: true or stripShakeMenu: false in plugins.CapacitorUpdater " +
+        "and run cap sync again. Enabling shakeMenu, allowShakeChannelSelector or allowPreview also keeps the code."
+    #endif
+
     @objc func setShakeMenu(_ call: CAPPluginCall) {
         guard let enabled = call.getBool("enabled") else {
             logger.error("setShakeMenu called without enabled parameter")
@@ -7226,17 +7229,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        #if CAPGO_UPDATER_SHAKE_MENU
         self.shakeMenuEnabled = enabled
         self.syncShakeMenuGestureRecognizer()
         logger.info("Shake menu \(enabled ? "enabled" : "disabled") with \(self.shakeMenuGesture) gesture")
+        #else
+        logger.warn(Self.shakeMenuExcluded)
+        #endif
         call.resolve()
-    }
-
-    @objc func isShakeMenuEnabled(_ call: CAPPluginCall) {
-        call.resolve([
-            "enabled": self.shakeMenuEnabled,
-            "gesture": self.shakeMenuGesture
-        ])
     }
 
     @objc func setShakeChannelSelector(_ call: CAPPluginCall) {
@@ -7246,10 +7246,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
+        #if CAPGO_UPDATER_SHAKE_MENU
         self.shakeChannelSelectorEnabled = enabled
         self.syncShakeMenuGestureRecognizer()
         logger.info("Shake channel selector \(enabled ? "enabled" : "disabled")")
+        #else
+        logger.warn(Self.shakeMenuExcluded)
+        #endif
         call.resolve()
+    }
+
+    #if CAPGO_UPDATER_SHAKE_MENU
+    @objc func isShakeMenuEnabled(_ call: CAPPluginCall) {
+        call.resolve([
+            "enabled": self.shakeMenuEnabled,
+            "gesture": self.shakeMenuGesture
+        ])
     }
 
     @objc func isShakeChannelSelectorEnabled(_ call: CAPPluginCall) {
@@ -7259,9 +7271,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
     #else
     @objc func isShakeMenuEnabled(_ call: CAPPluginCall) {
+        logger.warn(Self.shakeMenuExcluded)
         call.resolve([
             "enabled": false,
-            "gesture": "shake"
+            "gesture": Self.normalizedShakeMenuGesture(getStringConfig("shakeMenuGesture", defaultValue: Self.shakeMenuGestureShake))
         ])
     }
 

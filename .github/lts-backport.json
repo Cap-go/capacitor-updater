@@ -19,6 +19,7 @@
     "conflictDrafts": true,
     "codexTimeoutMs": 360000,
     "maxCommitsPerRun": 1,
+    "maxOpenPrs": 5,
     "maxBudgetDefers": 3
   },
   "targets": {

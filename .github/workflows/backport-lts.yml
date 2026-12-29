@@ -2,8 +2,8 @@ name: Backport main to LTS
 
 on:
   schedule:
-    # Daily at 6 AM UTC, same window as capacitor-plus sync
-    - cron: '0 6 * * *'
+    # Every 6 hours so LTS backports stay current without waiting a full day
+    - cron: '0 */6 * * *'
   push:
     branches:
       - main
@@ -51,7 +51,7 @@ jobs:
     if: >-
       github.event_name == 'schedule' ||
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && startsWith(github.event.head_commit.message, 'chore(release):')) ||
+      github.event_name == 'push' ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10

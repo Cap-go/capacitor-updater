@@ -1,6 +1,8 @@
-# Capacitor updater
+# Capacitor Updater Plugin: Live Updates (OTA) for Capacitor Apps
 
 Ship live updates to your Capacitor app: push JavaScript, HTML and CSS fixes to users right away without waiting for store review, with Capgo Cloud or your own server.
+
+`@capgo/capacitor-updater` is a Capacitor plugin for iOS and Android that delivers over-the-air (OTA) live updates, usable in Ionic and plain Capacitor apps.
 
 This plugin is the live update layer of [Capgo](https://capgo.app/), the AI-ready platform to build, ship, and maintain Capacitor apps: Capacitor skills and MCP servers for AI coding agents (Claude Code, Codex, Cursor, Copilot, Gemini CLI), [maintained Capacitor plugins](https://capgo.app/plugins/), [cloud native iOS/Android builds](https://capgo.app/native-build/) with App Store and Google Play publishing, live updates with channels and rollback, and release monitoring.
 
@@ -9,7 +11,7 @@ This plugin is the live update layer of [Capgo](https://capgo.app/), the AI-read
 <div align="center">
   <p><b>Capgo</b>: the AI-ready platform to build, ship, and maintain Capacitor apps. Ship live updates to your users instantly, without waiting for app store review.</p>
   <h2><a href="https://capgo.app/register/?ref=plugin_updater_v7">➡️ Get started for free</a></h2>
-  <p>14-day unlimited free trial. No credit card required</p>
+  <p>14-day free trial</p>
   <p><a href="https://capgo.app/consulting/?ref=plugin_updater_v7">Missing a feature? We'll build the plugin for you 💪</a></p>
 </div>
 
@@ -55,7 +57,7 @@ Capgo provides skills and a hosted MCP server so AI coding agents can set up and
 - **Platforms**: iOS and Android. Web is a stub for development.
 
 [![Discord](https://badgen.net/badge/icon/discord?icon=discord&label)](https://discord.com/invite/VnYRvBfgA6)
-<a href="https://discord.com/invite/VnYRvBfgA6"><img src="https://img.shields.io/discord/912707985829163099?color=%237289DA&label=Discord" alt="Discord">
+<a href="https://discord.com/invite/VnYRvBfgA6"><img src="https://img.shields.io/discord/912707985829163099?color=%237289DA&label=Discord" alt="Discord"></a>
 [![npm](https://img.shields.io/npm/dm/@capgo/capacitor-updater)](https://www.npmjs.com/package/@capgo/capacitor-updater)
 [![GitHub latest commit](https://badgen.net/github/last-commit/Cap-go/capacitor-updater/main)](https://GitHub.com/Cap-go/capacitor-updater/commit/)
 [![https://good-labs.github.io/greater-good-affirmation/assets/images/badge.svg](https://good-labs.github.io/greater-good-affirmation/assets/images/badge.svg)](https://good-labs.github.io/greater-good-affirmation)
@@ -111,94 +113,15 @@ You have 3 ways possible :
 - Use manual methods to zip, upload, download, from JS to do it when you want.
 
 ## Documentation
-The most complete [documentation here](https://capgo.app/docs/).
+
+Read the full [Capacitor Updater plugin documentation](https://capgo.app/docs/plugins/updater/) on the Capgo docs.
 
 ## Community
 Join the [discord](https://discord.gg/VnYRvBfgA6) to get help.
 
-## Migration to v9
+<a id="compatibility"></a>
 
-This version requires Capacitor 9.0.0 or later within major version 9, including the iOS listener override fix.
-Both CocoaPods and Swift Package Manager integrations require iOS 16 or later.
-
-This major version follows Capacitor major version 9. It removes every API deprecated in v8 and turns on stricter defaults.
-
-First follow the migration guide of Capacitor:
-
-[https://capacitorjs.com/docs/next/updating/9-0](https://capacitorjs.com/docs/next/updating/9-0)
-
-### Removed APIs
-
-- **Per-event listeners**: `addListener('download', ...)`, `addListener('appReady', ...)`, and every other per-event listener were removed. The plugin now emits only `updaterEvent`. Listen to it and switch on `event.type`; `event.data` is the payload the old listener received:
-
-  ```typescript
-  // Before (v8)
-  CapacitorUpdater.addListener('download', (info) => console.log(info.percent));
-  CapacitorUpdater.addListener('appReady', (info) => console.log(info.status));
-
-  // After (v9)
-  CapacitorUpdater.addListener('updaterEvent', (event) => {
-    switch (event.type) {
-      case 'download':
-        console.log(event.data.percent);
-        break;
-      case 'appReady':
-        console.log(event.data.status);
-        break;
-    }
-  });
-  ```
-
-  Native code no longer sends the per-event names, so a listener registered with an old name never fires.
-- **`majorAvailable` event and `MajorAvailableEvent` type**: use the `breakingAvailable` type of `updaterEvent` and `BreakingAvailableEvent`.
-- **`LatestVersion.major`**: use `LatestVersion.breaking`.
-- **`directUpdate` config**: use the `autoUpdate` string modes. The plugin ignores `directUpdate` and logs an error at startup when it is still set.
-
-  | v8 config | v9 config |
-  | --- | --- |
-  | `autoUpdate: true, directUpdate: false` | `autoUpdate: true` (or `"atBackground"`) |
-  | `autoUpdate: true, directUpdate: true` | `autoUpdate: "always"` |
-  | `autoUpdate: true, directUpdate: "always"` | `autoUpdate: "always"` |
-  | `autoUpdate: true, directUpdate: "atInstall"` | `autoUpdate: "atInstall"` |
-  | `autoUpdate: true, directUpdate: "onLaunch"` | `autoUpdate: "onLaunch"` |
-- **Base64 encrypted checksums**: the native code only accepts the hex checksum format that the Capgo CLI has produced since plugin versions 5.30.0, 6.30.0 and 7.30.0. Re-upload bundles made with an older CLI. The CRC32 checksum labels were removed too: SHA-256 is the only supported checksum.
-- **Encrypted checksums that sign only the decrypted bundle**: for encrypted bundles and encrypted delta files, v9 checks the downloaded encrypted bytes against the signed checksum before it decrypts anything. The checksum must sign the SHA-256 of the bundle (or file) followed by the SHA-256 of the encrypted bytes. The Capgo CLI produces this format when it detects `@capgo/capacitor-updater` 9 in the project: upload encrypted bundles with `npx @capgo/cli@latest`, and re-upload encrypted bundles made with an older CLI. Unencrypted bundles are not affected.
-
-  This format only works on v9. A v8 app that receives an encrypted bundle signed this way fails its checksum check, deletes the download, and stays on its current bundle until the native app is upgraded to v9. If v8 apps are still in the field, make sure they never receive these bundles. For example, keep them on a channel that only serves bundles uploaded for v8.
-- **Android `CapgoUpdater.autoReset()`** without arguments: call `autoReset(currentNativeBuildVersion)`.
-
-### New defaults
-
-| Option | v8 default | v9 default | Keep the v8 behavior |
-| --- | --- | --- | --- |
-| `builtinMinimum` | `false` | `true` | `builtinMinimum: false` if you version web bundles independently of the native app |
-| `persistCustomId` | `false` | `true` | `persistCustomId: false` to keep the custom ID for the current session only |
-
-`httpsOnly` stays `true` (the default since 8.54.0).
-
-## Migration to v8
-
-This major version is here to follow Capacitor major version 8
-
-First follow the migration guide of Capacitor:
-
-[https://capacitorjs.com/docs/updating/8-0](https://capacitorjs.com/docs/updating/8-0/)
-
-## Migration to v7.34
-
-- **Channel storage change**: `setChannel()` now stores channel assignments locally on the device instead of in the cloud. This provides better offline support and reduces backend load.
-  - Channel assignments persist between app restarts
-  - Use `unsetChannel()` to clear the local assignment and revert to `defaultChannel`
-  - Old devices (< v7.34.0) use now a KV storage to prevent overload the primary DB of Capgo
-- **New event**: Listen to the `channelPrivate` event to handle cases where a user tries to assign themselves to a private channel (one that doesn't allow self-assignment). See example in the `setChannel()` documentation above.
-
-## Migration to v7
-
-The minimum iOS version is now **15.0** to match Capacitor 7/8 requirements.
-
-The plugin has no third-party iOS dependencies besides Capacitor: ZIP extraction uses a built-in reader on top of Apple's native `Compression` framework, and networking uses `URLSession`.
-
-## Compatibility
+## Capacitor version compatibility
 
 | Plugin version | Capacitor compatibility | Maintained        |
 | -------------- | ----------------------- | ----------------- |
@@ -242,7 +165,9 @@ Add the `NSPrivacyAccessedAPICategoryUserDefaults` dictionary key to your [Priva
 
 We recommend to declare [`CA92.1`](https://developer.apple.com/documentation/bundleresources/privacy_manifest_files/describing_use_of_required_reason_api#4278401) as the reason for accessing the [`UserDefaults`](https://developer.apple.com/documentation/foundation/userdefaults) API.
 
-## Installation
+<a id="installation"></a>
+
+## Install the Capacitor Updater plugin
 
 You can use our AI-Assisted Setup to install the plugin. Add the Capgo skills to your AI tool using the following command:
 
@@ -404,6 +329,8 @@ Live updates of JavaScript, HTML, and CSS are allowed on Google Play and the App
 
 JavaScript loaded at runtime must still respect the rest of the Play policies. Capacitor-updater only ships that JavaScript bundle. It cannot change native code, permissions, or the store binary.
 
+Show the same in-app live update disclosure described in [Disclose live updates](#disclose-live-updates-guideline-2519), so Android users get the same information as iOS users.
+
 #### App Store
 
 Section **3.3.1(B) Executable Code** of the [Apple Developer Program License Agreement](https://developer.apple.com/support/terms/apple-developer-program-license-agreement/) allows interpreted code:
@@ -412,7 +339,31 @@ Section **3.3.1(B) Executable Code** of the [Apple Developer Program License Agr
 
 A bundle that keeps the app's reviewed purpose, stays in the sandbox, and does not open a store for other apps is inside that rule.
 
-A reviewer can still misread the binary or the launch UI and reject the build. On iOS that usually arrives as [Guideline 2.5.2](https://developer.apple.com/app-store/review/guidelines/#software-requirements). It is rare. Reply in the store console and explain that the plugin downloads interpreted JavaScript, HTML, and CSS for the existing WebView, which the rules above permit, and that it does not download native executable code. Following the recommendations in this README is what keeps that from happening: ship a plugin build new enough that the old `autoSplashscreen` selector code is gone, and do not mention updates, live updates, or remote updates anywhere in the app.
+A reviewer can still misread the binary or the launch UI and reject the build. On iOS that usually arrives as [Guideline 2.5.2](https://developer.apple.com/app-store/review/guidelines/#software-requirements). It is rare. Reply in the store console and explain that the plugin downloads interpreted JavaScript, HTML, and CSS for the existing WebView, which the rules above permit, and that it does not download native executable code. Following the recommendations in this README is what keeps that from happening: ship a plugin build new enough that the old `autoSplashscreen` selector code is gone, and disclose live updates as described below.
+
+#### Disclose live updates (Guideline 2.5.19)
+
+On October 16, 2026 Apple added [Guideline 2.5.19](https://developer.apple.com/app-store/review/guidelines/#software-requirements) ([Apple news post](https://developer.apple.com/news/?id=92th7e5i)): apps must not include hidden, dormant, or undocumented features, and the app's functionality must be clear to end users and App Review. Hiding features is grounds for removal of the app and termination of the developer account. [Guideline 2.3.1(a)](https://developer.apple.com/app-store/review/guidelines/#accurate-metadata) also requires changes to be described with specificity in the Notes for Review. Live updates stay allowed under 3.3.1(B) and 2.5.2, but they must not be kept secret. Older advice to avoid mentioning updates in the app no longer applies.
+
+Do all of the following:
+
+- **Tell users in the app.** Add a short line where users look for app info, such as the Settings, About, or Info screen. A reviewer must reach it in a few taps without a special account state. Use the app's existing translations and styling. Suggested text:
+
+  > **Live updates**
+  >
+  > {App} uses Capgo live updates to deliver bug fixes and small improvements between App Store and Google Play releases. Live updates only change the app's web content. New features and permissions always come through a store update.
+
+  If the screen does not already show it, also show the running versions, for example `Version {native}` and, when a live update is installed, `· update {bundle}`. Read them from `CapacitorUpdater.current()` and `CapacitorUpdater.getBuiltinVersion()`.
+
+- **Tell App Review.** Add this block to App Store Connect > App Review Information > Notes on every submission, after any existing test steps or demo account details:
+
+  ```text
+  Live updates disclosure (Capgo):
+  {App} is built with Capacitor and uses Capgo (capgo.app), a live update service, so we can ship bug fixes quickly between App Store releases. Live updates only replace the app's web layer (HTML, CSS and JavaScript run by WKWebView). They never download or run native code, never change the app's primary purpose, and never add features or permissions that were not reviewed. Any change to native code, permissions or the app's purpose ships as a new build through App Review. The app states this to users in {where, e.g. Settings > About}. This follows section 3.3.1(B) of the Apple Developer Program License Agreement and App Review Guidelines 2.5.2 and 2.5.19.
+  ```
+
+- **Never use live updates to hide or unlock unreviewed features.** Do not ship dormant code in the reviewed build and switch it on later with a bundle, a channel, or a remote flag. Features, permission prompts, and changes to the app's purpose go through a new native build and App Review.
+- **Never detect reviewers.** Do not change what the app shows or does based on whether it thinks a reviewer is using it. Reviewers must see the same app that users get.
 
 To further remain in compliance with Apple's guidelines, we suggest that App Store-distributed apps don't enable the `Force update` scenario, since in the [App Store Review Guidelines](https://developer.apple.com/app-store/review/guidelines/) it is written that:
 
@@ -424,7 +375,7 @@ This is not a problem for the default behavior of background update, since it wo
 
 Keep the app on the web assets shipped in the submitted native binary throughout Apple App Store and Google Play review. Applying a live update during review can reload the app, interrupt the reviewer's session, or change the behavior they are reviewing.
 
-Capgo Cloud blocks update requests from known Apple and Google datacenter networks by default to prevent live updates from reaching review devices on those networks. Keep the app's **Block provider infrastructure requests** setting enabled. This protection runs on Capgo's server and depends on recognizing the request's network; it does not detect every review session or pause updates for all users while a store review is in progress.
+Capgo Cloud blocks update requests from known Apple and Google datacenter networks by default to prevent live updates from reaching review devices on those networks. Keep the app's **Block provider infrastructure requests** setting enabled. Its purpose is to keep review devices on the web assets of the build under review, so the reviewer sees what was submitted. It does not change the app's features, and it must not be used to show reviewers something different from what users get. This protection runs on Capgo's server and depends on recognizing the request's network; it does not detect every review session or pause updates for all users while a store review is in progress. It only blocks new requests; it cannot remove a bundle that is already downloaded or queued on the device. Keep `resetWhenUpdate` at its default `true` for builds you submit: installing the submitted native build then deletes bundles downloaded for earlier native versions, and a fresh install has none. The reset is triggered by a change of the native build number (`CFBundleVersion` on iOS, `versionCode` on Android), so give every submitted build a build number the device has not had before, even when the marketing version changes. A device can then only get a bundle by fetching one for the submitted native version, so to cover review traffic from unrecognized networks, serve no bundle for that native version until review is complete, as described below.
 
 If you self-host, manage updates manually, or disable this protection, you must provide your own way to prevent live updates from disturbing review. The same applies if review traffic does not use a recognized network. For example, pause update delivery for the submitted native version or use a dedicated channel that serves no live updates until review is complete. In manual flows, guard calls such as `download()`, `next()`, and `set()`, and prevent already downloaded or queued bundles from being applied during review. Hiding an update message does not prevent the update itself.
 
@@ -432,9 +383,9 @@ Before submitting, test a fresh install and an upgrade from the previous store v
 
 #### Good practice for App Store review
 
-Do not tell the user the app is updating. In any UI the user can see, including copy on top of the splash screen, settings, and buttons, do not say "update", "live update", "remote update", "OTA", "downloading", or "installing". A progress bar is fine when its label describes tailoring the experience, for example "Tailoring your experience…". Calling that wait an update reads as the app installing behavior that was not in the reviewed binary.
+Be honest about live updates in the UI. Since [Guideline 2.5.19](#disclose-live-updates-guideline-2519), hiding them is the risk, not mentioning them. Describe live updates in Settings or About as shown above. If you show progress while a bundle downloads, label it plainly, for example "Downloading the latest fixes…". Do not disguise the download as something else.
 
-Do not add a button such as "Update the app" or "Apply update" to trigger the bundle. If you need the user to continue, the furthest the UI should go is asking them to reopen the app, for example "Please reopen the app". Do not say that reopening applies an update.
+Keep the update flow unobtrusive. With the default settings, a downloaded bundle is applied when the app moves to the background or on the next launch, so it needs no UI. Do not block use of the app until the user applies a bundle, and do not force the update (see the `Force update` note above). If you ask the user to reopen the app, you may say that it applies the latest fixes. Never present a live update as a new feature: new features ship in a native build that goes through App Review.
 
 For the iOS plugin version that removes the `autoSplashscreen` code App Review flags, see [Instant apply](#instant-apply-always-atinstall-onlaunch).
 
@@ -498,9 +449,11 @@ CapacitorUpdater can be configured with these options:
 | **`keepUrlPathAfterReload`**           | <code>boolean</code>                                                                                       | Configure the plugin to keep the URL path after a reload. WARNING: When a reload is triggered, 'window.history' will be cleared.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | <code>false</code>                                                                         | 6.8.0   |
 | **`disableJSLogging`**                 | <code>boolean</code>                                                                                       | Disable the JavaScript logging of the plugin. if true, the plugin will not log to the JavaScript console. only the native log will be done                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | <code>false</code>                                                                         | 7.3.0   |
 | **`osLogging`**                        | <code>boolean</code>                                                                                       | Enable OS-level logging. When enabled, logs are written to the system log which can be inspected in production builds. - **iOS**: Uses os_log instead of Swift.print, logs accessible via Console.app or Instruments - **Android**: Logs to Logcat (android.util.Log) When set to false, system logging is disabled on both platforms (only JavaScript console logging will occur if enabled). This is useful for debugging production apps (App Store/TestFlight builds on iOS, or production APKs on Android).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | <code>true</code>                                                                          | 8.42.0  |
-| **`shakeMenu`**                        | <code>boolean</code>                                                                                       | Enable the native preview menu gesture while a preview session is active. Outside preview sessions this preview menu is ignored, unless {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled. Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before running `cap sync`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | <code>false</code>                                                                         | 7.5.0   |
+| **`shakeMenu`**                        | <code>boolean</code>                                                                                       | Enable the native preview menu gesture while a preview session is active. Outside preview sessions this preview menu is ignored, unless {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled. By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true` to keep it, or use `keepShakeMenu: true` to enable it only at runtime.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | <code>false</code>                                                                         | 7.5.0   |
+| **`keepShakeMenu`**                    | <code>boolean</code>                                                                                       | Keep the native gesture code on iOS and Android without enabling either menu at startup. Set this to `true` before running `cap sync` if you use `setShakeMenu` or `setShakeChannelSelector` to enable a menu at runtime. This takes precedence over `stripShakeMenu: true`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | <code>false</code>                                                                         |         |
+| **`stripShakeMenu`**                   | <code>boolean</code>                                                                                       | Strip native shake and three-finger pinch gestures during `cap sync`. Set this to `false` to keep the code, just like `keepShakeMenu: true`. If any of `shakeMenu`, `allowShakeChannelSelector`, `allowPreview` or `keepShakeMenu` is `true`, the code stays in the build even when this option is `true`. The Capacitor 5 CLI skips plugin sync hooks, so the `lts-v5` package ships with gesture support compiled in. These sync options have no effect on Capacitor 5.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | <code>true</code>                                                                          |         |
 | **`shakeMenuGesture`**                 | <code><a href="#shakemenugesture">ShakeMenuGesture</a></code>                                              | Choose which native gesture opens the preview/channel menu. This applies to both {@link PluginsConfig.CapacitorUpdater.shakeMenu} and {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}. Only available for Android and iOS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | <code>'shake'</code>                                                                       | 8.48.0  |
-| **`allowShakeChannelSelector`**        | <code>boolean</code>                                                                                       | Enable the native menu gesture to show a channel selector menu for switching between update channels. If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active, the shake menu includes both preview actions and channel switching. The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}. Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before running `cap sync`. Only available for Android and iOS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | <code>false</code>                                                                         | 8.43.0  |
+| **`allowShakeChannelSelector`**        | <code>boolean</code>                                                                                       | Enable the native menu gesture to show a channel selector menu for switching between update channels. If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active, the shake menu includes both preview actions and channel switching. The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}. By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true` to keep it, or use `keepShakeMenu: true` to enable it only at runtime. Only available for Android and iOS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | <code>false</code>                                                                         | 8.43.0  |
 | **`nativeUpdatePrompt`**               | <code>boolean</code>                                                                                       | When enabled, show a native dialog prompting the user to install a newer native app from the App Store or Play Store. The prompt appears when a live update is blocked because the device native app is too old, including backend `disable_auto_update_*` responses, `store_update_required`, and `breakingAvailable` flows. Only available for Android and iOS. No-op on web.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | <code>false</code>                                                                         | 8.53.0  |
 | **`nativeUpdatePromptTitle`**          | <code>string</code>                                                                                        | Optional title for the native store update dialog shown when {@link PluginsConfig.CapacitorUpdater.nativeUpdatePrompt} is enabled. Only available for Android and iOS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | <code>"Update available"</code>                                                            | 8.53.0  |
 | **`nativeUpdatePromptMessage`**        | <code>string</code>                                                                                        | Optional message body for the native store update dialog shown when {@link PluginsConfig.CapacitorUpdater.nativeUpdatePrompt} is enabled. Only available for Android and iOS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | <code>A short message explaining that a newer native app is available in the store.</code> | 8.53.0  |
@@ -558,6 +511,8 @@ In `capacitor.config.json`:
       "disableJSLogging": undefined,
       "osLogging": undefined,
       "shakeMenu": undefined,
+      "keepShakeMenu": undefined,
+      "stripShakeMenu": undefined,
       "shakeMenuGesture": undefined,
       "allowShakeChannelSelector": undefined,
       "nativeUpdatePrompt": undefined,
@@ -623,6 +578,8 @@ const config: CapacitorConfig = {
       disableJSLogging: undefined,
       osLogging: undefined,
       shakeMenu: undefined,
+      keepShakeMenu: undefined,
+      stripShakeMenu: undefined,
       shakeMenuGesture: undefined,
       allowShakeChannelSelector: undefined,
       nativeUpdatePrompt: undefined,
@@ -642,6 +599,88 @@ export default config;
 
 </docgen-config>
 
+## Migration to v9
+
+This version requires Capacitor 9.0.0 or later within major version 9, including the iOS listener override fix.
+Both CocoaPods and Swift Package Manager integrations require iOS 16 or later.
+
+This major version follows Capacitor major version 9. It removes every API deprecated in v8 and turns on stricter defaults.
+
+First follow the migration guide of Capacitor:
+
+[https://capacitorjs.com/docs/next/updating/9-0](https://capacitorjs.com/docs/next/updating/9-0)
+
+### Removed APIs
+
+- **Per-event listeners**: `addListener('download', ...)`, `addListener('appReady', ...)`, and every other per-event listener were removed. The plugin now emits only `updaterEvent`. Listen to it and switch on `event.type`; `event.data` is the payload the old listener received:
+
+  ```typescript
+  // Before (v8)
+  CapacitorUpdater.addListener('download', (info) => console.log(info.percent));
+  CapacitorUpdater.addListener('appReady', (info) => console.log(info.status));
+
+  // After (v9)
+  CapacitorUpdater.addListener('updaterEvent', (event) => {
+    switch (event.type) {
+      case 'download':
+        console.log(event.data.percent);
+        break;
+      case 'appReady':
+        console.log(event.data.status);
+        break;
+    }
+  });
+  ```
+
+  Native code no longer sends the per-event names, so a listener registered with an old name never fires.
+- **`majorAvailable` event and `MajorAvailableEvent` type**: use the `breakingAvailable` type of `updaterEvent` and `BreakingAvailableEvent`.
+- **`LatestVersion.major`**: use `LatestVersion.breaking`.
+- **`directUpdate` config**: use the `autoUpdate` string modes. The plugin ignores `directUpdate` and logs an error at startup when it is still set.
+
+  | v8 config | v9 config |
+  | --- | --- |
+  | `autoUpdate: true, directUpdate: false` | `autoUpdate: true` (or `"atBackground"`) |
+  | `autoUpdate: true, directUpdate: true` | `autoUpdate: "always"` |
+  | `autoUpdate: true, directUpdate: "always"` | `autoUpdate: "always"` |
+  | `autoUpdate: true, directUpdate: "atInstall"` | `autoUpdate: "atInstall"` |
+  | `autoUpdate: true, directUpdate: "onLaunch"` | `autoUpdate: "onLaunch"` |
+- **Base64 encrypted checksums**: the native code only accepts the hex checksum format that the Capgo CLI has produced since plugin versions 5.30.0, 6.30.0 and 7.30.0. Re-upload bundles made with an older CLI. The CRC32 checksum labels were removed too: SHA-256 is the only supported checksum.
+- **Encrypted checksums that sign only the decrypted bundle**: for encrypted bundles and encrypted delta files, v9 checks the downloaded encrypted bytes against the signed checksum before it decrypts anything. The checksum must sign the SHA-256 of the bundle (or file) followed by the SHA-256 of the encrypted bytes. The Capgo CLI produces this format when it detects `@capgo/capacitor-updater` 9 in the project: upload encrypted bundles with `npx @capgo/cli@latest`, and re-upload encrypted bundles made with an older CLI. Unencrypted bundles are not affected.
+
+  This format only works on v9. A v8 app that receives an encrypted bundle signed this way fails its checksum check, deletes the download, and stays on its current bundle until the native app is upgraded to v9. If v8 apps are still in the field, make sure they never receive these bundles. For example, keep them on a channel that only serves bundles uploaded for v8.
+- **Android `CapgoUpdater.autoReset()`** without arguments: call `autoReset(currentNativeBuildVersion)`.
+
+### New defaults
+
+| Option | v8 default | v9 default | Keep the v8 behavior |
+| --- | --- | --- | --- |
+| `builtinMinimum` | `false` | `true` | `builtinMinimum: false` if you version web bundles independently of the native app |
+| `persistCustomId` | `false` | `true` | `persistCustomId: false` to keep the custom ID for the current session only |
+
+`httpsOnly` stays `true` (the default since 8.54.0).
+
+## Migration to v8
+
+This major version is here to follow Capacitor major version 8
+
+First follow the migration guide of Capacitor:
+
+[https://capacitorjs.com/docs/updating/8-0](https://capacitorjs.com/docs/updating/8-0/)
+
+## Migration to v7.34
+
+- **Channel storage change**: `setChannel()` now stores channel assignments locally on the device instead of in the cloud. This provides better offline support and reduces backend load.
+  - Channel assignments persist between app restarts
+  - Use `unsetChannel()` to clear the local assignment and revert to `defaultChannel`
+  - Old devices (< v7.34.0) use now a KV storage to prevent overload the primary DB of Capgo
+- **New event**: Listen to the `channelPrivate` event to handle cases where a user tries to assign themselves to a private channel (one that doesn't allow self-assignment). See example in the `setChannel()` documentation above.
+
+## Migration to v7
+
+The minimum iOS version is now **15.0** to match Capacitor 7/8 requirements.
+
+The plugin has no third-party iOS dependencies besides Capacitor: ZIP extraction uses a built-in reader on top of Apple's native `Compression` framework, and networking uses `URLSession`.
+
 <!-- capgo-related-plugins:start -->
 ## Related Capgo Plugins
 
@@ -654,7 +693,9 @@ If you only need one isolated capability from this plugin without the full featu
 
 <!-- capgo-related-plugins:end -->
 
-## API
+<a id="api"></a>
+
+## Capacitor Updater plugin API
 
 <docgen-index>
 <!--Auto-generated, compact index-->
@@ -1955,6 +1996,10 @@ shown outside preview sessions when {@link PluginsConfig.CapacitorUpdater.allowS
 This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
 
+Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+warns and leaves the menu disabled. Use {@link isShakeMenuEnabled} to confirm the current state.
+To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
+
 | Param         | Type                                                                |
 | ------------- | ------------------------------------------------------------------- |
 | **`options`** | <code><a href="#setshakemenuoptions">SetShakeMenuOptions</a></code> |
@@ -1974,6 +2019,7 @@ Check if the native preview menu gesture is currently enabled.
 
 Returns the current state of the shake menu feature that can be toggled via
 {@link setShakeMenu} or configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
+If `cap sync` stripped the gesture code, this call warns and returns `enabled: false` with the gesture.
 
 Use this to:
 - Check if debug features are enabled
@@ -2001,6 +2047,10 @@ both preview actions and channel switching.
 
 This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
+
+Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+warns and leaves the menu disabled. Use {@link isShakeChannelSelectorEnabled} to confirm the current state.
+To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
 
 | Param         | Type                                                                                      |
 | ------------- | ----------------------------------------------------------------------------------------- |
@@ -2952,7 +3002,7 @@ CapacitorUpdater.addListener('updaterEvent', (event) => {
 });
 ```
 
-On iOS, a progress bar is fine. Do not label it as an update, a live update, a remote update, or a download, and do not add an "Apply update" button. Describe the wait as tailoring the experience, for example "Tailoring your experience…". If the user must continue, ask them to reopen the app. See [Good practice for App Store review](#good-practice-for-app-store-review).
+On iOS, a progress bar is fine. Label it plainly, for example "Downloading the latest fixes…", and do not block use of the app until the user applies the bundle. If the user must continue, ask them to reopen the app, but only once the bundle is queued. With `autoUpdate: "onlyDownload"`, a completed download is not queued automatically, so call `next()` first or reopening will not apply it. See [Good practice for App Store review](#good-practice-for-app-store-review) and [Disclose live updates](#disclose-live-updates-guideline-2519).
 
 ### Inspiration
 

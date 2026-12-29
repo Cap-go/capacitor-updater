@@ -1807,18 +1807,23 @@ public class CapgoUpdater {
         return 0;
     }
 
-    /** Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric. */
+    /** Returns whether {@code c} is an ASCII decimal digit ({@code 0} through {@code 9}). */
     private static boolean isAsciiDigit(final char c) {
         return c >= '0' && c <= '9';
     }
 
+    /**
+     * Parses major, minor, patch as arbitrary-precision integers; returns null when the core is not numeric.
+     * The first character after whitespace removal must be an ASCII digit. Each dot-separated component uses only its
+     * leading run of ASCII {@code 0-9} digits (Unicode decimal digits elsewhere in the component are ignored).
+     */
     static BigInteger[] parseCoreVersionComponents(final String version) {
         final String withoutBuild = stripBuildMetadata(version);
         if (withoutBuild == null) {
             return null;
         }
-        // Same order as iOS: drop whitespace first, so " 2.0.0" is read as 2.0.0 on both platforms.
-        final String core = withoutBuild.replaceAll("\\s", "");
+        // Drop leading, trailing, and delimiter whitespace, but end the numeric prefix when ASCII or Unicode whitespace separates digits.
+        final String core = Version.stripWhitespaceWithoutJoiningDigits(withoutBuild);
         if (core.isEmpty() || !isAsciiDigit(core.charAt(0))) {
             return null;
         }
@@ -2271,7 +2276,7 @@ public class CapgoUpdater {
         return fileHash;
     }
 
-    private boolean isManifestEntryAvailableLocally(final JSONObject entry, final String sessionKey) {
+    private boolean isManifestEntryAvailableLocally(final JSONObject entry, final String sessionKey, final File cacheFolder) {
         final String fileName = entry.optString("file_name", "");
         final String fileHash = resolveManifestFileHash(entry, sessionKey);
         if (fileName.isEmpty() || fileHash.isEmpty() || this.context() == null) {
@@ -2282,7 +2287,6 @@ public class CapgoUpdater {
         final String fileNameWithoutPath = new File(fileName).getName();
         final String cacheBaseName = isBrotli ? fileNameWithoutPath.substring(0, fileNameWithoutPath.length() - 3) : fileNameWithoutPath;
         if (isSafeCacheHash(fileHash)) {
-            final File cacheFolder = new File(this.context().getCacheDir(), "capgo_downloads");
             final File cacheFile = new File(cacheFolder, fileHash + "_" + cacheBaseName);
             // Cache files are named `{hash}_{filename}` and were checksum-verified
             // when written. Re-hashing every hit re-reads the whole bundle and
@@ -2336,10 +2340,24 @@ public class CapgoUpdater {
     // enough for non-empty files; empty files are reused only for the empty SHA-256.
     // CRC32 (8 hex) is too collision-prone to trust without a re-read.
     static boolean isReusableCacheFile(final File file, final String expectedHash) {
-        if (file == null || !file.isFile() || !isSafeCacheHash(expectedHash) || expectedHash.length() != 64) {
+        if (file == null || !isSafeCacheHash(expectedHash) || expectedHash.length() != 64) {
             return false;
         }
-        final long length = file.length();
+        long length;
+        try {
+            final android.system.StructStat stat = android.system.Os.stat(file.getPath());
+            if (!android.system.OsConstants.S_ISREG(stat.st_mode)) {
+                return false;
+            }
+            length = stat.st_size;
+        } catch (android.system.ErrnoException missing) {
+            return false;
+        } catch (Throwable unavailable) {
+            if (!file.isFile()) {
+                return false;
+            }
+            length = file.length();
+        }
         if (length > DownloadService.MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
             return false;
         }
@@ -2351,9 +2369,10 @@ public class CapgoUpdater {
 
     public JSONArray getMissingBundleFiles(final JSONArray manifest, final String sessionKey) throws JSONException {
         final JSONArray missing = new JSONArray();
+        final File cacheFolder = this.context() != null ? new File(this.context().getCacheDir(), "capgo_downloads") : null;
         for (int i = 0; i < manifest.length(); i++) {
             final JSONObject entry = manifest.getJSONObject(i);
-            if (!isManifestEntryAvailableLocally(entry, sessionKey)) {
+            if (!isManifestEntryAvailableLocally(entry, sessionKey, cacheFolder)) {
                 missing.put(entry);
             }
         }
@@ -3187,6 +3206,7 @@ public class CapgoUpdater {
                         String version = outputData.getString(DownloadService.VERSION);
                         String sessionKey = outputData.getString(DownloadService.SESSIONKEY);
                         String checksum = outputData.getString(DownloadService.CHECKSUM);
+                        String streamedSha256 = outputData.getString(DownloadService.STREAMED_SHA256);
                         boolean isManifest = outputData.getBoolean(DownloadService.IS_MANIFEST, false);
 
                         dispatchDownloadFinalization(
@@ -3212,7 +3232,8 @@ public class CapgoUpdater {
                                         setNext,
                                         isManifest,
                                         downloadContext,
-                                        finalization
+                                        finalization,
+                                        streamedSha256
                                     );
                                     if (finalization.cancelled) {
                                         return;
@@ -3767,9 +3788,25 @@ public class CapgoUpdater {
         BackgroundDownloadContext downloadContext,
         DownloadFinalization finalization
     ) {
+        return this.finishDownload(id, dest, version, sessionKey, checksumRes, setNext, isManifest, downloadContext, finalization, null);
+    }
+
+    private Boolean finishDownload(
+        String id,
+        String dest,
+        String version,
+        String sessionKey,
+        String checksumRes,
+        Boolean setNext,
+        Boolean isManifest,
+        BackgroundDownloadContext downloadContext,
+        DownloadFinalization finalization,
+        String streamedSha256
+    ) {
         File downloaded = null;
         File extractedDir = null;
         String checksum = "";
+        final String validStreamedSha256 = CryptoCipher.isSha256Hex(streamedSha256) ? streamedSha256 : null;
 
         try {
             this.requireSessionKeyForEncryptedUpdate(sessionKey);
@@ -3785,8 +3822,8 @@ public class CapgoUpdater {
                         final CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(checksumRes, publicKey);
                         CryptoCipher.DecryptionSession session = new CryptoCipher.DecryptionSession(publicKey, sessionKey);
                         if (session.isEncrypted()) {
-                            java.security.MessageDigest plaintext = java.security.MessageDigest.getInstance("SHA-256");
-                            session.decryptFile(downloaded, downloaded, signed.ciphertext, false, null, plaintext);
+                            java.security.MessageDigest plaintext = CryptoCipher.acquireSha256();
+                            session.decryptFile(downloaded, downloaded, signed.ciphertext, false, null, plaintext, validStreamedSha256);
                             checksum = CryptoCipher.digestToHex(plaintext);
                         }
                         expectedChecksum = signed.plain;
@@ -3799,7 +3836,9 @@ public class CapgoUpdater {
                         throw decryptError;
                     }
                 }
-                if (checksum.isEmpty()) checksum = CryptoCipher.calcChecksum(downloaded);
+                if (checksum.isEmpty()) {
+                    checksum = validStreamedSha256 != null ? validStreamedSha256 : CryptoCipher.calcChecksum(downloaded);
+                }
                 CryptoCipher.logChecksumInfo("Calculated checksum", checksum);
                 CryptoCipher.logChecksumInfo("Expected checksum", expectedChecksum);
                 if (!expectedChecksum.equalsIgnoreCase(checksum)) {

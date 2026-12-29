@@ -92,6 +92,9 @@ import org.json.JSONObject;
 @CapacitorPlugin(name = "CapacitorUpdater")
 public class CapacitorUpdaterPlugin extends Plugin {
 
+    static final String SHAKE_MENU_EXCLUDED =
+        "Shake menu gestures were excluded at cap sync. Set keepShakeMenu: true or stripShakeMenu: false in plugins.CapacitorUpdater " +
+        "and run cap sync again. Enabling shakeMenu, allowShakeChannelSelector or allowPreview also keeps the code.";
     static final String SHAKE_MENU_GESTURE_SHAKE = "shake";
     static final String SHAKE_MENU_GESTURE_THREE_FINGER_PINCH = "threeFingerPinch";
 
@@ -2944,11 +2947,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         };
 
         this.bridge.addWebViewListener(this.webViewStatsListener);
-        // Keep RenderProcessGoneDetail off the Plugin class method table and off this
-        // listener so Android < 8 (API 26) does not crash during plugin reflection.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            this.installWebViewRenderProcessGoneReporter();
-        }
+        this.installWebViewRenderProcessGoneReporter();
         this.evaluateWebViewStatsReporterScript(webView, script);
     }
 
@@ -3091,9 +3090,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         metadata.put("error_type", "render_process_gone");
         metadata.put("source", "android_on_render_process_gone");
         metadata.put("timestamp", Long.toString(System.currentTimeMillis()));
-        // Parameter typed as Object so Android < 8 ART does not resolve
-        // RenderProcessGoneDetail while reflecting CapacitorUpdaterPlugin methods.
-        if (detailObj != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (detailObj instanceof RenderProcessGoneDetail) {
             final RenderProcessGoneDetail detail = (RenderProcessGoneDetail) detailObj;
             metadata.put("did_crash", Boolean.toString(detail.didCrash()));
             metadata.put("renderer_priority_at_exit", Integer.toString(detail.rendererPriorityAtExit()));
@@ -11500,11 +11497,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             call.reject("setShakeMenu called without enabled parameter");
             return;
         }
-        if (Boolean.TRUE.equals(enabled) && !ShakeMenuFactory.isSupported()) {
-            logger.error("setShakeMenu called while shake menu native code is excluded");
-            call.reject(
-                "Shake menu native code is excluded. Set shakeMenu or allowShakeChannelSelector to true in capacitor.config and run cap sync."
-            );
+        if (!ShakeMenuFactory.isSupported()) {
+            logger.warn(SHAKE_MENU_EXCLUDED);
+            call.resolve();
             return;
         }
 
@@ -11519,7 +11514,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
     public void isShakeMenuEnabled(final PluginCall call) {
         try {
             final JSObject ret = new JSObject();
-            ret.put("enabled", this.shakeMenuEnabled);
+            final boolean supported = ShakeMenuFactory.isSupported();
+            if (!supported) {
+                logger.warn(SHAKE_MENU_EXCLUDED);
+            }
+            ret.put("enabled", supported && this.shakeMenuEnabled);
             ret.put("gesture", this.shakeMenuGesture);
             call.resolve(ret);
         } catch (final Exception e) {
@@ -11536,11 +11535,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             call.reject("setShakeChannelSelector called without enabled parameter");
             return;
         }
-        if (Boolean.TRUE.equals(enabled) && !ShakeMenuFactory.isSupported()) {
-            logger.error("setShakeChannelSelector called while shake menu native code is excluded");
-            call.reject(
-                "Shake channel selector native code is excluded. Set allowShakeChannelSelector to true in capacitor.config and run cap sync."
-            );
+        if (!ShakeMenuFactory.isSupported()) {
+            logger.warn(SHAKE_MENU_EXCLUDED);
+            call.resolve();
             return;
         }
 

@@ -5053,14 +5053,75 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(plugin.acceptsReadyCallForTesting(pageToken: "fresh-token"))
     }
 
+    private func assertStrippedShakeSetters(_ plugin: CapacitorUpdaterPlugin) throws {
+        for (name, setter) in [
+            ("setShakeMenu", plugin.setShakeMenu),
+            ("setShakeChannelSelector", plugin.setShakeChannelSelector)
+        ] {
+            for enabled in [true, false] {
+                var resolved = false
+                setter(try XCTUnwrap(CAPPluginCall(
+                    callbackId: "shake-setter",
+                    methodName: name,
+                    options: ["enabled": enabled],
+                    success: { _, _ in resolved = true },
+                    error: { _ in XCTFail("Stripped shake setter should resolve") }
+                )))
+                XCTAssertTrue(resolved)
+            }
+            var rejected = false
+            setter(try XCTUnwrap(CAPPluginCall(
+                callbackId: "missing-enabled",
+                methodName: name,
+                options: [:],
+                success: { _, _ in XCTFail("Missing enabled should reject") },
+                error: { _ in rejected = true }
+            )))
+            XCTAssertTrue(rejected)
+        }
+    }
+
+    #if !CAPGO_UPDATER_SHAKE_MENU
+    private func assertStrippedPinchGesture() throws {
+        final class PinchPlugin: TestableCapacitorUpdaterPlugin {
+            override func getStringConfig(_ key: String, defaultValue: String) -> String {
+                key == "shakeMenuGesture" ? "threeFingerPinch" : defaultValue
+            }
+        }
+
+        var status: [String: Any]?
+        let call = try XCTUnwrap(CAPPluginCall(
+            callbackId: "shake-menu-pinch",
+            methodName: "isShakeMenuEnabled",
+            options: [:],
+            success: { result, _ in status = result?.data },
+            error: { _ in XCTFail("Stripped pinch status should resolve") }
+        ))
+        PinchPlugin().isShakeMenuEnabled(call)
+        XCTAssertEqual(status?["enabled"] as? Bool, false)
+        XCTAssertEqual(status?["gesture"] as? String, "threeFingerPinch")
+    }
+    #endif
+
     func testStrippedBuildDisabledFeatureCompatibilityStubs() throws {
         let plugin = TestableCapacitorUpdaterPlugin()
         let methodNames = Set(plugin.pluginMethods.map(\.name))
+        XCTAssertTrue(methodNames.contains("setShakeMenu"))
+        XCTAssertTrue(methodNames.contains("setShakeChannelSelector"))
         XCTAssertTrue(methodNames.contains("isShakeMenuEnabled"))
         XCTAssertTrue(methodNames.contains("isShakeChannelSelectorEnabled"))
         XCTAssertTrue(methodNames.contains("resetPreview"))
 
         #if !CAPGO_UPDATER_SHAKE_MENU
+        var warnings: [String] = []
+        plugin.logger.level = .warn
+        plugin.logger.setJSLogHandler { level, message in
+            if level == "warn" { warnings.append(message) }
+        }
+        plugin.logger.setJSLogListenerReady(true)
+        try assertStrippedShakeSetters(plugin)
+        try assertStrippedPinchGesture()
+
         var shakeMenuResult: [String: Any]?
         let shakeMenuCall = try XCTUnwrap(CAPPluginCall(
             callbackId: "shake-menu-stub",
@@ -5071,6 +5132,8 @@ class CapacitorUpdaterTests: XCTestCase {
         plugin.isShakeMenuEnabled(shakeMenuCall)
         XCTAssertEqual(shakeMenuResult?["enabled"] as? Bool, false)
         XCTAssertEqual(shakeMenuResult?["gesture"] as? String, "shake")
+        XCTAssertEqual(warnings.count, 5)
+        XCTAssertTrue(warnings.allSatisfy { $0.contains("keepShakeMenu") && $0.contains("stripShakeMenu") })
 
         var selectorResult: [String: Any]?
         let selectorCall = try XCTUnwrap(CAPPluginCall(
@@ -6490,7 +6553,7 @@ class CapacitorUpdaterTests: XCTestCase {
         // lookup is done; without it, A is persisted here and was previously reused without a fingerprint check.
         // Fail deterministically if backgroundDownload performs an unlocked getBundleInfoByVersionName
         // lookup after snapshotVersionDownloadState releases downloadLock.
-        updater.onDirectVersionLookup = {
+        updater.onStoredBundleLookup = {
             XCTAssertEqual(jsManifestPersisted.wait(timeout: .now() + 0.5), .success)
         }
         updater.onVersionLookup = {
@@ -6533,6 +6596,195 @@ class CapacitorUpdaterTests: XCTestCase {
 
         XCTAssertEqual(updater.lastSetNextBundleId, "race-manifest-b")
         XCTAssertEqual(updater.manifestDownloadCalls, 2)
+    }
+
+    func testBackgroundDownloadDoesNotReuseManifestBundlePublishedAfterSnapshot() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+        let manifestABundle = BundleInfo(id: "late-manifest-a", version: "9.4.1", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestBBundle = BundleInfo(id: "late-manifest-b", version: "9.4.1", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestA = [
+            ManifestEntry(file_name: "index.html", file_hash: "late-hash-a", download_url: "https://example.com/a/index.html")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "late-hash-b", download_url: "https://example.com/b/index.html")
+        ]
+        let latest = AppVersion()
+        latest.version = "9.4.1"
+        latest.url = "https://example.com/manifest-9.4.1"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestBundlesByFirstHash = [
+            "late-hash-a": manifestABundle,
+            "late-hash-b": manifestBBundle
+        ]
+
+        let testPlugin = ManifestReusePlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        // The snapshot sees no stored bundle and no flight. Manifest A then completes in full, fingerprint included,
+        // just before the background check acquires its slot and checks for reusable bundles.
+        var snapshotLookups = 0
+        updater.onVersionLookup = { snapshotLookups += 1 }
+        var snapshotLookupsBeforePublish: Int?
+        var publishedBundleId: String?
+        testPlugin.onDownloadSlotAcquireAttemptForTesting = { [weak updater, weak testPlugin] _ in
+            guard let updater, let testPlugin, snapshotLookupsBeforePublish == nil else {
+                return
+            }
+            snapshotLookupsBeforePublish = snapshotLookups
+            publishedBundleId = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/manifest-9.4.1",
+                version: "9.4.1",
+                sessionKey: "",
+                checksum: "",
+                manifestEntries: manifestA
+            ).getId()
+            updater.existingBundleValue = manifestABundle
+        }
+
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
+
+        XCTAssertEqual(snapshotLookupsBeforePublish, 1)
+        XCTAssertEqual(publishedBundleId, "late-manifest-a")
+        XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.lastSetNextBundleId, "late-manifest-b")
+    }
+
+    func testBackgroundDownloadKeepsMatchingManifestOverQueuedBundleWithOtherManifest() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+        let manifestABundle = BundleInfo(id: "queued-manifest-a", version: "9.4.2", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestBBundle = BundleInfo(id: "queued-manifest-b", version: "9.4.2", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestA = [
+            ManifestEntry(file_name: "index.html", file_hash: "queued-hash-a", download_url: "https://example.com/a/index.html")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "queued-hash-b", download_url: "https://example.com/b/index.html")
+        ]
+        let latest = AppVersion()
+        latest.version = "9.4.2"
+        latest.url = "https://example.com/manifest-9.4.2"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestBundlesByFirstHash = [
+            "queued-hash-a": manifestABundle,
+            "queued-hash-b": manifestBBundle
+        ]
+
+        let testPlugin = ManifestReusePlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+
+        // Manifest A is stored and queued when the snapshot runs.
+        _ = try testPlugin.downloadBundleForTesting(
+            urlString: "https://example.com/manifest-9.4.2",
+            version: "9.4.2",
+            sessionKey: "",
+            checksum: "",
+            manifestEntries: manifestA
+        )
+        updater.existingBundleValue = manifestABundle
+        updater.queuedBundleValue = manifestABundle
+
+        // Manifest B completes after the snapshot, before the slot owner checks for a reusable copy.
+        var published = false
+        testPlugin.onDownloadSlotAcquireAttemptForTesting = { [weak updater, weak testPlugin] _ in
+            guard let updater, let testPlugin, !published else {
+                return
+            }
+            published = true
+            _ = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/manifest-9.4.2",
+                version: "9.4.2",
+                sessionKey: "",
+                checksum: "",
+                manifestEntries: manifestB
+            )
+            updater.existingBundleValue = manifestBBundle
+            updater.additionalVersionBundles = [manifestABundle]
+        }
+
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
+        XCTAssertTrue(published)
+        XCTAssertEqual(updater.manifestDownloadCalls, 2)
+        XCTAssertEqual(updater.lastSetNextBundleId, "queued-manifest-b")
+    }
+
+    func testBackgroundDownloadDoesNotReplaceDeletingManifestBundlePastRetryCap() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+
+        let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "cur")
+        let manifestABundle = BundleInfo(id: "capped-manifest-a", version: "9.4.3", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestBBundle = BundleInfo(id: "capped-manifest-b", version: "9.4.3", status: .PENDING, downloaded: Date(), checksum: "")
+        let manifestA = [
+            ManifestEntry(file_name: "index.html", file_hash: "capped-hash-a", download_url: "https://example.com/a/index.html")
+        ]
+        let manifestB = [
+            ManifestEntry(file_name: "index.html", file_hash: "capped-hash-b", download_url: "https://example.com/b/index.html")
+        ]
+        let latest = AppVersion()
+        latest.version = "9.4.3"
+        latest.url = "https://example.com/manifest-9.4.3"
+        latest.manifest = manifestB
+
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(testLogger)
+        updater.currentBundleValue = current
+        updater.latestResponse = latest
+        updater.manifestBundlesByFirstHash = [
+            "capped-hash-a": manifestABundle,
+            "capped-hash-b": manifestBBundle
+        ]
+
+        let testPlugin = ManifestReusePlugin()
+        testPlugin.implementation = updater
+        testPlugin.setAutoUpdateModeForTesting(CapacitorUpdaterPlugin.autoUpdateModeBackground)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        defer { updater.resetIncompleteDownloadRetryCount(version: "9.4.3") }
+
+        // Manifest A completed, then its deletion failed and left the row DELETING with its fingerprint recorded.
+        _ = try testPlugin.downloadBundleForTesting(
+            urlString: "https://example.com/manifest-9.4.3",
+            version: "9.4.3",
+            sessionKey: "",
+            checksum: "",
+            manifestEntries: manifestA
+        )
+        updater.existingBundleValue = BundleInfo(
+            id: "capped-manifest-a",
+            version: "9.4.3",
+            status: .DELETING,
+            downloaded: Date(),
+            checksum: ""
+        )
+        updater.resetIncompleteDownloadRetryCount(version: "9.4.3")
+        for _ in 0..<CapgoUpdater.maxIncompleteDownloadRetries {
+            updater.incrementIncompleteDownloadRetryCount(version: "9.4.3")
+        }
+
+        XCTAssertEqual(testPlugin.backgroundDownload(), .queued)
+        XCTAssertEqual(testPlugin.readyCount, 1)
+        XCTAssertEqual(updater.manifestDownloadCalls, 1)
+        XCTAssertEqual(updater.setNextBundleCalls, 0)
     }
 
     func testBackgroundDownloadDoesNotReuseCompletedZipForManifestRequest() throws {
@@ -6690,7 +6942,7 @@ class CapacitorUpdaterTests: XCTestCase {
             )
         }
         updater.existingBundleValue = manifestBBundle
-        updater.nextBundleValue = manifestABundle
+        updater.queuedBundleValue = manifestABundle
         let bgFinished = expectation(description: "background selected manifest B over queued manifest A")
         updater.onSetNextBundle = { bgFinished.fulfill() }
         testPlugin.backgroundDownload()
@@ -6741,7 +6993,7 @@ class CapacitorUpdaterTests: XCTestCase {
             manifestEntries: manifestA
         )
         updater.existingBundleValue = missingManifestABundle.setStatus(status: BundleStatus.DELETED.storedValue)
-        updater.nextBundleValue = unrecordedQueuedBundle
+        updater.queuedBundleValue = unrecordedQueuedBundle
 
         let bgFinished = expectation(description: "background fetched manifest B over unrecorded queued copy")
         updater.onSetNextBundle = { bgFinished.fulfill() }
@@ -7004,8 +7256,8 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     var manifestBundlesByFirstHash: [String: BundleInfo] = [:]
     var onManifestDownload: (([ManifestEntry]) -> Void)?
     var onVersionLookup: (() -> Void)?
-    var onDirectVersionLookup: (() -> Void)?
-    var nextBundleValue: BundleInfo?
+    var onStoredBundleLookup: (() -> Void)?
+    var queuedBundleValue: BundleInfo?
     var zipDownloadBundles: [BundleInfo?] = []
     private var manifestCallCount = 0
 
@@ -7103,7 +7355,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     }
 
     override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
-        onDirectVersionLookup?()
+        onStoredBundleLookup?()
         return super.getBundleInfoByVersionName(version: version)
     }
 
@@ -7114,7 +7366,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
 
     override func getNextBundle() -> BundleInfo? {
         stateLock.lock()
-        let queued = nextBundleValue
+        let queued = queuedBundleValue
         stateLock.unlock()
         if let queued {
             return queued
@@ -7124,7 +7376,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
 
     override func isBundleOnDisk(id: String) -> Bool {
         stateLock.lock()
-        let queuedId = nextBundleValue?.getId()
+        let queuedId = queuedBundleValue?.getId()
         stateLock.unlock()
         if queuedId == id {
             return true

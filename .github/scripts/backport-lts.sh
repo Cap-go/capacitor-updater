@@ -143,7 +143,7 @@ node "$RESTORE" --target "$TARGET" --repo-root "$ROOT" --config "$SCRIPT_STASH/l
 # Capacitor 5 runs only app-level sync hooks. Keep all features compiled on this
 # major so existing apps can still enable them through their runtime settings.
 if [[ "$TARGET_BRANCH" == "v5" && -f scripts/configure-dependencies.mjs ]]; then
-  CAPACITOR_PLATFORM_NAME='' CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' \
+  CAPACITOR_PLATFORM_NAME='' CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"capgo-lts-v5-placeholder"}}}' \
     node scripts/configure-dependencies.mjs
 fi
 
