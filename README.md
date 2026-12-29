@@ -1471,7 +1471,7 @@ Return the manifest entries that still need to be downloaded for a partial updat
 
 Pass the result from {@link getLatest} directly when it includes a `manifest`.
 The native plugin compares each manifest entry with the files already available
-in the builtin bundle and the local delta cache. Entries that can be reused are
+in the builtin bundle, the local delta cache, and the current bundle. Entries that can be reused are
 omitted from the returned `missing` list.
 
 For encrypted manifests, pass the `sessionKey` returned by {@link getLatest} so
@@ -2497,12 +2497,12 @@ Result returned after requesting an immediate native auto-update check.
 
 ##### GetMissingBundleFilesResult
 
-| Prop                | Type                         | Description                                                             | Since  |
-| ------------------- | ---------------------------- | ----------------------------------------------------------------------- | ------ |
-| **`missing`**       | <code>ManifestEntry[]</code> | Entries that are not available locally and need to be downloaded.       | 8.47.0 |
-| **`total`**         | <code>number</code>          | Total entries in the provided manifest.                                 | 8.47.0 |
-| **`missingCount`**  | <code>number</code>          | Number of entries that need to be downloaded.                           | 8.47.0 |
-| **`reusableCount`** | <code>number</code>          | Number of entries that can be reused from builtin files or local cache. | 8.47.0 |
+| Prop                | Type                         | Description                                                                                  | Since  |
+| ------------------- | ---------------------------- | -------------------------------------------------------------------------------------------- | ------ |
+| **`missing`**       | <code>ManifestEntry[]</code> | Entries that are not available locally and need to be downloaded.                            | 8.47.0 |
+| **`total`**         | <code>number</code>          | Total entries in the provided manifest.                                                      | 8.47.0 |
+| **`missingCount`**  | <code>number</code>          | Number of entries that need to be downloaded.                                                | 8.47.0 |
+| **`reusableCount`** | <code>number</code>          | Number of entries that can be reused from builtin files, local cache, or the current bundle. | 8.47.0 |
 
 
 ##### GetBundleDownloadSizeResult

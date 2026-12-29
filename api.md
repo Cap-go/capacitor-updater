@@ -1057,7 +1057,7 @@ Return the manifest entries that still need to be downloaded for a partial updat
 
 Pass the result from {@link getLatest} directly when it includes a `manifest`.
 The native plugin compares each manifest entry with the files already available
-in the builtin bundle and the local delta cache. Entries that can be reused are
+in the builtin bundle, the local delta cache, and the current bundle. Entries that can be reused are
 omitted from the returned `missing` list.
 
 For encrypted manifests, pass the `sessionKey` returned by {@link getLatest} so

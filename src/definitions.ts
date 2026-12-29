@@ -1246,7 +1246,7 @@ export interface CapacitorUpdaterPlugin {
    *
    * Pass the result from {@link getLatest} directly when it includes a `manifest`.
    * The native plugin compares each manifest entry with the files already available
-   * in the builtin bundle and the local delta cache. Entries that can be reused are
+   * in the builtin bundle, the local delta cache, and the current bundle. Entries that can be reused are
    * omitted from the returned `missing` list.
    *
    * For encrypted manifests, pass the `sessionKey` returned by {@link getLatest} so
@@ -2233,7 +2233,7 @@ export interface GetMissingBundleFilesResult {
    */
   missingCount: number;
   /**
-   * Number of entries that can be reused from builtin files or local cache.
+   * Number of entries that can be reused from builtin files, local cache, or the current bundle.
    *
    * @since 8.47.0
    */
