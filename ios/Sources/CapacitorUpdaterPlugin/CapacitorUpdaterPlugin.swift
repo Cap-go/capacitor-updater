@@ -248,7 +248,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         implementation.shutdown()
     }
-    private let pluginVersion: String = "8.54.13"
+    private let pluginVersion: String = "6.54.21"
     private let launchStartedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
     static let updateUrlDefault = "https://plugin.capgo.app/updates"
     static let statsUrlDefault = "https://plugin.capgo.app/stats"
@@ -368,12 +368,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
     private var splashscreenInvocationToken = 0
-    #if CAPGO_UPDATER_AUTO_SPLASHSCREEN
-    private static let legacySplashscreenResultHandlerName = "capgoSplashscreenResult"
-    private weak var legacySplashscreenWebView: WKWebView?
-    private var legacySplashscreenCompletions: [String: (requestToken: Int, completion: (Any?, Error?) -> Void)] = [:]
-    private let legacySplashscreenTimeoutSeconds: TimeInterval = 2.0
-    #endif
     private var autoDeleteFailed = false
     private var autoDeletePrevious = false
     var allowSetDefaultChannel = true
@@ -3962,7 +3956,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.splashscreenInvocationToken += 1
     }
 
-    enum SplashscreenAction {
+    private enum SplashscreenAction {
         case show
         case hide
 
@@ -4036,86 +4030,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
           run();
         })();
         """
-    }
-    #endif
-
-    private func ensureLegacySplashscreenMessageHandler(for webView: WKWebView) {
-        if self.legacySplashscreenWebView === webView {
-            return
-        }
-        if let previousWebView = self.legacySplashscreenWebView {
-            previousWebView.configuration.userContentController.removeScriptMessageHandler(forName: Self.legacySplashscreenResultHandlerName)
-        }
-        let controller = webView.configuration.userContentController
-        controller.removeScriptMessageHandler(forName: Self.legacySplashscreenResultHandlerName)
-        controller.add(CapgoLegacySplashscreenMessageHandler(plugin: self), name: Self.legacySplashscreenResultHandlerName)
-        self.legacySplashscreenWebView = webView
-    }
-
-    func handleLegacySplashscreenMessage(_ body: Any, isMainFrame: Bool = true) {
-        let process = { [weak self] in
-            guard let self, isMainFrame else {
-                return
-            }
-            guard let dict = body as? [String: Any] else {
-                return
-            }
-            guard let id = dict["id"] as? String,
-                  !id.isEmpty,
-                  let entry = self.legacySplashscreenCompletions.removeValue(forKey: id) else {
-                return
-            }
-            guard entry.requestToken == self.splashscreenInvocationToken else {
-                return
-            }
-            let ok = (dict["ok"] as? Bool) ?? false
-            if ok {
-                entry.completion(nil, nil)
-            } else {
-                let rawError = (dict["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let message = (rawError?.isEmpty == false ? rawError : nil) ?? "Legacy splashscreen bridge invocation failed"
-                entry.completion(nil, NSError(domain: "CapacitorUpdater", code: -1, userInfo: [NSLocalizedDescriptionKey: message]))
-            }
-        }
-        if Thread.isMainThread {
-            process()
-        } else {
-            DispatchQueue.main.async(execute: process)
-        }
-    }
-
-    @discardableResult
-    func dispatchLegacySplashscreenInvocation(
-        for action: SplashscreenAction,
-        requestToken: Int,
-        timeoutSeconds: TimeInterval,
-        evalScript: (String) -> Void,
-        completion: @escaping (Any?, Error?) -> Void
-    ) -> String {
-        let invocationId = UUID().uuidString
-        self.legacySplashscreenCompletions[invocationId] = (requestToken: requestToken, completion: completion)
-        let script = self.splashscreenLegacyBridgeScript(for: action, invocationId: invocationId, requestToken: requestToken)
-        evalScript(script)
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
-            guard let self else {
-                return
-            }
-            guard let entry = self.legacySplashscreenCompletions.removeValue(forKey: invocationId) else {
-                return
-            }
-            guard entry.requestToken == self.splashscreenInvocationToken else {
-                return
-            }
-            entry.completion(
-                nil,
-                NSError(
-                    domain: "CapacitorUpdater",
-                    code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "Legacy splashscreen bridge invocation timed out"]
-                )
-            )
-        }
-        return invocationId
     }
     #endif
 
