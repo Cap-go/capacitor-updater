@@ -92,9 +92,16 @@ def warm_system_metadata(root, pool):
             warmed += warm_file(bundle / name)
     print(f"[bootstrap] read {warmed} migration files before boot", flush=True)
 
-    # Standalone system extensions are outside Applications. Only use
-    # what remains of the same two-second budget for their manifests.
     library = root / "System/Library"
+    # CoreLocation migration and the subsequent system app launch can
+    # dominate cold boots. These files sit outside the Applications scan.
+    springboard = library / "CoreServices/SpringBoard.app"
+    startup = (root / "usr/libexec/locationd", library / "LaunchDaemons/com.apple.locationd.plist",
+               springboard / "Info.plist", springboard / "SpringBoard", springboard / "_CodeSignature/CodeResources")
+    services = sum(pool.map(warm_file, (path for path in startup if path.is_file())))
+    print(f"[bootstrap] read {services} boot service files before boot", flush=True)
+
+    # Use the remaining two-second budget for standalone system extensions.
     directories = (library / "ExtensionKit/Extensions", library / "PlugIns")
     system_extensions = []
     extensions = 0

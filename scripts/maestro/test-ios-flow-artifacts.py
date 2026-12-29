@@ -1066,6 +1066,20 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(read(self.root), 2)
         completed.assert_called_once_with()
 
+    def test_boot_service_warmup_reads_only_known_existing_runtime_files(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        library = self.root / 'System/Library'
+        springboard = library / 'CoreServices/SpringBoard.app'
+        expected = [self.root / 'usr/libexec/locationd', library / 'LaunchDaemons/com.apple.locationd.plist',
+                    springboard / 'Info.plist', springboard / 'SpringBoard']
+        for path in [*expected, springboard / 'Other', self.root / 'usr/libexec/unrelated']:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 0)
+            self.assertCountEqual([call.args[0] for call in opened.call_args_list], expected)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 4)
+
     def test_metadata_warms_migration_manifests_but_only_observed_binaries(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
         folder = self.root / 'System/Library/DataClassMigrators'
