@@ -45,7 +45,10 @@ def read_metadata(root):
     # binaries. Keep app metadata ahead of these optional reads.
     folder = root / "System/Library/DataClassMigrators"
     warmed = 0
-    for name in ("00LaunchServicesMigrator", "CoreLocationMigrator"):
+    # Later migration samples still showed FaceTime, Preferences and
+    # HAENDataMigrator after CoreLocation. Keep the same supervisor cap.
+    for name in ("00LaunchServicesMigrator", "CoreLocationMigrator", "FaceTimeMigrator",
+                 "PreferencesMigrator", "HAENDataMigrator"):
         bundle = folder / f"{name}.migrator"
         if bundle.is_dir():
             warmed += warm_file(bundle / "Info.plist")
