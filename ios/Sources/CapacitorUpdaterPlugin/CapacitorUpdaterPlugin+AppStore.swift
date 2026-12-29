@@ -92,6 +92,10 @@ extension CapacitorUpdaterPlugin {
                     self.logger.info("App not found in App Store for bundleId: \(bundleId)")
                 }
                 call.resolve(result)
+                if let availability = result["updateAvailability"] as? Int,
+                   availability == AppUpdateAvailability.updateAvailable.rawValue {
+                    self.nativeUpdatePromptCoordinator?.maybeShowForStoreUpdateAvailable()
+                }
             }
             task.resume()
         }
@@ -170,7 +174,8 @@ extension CapacitorUpdaterPlugin {
     }
 
     func currentBuildVersionForNativeUpdatePrompt() -> String {
-        implementation.versionBuild
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
     }
 
     func openAppStoreFromNativeUpdatePrompt() {
