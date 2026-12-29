@@ -14,6 +14,7 @@ import static org.mockito.Mockito.mock;
 import androidx.work.Data;
 import com.google.common.util.concurrent.ListenableFuture;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -34,9 +35,14 @@ import java.util.List;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -269,6 +275,98 @@ public class DownloadProgressTest {
                 assertEquals("connection dropped", e.getMessage());
             }
             assertArrayEquals(payload, Files.readAllBytes(spilledFile.toPath()));
+        } finally {
+            try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
+                files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());
+            }
+        }
+    }
+
+    @Test
+    public void decryptAesStreamWakesProducerWhenAsyncWriterFails() throws Exception {
+        byte[] keyBytes = patternBytes(16);
+        byte[] ivBytes = patternBytes(16);
+        byte[] plain = patternBytes(768 * 1024);
+        Cipher enc = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        enc.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(ivBytes));
+        byte[] ciphertext = enc.doFinal(plain);
+
+        Cipher dec = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        dec.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(ivBytes));
+
+        OutputStream failingOut = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                throw new IOException("simulated disk full");
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                try {
+                    Thread.sleep(100L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new IOException("simulated disk full");
+            }
+        };
+
+        AtomicReference<Throwable> thrown = new AtomicReference<>();
+        Thread runner = new Thread(() -> {
+            try {
+                CryptoCipher.decryptAesStream(new ByteArrayInputStream(ciphertext), failingOut, ciphertext.length, dec, () -> false, null);
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        runner.start();
+        runner.join(5000L);
+        if (runner.isAlive()) {
+            runner.interrupt();
+            runner.join(1000L);
+            fail("decryptAesStream hung waiting for free buffer after async writer failure");
+        }
+        assertTrue("Expected IOException, got " + thrown.get(), thrown.get() instanceof IOException);
+        assertEquals("simulated disk full", thrown.get().getMessage());
+    }
+
+    @Test
+    public void handleInlineManifestBytesFlushesPartialOnCancellation() throws Exception {
+        File root = Files.createTempDirectory("capgo-inline-cancel").toFile();
+        try {
+            File partial = new File(root, "partial.tmp");
+            File target = new File(root, "index.html");
+            byte[] wireBytes = new byte[] { 0x1B, 0x00, 0x06 };
+            String wireSha256 = CryptoCipher.sha256Hex(wireBytes, 0, wireBytes.length);
+            String emptySha256 = CryptoCipher.sha256Hex(new byte[0], 0, 0);
+            AtomicInteger stopChecks = new AtomicInteger(0);
+            DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
+            doReturn(Data.EMPTY).when(worker).getInputData();
+            CryptoCipher.DecryptionSession session = new CryptoCipher.DecryptionSession("", "");
+
+            try {
+                worker.handleInlineManifestBytes(
+                    wireBytes,
+                    wireSha256,
+                    partial,
+                    target,
+                    null,
+                    emptySha256,
+                    null,
+                    session,
+                    true,
+                    "index.html",
+                    new Semaphore(1),
+                    1024L * 1024L,
+                    () -> stopChecks.incrementAndGet() >= 3
+                );
+                fail("Expected IOException(download_stopped) on cancellation");
+            } catch (IOException e) {
+                assertEquals("download_stopped", e.getMessage());
+            }
+            assertTrue("Expected partial file to be flushed on cancellation", partial.exists());
+            assertArrayEquals(wireBytes, Files.readAllBytes(partial.toPath()));
+            assertFalse("Target file must not exist after cancellation", target.exists());
         } finally {
             try (Stream<java.nio.file.Path> files = Files.walk(root.toPath())) {
                 files.sorted(Comparator.reverseOrder()).forEach((file) -> file.toFile().delete());

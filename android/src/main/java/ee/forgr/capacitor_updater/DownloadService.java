@@ -3367,7 +3367,7 @@ public class DownloadService extends Worker {
         }
     }
 
-    private boolean handleInlineManifestBytes(
+    boolean handleInlineManifestBytes(
         byte[] wireBytes,
         String wireSha256,
         File partial,
@@ -3439,6 +3439,7 @@ public class DownloadService extends Worker {
                         throw new IOException("Checksum verification failed expected: " + expectedHash + " calculated: " + plainSha256);
                     }
                     if (shouldStopTransfer(shouldStop)) {
+                        flushInlinePartial(partial, wireBytes);
                         throw new IOException(DOWNLOAD_STOPPED_ERROR);
                     }
                     writeBytesAtomic(finalTargetFile, plainBytes, shouldStop);
@@ -3447,7 +3448,9 @@ public class DownloadService extends Worker {
                 String msg = e.getMessage();
                 boolean checksumFailed = msg != null && msg.contains("Checksum verification failed");
                 boolean brotliFailed = isBrotli && msg != null && msg.toLowerCase(java.util.Locale.US).contains("brotli");
-                if (checksumFailed) {
+                if (DOWNLOAD_STOPPED_ERROR.equals(msg)) {
+                    flushInlinePartial(partial, wireBytes);
+                } else if (checksumFailed) {
                     sendStatsAsync("download_manifest_checksum_fail", getInputData().getString(VERSION) + ":" + finalTargetFile.getName());
                 } else if (brotliFailed) {
                     sendStatsAsync("download_manifest_brotli_fail", getInputData().getString(VERSION) + ":" + finalTargetFile.getName());
@@ -3558,8 +3561,9 @@ public class DownloadService extends Worker {
         }
         final int blockSize = CryptoCipher.ioBufferBytes();
         final MessageDigest digest = CryptoCipher.acquireSha256();
-        final java.util.concurrent.ArrayBlockingQueue<Object> work = new java.util.concurrent.ArrayBlockingQueue<>(2);
-        final java.util.concurrent.ArrayBlockingQueue<byte[]> free = new java.util.concurrent.ArrayBlockingQueue<>(2);
+        final byte[] wakeSentinel = new byte[0];
+        final java.util.concurrent.ArrayBlockingQueue<Object> work = new java.util.concurrent.ArrayBlockingQueue<>(3);
+        final java.util.concurrent.ArrayBlockingQueue<byte[]> free = new java.util.concurrent.ArrayBlockingQueue<>(3);
         free.add(new byte[blockSize]);
         free.add(new byte[blockSize]);
         final Object doneToken = new Object();
@@ -3579,6 +3583,11 @@ public class DownloadService extends Worker {
                     }
                 } catch (Throwable error) {
                     hashError.compareAndSet(null, error);
+                } finally {
+                    if (hashError.get() != null) {
+                        work.clear();
+                        free.offer(wakeSentinel);
+                    }
                 }
             }, "capgo-zip-sha256");
             hashThread.setDaemon(true);
@@ -3636,7 +3645,13 @@ public class DownloadService extends Worker {
                                 digest.update(current, 0, count);
                             } else {
                                 work.put(new Object[] { current, count });
-                                current = free.take();
+                                byte[] next = free.take();
+                                if (next == wakeSentinel || hashError.get() != null) {
+                                    hashThread = null;
+                                    current = new byte[blockSize];
+                                } else {
+                                    current = next;
+                                }
                             }
                         } else {
                             digest.update(current, 0, count);

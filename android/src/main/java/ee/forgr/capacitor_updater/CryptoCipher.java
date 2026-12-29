@@ -17,6 +17,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.security.GeneralSecurityException;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
@@ -513,101 +514,8 @@ public class CryptoCipher {
         try {
             Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new IvParameterSpec(iv));
-            final int bufSize = ioBufferBytes();
-            byte[] inBuf = new byte[bufSize];
-            final long inputLength = inputFile.length();
-            final boolean useAsyncWriter = inputLength > ASYNC_DECRYPT_THRESHOLD_BYTES;
             try (FileInputStream fis = new FileInputStream(inputFile); FileOutputStream fos = new FileOutputStream(tempFile)) {
-                if (useAsyncWriter) {
-                    // Overlap AES-CBC decrypt + SHA-256 with disk writes using two recycled buffers.
-                    final byte[] slotA = new byte[bufSize + 16];
-                    final byte[] slotB = new byte[bufSize + 16];
-                    final java.util.concurrent.ArrayBlockingQueue<Object> work = new java.util.concurrent.ArrayBlockingQueue<>(2);
-                    final java.util.concurrent.ArrayBlockingQueue<byte[]> free = new java.util.concurrent.ArrayBlockingQueue<>(2);
-                    free.add(slotA);
-                    free.add(slotB);
-                    final java.util.concurrent.atomic.AtomicReference<IOException> writeError =
-                        new java.util.concurrent.atomic.AtomicReference<>();
-                    final Object doneToken = new Object();
-                    Thread writerThread = null;
-                    try {
-                        writerThread = new Thread(() -> {
-                            try {
-                                while (true) {
-                                    Object item = work.take();
-                                    if (item == doneToken) break;
-                                    Object[] pair = (Object[]) item;
-                                    byte[] data = (byte[]) pair[0];
-                                    int len = (Integer) pair[1];
-                                    fos.write(data, 0, len);
-                                    free.put(data);
-                                }
-                            } catch (IOException ioe) {
-                                writeError.compareAndSet(null, ioe);
-                            } catch (InterruptedException ie) {
-                                Thread.currentThread().interrupt();
-                                writeError.compareAndSet(null, new IOException(DOWNLOAD_STOPPED_ERROR, ie));
-                            }
-                        }, "capgo-aes-writer");
-                        writerThread.setDaemon(true);
-                        writerThread.start();
-                    } catch (Throwable spawnFailed) {
-                        writerThread = null;
-                    }
-                    if (writerThread != null) {
-                        try {
-                            int n;
-                            while ((n = fis.read(inBuf)) != -1) {
-                                if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
-                                    throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                                }
-                                IOException err = writeError.get();
-                                if (err != null) throw err;
-                                byte[] outBuf = free.take();
-                                int outLen = cipher.update(inBuf, 0, n, outBuf, 0);
-                                if (outLen > 0) {
-                                    if (plaintext != null) plaintext.update(outBuf, 0, outLen);
-                                    work.put(new Object[] { outBuf, outLen });
-                                } else {
-                                    free.put(outBuf);
-                                }
-                            }
-                            if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
-                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                            }
-                            IOException err = writeError.get();
-                            if (err != null) throw err;
-                            byte[] outBuf = free.take();
-                            int last = cipher.doFinal(outBuf, 0);
-                            if (last > 0) {
-                                if (plaintext != null) plaintext.update(outBuf, 0, last);
-                                work.put(new Object[] { outBuf, last });
-                            } else {
-                                free.put(outBuf);
-                            }
-                            work.put(doneToken);
-                            writerThread.join();
-                            err = writeError.get();
-                            if (err != null) throw err;
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException(DOWNLOAD_STOPPED_ERROR, ie);
-                        } finally {
-                            if (writerThread.isAlive()) {
-                                writerThread.interrupt();
-                                try {
-                                    writerThread.join(2000L);
-                                } catch (InterruptedException ignored) {
-                                    Thread.currentThread().interrupt();
-                                }
-                            }
-                        }
-                    } else {
-                        decryptAesInline(fis, fos, cipher, inBuf, new byte[bufSize + 16], shouldStop, plaintext);
-                    }
-                } else {
-                    decryptAesInline(fis, fos, cipher, inBuf, new byte[bufSize + 16], shouldStop, plaintext);
-                }
+                decryptAesStream(fis, fos, inputFile.length(), cipher, shouldStop, plaintext);
             }
             if (!allowEmptyOutput && tempFile.length() == 0) {
                 throw new IOException("Empty decrypted data");
@@ -623,9 +531,139 @@ public class CryptoCipher {
         }
     }
 
+    static void decryptAesStream(
+        InputStream fis,
+        OutputStream fos,
+        long inputLength,
+        Cipher cipher,
+        BooleanSupplier shouldStop,
+        MessageDigest plaintext
+    ) throws IOException, GeneralSecurityException {
+        final int bufSize = ioBufferBytes();
+        byte[] inBuf = new byte[bufSize];
+        final boolean useAsyncWriter = inputLength > ASYNC_DECRYPT_THRESHOLD_BYTES;
+        if (useAsyncWriter) {
+            // Overlap AES-CBC decrypt + SHA-256 with disk writes using two recycled buffers.
+            // Capacity 3 leaves room for both in-flight buffers plus doneToken/wakeSentinel without blocking.
+            final byte[] slotA = new byte[bufSize + 16];
+            final byte[] slotB = new byte[bufSize + 16];
+            final byte[] wakeSentinel = new byte[0];
+            final java.util.concurrent.ArrayBlockingQueue<Object> work = new java.util.concurrent.ArrayBlockingQueue<>(3);
+            final java.util.concurrent.ArrayBlockingQueue<byte[]> free = new java.util.concurrent.ArrayBlockingQueue<>(3);
+            free.add(slotA);
+            free.add(slotB);
+            final java.util.concurrent.atomic.AtomicReference<Throwable> writeError = new java.util.concurrent.atomic.AtomicReference<>();
+            final Object doneToken = new Object();
+            Thread writerThread = null;
+            try {
+                writerThread = new Thread(() -> {
+                    try {
+                        while (true) {
+                            Object item = work.take();
+                            if (item == doneToken) break;
+                            Object[] pair = (Object[]) item;
+                            byte[] data = (byte[]) pair[0];
+                            int len = (Integer) pair[1];
+                            fos.write(data, 0, len);
+                            free.put(data);
+                        }
+                    } catch (IOException ioe) {
+                        writeError.compareAndSet(null, ioe);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        writeError.compareAndSet(null, new IOException(DOWNLOAD_STOPPED_ERROR, ie));
+                    } catch (Throwable err) {
+                        writeError.compareAndSet(null, err);
+                    } finally {
+                        if (writeError.get() != null) {
+                            work.clear();
+                            free.offer(wakeSentinel);
+                        }
+                    }
+                }, "capgo-aes-writer");
+                writerThread.setDaemon(true);
+                writerThread.start();
+            } catch (Throwable spawnFailed) {
+                writerThread = null;
+            }
+            if (writerThread != null) {
+                try {
+                    int n;
+                    while ((n = fis.read(inBuf)) != -1) {
+                        byte[] outBuf = takeFreeBuffer(free, writeError, wakeSentinel, shouldStop);
+                        int outLen = cipher.update(inBuf, 0, n, outBuf, 0);
+                        if (outLen > 0) {
+                            if (plaintext != null) plaintext.update(outBuf, 0, outLen);
+                            work.put(new Object[] { outBuf, outLen });
+                        } else {
+                            free.put(outBuf);
+                        }
+                    }
+                    byte[] outBuf = takeFreeBuffer(free, writeError, wakeSentinel, shouldStop);
+                    int last = cipher.doFinal(outBuf, 0);
+                    if (last > 0) {
+                        if (plaintext != null) plaintext.update(outBuf, 0, last);
+                        work.put(new Object[] { outBuf, last });
+                    } else {
+                        free.put(outBuf);
+                    }
+                    work.put(doneToken);
+                    writerThread.join();
+                    throwIfWriteError(writeError);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(DOWNLOAD_STOPPED_ERROR, ie);
+                } finally {
+                    if (writerThread.isAlive()) {
+                        writerThread.interrupt();
+                        try {
+                            writerThread.join(2000L);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            } else {
+                decryptAesInline(fis, fos, cipher, inBuf, new byte[bufSize + 16], shouldStop, plaintext);
+            }
+        } else {
+            decryptAesInline(fis, fos, cipher, inBuf, new byte[bufSize + 16], shouldStop, plaintext);
+        }
+    }
+
+    private static void throwIfWriteError(java.util.concurrent.atomic.AtomicReference<Throwable> writeError) throws IOException {
+        Throwable err = writeError.get();
+        if (err == null) return;
+        if (err instanceof IOException ioe) throw ioe;
+        if (err instanceof Error fatal) throw fatal;
+        if (err instanceof RuntimeException runtime) throw runtime;
+        throw new IOException("AES async writer failed: " + err.getMessage(), err);
+    }
+
+    private static byte[] takeFreeBuffer(
+        java.util.concurrent.ArrayBlockingQueue<byte[]> free,
+        java.util.concurrent.atomic.AtomicReference<Throwable> writeError,
+        byte[] wakeSentinel,
+        BooleanSupplier shouldStop
+    ) throws IOException, InterruptedException {
+        while (true) {
+            if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
+                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            }
+            throwIfWriteError(writeError);
+            byte[] buf = free.poll(100L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (buf == null) continue;
+            if (buf == wakeSentinel) {
+                throwIfWriteError(writeError);
+                throw new IOException("AES async writer exited unexpectedly");
+            }
+            return buf;
+        }
+    }
+
     private static void decryptAesInline(
-        FileInputStream fis,
-        FileOutputStream fos,
+        InputStream fis,
+        OutputStream fos,
         Cipher cipher,
         byte[] inBuf,
         byte[] outBuf,

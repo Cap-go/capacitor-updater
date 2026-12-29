@@ -827,6 +827,9 @@ import UIKit
         private let onProgress: ((Int64, Int64) -> Void)?
         private let resumedBytes: Int64
         private let onMetrics: ((URLSessionTask, URLSessionTaskMetrics) -> Void)?
+        private let cleanupLock = NSLock()
+        private let finishedSemaphore = DispatchSemaphore(value: 0)
+        private var fileAccessRevoked = false
         private var httpResponse: HTTPURLResponse?
         private var memoryBuffer = Data()
         private var memoryHasher: CryptoCipher.RunningChecksum?
@@ -855,6 +858,17 @@ import UIKit
             onMetrics?(task, metrics)
         }
 
+        func waitForCompletionOrRevokeFileAccess(timeout: TimeInterval) {
+            if finishedSemaphore.wait(timeout: .now() + timeout) == .success {
+                return
+            }
+            cleanupLock.lock()
+            fileAccessRevoked = true
+            blockWriter?.abort(flushPending: false)
+            blockWriter = nil
+            cleanupLock.unlock()
+        }
+
         func urlSession(
             _: URLSession,
             dataTask _: URLSessionDataTask,
@@ -863,55 +877,68 @@ import UIKit
         ) {
             onActivity()
             let http = response as? HTTPURLResponse
-            self.httpResponse = http
             let status = http?.statusCode ?? 200
-            guard (200..<300).contains(status) else {
+            var disposition: URLSession.ResponseDisposition = .allow
+            cleanupLock.lock()
+            if fileAccessRevoked {
                 ignoreBody = true
-                completionHandler(.allow)
+                disposition = .cancel
+                cleanupLock.unlock()
+                completionHandler(disposition)
                 return
             }
-            let expected = http?.expectedContentLength ?? -1
-            let canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
-            if canInline {
-                if expected > 0 {
-                    memoryBuffer.reserveCapacity(Int(expected))
-                }
-                if plan.hashWireBytes {
-                    memoryHasher = CryptoCipher.RunningChecksum()
-                }
+            self.httpResponse = http
+            if !(200..<300).contains(status) {
+                ignoreBody = true
             } else {
-                do {
-                    try? FileManager.default.createDirectory(
-                        at: plan.directFileURL.deletingLastPathComponent(),
-                        withIntermediateDirectories: true
-                    )
-                    let append = status == 206 && resumedBytes > 0
-                    blockWriter = try StreamBlockWriter(
-                        path: plan.directFileURL,
-                        append: append,
-                        hash: plan.hashWireBytes && !append && status == 200
-                    )
-                    plan.startedWritingFile = true
-                } catch {
-                    failedIO = error
-                    completionHandler(.cancel)
-                    return
+                let expected = http?.expectedContentLength ?? -1
+                let canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
+                if canInline {
+                    if expected > 0 {
+                        memoryBuffer.reserveCapacity(Int(expected))
+                    }
+                    if plan.hashWireBytes {
+                        memoryHasher = CryptoCipher.RunningChecksum()
+                    }
+                } else {
+                    do {
+                        try? FileManager.default.createDirectory(
+                            at: plan.directFileURL.deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        let append = status == 206 && resumedBytes > 0
+                        blockWriter = try StreamBlockWriter(
+                            path: plan.directFileURL,
+                            append: append,
+                            hash: plan.hashWireBytes && !append && status == 200
+                        )
+                        plan.startedWritingFile = true
+                    } catch {
+                        failedIO = error
+                        disposition = .cancel
+                    }
                 }
             }
-            completionHandler(.allow)
+            cleanupLock.unlock()
+            completionHandler(disposition)
         }
 
         func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             onActivity()
-            if outcome.isTimedOut || ignoreBody || failedIO != nil { return }
+            var shouldCancel = false
+            var progressUpdate: (Int64, Int64)?
+            cleanupLock.lock()
+            if fileAccessRevoked || outcome.isTimedOut || ignoreBody || failedIO != nil {
+                cleanupLock.unlock()
+                return
+            }
             receivedBytes += Int64(data.count)
             if let writer = blockWriter {
                 do {
                     try writer.write(data)
                 } catch {
                     failedIO = error
-                    dataTask.cancel()
-                    return
+                    shouldCancel = true
                 }
             } else if memoryBuffer.count + data.count > plan.inlineMaxBytes {
                 do {
@@ -934,8 +961,7 @@ import UIKit
                     blockWriter = writer
                 } catch {
                     failedIO = error
-                    dataTask.cancel()
-                    return
+                    shouldCancel = true
                 }
             } else {
                 memoryBuffer.append(data)
@@ -943,83 +969,99 @@ import UIKit
                     data.withUnsafeBytes { raw in hasher.update(raw) }
                 }
             }
-            if let progressHandler = onProgress,
+            if !shouldCancel,
                let http = httpResponse,
                (200..<300).contains(http.statusCode),
                http.expectedContentLength > 0 {
                 let baseline = CapgoUpdater.shouldAppendHttpBody(statusCode: http.statusCode, existingBytes: resumedBytes)
                     ? resumedBytes
                     : 0
-                progressHandler(baseline + receivedBytes, baseline + http.expectedContentLength)
+                progressUpdate = (baseline + receivedBytes, baseline + http.expectedContentLength)
+            }
+            cleanupLock.unlock()
+            if shouldCancel {
+                dataTask.cancel()
+                return
+            }
+            if let progressHandler = onProgress, let progressUpdate {
+                progressHandler(progressUpdate.0, progressUpdate.1)
             }
         }
 
         func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+            defer { finishedSemaphore.signal() }
+            var completionResult: DownloadRequestResult?
+            cleanupLock.lock()
+            let revoked = fileAccessRevoked
             if outcome.isTimedOut {
-                blockWriter?.abort(flushPending: failedIO == nil)
-                if !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
+                blockWriter?.abort(flushPending: !revoked && failedIO == nil)
+                blockWriter = nil
+                if !revoked && !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
                     try? Self.writePartialMemory(memoryBuffer, to: plan.directFileURL)
                 }
-                return
-            }
-            if let error = error ?? failedIO {
-                blockWriter?.abort(flushPending: failedIO == nil)
-                if !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
+            } else if let error = error ?? failedIO {
+                blockWriter?.abort(flushPending: !revoked && failedIO == nil)
+                blockWriter = nil
+                if !revoked && !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
                     try? Self.writePartialMemory(memoryBuffer, to: plan.directFileURL)
                 }
                 let resultError: Error = (error is POSIXError) ? error : NetworkError.sessionTaskFailed(error)
-                _ = outcome.complete(DownloadRequestResult(
+                completionResult = DownloadRequestResult(
                     fileURL: nil,
                     response: httpResponse,
                     error: resultError,
                     timedOut: false,
                     resumeData: nil
-                ))
-                return
-            }
-            let status = httpResponse?.statusCode ?? 200
-            if ignoreBody || !(200..<300).contains(status) {
-                blockWriter?.abort()
-                _ = outcome.complete(DownloadRequestResult(
-                    fileURL: nil,
-                    response: httpResponse,
-                    error: nil,
-                    timedOut: false,
-                    resumeData: nil
-                ))
-                return
-            }
-            if let writer = blockWriter {
-                do {
-                    plan.streamedSha256 = try writer.finish()
-                    plan.wroteDirectFile = true
-                    _ = outcome.complete(DownloadRequestResult(
+                )
+            } else {
+                let status = httpResponse?.statusCode ?? 200
+                if ignoreBody || !(200..<300).contains(status) {
+                    blockWriter?.abort()
+                    blockWriter = nil
+                    completionResult = DownloadRequestResult(
                         fileURL: nil,
                         response: httpResponse,
                         error: nil,
                         timedOut: false,
                         resumeData: nil
-                    ))
-                } catch {
-                    _ = outcome.complete(DownloadRequestResult(
+                    )
+                } else if let writer = blockWriter {
+                    blockWriter = nil
+                    do {
+                        plan.streamedSha256 = try writer.finish()
+                        plan.wroteDirectFile = true
+                        completionResult = DownloadRequestResult(
+                            fileURL: nil,
+                            response: httpResponse,
+                            error: nil,
+                            timedOut: false,
+                            resumeData: nil
+                        )
+                    } catch {
+                        completionResult = DownloadRequestResult(
+                            fileURL: nil,
+                            response: httpResponse,
+                            error: error,
+                            timedOut: false,
+                            resumeData: nil
+                        )
+                    }
+                } else {
+                    plan.inlineData = memoryBuffer
+                    plan.streamedSha256 = memoryHasher?.hex()
+                    completionResult = DownloadRequestResult(
                         fileURL: nil,
                         response: httpResponse,
-                        error: error,
+                        error: nil,
                         timedOut: false,
                         resumeData: nil
-                    ))
+                    )
                 }
-                return
             }
-            plan.inlineData = memoryBuffer
-            plan.streamedSha256 = memoryHasher?.hex()
-            _ = outcome.complete(DownloadRequestResult(
-                fileURL: nil,
-                response: httpResponse,
-                error: nil,
-                timedOut: false,
-                resumeData: nil
-            ))
+            cleanupLock.unlock()
+            if let completionResult {
+                _ = outcome.complete(completionResult)
+            }
         }
 
         private static func writePartialMemory(_ data: Data, to url: URL) throws {
@@ -2136,7 +2178,7 @@ import UIKit
         let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
         let dataTask = self.urlSession.dataTask(with: request)
         let metricsHandler = secureDownload ? self.downloadMetricsDelegate.onMetrics : nil
-        dataTask.delegate = StreamingDataTransferDelegate(
+        let delegate = StreamingDataTransferDelegate(
             plan: plan,
             outcome: outcome,
             resumedBytes: resumedBytes,
@@ -2144,6 +2186,7 @@ import UIKit
             onProgress: onProgress,
             onMetrics: metricsHandler
         )
+        dataTask.delegate = delegate
         let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         taskTracker?.register(dataTask)
         defer {
@@ -2159,10 +2202,22 @@ import UIKit
         )
         guard let completed = completedResult else {
             dataTask.cancel()
+            let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - monitor.startUptime)
+            delegate.waitForCompletionOrRevokeFileAccess(timeout: min(2.0, max(0.05, remainingOverall)))
             logger.error("Request timed out for \(label)")
             return DownloadRequestResult(fileURL: nil, response: nil, error: nil, timedOut: true, resumeData: nil)
         }
-        return completed
+        let timedOut = completed.timedOut || isTimedOutError(completed.error)
+        if timedOut {
+            logger.error("\(label) timed out after \(Int(inactivityTimeout))s")
+        }
+        return DownloadRequestResult(
+            fileURL: completed.fileURL,
+            response: completed.response,
+            error: completed.error,
+            timedOut: timedOut,
+            resumeData: completed.resumeData
+        )
     }
 
     private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
