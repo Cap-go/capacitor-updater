@@ -104,6 +104,40 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
 
     // MARK: - builtinMinimum
 
+    /// Preview container apps (`allowPreview`, like the Capgo app) load other apps' bundles, so the floor defaults
+    /// off for them: a container at native 28.0.0 must accept a customer's 1.3.290 preview. An explicit value wins.
+    func testBuiltinMinimumDefaultsOffForPreviewContainerApps() throws {
+        let unset = PluginConfig(config: [:])
+        XCTAssertTrue(CapacitorUpdaterPlugin.builtinMinimum(from: unset, allowPreview: false))
+        XCTAssertFalse(CapacitorUpdaterPlugin.builtinMinimum(from: unset, allowPreview: true))
+        XCTAssertTrue(CapacitorUpdaterPlugin.builtinMinimum(from: PluginConfig(config: ["builtinMinimum": true]), allowPreview: true))
+        XCTAssertFalse(CapacitorUpdaterPlugin.builtinMinimum(from: PluginConfig(config: ["builtinMinimum": false]), allowPreview: false))
+
+        let updater = makeUpdater()
+        updater.versionBuild = "28.0.0"
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimum(from: unset, allowPreview: true)
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.3.290"))
+        XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.3.299"))
+        // The download gate lets the preview through: it fails on the next (https) gate, before any network IO.
+        let httpUrl = try XCTUnwrap(URL(string: "http://example.com/preview.zip"))
+        XCTAssertThrowsError(
+            try updater.downloadVerified(url: httpUrl, version: "1.3.290", sessionKey: "", expectedChecksum: "abc")
+        ) { error in
+            XCTAssertNotEqual((error as NSError).code, 8)
+            XCTAssertFalse(error.localizedDescription.contains("builtinMinimum"))
+        }
+        XCTAssertTrue(updater.sentStatsActions.isEmpty)
+
+        // A regular app on the same native version still refuses the old bundle.
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimum(from: unset, allowPreview: false)
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.3.290")) { error in
+            XCTAssertEqual(
+                error.localizedDescription,
+                "Bundle version 1.3.290 is below native version 28.0.0 (builtinMinimum)"
+            )
+        }
+    }
+
     /// A native upgrade during preview must not let leaving preview reactivate a fallback below the new floor.
     func testPreviewFallbackBelowNativeFloorIsNotReactivated() {
         let updater = makeUpdater()
@@ -168,6 +202,21 @@ final class HttpsOnlyBuiltinMinimumTests: XCTestCase {
         updater.versionBuild = "+2.0.0"
         XCTAssertNoThrow(try updater.requireVersionNotBelowBuiltin("1.9.9"))
         XCTAssertTrue(updater.sentStatsActions.isEmpty)
+    }
+
+    /// Later version components use ASCII digits only, matching Android parseCoreVersionComponents.
+    func testBuiltinMinimumFloorIgnoresNonAsciiDigitsInLaterComponents() {
+        let updater = makeUpdater()
+        updater.builtinMinimum = true
+        updater.versionBuild = "1.10.0"
+        XCTAssertThrowsError(try updater.requireVersionNotBelowBuiltin("1.\u{FF11}\u{FF10}.0"))
+        XCTAssertEqual(updater.sentStatsActions, ["version_below_native"])
+
+        let equal = makeUpdater()
+        equal.builtinMinimum = true
+        equal.versionBuild = "1.10.0"
+        XCTAssertNoThrow(try equal.requireVersionNotBelowBuiltin("1.10.0"))
+        XCTAssertTrue(equal.sentStatsActions.isEmpty)
     }
 
     func testBuiltinMinimumComparesComponentsBeyondIntRange() {

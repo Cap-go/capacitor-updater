@@ -37,6 +37,82 @@ final class ZipBundleExtractionTests: XCTestCase {
         return data.prefix(count)
     }
 
+    func testLargeArchiveCanReplaceExplicitAndImplicitDirectories() throws {
+        let base = root.appendingPathComponent("bundles")
+        for explicit in [false, true] {
+            var writer = TestZipWriter()
+            writer.addFile("index.html", Data("ok".utf8))
+            if explicit {
+                writer.addDirectory("assets")
+            } else {
+                writer.addFile("assets/deep/old.js", Data([42]))
+            }
+            for index in 0..<32 {
+                writer.addFile("other/\(index).js", Data([42]))
+            }
+            writer.addFile("assets", Data("replacement".utf8))
+            let bundle = explicit ? "explicit" : "implicit"
+            let archive = try writeZip(writer, name: bundle + ".zip")
+            try makeUpdater().saveDownloaded(sourceZip: archive, id: bundle, base: base, notify: false)
+            let replacement = base.appendingPathComponent(bundle).appendingPathComponent("assets")
+            XCTAssertEqual(try Data(contentsOf: replacement), Data("replacement".utf8))
+        }
+    }
+
+    func testParallelZipMatchesSequentialPermissionsAndCanonicalDuplicateOrder() throws {
+        let base = root.appendingPathComponent("bundles")
+        let updater = makeUpdater()
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("ok".utf8))
+        try updater.saveDownloaded(sourceZip: writeZip(writer), id: "small", base: base, notify: false)
+        for index in 0..<32 {
+            writer.addFile("assets/\(index).js", Data([42]))
+        }
+        try updater.saveDownloaded(sourceZip: writeZip(writer, name: "large.zip"), id: "large", base: base, notify: false)
+        func mode(_ id: String) throws -> Int {
+            let path = base.appendingPathComponent("\(id)/index.html").path
+            return try XCTUnwrap(FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int)
+        }
+        XCTAssertEqual(try mode("small"), try mode("large"))
+
+        writer.addFile("caf\u{e9}.js", Data("first".utf8))
+        writer.addFile("cafe\u{301}.js", Data("last".utf8))
+        try updater.saveDownloaded(sourceZip: writeZip(writer, name: "unicode.zip"), id: "unicode", base: base, notify: false)
+        XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("unicode/caf\u{e9}.js")), Data("last".utf8))
+    }
+
+    func testLargeArchiveKeepsLastDuplicateInOrder() throws {
+        let base = root.appendingPathComponent("bundles")
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("first".utf8))
+        for index in 0..<32 {
+            writer.addFile("assets/\(index).js", Data([42]))
+        }
+        writer.addFile("index.html", Data("last".utf8))
+        try makeUpdater().saveDownloaded(sourceZip: writeZip(writer), id: "duplicates", base: base, notify: false)
+        XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("duplicates/index.html")), Data("last".utf8))
+    }
+
+    func testParallelExtractionKeepsIndependentOffsetsAndRejectsTraversal() throws {
+        let base = root.appendingPathComponent("bundles")
+        var writer = TestZipWriter()
+        writer.addFile("index.html", Data("ok".utf8))
+        for index in 0..<48 {
+            let bytes = Data(repeating: UInt8(index), count: 8193 + index)
+            writer.addFile("assets/\(index).js", bytes, method: index.isMultiple(of: 2) ? .deflate : .stored)
+        }
+        let updater = makeUpdater()
+        try updater.saveDownloaded(sourceZip: writeZip(writer), id: "parallel", base: base, notify: false, bufferSize: 4096)
+        for index in 0..<48 {
+            let url = base.appendingPathComponent("parallel/assets/\(index).js")
+            XCTAssertEqual(try Data(contentsOf: url), Data(repeating: UInt8(index), count: 8193 + index))
+        }
+        writer.addFile("../outside", Data([42]))
+        let unsafe = try writeZip(writer, name: "unsafe.zip")
+        XCTAssertThrowsError(try updater.saveDownloaded(sourceZip: unsafe, id: "rejected", base: base, notify: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("rejected").path))
+    }
+
     func testSaveDownloadedExtractsNestedFilesDirectoriesAndSymlinks() throws {
         let appJs = compressibleData(count: 120_000)
         var writer = TestZipWriter()

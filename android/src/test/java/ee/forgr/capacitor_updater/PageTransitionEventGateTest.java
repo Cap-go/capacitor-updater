@@ -380,21 +380,33 @@ public class PageTransitionEventGateTest {
         // The queued hold starts 2.5 ms before nanoTime wraps: its cap wraps, its first deadline does not.
         final long holdAt = Long.MAX_VALUE - (5 * ms) / 2;
         final AtomicLong now = new AtomicLong(holdAt);
-        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
-        final long first = clocked.hold(LONG_MS);
-        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(first, deliver));
-        clocked.navigationStarted(first);
-        final long queued = clocked.hold(1);
+        final PageTransitionEventGate<String> wrapClocked = new PageTransitionEventGate<>(now::get);
+        final long first = wrapClocked.hold(LONG_MS);
+        assertEquals(PageTransitionEventGate.Admission.HELD, wrapClocked.admitDispatch(first, deliver));
+        wrapClocked.navigationStarted(first);
+        final long queued = wrapClocked.hold(1);
         // The earlier page starts 0.5 ms in: the queued load gets one timeout from then, 1.5 ms in.
         now.set(holdAt + ms / 2);
-        assertTrue(clocked.pageStarted());
-        clocked.cleanupDone(deliver);
+        assertTrue(wrapClocked.pageStarted());
+        wrapClocked.cleanupDone(deliver);
         now.set(holdAt + 2 * ms);
         assertEquals(
             "its refreshed deadline passed; it was not stretched to the wrapped cap",
             PageTransitionEventGate.Admission.UNHELD,
-            clocked.admitDispatch(queued, deliver)
+            wrapClocked.admitDispatch(queued, deliver)
         );
+        // A separate gate instance: before the refreshed deadline, admission stays HELD at 1.25 ms in.
+        final AtomicLong heldNow = new AtomicLong(holdAt);
+        final PageTransitionEventGate<String> heldClocked = new PageTransitionEventGate<>(heldNow::get);
+        final long heldFirst = heldClocked.hold(LONG_MS);
+        assertEquals(PageTransitionEventGate.Admission.HELD, heldClocked.admitDispatch(heldFirst, deliver));
+        heldClocked.navigationStarted(heldFirst);
+        final long heldQueued = heldClocked.hold(1);
+        heldNow.set(holdAt + ms / 2);
+        assertTrue(heldClocked.pageStarted());
+        heldClocked.cleanupDone(deliver);
+        heldNow.set(holdAt + (5 * ms) / 4);
+        assertEquals(PageTransitionEventGate.Admission.HELD, heldClocked.admitDispatch(heldQueued, deliver));
     }
 
     @Test
@@ -411,6 +423,28 @@ public class PageTransitionEventGateTest {
         clocked.cleanupDone(deliver);
         now.set(TimeUnit.SECONDS.toNanos(3) - 1);
         assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(queued, deliver));
+    }
+
+    @Test
+    public void barrierDispatchRefreshesPendingDeadlineWithinCap() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long queued = clocked.hold(1_000);
+        now.set(TimeUnit.MILLISECONDS.toNanos(2_500));
+        assertTrue(clocked.refreshPendingDeadlineBeforeBarrierDispatch(queued, deliver));
+        now.set(TimeUnit.SECONDS.toNanos(3) - 1);
+        assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(queued, deliver));
+    }
+
+    @Test
+    public void barrierDispatchFailsWhenPendingCapPassed() {
+        final AtomicLong now = new AtomicLong(0L);
+        final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
+        final long queued = clocked.hold(1_000);
+        now.set(TimeUnit.SECONDS.toNanos(3));
+        assertFalse(clocked.refreshPendingDeadlineBeforeBarrierDispatch(queued, deliver));
+        assertFalse(clocked.isHolding());
+        assertEquals(PageTransitionEventGate.Admission.UNHELD, clocked.admitDispatch(queued, deliver));
     }
 
     @Test

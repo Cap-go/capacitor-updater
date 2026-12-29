@@ -6,12 +6,70 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 import {
   BUILTIN_HASHES_FILE_NAME,
   collectWebBundleHashes,
   resolveNativePublicDir,
   writeBuiltinHashesManifest,
 } from './builtin-hashes-lib.mjs';
+
+const BOOTSTRAP_PUBLIC_FILE_NAME = 'capgo-webview-stats-bootstrap.js';
+const BOOTSTRAP_SCRIPT_TAG = `<script src="/${BOOTSTRAP_PUBLIC_FILE_NAME}"></script>`;
+
+function stripBootstrapScriptTag(html) {
+  return html
+    .replaceAll(`\r\n    ${BOOTSTRAP_SCRIPT_TAG}`, '')
+    .replaceAll(`\n    ${BOOTSTRAP_SCRIPT_TAG}`, '')
+    .replaceAll(BOOTSTRAP_SCRIPT_TAG, '');
+}
+
+function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
+  const destPath = path.join(nativePublicDir, BOOTSTRAP_PUBLIC_FILE_NAME);
+  const indexPath = path.join(nativePublicDir, 'index.html');
+  const updaterConfig = extConfig?.plugins?.CapacitorUpdater ?? {};
+  const statsUrl = updaterConfig.statsUrl;
+  const allowModifyUrl = updaterConfig.allowModifyUrl === true;
+  if (statsUrl === '' && !allowModifyUrl) {
+    fs.rmSync(destPath, { force: true });
+    if (fs.existsSync(indexPath)) {
+      const html = fs.readFileSync(indexPath, 'utf8');
+      const cleaned = stripBootstrapScriptTag(html);
+      if (cleaned !== html) {
+        fs.writeFileSync(indexPath, cleaned, 'utf8');
+      }
+    }
+    return;
+  }
+
+  const defaultSrc = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'dist',
+    'webview-stats-bootstrap.js',
+  );
+  const bootstrapSrc = process.env.CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH || defaultSrc;
+  if (!fs.existsSync(bootstrapSrc)) {
+    return;
+  }
+
+  if (!fs.existsSync(indexPath)) {
+    return;
+  }
+
+  const html = fs.readFileSync(indexPath, 'utf8');
+  const headMatch = /<head(?:\s[^>]*)?>/i.exec(html);
+  if (!headMatch) {
+    return;
+  }
+
+  fs.copyFileSync(bootstrapSrc, destPath);
+  if (!html.includes(BOOTSTRAP_PUBLIC_FILE_NAME)) {
+    const insertAt = headMatch.index + headMatch[0].length;
+    const updatedHtml = `${html.slice(0, insertAt)}\n    ${BOOTSTRAP_SCRIPT_TAG}${html.slice(insertAt)}`;
+    fs.writeFileSync(indexPath, updatedHtml, 'utf8');
+  }
+}
 
 function readExtConfig() {
   const raw = process.env.CAPACITOR_CONFIG;
@@ -45,6 +103,10 @@ function main() {
 
     if (!fs.existsSync(nativePublicDir)) {
       return;
+    }
+
+    if (platformName === 'ios') {
+      installIosWebViewStatsBootstrap(nativePublicDir, extConfig);
     }
 
     const outputFile = path.join(nativePublicDir, BUILTIN_HASHES_FILE_NAME);

@@ -79,6 +79,9 @@ function createScenarioDebugState() {
     lastChannelRequest: null,
     lastStatsRequest: null,
     lastUpdateRequest: null,
+    lastReadyVersion: null,
+    readyLaunchMs: 0,
+    latestLaunchMs: 0,
     requestCounts: {
       channel: 0,
       manifestFile: 0,
@@ -282,6 +285,17 @@ function rememberRequest(scenarioId, kind, requestUrl, payload) {
       if (event?.action) {
         const action = String(event.action);
         debugState.statsActionCounts[action] = (debugState.statsActionCounts[action] ?? 0) + 1;
+        if (action === 'app_launch_ready' && event.version_name === getActiveReleaseForScenario(findScenario(scenarioId)).version) {
+          const launchMs = Number(event.metadata?.launch_started_at);
+          if (Number.isSafeInteger(launchMs) && launchMs > debugState.readyLaunchMs) {
+            debugState.lastReadyVersion = event.version_name;
+            debugState.readyLaunchMs = launchMs;
+          }
+        }
+        if (action === 'app_launch_start' || action === 'app_launch_ready') {
+          const started = Number(event.metadata?.launch_started_at);
+          if (Number.isSafeInteger(started)) debugState.latestLaunchMs = Math.max(debugState.latestLaunchMs, started);
+        }
         debugState.statsActions.push(action);
       }
     }
@@ -394,6 +408,15 @@ async function handleControlState(requestUrl) {
     return scenario;
   }
 
+  // Let a cold launch reach the updater before XCTest queries the new process.
+  const after = requestUrl.searchParams.get('afterLaunchMs');
+  if (after !== null) {
+    const deadline = Date.now() + 7000;
+    while ((scenarioDebugState.get(scenario.id)?.latestLaunchMs ?? 0) <= Number(after) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
   // settleReleaseOffersMs waits (bounded) until the device has reported every counted offer as unanswered,
   // because its update_check_error stats can arrive after the screen already shows the failed check.
   const settleMs = Math.min(Math.max(Number(requestUrl.searchParams.get('settleReleaseOffersMs')) || 0, 0), maxReleaseOfferSettleMs);
@@ -408,7 +431,18 @@ async function handleControlState(requestUrl) {
 
   const debugState = scenarioDebugState.get(scenario.id) ?? createScenarioDebugState();
 
+  if (requestUrl.searchParams.get('waitForAppliedBundle') === '1') {
+    const version = getActiveReleaseForScenario(scenario).version;
+    const readyAfterMs = Number(requestUrl.searchParams.get('readyAfterMs'));
+    const deadline = Math.min(Date.now() + 5000, Number(requestUrl.searchParams.get('deadlineMs') ?? Infinity));
+    while (Date.now() < deadline) {
+      if (debugState.lastReadyVersion === version && debugState.readyLaunchMs > readyAfterMs) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(100, deadline - Date.now())));
+    }
+  }
+
   return jsonResponse({
+    serverTimeMs: Date.now(),
     ...getScenarioStatePayload(scenario),
     debug: debugState,
   });

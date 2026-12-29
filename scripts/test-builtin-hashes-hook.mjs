@@ -89,7 +89,10 @@ try {
   writeBuiltinHashesManifest(outputFile, files);
   assert(fs.existsSync(outputFile), 'manifest file must be written');
   const parsed = JSON.parse(fs.readFileSync(outputFile, 'utf8'));
-  assert(parsed.files['index.html'].sha256 === files['index.html'].sha256, 'written manifest must match collected hashes');
+  assert(
+    parsed.files['index.html'].sha256 === files['index.html'].sha256,
+    'written manifest must match collected hashes',
+  );
   assert(parsed.files['index.html'].size === files['index.html'].size, 'written manifest size must match');
 
   fs.writeFileSync(path.join(webDir, BUILTIN_HASHES_FILE_NAME), '{"files":{}}\n', 'utf8');
@@ -182,6 +185,150 @@ try {
     CAPACITOR_CONFIG: '{}',
   });
   assert(failHook.status === 0, 'hook must exit 0 even when native public dir is missing');
+
+  // iOS startup error bootstrap auto-wiring
+  const bootstrapFixture = path.join(tmp, 'webview-stats-bootstrap.js');
+  fs.writeFileSync(bootstrapFixture, '/* capgo bootstrap fixture */\n', 'utf8');
+  const bootIosRoot = path.join(tmp, 'boot-ios-root');
+  const bootIosPublic = path.join(bootIosRoot, 'ios', 'App', 'public');
+  const bootIosPbx = path.join(bootIosRoot, 'ios', 'App', 'App.xcodeproj');
+  fs.mkdirSync(bootIosPublic, { recursive: true });
+  fs.mkdirSync(bootIosPbx, { recursive: true });
+  fs.writeFileSync(
+    path.join(bootIosPbx, 'project.pbxproj'),
+    '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
+    'utf8',
+  );
+  const sampleHtml =
+    '<!doctype html><html><head><title>App</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n';
+  const bootIosIndex = path.join(bootIosPublic, 'index.html');
+  fs.writeFileSync(bootIosIndex, sampleHtml, 'utf8');
+
+  const bootIosRun = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootIosRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootIosRun.status === 0, `ios bootstrap hook must exit 0, stderr=${bootIosRun.stderr}`);
+  const bootIosFile = path.join(bootIosPublic, 'capgo-webview-stats-bootstrap.js');
+  assert(fs.existsSync(bootIosFile), 'ios hook must copy capgo-webview-stats-bootstrap.js');
+  const updatedHtml = fs.readFileSync(bootIosIndex, 'utf8');
+  const scriptIdx = updatedHtml.indexOf('<script src="/capgo-webview-stats-bootstrap.js"></script>');
+  const entryIdx = updatedHtml.indexOf('<script type="module" src="/src/main.js"></script>');
+  assert(
+    scriptIdx > updatedHtml.indexOf('<head>') && scriptIdx < entryIdx,
+    'bootstrap tag must be in <head> before entry script',
+  );
+  const bootIosManifest = path.join(bootIosPublic, BUILTIN_HASHES_FILE_NAME);
+  assertManifestKeysUnderNode(bootIosManifest, {
+    'index.html': { sha256: sha256File(bootIosIndex), size: fs.statSync(bootIosIndex).size },
+    'capgo-webview-stats-bootstrap.js': { sha256: sha256File(bootIosFile), size: fs.statSync(bootIosFile).size },
+  });
+
+  // Idempotent on second run
+  const bootIosRun2 = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootIosRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootIosRun2.status === 0, 'second ios bootstrap hook run must exit 0');
+  const updatedHtml2 = fs.readFileSync(bootIosIndex, 'utf8');
+  assert(
+    updatedHtml2.split('capgo-webview-stats-bootstrap.js').length === 2,
+    'bootstrap tag must be inserted only once',
+  );
+
+  // Transitioning from enabled to disabled on the same public directory removes both the asset and the script tag.
+  const bootIosDisableRun = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootIosRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' }, plugins: { CapacitorUpdater: { statsUrl: '' } } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootIosDisableRun.status === 0, 'disabling ios bootstrap on existing public dir must exit 0');
+  assert(!fs.existsSync(bootIosFile), 'disabling stats must delete capgo-webview-stats-bootstrap.js');
+  assert(
+    fs.readFileSync(bootIosIndex, 'utf8') === sampleHtml,
+    'disabling stats must remove the hook-inserted bootstrap script tag from index.html',
+  );
+  const disabledManifest = JSON.parse(fs.readFileSync(bootIosManifest, 'utf8'));
+  assert(
+    !Object.hasOwn(disabledManifest.files, 'capgo-webview-stats-bootstrap.js'),
+    'manifest must omit capgo-webview-stats-bootstrap.js after disabling stats',
+  );
+  assertManifestKeysUnderNode(bootIosManifest, {
+    'index.html': { sha256: sha256File(bootIosIndex), size: fs.statSync(bootIosIndex).size },
+  });
+
+  // Disabled when statsUrl === ""
+  const bootDisabledRoot = path.join(tmp, 'boot-ios-disabled-root');
+  const bootDisabledPublic = path.join(bootDisabledRoot, 'ios', 'App', 'public');
+  const bootDisabledPbx = path.join(bootDisabledRoot, 'ios', 'App', 'App.xcodeproj');
+  fs.mkdirSync(bootDisabledPublic, { recursive: true });
+  fs.mkdirSync(bootDisabledPbx, { recursive: true });
+  fs.writeFileSync(
+    path.join(bootDisabledPbx, 'project.pbxproj'),
+    '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
+    'utf8',
+  );
+  const bootDisabledIndex = path.join(bootDisabledPublic, 'index.html');
+  fs.writeFileSync(bootDisabledIndex, sampleHtml, 'utf8');
+  const bootDisabledRun = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootDisabledRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' }, plugins: { CapacitorUpdater: { statsUrl: '' } } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootDisabledRun.status === 0, 'disabled ios bootstrap hook must exit 0');
+  assert(
+    !fs.existsSync(path.join(bootDisabledPublic, 'capgo-webview-stats-bootstrap.js')),
+    'bootstrap must not be copied when statsUrl is empty',
+  );
+  assert(
+    fs.readFileSync(bootDisabledIndex, 'utf8') === sampleHtml,
+    'index.html must not change when statsUrl is empty',
+  );
+
+  // Keep bootstrap installed when statsUrl is "" but allowModifyUrl lets runtime setStatsUrl enable stats.
+  const bootAllowModifyRun = runHook({
+    CAPACITOR_PLATFORM_NAME: 'ios',
+    CAPACITOR_ROOT_DIR: bootDisabledRoot,
+    CAPACITOR_CONFIG: JSON.stringify({
+      ios: { path: 'ios' },
+      plugins: { CapacitorUpdater: { statsUrl: '', allowModifyUrl: true } },
+    }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootAllowModifyRun.status === 0, 'allowModifyUrl ios bootstrap hook must exit 0');
+  assert(
+    fs.existsSync(path.join(bootDisabledPublic, 'capgo-webview-stats-bootstrap.js')),
+    'bootstrap must stay installed when statsUrl is empty but allowModifyUrl is true',
+  );
+  assert(
+    fs.readFileSync(bootDisabledIndex, 'utf8').includes('capgo-webview-stats-bootstrap.js'),
+    'index.html must include bootstrap script when statsUrl is empty but allowModifyUrl is true',
+  );
+
+  // Android untouched
+  const bootAndroidRoot = path.join(tmp, 'boot-android-root');
+  const bootAndroidPublic = path.join(bootAndroidRoot, 'android', 'app', 'src', 'main', 'assets', 'public');
+  fs.mkdirSync(bootAndroidPublic, { recursive: true });
+  const bootAndroidIndex = path.join(bootAndroidPublic, 'index.html');
+  fs.writeFileSync(bootAndroidIndex, sampleHtml, 'utf8');
+  const bootAndroidRun = runHook({
+    CAPACITOR_PLATFORM_NAME: 'android',
+    CAPACITOR_ROOT_DIR: bootAndroidRoot,
+    CAPACITOR_CONFIG: JSON.stringify({ android: { path: 'android' } }),
+    CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
+  });
+  assert(bootAndroidRun.status === 0, 'android hook with bootstrap path must exit 0');
+  assert(
+    !fs.existsSync(path.join(bootAndroidPublic, 'capgo-webview-stats-bootstrap.js')),
+    'bootstrap must not be copied on android',
+  );
+  assert(fs.readFileSync(bootAndroidIndex, 'utf8') === sampleHtml, 'android index.html must remain unchanged');
 
   console.log('builtin-hashes hook ok');
 } finally {

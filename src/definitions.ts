@@ -25,9 +25,9 @@ declare module '@capacitor/cli' {
 
       /**
        * Configure the number of seconds the native plugin should wait before considering an HTTP timeout.
-       * Applies to update checks and file downloads. On Android these are idle connect/read/write
-       * timeouts and do not cap total download time; on iOS the request timeout also bounds the
-       * total download duration.
+       * Applies to update checks and file downloads. Android caps each connect, read and write
+       * timeout at 600 seconds. These limits do not cap total download time. On iOS the request
+       * timeout also bounds the total download duration.
        *
        * Only available for Android and iOS.
        *
@@ -132,6 +132,12 @@ declare module '@capacitor/cli' {
        * `metadata.error` and optional `metadata.status_code`, not as `download_fail`.
        * Self-hosted Capgo backends must allow the `update_check_error` stats action.
        *
+       * On iOS, `cap copy` / `cap sync` automatically copies `capgo-webview-stats-bootstrap.js`
+       * into the native `public` folder and injects it into `<head>` (when `statsUrl` is not `""`)
+       * so entry-script resource failures are captured without native `WKUserScript` injection.
+       * Standalone or OTA web builds can also load `dist/webview-stats-bootstrap.js` before their
+       * entry script.
+       *
        * @default https://plugin.capgo.app/stats
        * @example https://example.com/api/stats
        */
@@ -146,6 +152,10 @@ declare module '@capacitor/cli' {
        * ships inside the app, and anyone holding the app can recover the session key and read the bundle. If you
        * also need Capgo to be unable to find your app (and so its public key), use a Capgo app id that is not your
        * store bundle id (`appId` in this plugin config) so the app is not identifiable from the dashboard.
+       *
+       * On iOS, native decryption code (`AES.swift`, `RSA.swift`, `CapgoRawRsa.swift`) is excluded from compilation
+       * by default and compiled in only when a non-empty `publicKey` is set in `capacitor.config` before running
+       * `cap sync`. If a non-empty key is supplied at runtime without compiling encryption in, decryption fails closed.
        *
        * Only available for Android and iOS.
        *
@@ -172,6 +182,9 @@ declare module '@capacitor/cli' {
        * apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) so users do not see the app reload.
        * `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`.
        * This removes the need to manually listen for appReady events and call SplashScreen.hide().
+       *
+       * On iOS, native splashscreen WebView bridge code is excluded from compilation by default and compiled in only
+       * when this option is set to `true` in `capacitor.config` before running `cap sync`.
        *
        * Only available for Android and iOS.
        *
@@ -363,9 +376,13 @@ declare module '@capacitor/cli' {
        * `version_below_native` stat. Set it to `false` if you version web bundles independently of the native
        * app (for example native `2.0.0` with bundle `1.4.7`). The default was `false` before 9.0.0.
        *
+       * When {@link PluginsConfig.CapacitorUpdater.allowPreview} is `true` the default is `false`: a preview
+       * container app loads other apps' bundles, whose versions have nothing to do with the container's own native
+       * version. Set `builtinMinimum: true` explicitly to keep the floor in such an app.
+       *
        * Only available for Android and iOS.
        *
-       * @default true
+       * @default true (false when allowPreview is true)
        * @since 8.54.0
        */
       builtinMinimum?: boolean;
@@ -510,14 +527,33 @@ declare module '@capacitor/cli' {
        * Outside preview sessions this preview menu is ignored, unless
        * {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled.
        *
-       * Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only
-       * when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before
-       * running `cap sync`.
+       * By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true`
+       * to keep it, or use `keepShakeMenu: true` to enable it only at runtime.
        *
        * @default false
        * @since  7.5.0
        */
       shakeMenu?: boolean;
+
+      /**
+       * Keep the native gesture code on iOS and Android without enabling either menu at startup.
+       * Set this to `true` before running `cap sync` if you use `setShakeMenu` or `setShakeChannelSelector`
+       * to enable a menu at runtime. This takes precedence over `stripShakeMenu: true`.
+       *
+       * @default false
+       */
+      keepShakeMenu?: boolean;
+
+      /**
+       * Strip native shake and three-finger pinch gestures during `cap sync`. Set this to `false` to keep
+       * the code, just like `keepShakeMenu: true`. If any of `shakeMenu`, `allowShakeChannelSelector`,
+       * `allowPreview` or `keepShakeMenu` is `true`, the code stays in the build even when this option is `true`.
+       * The Capacitor 5 CLI skips plugin sync hooks, so the `lts-v5` package ships with gesture support
+       * compiled in. These sync options have no effect on Capacitor 5.
+       *
+       * @default true
+       */
+      stripShakeMenu?: boolean;
 
       /**
        * Choose which native gesture opens the preview/channel menu.
@@ -537,9 +573,8 @@ declare module '@capacitor/cli' {
        * the shake menu includes both preview actions and channel switching.
        * The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
        *
-       * Native shake/gesture menu code is excluded from iOS and Android compilation by default and compiled in only
-       * when `shakeMenu`, `allowShakeChannelSelector`, or `allowPreview` is set to `true` in `capacitor.config` before
-       * running `cap sync`.
+       * By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true`
+       * to keep it, or use `keepShakeMenu: true` to enable it only at runtime.
        *
        * Only available for Android and iOS.
        *
@@ -731,6 +766,20 @@ export interface CapacitorUpdaterPlugin {
    *
    * For encrypted bundles, provide the `sessionKey` and `checksum` parameters.
    * For multi-file delta updates, provide the `manifest` array.
+   *
+   * On Android, a rejection with code `DOWNLOAD_UNCONFIRMED` means the plugin
+   * could not confirm the transfer status while waiting. The download may still
+   * finish in the same process if Android loses track of the queued request
+   * by name but continues observing the request by ID. For a timeout or
+   * interruption of a non-preview manifest download, Android tries to cancel
+   * the transfer. It may still finish after restart if the app exits before
+   * cancellation takes effect. A `downloadFailed` event for the same version
+   * may follow the rejection if Android confirms failure.
+   *
+   * Check `list({ raw: true })` before retrying. The default list can omit
+   * an in-progress manifest. A `downloading` row is still unresolved.
+   * A completed manual download still requires
+   * `next()` or `set()` to activate it.
    *
    * **Android Background Runner note:** `@capacitor/background-runner` loads its
    * configured runner script from native APK assets. Live updates cannot replace
@@ -955,6 +1004,12 @@ export interface CapacitorUpdaterPlugin {
    * - Delete old bundles with {@link delete}
    * - Monitor bundle download status
    *
+   * After `DOWNLOAD_UNCONFIRMED`, use `list({ raw: true })` to include downloads
+   * that have no bundle directory yet. Avoid retrying while the status is
+   * `downloading`. If Android cannot save the failure status to disk,
+   * the current process can show `error` while the saved status is still
+   * `downloading`. Check the raw list again after restart before retrying.
+   *
    * @param options The {@link ListOptions} for customizing the bundle list output.
    * @returns {Promise<BundleListResult>} A promise containing the array of {@link BundleInfo} objects.
    * @throws {Error} If the operation fails.
@@ -975,6 +1030,22 @@ export interface CapacitorUpdaterPlugin {
    * - Emergency recovery when an update causes critical issues
    * - Testing rollback functionality
    * - Providing users a "reset to factory" option
+   *
+   * Android requests cancellation of pending downloads without waiting for it to finish. A successful
+   * reset does not confirm that all downloads stopped. Once Android starts switching bundles, older
+   * manifest downloads can no longer publish their results. If Android restores the previous bundle
+   * after a failed switch, it also blocks unfinished manifest downloads started during the switch.
+   * Restart any downloads you still need after the rollback.
+   *
+   * On Android, a manifest download that finishes before cancellation but cannot publish its files
+   * can still trigger `downloadFailed` after a successful reset. A download stopped by cancellation
+   * may emit no event. Check that you still want the reported version before retrying it.
+   *
+   * If the reset takes effect but Android cannot save the marker that prevents older manifest downloads
+   * from resuming after a restart, the native plugin logs a warning and rejects the call with
+   * `RESET_CANCELLATION_UNCONFIRMED`. This code reports the failed marker write, not the outcome of cancellation.
+   * The reload may already have destroyed the calling JavaScript context, so do not rely on catching the
+   * rejection. After reload, use `current()` to check the active bundle before retrying.
    *
    * @param options {@link ResetOptions} to control reset behavior.
    * If `toLastSuccessful` is `false` (or omitted), resets to builtin.
@@ -1585,8 +1656,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+   * warns and leaves the menu disabled. Use {@link isShakeMenuEnabled} to confirm the current state.
+   * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
+   *
    * @param options {@link SetShakeMenuOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied.
+   * @returns {Promise<void>} Resolves when the plugin has handled the request.
    * @throws {Error} If the operation fails.
    * @since 7.5.0
    */
@@ -1597,6 +1672,7 @@ export interface CapacitorUpdaterPlugin {
    *
    * Returns the current state of the shake menu feature that can be toggled via
    * {@link setShakeMenu} or configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
+   * If `cap sync` stripped the gesture code, this call warns and returns `enabled: false` with the gesture.
    *
    * Use this to:
    * - Check if debug features are enabled
@@ -1619,8 +1695,12 @@ export interface CapacitorUpdaterPlugin {
    * This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
    * The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
    *
+   * Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+   * warns and leaves the menu disabled. Use {@link isShakeChannelSelectorEnabled} to confirm the current state.
+   * To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
+   *
    * @param options {@link SetShakeChannelSelectorOptions} with `enabled: true` to enable or `enabled: false` to disable.
-   * @returns {Promise<void>} Resolves when the setting is applied.
+   * @returns {Promise<void>} Resolves when the plugin has handled the request.
    * @throws {Error} If the operation fails.
    * @since 8.43.0
    */

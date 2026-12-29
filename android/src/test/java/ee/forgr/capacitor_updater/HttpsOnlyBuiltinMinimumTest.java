@@ -6,6 +6,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -27,6 +29,7 @@ import com.getcapacitor.PluginConfig;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -118,6 +121,45 @@ public class HttpsOnlyBuiltinMinimumTest {
 
     // --- builtinMinimum ---
 
+    /** PluginConfig mock that behaves like the real one: configured keys win, unset keys return the caller default. */
+    private static PluginConfig pluginConfig(final Map<String, Boolean> values) {
+        final PluginConfig config = mock(PluginConfig.class);
+        when(config.getBoolean(anyString(), anyBoolean())).thenAnswer((invocation) -> {
+            final String key = invocation.getArgument(0);
+            final Boolean configured = values.get(key);
+            return configured != null ? configured : invocation.getArgument(1);
+        });
+        return config;
+    }
+
+    /**
+     * Preview container apps (allowPreview, like the Capgo app) load other apps' bundles, so the floor defaults off
+     * for them: a container at native 28.0.0 must accept a customer's 1.3.290 preview. An explicit value wins.
+     */
+    @Test
+    public void builtinMinimumDefaultsOffForPreviewContainerApps() throws Exception {
+        final PluginConfig unset = pluginConfig(Map.of());
+        assertTrue(CapacitorUpdaterPlugin.builtinMinimumFromConfig(unset, false));
+        assertFalse(CapacitorUpdaterPlugin.builtinMinimumFromConfig(unset, true));
+        assertTrue(CapacitorUpdaterPlugin.builtinMinimumFromConfig(pluginConfig(Map.of("builtinMinimum", true)), true));
+        assertFalse(CapacitorUpdaterPlugin.builtinMinimumFromConfig(pluginConfig(Map.of("builtinMinimum", false)), false));
+
+        final StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.versionBuild = "28.0.0";
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimumFromConfig(unset, true);
+        updater.runPreDownloadSecurityGates("https://example.com/preview.zip", "1.3.290", null);
+        updater.runPreDownloadSecurityGates("https://example.com/preview.zip", "1.3.299", null);
+        updater.requireVersionNotBelowBuiltin("1.3.290");
+        assertTrue(updater.stats.isEmpty());
+
+        // A regular app on the same native version still refuses the old bundle.
+        updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimumFromConfig(unset, false);
+        final IOException error = assertThrows(IOException.class, () ->
+            updater.runPreDownloadSecurityGates("https://example.com/preview.zip", "1.3.290", null)
+        );
+        assertEquals("Bundle version 1.3.290 is below native version 28.0.0 (builtinMinimum)", error.getMessage());
+    }
+
     /** A native upgrade during preview must not let leaving preview reactivate a fallback below the new floor. */
     @Test
     public void previewFallbackBelowNativeFloorIsNotReactivated() {
@@ -198,6 +240,30 @@ public class HttpsOnlyBuiltinMinimumTest {
         assertEquals("Bundle version 1.9223372036854775808.0 is below native version 2.0.0 (builtinMinimum)", error.getMessage());
     }
 
+    /** Later version components use ASCII digits only, matching iOS compareNumericCore. */
+    @Test
+    public void builtinMinimumFloorIgnoresNonAsciiDigitsInLaterComponents() throws Exception {
+        assertNull(CapgoUpdater.parseCoreVersionComponents("\uFF11.0.0"));
+        BigInteger[] fullwidthMinor = CapgoUpdater.parseCoreVersionComponents("1.\uFF12.0");
+        assertEquals(BigInteger.ONE, fullwidthMinor[0]);
+        assertEquals(BigInteger.ZERO, fullwidthMinor[1]);
+        assertEquals(BigInteger.ZERO, fullwidthMinor[2]);
+        assertTrue(CapgoUpdater.compareCoreVersionStrings("1.\uFF12.0", "1.2.0") < 0);
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("1.2\uFF10.0", "1.2.0"));
+
+        StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "1.10.0";
+        assertThrows(IOException.class, () -> updater.requireVersionNotBelowBuiltin("1.\uFF11\uFF10.0"));
+        assertEquals(List.of("version_below_native:1.\uFF11\uFF10.0"), updater.stats);
+
+        StatsCapturingUpdater equal = new StatsCapturingUpdater();
+        equal.builtinMinimum = true;
+        equal.versionBuild = "1.10.0";
+        equal.requireVersionNotBelowBuiltin("1.10.0");
+        assertTrue(equal.stats.isEmpty());
+    }
+
     /** Same numeric-core reading as iOS: the prerelease never supplies a patch, extra components are ignored. */
     @Test
     public void builtinMinimumReadsPrereleaseAndFourComponentVersionsLikeIos() throws Exception {
@@ -217,6 +283,129 @@ public class HttpsOnlyBuiltinMinimumTest {
             updater.requireVersionNotBelowBuiltin("2.0.0");
             updater.requireVersionNotBelowBuiltin(" 2.0.0");
         }
+    }
+
+    @Test
+    public void whitespaceBetweenDigitsDoesNotJoinAndCannotBypassFloor() throws Exception {
+        final String[] separators = {
+            " ",
+            "\t",
+            "\n",
+            "\r\n",
+            "\u000B",
+            "\f",
+            "\u0085",
+            "\u00A0",
+            "\u1680",
+            "\u2000",
+            "\u2003",
+            "\u200A",
+            "\u2028",
+            "\u2029",
+            "\u202F",
+            "\u205F",
+            "\u3000",
+            " \u2003 "
+        };
+        for (final String ws : separators) {
+            final String majorSplit = "1" + ws + "2.0.0";
+            final BigInteger[] majorParts = CapgoUpdater.parseCoreVersionComponents(majorSplit);
+            assertEquals(majorSplit, BigInteger.ONE, majorParts[0]);
+            assertEquals(majorSplit, BigInteger.ZERO, majorParts[1]);
+            assertEquals(majorSplit, BigInteger.ZERO, majorParts[2]);
+            assertTrue(majorSplit, CapgoUpdater.compareCoreVersionStrings(majorSplit, "2.0.0") < 0);
+            assertTrue(majorSplit, CapgoUpdater.compareCoreVersionStrings(majorSplit, "10.0.0") < 0);
+            assertEquals(majorSplit, 0, CapgoUpdater.compareCoreVersionStrings(majorSplit, "1.0.0"));
+
+            final String minorSplit = "10.1" + ws + "2.0";
+            final BigInteger[] minorParts = CapgoUpdater.parseCoreVersionComponents(minorSplit);
+            assertEquals(minorSplit, BigInteger.TEN, minorParts[0]);
+            assertEquals(minorSplit, BigInteger.ONE, minorParts[1]);
+            assertEquals(minorSplit, BigInteger.ZERO, minorParts[2]);
+            assertTrue(minorSplit, CapgoUpdater.compareCoreVersionStrings(minorSplit, "10.2.0") < 0);
+
+            final String patchSplit = "1.2.3" + ws + "4";
+            final BigInteger[] patchParts = CapgoUpdater.parseCoreVersionComponents(patchSplit);
+            assertEquals(patchSplit, BigInteger.ONE, patchParts[0]);
+            assertEquals(patchSplit, BigInteger.valueOf(2), patchParts[1]);
+            assertEquals(patchSplit, BigInteger.valueOf(3), patchParts[2]);
+            assertTrue(patchSplit, CapgoUpdater.compareCoreVersionStrings(patchSplit, "1.2.4") < 0);
+        }
+
+        final String[] enforcedVersions = { "1\u20032.0.0", "1\u00A02.0.0", "1\t2.0.0", "1 2.0.0" };
+        for (final String nativeFloor : new String[] { "2.0.0", "10.0.0" }) {
+            final StatsCapturingUpdater updater = activationUpdater();
+            updater.versionBuild = nativeFloor;
+            updater.builtinMinimum = true;
+            for (int i = 0; i < enforcedVersions.length; i++) {
+                final String version = enforcedVersions[i];
+                assertThrows(version, IOException.class, () -> updater.requireVersionNotBelowBuiltin(version));
+                assertThrows(version, IOException.class, () -> updater.download("https://example.com/a.zip", version, "", "abc"));
+                final BundleInfo stored = retainedBundle(updater, "wsfloor" + i, version);
+                assertFalse(version, updater.set(stored));
+                assertTrue(version, updater.getCurrentBundle().isBuiltin());
+            }
+        }
+    }
+
+    @Test
+    public void leadingTrailingDelimiterWhitespaceControlCharsAndNormalSemver() throws Exception {
+        final BigInteger[] expected199 = { BigInteger.ONE, BigInteger.valueOf(9), BigInteger.valueOf(9) };
+        final String[] belowTwo = {
+            " 1.9.9",
+            "\t1.9.9\n",
+            "\u00A01.9.9",
+            "\u20031.9.9\u202F",
+            "1.9.9\u2003+build",
+            "1.9.9\u202F-rc.1",
+            "1.9.9-\u2003rc.1"
+        };
+        final StatsCapturingUpdater updater = new StatsCapturingUpdater();
+        updater.builtinMinimum = true;
+        updater.versionBuild = "2.0.0";
+        for (final String version : belowTwo) {
+            final BigInteger[] parts = CapgoUpdater.parseCoreVersionComponents(version);
+            assertEquals(version, expected199[0], parts[0]);
+            assertEquals(version, expected199[1], parts[1]);
+            assertEquals(version, expected199[2], parts[2]);
+            assertThrows(version, IOException.class, () -> updater.requireVersionNotBelowBuiltin(version));
+        }
+
+        for (final String version : new String[] { "2.0.0 ", "2.0.0\u2003" }) {
+            final BigInteger[] parts = CapgoUpdater.parseCoreVersionComponents(version);
+            assertEquals(version, BigInteger.valueOf(2), parts[0]);
+            assertEquals(version, BigInteger.ZERO, parts[1]);
+            assertEquals(version, BigInteger.ZERO, parts[2]);
+            updater.requireVersionNotBelowBuiltin(version);
+        }
+
+        for (final String version : new String[] { "1 .2.0", "1. 2.0", "1\u2003.2.0", "1.\u00A02.0" }) {
+            final BigInteger[] parts = CapgoUpdater.parseCoreVersionComponents(version);
+            assertEquals(version, BigInteger.ONE, parts[0]);
+            assertEquals(version, BigInteger.valueOf(2), parts[1]);
+            assertEquals(version, BigInteger.ZERO, parts[2]);
+        }
+
+        final BigInteger[] nextLineParts = CapgoUpdater.parseCoreVersionComponents("2.\u00851.0");
+        assertEquals(BigInteger.valueOf(2), nextLineParts[0]);
+        assertEquals(BigInteger.ONE, nextLineParts[1]);
+        assertEquals(BigInteger.ZERO, nextLineParts[2]);
+
+        final BigInteger[] controlParts = CapgoUpdater.parseCoreVersionComponents("2.\u001C1.0");
+        assertEquals(BigInteger.valueOf(2), controlParts[0]);
+        assertEquals(BigInteger.ZERO, controlParts[1]);
+        assertEquals(BigInteger.ZERO, controlParts[2]);
+        assertTrue(CapgoUpdater.compareCoreVersionStrings("2.\u001C1.0", "2.1.0") < 0);
+
+        for (final String blank : new String[] { "   ", "\u2003\u00A0", "\t\n" }) {
+            assertNull(blank, CapgoUpdater.parseCoreVersionComponents(blank));
+        }
+
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("1.2.3", "1.2.3"));
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("2.0.0", "2.0.0-beta.1"));
+        assertEquals(0, CapgoUpdater.compareCoreVersionStrings("1.2.3+build.42", "1.2.3"));
+        assertTrue(CapgoUpdater.compareCoreVersionStrings("10.20.30", "2.0.0") > 0);
+        assertTrue(CapgoUpdater.compareCoreVersionStrings("1.2.3", "10.20.30") < 0);
     }
 
     @Test
