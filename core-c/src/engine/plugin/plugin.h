@@ -217,6 +217,8 @@ typedef struct {
     cg_cycle_download cycle_download;
     /* PR #986: bundle id currently being rolled back by check_revert. */
     char *rolling_back_bundle_id;
+    /* Incremented on appTerminate so queued background_work cannot restore a stale timestamp. */
+    uint64_t terminated_generation;
 } cg_plugin_state;
 
 /* last_notified_stat_percent helpers (call with state_lock held). */

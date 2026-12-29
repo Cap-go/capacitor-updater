@@ -531,7 +531,7 @@ void cg_plugin_plugin_foreground_for_tests(cg_engine *engine) {
     cg_plugin_unlock_state(engine);
     cg_ready_invalidate_app_ready_check(engine);
     cg_telemetry_mark_session_foreground(engine, true);
-    cg_flow_app_moved_to_foreground(engine);
+    cg_flow_app_moved_to_foreground(engine, cg_plugin_now_ms());
 }
 
 void cg_plugin_plugin_periodic_tick_for_tests(cg_engine *engine) { cg_flow_periodic_tick(engine); }

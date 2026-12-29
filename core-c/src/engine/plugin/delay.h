@@ -74,5 +74,6 @@ void cg_delay_set_background_timestamp(cg_engine *engine, int64_t timestamp);
 void cg_delay_unset_background_timestamp(cg_engine *engine);
 /* Drops the conditions satisfied by `source`; keeps the rest. */
 void cg_delay_check_cancel_delay(cg_engine *engine, cg_delay_source source);
+void cg_delay_check_cancel_delay_at(cg_engine *engine, cg_delay_source source, int64_t now_ms);
 
 #endif

@@ -4,7 +4,7 @@ For the optimized C/Rust and Java/Swift comparison, including CPU, sampled memor
 
 ## v9.1.9 / Capacitor 9 Head-to-Head (December 2026)
 
-Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`1ce5361cf`).
+Measured on December 27, 2026 on an Apple M5 Pro (18 cores, macOS 27.3), `rustc 1.101.0`, Homebrew `clang 23.1.7`, Xcode 27.1, Android NDK `30.0.16248370` (API 26+), iOS deployment target `16.0`. Both cores implement the exact v9.1.9 / Capacitor 9 `core/include/capgo_updater_core.h` ABI (including host HTTP/3 transport `http_request`, V4 encrypted-byte checksum verification, `httpsOnly`, `builtinMinimum`, `encryptionCompiled`, `inProcess`, `hostValidated`, `headlessUpdateCheck`, and raw event emission) and pass the merged suite from `origin/riderx/capgo-rust-core-rewrite` (`781e14003`).
 
 No iOS Simulator or Android Emulator was booted for this pass (remote device host unreachable); all numbers below are host, cross-compile, static-analysis, JVM, and Xcode device-compile measurements.
 
@@ -51,8 +51,8 @@ Dependencies were pre-cached (`core-c/.deps` for C; `~/.cargo` crates for Rust) 
 
 | Check | Rust | C |
 | --- | --- | --- |
-| `core/tests` integration suite, normal (20 binaries, parallel, via `CAPGO_CORE_LIB` for C) | 330 passed, 0 failed, 3 ignored | 330 passed, 0 failed, 3 ignored |
-| `core/tests` integration suite, host-transport (`CAPGO_TEST_HOST_TRANSPORT=1`, 20 binaries, parallel, via `CAPGO_CORE_LIB` for C) | 330 passed, 0 failed, 3 ignored | 330 passed, 0 failed, 3 ignored |
+| `core/tests` integration suite, normal (20 binaries, parallel, via `CAPGO_CORE_LIB` for C) | 333 passed, 0 failed, 3 ignored | 333 passed, 0 failed, 3 ignored |
+| `core/tests` integration suite, host-transport (`CAPGO_TEST_HOST_TRANSPORT=1`, 20 binaries, parallel, via `CAPGO_CORE_LIB` for C) | 333 passed, 0 failed, 3 ignored | 333 passed, 0 failed, 3 ignored |
 | Rust crate unit tests (`core/src/lib.rs`, Rust-only — not routed through `CAPGO_CORE_LIB`) | 71 passed, 0 failed, 0 ignored (both default & host-transport) | n/a (Rust-only) |
 | Standalone `capgo_c_v9_tests` | n/a | 46/46 passed (Release, Clang ASan+UBSan, and TSan, 0 assertions failed, 0 sanitizer reports) |
 | Clang UBSan (`core/tests` via C ABI) | n/a | Prior Cargo run after integrating `0a75db9e2`: 333 passed, 0 failed, 3 ignored combined across `core/tests` + Rust-only `src/lib.rs` (0 findings); `plugin` + `crypto_rsa` 146/146 (after integrating `baee041e1`, 0 findings) |
@@ -70,7 +70,7 @@ Dependencies were pre-cached (`core-c/.deps` for C; `~/.cargo` crates for Rust) 
 
 ### Summary of Wins & Losses (v9.1.9)
 
-- **C wins:** 2.64–3.44× smaller Android `.so` binaries (raw and `gzip -9`), 3.69–3.78× smaller minimal linked iOS `arm64` executable (4.14–5.82× smaller xcframework `.a` slices), 3.67–3.68× faster clean mobile cross-compiles, **+25.1%** faster AES-128-CBC decrypt, **-25.5%** lower V4 RSA `decryptChecksum` latency, and passing contract and integration coverage across the 20 shared `core/tests/` integration binaries invoked through `CAPGO_CORE_LIB` (330 passed, 0 failed, 3 ignored in both parallel default and `CAPGO_TEST_HOST_TRANSPORT=1` modes; separate from the 71 Rust-only `core/src/lib.rs` unit tests, with byte-identical JSON replies verified on the `native-contract-tests/` fixtures), standalone `capgo_c_v9_tests` (46/46 Release, Clang ASan+UBSan, and TSan, 0 sanitizer reports), prior Clang UBSan Cargo runs (333 passed, 0 failed, 3 ignored combined across `core/tests` + Rust-only `src/lib.rs` after `0a75db9e2`, and 146/146 on `plugin` + `crypto_rsa` after `baee041e1`), and Android JVM tests (155/155 default stub; 148/148 `shakeMenu=true` on the C branch after integrating `ac2d97476`).
+- **C wins:** 2.64–3.44× smaller Android `.so` binaries (raw and `gzip -9`), 3.69–3.78× smaller minimal linked iOS `arm64` executable (4.14–5.82× smaller xcframework `.a` slices), 3.67–3.68× faster clean mobile cross-compiles, **+25.1%** faster AES-128-CBC decrypt, **-25.5%** lower V4 RSA `decryptChecksum` latency, and passing contract and integration coverage across the 20 shared `core/tests/` integration binaries invoked through `CAPGO_CORE_LIB` (333 passed, 0 failed, 3 ignored in both parallel default and `CAPGO_TEST_HOST_TRANSPORT=1` modes; separate from the 71 Rust-only `core/src/lib.rs` unit tests, with byte-identical JSON replies verified on the `native-contract-tests/` fixtures), standalone `capgo_c_v9_tests` (46/46 Release, Clang ASan+UBSan, and TSan, 0 sanitizer reports), prior Clang UBSan Cargo runs (333 passed, 0 failed, 3 ignored combined across `core/tests` + Rust-only `src/lib.rs` after `0a75db9e2`, and 146/146 on `plugin` + `crypto_rsa` after `baee041e1`), and Android JVM tests (155/155 default stub; 148/148 `shakeMenu=true` on the C branch after integrating `ac2d97476`).
 - **Rust wins:** Compile-time memory safety and panic containment at the C ABI/JNI boundary, **~34–37% less source code** (16.1k vs 24.6k–25.6k LOC), native Ed25519 support on parallel manifest connections, and slightly higher SHA-256 (-5.1% for C, overlapping) and unzip (-13.3% for C, wide overlap) medians on this host pass.
 
 ---

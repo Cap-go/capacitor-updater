@@ -38,9 +38,9 @@ cj *cg_flow_load_plugin(cg_engine *engine, const cj *input, cg_error *err);
 /* malloc'd. */
 char *cg_flow_stored_native_build(cg_engine *engine);
 void cg_flow_persist_native_build_version(cg_engine *engine);
-void cg_flow_app_moved_to_foreground(cg_engine *engine);
-void cg_flow_background_splash(cg_engine *engine);
-void cg_flow_background_work(cg_engine *engine, int64_t background_at_ms);
+void cg_flow_app_moved_to_foreground(cg_engine *engine, int64_t foreground_at_ms);
+uint64_t cg_flow_background_splash(cg_engine *engine);
+void cg_flow_background_work(cg_engine *engine, int64_t background_at_ms, uint64_t bg_gen);
 void cg_flow_app_terminated(cg_engine *engine);
 void cg_flow_install_next(cg_engine *engine);
 bool cg_flow_should_use_direct_update(cg_engine *engine);

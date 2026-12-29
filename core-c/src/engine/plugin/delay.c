@@ -522,6 +522,10 @@ static int64_t background_timestamp(cg_engine *engine) {
 
 /* Evaluates delay conditions against `source` in AND or OR mode. */
 void cg_delay_check_cancel_delay(cg_engine *engine, cg_delay_source source) {
+    cg_delay_check_cancel_delay_at(engine, source, cg_plugin_now_ms());
+}
+
+void cg_delay_check_cancel_delay_at(cg_engine *engine, cg_delay_source source, int64_t now) {
     cg_delay_conditions conditions;
     cg_delay_delay_conditions(engine, &conditions);
     if (conditions.len == 0) {
@@ -535,7 +539,6 @@ void cg_delay_check_cancel_delay(cg_engine *engine, cg_delay_source source) {
     cg_native_version native;
     bool has_native = cg_native_version_parse(config.native_version, &native);
     cg_plugin_config_clear(&config);
-    int64_t now = cg_plugin_now_ms();
     const cg_host *host = &engine->host;
     cj *stored = cj_arr();
     bool any_met = false;

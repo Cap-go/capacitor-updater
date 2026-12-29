@@ -344,12 +344,12 @@ static void cleanup_obsolete_versions(cg_engine *engine, bool reset_when_update,
 
 static bool install_queued_bundle_on_foreground_if_needed(cg_engine *engine);
 
-void cg_flow_app_moved_to_foreground(cg_engine *engine) {
+void cg_flow_app_moved_to_foreground(cg_engine *engine, int64_t foreground_at_ms) {
     cg_crash_guard_mark_native_steps_background(engine, false);
     cg_bundle_info current;
     current_bundle(engine, &current);
     cg_stats_send_stats(engine, "app_moved_to_foreground", cg_bundle_info_version_name(&current), NULL, NULL);
-    cg_delay_check_cancel_delay(engine, CG_DELAY_FOREGROUND);
+    cg_delay_check_cancel_delay_at(engine, CG_DELAY_FOREGROUND, foreground_at_ms);
     cg_delay_unset_background_timestamp(engine);
     (void)install_queued_bundle_on_foreground_if_needed(engine);
     if (cg_plugin_is_auto_update_enabled(engine)) {
@@ -388,11 +388,13 @@ void cg_flow_app_moved_to_foreground(cg_engine *engine) {
     if (!in_background) cg_ready_check_app_ready(engine, cg_ready_app_ready_check_timeout(engine));
 }
 
-void cg_flow_background_splash(cg_engine *engine) {
+uint64_t cg_flow_background_splash(cg_engine *engine) {
+    uint64_t bg_gen;
     {
         cg_plugin_state *state = cg_plugin_lock_state(engine);
         state->in_background = true;
         state->foreground_handled = false;
+        bg_gen = state->terminated_generation;
         cg_plugin_unlock_state(engine);
     }
     cg_crash_guard_mark_native_steps_background(engine, true);
@@ -435,16 +437,24 @@ void cg_flow_background_splash(cg_engine *engine) {
         }
     }
     cg_plugin_config_clear(&config);
+    return bg_gen;
 }
 
-void cg_flow_background_work(cg_engine *engine, int64_t background_at_ms) {
+void cg_flow_background_work(cg_engine *engine, int64_t background_at_ms, uint64_t bg_gen) {
     cg_bundle_info current;
     current_bundle(engine, &current);
     background_task(engine, "begin", "CapgoInstallNext");
     cg_stats_send_stats(engine, "app_moved_to_background", cg_bundle_info_version_name(&current), NULL, NULL);
     cg_stats_persist_stats(engine, false);
     cg_info(&engine->host, "Checking for pending update");
-    cg_delay_set_background_timestamp(engine, background_at_ms);
+    uint64_t cur_gen = cg_plugin_lock_state(engine)->terminated_generation;
+    cg_plugin_unlock_state(engine);
+    if (cur_gen == bg_gen) {
+        cg_delay_set_background_timestamp(engine, background_at_ms);
+        cur_gen = cg_plugin_lock_state(engine)->terminated_generation;
+        cg_plugin_unlock_state(engine);
+        if (cur_gen != bg_gen) cg_delay_set_background_timestamp(engine, 0);
+    }
     cg_delay_check_cancel_delay(engine, CG_DELAY_BACKGROUND);
     cg_flow_install_next(engine);
     background_task(engine, "end", "CapgoInstallNext");
@@ -452,6 +462,11 @@ void cg_flow_background_work(cg_engine *engine, int64_t background_at_ms) {
 }
 
 void cg_flow_app_terminated(cg_engine *engine) {
+    {
+        cg_plugin_state *state = cg_plugin_lock_state(engine);
+        state->terminated_generation++;
+        cg_plugin_unlock_state(engine);
+    }
     cg_telemetry_mark_session_foreground(engine, false);
     cg_delay_check_cancel_delay(engine, CG_DELAY_KILLED);
     cg_delay_set_background_timestamp(engine, 0);

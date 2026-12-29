@@ -54,11 +54,23 @@ static cj *bundle(cg_bundle_info *info) {
     return raw;
 }
 
-static void task_foreground(cg_engine *engine, void *ctx) { cg_flow_app_moved_to_foreground(engine); }
-static void drop_bg_ts(void *ctx) { free(ctx); }
-static void task_background(cg_engine *engine, void *ctx) {
+typedef struct {
+    int64_t ts;
+    uint64_t gen;
+} bg_task_ctx;
+
+static void drop_ptr_ctx(void *ctx) { free(ctx); }
+static void task_foreground(cg_engine *engine, void *ctx) {
     int64_t ts = ctx ? *(const int64_t *)ctx : cg_plugin_now_ms();
-    cg_flow_background_work(engine, ts);
+    cg_flow_app_moved_to_foreground(engine, ts);
+}
+static void task_background(cg_engine *engine, void *ctx) {
+    if (ctx) {
+        const bg_task_ctx *b = ctx;
+        cg_flow_background_work(engine, b->ts, b->gen);
+    } else {
+        cg_flow_background_work(engine, cg_plugin_now_ms(), 0);
+    }
 }
 
 /* Returns the result (NULL with *err on error). Unknown operations set *handled = false. */
@@ -98,16 +110,21 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
         state->foreground_handled = true;
         state->in_background = false;
         cg_plugin_unlock_state(engine);
+        int64_t foreground_at_ms = cg_plugin_now_ms();
         cg_ready_invalidate_app_ready_check(engine);
         cg_telemetry_mark_session_foreground(engine, true);
-        cg_plugin_spawn_plugin_task(engine, task_foreground, NULL, NULL);
+        int64_t *ts = cg_calloc(1, sizeof(int64_t));
+        *ts = foreground_at_ms;
+        cg_plugin_spawn_plugin_task(engine, task_foreground, ts, drop_ptr_ctx);
         return cj_obj();
     }
     if (IS("appBackground")) {
-        cg_flow_background_splash(engine);
-        int64_t *ts = cg_calloc(1, sizeof(int64_t));
-        *ts = cg_plugin_now_ms();
-        cg_plugin_spawn_plugin_task(engine, task_background, ts, drop_bg_ts);
+        int64_t background_at_ms = cg_plugin_now_ms();
+        uint64_t bg_gen = cg_flow_background_splash(engine);
+        bg_task_ctx *b = cg_calloc(1, sizeof *b);
+        b->ts = background_at_ms;
+        b->gen = bg_gen;
+        cg_plugin_spawn_plugin_task(engine, task_background, b, drop_ptr_ctx);
         return cj_obj();
     }
     if (IS("appTerminate")) {

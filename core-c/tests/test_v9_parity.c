@@ -7652,6 +7652,13 @@ typedef struct bg_ts_ctx {
     bool first_end_seen;
     bool allow_release;
     bool second_end_seen;
+    bool delay_next_splash;
+    bool splash_delayed;
+    int64_t t_after_splash_delay;
+    bool watch_bg_cleared;
+    bool bg_cleared;
+    bool track_bg_writes;
+    bool wrote_nonzero_after_terminate;
     cj *kv;
 } bg_ts_ctx;
 
@@ -7681,7 +7688,14 @@ static char *bg_ts_get(void *ctx, const char *key) {
 static void bg_ts_set(void *ctx, const char *key, const char *val) {
     bg_ts_ctx *c = ctx;
     pthread_mutex_lock(&c->lock);
+    if (c->track_bg_writes && key && strcmp(key, "BACKGROUND_TIMESTAMP_KEY_CAPGO") == 0 && val && strcmp(val, "0") != 0) {
+        c->wrote_nonzero_after_terminate = true;
+    }
     cj_set(c->kv, key, val ? cj_str(val) : cj_null());
+    if (c->watch_bg_cleared && key && strcmp(key, "BACKGROUND_TIMESTAMP_KEY_CAPGO") == 0 && val == NULL) {
+        c->bg_cleared = true;
+        pthread_cond_broadcast(&c->cv);
+    }
     pthread_mutex_unlock(&c->lock);
 }
 
@@ -7695,8 +7709,26 @@ static void bg_ts_free_str(void *ctx, char *s) {
     free(s);
 }
 
+static void bg_ts_log(void *ctx, int level, const char *msg) {
+    (void)level;
+    bg_ts_ctx *c = ctx;
+    if (!msg || !strstr(msg, "autoSplashscreen is enabled")) return;
+    pthread_mutex_lock(&c->lock);
+    bool should_delay = c->delay_next_splash;
+    if (should_delay) c->delay_next_splash = false;
+    pthread_mutex_unlock(&c->lock);
+    if (!should_delay) return;
+    usleep(100000);
+    int64_t done_ms = wall_now_ms();
+    pthread_mutex_lock(&c->lock);
+    c->t_after_splash_delay = done_ms;
+    c->splash_delayed = true;
+    pthread_mutex_unlock(&c->lock);
+}
+
 static char *bg_ts_hook(void *ctx, const char *name, const char *payload_json) {
     bg_ts_ctx *c = ctx;
+    if (name && strcmp(name, "applyBundle") == 0) return cg_strdup("{\"ok\":true,\"guard\":false}");
     if (!name || strcmp(name, "backgroundTask") != 0 || !payload_json) return NULL;
     cj *p = cj_parse(payload_json, NULL);
     bool match = streq(cj_get_str(p, "name"), "CapgoInstallNext") && streq(cj_get_str(p, "action"), "end");
@@ -7733,6 +7765,7 @@ static bool test_47_app_background_timestamp_capture(void) {
     c->kv = cj_obj();
     CapgoHostCallbacks cb = {
         .context = c,
+        .log = bg_ts_log,
         .kv_get = bg_ts_get,
         .kv_set = bg_ts_set,
         .kv_keys = bg_ts_keys,
@@ -7749,8 +7782,8 @@ static bool test_47_app_background_timestamp_capture(void) {
     cj *load_in = cj_objv(
         "config",
         cj_objv("appId", cj_str("com.test.app"), "httpsOnly", cj_bool(false), "autoUpdate", cj_bool(false),
-                "resetWhenUpdate", cj_bool(false), "updateUrl", cj_str(""), "statsUrl", cj_str(""),
-                "channelUrl", cj_str(""), NULL),
+                "autoSplashscreen", cj_bool(true), "resetWhenUpdate", cj_bool(false), "updateUrl", cj_str(""),
+                "statsUrl", cj_str(""), "channelUrl", cj_str(""), NULL),
         "native",
         cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("1"), "noBackupDir", cj_str(no_backup), NULL),
         NULL);
@@ -7768,13 +7801,18 @@ static bool test_47_app_background_timestamp_capture(void) {
     pthread_mutex_unlock(&c->lock);
 
     int64_t t0 = 0;
+    int64_t t_after_splash_delay = 0;
     int64_t t_before_release = 0;
     int64_t stored_ts = 0;
+    bool splash_delayed = false;
     bool second_seen = false;
     bool parsed_ok = false;
 
     if (first_seen) {
         cj_free(engine_call_take(eng, "appForeground", cj_obj()));
+        pthread_mutex_lock(&c->lock);
+        c->delay_next_splash = true;
+        pthread_mutex_unlock(&c->lock);
         t0 = wall_now_ms();
         cj_free(engine_call_take(eng, "appBackground", cj_obj()));
         usleep(100000);
@@ -7788,6 +7826,8 @@ static bool test_47_app_background_timestamp_capture(void) {
         while (!c->second_end_seen) {
             if (pthread_cond_timedwait(&c->cv, &c->lock, &deadline) == ETIMEDOUT) break;
         }
+        splash_delayed = c->splash_delayed;
+        t_after_splash_delay = c->t_after_splash_delay;
         second_seen = c->second_end_seen;
         const char *raw = cj_get_str(c->kv, "BACKGROUND_TIMESTAMP_KEY_CAPGO");
         if (raw && raw[0] != '\0') {
@@ -7817,10 +7857,360 @@ static bool test_47_app_background_timestamp_capture(void) {
     free(dir);
 
     CHECK(first_seen, "first backgroundTask end hook must fire");
+    CHECK(splash_delayed, "autoSplashscreen log hook must fire and delay splash step");
     CHECK(second_seen, "second backgroundTask end hook must fire");
     CHECK(parsed_ok, "BACKGROUND_TIMESTAMP_KEY_CAPGO must be stored as an integer string");
-    CHECK(stored_ts >= t0 && stored_ts < t_before_release,
-          "expected stored_ts in [%" PRId64 ", %" PRId64 "), got %" PRId64, t0, t_before_release, stored_ts);
+    CHECK(stored_ts >= t0 && stored_ts <= t_after_splash_delay - 50,
+          "expected stored_ts before splash delay [%" PRId64 ", %" PRId64 "], got %" PRId64, t0,
+          t_after_splash_delay - 50, stored_ts);
+    CHECK(stored_ts < t_before_release,
+          "expected stored_ts before release [%" PRId64 ", %" PRId64 "), got %" PRId64, t0, t_before_release,
+          stored_ts);
+
+    /* Subcase B: queue latency on appForeground must NOT clear a 300 ms background delay. */
+    {
+        char *dir2 = make_subdir("fg-ts-capture");
+        char *no_backup2 = cg_fmt("%s/no_backup", dir2);
+        mkdir(no_backup2, 0700);
+        bg_ts_ctx *c2 = cg_calloc(1, sizeof *c2);
+        pthread_mutex_init(&c2->lock, NULL);
+        pthread_cond_init(&c2->cv, NULL);
+        pthread_cond_init(&c2->released_cv, NULL);
+        c2->kv = cj_obj();
+        CapgoHostCallbacks cb2 = {
+            .context = c2,
+            .log = bg_ts_log,
+            .kv_get = bg_ts_get,
+            .kv_set = bg_ts_set,
+            .kv_keys = bg_ts_keys,
+            .hook = bg_ts_hook,
+            .free_string = bg_ts_free_str,
+            .release = bg_ts_release,
+        };
+        char *cfg2 = cg_fmt("{\"bundleRoot\":\"%s/versions\",\"storageRoot\":\"%s\",\"cacheDir\":\"%s/cache\","
+                            "\"httpsOnly\":false}",
+                            dir2, dir2, dir2);
+        CapgoEngine *eng2 = capgo_engine_new(cfg2, cb2);
+        free(cfg2);
+        cj *load_in2 = cj_objv(
+            "config",
+            cj_objv("appId", cj_str("com.test.app"), "httpsOnly", cj_bool(false), "autoUpdate", cj_bool(false),
+                    "resetWhenUpdate", cj_bool(false), "updateUrl", cj_str(""), "statsUrl", cj_str(""),
+                    "channelUrl", cj_str(""), NULL),
+            "native",
+            cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("1"), "noBackupDir", cj_str(no_backup2),
+                    NULL),
+            NULL);
+        cj_free(engine_call_take(eng2, "pluginLoad", load_in2));
+        cj *set_delay = engine_call_take(
+            eng2, "pluginMethod",
+            cj_objv("name", cj_str("setMultiDelay"), "args",
+                    cj_objv("delayConditions",
+                            cj_arrv(cj_objv("kind", cj_str("background"), "value", cj_str("300"), NULL), CJ_END), NULL),
+                    NULL));
+        bool delay_set_ok = !cj_has(cj_get(set_delay, "value"), "reject");
+        cj_free(set_delay);
+
+        cj_free(engine_call_take(eng2, "appBackground", cj_obj()));
+        struct timespec dl2;
+        clock_gettime(CLOCK_REALTIME, &dl2);
+        dl2.tv_sec += 5;
+        pthread_mutex_lock(&c2->lock);
+        while (!c2->first_end_seen) {
+            if (pthread_cond_timedwait(&c2->cv, &c2->lock, &dl2) == ETIMEDOUT) break;
+        }
+        bool first2 = c2->first_end_seen;
+        c2->watch_bg_cleared = true;
+        pthread_mutex_unlock(&c2->lock);
+
+        bool cleared2 = false;
+        bool kept_delay = false;
+        if (first2) {
+            cj_free(engine_call_take(eng2, "appForeground", cj_obj()));
+            usleep(500000);
+            pthread_mutex_lock(&c2->lock);
+            c2->allow_release = true;
+            pthread_cond_broadcast(&c2->cv);
+            clock_gettime(CLOCK_REALTIME, &dl2);
+            dl2.tv_sec += 5;
+            while (!c2->bg_cleared) {
+                if (pthread_cond_timedwait(&c2->cv, &c2->lock, &dl2) == ETIMEDOUT) break;
+            }
+            cleared2 = c2->bg_cleared;
+            const char *conds_raw = cj_get_str(c2->kv, "DELAY_CONDITION_PREFERENCES_CAPGO");
+            cj *conds = conds_raw ? cj_parse(conds_raw, NULL) : NULL;
+            if (cj_is_arr(conds)) {
+                for (size_t i = 0; i < cj_len(conds); i++) {
+                    const cj *item = cj_at(conds, i);
+                    if (streq(cj_get_str(item, "kind"), "background") &&
+                        streq(cj_get_str(item, "value"), "300")) {
+                        kept_delay = true;
+                    }
+                }
+            }
+            cj_free(conds);
+            pthread_mutex_unlock(&c2->lock);
+        } else {
+            pthread_mutex_lock(&c2->lock);
+            c2->allow_release = true;
+            pthread_cond_broadcast(&c2->cv);
+            pthread_mutex_unlock(&c2->lock);
+        }
+
+        capgo_engine_free(eng2);
+        pthread_mutex_lock(&c2->lock);
+        while (!c2->released) pthread_cond_wait(&c2->released_cv, &c2->lock);
+        pthread_mutex_unlock(&c2->lock);
+        cj_free(c2->kv);
+        pthread_cond_destroy(&c2->released_cv);
+        pthread_cond_destroy(&c2->cv);
+        pthread_mutex_destroy(&c2->lock);
+        free(c2);
+        free(no_backup2);
+        rm_tree_shell(dir2);
+        free(dir2);
+
+        CHECK(delay_set_ok, "setMultiDelay must succeed for subcase B");
+        CHECK(first2, "subcase B first backgroundTask end hook must fire");
+        CHECK(cleared2, "subcase B appForeground must clear BACKGROUND_TIMESTAMP_KEY_CAPGO");
+        CHECK(kept_delay, "subcase B 300 ms background delay must remain intact despite 500 ms queue latency");
+    }
+
+    /* Subcase C: appTerminate must invalidate queued background_work so stale timestamps cannot overwrite 0. */
+    {
+        char *dir3 = make_subdir("term-ts-capture");
+        char *no_backup3 = cg_fmt("%s/no_backup", dir3);
+        mkdir(no_backup3, 0700);
+        bg_ts_ctx *c3 = cg_calloc(1, sizeof *c3);
+        pthread_mutex_init(&c3->lock, NULL);
+        pthread_cond_init(&c3->cv, NULL);
+        pthread_cond_init(&c3->released_cv, NULL);
+        c3->kv = cj_obj();
+        CapgoHostCallbacks cb3 = {
+            .context = c3,
+            .log = bg_ts_log,
+            .kv_get = bg_ts_get,
+            .kv_set = bg_ts_set,
+            .kv_keys = bg_ts_keys,
+            .hook = bg_ts_hook,
+            .free_string = bg_ts_free_str,
+            .release = bg_ts_release,
+        };
+        char *cfg3 = cg_fmt("{\"bundleRoot\":\"%s/versions\",\"storageRoot\":\"%s\",\"cacheDir\":\"%s/cache\","
+                            "\"httpsOnly\":false}",
+                            dir3, dir3, dir3);
+        CapgoEngine *eng3 = capgo_engine_new(cfg3, cb3);
+        free(cfg3);
+        cj *load_in3 = cj_objv(
+            "config",
+            cj_objv("appId", cj_str("com.test.app"), "httpsOnly", cj_bool(false), "autoUpdate", cj_bool(false),
+                    "resetWhenUpdate", cj_bool(false), "updateUrl", cj_str(""), "statsUrl", cj_str(""),
+                    "channelUrl", cj_str(""), NULL),
+            "native",
+            cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("1"), "noBackupDir", cj_str(no_backup3),
+                    NULL),
+            NULL);
+        cj_free(engine_call_take(eng3, "pluginLoad", load_in3));
+        cj *set_delay3 = engine_call_take(
+            eng3, "pluginMethod",
+            cj_objv("name", cj_str("setMultiDelay"), "args",
+                    cj_objv("delayConditions",
+                            cj_arrv(cj_objv("kind", cj_str("background"), "value", cj_str("0"), NULL), CJ_END), NULL),
+                    NULL));
+        bool delay_set3 = !cj_has(cj_get(set_delay3, "value"), "reject");
+        cj_free(set_delay3);
+
+        cj_free(engine_call_take(eng3, "appBackground", cj_obj()));
+        struct timespec dl3;
+        clock_gettime(CLOCK_REALTIME, &dl3);
+        dl3.tv_sec += 5;
+        pthread_mutex_lock(&c3->lock);
+        while (!c3->first_end_seen) {
+            if (pthread_cond_timedwait(&c3->cv, &c3->lock, &dl3) == ETIMEDOUT) break;
+        }
+        bool first3 = c3->first_end_seen;
+        pthread_mutex_unlock(&c3->lock);
+
+        bool cleared3 = false;
+        bool wrote_nonzero = false;
+        bool kept_delay3 = false;
+        if (first3) {
+            cj_free(engine_call_take(eng3, "appBackground", cj_obj()));
+            usleep(20000);
+            cj_free(engine_call_take(eng3, "appTerminate", cj_obj()));
+            pthread_mutex_lock(&c3->lock);
+            c3->track_bg_writes = true;
+            c3->watch_bg_cleared = true;
+            c3->allow_release = true;
+            pthread_cond_broadcast(&c3->cv);
+            pthread_mutex_unlock(&c3->lock);
+
+            cj_free(engine_call_take(eng3, "appForeground", cj_obj()));
+            pthread_mutex_lock(&c3->lock);
+            clock_gettime(CLOCK_REALTIME, &dl3);
+            dl3.tv_sec += 5;
+            while (!c3->bg_cleared) {
+                if (pthread_cond_timedwait(&c3->cv, &c3->lock, &dl3) == ETIMEDOUT) break;
+            }
+            cleared3 = c3->bg_cleared;
+            wrote_nonzero = c3->wrote_nonzero_after_terminate;
+            const char *conds_raw = cj_get_str(c3->kv, "DELAY_CONDITION_PREFERENCES_CAPGO");
+            cj *conds = conds_raw ? cj_parse(conds_raw, NULL) : NULL;
+            if (cj_is_arr(conds)) {
+                for (size_t i = 0; i < cj_len(conds); i++) {
+                    const cj *item = cj_at(conds, i);
+                    if (streq(cj_get_str(item, "kind"), "background") &&
+                        streq(cj_get_str(item, "value"), "0")) {
+                        kept_delay3 = true;
+                    }
+                }
+            }
+            cj_free(conds);
+            pthread_mutex_unlock(&c3->lock);
+        } else {
+            pthread_mutex_lock(&c3->lock);
+            c3->allow_release = true;
+            pthread_cond_broadcast(&c3->cv);
+            pthread_mutex_unlock(&c3->lock);
+        }
+
+        capgo_engine_free(eng3);
+        pthread_mutex_lock(&c3->lock);
+        while (!c3->released) pthread_cond_wait(&c3->released_cv, &c3->lock);
+        pthread_mutex_unlock(&c3->lock);
+        cj_free(c3->kv);
+        pthread_cond_destroy(&c3->released_cv);
+        pthread_cond_destroy(&c3->cv);
+        pthread_mutex_destroy(&c3->lock);
+        free(c3);
+        free(no_backup3);
+        rm_tree_shell(dir3);
+        free(dir3);
+
+        CHECK(delay_set3, "setMultiDelay must succeed for subcase C");
+        CHECK(first3, "subcase C first backgroundTask end hook must fire");
+        CHECK(cleared3, "subcase C appForeground must clear BACKGROUND_TIMESTAMP_KEY_CAPGO");
+        CHECK(!wrote_nonzero, "subcase C queued background_work must not write non-zero timestamp after appTerminate");
+        CHECK(kept_delay3, "subcase C background 0 ms delay must remain intact after appTerminate");
+    }
+
+    /* Subcase D: appBackground followed immediately by appTerminate must still install queued next bundle. */
+    {
+        char *dir4 = make_subdir("bg-term-install");
+        char *no_backup4 = cg_fmt("%s/no_backup", dir4);
+        mkdir(no_backup4, 0700);
+        bg_ts_ctx *c4 = cg_calloc(1, sizeof *c4);
+        pthread_mutex_init(&c4->lock, NULL);
+        pthread_cond_init(&c4->cv, NULL);
+        pthread_cond_init(&c4->released_cv, NULL);
+        c4->kv = cj_obj();
+        CapgoHostCallbacks cb4 = {
+            .context = c4,
+            .log = bg_ts_log,
+            .kv_get = bg_ts_get,
+            .kv_set = bg_ts_set,
+            .kv_keys = bg_ts_keys,
+            .hook = bg_ts_hook,
+            .free_string = bg_ts_free_str,
+            .release = bg_ts_release,
+        };
+        char *cfg4 = cg_fmt("{\"bundleRoot\":\"%s/versions\",\"storageRoot\":\"%s\",\"cacheDir\":\"%s/cache\","
+                            "\"httpsOnly\":false}",
+                            dir4, dir4, dir4);
+        CapgoEngine *eng4 = capgo_engine_new(cfg4, cb4);
+        free(cfg4);
+        cj *load_in4 = cj_objv(
+            "config",
+            cj_objv("appId", cj_str("com.test.app"), "httpsOnly", cj_bool(false), "autoUpdate", cj_bool(false),
+                    "resetWhenUpdate", cj_bool(false), "updateUrl", cj_str(""), "statsUrl", cj_str(""),
+                    "channelUrl", cj_str(""), NULL),
+            "native",
+            cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("1"), "noBackupDir", cj_str(no_backup4),
+                    NULL),
+            NULL);
+        cj_free(engine_call_take(eng4, "pluginLoad", load_in4));
+
+        cj_free(engine_call_take(eng4, "appBackground", cj_obj()));
+        struct timespec dl4;
+        clock_gettime(CLOCK_REALTIME, &dl4);
+        dl4.tv_sec += 5;
+        pthread_mutex_lock(&c4->lock);
+        while (!c4->first_end_seen) {
+            if (pthread_cond_timedwait(&c4->cv, &c4->lock, &dl4) == ETIMEDOUT) break;
+        }
+        bool first4 = c4->first_end_seen;
+        pthread_mutex_unlock(&c4->lock);
+
+        char *vdir4 = cg_fmt("%s/versions", dir4);
+        char *bdir4 = cg_fmt("%s/queuednext", vdir4);
+        mkdir(vdir4, 0700);
+        mkdir(bdir4, 0700);
+        char *idx4 = cg_fmt("%s/index.html", bdir4);
+        write_all_file(idx4, "<html>next</html>", 17);
+        free(idx4);
+        free(bdir4);
+        free(vdir4);
+        cj_free(engine_call_take(
+            eng4, "bundleSave",
+            cj_objv("id", cj_str("queuednext"), "bundle",
+                    cj_objv("id", cj_str("queuednext"), "version", cj_str("2.0.0"), "status", cj_str("pending"), NULL),
+                    NULL)));
+        cj *next_res4 = engine_call_take(
+            eng4, "pluginMethod",
+            cj_objv("name", cj_str("next"), "args", cj_objv("id", cj_str("queuednext"), NULL), NULL));
+        bool next_ok4 = !cj_has(cj_get(next_res4, "value"), "reject");
+        cj_free(next_res4);
+
+        bool second4 = false;
+        bool wrote_nonzero4 = false;
+        bool ts_zero4 = false;
+        bool installed4 = false;
+        if (first4) {
+            cj_free(engine_call_take(eng4, "appBackground", cj_obj()));
+            cj_free(engine_call_take(eng4, "appTerminate", cj_obj()));
+            pthread_mutex_lock(&c4->lock);
+            c4->track_bg_writes = true;
+            c4->allow_release = true;
+            pthread_cond_broadcast(&c4->cv);
+            clock_gettime(CLOCK_REALTIME, &dl4);
+            dl4.tv_sec += 5;
+            while (!c4->second_end_seen) {
+                if (pthread_cond_timedwait(&c4->cv, &c4->lock, &dl4) == ETIMEDOUT) break;
+            }
+            second4 = c4->second_end_seen;
+            wrote_nonzero4 = c4->wrote_nonzero_after_terminate;
+            ts_zero4 = streq(cj_get_str(c4->kv, "BACKGROUND_TIMESTAMP_KEY_CAPGO"), "0");
+            pthread_mutex_unlock(&c4->lock);
+            cj *cur4 = engine_call_take(eng4, "bundleCurrent", cj_obj());
+            installed4 = streq(cj_get_str(cj_get(cur4, "value"), "id"), "queuednext");
+            cj_free(cur4);
+        } else {
+            pthread_mutex_lock(&c4->lock);
+            c4->allow_release = true;
+            pthread_cond_broadcast(&c4->cv);
+            pthread_mutex_unlock(&c4->lock);
+        }
+
+        capgo_engine_free(eng4);
+        pthread_mutex_lock(&c4->lock);
+        while (!c4->released) pthread_cond_wait(&c4->released_cv, &c4->lock);
+        pthread_mutex_unlock(&c4->lock);
+        cj_free(c4->kv);
+        pthread_cond_destroy(&c4->released_cv);
+        pthread_cond_destroy(&c4->cv);
+        pthread_mutex_destroy(&c4->lock);
+        free(c4);
+        free(no_backup4);
+        rm_tree_shell(dir4);
+        free(dir4);
+
+        CHECK(next_ok4, "subcase D next() must succeed");
+        CHECK(first4, "subcase D first backgroundTask end hook must fire");
+        CHECK(second4, "subcase D second backgroundTask end hook must fire");
+        CHECK(installed4, "subcase D queued bundle must still install after appTerminate");
+        CHECK(!wrote_nonzero4, "subcase D queued background_work must not write non-zero timestamp after appTerminate");
+        CHECK(ts_zero4, "subcase D BACKGROUND_TIMESTAMP_KEY_CAPGO must stay 0 after appTerminate");
+    }
     return true;
 }
 
