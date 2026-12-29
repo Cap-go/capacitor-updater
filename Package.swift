@@ -2,8 +2,11 @@
 import PackageDescription
 
 // `cap sync` rewrites the capgo-updater-features blocks below via
-// scripts/configure-dependencies.mjs. Sync strips gestures by default. Set
-// keepShakeMenu to retain gesture support for runtime setters.
+// scripts/configure-dependencies.mjs from capacitor.config: gestures, preview,
+// mutation, autoSplashscreen and decryption code are compiled only when enabled.
+// Sync strips gestures by default. Use keepShakeMenu for runtime setters.
+// The checked-in block is the state used when that hook never runs, so it keeps
+// gestures, autoSplashscreen and decryption compiled for existing apps.
 let package = Package(
     name: "CapgoCapacitorUpdater",
     platforms: [.iOS("15.0")],
@@ -24,12 +27,14 @@ let package = Package(
             ],
             path: "ios/Sources/CapacitorUpdaterPlugin",
             // capgo-updater-features:begin
-            // capgo-updater-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false
+            // capgo-updater-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=true, encryption=true
             exclude: [
                 "PreviewSession.swift"
             ],
             swiftSettings: [
-                .define("CAPGO_UPDATER_SHAKE_MENU")
+                .define("CAPGO_UPDATER_SHAKE_MENU"),
+                .define("CAPGO_UPDATER_AUTO_SPLASHSCREEN"),
+                .define("CAPGO_UPDATER_ENCRYPTION")
             ]
             // capgo-updater-features:end
         ),
@@ -40,9 +45,11 @@ let package = Package(
             ],
             path: "ios/Tests/CapacitorUpdaterPluginTests",
             // capgo-updater-test-features:begin
-            // capgo-updater-test-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false
+            // capgo-updater-test-features: shakeMenu=true, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=true, encryption=true
             swiftSettings: [
-                .define("CAPGO_UPDATER_SHAKE_MENU")
+                .define("CAPGO_UPDATER_SHAKE_MENU"),
+                .define("CAPGO_UPDATER_AUTO_SPLASHSCREEN"),
+                .define("CAPGO_UPDATER_ENCRYPTION")
             ]
             // capgo-updater-test-features:end
         )
