@@ -251,6 +251,8 @@ def ready_to_write(device, started, worker):
     else:
         start_ui()
         read = sample(*args)
+    if appearance is None:
+        raise RuntimeError("Preflight did not submit the simulator UI probe")
     ui_ready = appearance.result()
     if not ui_ready and read is None:
         print("[bootstrap] both probes stalled, pausing before the next sample")

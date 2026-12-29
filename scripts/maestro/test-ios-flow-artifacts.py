@@ -1748,6 +1748,13 @@ select_for_bootstrap
         child.__exit__.assert_called_once()
         self.assertLessEqual(child.communicate.call_args.kwargs['timeout'], 3)
 
+    def test_hosted_preflight_rejects_missing_ui_submission(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            ready.__globals__, sample=mock.Mock(return_value='ok')
+        ), self.assertRaisesRegex(RuntimeError, 'did not submit the simulator UI probe'):
+            ready('device', time.monotonic(), mock.Mock())
+
     def test_hosted_preflight_gives_both_clients_the_full_pair_window(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         caller = threading.current_thread()
