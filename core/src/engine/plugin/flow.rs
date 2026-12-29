@@ -423,9 +423,6 @@ impl Engine {
 
     /// Background bookkeeping and the pending install, kept alive with a background task.
     pub(crate) fn background_work(&self, background_at_ms: i64, bg_gen: u64) {
-        if self.plugin_state().terminated_generation != bg_gen {
-            return;
-        }
         let current = self.current_bundle();
         self.hook(
             hooks::BACKGROUND_TASK,
@@ -434,21 +431,11 @@ impl Engine {
         self.send_stats("app_moved_to_background", Some(current.version_name()), None, None);
         self.persist_stats(false);
         self.host.info("Checking for pending update");
-        if self.plugin_state().terminated_generation != bg_gen {
-            self.hook(
-                hooks::BACKGROUND_TASK,
-                json!({ "action": "end", "name": "CapgoInstallNext" }),
-            );
-            return;
-        }
-        self.set_background_timestamp(background_at_ms);
-        if self.plugin_state().terminated_generation != bg_gen {
-            self.set_background_timestamp(0);
-            self.hook(
-                hooks::BACKGROUND_TASK,
-                json!({ "action": "end", "name": "CapgoInstallNext" }),
-            );
-            return;
+        if self.plugin_state().terminated_generation == bg_gen {
+            self.set_background_timestamp(background_at_ms);
+            if self.plugin_state().terminated_generation != bg_gen {
+                self.set_background_timestamp(0);
+            }
         }
         self.check_cancel_delay(DelaySource::Background);
         self.install_next();

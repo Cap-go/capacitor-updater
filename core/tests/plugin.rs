@@ -11540,3 +11540,166 @@ fn app_terminate_invalidates_queued_background_work_timestamp() {
         "expected background 0ms delay to remain intact, got {conditions}"
     );
 }
+
+#[test]
+fn app_background_followed_by_terminate_still_installs_queued_next_bundle() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    struct PauseBgInstallOnTermHost {
+        inner: MemoryHost,
+        end_count: AtomicUsize,
+        track_writes: AtomicBool,
+        wrote_nonzero_after_terminate: AtomicBool,
+        pause_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        second_end_tx: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl Host for PauseBgInstallOnTermHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, ns: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, ns)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            if key == "BACKGROUND_TIMESTAMP_KEY_CAPGO" && self.track_writes.load(Ordering::SeqCst) {
+                if let Some(v) = value {
+                    if v != "0" {
+                        self.wrote_nonzero_after_terminate.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "applyBundle" {
+                return Some(json!({ "ok": true, "guard": false }));
+            }
+            if name == "backgroundTask" && payload["name"] == "CapgoInstallNext" && payload["action"] == "end" {
+                let n = self.end_count.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    if let Some(tx) = self.pause_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                } else if n == 2 {
+                    if let Some(tx) = self.second_end_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (pause_tx, pause_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (second_end_tx, second_end_rx) = mpsc::channel();
+    let host = Arc::new(PauseBgInstallOnTermHost {
+        inner: MemoryHost::default(),
+        end_count: AtomicUsize::new(0),
+        track_writes: AtomicBool::new(false),
+        wrote_nonzero_after_terminate: AtomicBool::new(false),
+        pause_tx: Mutex::new(Some(pause_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        second_end_tx: Mutex::new(Some(second_end_tx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-bg-term-install",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+
+    // Park lifecycle worker at end of background_work #1.
+    engine.call("appBackground", &json!({})).unwrap();
+    pause_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Prepare and queue a pending bundle.
+    let bundle_dir = dir.path().join("versions/queuednext");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+    std::fs::write(bundle_dir.join("index.html"), b"<html>next</html>").unwrap();
+    engine
+        .call(
+            "bundleSave",
+            &json!({
+                "id": "queuednext",
+                "bundle": { "id": "queuednext", "version": "2.0.0", "status": "pending" },
+            }),
+        )
+        .unwrap();
+    let next_res = engine
+        .call(
+            "pluginMethod",
+            &json!({ "name": "next", "args": { "id": "queuednext" } }),
+        )
+        .unwrap();
+    assert!(next_res.get("reject").is_none(), "next rejected: {next_res}");
+
+    // Queue background_work #2, then immediately terminate before it runs.
+    engine.call("appBackground", &json!({})).unwrap();
+    engine.call("appTerminate", &json!({})).unwrap();
+    host.track_writes.store(true, Ordering::SeqCst);
+
+    let _ = release_tx.send(());
+    second_end_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let current = engine.call("bundleCurrent", &json!({})).unwrap();
+    assert_eq!(
+        current["id"], "queuednext",
+        "queued bundle must still install when appTerminate follows appBackground"
+    );
+    assert!(
+        !host.wrote_nonzero_after_terminate.load(Ordering::SeqCst),
+        "queued background_work must not write a non-zero timestamp after appTerminate"
+    );
+    assert_eq!(
+        host.inner.kv_get("BACKGROUND_TIMESTAMP_KEY_CAPGO", None).as_deref(),
+        Some("0"),
+        "BACKGROUND_TIMESTAMP_KEY_CAPGO must stay 0 after appTerminate"
+    );
+}
