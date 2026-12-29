@@ -485,6 +485,42 @@
         "order": "below",
         "blocked": false
       }
+    },
+    {
+      "id": "builtin-minimum.fullwidth-major-unparseable",
+      "input": {
+        "bundleVersion": "\uff11.0.0",
+        "nativeVersion": "1.0.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "unparseable",
+        "blocked": false
+      }
+    },
+    {
+      "id": "builtin-minimum.fullwidth-minor-below-ascii",
+      "input": {
+        "bundleVersion": "1.\uff12.0",
+        "nativeVersion": "1.2.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "below",
+        "blocked": true
+      }
+    },
+    {
+      "id": "builtin-minimum.ascii-prefix-before-fullwidth-minor",
+      "input": {
+        "bundleVersion": "1.2\uff10.0",
+        "nativeVersion": "1.2.0",
+        "builtinMinimum": true
+      },
+      "expect": {
+        "order": "same",
+        "blocked": false
+      }
     }
   ],
   "httpsOnly": [

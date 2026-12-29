@@ -428,8 +428,6 @@ jobs:
     env:
       CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
       CAPGO_IOS_PARALLEL_TESTING: ${{ matrix.parallel_testing }}
-      # Let Xcode select the device in the same process that runs the shard.
-      CAPGO_IOS_TEST_DESTINATION: 'platform=iOS Simulator,name=iPhone 17 Pro,OS=latest'
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -466,6 +464,10 @@ jobs:
       - name: Extract fresh Capgo CLI fixtures
         if: matrix.shard == 'rest-b'
         run: tar -xzf "$RUNNER_TEMP/ios-native-test-products/ios-native-cli-fixtures.tar.gz" -C "$GITHUB_WORKSPACE"
+      - name: Select iOS simulator destination
+        run: |
+          destination="$(./scripts/ci/select-ios-test-destination.sh)"
+          echo "CAPGO_IOS_TEST_DESTINATION=$destination" >> "$GITHUB_ENV"
       - name: Run iOS native tests (${{ matrix.shard }})
         id: test_ios
         run: |
