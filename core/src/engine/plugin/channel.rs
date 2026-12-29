@@ -713,12 +713,119 @@ impl Engine {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::Arc;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     use serde_json::json;
 
     use super::*;
-    use crate::host::MemoryHost;
+    use crate::host::{
+        Host, HttpProxy, HttpTransportEvent, HttpTransportOutcome, HttpTransportRequest, LogLevel, MemoryHost,
+    };
+
+    #[derive(Default)]
+    struct OverlapState {
+        a_in_commit: bool,
+        overlapped: bool,
+    }
+
+    struct DelayedChannelHost {
+        inner: MemoryHost,
+        state: Mutex<OverlapState>,
+        a_entered: Condvar,
+        b_entered: Condvar,
+    }
+
+    impl DelayedChannelHost {
+        fn new() -> Self {
+            Self {
+                inner: MemoryHost::default(),
+                state: Mutex::new(OverlapState::default()),
+                a_entered: Condvar::new(),
+                b_entered: Condvar::new(),
+            }
+        }
+    }
+
+    impl Host for DelayedChannelHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, default: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, default)
+        }
+        fn kv_contains(&self, key: &str) -> bool {
+            self.inner.kv_contains(key)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            if key == keys::DEFAULT_CHANNEL && value == Some("ch-a") {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.a_in_commit = true;
+                    self.a_entered.notify_all();
+                    let _ = self
+                        .b_entered
+                        .wait_timeout_while(st, Duration::from_millis(200), |st| !st.overlapped)
+                        .unwrap();
+                }
+                self.inner.kv_set(key, value);
+                self.state.lock().unwrap().a_in_commit = false;
+                return;
+            }
+            if key == keys::DEFAULT_CHANNEL && value == Some("ch-b") {
+                let mut st = self.state.lock().unwrap();
+                if st.a_in_commit {
+                    st.overlapped = true;
+                    self.b_entered.notify_all();
+                }
+                drop(st);
+            }
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn emit_retained(&self, event: &str, payload: &Value) {
+            self.inner.emit_retained(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            self.inner.hook(name, payload)
+        }
+        fn cleartext_permitted(&self, host: &str) -> Option<bool> {
+            self.inner.cleartext_permitted(host)
+        }
+        fn proxy_for_url(&self, url: &str) -> Option<HttpProxy> {
+            self.inner.proxy_for_url(url)
+        }
+        fn will_switch_bundle(&self, path: &str) {
+            self.inner.will_switch_bundle(path);
+        }
+        fn cancel_version_download(&self, version: &str) -> bool {
+            self.inner.cancel_version_download(version)
+        }
+        fn before_download(&self) -> Result<(), String> {
+            self.inner.before_download()
+        }
+        fn cancel_all_downloads(&self) {
+            self.inner.cancel_all_downloads();
+        }
+        fn send_stats(&self, action: &str, version_name: &str, old_version_name: &str) -> bool {
+            self.inner.send_stats(action, version_name, old_version_name)
+        }
+        fn verify_server_certificate(&self, chain: &[&[u8]], server_name: &str) -> Option<Result<(), String>> {
+            self.inner.verify_server_certificate(chain, server_name)
+        }
+        fn http_request(
+            &self,
+            request: &HttpTransportRequest<'_>,
+            sink: &mut dyn FnMut(HttpTransportEvent<'_>) -> bool,
+        ) -> HttpTransportOutcome {
+            self.inner.http_request(request, sink)
+        }
+    }
 
     #[test]
     fn concurrent_set_channel_keeps_config_kv_and_state_file_consistent() {
@@ -727,12 +834,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            for _ in 0..40 {
+            for _ in 0..42 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
                 std::thread::spawn(move || {
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut req = Vec::new();
                     let mut chunk = [0u8; 2048];
                     let mut header_end = None;
@@ -765,9 +872,9 @@ mod tests {
                 });
             }
         });
-        let host = Arc::new(MemoryHost::default());
+        let delayed = Arc::new(DelayedChannelHost::new());
         let engine = Engine::new(
-            host,
+            delayed.clone(),
             &json!({
                 "bundleRoot": dir.path().join("versions").to_string_lossy(),
                 "storageRoot": dir.path().to_string_lossy(),
@@ -782,6 +889,37 @@ mod tests {
             state.config.allow_set_default_channel = true;
             state.config.no_backup_dir = no_backup.clone();
         }
+        // Deterministic interleaving: thread A holds inside kv_set("ch-a") while thread B runs setChannel("ch-b").
+        let eng_a = engine.clone();
+        let thread_a = std::thread::spawn(move || {
+            let res = eng_a.method_set_channel(&json!({ "channel": "ch-a" }));
+            assert!(res.is_ok(), "setChannel(ch-a) failed: {res:?}");
+        });
+        {
+            let st = delayed.state.lock().unwrap();
+            let (st, wait) = delayed
+                .a_entered
+                .wait_timeout_while(st, Duration::from_secs(5), |st| !st.a_in_commit)
+                .unwrap();
+            assert!(!wait.timed_out() || st.a_in_commit, "thread A did not reach kv_set");
+        }
+        let eng_b = engine.clone();
+        let thread_b = std::thread::spawn(move || {
+            let res = eng_b.method_set_channel(&json!({ "channel": "ch-b" }));
+            assert!(res.is_ok(), "setChannel(ch-b) failed: {res:?}");
+        });
+        thread_a.join().unwrap();
+        thread_b.join().unwrap();
+        assert!(
+            !delayed.state.lock().unwrap().overlapped,
+            "overlapping default-channel commit was not serialized"
+        );
+        let kv_ab = engine.kv_text(keys::DEFAULT_CHANNEL).unwrap();
+        let cfg_ab = engine.config().default_channel.clone();
+        let file_ab = fs::read_to_string(no_backup.join(keys::DEFAULT_CHANNEL_STATE_FILE)).unwrap();
+        assert_eq!(kv_ab, cfg_ab, "kv and config diverged after ch-a/ch-b");
+        assert_eq!(file_ab, cfg_ab, "state file and config diverged after ch-a/ch-b");
+
         let handles: Vec<_> = (0..8)
             .map(|t| {
                 let eng = engine.clone();
