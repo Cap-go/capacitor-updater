@@ -131,6 +131,16 @@ declare module '@capacitor/cli' {
        * `metadata.error` and optional `metadata.status_code`, not as `download_fail`.
        * Self-hosted Capgo backends must allow the `update_check_error` stats action.
        *
+       * On Capacitor 5 (`@capacitor/cli` v5 runs app-level hooks only, not plugin hooks), apps that
+       * want early iOS entry-script failure capture without native `WKUserScript` injection must either
+       * add `"capacitor:copy:after": "node ./node_modules/@capgo/capacitor-updater/scripts/capacitor-builtin-hashes-hook.mjs"`
+       * to their app `package.json` (so `cap copy` / `cap sync` copies `capgo-webview-stats-bootstrap.js`
+       * into the native `public` folder, injects it into `<head>` when `statsUrl` is not `""` or
+       * `allowModifyUrl` is `true`, and writes `ota-builtin-hashes.json`) or load
+       * `dist/webview-stats-bootstrap.js` via a `<script>` tag in `<head>` before the entry script.
+       * Standalone or OTA web builds can also include `dist/webview-stats-bootstrap.js` before their
+       * entry script.
+       *
        * @default https://plugin.capgo.app/stats
        * @example https://example.com/api/stats
        */
@@ -145,6 +155,12 @@ declare module '@capacitor/cli' {
        * ships inside the app, and anyone holding the app can recover the session key and read the bundle. If you
        * also need Capgo to be unable to find your app (and so its public key), use a Capgo app id that is not your
        * store bundle id (`appId` in this plugin config) so the app is not identifiable from the dashboard.
+       *
+       * On iOS, `cap sync` compiles native decryption code (`AES.swift`, `RSA.swift`, `CapgoRawRsa.swift`) only when a
+       * non-empty `publicKey` is set in `capacitor.config`. Builds where the sync hook never ran (Capacitor 5, or no
+       * `cap sync`) keep it compiled. If a non-empty key reaches a build without it (for example `cap copy` after adding
+       * the key, or a key injected through a custom `instanceDescriptor`), every encrypted update is rejected: run
+       * `cap sync` and rebuild.
        *
        * Only available for Android and iOS.
        *
@@ -189,6 +205,11 @@ declare module '@capacitor/cli' {
        * Required when using instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`), including the deprecated `directUpdate` values `"atInstall"`, `"onLaunch"`, `"always"`, and `true`.
        * `@capacitor/splash-screen` must be installed and configured with `launchAutoHide: false`.
        * This removes the need to manually listen for appReady events and call SplashScreen.hide().
+       *
+       * On iOS, `cap sync` compiles the native splashscreen WebView bridge only when this option is `true` in
+       * `capacitor.config`. Builds where the sync hook never ran (Capacitor 5, or no `cap sync`) keep it compiled.
+       * If it is enabled at runtime in a build without it, the plugin logs an error and cannot hide the splashscreen:
+       * run `cap sync` and rebuild.
        *
        * Only available for Android and iOS.
        *

@@ -31,11 +31,25 @@ public struct CryptoCipher {
         return str.unicodeScalars.allSatisfy { hexCharacterSet.contains($0) }
     }
 
+    /// Logged when a non-empty publicKey reaches a build compiled without `CAPGO_UPDATER_ENCRYPTION`.
+    static let encryptionNotCompiledMessage =
+        "Encryption is not compiled into this build. Set publicKey in capacitor.config, then run cap sync and rebuild."
+
     public static func decryptChecksum(checksum: String, publicKey: String) throws -> String {
         if publicKey.isEmpty {
             logger.info("No encryption set (public key) ignored")
             return checksum
         }
+        #if CAPGO_UPDATER_ENCRYPTION
+        return try decryptRsaChecksum(checksum: checksum, publicKey: publicKey)
+        #else
+        logger.error(encryptionNotCompiledMessage)
+        throw CustomError.cannotDecode
+        #endif
+    }
+
+    #if CAPGO_UPDATER_ENCRYPTION
+    private static func decryptRsaChecksum(checksum: String, publicKey: String) throws -> String {
         do {
             // Determine if input is hex or base64 encoded
             // Hex strings only contain 0-9 and a-f, while base64 contains other characters
@@ -111,6 +125,7 @@ public struct CryptoCipher {
             throw CustomError.cannotDecode
         }
     }
+    #endif
 
     /// Detect checksum algorithm based on hex string length.
     /// SHA-256 = 64 hex chars (32 bytes)
@@ -219,7 +234,13 @@ public struct CryptoCipher {
         guard !publicKey.isEmpty else {
             return
         }
+        #if CAPGO_UPDATER_ENCRYPTION
         _ = try prepareDecryptionKey(publicKey: publicKey, sessionKey: sessionKey)
+        #else
+        _ = sessionKey
+        logger.error(encryptionNotCompiledMessage)
+        throw CustomError.cannotDecode
+        #endif
     }
 
     public static func decryptFile(filePath: URL, publicKey: String, sessionKey: String, version: String) throws {
@@ -234,14 +255,17 @@ public struct CryptoCipher {
     final class DecryptionSession {
         private let publicKey: String
         private let sessionKey: String
+        #if CAPGO_UPDATER_ENCRYPTION
         private let lock = NSLock()
         private var prepared: Result<AES128Key, Error>?
+        #endif
 
         init(publicKey: String, sessionKey: String) {
             self.publicKey = publicKey
             self.sessionKey = sessionKey
         }
 
+        #if CAPGO_UPDATER_ENCRYPTION
         private func key() throws -> AES128Key {
             lock.lock()
             defer { lock.unlock() }
@@ -250,6 +274,7 @@ public struct CryptoCipher {
             prepared = result
             return try result.get()
         }
+        #endif
 
         var isEncrypted: Bool {
             !publicKey.isEmpty
@@ -260,10 +285,17 @@ public struct CryptoCipher {
                 CryptoCipher.logger.info("Encryption not set, no public key or session, ignored")
                 return
             }
+            #if CAPGO_UPDATER_ENCRYPTION
             try CryptoCipher.decryptPreparedFile(filePath: filePath, aesPrivateKey: key())
+            #else
+            _ = filePath
+            CryptoCipher.logger.error(CryptoCipher.encryptionNotCompiledMessage)
+            throw CustomError.cannotDecode
+            #endif
         }
     }
 
+    #if CAPGO_UPDATER_ENCRYPTION
     private static func prepareDecryptionKey(publicKey: String, sessionKey: String) throws -> AES128Key {
         guard isValidSessionKey(sessionKey) else { throw CustomError.cannotDecode }
         // The bundle is encrypted from here on: an unusable key must fail, never leave it encrypted.
@@ -337,6 +369,7 @@ public struct CryptoCipher {
             throw CustomError.cannotDecode
         }
     }
+    #endif
 
     /// Get first 20 characters of the public key for identification
     /// Returns 20-character string or empty string if key is invalid/empty
