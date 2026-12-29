@@ -1287,11 +1287,11 @@ select_for_bootstrap
             self.assertEqual(events.mock_calls, [mock.call.sleep(15), mock.call.adjust(services | late_services)]
                              + [mock.call.sleep(15), mock.call.adjust(late_services)] * 4)
 
-    def test_cloud_priority_only_targets_hosted_guest_in_boot_service_set(self):
+    def test_cloud_and_associated_domain_priority_only_targets_hosted_guest_in_boot_service_set(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
         snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 cloudd\n4 2 cloudd\n5 2 cloudd_helper\n'
-                    '6 2 nsurlsessiond\n7 2 apsd\n8 2 trustd')
+                    '6 2 nsurlsessiond\n7 2 apsd\n8 2 trustd\n9 1 swcd\n10 2 swcd\n11 2 swcd_helper')
         background = mock.Mock(return_value=True)
         with mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
                 mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
@@ -1302,8 +1302,8 @@ select_for_bootstrap
             adjust(module['DRIVER_BACKGROUND_SERVICES'])
             priority.assert_not_called()
             adjust()
-            priority.assert_called_once_with(os.PRIO_PROCESS, 4, 19)
-            background.assert_called_once_with(4)
+            self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 10)])
+            self.assertEqual(background.call_args_list, [mock.call(4), mock.call(10)])
 
     def test_pairing_priority_only_targets_simulator_children_in_both_stages(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))

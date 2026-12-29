@@ -34,9 +34,10 @@ WALLPAPER_EXTENSIONS = frozenset((
 BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
     # iOS 18.5 can still start searchd despite the boot exclusion.
     "searchd", "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
-    # CloudKit sync competes with guest preference readback on cold boot.
+    # CloudKit sync and associated domain registration compete with
+    # guest preference reads during first boot.
     # Leave shared network, trust and push services at normal priority.
-    "cloudd",
+    "cloudd", "swcd",
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     # Calendar, wallpaper and watch assets can load before bootstatus returns.
