@@ -38,6 +38,12 @@ def warm_registration(bundle):
     return sum(warm_file(path) for path in paths if path.is_file())
 
 
+def warm_localized_names(bundle):
+    # Avoid walking every localization or loading unrelated UI strings.
+    paths = (bundle / f"{language}.lproj/InfoPlist.strings" for language in ("en", "English", "Base"))
+    return sum(warm_file(path) for path in paths if path.is_file())
+
+
 def read_metadata(root):
     count = 0
     # LaunchServices also registers bundled extensions. Keep the main apps
@@ -65,6 +71,9 @@ def read_metadata(root):
         # within the same warmup deadline and worker limit.
         system_files = sum(pool.map(warm_registration, system_extensions))
         print(f"[bootstrap] read {system_files} system extension registration files before boot", flush=True)
+        # Spend only leftover warmup time on localized registration names.
+        names = sum(pool.map(warm_localized_names, bundles + system_extensions))
+        print(f"[bootstrap] read {names} localized registration files before boot", flush=True)
     return count
 
 

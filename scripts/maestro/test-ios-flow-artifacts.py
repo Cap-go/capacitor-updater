@@ -1001,6 +1001,25 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual([call.args[0] for call in opened.call_args_list], expected)
             self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * len(expected))
 
+    def test_localized_registration_uses_only_remaining_budget_and_known_bundles(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        app = self.root / 'Applications/Maps.app'
+        widget = app / 'PlugIns/Widget.appex'
+        system = self.root / 'System/Library/PlugIns/People.appex'
+        localized = [app / 'en.lproj/InfoPlist.strings', widget / 'Base.lproj/InfoPlist.strings',
+                     system / 'English.lproj/InfoPlist.strings']
+        first = [app / 'Info.plist', widget / 'Info.plist', system / 'Info.plist', system / 'People']
+        for path in [*first, *localized, app / 'en.lproj/Localizable.strings',
+                     app / 'fr.lproj/InfoPlist.strings', system.parent / 'Missing.appex/en.lproj/InfoPlist.strings']:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 2)
+            paths = [call.args[0] for call in opened.call_args_list]
+            self.assertEqual(paths[:len(first)], first)
+            self.assertCountEqual(paths[len(first):], localized)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 7)
+
     def test_app_manifests_overlap_and_finish_before_extension_scan(self):
         read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
         apps = self.root / 'Applications'
