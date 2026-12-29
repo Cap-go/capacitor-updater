@@ -230,33 +230,13 @@ function parseHtmlAttributes(attrs) {
   return attrsMap;
 }
 
-const PUBLIC_ROOT_ORIGIN = 'https://capgo.local';
-const PUBLIC_ROOT_URL = `${PUBLIC_ROOT_ORIGIN}/`;
-
-function resolveDocumentBaseHref(rawHref) {
-  try {
-    return new URL(rawHref.trim(), PUBLIC_ROOT_URL).href;
-  } catch {
-    return PUBLIC_ROOT_URL;
-  }
-}
-
-function isRootBootstrapScriptSrc(rawSrc, baseUrl = PUBLIC_ROOT_URL) {
-  const trimmed = rawSrc.trim();
-  if (!trimmed) {
-    return false;
-  }
-  try {
-    const resolved = new URL(trimmed, baseUrl);
-    return resolved.origin === PUBLIC_ROOT_ORIGIN && resolved.pathname === `/${BOOTSTRAP_PUBLIC_FILE_NAME}`;
-  } catch {
-    return false;
-  }
-}
-
-function isExecutableBootstrapAttrMap(attrMap, baseUrl = PUBLIC_ROOT_URL) {
+function isExecutableBootstrapAttrMap(attrMap) {
   const rawSrc = attrMap.get('src');
-  if (!rawSrc || !isRootBootstrapScriptSrc(rawSrc, baseUrl)) {
+  if (!rawSrc) {
+    return false;
+  }
+  const cleanSrc = rawSrc.trim().split(/[?#]/, 1)[0];
+  if (cleanSrc !== BOOTSTRAP_PUBLIC_FILE_NAME && !cleanSrc.endsWith(`/${BOOTSTRAP_PUBLIC_FILE_NAME}`)) {
     return false;
   }
   const rawType = attrMap.has('type') ? attrMap.get('type') : null;
@@ -285,20 +265,10 @@ function findRealHeadEnd(html) {
 
 function hasExecutableBootstrapScriptTag(html) {
   let found = false;
-  let seenBaseHref = false;
-  let baseUrl = PUBLIC_ROOT_URL;
   scanActiveOpenTags(html, (tag) => {
-    if (tag.name === 'base' && !seenBaseHref) {
-      const attrMap = parseHtmlAttributes(html.slice(tag.end, tag.gt));
-      if (attrMap.has('href')) {
-        seenBaseHref = true;
-        baseUrl = resolveDocumentBaseHref(attrMap.get('href') ?? '');
-      }
-      return false;
-    }
     if (tag.name === 'script') {
       const attrMap = parseHtmlAttributes(html.slice(tag.end, tag.gt));
-      if (isExecutableBootstrapAttrMap(attrMap, baseUrl)) {
+      if (isExecutableBootstrapAttrMap(attrMap)) {
         found = true;
         return true;
       }
@@ -334,12 +304,11 @@ function isHookManagedBootstrapAsset(destPath) {
 
 function writeManagedBootstrapAsset(destPath, bootstrapSrc) {
   if (fs.existsSync(destPath) && !isHookManagedBootstrapAsset(destPath)) {
-    return false;
+    return;
   }
   const content = fs.readFileSync(bootstrapSrc, 'utf8');
   const payload = content.startsWith(BOOTSTRAP_ASSET_MARKER) ? content : `${BOOTSTRAP_ASSET_MARKER}${content}`;
   fs.writeFileSync(destPath, payload, 'utf8');
-  return true;
 }
 
 function stripBootstrapScriptTag(html) {
@@ -397,10 +366,7 @@ function installIosWebViewStatsBootstrap(nativePublicDir, extConfig) {
     return;
   }
 
-  if (!writeManagedBootstrapAsset(destPath, bootstrapSrc)) {
-    console.warn(`[capgo] Skipping iOS webview stats bootstrap injection: ${BOOTSTRAP_PUBLIC_FILE_NAME} is app-supplied`);
-    return;
-  }
+  writeManagedBootstrapAsset(destPath, bootstrapSrc);
   if (!hasExecutableBootstrapScriptTag(html)) {
     const updatedHtml = `${html.slice(0, insertAt)}\n    ${BOOTSTRAP_SCRIPT_TAG}${html.slice(insertAt)}`;
     fs.writeFileSync(indexPath, updatedHtml, 'utf8');

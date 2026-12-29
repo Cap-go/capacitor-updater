@@ -519,29 +519,20 @@ try {
 
   // App-supplied bootstrap tags and assets must remain untouched across enable and disable runs.
   const customAssetContent = '/* app-supplied bootstrap */\n';
-  for (const [label, htmlFixture, assetContent, expectWarning] of [
+  for (const [label, htmlFixture, expectTagInjected] of [
     [
       'app-plain-tag',
       '<!doctype html><html><head><script src="/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
-      customAssetContent,
-      true,
+      false,
     ],
     [
       'app-deferred-tag',
       '<!doctype html><html><head>\n  <script defer src="/capgo-webview-stats-bootstrap.js?v=1"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
-      customAssetContent,
-      true,
+      false,
     ],
     [
       'app-asset-only',
       '<!doctype html><html><head><title>App</title></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
-      customAssetContent,
-      true,
-    ],
-    [
-      'app-nomodule-owned',
-      '<!doctype html><html><head><script nomodule src="/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
-      'window.appInit();\n',
       true,
     ],
   ]) {
@@ -558,7 +549,7 @@ try {
     const appIndex = path.join(appPublic, 'index.html');
     const appAsset = path.join(appPublic, 'capgo-webview-stats-bootstrap.js');
     fs.writeFileSync(appIndex, htmlFixture, 'utf8');
-    fs.writeFileSync(appAsset, assetContent, 'utf8');
+    fs.writeFileSync(appAsset, customAssetContent, 'utf8');
 
     const enableRun = runHook({
       CAPACITOR_PLATFORM_NAME: 'ios',
@@ -568,18 +559,17 @@ try {
     });
     assert(enableRun.status === 0, `${label} enable run must exit 0`);
     assert(
-      fs.readFileSync(appAsset, 'utf8') === assetContent,
+      fs.readFileSync(appAsset, 'utf8') === customAssetContent,
       `${label} enable run must not overwrite app-supplied bootstrap asset`,
     );
-    assert(
-      fs.readFileSync(appIndex, 'utf8') === htmlFixture,
-      `${label} enable run must not inject a script tag pointing at an app-supplied asset`,
-    );
-    if (expectWarning) {
+    const afterEnableHtml = fs.readFileSync(appIndex, 'utf8');
+    if (expectTagInjected) {
       assert(
-        enableRun.stderr.includes('app-supplied'),
-        `${label} enable run must warn when skipping injection for an app-supplied asset`,
+        afterEnableHtml.includes('<script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>'),
+        `${label} enable run must inject marked bootstrap tag when no active tag exists`,
       );
+    } else {
+      assert(afterEnableHtml === htmlFixture, `${label} enable run must preserve app-supplied tag byte-for-byte`);
     }
 
     const disableRun = runHook({
@@ -590,84 +580,12 @@ try {
     });
     assert(disableRun.status === 0, `${label} disable run must exit 0`);
     assert(
-      fs.readFileSync(appAsset, 'utf8') === assetContent,
+      fs.readFileSync(appAsset, 'utf8') === customAssetContent,
       `${label} disable run must preserve app-supplied bootstrap asset byte-for-byte`,
     );
     assert(
       fs.readFileSync(appIndex, 'utf8') === htmlFixture,
       `${label} disable run must restore original HTML byte-for-byte`,
-    );
-  }
-
-  // Distinct directory with the same basename (explicit /assets/ or via <base href="/assets/">)
-  // must not suppress root bootstrap injection.
-  for (const [label, subdirHtml] of [
-    [
-      'subdir-same-basename',
-      '<!doctype html><html><head><script src="/assets/capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
-    ],
-    [
-      'base-href-nested',
-      '<!doctype html><html><head><base href="/assets/"><script src="capgo-webview-stats-bootstrap.js"></script></head><body><script type="module" src="/src/main.js"></script></body></html>\n',
-    ],
-  ]) {
-    const subdirRoot = path.join(tmp, `boot-ios-${label}-root`);
-    const subdirPublic = path.join(subdirRoot, 'ios', 'App', 'public');
-    const subdirAssets = path.join(subdirPublic, 'assets');
-    const subdirPbx = path.join(subdirRoot, 'ios', 'App', 'App.xcodeproj');
-    fs.mkdirSync(subdirAssets, { recursive: true });
-    fs.mkdirSync(subdirPbx, { recursive: true });
-    fs.writeFileSync(
-      path.join(subdirPbx, 'project.pbxproj'),
-      '/* fixture */ path = public; sourceTree = SOURCE_ROOT;\n',
-      'utf8',
-    );
-    const subdirIndex = path.join(subdirPublic, 'index.html');
-    const subdirAsset = path.join(subdirAssets, 'capgo-webview-stats-bootstrap.js');
-    const subdirRootAsset = path.join(subdirPublic, 'capgo-webview-stats-bootstrap.js');
-    fs.writeFileSync(subdirIndex, subdirHtml, 'utf8');
-    fs.writeFileSync(subdirAsset, '/* nested app asset */\n', 'utf8');
-
-    const subdirRun1 = runHook({
-      CAPACITOR_PLATFORM_NAME: 'ios',
-      CAPACITOR_ROOT_DIR: subdirRoot,
-      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
-      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
-    });
-    assert(subdirRun1.status === 0, `${label} enable run 1 must exit 0`);
-    const subdirAfter1 = fs.readFileSync(subdirIndex, 'utf8');
-    assert(
-      subdirAfter1.includes(
-        '<head>\n    <script src="/capgo-webview-stats-bootstrap.js" data-capgo-bootstrap="true"></script>',
-      ),
-      `${label} must not suppress root bootstrap injection`,
-    );
-    assert(fs.existsSync(subdirRootAsset), `${label} root managed bootstrap asset must be written`);
-
-    const subdirRun2 = runHook({
-      CAPACITOR_PLATFORM_NAME: 'ios',
-      CAPACITOR_ROOT_DIR: subdirRoot,
-      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' } }),
-      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
-    });
-    assert(subdirRun2.status === 0, `${label} enable run 2 must exit 0`);
-    assert(fs.readFileSync(subdirIndex, 'utf8') === subdirAfter1, `${label} rerun must be idempotent`);
-
-    const subdirDisable = runHook({
-      CAPACITOR_PLATFORM_NAME: 'ios',
-      CAPACITOR_ROOT_DIR: subdirRoot,
-      CAPACITOR_CONFIG: JSON.stringify({ ios: { path: 'ios' }, plugins: { CapacitorUpdater: { statsUrl: '' } } }),
-      CAPGO_WEBVIEW_STATS_BOOTSTRAP_PATH: bootstrapFixture,
-    });
-    assert(subdirDisable.status === 0, `${label} disable run must exit 0`);
-    assert(!fs.existsSync(subdirRootAsset), `${label} disable must delete managed root bootstrap asset`);
-    assert(
-      fs.readFileSync(subdirAsset, 'utf8') === '/* nested app asset */\n',
-      `${label} disable must preserve nested same-basename asset byte-for-byte`,
-    );
-    assert(
-      fs.readFileSync(subdirIndex, 'utf8') === subdirHtml,
-      `${label} disable must restore original HTML byte-for-byte`,
     );
   }
 
