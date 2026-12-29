@@ -1031,6 +1031,71 @@ import UIKit
         }
     }
 
+    private static func rangeRequestStartBytes(_ request: URLRequest) -> Int64 {
+        guard let range = request.value(forHTTPHeaderField: "Range"),
+              range.hasPrefix("bytes="),
+              let start = range.dropFirst("bytes=".count).split(separator: "-").first else {
+            return 0
+        }
+        return Int64(start) ?? 0
+    }
+
+    private final class DownloadActivityMonitor {
+        private let lock = NSLock()
+        let startUptime: TimeInterval
+        private let activityClock: (() -> TimeInterval)?
+        private var lastActivityUptime: TimeInterval
+        private var lastObservedBytes: Int64 = 0
+
+        init(activityClock: (() -> TimeInterval)?) {
+            let now = ProcessInfo.processInfo.systemUptime
+            self.startUptime = now
+            self.activityClock = activityClock
+            self.lastActivityUptime = activityClock?() ?? now
+        }
+
+        func recordActivity() {
+            lock.lock()
+            lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
+            lock.unlock()
+        }
+
+        func wait(
+            task: URLSessionTask,
+            outcome: BlockingResult<DownloadRequestResult>,
+            inactivityTimeout: TimeInterval,
+            overallTimeout: TimeInterval
+        ) -> DownloadRequestResult? {
+            var completedResult: DownloadRequestResult?
+            while completedResult == nil {
+                lock.lock()
+                let currentBytes = task.countOfBytesReceived
+                let now = ProcessInfo.processInfo.systemUptime
+                let activityNow = activityClock?() ?? now
+                if currentBytes > lastObservedBytes {
+                    lastObservedBytes = currentBytes
+                    lastActivityUptime = max(lastActivityUptime, activityNow)
+                }
+                let inactivityElapsed = max(0, activityNow - lastActivityUptime)
+                lock.unlock()
+                let overallElapsed = now - startUptime
+                let remainingInactivity = inactivityTimeout - inactivityElapsed
+                let remainingOverall = overallTimeout - overallElapsed
+                if remainingInactivity <= 0 || remainingOverall <= 0 {
+                    break
+                }
+                let waitSlice = min(0.5, min(remainingInactivity, remainingOverall))
+                if let value = outcome.wait(timeout: waitSlice) {
+                    completedResult = value
+                }
+            }
+            if completedResult == nil, !outcome.markTimedOut(), let value = outcome.currentValue() {
+                completedResult = value
+            }
+            return completedResult
+        }
+    }
+
     func performDownloadRequest(
         _ request: URLRequest,
         label: String,
@@ -1099,28 +1164,12 @@ import UIKit
         defer {
             taskTracker?.unregister(downloadTask)
         }
-        let resumedBytes: Int64 = {
-            guard let range = request.value(forHTTPHeaderField: "Range"),
-                  range.hasPrefix("bytes="),
-                  let start = range.dropFirst("bytes=".count).split(separator: "-").first else {
-                return 0
-            }
-            return Int64(start) ?? 0
-        }()
-        let activityLock = NSLock()
-        let startUptime = ProcessInfo.processInfo.systemUptime
+        let resumedBytes = Self.rangeRequestStartBytes(request)
         // Tests can drive inactivity independently of simulator scheduling. The overall
         // deadline always uses real uptime, even if the test clock stops advancing.
-        let activityClock = downloadActivityClockOverride
-        var lastActivityUptime = activityClock?() ?? startUptime
-        var lastObservedBytes: Int64 = 0
-        func recordActivity() {
-            activityLock.lock()
-            lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
-            activityLock.unlock()
-        }
+        let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
         let progressObservation = downloadTask.progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
-            recordActivity()
+            monitor.recordActivity()
             guard let progressHandler = onProgress,
                   let httpResponse = downloadTask.response as? HTTPURLResponse,
                   (200..<300).contains(httpResponse.statusCode) else {
@@ -1156,33 +1205,12 @@ import UIKit
         }
         downloadTask.resume()
 
-        var completedResult: DownloadRequestResult?
-        while completedResult == nil {
-            activityLock.lock()
-            let currentBytes = downloadTask.countOfBytesReceived
-            let now = ProcessInfo.processInfo.systemUptime
-            let activityNow = activityClock?() ?? now
-            if currentBytes > lastObservedBytes {
-                lastObservedBytes = currentBytes
-                lastActivityUptime = max(lastActivityUptime, activityNow)
-            }
-            let inactivityElapsed = max(0, activityNow - lastActivityUptime)
-            activityLock.unlock()
-            let overallElapsed = now - startUptime
-            let remainingInactivity = inactivityTimeout - inactivityElapsed
-            let remainingOverall = overallTimeout - overallElapsed
-            if remainingInactivity <= 0 || remainingOverall <= 0 {
-                break
-            }
-            let waitSlice = min(0.5, min(remainingInactivity, remainingOverall))
-            if let value = outcome.wait(timeout: waitSlice) {
-                completedResult = value
-            }
-        }
-
-        if completedResult == nil, !outcome.markTimedOut(), let value = outcome.currentValue() {
-            completedResult = value
-        }
+        let completedResult = monitor.wait(
+            task: downloadTask,
+            outcome: outcome,
+            inactivityTimeout: inactivityTimeout,
+            overallTimeout: overallTimeout
+        )
 
         guard let completed = completedResult else {
             let resumeLock = NSLock()
@@ -1194,7 +1222,7 @@ import UIKit
                 resumeLock.unlock()
                 resumeSemaphore.signal()
             }
-            let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - startUptime)
+            let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - monitor.startUptime)
             let resumeWait = min(2.0, max(0, remainingOverall))
             if resumeWait > 0 {
                 _ = resumeSemaphore.wait(timeout: .now() + resumeWait)
@@ -1202,7 +1230,7 @@ import UIKit
             resumeLock.lock()
             let resumeDataOut = capturedResumeData
             resumeLock.unlock()
-            let elapsed = Int(ProcessInfo.processInfo.systemUptime - startUptime)
+            let elapsed = Int(ProcessInfo.processInfo.systemUptime - monitor.startUptime)
             logger.error("\(label) timed out after \(elapsed)s (inactivity limit \(Int(inactivityTimeout))s)")
             return DownloadRequestResult(
                 fileURL: nil,
@@ -2092,24 +2120,8 @@ import UIKit
         let inactivityTimeout = downloadInactivityTimeoutOverride ?? max(self.timeout + 5, 10)
         let overallTimeout = min(Self.maxDownloadResourceTimeout, downloadOverallTimeoutOverride ?? Self.maxDownloadResourceTimeout)
         let outcome = BlockingResult<DownloadRequestResult>()
-        let resumedBytes: Int64 = {
-            guard let range = request.value(forHTTPHeaderField: "Range"),
-                  range.hasPrefix("bytes="),
-                  let start = range.dropFirst("bytes=".count).split(separator: "-").first else {
-                return 0
-            }
-            return Int64(start) ?? 0
-        }()
-        let activityLock = NSLock()
-        let startUptime = ProcessInfo.processInfo.systemUptime
-        let activityClock = downloadActivityClockOverride
-        var lastActivityUptime = activityClock?() ?? startUptime
-        var lastObservedBytes: Int64 = 0
-        func recordActivity() {
-            activityLock.lock()
-            lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
-            activityLock.unlock()
-        }
+        let resumedBytes = Self.rangeRequestStartBytes(request)
+        let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
         let secureDownload = Self.isHTTPS(request.url)
         let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
         let dataTask = self.urlSession.dataTask(with: request)
@@ -2118,7 +2130,7 @@ import UIKit
             plan: plan,
             outcome: outcome,
             resumedBytes: resumedBytes,
-            onActivity: recordActivity,
+            onActivity: { monitor.recordActivity() },
             onProgress: onProgress,
             onMetrics: metricsHandler
         )
@@ -2129,32 +2141,12 @@ import UIKit
         }
         dataTask.resume()
 
-        var completedResult: DownloadRequestResult?
-        while completedResult == nil {
-            activityLock.lock()
-            let currentBytes = dataTask.countOfBytesReceived
-            let now = ProcessInfo.processInfo.systemUptime
-            let activityNow = activityClock?() ?? now
-            if currentBytes > lastObservedBytes {
-                lastObservedBytes = currentBytes
-                lastActivityUptime = max(lastActivityUptime, activityNow)
-            }
-            let inactivityElapsed = max(0, activityNow - lastActivityUptime)
-            activityLock.unlock()
-            let overallElapsed = now - startUptime
-            let remainingInactivity = inactivityTimeout - inactivityElapsed
-            let remainingOverall = overallTimeout - overallElapsed
-            if remainingInactivity <= 0 || remainingOverall <= 0 {
-                break
-            }
-            let waitSlice = min(0.5, min(remainingInactivity, remainingOverall))
-            if let value = outcome.wait(timeout: waitSlice) {
-                completedResult = value
-            }
-        }
-        if completedResult == nil, !outcome.markTimedOut(), let value = outcome.currentValue() {
-            completedResult = value
-        }
+        let completedResult = monitor.wait(
+            task: dataTask,
+            outcome: outcome,
+            inactivityTimeout: inactivityTimeout,
+            overallTimeout: overallTimeout
+        )
         guard let completed = completedResult else {
             dataTask.cancel()
             logger.error("Request timed out for \(label)")
@@ -3512,14 +3504,7 @@ import UIKit
                         )
                         plainSha256 = plainHash.hex()
                     } catch {
-                        if case CryptoCipher.CiphertextChecksumError.mismatch = error {
-                            self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
-                        } else {
-                            self.sendStats(action: "decrypt_fail", versionName: version)
-                        }
-                        self.markIntegrityBlockedVersion(version: version)
-                        self.recordDecryptFailure(bundleId: bundleId)
-                        throw error
+                        throw self.handleManifestDecryptError(error, task: task, version: version, bundleId: bundleId)
                     }
                 } else {
                     plainData = inlineData
@@ -3556,13 +3541,7 @@ import UIKit
                     self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
                     throw mismatch
                 }
-                if let cacheFilePath {
-                    do {
-                        try linkOrCopyImmutableFile(from: destFilePath, to: cacheFilePath)
-                    } catch {
-                        logger.debug("Delta cache write failed: \(error.localizedDescription)")
-                    }
-                }
+                self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
                 self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
                 return
             } catch {
@@ -3666,15 +3645,7 @@ import UIKit
                     try? FileManager.default.removeItem(at: partialURL)
                 } catch {
                     try? FileManager.default.removeItem(at: partialURL)
-                    if resumed { throw Self.resumeVerificationError(error, fileName: fileName) }
-                    if case CryptoCipher.CiphertextChecksumError.mismatch = error {
-                        self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
-                    } else {
-                        self.sendStats(action: "decrypt_fail", versionName: version)
-                    }
-                    self.markIntegrityBlockedVersion(version: version)
-                    self.recordDecryptFailure(bundleId: bundleId)
-                    throw error
+                    throw self.handleManifestDecryptError(error, task: task, version: version, bundleId: bundleId, resumed: resumed)
                 }
                 let calculatedChecksum = plainHash.hex()
                 if calculatedChecksum.lowercased() != fileHash.lowercased() {
@@ -3693,13 +3664,7 @@ import UIKit
                     self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
                     throw mismatch
                 }
-                if let cacheFilePath {
-                    do {
-                        try linkOrCopyImmutableFile(from: destFilePath, to: cacheFilePath)
-                    } catch {
-                        logger.debug("Delta cache write failed: \(error.localizedDescription)")
-                    }
-                }
+                self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
                 self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
                 return
             }
@@ -3715,16 +3680,7 @@ import UIKit
                     decryptedInPlace = true
                 } catch {
                     try? FileManager.default.removeItem(at: partialURL)
-                    if resumed { throw Self.resumeVerificationError(error, fileName: fileName) }
-                    if case CryptoCipher.CiphertextChecksumError.mismatch = error {
-                        self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
-                    } else {
-                        self.sendStats(action: "decrypt_fail", versionName: version)
-                    }
-                    // A fresh file that cannot be decrypted is an integrity failure, not an interruption.
-                    self.markIntegrityBlockedVersion(version: version)
-                    self.recordDecryptFailure(bundleId: bundleId)
-                    throw error
+                    throw self.handleManifestDecryptError(error, task: task, version: version, bundleId: bundleId, resumed: resumed)
                 }
             }
 
@@ -3776,13 +3732,7 @@ import UIKit
                 throw mismatch
             }
 
-            if let cacheFilePath {
-                do {
-                    try linkOrCopyImmutableFile(from: destFilePath, to: cacheFilePath)
-                } catch {
-                    logger.debug("Delta cache write failed: \(error.localizedDescription)")
-                }
-            }
+            self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
             if inputURL == partialURL { try? FileManager.default.removeItem(at: partialURL) }
 
             self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
@@ -3790,6 +3740,36 @@ import UIKit
             self.logger.error("Manifest file download failed")
             self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
             throw error
+        }
+    }
+
+    private func handleManifestDecryptError(
+        _ error: Error,
+        task: ManifestDownloadTask,
+        version: String,
+        bundleId: String,
+        resumed: Bool = false
+    ) -> Error {
+        if resumed {
+            return Self.resumeVerificationError(error, fileName: task.fileName)
+        }
+        if case CryptoCipher.CiphertextChecksumError.mismatch = error {
+            self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(task.destFileName)")
+        } else {
+            self.sendStats(action: "decrypt_fail", versionName: version)
+        }
+        // A fresh file that cannot be decrypted is an integrity failure, not an interruption.
+        self.markIntegrityBlockedVersion(version: version)
+        self.recordDecryptFailure(bundleId: bundleId)
+        return error
+    }
+
+    private func cacheManifestFileIfNeeded(from destFilePath: URL, to cacheFilePath: URL?) {
+        guard let cacheFilePath else { return }
+        do {
+            try linkOrCopyImmutableFile(from: destFilePath, to: cacheFilePath)
+        } catch {
+            logger.debug("Delta cache write failed: \(error.localizedDescription)")
         }
     }
 
