@@ -44,6 +44,9 @@ import UIKit
     internal var maxZipTotalUncompressedBytesOverride: UInt64?
     internal var maxBrotliDecompressedBytesOverride: UInt64?
     private static let manifestTaskTrackerKey = "com.capgo.activeManifestTaskTracker"
+    private static let streamingTransferPlanKey = "com.capgo.streamingTransferPlan"
+    static let manifestInlineMaxBytes = 512 * 1024
+    static let streamBlockBytes = 256 * 1024
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deletePaceSeconds: TimeInterval = 0.075
     private let deleteLock = NSLock()
@@ -234,13 +237,13 @@ import UIKit
         return canonicalTarget
     }
 
-    /// Tracks active URLSessionDownloadTasks for a manifest download so sibling tasks are cancelled on error.
+    /// Tracks active URLSessionTasks for a manifest download so sibling tasks are cancelled on error.
     final class ActiveDownloadTaskTracker {
         private let lock = NSLock()
-        private var tasks: [ObjectIdentifier: URLSessionDownloadTask] = [:]
+        private var tasks: [ObjectIdentifier: URLSessionTask] = [:]
         private var cancelled = false
 
-        func register(_ task: URLSessionDownloadTask) {
+        func register(_ task: URLSessionTask) {
             lock.lock()
             let alreadyCancelled = cancelled
             if !alreadyCancelled {
@@ -252,7 +255,7 @@ import UIKit
             }
         }
 
-        func unregister(_ task: URLSessionDownloadTask) {
+        func unregister(_ task: URLSessionTask) {
             lock.lock()
             tasks.removeValue(forKey: ObjectIdentifier(task))
             lock.unlock()
@@ -668,6 +671,483 @@ import UIKit
     }
 
     /// Downloads a URL to a temporary file, reporting cumulative `(received, expected)` bytes for `2xx` responses.
+    /// Writes streamed HTTP bytes in 256 KiB blocks to a POSIX fd while hashing SHA-256 on a side queue with two recycled raw buffers.
+    final class StreamBlockWriter {
+        private let fd: Int32
+        private let blockSize: Int
+        private let bufA: UnsafeMutablePointer<UInt8>
+        private let bufB: UnsafeMutablePointer<UInt8>?
+        private var activeBuf: UnsafeMutablePointer<UInt8>
+        private var spareBuf: UnsafeMutablePointer<UInt8>?
+        private var filled = 0
+        private let hashQueue: DispatchQueue?
+        private let hashSem: DispatchSemaphore?
+        private let hasher: CryptoCipher.RunningChecksum?
+        private var closed = false
+        private(set) var bytesWritten: Int64 = 0
+
+        init(path: URL, append: Bool, hash: Bool, blockSize: Int = CapgoUpdater.streamBlockBytes) throws {
+            let flags = O_WRONLY | O_CREAT | O_NOFOLLOW | (append ? O_APPEND : O_TRUNC)
+            let descriptor = Darwin.open(path.path, flags, 0o644)
+            guard descriptor >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            self.fd = descriptor
+            self.blockSize = blockSize
+            let primary = UnsafeMutablePointer<UInt8>.allocate(capacity: blockSize)
+            self.bufA = primary
+            self.activeBuf = primary
+            if hash {
+                let secondary = UnsafeMutablePointer<UInt8>.allocate(capacity: blockSize)
+                self.bufB = secondary
+                self.spareBuf = secondary
+                self.hasher = CryptoCipher.RunningChecksum()
+                self.hashQueue = DispatchQueue(label: "capgo.stream.hash")
+                self.hashSem = DispatchSemaphore(value: 1)
+            } else {
+                self.bufB = nil
+                self.spareBuf = nil
+                self.hasher = nil
+                self.hashQueue = nil
+                self.hashSem = nil
+            }
+        }
+
+        deinit {
+            if !closed {
+                hashQueue?.sync {}
+                Darwin.close(fd)
+                closed = true
+            }
+            bufA.deallocate()
+            bufB?.deallocate()
+        }
+
+        func write(_ data: Data) throws {
+            guard !data.isEmpty else { return }
+            try data.withUnsafeBytes { raw in
+                guard var src = raw.baseAddress else { return }
+                var remaining = raw.count
+                while remaining > 0 {
+                    let take = min(blockSize - filled, remaining)
+                    UnsafeMutableRawPointer(activeBuf.advanced(by: filled)).copyMemory(from: src, byteCount: take)
+                    filled += take
+                    src = src.advanced(by: take)
+                    remaining -= take
+                    bytesWritten += Int64(take)
+                    if filled == blockSize {
+                        try flushBlock()
+                    }
+                }
+            }
+        }
+
+        private func flushBlock() throws {
+            guard filled > 0 else { return }
+            let count = filled
+            let ptr = activeBuf
+            var offset = 0
+            while offset < count {
+                let written = Darwin.write(fd, ptr.advanced(by: offset), count - offset)
+                if written < 0 && errno == EINTR { continue }
+                guard written > 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += written
+            }
+            if let hasher, let queue = hashQueue, let sem = hashSem, let next = spareBuf {
+                sem.wait()
+                let submitted = ptr
+                queue.async {
+                    hasher.update(UnsafeRawBufferPointer(start: submitted, count: count))
+                    sem.signal()
+                }
+                spareBuf = submitted
+                activeBuf = next
+            }
+            filled = 0
+        }
+
+        func finish() throws -> String? {
+            if closed { return nil }
+            var flushFailure: Error?
+            do {
+                try flushBlock()
+            } catch {
+                flushFailure = error
+            }
+            hashQueue?.sync {}
+            let closeStatus = Darwin.close(fd)
+            closed = true
+            if let flushFailure { throw flushFailure }
+            guard closeStatus == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return hasher?.hex()
+        }
+
+        func abort(flushPending: Bool = false) {
+            guard !closed else { return }
+            if flushPending && filled > 0 {
+                var offset = 0
+                while offset < filled {
+                    let written = Darwin.write(fd, activeBuf.advanced(by: offset), filled - offset)
+                    if written < 0 && errno == EINTR { continue }
+                    if written <= 0 { break }
+                    offset += written
+                }
+                filled = 0
+            }
+            hashQueue?.sync {}
+            Darwin.close(fd)
+            closed = true
+        }
+    }
+
+    final class StreamingTransferPlan {
+        let directFileURL: URL
+        let inlineMaxBytes: Int
+        let hashWireBytes: Bool
+        var inlineData: Data?
+        var wroteDirectFile = false
+        var streamedSha256: String?
+        var startedWritingFile = false
+
+        init(directFileURL: URL, inlineMaxBytes: Int, hashWireBytes: Bool) {
+            self.directFileURL = directFileURL
+            self.inlineMaxBytes = inlineMaxBytes
+            self.hashWireBytes = hashWireBytes
+        }
+    }
+
+    private final class StreamingDataTransferDelegate: NSObject, URLSessionDataDelegate {
+        private let plan: StreamingTransferPlan
+        private let outcome: BlockingResult<DownloadRequestResult>
+        private let onActivity: () -> Void
+        private let onProgress: ((Int64, Int64) -> Void)?
+        private let resumedBytes: Int64
+        private let onMetrics: ((URLSessionTask, URLSessionTaskMetrics) -> Void)?
+        private let cleanupLock = NSLock()
+        private let finishedSemaphore = DispatchSemaphore(value: 0)
+        private var fileAccessRevoked = false
+        private var httpResponse: HTTPURLResponse?
+        private var memoryBuffer = Data()
+        private var memoryHasher: CryptoCipher.RunningChecksum?
+        private var blockWriter: StreamBlockWriter?
+        private var receivedBytes: Int64 = 0
+        private var failedIO: Error?
+        private var ignoreBody = false
+
+        init(
+            plan: StreamingTransferPlan,
+            outcome: BlockingResult<DownloadRequestResult>,
+            resumedBytes: Int64,
+            onActivity: @escaping () -> Void,
+            onProgress: ((Int64, Int64) -> Void)?,
+            onMetrics: ((URLSessionTask, URLSessionTaskMetrics) -> Void)?
+        ) {
+            self.plan = plan
+            self.outcome = outcome
+            self.resumedBytes = resumedBytes
+            self.onActivity = onActivity
+            self.onProgress = onProgress
+            self.onMetrics = onMetrics
+        }
+
+        func urlSession(_: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+            onMetrics?(task, metrics)
+        }
+
+        func waitForCompletionOrRevokeFileAccess(timeout: TimeInterval) {
+            if finishedSemaphore.wait(timeout: .now() + timeout) == .success {
+                return
+            }
+            cleanupLock.lock()
+            fileAccessRevoked = true
+            blockWriter?.abort(flushPending: false)
+            blockWriter = nil
+            cleanupLock.unlock()
+        }
+
+        func urlSession(
+            _: URLSession,
+            dataTask _: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        ) {
+            onActivity()
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 200
+            var disposition: URLSession.ResponseDisposition = .allow
+            cleanupLock.lock()
+            if fileAccessRevoked {
+                ignoreBody = true
+                disposition = .cancel
+                cleanupLock.unlock()
+                completionHandler(disposition)
+                return
+            }
+            self.httpResponse = http
+            if !(200..<300).contains(status) {
+                ignoreBody = true
+            } else {
+                let expected = http?.expectedContentLength ?? -1
+                let canInline = status == 200 && plan.inlineMaxBytes > 0 && (expected < 0 || expected <= Int64(plan.inlineMaxBytes))
+                if canInline {
+                    if expected > 0 {
+                        memoryBuffer.reserveCapacity(Int(expected))
+                    }
+                    if plan.hashWireBytes {
+                        memoryHasher = CryptoCipher.RunningChecksum()
+                    }
+                } else {
+                    do {
+                        try? FileManager.default.createDirectory(
+                            at: plan.directFileURL.deletingLastPathComponent(),
+                            withIntermediateDirectories: true
+                        )
+                        let append = status == 206 && resumedBytes > 0
+                        blockWriter = try StreamBlockWriter(
+                            path: plan.directFileURL,
+                            append: append,
+                            hash: plan.hashWireBytes && !append && status == 200
+                        )
+                        plan.startedWritingFile = true
+                    } catch {
+                        failedIO = error
+                        disposition = .cancel
+                    }
+                }
+            }
+            cleanupLock.unlock()
+            completionHandler(disposition)
+        }
+
+        func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            onActivity()
+            var shouldCancel = false
+            var progressUpdate: (Int64, Int64)?
+            cleanupLock.lock()
+            if fileAccessRevoked || outcome.isTimedOut || ignoreBody || failedIO != nil {
+                cleanupLock.unlock()
+                return
+            }
+            receivedBytes += Int64(data.count)
+            if let writer = blockWriter {
+                do {
+                    try writer.write(data)
+                } catch {
+                    failedIO = error
+                    shouldCancel = true
+                }
+            } else if memoryBuffer.count + data.count > plan.inlineMaxBytes {
+                do {
+                    try? FileManager.default.createDirectory(
+                        at: plan.directFileURL.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    let writer = try StreamBlockWriter(
+                        path: plan.directFileURL,
+                        append: false,
+                        hash: plan.hashWireBytes
+                    )
+                    plan.startedWritingFile = true
+                    if !memoryBuffer.isEmpty {
+                        try writer.write(memoryBuffer)
+                        memoryBuffer.removeAll(keepingCapacity: false)
+                    }
+                    memoryHasher = nil
+                    try writer.write(data)
+                    blockWriter = writer
+                } catch {
+                    failedIO = error
+                    shouldCancel = true
+                }
+            } else {
+                memoryBuffer.append(data)
+                if let hasher = memoryHasher {
+                    data.withUnsafeBytes { raw in hasher.update(raw) }
+                }
+            }
+            if !shouldCancel,
+               let http = httpResponse,
+               (200..<300).contains(http.statusCode),
+               http.expectedContentLength > 0 {
+                let baseline = CapgoUpdater.shouldAppendHttpBody(statusCode: http.statusCode, existingBytes: resumedBytes)
+                    ? resumedBytes
+                    : 0
+                progressUpdate = (baseline + receivedBytes, baseline + http.expectedContentLength)
+            }
+            cleanupLock.unlock()
+            if shouldCancel {
+                dataTask.cancel()
+                return
+            }
+            if let progressHandler = onProgress, let progressUpdate {
+                progressHandler(progressUpdate.0, progressUpdate.1)
+            }
+        }
+
+        func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+            defer { finishedSemaphore.signal() }
+            var completionResult: DownloadRequestResult?
+            cleanupLock.lock()
+            let revoked = fileAccessRevoked
+            if outcome.isTimedOut {
+                blockWriter?.abort(flushPending: !revoked && failedIO == nil)
+                blockWriter = nil
+                if !revoked && !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
+                    try? Self.writePartialMemory(memoryBuffer, to: plan.directFileURL)
+                }
+            } else if let error = failedIO ?? error {
+                blockWriter?.abort(flushPending: !revoked && failedIO == nil)
+                blockWriter = nil
+                if !revoked && !memoryBuffer.isEmpty && !plan.startedWritingFile && plan.inlineMaxBytes > 0 {
+                    try? Self.writePartialMemory(memoryBuffer, to: plan.directFileURL)
+                }
+                let resultError: Error = (error is POSIXError) ? error : NetworkError.sessionTaskFailed(error)
+                completionResult = DownloadRequestResult(
+                    fileURL: nil,
+                    response: httpResponse,
+                    error: resultError,
+                    timedOut: false,
+                    resumeData: nil
+                )
+            } else {
+                let status = httpResponse?.statusCode ?? 200
+                if ignoreBody || !(200..<300).contains(status) {
+                    blockWriter?.abort()
+                    blockWriter = nil
+                    completionResult = DownloadRequestResult(
+                        fileURL: nil,
+                        response: httpResponse,
+                        error: nil,
+                        timedOut: false,
+                        resumeData: nil
+                    )
+                } else if let writer = blockWriter {
+                    blockWriter = nil
+                    do {
+                        plan.streamedSha256 = try writer.finish()
+                        plan.wroteDirectFile = true
+                        completionResult = DownloadRequestResult(
+                            fileURL: nil,
+                            response: httpResponse,
+                            error: nil,
+                            timedOut: false,
+                            resumeData: nil
+                        )
+                    } catch {
+                        completionResult = DownloadRequestResult(
+                            fileURL: nil,
+                            response: httpResponse,
+                            error: error,
+                            timedOut: false,
+                            resumeData: nil
+                        )
+                    }
+                } else {
+                    plan.inlineData = memoryBuffer
+                    plan.streamedSha256 = memoryHasher?.hex()
+                    completionResult = DownloadRequestResult(
+                        fileURL: nil,
+                        response: httpResponse,
+                        error: nil,
+                        timedOut: false,
+                        resumeData: nil
+                    )
+                }
+            }
+            cleanupLock.unlock()
+            if let completionResult {
+                _ = outcome.complete(completionResult)
+            }
+        }
+
+        private static func writePartialMemory(_ data: Data, to url: URL) throws {
+            let parent = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+            guard fd >= 0 else { return }
+            defer { Darwin.close(fd) }
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if written < 0 && errno == EINTR { continue }
+                    if written <= 0 { break }
+                    offset += written
+                }
+            }
+        }
+    }
+
+    private static func rangeRequestStartBytes(_ request: URLRequest) -> Int64 {
+        guard let range = request.value(forHTTPHeaderField: "Range"),
+              range.hasPrefix("bytes="),
+              let start = range.dropFirst("bytes=".count).split(separator: "-").first else {
+            return 0
+        }
+        return Int64(start) ?? 0
+    }
+
+    private final class DownloadActivityMonitor {
+        private let lock = NSLock()
+        let startUptime: TimeInterval
+        private let activityClock: (() -> TimeInterval)?
+        private var lastActivityUptime: TimeInterval
+        private var lastObservedBytes: Int64 = 0
+
+        init(activityClock: (() -> TimeInterval)?) {
+            let now = ProcessInfo.processInfo.systemUptime
+            self.startUptime = now
+            self.activityClock = activityClock
+            self.lastActivityUptime = activityClock?() ?? now
+        }
+
+        func recordActivity() {
+            lock.lock()
+            lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
+            lock.unlock()
+        }
+
+        func wait(
+            task: URLSessionTask,
+            outcome: BlockingResult<DownloadRequestResult>,
+            inactivityTimeout: TimeInterval,
+            overallTimeout: TimeInterval
+        ) -> DownloadRequestResult? {
+            var completedResult: DownloadRequestResult?
+            while completedResult == nil {
+                lock.lock()
+                let currentBytes = task.countOfBytesReceived
+                let now = ProcessInfo.processInfo.systemUptime
+                let activityNow = activityClock?() ?? now
+                if currentBytes > lastObservedBytes {
+                    lastObservedBytes = currentBytes
+                    lastActivityUptime = max(lastActivityUptime, activityNow)
+                }
+                let inactivityElapsed = max(0, activityNow - lastActivityUptime)
+                lock.unlock()
+                let overallElapsed = now - startUptime
+                let remainingInactivity = inactivityTimeout - inactivityElapsed
+                let remainingOverall = overallTimeout - overallElapsed
+                if remainingInactivity <= 0 || remainingOverall <= 0 {
+                    break
+                }
+                let waitSlice = min(0.5, min(remainingInactivity, remainingOverall))
+                if let value = outcome.wait(timeout: waitSlice) {
+                    completedResult = value
+                }
+            }
+            if completedResult == nil, !outcome.markTimedOut(), let value = outcome.currentValue() {
+                completedResult = value
+            }
+            return completedResult
+        }
+    }
+
     func performDownloadRequest(
         _ request: URLRequest,
         label: String,
@@ -676,6 +1156,10 @@ import UIKit
     ) -> DownloadRequestResult {
         if let schemeError = checkAllowedScheme(request.url) {
             return DownloadRequestResult(fileURL: nil, response: nil, error: schemeError, timedOut: false)
+        }
+        if resumeData == nil,
+           let plan = Thread.current.threadDictionary[Self.streamingTransferPlanKey] as? StreamingTransferPlan {
+            return performStreamingDataRequest(request, plan: plan, label: label, onProgress: onProgress)
         }
         let inactivityTimeout = downloadInactivityTimeoutOverride ?? max(self.timeout + 5, 10)
         let overallTimeout = min(Self.maxDownloadResourceTimeout, downloadOverallTimeoutOverride ?? Self.maxDownloadResourceTimeout)
@@ -732,28 +1216,12 @@ import UIKit
         defer {
             taskTracker?.unregister(downloadTask)
         }
-        let resumedBytes: Int64 = {
-            guard let range = request.value(forHTTPHeaderField: "Range"),
-                  range.hasPrefix("bytes="),
-                  let start = range.dropFirst("bytes=".count).split(separator: "-").first else {
-                return 0
-            }
-            return Int64(start) ?? 0
-        }()
-        let activityLock = NSLock()
-        let startUptime = ProcessInfo.processInfo.systemUptime
+        let resumedBytes = Self.rangeRequestStartBytes(request)
         // Tests can drive inactivity independently of simulator scheduling. The overall
         // deadline always uses real uptime, even if the test clock stops advancing.
-        let activityClock = downloadActivityClockOverride
-        var lastActivityUptime = activityClock?() ?? startUptime
-        var lastObservedBytes: Int64 = 0
-        func recordActivity() {
-            activityLock.lock()
-            lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
-            activityLock.unlock()
-        }
+        let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
         let progressObservation = downloadTask.progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
-            recordActivity()
+            monitor.recordActivity()
             guard let progressHandler = onProgress,
                   let httpResponse = downloadTask.response as? HTTPURLResponse,
                   (200..<300).contains(httpResponse.statusCode) else {
@@ -789,33 +1257,12 @@ import UIKit
         }
         downloadTask.resume()
 
-        var completedResult: DownloadRequestResult?
-        while completedResult == nil {
-            activityLock.lock()
-            let currentBytes = downloadTask.countOfBytesReceived
-            let now = ProcessInfo.processInfo.systemUptime
-            let activityNow = activityClock?() ?? now
-            if currentBytes > lastObservedBytes {
-                lastObservedBytes = currentBytes
-                lastActivityUptime = max(lastActivityUptime, activityNow)
-            }
-            let inactivityElapsed = max(0, activityNow - lastActivityUptime)
-            activityLock.unlock()
-            let overallElapsed = now - startUptime
-            let remainingInactivity = inactivityTimeout - inactivityElapsed
-            let remainingOverall = overallTimeout - overallElapsed
-            if remainingInactivity <= 0 || remainingOverall <= 0 {
-                break
-            }
-            let waitSlice = min(0.5, min(remainingInactivity, remainingOverall))
-            if let value = outcome.wait(timeout: waitSlice) {
-                completedResult = value
-            }
-        }
-
-        if completedResult == nil, !outcome.markTimedOut(), let value = outcome.currentValue() {
-            completedResult = value
-        }
+        let completedResult = monitor.wait(
+            task: downloadTask,
+            outcome: outcome,
+            inactivityTimeout: inactivityTimeout,
+            overallTimeout: overallTimeout
+        )
 
         guard let completed = completedResult else {
             let resumeLock = NSLock()
@@ -827,7 +1274,7 @@ import UIKit
                 resumeLock.unlock()
                 resumeSemaphore.signal()
             }
-            let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - startUptime)
+            let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - monitor.startUptime)
             let resumeWait = min(2.0, max(0, remainingOverall))
             if resumeWait > 0 {
                 _ = resumeSemaphore.wait(timeout: .now() + resumeWait)
@@ -835,7 +1282,7 @@ import UIKit
             resumeLock.lock()
             let resumeDataOut = capturedResumeData
             resumeLock.unlock()
-            let elapsed = Int(ProcessInfo.processInfo.systemUptime - startUptime)
+            let elapsed = Int(ProcessInfo.processInfo.systemUptime - monitor.startUptime)
             logger.error("\(label) timed out after \(elapsed)s (inactivity limit \(Int(inactivityTimeout))s)")
             return DownloadRequestResult(
                 fileURL: nil,
@@ -1716,8 +2163,63 @@ import UIKit
         return false
     }
 
-    // Only for a newly created, private staging directory and an archive without links.
-    // Repeated destinations must retain archive order. Decide before creating any files.
+    private func performStreamingDataRequest(
+        _ request: URLRequest,
+        plan: StreamingTransferPlan,
+        label: String,
+        onProgress: ((Int64, Int64) -> Void)?
+    ) -> DownloadRequestResult {
+        let inactivityTimeout = downloadInactivityTimeoutOverride ?? max(self.timeout + 5, 10)
+        let overallTimeout = min(Self.maxDownloadResourceTimeout, downloadOverallTimeoutOverride ?? Self.maxDownloadResourceTimeout)
+        let outcome = BlockingResult<DownloadRequestResult>()
+        let resumedBytes = Self.rangeRequestStartBytes(request)
+        let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
+        let secureDownload = Self.isHTTPS(request.url)
+        let request = secureDownload ? Self.preferHTTP3(request, enabled: self.http3Enabled) : request
+        let dataTask = self.urlSession.dataTask(with: request)
+        let metricsHandler = secureDownload ? self.downloadMetricsDelegate.onMetrics : nil
+        let delegate = StreamingDataTransferDelegate(
+            plan: plan,
+            outcome: outcome,
+            resumedBytes: resumedBytes,
+            onActivity: { monitor.recordActivity() },
+            onProgress: onProgress,
+            onMetrics: metricsHandler
+        )
+        dataTask.delegate = delegate
+        let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
+        taskTracker?.register(dataTask)
+        defer {
+            taskTracker?.unregister(dataTask)
+        }
+        dataTask.resume()
+
+        let completedResult = monitor.wait(
+            task: dataTask,
+            outcome: outcome,
+            inactivityTimeout: inactivityTimeout,
+            overallTimeout: overallTimeout
+        )
+        guard let completed = completedResult else {
+            dataTask.cancel()
+            let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - monitor.startUptime)
+            delegate.waitForCompletionOrRevokeFileAccess(timeout: min(2.0, max(0.05, remainingOverall)))
+            logger.error("Request timed out for \(label)")
+            return DownloadRequestResult(fileURL: nil, response: nil, error: nil, timedOut: true, resumeData: nil)
+        }
+        let timedOut = completed.timedOut || isTimedOutError(completed.error)
+        if timedOut {
+            logger.error("\(label) timed out after \(Int(inactivityTimeout))s")
+        }
+        return DownloadRequestResult(
+            fileURL: completed.fileURL,
+            response: completed.response,
+            error: completed.error,
+            timedOut: timedOut,
+            resumeData: completed.resumeData
+        )
+    }
+
     private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
         var targets = Set<String>()
         var directories = Set<URL>()
@@ -1741,19 +2243,50 @@ import UIKit
         var failure: Error?
         var completed = archive.entries.count - files.count
         let workers = min(4, ProcessInfo.processInfo.activeProcessorCount, files.count)
+        let batchSize = 8
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            let readBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+            let inflateBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+            defer {
+                readBuffer.deallocate()
+                inflateBuffer.deallocate()
+            }
+            var localDone = 0
             for index in stride(from: worker, to: files.count, by: workers) {
                 if lock.withLock({ failure != nil }) { return }
+                let (entry, target) = files[index]
+                let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+                guard descriptor >= 0 else {
+                    lock.withLock { if failure == nil { failure = CustomError.cannotUnzip } }
+                    return
+                }
+                var descriptorClosed = false
                 do {
-                    try autoreleasepool {
-                        let (entry, target) = files[index]
-                        try Self.extractRegularFile(archive, entry: entry, target: target, bufferSize: bufferSize)
+                    try archive.extractToDescriptor(
+                        entry,
+                        fd: descriptor,
+                        readBuffer: readBuffer,
+                        inflateBuffer: inflateBuffer,
+                        bufferSize: bufferSize
+                    )
+                    let closeStatus = Darwin.close(descriptor)
+                    descriptorClosed = true
+                    if closeStatus != 0 {
+                        throw CustomError.cannotUnzip
                     }
-                    lock.withLock {
-                        completed += 1
-                        progress(completed)
+                    localDone += 1
+                    if localDone >= batchSize || index + workers >= files.count {
+                        let flushCount = localDone
+                        localDone = 0
+                        lock.withLock {
+                            completed += flushCount
+                            progress(completed)
+                        }
                     }
                 } catch {
+                    if !descriptorClosed {
+                        Darwin.close(descriptor)
+                    }
                     lock.withLock { if failure == nil { failure = error } }
                     return
                 }
@@ -2974,17 +3507,28 @@ import UIKit
         var resumed = resumeData != nil
 
         let label = "downloadManifestFile \(fileName)"
+        let streamPlan = (resumeData == nil && !hasPartial)
+            ? StreamingTransferPlan(directFileURL: partialURL, inlineMaxBytes: Self.manifestInlineMaxBytes, hashWireBytes: true)
+            : nil
+        if let streamPlan {
+            Thread.current.threadDictionary[Self.streamingTransferPlanKey] = streamPlan
+        }
         let result = resumeData.map { performDownloadRequest(request, label: label, resumeData: $0) }
             ?? performDownloadRequest(request, label: label)
-        resume.data = result.resumeData
+        if streamPlan != nil {
+            Thread.current.threadDictionary.removeObject(forKey: Self.streamingTransferPlanKey)
+        }
         defer {
             if let fileURL = result.fileURL {
                 try? FileManager.default.removeItem(at: fileURL)
             }
         }
+        resume.data = result.resumeData
 
         if result.timedOut {
-            persistPartialDownload(result, id: bundleId, tempPath: partialURL, existingBytes: existingBytes)
+            if streamPlan?.startedWritingFile != true {
+                persistPartialDownload(result, id: bundleId, tempPath: partialURL, existingBytes: existingBytes)
+            }
             throw NSError(
                 domain: NSURLErrorDomain,
                 code: NSURLErrorTimedOut,
@@ -3002,10 +3546,79 @@ import UIKit
                 self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
                 throw Self.resumeVerificationError(error, fileName: fileName)
             }
-            persistPartialDownload(result, id: bundleId, tempPath: partialURL, existingBytes: existingBytes)
+            if streamPlan?.startedWritingFile != true {
+                persistPartialDownload(result, id: bundleId, tempPath: partialURL, existingBytes: existingBytes)
+            }
             self.logger.error("Manifest file download network error")
             self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
             throw error
+        }
+
+        // In-memory fast path: complete fresh HTTP 200 body <= 512 KiB (no temp file, no clonefile, no re-read).
+        if let inlineData = streamPlan?.inlineData, (result.response?.statusCode ?? 200) == 200 {
+            let wireSha256 = streamPlan?.streamedSha256 ?? CryptoCipher.sha256Hex(inlineData)
+            let needsDecodeSemaphore = decryptionSession.isEncrypted || isBrotli
+            if needsDecodeSemaphore { manifestDecodeSemaphore.wait() }
+            defer { if needsDecodeSemaphore { manifestDecodeSemaphore.signal() } }
+            do {
+                let plainData: Data
+                let plainSha256: String
+                if decryptionSession.isEncrypted {
+                    let plainHash = CryptoCipher.RunningChecksum()
+                    do {
+                        plainData = try decryptionSession.decryptData(
+                            inlineData,
+                            expectedCiphertextSha256: task.ciphertextHash,
+                            precomputedCiphertextSha256: wireSha256,
+                            checksum: plainHash
+                        )
+                        plainSha256 = plainHash.hex()
+                    } catch {
+                        throw self.handleManifestDecryptError(error, task: task, version: version, bundleId: bundleId)
+                    }
+                } else {
+                    plainData = inlineData
+                    plainSha256 = wireSha256
+                }
+                let finalChecksum: String
+                if isBrotli {
+                    do {
+                        finalChecksum = try decompressBrotliData(plainData, to: destFilePath, fileName: fileName)
+                    } catch {
+                        self.sendStats(action: "download_manifest_brotli_fail", versionName: "\(version):\(destFileName)")
+                        throw error
+                    }
+                } else {
+                    finalChecksum = plainSha256
+                    if finalChecksum.lowercased() != fileHash.lowercased() {
+                        let mismatch = NSError(
+                            domain: "ChecksumError",
+                            code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "Computed checksum is not equal to required checksum (\(finalChecksum) != \(fileHash)) for file \(fileName) at url \(downloadUrl)"]
+                        )
+                        self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
+                        throw mismatch
+                    }
+                    try Self.writeDataDirectly(plainData, to: destFilePath)
+                }
+                if isBrotli && finalChecksum.lowercased() != fileHash.lowercased() {
+                    try? FileManager.default.removeItem(at: destFilePath)
+                    let mismatch = NSError(
+                        domain: "ChecksumError",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Computed checksum is not equal to required checksum (\(finalChecksum) != \(fileHash)) for file \(fileName) at url \(downloadUrl)"]
+                    )
+                    self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
+                    throw mismatch
+                }
+                self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
+                self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
+                return
+            } catch {
+                self.logger.error("Manifest file download failed")
+                self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
+                throw error
+            }
         }
 
         let statusCode = result.response?.statusCode ?? 200
@@ -3040,6 +3653,8 @@ import UIKit
             resumed = true
         } else if statusCode < 200 || statusCode >= 300 {
             throw NSError(domain: "StatusCodeError", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Failed to fetch. Status code (\(statusCode)) invalid for file \(fileName) at url \(downloadUrl)"])
+        } else if streamPlan?.wroteDirectFile == true {
+            inputURL = partialURL
         } else {
             guard let downloadedFileURL = result.fileURL, FileManager.default.fileExists(atPath: downloadedFileURL.path) else {
                 throw NSError(
@@ -3085,23 +3700,57 @@ import UIKit
                 }
             }
 
+            let streamedWireSha256 = (streamPlan?.wroteDirectFile == true && !resumed) ? streamPlan?.streamedSha256 : nil
+            if decryptionSession.isEncrypted && !isBrotli {
+                let plainHash = CryptoCipher.RunningChecksum()
+                do {
+                    // Single-pass decrypt + plaintext SHA-256 directly to destFilePath (no clonefile or ciphertext re-read).
+                    try decryptionSession.decryptFile(
+                        from: partialURL,
+                        to: destFilePath,
+                        expectedCiphertextSha256: task.ciphertextHash,
+                        checksum: plainHash,
+                        precomputedCiphertextSha256: streamedWireSha256
+                    )
+                    try? FileManager.default.removeItem(at: partialURL)
+                } catch {
+                    try? FileManager.default.removeItem(at: partialURL)
+                    throw self.handleManifestDecryptError(error, task: task, version: version, bundleId: bundleId, resumed: resumed)
+                }
+                let calculatedChecksum = plainHash.hex()
+                if calculatedChecksum.lowercased() != fileHash.lowercased() {
+                    try? FileManager.default.removeItem(at: destFilePath)
+                    let mismatch = NSError(
+                        domain: "ChecksumError",
+                        code: 1,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "Computed checksum is not equal to required checksum "
+                                + "(\(calculatedChecksum) != \(fileHash)) "
+                                + "for file \(fileName) at url \(downloadUrl)"
+                        ]
+                    )
+                    if resumed { throw Self.resumeVerificationError(mismatch, fileName: fileName) }
+                    self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
+                    throw mismatch
+                }
+                self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
+                self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
+                return
+            }
+
             if decryptionSession.isEncrypted {
                 do {
                     // Decrypt partialURL directly in place (AES128Key streams to a temp file and replaces atomically).
-                    try decryptionSession.decryptFile(filePath: partialURL, expectedCiphertextSha256: task.ciphertextHash)
+                    try decryptionSession.decryptFile(
+                        filePath: partialURL,
+                        expectedCiphertextSha256: task.ciphertextHash,
+                        precomputedCiphertextSha256: streamedWireSha256
+                    )
                     decryptedInPlace = true
                 } catch {
                     try? FileManager.default.removeItem(at: partialURL)
-                    if resumed { throw Self.resumeVerificationError(error, fileName: fileName) }
-                    if case CryptoCipher.CiphertextChecksumError.mismatch = error {
-                        self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(destFileName)")
-                    } else {
-                        self.sendStats(action: "decrypt_fail", versionName: version)
-                    }
-                    // A fresh file that cannot be decrypted is an integrity failure, not an interruption.
-                    self.markIntegrityBlockedVersion(version: version)
-                    self.recordDecryptFailure(bundleId: bundleId)
-                    throw error
+                    throw self.handleManifestDecryptError(error, task: task, version: version, bundleId: bundleId, resumed: resumed)
                 }
             }
 
@@ -3114,6 +3763,20 @@ import UIKit
                     if resumed { throw Self.resumeVerificationError(error, fileName: fileName) }
                     self.sendStats(action: "download_manifest_brotli_fail", versionName: "\(version):\(destFileName)")
                     throw error
+                }
+            } else if let streamedWireSha256, inputURL == partialURL {
+                if streamedWireSha256.lowercased() == fileHash.lowercased() {
+                    if Darwin.rename(partialURL.path, destFilePath.path) != 0 {
+                        let handle = try FileHandle(forReadingFrom: inputURL)
+                        defer { try? handle.close() }
+                        let length = try handle.seekToEnd()
+                        try handle.seek(toOffset: 0)
+                        calculatedChecksum = try streamCopy(from: handle, count: length, to: destFilePath)
+                    } else {
+                        calculatedChecksum = streamedWireSha256
+                    }
+                } else {
+                    calculatedChecksum = streamedWireSha256
                 }
             } else {
                 // Isolate resumable bytes from outstanding writers before verification.
@@ -3139,13 +3802,7 @@ import UIKit
                 throw mismatch
             }
 
-            if let cacheFilePath {
-                do {
-                    try linkOrCopyImmutableFile(from: destFilePath, to: cacheFilePath)
-                } catch {
-                    logger.debug("Delta cache write failed: \(error.localizedDescription)")
-                }
-            }
+            self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
             if inputURL == partialURL { try? FileManager.default.removeItem(at: partialURL) }
 
             self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
@@ -3153,6 +3810,36 @@ import UIKit
             self.logger.error("Manifest file download failed")
             self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
             throw error
+        }
+    }
+
+    private func handleManifestDecryptError(
+        _ error: Error,
+        task: ManifestDownloadTask,
+        version: String,
+        bundleId: String,
+        resumed: Bool = false
+    ) -> Error {
+        if resumed {
+            return Self.resumeVerificationError(error, fileName: task.fileName)
+        }
+        if case CryptoCipher.CiphertextChecksumError.mismatch = error {
+            self.sendStats(action: "download_manifest_checksum_fail", versionName: "\(version):\(task.destFileName)")
+        } else {
+            self.sendStats(action: "decrypt_fail", versionName: version)
+        }
+        // A fresh file that cannot be decrypted is an integrity failure, not an interruption.
+        self.markIntegrityBlockedVersion(version: version)
+        self.recordDecryptFailure(bundleId: bundleId)
+        return error
+    }
+
+    private func cacheManifestFileIfNeeded(from destFilePath: URL, to cacheFilePath: URL?) {
+        guard let cacheFilePath else { return }
+        do {
+            try linkOrCopyImmutableFile(from: destFilePath, to: cacheFilePath)
+        } catch {
+            logger.debug("Delta cache write failed: \(error.localizedDescription)")
         }
     }
 
@@ -3234,14 +3921,21 @@ import UIKit
 
     /// Only updater-owned verified bundle/cache files, which are never rewritten in place.
     func linkOrCopyImmutableFile(from source: URL, to destination: URL) throws {
+        var statBuf = Darwin.stat()
+        let linkSource: String
+        if Darwin.lstat(source.path, &statBuf) == 0 && (statBuf.st_mode & S_IFMT) == S_IFREG {
+            linkSource = source.path
+        } else {
+            linkSource = source.resolvingSymlinksInPath().path
+        }
+        if Darwin.link(linkSource, destination.path) == 0 { return }
         let manager = FileManager.default
-        let resolved = source.resolvingSymlinksInPath()
-        if Darwin.link(resolved.path, destination.path) == 0 { return }
         let parent = destination.deletingLastPathComponent()
         try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        if Darwin.link(linkSource, destination.path) == 0 { return }
         let temp = parent.appendingPathComponent("capgo-link-\(UUID().uuidString).tmp")
-        guard Darwin.link(resolved.path, temp.path) == 0 else {
-            try copyItemAtomically(from: resolved, to: destination)
+        guard Darwin.link(linkSource, temp.path) == 0 else {
+            try copyItemAtomically(from: URL(fileURLWithPath: linkSource), to: destination)
             return
         }
         // POSIX rename can succeed without consuming temp when both names refer to the same inode.
@@ -3249,6 +3943,131 @@ import UIKit
         if Darwin.rename(temp.path, destination.path) != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+    }
+
+    private static func writeDataDirectly(_ data: Data, to destination: URL) throws {
+        var fd = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        if fd < 0 && errno == ENOENT {
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fd = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        defer {
+            if !closed { Darwin.close(fd) }
+        }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if written < 0 && errno == EINTR { continue }
+                guard written > 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += written
+            }
+        }
+        closed = true
+        if Darwin.close(fd) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    func decompressBrotliData(_ data: Data, to dest: URL, fileName: String) throws -> String {
+        let length = data.count
+        if length == 0 {
+            try Self.writeDataDirectly(Data(), to: dest)
+            return CryptoCipher.RunningChecksum().hex()
+        }
+        if length == 3 && data[data.startIndex] == 0x1B && data[data.startIndex + 1] == 0x00 && data[data.startIndex + 2] == 0x06 {
+            try Self.writeDataDirectly(Data(), to: dest)
+            return CryptoCipher.RunningChecksum().hex()
+        }
+        if length > 3 && data[data.endIndex - 1] == 0x03 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.startIndex + 1]
+            let b2 = data[data.startIndex + 2]
+            let isEmptyWrapper = b0 == 0x1B && b1 == 0x00 && b2 == 0x06
+            let isQualityZeroWrapper = b0 == 0x0b && b1 == 0x02 && b2 == 0x80
+            if isEmptyWrapper || isQualityZeroWrapper {
+                let maxDecodedBytes = maxBrotliDecompressedBytesOverride ?? Self.maxBrotliDecompressedBytes
+                let payloadLength = UInt64(length - 4)
+                guard payloadLength <= maxDecodedBytes else {
+                    throw NSError(domain: "BrotliDecompressionError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Brotli output exceeded maximum allowed size for \(fileName)"])
+                }
+                let slice = data.subdata(in: (data.startIndex + 3)..<(data.endIndex - 1))
+                try Self.writeDataDirectly(slice, to: dest)
+                return CryptoCipher.sha256Hex(slice)
+            }
+        }
+        let maxDecodedBytes = maxBrotliDecompressedBytesOverride ?? Self.maxBrotliDecompressedBytes
+        let chunkSize = max(CryptoCipher.ioBufferBytes(), 65536)
+        let streamPointer = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { streamPointer.deallocate() }
+        var status = compression_stream_init(streamPointer, COMPRESSION_STREAM_DECODE, COMPRESSION_BROTLI)
+        guard status != COMPRESSION_STATUS_ERROR else {
+            throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Brotli stream for \(fileName)"])
+        }
+        defer { compression_stream_destroy(streamPointer) }
+        var fd = Darwin.open(dest.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        if fd < 0 && errno == ENOENT {
+            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fd = Darwin.open(dest.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o644)
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        var succeeded = false
+        defer {
+            if !closed { Darwin.close(fd) }
+            if !succeeded { Darwin.unlink(dest.path) }
+        }
+        let outBase = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { outBase.deallocate() }
+        let hasher = CryptoCipher.RunningChecksum()
+        var totalDecodedBytes: UInt64 = 0
+        try data.withUnsafeBytes { raw in
+            streamPointer.pointee.src_ptr = raw.bindMemory(to: UInt8.self).baseAddress!
+            streamPointer.pointee.src_size = raw.count
+            streamPointer.pointee.dst_ptr = outBase
+            streamPointer.pointee.dst_size = chunkSize
+            let flags = Int32(bitPattern: COMPRESSION_STREAM_FINALIZE.rawValue)
+            while true {
+                status = compression_stream_process(streamPointer, flags)
+                let have = chunkSize - streamPointer.pointee.dst_size
+                if have > 0 {
+                    let (nextTotal, overflow) = totalDecodedBytes.addingReportingOverflow(UInt64(have))
+                    guard !overflow, nextTotal <= maxDecodedBytes else {
+                        throw NSError(domain: "BrotliDecompressionError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Brotli output exceeded maximum allowed size for \(fileName)"])
+                    }
+                    totalDecodedBytes = nextTotal
+                    hasher.update(UnsafeRawBufferPointer(start: outBase, count: have))
+                    var offset = 0
+                    while offset < have {
+                        let written = Darwin.write(fd, outBase.advanced(by: offset), have - offset)
+                        if written < 0 && errno == EINTR { continue }
+                        guard written > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                        offset += written
+                    }
+                }
+                streamPointer.pointee.dst_ptr = outBase
+                streamPointer.pointee.dst_size = chunkSize
+                if status == COMPRESSION_STATUS_END { break }
+                if status == COMPRESSION_STATUS_ERROR || (streamPointer.pointee.src_size == 0 && have == 0) {
+                    throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
+                }
+            }
+        }
+        closed = true
+        if Darwin.close(fd) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        succeeded = true
+        return hasher.hex()
     }
 
     /// One-step replace when dest exists, move when it does not. Avoids the
@@ -3625,6 +4444,12 @@ import UIKit
         }
 
         let progressLock = NSLock()
+        let zipStreamPlan = totalReceivedBytes == 0
+            ? StreamingTransferPlan(directFileURL: tempPath, inlineMaxBytes: 0, hashWireBytes: true)
+            : nil
+        if let zipStreamPlan {
+            Thread.current.threadDictionary[Self.streamingTransferPlanKey] = zipStreamPlan
+        }
         let downloadResult = performDownloadRequest(request, label: "download \(version)") { [weak self] totalReceived, totalExpected in
             guard let self, totalExpected > 0 else { return }
             let rawPercent = Int((Double(totalReceived) / Double(totalExpected)) * 100)
@@ -3636,6 +4461,9 @@ import UIKit
             }
             progressLock.unlock()
         }
+        if zipStreamPlan != nil {
+            Thread.current.threadDictionary.removeObject(forKey: Self.streamingTransferPlanKey)
+        }
         // Error responses (e.g. an HTTP 404 body) are also saved to a temp file; never leave them behind.
         defer {
             if let fileURL = downloadResult.fileURL {
@@ -3644,7 +4472,9 @@ import UIKit
         }
 
         if downloadResult.timedOut {
-            persistPartialDownload(downloadResult, id: id, tempPath: tempPath, existingBytes: totalReceivedBytes)
+            if zipStreamPlan?.startedWritingFile != true {
+                persistPartialDownload(downloadResult, id: id, tempPath: tempPath, existingBytes: totalReceivedBytes)
+            }
             mainError = NSError(
                 domain: NSURLErrorDomain,
                 code: NSURLErrorTimedOut,
@@ -3652,7 +4482,9 @@ import UIKit
             )
         } else if let error = downloadResult.error {
             logger.error("Download failed")
-            persistPartialDownload(downloadResult, id: id, tempPath: tempPath, existingBytes: totalReceivedBytes)
+            if zipStreamPlan?.startedWritingFile != true {
+                persistPartialDownload(downloadResult, id: id, tempPath: tempPath, existingBytes: totalReceivedBytes)
+            }
             mainError = error as NSError
         } else if let statusCode = downloadResult.response?.statusCode, statusCode < 200 || statusCode >= 300 {
             logger.error("Download failed")
@@ -3661,6 +4493,14 @@ import UIKit
                 code: statusCode,
                 userInfo: [NSLocalizedDescriptionKey: "Download request failed with status code \(statusCode)"]
             )
+        } else if zipStreamPlan?.wroteDirectFile == true {
+            progressLock.lock()
+            if lastSentProgress < 70 {
+                lastSentProgress = 70
+                self.notifyDownload(id: id, percent: 70, ignoreMultipleOfTen: true)
+            }
+            progressLock.unlock()
+            self.logger.info("Download complete")
         } else if let downloadedFileURL = downloadResult.fileURL {
             do {
                 try storeDownloadedFile(downloadedFileURL, at: tempPath, existingBytes: totalReceivedBytes, response: downloadResult.response)
@@ -3694,12 +4534,18 @@ import UIKit
             throw mainError!
         }
 
+        let streamedZipSha256 = (zipStreamPlan?.wroteDirectFile == true) ? zipStreamPlan?.streamedSha256 : nil
         let finalPath = tempPath.deletingLastPathComponent().appendingPathComponent("\(id)")
         let session = CryptoCipher.DecryptionSession(publicKey: self.publicKey, sessionKey: sessionKey)
         let plaintext = session.isEncrypted ? CryptoCipher.RunningChecksum() : nil
         do {
-            // Authenticate ciphertext first, then hash the unpadded plaintext as it is written.
-            try session.decryptFile(filePath: tempPath, expectedCiphertextSha256: expectedChecksums?.ciphertext, checksum: plaintext)
+            // Authenticate ciphertext first (using streamed digest when available), then hash unpadded plaintext.
+            try session.decryptFile(
+                filePath: tempPath,
+                expectedCiphertextSha256: expectedChecksums?.ciphertext,
+                checksum: plaintext,
+                precomputedCiphertextSha256: streamedZipSha256
+            )
         } catch {
             let ciphertextMismatch: Bool
             if case CryptoCipher.CiphertextChecksumError.mismatch = error {
@@ -3732,7 +4578,7 @@ import UIKit
             throw error
         }
 
-        checksum = plaintext?.hex() ?? CryptoCipher.calcChecksum(filePath: finalPath)
+        checksum = plaintext?.hex() ?? streamedZipSha256 ?? CryptoCipher.calcChecksum(filePath: finalPath)
         CryptoCipher.logChecksumInfo(label: "Calculated bundle checksum", hexChecksum: checksum)
         if let expectedHash, checksum.isEmpty || checksum.lowercased() != expectedHash.lowercased() {
             // Never extract an archive that failed verification.
