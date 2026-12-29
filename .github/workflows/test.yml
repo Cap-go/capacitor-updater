@@ -134,11 +134,17 @@ jobs:
       - name: Verify Android plugin compiles with shakeMenu stripped
         run: |
           export CAPACITOR_PLATFORM_NAME=android
-          trap "CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs" EXIT
+          # No CAPACITOR_CONFIG restores the checked-in defaults.
+          trap "env -u CAPACITOR_CONFIG node scripts/configure-dependencies.mjs" EXIT
           CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"stripShakeMenu":true}}}' node scripts/configure-dependencies.mjs
           (cd android && ./gradlew compileDebugJavaWithJavac -PcapgoUpdater.shakeMenu.include=true)
           test -n "$(find android/build/intermediates/javac/debug -name ShakeMenuFactory.class -print -quit)"
-          test -z "$(find android/build/intermediates/javac/debug -name ShakeMenu.class -print -quit)"
+          # Capacitor 5 skips plugin hooks, so shakeMenu stays compiled on v5 (LAST_MAJOR_WITHOUT_PLUGIN_HOOKS = 5).
+          if [ "$(node -e 'console.log(Number.parseInt(require("./package.json").version.split(".")[0], 10))')" -gt 5 ]; then
+            test -z "$(find android/build/intermediates/javac/debug -name ShakeMenu.class -print -quit)"
+          else
+            test -n "$(find android/build/intermediates/javac/debug -name ShakeMenu.class -print -quit)"
+          fi
       - name: Verify packed package in example app (Android)
         shell: bash
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 CAPGO_VERIFY_PACKED_RELEASE_ANDROID=1 bash ./.github/scripts/verify-packed-example.sh android
@@ -249,10 +255,10 @@ jobs:
           bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
       - name: Verify iOS plugin with all optional features enabled
         run: |
-          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' node scripts/configure-dependencies.mjs
+          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}' node scripts/configure-dependencies.mjs
           bun run verify:ios -derivedDataPath "$RUNNER_TEMP/ios-device-dd-variants" -clonedSourcePackagesDirPath "$RUNNER_TEMP/ios-device-dd/SourcePackages"
           node scripts/check-ios-binary-features.mjs "$RUNNER_TEMP/ios-device-dd-variants" present
-          CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs
+          CAPACITOR_PLATFORM_NAME=ios node scripts/configure-dependencies.mjs
 
   verify_packed_ios:
     permissions:
@@ -318,17 +324,23 @@ jobs:
           CAPGO_IOS_STRIPPED: '1'
           CAPGO_MAESTRO_IOS_PREFERRED_RUNTIME: '18.5'
         run: |
-          ./scripts/test-ios.sh COMPILER_INDEX_STORE_ENABLE=NO \
-            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupClearsRestoredPreviewSnapshot \
-            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupReportsStateWriteFailure \
-            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelPreviewSnapshotStatesRoundTrip \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testExplicitChannelChangeSupersedesPendingSnapshot \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeChangeInvalidatesPreviewQueue \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeUpgradeKeepsSavedLiveQueueWithoutReset \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedChannelWriteFailureKeepsLiveChannelUntilRetry \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedUpgradeRestoresLiveIdAndKeepsCatalog \
-            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedGesturesKeepDisabledPublicInterface \
+          args=(
+            COMPILER_INDEX_STORE_ENABLE=NO
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupClearsRestoredPreviewSnapshot
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelCleanupReportsStateWriteFailure
+            -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/testDefaultChannelPreviewSnapshotStatesRoundTrip
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testExplicitChannelChangeSupersedesPendingSnapshot
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeChangeInvalidatesPreviewQueue
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedNativeUpgradeKeepsSavedLiveQueueWithoutReset
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedChannelWriteFailureKeepsLiveChannelUntilRetry
+            -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedUpgradeRestoresLiveIdAndKeepsCatalog
             -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testRestoringQueuedBundleHonorsNativeMinimum
+          )
+          # Capacitor 5 skips plugin hooks, so shakeMenu stays compiled on v5 (LAST_MAJOR_WITHOUT_PLUGIN_HOOKS = 5).
+          if [ "$(node -e 'console.log(Number.parseInt(require("./package.json").version.split(".")[0], 10))')" -gt 5 ]; then
+            args+=(-only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests/testStrippedGesturesKeepDisabledPublicInterface)
+          fi
+          ./scripts/test-ios.sh "${args[@]}"
 
   test_ios_setup:
     permissions:
@@ -358,7 +370,7 @@ jobs:
       - name: Enable optional native features for full iOS unit test suite
         run: |
           CAPACITOR_PLATFORM_NAME=ios \
-            CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true}}}' \
+            CAPACITOR_CONFIG='{"plugins":{"CapacitorUpdater":{"shakeMenu":true,"allowShakeChannelSelector":true,"allowPreview":true,"allowModifyUrl":true,"allowModifyAppId":true,"autoSplashscreen":true,"publicKey":"-----BEGIN RSA PUBLIC KEY-----\nTEST\n-----END RSA PUBLIC KEY-----"}}}' \
             node scripts/configure-dependencies.mjs
       - name: Build iOS tests once
         run: CAPGO_IOS_TEST_ACTION=build-for-testing ./scripts/test-ios.sh
