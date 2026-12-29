@@ -371,6 +371,93 @@ class CapacitorUpdaterTests: XCTestCase {
     }
 }
 
+extension CapacitorUpdaterTests {
+    // MARK: - Native Update Prompt
+
+    func testNativeStoreUpdateBlockDetection() {
+        let underNative: [String: Any] = ["error": "disable_auto_update_under_native"]
+        XCTAssertTrue(NativeUpdatePromptCoordinator.isNativeStoreUpdateBlock(response: underNative))
+        let patch: [String: Any] = ["error": "disable_auto_update_to_patch"]
+        XCTAssertTrue(NativeUpdatePromptCoordinator.isNativeStoreUpdateBlock(response: patch))
+        let unrelated: [String: Any] = ["error": "response_error"]
+        XCTAssertFalse(NativeUpdatePromptCoordinator.isNativeStoreUpdateBlock(response: unrelated))
+    }
+
+    func testNativeUpdatePromptCooldownAndSession() {
+        NativeUpdatePromptCoordinator.resetSessionStateForTesting()
+        let coordinator = NativeUpdatePromptCoordinator(plugin: nil, cooldownHours: 24)
+        UserDefaults.standard.removeObject(forKey: NativeUpdatePromptCoordinator.lastNativeVersionDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: NativeUpdatePromptCoordinator.lastShownMsDefaultsKey)
+        defer {
+            NativeUpdatePromptCoordinator.resetSessionStateForTesting()
+            UserDefaults.standard.removeObject(forKey: NativeUpdatePromptCoordinator.lastNativeVersionDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: NativeUpdatePromptCoordinator.lastShownMsDefaultsKey)
+        }
+
+        XCTAssertTrue(coordinator.shouldShowForNativeVersion("100"))
+        coordinator.recordShown(nativeVersion: "100")
+        XCTAssertFalse(coordinator.shouldShowForNativeVersion("100"))
+        XCTAssertTrue(coordinator.shouldShowForNativeVersion("101"))
+    }
+
+    func testCurrentBuildVersionForNativeUpdatePromptUsesBundleVersion() {
+        plugin.implementation = implementation
+        implementation.versionBuild = "9.9.9-marketing"
+        let expected = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
+        XCTAssertEqual(plugin.currentBuildVersionForNativeUpdatePrompt(), expected)
+        XCTAssertNotEqual(plugin.currentBuildVersionForNativeUpdatePrompt(), "9.9.9-marketing")
+    }
+
+    func testCompleteAppUpdateInfoLookupTriggersNativePromptOnlyWhenUpdateAvailable() throws {
+        NativeUpdatePromptCoordinator.resetSessionStateForTesting()
+        UserDefaults.standard.removeObject(forKey: NativeUpdatePromptCoordinator.lastNativeVersionDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: NativeUpdatePromptCoordinator.lastShownMsDefaultsKey)
+        let coordinator = NativeUpdatePromptCoordinator(
+            plugin: plugin,
+            enabled: true,
+            onStoreCheck: true,
+            cooldownHours: 24
+        )
+        plugin.nativeUpdatePromptCoordinator = coordinator
+        defer {
+            plugin.nativeUpdatePromptCoordinator = nil
+            NativeUpdatePromptCoordinator.resetSessionStateForTesting()
+            UserDefaults.standard.removeObject(forKey: NativeUpdatePromptCoordinator.lastNativeVersionDefaultsKey)
+            UserDefaults.standard.removeObject(forKey: NativeUpdatePromptCoordinator.lastShownMsDefaultsKey)
+        }
+
+        var resolvedCount = 0
+        let notAvailableCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "store-check-none",
+            methodName: "getAppUpdateInfo",
+            options: [:],
+            success: { _, _ in resolvedCount += 1 },
+            error: { err in XCTFail("Unexpected error: \(String(describing: err))") }
+        ))
+        plugin.completeAppUpdateInfoLookup(
+            result: ["updateAvailability": CapacitorUpdaterPlugin.AppUpdateAvailability.updateNotAvailable.rawValue],
+            call: notAvailableCall
+        )
+        XCTAssertEqual(resolvedCount, 1)
+        XCTAssertFalse(NativeUpdatePromptCoordinator.isPresentationReservedForTesting)
+
+        let availableCall = try XCTUnwrap(CAPPluginCall(
+            callbackId: "store-check-avail",
+            methodName: "getAppUpdateInfo",
+            options: [:],
+            success: { _, _ in resolvedCount += 1 },
+            error: { err in XCTFail("Unexpected error: \(String(describing: err))") }
+        ))
+        plugin.completeAppUpdateInfoLookup(
+            result: ["updateAvailability": CapacitorUpdaterPlugin.AppUpdateAvailability.updateAvailable.rawValue],
+            call: availableCall
+        )
+        XCTAssertEqual(resolvedCount, 2)
+        XCTAssertTrue(NativeUpdatePromptCoordinator.isPresentationReservedForTesting)
+    }
+}
+
 final class CleartextPolicyTests: XCTestCase {
     func testAtsDecidesPlainHttpForTheEngineClient() {
         XCTAssertFalse(CapgoUpdater.atsAllowsCleartext(host: "127.0.0.1", ats: nil))

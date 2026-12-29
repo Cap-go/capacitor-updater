@@ -420,7 +420,7 @@ impl Engine {
     }
 
     /// Background bookkeeping and the pending install, kept alive with a background task.
-    pub(crate) fn background_work(&self) {
+    pub(crate) fn background_work(&self, background_at_ms: i64) {
         let current = self.current_bundle();
         self.hook(
             hooks::BACKGROUND_TASK,
@@ -429,7 +429,7 @@ impl Engine {
         self.send_stats("app_moved_to_background", Some(current.version_name()), None, None);
         self.persist_stats(false);
         self.host.info("Checking for pending update");
-        self.set_background_timestamp(super::now_ms());
+        self.set_background_timestamp(background_at_ms);
         self.check_cancel_delay(DelaySource::Background);
         self.install_next();
         self.hook(

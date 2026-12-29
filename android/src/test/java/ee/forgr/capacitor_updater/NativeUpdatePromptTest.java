@@ -1,16 +1,25 @@
 package ee.forgr.capacitor_updater;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.os.Handler;
 import android.os.Looper;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginConfig;
+import com.google.android.play.core.appupdate.AppUpdateInfo;
+import com.google.android.play.core.install.model.UpdateAvailability;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -137,5 +146,36 @@ public class NativeUpdatePromptTest {
         );
 
         assertTrue(prompt.matchesCountryFilter());
+    }
+
+    @Test
+    public void getAppUpdateInfoTriggersPromptOnlyWhenUpdateAvailable() {
+        CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class, CALLS_REAL_METHODS);
+        NativeUpdatePrompt prompt = mock(NativeUpdatePrompt.class);
+        plugin.nativeUpdatePrompt = prompt;
+
+        AppUpdateInfo notAvailable = mock(AppUpdateInfo.class);
+        Mockito.when(notAvailable.updateAvailability()).thenReturn(UpdateAvailability.UPDATE_NOT_AVAILABLE);
+        PluginCall call1 = mock(PluginCall.class);
+        JSObject result1 = new JSObject();
+        plugin.finishGetAppUpdateInfo(notAvailable, result1, call1);
+        verify(call1, times(1)).resolve(result1);
+        verify(prompt, never()).maybeShowForStoreUpdateAvailable();
+
+        AppUpdateInfo available = mock(AppUpdateInfo.class);
+        Mockito.when(available.updateAvailability()).thenReturn(UpdateAvailability.UPDATE_AVAILABLE);
+        PluginCall call2 = mock(PluginCall.class);
+        JSObject result2 = new JSObject();
+        plugin.finishGetAppUpdateInfo(available, result2, call2);
+        verify(call2, times(1)).resolve(result2);
+        verify(prompt, times(1)).maybeShowForStoreUpdateAvailable();
+    }
+
+    @Test
+    public void nativePromptBuildVersionUsesVersionCodeNotVersionName() {
+        PackageInfo packageInfo = new PackageInfo();
+        packageInfo.versionName = "9.9.9-marketing";
+        packageInfo.versionCode = 4242;
+        assertEquals("4242", CapacitorUpdaterPlugin.resolveNativeBuildVersion(packageInfo));
     }
 }
