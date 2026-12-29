@@ -14,6 +14,9 @@ Pod::Spec.new do |s|
   s.resource_bundles = {
     'CapgoCapacitorUpdater' => ['ios/Sources/CapacitorUpdaterPlugin/PrivacyInfo.xcprivacy']
   }
+  # Shared Rust updater core (core/), built by scripts/build-core.sh ios.
+  s.vendored_frameworks = 'ios/Frameworks/CapgoUpdaterCore.xcframework'
+  s.library = 'z'
   s.ios.deployment_target = '16.0'
   s.dependency 'Capacitor', '~> 9.0'
   s.swift_version = '5.1'
@@ -22,9 +25,6 @@ Pod::Spec.new do |s|
   # capgo-updater-features:begin
   # capgo-updater-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=false, encryption=false
   s.exclude_files = [
-    'ios/Sources/CapacitorUpdaterPlugin/AES.swift',
-    'ios/Sources/CapacitorUpdaterPlugin/CapgoRawRsa.swift',
-    'ios/Sources/CapacitorUpdaterPlugin/RSA.swift',
     'ios/Sources/CapacitorUpdaterPlugin/PreviewSession.swift',
     'ios/Sources/CapacitorUpdaterPlugin/ShakeMenu.swift',
     'ios/Sources/CapacitorUpdaterPlugin/WKWebView+CapgoObjcBridge.swift',

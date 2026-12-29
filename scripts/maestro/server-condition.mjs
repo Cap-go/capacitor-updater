@@ -14,6 +14,7 @@ const conditions = new Map([
   ['downloads.started === 0', () => downloads.started === 0],
   ['debug.updateFaults >= 1', () => debug.updateFaults >= 1],
   ['(stats.checksum_fail ?? 0) >= 1', () => (stats.checksum_fail ?? 0) >= 1],
+  ['(stats.download_fail ?? 0) >= 1', () => (stats.download_fail ?? 0) >= 1],
   ['(stats.update_check_error ?? 0) >= 1', () => (stats.update_check_error ?? 0) >= 1],
 ]);
 const condition = conditions.get(process.argv[3]);

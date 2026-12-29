@@ -162,6 +162,10 @@ public class Logger {
         return tag;
     }
 
+    boolean usesSystemLog() {
+        return useSystemLog;
+    }
+
     public void setTag(@NonNull String tag) {
         if (!tag.isEmpty()) {
             this.tag = tag;

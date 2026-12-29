@@ -1,23 +1,15 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import CapacitorUpdaterPlugin
 
-/// Overrides builtinFolderURL() with a writable temp directory — the real app
+/// Points the builtin folder at a writable temp directory — the real app
 /// bundle (Bundle.main) is read-only at test-runtime, so tests can't write
 /// fixture files there directly.
-private final class TestableCapgoUpdater: CapgoUpdater {
-    var builtinFolderOverride = FileManager.default.temporaryDirectory.appendingPathComponent("populate-delta-cache-builtin-\(UUID().uuidString)")
-    var bundleDirectoryOverride: URL?
-
-    override func builtinFolderURL() -> URL {
-        builtinFolderOverride
-    }
-
-    override func getBundleDirectory(id: String) throws -> URL {
-        if let bundleDirectoryOverride {
-            return bundleDirectoryOverride
-        }
-        return try super.getBundleDirectory(id: id)
+private final class TestableCapgoUpdater: StatsRecordingCapgoUpdater {
+    override init() {
+        super.init()
+        builtinFolderOverride = FileManager.default.temporaryDirectory.appendingPathComponent("populate-delta-cache-builtin-\(UUID().uuidString)")
     }
 }
 
@@ -28,11 +20,11 @@ final class PopulateDeltaCacheTests: XCTestCase {
     private var registeredCacheFiles: [URL] = []
     private let cacheFolder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!.appendingPathComponent("capgo_downloads")
     private var builtinFolder: URL {
-        implementation.builtinFolderOverride
+        implementation.builtinFolderURL()
     }
 
     // Loaded from the same RSA fixture native-contract-tests/crypto-rsa.json uses
-    // (see RsaContractTests.swift), so the encrypted-manifest path is exercised
+    // (see core/tests/contract.rs), so the encrypted-manifest path is exercised
     // against real contract data rather than an invented key/ciphertext pair.
     private enum Fixture {
         static let contract: [String: Any] = {
@@ -87,10 +79,9 @@ final class PopulateDeltaCacheTests: XCTestCase {
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        CryptoCipher.setLogger(Logger(withTag: "PopulateDeltaCacheTests", options: Logger.Options(level: .silent)))
         implementation = TestableCapgoUpdater()
         bundleId = "delta-cache-\(UUID().uuidString)"
-        bundleDir = try implementation.getBundleDirectory(id: bundleId)
+        bundleDir = try implementation.bundleDirectory(id: bundleId)
         try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
     }
 
@@ -104,11 +95,16 @@ final class PopulateDeltaCacheTests: XCTestCase {
         }
         registeredCacheFiles = []
         implementation = nil
-        // CryptoCipher's logger is shared/static with no getter to snapshot the prior
-        // value, so restore a normal (non-silent) default rather than leaving other
-        // test suites silenced by this one.
-        CryptoCipher.setLogger(Logger.quietForTests())
         super.tearDown()
+    }
+
+    /// Lowercase hex SHA-256 of a file (the delta cache key).
+    private func sha256(_ file: URL) -> String {
+        guard let data = try? Data(contentsOf: file) else {
+            XCTFail("Could not read file for SHA-256: \(file.path)")
+            return ""
+        }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private enum FixtureError: Error {
@@ -136,108 +132,14 @@ final class PopulateDeltaCacheTests: XCTestCase {
         return file
     }
 
-    func testManifestProgressIsMonotonicAndDoesNotRepeatPercentages() throws {
-        let updater = try XCTUnwrap(implementation)
-        updater.setLogger(Logger(withTag: "manifest-progress-test", options: Logger.Options(level: .silent)))
-        try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
-        let content = "<html>progress-\(UUID().uuidString)</html>"
-        let source = try write(content, named: "source.html", in: bundleDir)
-        let hash = CryptoCipher.calcChecksum(filePath: source)
-        var entries: [ManifestEntry] = []
-        for index in 0..<120 {
-            let name = index == 0 ? "index.html" : "file-\(index).txt"
-            try Data(content.utf8).write(to: expectedCacheFile(hash: hash, name: name))
-            entries.append(ManifestEntry(file_name: name, file_hash: hash, download_url: "https://cached-fixture.invalid/\(name)"))
-        }
-        let completed = expectation(description: "manifest completed")
-        var percents: [Int] = []
-        var installedId: String?
-        updater.notifyDownloadRaw = { _, percent, _, bundle in
-            percents.append(percent)
-            if percent == 100 {
-                installedId = bundle?.getId()
-                completed.fulfill()
-            }
-        }
-        let manifest = entries
-        DispatchQueue.global().async {
-            do {
-                _ = try updater.downloadManifest(manifest: manifest, version: "progress-test", sessionKey: "")
-            } catch {
-                DispatchQueue.main.async {
-                    XCTFail("Manifest failed: \(error)")
-                    completed.fulfill()
-                }
-            }
-        }
-        wait(for: [completed], timeout: 10)
-        if let installedId { _ = updater.delete(id: installedId) }
-        XCTAssertEqual(percents.first, 0)
-        XCTAssertEqual(percents.last, 100)
-        XCTAssertEqual(percents, percents.sorted())
-        XCTAssertEqual(Set(percents).count, percents.count)
-        XCTAssertLessThanOrEqual(percents.count, 63)
-    }
+    // MARK: - populateDeltaCache
 
-    // MARK: - manifestHashLookup
-
-    func testManifestHashLookupStripsBrotliSuffixAndReturnsPlainHash() {
-        let manifest = [
-            ManifestEntry(file_name: "assets/app.js.br", file_hash: "plainhash", download_url: nil)
-        ]
-
-        let lookup = implementation.manifestHashLookup(manifest: manifest, sessionKey: "")
-
-        XCTAssertEqual(lookup["assets/app.js"]?.hash, "plainhash")
-        XCTAssertEqual(lookup["assets/app.js"]?.originalFileName, "assets/app.js.br")
-        XCTAssertNil(lookup["assets/app.js.br"])
-    }
-
-    func testManifestHashLookupDecryptsEncryptedManifestHashes() {
-        let (checksumHex, decryptedHex) = Fixture.firstDecryptChecksumCase
-        implementation.setPublicKey(Fixture.publicKeyPem)
-        let manifest = [
-            ManifestEntry(file_name: "index.html", file_hash: checksumHex, download_url: nil)
-        ]
-
-        let lookup = implementation.manifestHashLookup(manifest: manifest, sessionKey: "a:b")
-
-        XCTAssertEqual(lookup["index.html"]?.hash, decryptedHex)
-    }
-
-    func testManifestHashLookupSkipsEntriesMissingFileNameOrHash() {
-        let manifest = [
-            ManifestEntry(file_name: nil, file_hash: "hash", download_url: nil),
-            ManifestEntry(file_name: "no-hash.js", file_hash: nil, download_url: nil)
-        ]
-
-        XCTAssertTrue(implementation.manifestHashLookup(manifest: manifest, sessionKey: "").isEmpty)
-    }
-
-    // MARK: - populateDeltaCache: (a) reuse manifest hashes instead of re-hashing
-
-    func testPopulateDeltaCacheReusesManifestHashInsteadOfRecomputing() throws {
+    func testPopulateDeltaCacheCachesBundleFilesByContentHash() throws {
         let fileURL = try write("hello world \(bundleId!)", named: "app.js", in: bundleDir)
-        let realHash = CryptoCipher.calcChecksum(filePath: fileURL)
-        let manifestHash = "deliberately-different-\(realHash)"
-        let manifest = [
-            ManifestEntry(file_name: "app.js", file_hash: manifestHash, download_url: nil)
-        ]
-        let manifestCacheFile = expectedCacheFile(hash: manifestHash, name: "app.js")
+        let realHash = sha256(fileURL)
         let realCacheFile = expectedCacheFile(hash: realHash, name: "app.js")
 
-        implementation.populateDeltaCache(for: bundleId, manifest: manifest, sessionKey: "")
-
-        XCTAssertTrue(FileManager.default.fileExists(atPath: manifestCacheFile.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: realCacheFile.path))
-    }
-
-    func testPopulateDeltaCacheFallsBackToRealHashWhenNoManifestEntry() throws {
-        let fileURL = try write("hello world \(bundleId!)", named: "app.js", in: bundleDir)
-        let realHash = CryptoCipher.calcChecksum(filePath: fileURL)
-        let realCacheFile = expectedCacheFile(hash: realHash, name: "app.js")
-
-        implementation.populateDeltaCache(for: bundleId)
+        try implementation.populateDeltaCache(for: bundleId)
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: realCacheFile.path))
     }
@@ -247,41 +149,23 @@ final class PopulateDeltaCacheTests: XCTestCase {
     func testPopulateDeltaCacheSkipsFilesAlreadyAvailableFromBuiltin() throws {
         let content = "shared builtin content \(bundleId!)"
         let fileURL = try write(content, named: "shared.js", in: bundleDir)
-        let realHash = CryptoCipher.calcChecksum(filePath: fileURL)
+        let realHash = sha256(fileURL)
         try write(content, named: "shared.js", in: builtinFolder)
         let cacheFile = expectedCacheFile(hash: realHash, name: "shared.js")
 
-        implementation.populateDeltaCache(for: bundleId)
+        try implementation.populateDeltaCache(for: bundleId)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: cacheFile.path))
     }
 
     func testPopulateDeltaCacheStillCachesFilesNotPresentInBuiltin() throws {
         let fileURL = try write("only in this bundle \(bundleId!)", named: "new.js", in: bundleDir)
-        let realHash = CryptoCipher.calcChecksum(filePath: fileURL)
+        let realHash = sha256(fileURL)
         let cacheFile = expectedCacheFile(hash: realHash, name: "new.js")
 
-        implementation.populateDeltaCache(for: bundleId)
+        try implementation.populateDeltaCache(for: bundleId)
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: cacheFile.path))
-    }
-
-    /// Regression test: brotli manifest entries are extracted without the `.br`
-    /// suffix, while builtin assets are stored uncompressed. populateDeltaCache must
-    /// resolve the builtin path the same way as isManifestEntryAvailableLocally.
-    func testPopulateDeltaCacheSkipsBrotliFilesAlreadyAvailableFromBuiltin() throws {
-        let content = "shared builtin content \(bundleId!)"
-        let extractedFileURL = try write(content, named: "app.js", in: bundleDir.appendingPathComponent("assets"))
-        let realHash = CryptoCipher.calcChecksum(filePath: extractedFileURL)
-        try write(content, named: "app.js", in: builtinFolder.appendingPathComponent("assets"))
-        let manifest = [
-            ManifestEntry(file_name: "assets/app.js.br", file_hash: realHash, download_url: nil)
-        ]
-        let cacheFile = expectedCacheFile(hash: realHash, name: "app.js")
-
-        implementation.populateDeltaCache(for: bundleId, manifest: manifest, sessionKey: "")
-
-        XCTAssertFalse(FileManager.default.fileExists(atPath: cacheFile.path))
     }
 
     // MARK: - getMissingBundleFiles: trust hash-named cache without re-reading
@@ -297,7 +181,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
             ManifestEntry(file_name: "app.js", file_hash: hash, download_url: nil)
         ]
 
-        let missing = implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        let missing = try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
 
         XCTAssertTrue(missing.isEmpty)
     }
@@ -311,7 +195,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
             ManifestEntry(file_name: "app.js", file_hash: hash, download_url: nil)
         ]
 
-        let missing = implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        let missing = try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
 
         XCTAssertEqual(missing.count, 1)
         XCTAssertEqual(missing.first?.file_name, "app.js")
@@ -326,7 +210,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
             ManifestEntry(file_name: "empty.txt", file_hash: hash, download_url: nil)
         ]
 
-        let missing = implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        let missing = try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
 
         XCTAssertTrue(missing.isEmpty)
     }
@@ -340,7 +224,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
             ManifestEntry(file_name: "app.js", file_hash: hash, download_url: nil)
         ]
 
-        let missing = implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        let missing = try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
 
         XCTAssertEqual(missing.count, 1)
     }
@@ -354,7 +238,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
             ManifestEntry(file_name: "app.js", file_hash: hash, download_url: nil)
         ]
 
-        let missing = implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        let missing = try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
 
         XCTAssertEqual(missing.count, 1)
     }
@@ -368,7 +252,7 @@ final class PopulateDeltaCacheTests: XCTestCase {
             ManifestEntry(file_name: "app.js.br", file_hash: hash, download_url: nil)
         ]
 
-        let missing = implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        let missing = try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "")
 
         XCTAssertTrue(missing.isEmpty)
     }
@@ -379,23 +263,23 @@ extension PopulateDeltaCacheTests {
         let testId = try XCTUnwrap(bundleId)
         let name = "\(testId).js"
         let source = try write("builtin \(testId)", named: name, in: builtinFolder.appendingPathComponent("assets"))
-        let hash = CryptoCipher.calcChecksum(filePath: source)
+        let hash = sha256(source)
         let manifest = [ManifestEntry(file_name: "assets/\(name).br", file_hash: hash, download_url: nil)]
 
-        XCTAssertTrue(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").isEmpty)
+        XCTAssertTrue(try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").isEmpty)
 
         // A decoded filename match alone must not bypass checksum verification.
         try "different content".write(to: source, atomically: true, encoding: .utf8)
-        XCTAssertEqual(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").count, 1)
+        XCTAssertEqual(try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").count, 1)
     }
 
     func testDownloadManifestReusesSignedUncompressedBuiltinForBrotliEntry() throws {
         implementation.setLogger(Logger(withTag: "BrotliBuiltinTest", options: Logger.Options(level: .silent)))
-        implementation.setPublicKey(Fixture.publicKeyPem)
+        try implementation.setPublicKey(Fixture.publicKeyPem)
         let name = "\(try XCTUnwrap(bundleId)).js"
         let source = try write("", named: name, in: builtinFolder.appendingPathComponent("assets"))
         let (signedHash, plainHash) = Fixture.firstDecryptChecksumCase
-        XCTAssertEqual(CryptoCipher.calcChecksum(filePath: source), plainHash)
+        XCTAssertEqual(sha256(source), plainHash)
         let manifest = [ManifestEntry(
             file_name: "assets/\(name).br",
             file_hash: signedHash,
@@ -405,11 +289,12 @@ extension PopulateDeltaCacheTests {
 
         // Only checksum recovery is needed when builtin matches; no file/session decryption occurs.
         let result = try implementation.downloadManifest(manifest: manifest, version: "1.0.0", sessionKey: "a:b")
+        let id = try XCTUnwrap(result["id"] as? String)
         defer {
-            _ = implementation.delete(id: result.getId(), removeInfo: true)
+            implementation.deleteBundle(id: id)
             implementation.shutdown()
         }
-        let destination = try implementation.getBundleDirectory(id: result.getId())
+        let destination = try implementation.bundleDirectory(id: id)
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("assets/\(name)")), Data())
         XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("assets/\(name).br").path))
     }
@@ -418,248 +303,9 @@ extension PopulateDeltaCacheTests {
         let name = "\(try XCTUnwrap(bundleId))-outside.js"
         let source = try write("outside", named: name, in: builtinFolder.deletingLastPathComponent())
         defer { try? FileManager.default.removeItem(at: source) }
-        let hash = CryptoCipher.calcChecksum(filePath: source)
+        let hash = sha256(source)
         let manifest = [ManifestEntry(file_name: "../\(name).br", file_hash: hash, download_url: nil)]
 
-        XCTAssertEqual(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").count, 1)
-    }
-
-    func testPopulateDeltaCacheResolvesSymlinkedBundleDirectory() throws {
-        // Simulate physical iOS /var -> /private/var symlink mismatch where a parent directory
-        // is a symlink with a different path prefix length than FileManager.enumerator's URLs.
-        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("symlink-delta-\(UUID().uuidString)")
-        let realParent = tempRoot.appendingPathComponent("real/nested/storage")
-        let realBundle = realParent.appendingPathComponent("bundle")
-        let shortLink = tempRoot.appendingPathComponent("s")
-        try FileManager.default.createDirectory(at: realBundle, withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(at: shortLink, withDestinationURL: realParent)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        let fileURL = try write("symlinked bundle content \(bundleId!)", named: "app.js", in: realBundle.appendingPathComponent("assets"))
-        let realHash = CryptoCipher.calcChecksum(filePath: fileURL)
-        let manifestHash = "symlink-reused-\(realHash)"
-        let manifest = [
-            ManifestEntry(file_name: "assets/app.js", file_hash: manifestHash, download_url: nil)
-        ]
-        let manifestCacheFile = expectedCacheFile(hash: manifestHash, name: "app.js")
-        let realCacheFile = expectedCacheFile(hash: realHash, name: "app.js")
-
-        implementation.bundleDirectoryOverride = shortLink.appendingPathComponent("bundle")
-        defer { implementation.bundleDirectoryOverride = nil }
-        implementation.populateDeltaCache(for: bundleId, manifest: manifest, sessionKey: "")
-
-        XCTAssertTrue(FileManager.default.fileExists(atPath: manifestCacheFile.path), "symlinked bundle dir must match manifest hash")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: realCacheFile.path), "must not fall back to re-hashing")
-    }
-
-    func testDownloadManifestRejectsEmptyManifest() {
-        implementation.setLogger(Logger(withTag: "PopulateDeltaCacheTests", options: Logger.Options(level: .silent)))
-        XCTAssertThrowsError(try implementation.downloadManifest(manifest: [], version: "1.0.0", sessionKey: "")) { error in
-            let nsError = error as NSError
-            XCTAssertEqual(nsError.domain, "ManifestDownloadError")
-            XCTAssertEqual(nsError.code, 4)
-        }
-    }
-}
-
-final class IoBufferSizeTests: XCTestCase {
-    func testIoBuffersAre256KiBForChecksumAndCopy() {
-        XCTAssertEqual(CryptoCipher.ioBufferBytes(), 256 * 1024)
-        XCTAssertEqual(CryptoCipher.checksumBufferBytes(), 256 * 1024)
-        XCTAssertEqual(CryptoCipher.copyBufferBytes(), 256 * 1024)
-    }
-}
-
-final class ManifestConcurrencyTests: XCTestCase {
-    func testManifestConcurrencyIsFixedAt32() {
-        XCTAssertEqual(CapgoUpdater.manifestMaxConcurrentFiles, 32)
-    }
-}
-
-final class StreamDecodeTests: XCTestCase {
-    private var updater: CapgoUpdater!
-    private var tempDir: URL!
-
-    override func setUp() {
-        super.setUp()
-        updater = CapgoUpdater()
-        updater.setLogger(Logger(withTag: "StreamDecodeTests", options: Logger.Options(level: .silent)))
-        CryptoCipher.setLogger(Logger(withTag: "StreamDecodeTests", options: Logger.Options(level: .silent)))
-        tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-brotli-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-    }
-
-    override func tearDown() {
-        if let tempDir {
-            try? FileManager.default.removeItem(at: tempDir)
-        }
-        super.tearDown()
-    }
-
-    func testDecompressBrotliStreamsEmptyWrapperAndRealPayload() throws {
-        let dir = tempDir!
-
-        let emptyIn = dir.appendingPathComponent("empty.br")
-        let emptyOut = dir.appendingPathComponent("empty.txt")
-        try Data([0x1B, 0x00, 0x06]).write(to: emptyIn)
-        try updater.decompressBrotli(from: emptyIn, to: emptyOut, fileName: "empty.br")
-        XCTAssertEqual(try Data(contentsOf: emptyOut).count, 0)
-
-        let wrappedIn = dir.appendingPathComponent("hello.br")
-        let wrappedOut = dir.appendingPathComponent("hello.txt")
-        try Data([0x0b, 0x02, 0x80, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x03]).write(to: wrappedIn)
-        try updater.decompressBrotli(from: wrappedIn, to: wrappedOut, fileName: "hello.br")
-        XCTAssertEqual(try String(contentsOf: wrappedOut, encoding: .utf8), "hello")
-
-        let realIn = dir.appendingPathComponent("payload.br")
-        let realOut = dir.appendingPathComponent("payload.txt")
-        try dataFromHex("1ba702f88d94abed6831a46e4b75213df69d8b08871d5db158a9b062f007672bc101c92bf781d73386bfc50a00").write(to: realIn)
-        let expected = String(repeating: "Capgo stream brotli test payload. ", count: 20)
-        let hashed = try updater.decompressBrotli(from: realIn, to: realOut, fileName: "payload.br")
-        XCTAssertEqual(try String(contentsOf: realOut, encoding: .utf8), expected)
-        XCTAssertEqual(hashed, CryptoCipher.calcChecksum(filePath: realOut))
-    }
-
-    func testShouldAppendHttpBodyOnlyForPartialContent() {
-        XCTAssertFalse(CapgoUpdater.shouldAppendHttpBody(statusCode: 200, existingBytes: 100))
-        XCTAssertTrue(CapgoUpdater.shouldAppendHttpBody(statusCode: 206, existingBytes: 100))
-        XCTAssertFalse(CapgoUpdater.shouldAppendHttpBody(statusCode: 206, existingBytes: 0))
-    }
-
-    func testManifestPartialURLIsStableForSha256AndPath() {
-        let cache = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-partial-\(UUID().uuidString)")
-        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        let nested = CapgoUpdater.manifestPartialURL(cacheFolder: cache, downloadId: "bundle-a", hash: hash, fileName: "nested/app.js")
-        let root = CapgoUpdater.manifestPartialURL(cacheFolder: cache, downloadId: "bundle-a", hash: hash, fileName: "app.js")
-        let vendor = CapgoUpdater.manifestPartialURL(cacheFolder: cache, downloadId: "bundle-a", hash: hash, fileName: "vendor/app.js")
-        XCTAssertNotEqual(nested.lastPathComponent, root.lastPathComponent)
-        XCTAssertNotEqual(nested.lastPathComponent, vendor.lastPathComponent)
-        XCTAssertEqual(nested.lastPathComponent, CapgoUpdater.manifestPartialURL(cacheFolder: cache, downloadId: "bundle-a", hash: hash, fileName: "nested/app.js").lastPathComponent)
-        // Concurrent downloads of the same file never share a partial.
-        XCTAssertNotEqual(nested.lastPathComponent, CapgoUpdater.manifestPartialURL(cacheFolder: cache, downloadId: "bundle-b", hash: hash, fileName: "nested/app.js").lastPathComponent)
-        XCTAssertTrue(nested.lastPathComponent.hasPrefix("partial_"))
-        XCTAssertTrue(nested.lastPathComponent.contains("_\(hash)_"))
-        let escaping = CapgoUpdater.manifestPartialURL(cacheFolder: cache, downloadId: "../../escape", hash: hash, fileName: "app.js")
-        XCTAssertTrue(escaping.standardizedFileURL.path.hasPrefix(cache.standardizedFileURL.path + "/"))
-        XCTAssertLessThan(nested.lastPathComponent.count, 255)
-        XCTAssertTrue(nested.lastPathComponent.hasSuffix(".tmp"))
-        let unsafe = CapgoUpdater.manifestPartialURL(cacheFolder: cache, downloadId: "bundle-a", hash: "../evil", fileName: "app.js")
-        XCTAssertTrue(unsafe.lastPathComponent.hasPrefix("partial_"))
-        XCTAssertTrue(unsafe.standardizedFileURL.path.hasPrefix(cache.standardizedFileURL.path + "/"))
-        XCTAssertFalse(unsafe.lastPathComponent.contains(".."))
-    }
-
-    func testMissingCacheMoveRetriesAfterSiblingRestoresDirectory() throws {
-        let manager = FileManager.default
-        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try manager.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: root) }
-        let cache = root.appendingPathComponent("cache")
-        let source = root.appendingPathComponent("download")
-        let destination = cache.appendingPathComponent("partial.tmp")
-        let payload = Data("complete".utf8)
-        try payload.write(to: source)
-        var attempts = 0
-        try CapgoUpdater.moveDownload(to: destination, cacheFolder: cache) {
-            attempts += 1
-            do {
-                try manager.moveItem(at: source, to: destination)
-            } catch {
-                // A sibling repairs the missing parent before this worker handles its error.
-                try manager.createDirectory(at: cache, withIntermediateDirectories: true)
-                throw error
-            }
-        }
-        XCTAssertEqual(attempts, 2)
-        XCTAssertEqual(try Data(contentsOf: destination), payload)
-    }
-
-    func testCacheMoveRetriesOnlyMissingCachePathsAndOnlyOnce() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let cache = root.appendingPathComponent("cache")
-        let destination = cache.appendingPathComponent("partial.tmp")
-        let cases: [(URL, CocoaError.Code, Int)] = [
-            (root.appendingPathComponent("other.tmp"), .fileNoSuchFile, 1),
-            (destination, .fileWriteNoPermission, 1),
-            (destination, .fileNoSuchFile, 2)
-        ]
-        for (path, code, expectedAttempts) in cases {
-            var attempts = 0
-            XCTAssertThrowsError(try CapgoUpdater.moveDownload(to: path, cacheFolder: cache) {
-                attempts += 1
-                throw CocoaError(code)
-            }) { error in
-                XCTAssertEqual((error as? CocoaError)?.code, code)
-            }
-            XCTAssertEqual(attempts, expectedAttempts)
-        }
-    }
-
-    func testStoreDownloadedFileReplacesOn200AndAppendsOn206() throws {
-        let updater = TestableCapgoUpdater()
-        updater.setLogger(Logger(withTag: "StreamDecodeTests", options: Logger.Options(level: .silent)))
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-range-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        var full = Data(count: 4096)
-        for i in 0..<full.count {
-            full[i] = UInt8(i % 256)
-        }
-        let first = full.prefix(1500)
-        let second = full.suffix(from: 1500)
-        let dest = dir.appendingPathComponent("partial.bin")
-        try Data(first).write(to: dest)
-
-        let chunk206 = dir.appendingPathComponent("chunk206.bin")
-        try Data(second).write(to: chunk206)
-        let url = URL(string: "https://example.invalid/file.bin")!
-        let partialResponse = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: nil)
-        try updater.storeDownloadedFile(chunk206, at: dest, existingBytes: Int64(first.count), response: partialResponse)
-        XCTAssertEqual(try Data(contentsOf: dest), full)
-
-        let replaceChunk = dir.appendingPathComponent("chunk200.bin")
-        let other = Data("replaced-full-body".utf8)
-        try other.write(to: replaceChunk)
-        let okResponse = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)
-        try updater.storeDownloadedFile(replaceChunk, at: dest, existingBytes: Int64(full.count), response: okResponse)
-        XCTAssertEqual(try Data(contentsOf: dest), other)
-    }
-
-    private func dataFromHex(_ hex: String) -> Data {
-        var data = Data()
-        var index = hex.startIndex
-        while index < hex.endIndex {
-            let next = hex.index(index, offsetBy: 2)
-            data.append(UInt8(hex[index..<next], radix: 16)!)
-            index = next
-        }
-        return data
-    }
-}
-
-final class ImmutableCacheLinkTests: XCTestCase {
-    func testLinkedCacheSurvivesDeletingBundleAndAtomicReplacement() throws {
-        let manager = FileManager.default
-        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try manager.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? manager.removeItem(at: root) }
-        let source = root.appendingPathComponent("bundle.js")
-        let cache = root.appendingPathComponent("cache/app.js")
-        let restored = root.appendingPathComponent("restored.js")
-        let original = Data("verified content".utf8)
-        try original.write(to: source)
-        let updater = CapgoUpdater()
-        updater.setLogger(Logger(withTag: "cache-link-test", options: Logger.Options(level: .silent)))
-        let alias = root.appendingPathComponent("alias.js")
-        try manager.createSymbolicLink(at: alias, withDestinationURL: source)
-        try updater.linkOrCopyImmutableFile(from: alias, to: cache)
-        try manager.removeItem(at: source)
-        XCTAssertEqual(try Data(contentsOf: cache), original)
-        try updater.linkOrCopyImmutableFile(from: cache, to: restored)
-        try Data("replacement".utf8).write(to: restored, options: .atomic)
-        XCTAssertEqual(try Data(contentsOf: cache), original)
-        XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix("capgo-link-") }.count, 0)
+        XCTAssertEqual(try implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").count, 1)
     }
 }

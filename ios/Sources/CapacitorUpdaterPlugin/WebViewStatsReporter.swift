@@ -2,39 +2,18 @@ import Capacitor
 import Foundation
 
 final class WebViewStatsReporter {
-    private let implementation: CapgoUpdater
-
-    init(implementation: CapgoUpdater) {
-        self.implementation = implementation
-    }
-
-    func reportError(_ call: CAPPluginCall) {
-        let errorType = call.getString("type") ?? "javascript_error"
-        let current = implementation.getCurrentBundle()
-        implementation.sendStats(
-            action: Self.statsAction(for: errorType),
-            versionName: current.getVersionName(),
-            oldVersionName: "",
-            metadata: Self.buildMetadata([
-                "type": errorType,
-                "message": call.getString("message"),
-                "source": call.getString("source"),
-                "line": call.getString("line") ?? call.getString("lineno"),
-                "column": call.getString("column") ?? call.getString("colno"),
-                "stack": call.getString("stack"),
-                "tag_name": call.getString("tag_name"),
-                "href": call.getString("href"),
-                "user_agent": call.getString("user_agent"),
-                "session_id": call.getString("session_id"),
-                "duration_ms": call.getString("duration_ms"),
-                "page_started_at": call.getString("page_started_at"),
-                "previous_session_id": call.getString("previous_session_id"),
-                "previous_href": call.getString("previous_href"),
-                "previous_started_at": call.getString("previous_started_at"),
-                "previous_updated_at": call.getString("previous_updated_at")
-            ])
+    func reportWebViewContentProcessTerminated(using plugin: CapacitorUpdaterPlugin) {
+        plugin.engineOp(
+            "reportWebViewStats",
+            [
+                "action": Self.statsAction(for: "web_content_process_terminated"),
+                "metadata": Self.buildMetadata([
+                    "type": "web_content_process_terminated",
+                    "message": "WKWebView content process terminated",
+                    "source": "ios_wknavigation_delegate"
+                ])
+            ]
         )
-        call.resolve()
     }
 
     static func statsAction(for type: String) -> String {

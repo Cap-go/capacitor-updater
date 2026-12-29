@@ -22,10 +22,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const IOS_SOURCES = path.join(ROOT, 'ios', 'Sources');
 
 const DEFAULT_EXCLUDED_FILES = [
-  'AES.swift',
-  'CapgoRawRsa.swift',
   'PreviewSession.swift',
-  'RSA.swift',
   'ShakeMenu.swift',
   'WKWebView+CapgoObjcBridge.swift',
 ];
@@ -672,17 +669,17 @@ function runSelfTest() {
   assert.deepEqual(scanSwiftSource(bridgeAllowed, OBJC_BRIDGE_FILE), []);
 
   const bogusPkg = `
-    // "AES.swift" "CapgoRawRsa.swift" "PreviewSession.swift" "RSA.swift" "ShakeMenu.swift" "WKWebView+CapgoObjcBridge.swift"
+    // "PreviewSession.swift" "ShakeMenu.swift" "WKWebView+CapgoObjcBridge.swift"
     .target(name: "CapacitorUpdaterPlugin", exclude: ["Info.plist"])
     .testTarget(name: "CapacitorUpdaterPluginTests")
   `;
   const bogusPod = `
-    # 'ios/Sources/CapacitorUpdaterPlugin/AES.swift'
-    s.exclude_files = ['ios/Sources/CapacitorUpdaterPlugin/RSA.swift']
+    # 'ios/Sources/CapacitorUpdaterPlugin/PreviewSession.swift'
+    s.exclude_files = ['ios/Sources/CapacitorUpdaterPlugin/ShakeMenu.swift']
   `;
   const bogusErrors = verifyDefaultExclusionsContent(bogusPkg, bogusPod);
-  assert.ok(bogusErrors.some((err) => err.includes('Package.swift must exclude AES.swift')));
-  assert.ok(bogusErrors.some((err) => err.includes('CapgoCapacitorUpdater.podspec must exclude AES.swift')));
+  assert.ok(bogusErrors.some((err) => err.includes('Package.swift must exclude PreviewSession.swift')));
+  assert.ok(bogusErrors.some((err) => err.includes('CapgoCapacitorUpdater.podspec must exclude PreviewSession.swift')));
 
   console.log('[appstore-2.5.2] Self-test passed.');
 }

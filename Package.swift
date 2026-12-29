@@ -18,9 +18,17 @@ let package = Package(
         .package(url: "https://github.com/ionic-team/capacitor.git", from: "9.0.0")
     ],
     targets: [
+        // Shared Rust updater core (core/), consumed from npm via local-path SwiftPM
+        // (CapApp-SPM + `capacitor:sync:before`). `ios/Frameworks/CapgoUpdaterCore.xcframework`
+        // is prebuilt into the npm package by `.github/workflows/build.yml` / `pr_beta_publish.yml`
+        // and verified by `scripts/check-core-artifacts.mjs` (matching the podspec's `vendored_frameworks`).
+        .binaryTarget(
+            name: "CapgoUpdaterCore",
+            path: "ios/Frameworks/CapgoUpdaterCore.xcframework"),
         .target(
             name: "CapacitorUpdaterPlugin",
             dependencies: [
+                "CapgoUpdaterCore",
                 .product(name: "Capacitor", package: "capacitor")
             ],
             path: "ios/Sources/CapacitorUpdaterPlugin",
@@ -28,9 +36,6 @@ let package = Package(
             // capgo-updater-features: shakeMenu=false, preview=false, allowModifyUrl=false, allowModifyAppId=false, autoSplashscreen=false, encryption=false
             exclude: [
                 "Info.plist",
-                "AES.swift",
-                "CapgoRawRsa.swift",
-                "RSA.swift",
                 "PreviewSession.swift",
                 "ShakeMenu.swift",
                 "WKWebView+CapgoObjcBridge.swift",
@@ -38,8 +43,11 @@ let package = Package(
             resources: [
                 .copy("PrivacyInfo.xcprivacy"),
             ],
-            swiftSettings: []
+            swiftSettings: [],
             // capgo-updater-features:end
+            linkerSettings: [
+                .linkedLibrary("z")
+            ]
         ),
         .testTarget(
             name: "CapacitorUpdaterPluginTests",

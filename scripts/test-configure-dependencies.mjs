@@ -133,13 +133,11 @@ function testReadFeatureFlags() {
 function testCheckedInDefaults() {
   const pkg = fs.readFileSync(path.join(repoRoot, 'Package.swift'), 'utf8');
   assert.match(pkg, /"Info\.plist"/);
-  assert.match(pkg, /"AES\.swift"/);
-  assert.match(pkg, /"CapgoRawRsa\.swift"/);
   assert.match(pkg, /"PreviewSession\.swift"/);
-  assert.match(pkg, /"RSA\.swift"/);
   assert.match(pkg, /"ShakeMenu\.swift"/);
   assert.match(pkg, /"WKWebView\+CapgoObjcBridge\.swift"/);
   assert.match(pkg, /\.copy\("PrivacyInfo\.xcprivacy"\)/);
+  assert.match(pkg, /\.linkedLibrary\("z"\)/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_SHAKE_MENU/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_PREVIEW/);
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_ALLOW_MODIFY_URL/);
@@ -148,10 +146,7 @@ function testCheckedInDefaults() {
   assert.doesNotMatch(pkg, /CAPGO_UPDATER_ENCRYPTION/);
 
   const podspec = fs.readFileSync(path.join(repoRoot, 'CapgoCapacitorUpdater.podspec'), 'utf8');
-  assert.match(podspec, /AES\.swift/);
-  assert.match(podspec, /CapgoRawRsa\.swift/);
   assert.match(podspec, /PreviewSession\.swift/);
-  assert.match(podspec, /RSA\.swift/);
   assert.match(podspec, /ShakeMenu\.swift/);
   assert.match(podspec, /WKWebView\+CapgoObjcBridge\.swift/);
   assert.doesNotMatch(podspec, /CAPGO_UPDATER_SHAKE_MENU/);
@@ -204,9 +199,9 @@ function testConfigureRoundTrip() {
     const pkgShakeOnly = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
     assert.match(pkgShakeOnly, /"PreviewSession\.swift"/);
     assert.doesNotMatch(pkgShakeOnly, /"ShakeMenu\.swift"/);
-    assert.match(pkgShakeOnly, /"AES\.swift"/);
     assert.match(pkgShakeOnly, /"WKWebView\+CapgoObjcBridge\.swift"/);
     assert.match(pkgShakeOnly, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
+    assert.match(pkgShakeOnly, /\.linkedLibrary\("z"\)/);
     assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_PREVIEW/);
     assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_AUTO_SPLASHSCREEN/);
     assert.doesNotMatch(pkgShakeOnly, /CAPGO_UPDATER_ENCRYPTION/);
@@ -229,10 +224,7 @@ function testConfigureRoundTrip() {
     const pkgAll = fs.readFileSync(path.join(tmpDir, 'Package.swift'), 'utf8');
     assert.match(pkgAll, /exclude: \[\s*"Info\.plist",\s*\],/);
     assert.match(pkgAll, /\.copy\("PrivacyInfo\.xcprivacy"\)/);
-    assert.doesNotMatch(pkgAll, /"AES\.swift"/);
-    assert.doesNotMatch(pkgAll, /"CapgoRawRsa\.swift"/);
     assert.doesNotMatch(pkgAll, /"PreviewSession\.swift"/);
-    assert.doesNotMatch(pkgAll, /"RSA\.swift"/);
     assert.doesNotMatch(pkgAll, /"ShakeMenu\.swift"/);
     assert.doesNotMatch(pkgAll, /"WKWebView\+CapgoObjcBridge\.swift"/);
     assert.match(pkgAll, /\.define\("CAPGO_UPDATER_SHAKE_MENU"\)/);
@@ -241,6 +233,7 @@ function testConfigureRoundTrip() {
     assert.match(pkgAll, /\.define\("CAPGO_UPDATER_ALLOW_MODIFY_APP_ID"\)/);
     assert.match(pkgAll, /\.define\("CAPGO_UPDATER_AUTO_SPLASHSCREEN"\)/);
     assert.match(pkgAll, /\.define\("CAPGO_UPDATER_ENCRYPTION"\)/);
+    assert.match(pkgAll, /\],\n\s*\/\/ capgo-updater-features:end\n\s*linkerSettings:/);
 
     const podspecAll = fs.readFileSync(path.join(tmpDir, 'CapgoCapacitorUpdater.podspec'), 'utf8');
     assert.match(podspecAll, /s\.exclude_files = \[\]/);

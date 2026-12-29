@@ -8,7 +8,7 @@
 import UIKit
 import Capacitor
 
-private var lastShakeMenuShownAt: TimeInterval = -Double.infinity
+private var lastShakeMenuShownAt: TimeInterval = 0
 private let shakeMenuCooldownSeconds: TimeInterval = 1.2
 private let threeFingerPinchScaleDelta: CGFloat = 0.12
 
@@ -93,6 +93,19 @@ final class ThreeFingerPinchGestureRecognizer: UIGestureRecognizer {
 }
 
 extension CapacitorUpdaterPlugin: UIGestureRecognizerDelegate {
+    func hasActivePreviewSession() -> Bool {
+        (engineOp("previewSessionActive") as? [String: Any])?["active"] as? Bool ?? false
+    }
+
+    func previewMenuPreviews() -> [[String: Any]] {
+        engineOp("previewMenuPreviews") as? [[String: Any]] ?? []
+    }
+
+    /// Preview menu actions reload the WebView: run them off the main thread.
+    func runPreviewMenuAction(_ operation: String, _ input: [String: Any?] = [:]) -> Bool {
+        (engineOp(operation, input) as? [String: Any])?["ok"] as? Bool ?? false
+    }
+
     func syncShakeMenuGestureRecognizer() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -173,41 +186,24 @@ extension UIWindow {
         UIApplication.topViewController(rootViewController)
     }
 
-    private var appDisplayName: String {
-        let displayName = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let displayName, !displayName.isEmpty {
-            return displayName
-        }
-        let bundleName = (Bundle.main.infoDictionary?["CFBundleName"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if let bundleName, !bundleName.isEmpty {
-            return bundleName
-        }
-        return "App"
-    }
-
     override open func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
-        var didShowMenu = false
-        if motion == .motionShake,
-           let bridgeViewController = rootViewController as? CAPBridgeViewController,
-           let bridge = bridgeViewController.bridge,
-           let plugin = bridge.plugin(withName: "CapacitorUpdater") as? CapacitorUpdaterPlugin,
-           plugin.shakeMenuGesture == CapacitorUpdaterPlugin.shakeMenuGestureShake {
-            didShowMenu = showCapacitorUpdaterMenu(plugin: plugin, bridge: bridge, gestureName: "Shake")
-        }
-        if !didShowMenu {
-            super.motionEnded(motion, with: event)
+        if motion == .motionShake {
+            guard let bridgeViewController = rootViewController as? CAPBridgeViewController,
+                  let bridge = bridgeViewController.bridge,
+                  let plugin = bridge.plugin(withName: "CapacitorUpdater") as? CapacitorUpdaterPlugin else {
+                return
+            }
+            guard plugin.shakeMenuGesture == CapacitorUpdaterPlugin.shakeMenuGestureShake else {
+                return
+            }
+
+            _ = showCapacitorUpdaterMenu(plugin: plugin, bridge: bridge, gestureName: "Shake")
         }
     }
 
     @discardableResult
     fileprivate func showCapacitorUpdaterMenu(plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol, gestureName: String) -> Bool {
-        #if CAPGO_UPDATER_PREVIEW
         let canShowPreviewMenu = plugin.shakeMenuEnabled && plugin.hasActivePreviewSession()
-        #else
-        let canShowPreviewMenu = false
-        #endif
         let canShowChannelSelector = plugin.shakeChannelSelectorEnabled
 
         if !canShowPreviewMenu && !canShowChannelSelector {
@@ -217,19 +213,15 @@ extension UIWindow {
             return false
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = Date().timeIntervalSince1970
         guard now - lastShakeMenuShownAt >= shakeMenuCooldownSeconds else {
             plugin.logger.info("\(gestureName) menu ignored because cooldown is active")
             return false
         }
 
-        #if CAPGO_UPDATER_PREVIEW
         let didShow = canShowPreviewMenu
             ? showDefaultMenu(plugin: plugin, bridge: bridge)
             : showChannelSelector(plugin: plugin, bridge: bridge)
-        #else
-        let didShow = showChannelSelector(plugin: plugin, bridge: bridge)
-        #endif
 
         if didShow {
             lastShakeMenuShownAt = now
@@ -237,7 +229,6 @@ extension UIWindow {
         return didShow
     }
 
-    #if CAPGO_UPDATER_PREVIEW
     @discardableResult
     private func showDefaultMenu(plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) -> Bool {
         // Prevent multiple alerts from showing
@@ -254,7 +245,7 @@ extension UIWindow {
             return false
         }
 
-        let appName = self.appDisplayName
+        let appName = Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String ?? "App"
         let title = "Preview \(appName) Menu"
         let message = "Reload, switch, or leave the current preview."
         let okButtonTitle = "Leave test app"
@@ -263,23 +254,23 @@ extension UIWindow {
 
         let alertShake = UIAlertController(title: title, message: message, preferredStyle: .alert)
 
-        alertShake.addAction(UIAlertAction(title: reloadButtonTitle, style: .default) { [weak self] _ in
+        alertShake.addAction(UIAlertAction(title: reloadButtonTitle, style: .default) { _ in
             DispatchQueue.global(qos: .userInitiated).async {
-                if !plugin.reloadPreviewSessionFromShakeMenu() {
+                if !plugin.runPreviewMenuAction("previewMenuReload") {
                     DispatchQueue.main.async {
-                        self?.showError(message: "Could not reload the test app.", plugin: plugin)
+                        self.showError(message: "Could not reload the test app.", plugin: plugin)
                     }
                 }
             }
         })
 
         if !plugin.previewMenuPreviews().isEmpty {
-            alertShake.addAction(UIAlertAction(title: "Switch preview", style: .default) { [weak self, weak alertShake] _ in
-                let showSelector: () -> Void = {
-                    self?.showPreviewSelector(plugin: plugin)
+            alertShake.addAction(UIAlertAction(title: "Switch preview", style: .default) { _ in
+                let showSelector = {
+                    self.showPreviewSelector(plugin: plugin)
                 }
 
-                if let presenter = alertShake?.presentingViewController {
+                if let presenter = alertShake.presentingViewController {
                     presenter.dismiss(animated: true, completion: showSelector)
                 } else {
                     DispatchQueue.main.async(execute: showSelector)
@@ -288,12 +279,12 @@ extension UIWindow {
         }
 
         if plugin.shakeChannelSelectorEnabled {
-            alertShake.addAction(UIAlertAction(title: "Switch channel", style: .default) { [weak self, weak alertShake] _ in
-                let showSelector: () -> Void = {
-                    _ = self?.showChannelSelector(plugin: plugin, bridge: bridge)
+            alertShake.addAction(UIAlertAction(title: "Switch channel", style: .default) { _ in
+                let showSelector = {
+                    _ = self.showChannelSelector(plugin: plugin, bridge: bridge)
                 }
 
-                if let presenter = alertShake?.presentingViewController {
+                if let presenter = alertShake.presentingViewController {
                     presenter.dismiss(animated: true, completion: showSelector)
                 } else {
                     DispatchQueue.main.async(execute: showSelector)
@@ -301,11 +292,11 @@ extension UIWindow {
             })
         }
 
-        alertShake.addAction(UIAlertAction(title: okButtonTitle, style: .default) { [weak self] _ in
+        alertShake.addAction(UIAlertAction(title: okButtonTitle, style: .default) { _ in
             DispatchQueue.global(qos: .userInitiated).async {
-                if !plugin.leavePreviewSessionFromShakeMenu() {
+                if !plugin.runPreviewMenuAction("previewMenuLeave") {
                     DispatchQueue.main.async {
-                        self?.showError(message: "Could not leave the test app.", plugin: plugin)
+                        self.showError(message: "Could not leave the test app.", plugin: plugin)
                     }
                 }
             }
@@ -318,80 +309,7 @@ extension UIWindow {
         }
         return true
     }
-    #endif
 
-    private func showConfiguredDefaultMenu(plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
-        let appName = self.appDisplayName
-        let title = "Preview \(appName) Menu"
-        let message = "What would you like to do?"
-        let okButtonTitle = "Go Home"
-        let reloadButtonTitle = "Reload app"
-        let cancelButtonTitle = "Close menu"
-
-        let updater = plugin.implementation
-
-        func resetBuiltin() {
-            updater.reset()
-            bridge.setServerBasePath("")
-            DispatchQueue.main.async {
-                if let viewController = (self.rootViewController as? CAPBridgeViewController) {
-                    viewController.loadView()
-                    viewController.viewDidLoad()
-                }
-                _ = updater.delete(id: updater.getCurrentBundleId())
-                plugin.logger.info("Reset to builtin version")
-            }
-        }
-
-        let bundleId = updater.getCurrentBundleId()
-        if let viewController = (self.rootViewController as? CAPBridgeViewController) {
-            plugin.logger.info("getServerBasePath: \(viewController.getServerBasePath())")
-        }
-        plugin.logger.info("bundleId: \(bundleId)")
-
-        let alertShake = UIAlertController(title: title, message: message, preferredStyle: .alert)
-
-        alertShake.addAction(UIAlertAction(title: okButtonTitle, style: .default) { _ in
-            guard let next = updater.getNextBundle() else {
-                resetBuiltin()
-                return
-            }
-            if !next.isBuiltin() {
-                plugin.logger.info("Resetting to: \(next.toString())")
-                // A pending bundle below the native version floor is rejected: never load it, fall back to builtin.
-                guard updater.set(bundle: next) else {
-                    plugin.logger.warn("Cannot activate \(next.toString()), resetting to builtin")
-                    resetBuiltin()
-                    return
-                }
-                guard let destHot = try? updater.getBundleDirectory(id: next.getId()) else {
-                    resetBuiltin()
-                    return
-                }
-                plugin.logger.info("Reloading \(next.toString())")
-                bridge.setServerBasePath(destHot.path)
-            } else {
-                resetBuiltin()
-            }
-            plugin.logger.info("Reload app done")
-        })
-
-        alertShake.addAction(UIAlertAction(title: cancelButtonTitle, style: .default))
-
-        alertShake.addAction(UIAlertAction(title: reloadButtonTitle, style: .default) { _ in
-            DispatchQueue.main.async {
-                bridge.webView?.reload()
-            }
-        })
-
-        DispatchQueue.main.async {
-            if let topVC = self.menuHostViewController {
-                topVC.present(alertShake, animated: true)
-            }
-        }
-    }
-
-    #if CAPGO_UPDATER_PREVIEW
     private func previewLabel(_ preview: [String: Any]) -> String {
         let bundle = preview["bundle"] as? [String: Any]
         let name = preview["name"] as? String
@@ -459,17 +377,16 @@ extension UIWindow {
 
         alert.addAction(UIAlertAction(title: "Search", style: .default) { [weak self, weak alert] _ in
             guard let self else { return }
-            guard let rawSearchText = alert?.textFields?.first?.text?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawSearchText.isEmpty else {
+            guard let searchText = alert?.textFields?.first?.text?.lowercased(), !searchText.isEmpty else {
                 self.showPreviewSelector(plugin: plugin)
                 return
             }
 
-            let searchText = rawSearchText.lowercased()
             let filtered = previews.filter { self.previewLabel($0).lowercased().contains(searchText) }
             if filtered.isEmpty {
-                self.showError(message: "No previews found matching '\(rawSearchText)'", plugin: plugin)
+                self.showError(message: "No previews found matching '\(searchText)'", plugin: plugin)
+            } else if filtered.count == 1, let id = filtered[0]["id"] as? String {
+                self.selectPreview(id: id, plugin: plugin)
             } else {
                 self.presentPreviewPicker(previews: filtered, plugin: plugin)
             }
@@ -509,14 +426,13 @@ extension UIWindow {
 
     private func selectPreview(id: String, plugin: CapacitorUpdaterPlugin) {
         DispatchQueue.global(qos: .userInitiated).async {
-            if !plugin.setPreviewFromShakeMenu(id: id) {
+            if !plugin.runPreviewMenuAction("previewMenuSet", ["id": id]) {
                 DispatchQueue.main.async {
                     self.showError(message: "Could not switch preview.", plugin: plugin)
                 }
             }
         }
     }
-    #endif
 
     @discardableResult
     private func showChannelSelector(plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) -> Bool {
@@ -528,8 +444,6 @@ extension UIWindow {
             plugin.logger.info("UIAlertController is already presented")
             return false
         }
-
-        let updater = plugin.implementation
 
         // Show loading indicator
         let loadingAlert = UIAlertController(title: "Loading Channels...", message: nil, preferredStyle: .alert)
@@ -553,17 +467,24 @@ extension UIWindow {
             topVC.present(loadingAlert, animated: true) {
                 // Fetch channels in background
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let result = updater.listChannels()
+                    var channels: [[String: Any]] = []
+                    var failure: String?
+                    switch plugin.runEngineMethod("listChannels", [:]) {
+                    case .resolved(let value):
+                        channels = (value as? [String: Any])?["channels"] as? [[String: Any]] ?? []
+                    case .rejected(let message, _, _):
+                        failure = message
+                    }
 
                     DispatchQueue.main.async {
                         loadingAlert.dismiss(animated: true) {
                             guard !didCancel else { return }
-                            if !result.error.isEmpty {
-                                self.showError(message: "Failed to load channels: \(result.error)", plugin: plugin)
-                            } else if result.channels.isEmpty {
+                            if let failure {
+                                self.showError(message: "Failed to load channels: \(failure)", plugin: plugin)
+                            } else if channels.isEmpty {
                                 self.showError(message: "No channels available for self-assignment", plugin: plugin)
                             } else {
-                                self.presentChannelPicker(channels: result.channels, plugin: plugin, bridge: bridge)
+                                self.presentChannelPicker(channels: channels, plugin: plugin, bridge: bridge)
                             }
                         }
                     }
@@ -618,27 +539,31 @@ extension UIWindow {
             textField.placeholder = "Channel name..."
         }
 
+        let channelNames = channels.compactMap { $0["name"] as? String }
+
         alert.addAction(UIAlertAction(title: "Search", style: .default) { [weak self, weak alert] _ in
-            guard let rawSearchText = alert?.textFields?.first?.text?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !rawSearchText.isEmpty else {
+            guard let searchText = alert?.textFields?.first?.text?.lowercased(), !searchText.isEmpty else {
                 // If empty, show first 5
                 self?.presentChannelPicker(channels: channels, plugin: plugin, bridge: bridge)
                 return
             }
 
-            let searchText = rawSearchText.lowercased()
-            let filteredChannels = channels.filter { channel in
-                if let name = channel["name"] as? String {
-                    return name.lowercased().contains(searchText)
-                }
-                return false
-            }
+            // Filter channels
+            let filtered = channelNames.filter { $0.lowercased().contains(searchText) }
 
-            if filteredChannels.isEmpty {
-                self?.showError(message: "No channels found matching '\(rawSearchText)'", plugin: plugin)
+            if filtered.isEmpty {
+                self?.showError(message: "No channels found matching '\(searchText)'", plugin: plugin)
+            } else if filtered.count == 1 {
+                // Directly select if only one match
+                self?.selectChannel(name: filtered[0], plugin: plugin, bridge: bridge)
             } else {
-                // Always show picker so the user confirms before mutating channel
+                // Show filtered results
+                let filteredChannels = channels.filter { channel in
+                    if let name = channel["name"] as? String {
+                        return name.lowercased().contains(searchText)
+                    }
+                    return false
+                }
                 self?.presentChannelPicker(channels: filteredChannels, plugin: plugin, bridge: bridge)
             }
         })
@@ -652,17 +577,7 @@ extension UIWindow {
         }
     }
 
-    static func commitShakeMenuChannelSelection(
-        name: String,
-        plugin: CapacitorUpdaterPlugin,
-        stateFile: URL? = nil
-    ) -> (result: SetChannel, persisted: Bool) {
-        plugin.setChannelWithLockedPersistence(channel: name, stateFile: stateFile)
-    }
-
     private func selectChannel(name: String, plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
-        let updater = plugin.implementation
-
         // Show progress indicator
         let progressAlert = UIAlertController(title: "Switching to \(name)", message: "Setting channel...", preferredStyle: .alert)
         let indicator = UIActivityIndicatorView(style: .medium)
@@ -675,171 +590,47 @@ extension UIWindow {
             indicator.bottomAnchor.constraint(equalTo: progressAlert.view.bottomAnchor, constant: -20)
         ])
 
+        func finish(_ present: @escaping () -> Void) {
+            DispatchQueue.main.async {
+                progressAlert.dismiss(animated: true, completion: present)
+            }
+        }
+
         DispatchQueue.main.async {
-            if let topVC = self.menuHostViewController {
-                topVC.present(progressAlert, animated: true) {
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        // Set the channel and persist atomically under defaultChannelStateLock.
-                        let (setResult, persisted) = Self.commitShakeMenuChannelSelection(name: name, plugin: plugin)
-
-                        if !setResult.error.isEmpty {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Failed to set channel: \(setResult.error)", plugin: plugin)
-                                }
-                            }
-                            return
-                        }
-                        guard persisted else {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(
-                                        message: "Failed to persist channel \(name); restored previous local channel.",
-                                        plugin: plugin
-                                    )
-                                }
-                            }
-                            return
-                        }
-
-                        // Update progress message
+            guard let topVC = self.menuHostViewController else {
+                return
+            }
+            topVC.present(progressAlert, animated: true) {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    // The engine runs setChannel, getLatest, download and next; progress
+                    // arrives through the shakeMenuProgress hook.
+                    plugin.shakeMenuProgress = { message in
                         DispatchQueue.main.async {
-                            progressAlert.message = "Checking for updates..."
+                            progressAlert.message = message
                         }
-
-                        // Check for updates with the new channel
-                        let pluginUpdateUrl = plugin.getUpdateUrl()
-                        let updateUrlStr = pluginUpdateUrl.isEmpty ? CapacitorUpdaterPlugin.updateUrlDefault : pluginUpdateUrl
-                        guard let updateUrl = URL(string: updateUrlStr) else {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(
-                                        message: "Channel set to \(name). Invalid update URL, could not check for updates.",
-                                        plugin: plugin
-                                    )
-                                }
-                            }
-                            return
-                        }
-
-                        let latest = updater.getLatest(url: updateUrl, channel: name)
-                        let latestKind = latest.kind
-
-                        let detail = [latest.message, latest.error, latestKind]
-                            .compactMap { value in
-                                guard let value, !value.isEmpty else { return nil }
-                                return value
-                            }
-                            .first ?? "server did not provide a message"
-
-                        // Handle update errors first (before "no new version" check)
-                        if latestKind == "failed" || (latest.error?.isEmpty == false && latestKind != "up_to_date" && latestKind != "blocked") {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Channel set to \(name). Update check failed: \(detail)", plugin: plugin)
-                                }
-                            }
-                            return
-                        }
-
-                        if latestKind == "blocked" {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Channel set to \(name). Update check blocked: \(detail)", plugin: plugin)
-                                }
-                            }
-                            return
-                        }
-
-                        // Check if there's an actual update available. A manifest-only
-                        // response legitimately has no URL (the files come from the
-                        // manifest, not a zip), so only report "already on latest" when
-                        // the URL is empty AND there is no manifest to download from.
-                        let hasManifest = !(latest.manifest?.isEmpty ?? true)
-                        if latestKind == "up_to_date" || (latest.url.isEmpty && !hasManifest) {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showSuccess(message: "Channel set to \(name). Already on latest version.", plugin: plugin)
-                                }
-                            }
-                            return
-                        }
-
-                        // Update message
-                        DispatchQueue.main.async {
-                            progressAlert.message = "Downloading update \(latest.version)..."
-                        }
-
-                        // Download the update
-                        do {
-                            let bundle: BundleInfo
-                            if let manifest = latest.manifest, !manifest.isEmpty {
-                                bundle = try updater.downloadManifest(
-                                    manifest: manifest,
-                                    version: latest.version,
-                                    sessionKey: latest.sessionKey ?? ""
-                                )
-                            } else {
-                                // Safe unwrap URL
-                                guard let downloadUrl = URL(string: latest.url) else {
-                                    DispatchQueue.main.async {
-                                        progressAlert.dismiss(animated: true) {
-                                            self.showError(message: "Failed to download update: invalid update URL.", plugin: plugin)
-                                        }
-                                    }
-                                    return
-                                }
-                                // Same gate as download() and auto-update: the checksum is required and
-                                // verified (decrypted when a public key is set) before extraction.
-                                bundle = try updater.downloadVerified(
-                                    url: downloadUrl,
-                                    version: latest.version,
-                                    sessionKey: latest.sessionKey ?? "",
-                                    expectedChecksum: latest.checksum
-                                )
-                            }
-
-                            // Set as next bundle
-                            guard plugin.queueDownloadedBundleFromShakeMenu(bundle) else {
-                                DispatchQueue.main.async {
-                                    progressAlert.dismiss(animated: true) {
-                                        self.showError(
-                                            message: "Update downloaded, but could not prepare version \(latest.version) for reload.",
-                                            plugin: plugin
-                                        )
+                    }
+                    let result = plugin.engineOp("shakeMenuSwitchChannel", ["channel": name]) as? [String: Any] ?? [:]
+                    plugin.shakeMenuProgress = nil
+                    let message = result["message"] as? String ?? "Failed to set channel"
+                    let bundleId = result["bundleId"] as? String ?? ""
+                    switch result["status"] as? String {
+                    case "updateReady":
+                        finish {
+                            self.showSuccessWithReload(
+                                message: message,
+                                plugin: plugin,
+                                bridge: bridge,
+                                onReload: {
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        _ = plugin.runEngineMethod("set", ["id": bundleId])
                                     }
                                 }
-                                return
-                            }
-
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showSuccessWithReload(
-                                        message: "Update downloaded! Reload to apply version \(latest.version)?",
-                                        plugin: plugin,
-                                        bridge: bridge,
-                                        onReload: {
-                                            DispatchQueue.global(qos: .userInitiated).async {
-                                                if !plugin.activateAndReloadBundleFromShakeMenu(bundle) {
-                                                    DispatchQueue.main.async {
-                                                        self.showError(
-                                                            message: "Could not apply version \(latest.version). Please try again.",
-                                                            plugin: plugin
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                        } catch {
-                            DispatchQueue.main.async {
-                                progressAlert.dismiss(animated: true) {
-                                    self.showError(message: "Failed to download update: \(error.localizedDescription)", plugin: plugin)
-                                }
-                            }
+                            )
                         }
+                    case "success":
+                        finish { self.showSuccess(message: message, plugin: plugin) }
+                    default:
+                        finish { self.showError(message: message, plugin: plugin) }
                     }
                 }
             }

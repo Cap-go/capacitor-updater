@@ -24,6 +24,13 @@ const ALWAYS_FORBIDDEN_SYMBOLS = [
   'WKUserScript',
   'addUserScript',
   'evaluateJavaScript',
+  // Rust core replaces the Swift crypto files: these Apple/legacy crypto symbols must stay absent from Swift objects.
+  'CCCrypt',
+  'CCCryptorCreate',
+  'CapgoRawRsa',
+  'RSAPublicKey',
+  'AES128Key',
+  'SecKeyCreateEncryptedData',
 ];
 
 // Swift emits NSObjectProtocol's performSelector* method names into __objc_methname
@@ -54,13 +61,6 @@ const OPTIONAL_FEATURE_SYMBOLS = [
   // autoSplashscreen WebKit bridge
   'capgo_callAsyncJavaScriptInPage',
   'callAsyncJavaScript',
-  // Runtime bundle decryption (publicKey)
-  'CCCrypt',
-  'CCCryptorCreate',
-  'CapgoRawRsa',
-  'RSAPublicKey',
-  'AES128Key',
-  'SecKeyCreateEncryptedData',
 ];
 
 const NM_BIN = '/usr/bin/nm';

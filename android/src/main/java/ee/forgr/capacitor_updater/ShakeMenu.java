@@ -9,32 +9,23 @@ package ee.forgr.capacitor_updater;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.Dialog;
-import android.content.DialogInterface;
 import android.hardware.SensorManager;
 import android.text.Editable;
 import android.text.TextWatcher;
-import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
-import android.widget.TextView;
-import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
-import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, ThreeFingerPinchDetector.Listener {
-
-    static final int MAX_VISIBLE_PICKER_ITEMS = 5;
+public class ShakeMenu implements ShakeDetector.Listener, ThreeFingerPinchDetector.Listener, ShakeMenuController {
 
     private interface PreviewMenuAction {
         boolean run();
@@ -44,7 +35,10 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
     private BridgeActivity activity;
     private ShakeDetector shakeDetector;
     private ThreeFingerPinchDetector pinchDetector;
+    /** A menu, picker or switch is in progress: gestures are ignored until it ends. */
     private volatile boolean isShowing = false;
+    /** Dialogs shown by this menu (UI thread only), dismissed by {@link #stop()}. */
+    private final List<Dialog> openDialogs = new ArrayList<>();
     private Logger logger;
     private String gesture;
 
@@ -66,94 +60,6 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
         }
     }
 
-    boolean isActivityValid() {
-        return activity != null && !activity.isFinishing() && !activity.isDestroyed();
-    }
-
-    boolean isShowingForTesting() {
-        return isShowing;
-    }
-
-    static String formatTruncationHint(int shownCount, int totalCount) {
-        if (totalCount > MAX_VISIBLE_PICKER_ITEMS) {
-            return "Showing " + shownCount + " of " + totalCount + " — type to filter";
-        }
-        return null;
-    }
-
-    private void updateTruncationHint(TextView hintView, int shownCount, int totalCount) {
-        String hint = formatTruncationHint(shownCount, totalCount);
-        if (hint != null) {
-            hintView.setText(hint);
-            hintView.setVisibility(View.VISIBLE);
-        } else {
-            hintView.setVisibility(View.GONE);
-        }
-    }
-
-    void safeDismiss(Dialog dialog) {
-        if (dialog == null) {
-            return;
-        }
-        try {
-            if (dialog.isShowing()) {
-                dialog.dismiss();
-            }
-        } catch (Exception e) {
-            if (logger != null) {
-                logger.debug("Error dismissing dialog: " + e.getMessage());
-            }
-        }
-    }
-
-    private void safeDismissInterface(DialogInterface dialog) {
-        if (dialog instanceof Dialog d) {
-            safeDismiss(d);
-            return;
-        }
-        if (dialog == null) {
-            return;
-        }
-        try {
-            dialog.dismiss();
-        } catch (Exception e) {
-            if (logger != null) {
-                logger.debug("Error dismissing dialog: " + e.getMessage());
-            }
-        }
-    }
-
-    private boolean safeShow(Dialog dialog) {
-        if (dialog == null || !isActivityValid()) {
-            isShowing = false;
-            return false;
-        }
-        try {
-            dialog.show();
-            return true;
-        } catch (Exception e) {
-            if (logger != null) {
-                logger.error("Error showing dialog: " + e.getMessage());
-            }
-            isShowing = false;
-            return false;
-        }
-    }
-
-    private void runOnUiThreadIfValid(Runnable action) {
-        if (!isActivityValid()) {
-            isShowing = false;
-            return;
-        }
-        activity.runOnUiThread(() -> {
-            if (!isActivityValid()) {
-                isShowing = false;
-                return;
-            }
-            action.run();
-        });
-    }
-
     public boolean usesGesture(String gesture) {
         return this.gesture != null && this.gesture.equals(gesture);
     }
@@ -165,6 +71,11 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
         if (pinchDetector != null) {
             pinchDetector.stop();
         }
+        // An open dialog would leak its window when the activity goes away.
+        for (final Dialog dialog : new ArrayList<>(openDialogs)) {
+            dismissQuietly(dialog);
+        }
+        openDialogs.clear();
     }
 
     @Override
@@ -180,15 +91,10 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
     private void onMenuGestureDetected(String gestureName) {
         logger.info(gestureName + " detected");
 
-        if (!isActivityValid()) {
-            logger.info("Shake menu ignored because activity is not valid");
-            return;
-        }
-
-        boolean canShowPreviewMenu = Boolean.TRUE.equals(plugin.shakeMenuEnabled) && plugin.hasActivePreviewSession();
-        boolean canShowChannelSelector = Boolean.TRUE.equals(plugin.shakeChannelSelectorEnabled);
+        boolean canShowPreviewMenu = plugin.shakeMenuEnabled && plugin.hasActivePreviewSession();
+        boolean canShowChannelSelector = plugin.shakeChannelSelectorEnabled;
         if (!canShowPreviewMenu && !canShowChannelSelector) {
-            if (Boolean.TRUE.equals(plugin.shakeMenuEnabled)) {
+            if (plugin.shakeMenuEnabled) {
                 logger.info("Shake preview menu ignored because no preview session is active");
             } else {
                 logger.info("Shake menu is disabled");
@@ -197,13 +103,12 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
         }
 
         // Prevent multiple dialogs
-        synchronized (this) {
-            if (isShowing) {
-                logger.info("Dialog already showing");
-                return;
-            }
-            isShowing = true;
+        if (isShowing) {
+            logger.info("Dialog already showing");
+            return;
         }
+
+        isShowing = true;
 
         if (canShowPreviewMenu) {
             showDefaultMenu();
@@ -213,7 +118,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
     }
 
     private void showDefaultMenu() {
-        runOnUiThreadIfValid(() -> {
+        runOnUi(() -> {
             try {
                 if (!plugin.hasActivePreviewSession()) {
                     logger.info("Shake preview menu ignored because no preview session is active");
@@ -221,7 +126,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
                     return;
                 }
 
-                showPreviewActionsMenu(Boolean.TRUE.equals(plugin.shakeChannelSelectorEnabled));
+                showPreviewActionsMenu(plugin.shakeChannelSelectorEnabled);
             } catch (Exception e) {
                 logger.error("Error showing shake menu: " + e.getMessage());
                 isShowing = false;
@@ -230,10 +135,6 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
     }
 
     private void showPreviewActionsMenu(boolean includeChannelSelector) {
-        if (!isActivityValid()) {
-            isShowing = false;
-            return;
-        }
         String appName = activity.getPackageManager().getApplicationLabel(activity.getApplicationInfo()).toString();
         String title = "Preview " + appName + " Menu";
         String message = "Reload, switch, or leave the current preview.";
@@ -262,7 +163,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             addPreviewMenuButton(layout, buttons, "Switch preview", () -> {
                 AlertDialog dialog = dialogRef[0];
                 openingNestedSelector[0] = true;
-                safeDismiss(dialog);
+                dialog.dismiss();
                 showPreviewSelector();
             });
         }
@@ -271,7 +172,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             addPreviewMenuButton(layout, buttons, "Switch channel", () -> {
                 AlertDialog dialog = dialogRef[0];
                 openingNestedSelector[0] = true;
-                safeDismiss(dialog);
+                dialog.dismiss();
                 showChannelSelector();
             });
         }
@@ -289,7 +190,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             AlertDialog dialog = dialogRef[0];
             if (dialog != null) {
                 logger.info("Shake menu cancelled");
-                safeDismiss(dialog);
+                dialog.dismiss();
                 isShowing = false;
             }
         });
@@ -306,7 +207,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
                 isShowing = false;
             }
         });
-        safeShow(dialog);
+        showQuietly(dialog);
     }
 
     private void addPreviewMenuButton(LinearLayout layout, List<Button> buttons, String title, Runnable action) {
@@ -326,24 +227,19 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
 
     private void runPreviewMenuAction(AlertDialog dialog, String failureMessage, String errorPrefix, PreviewMenuAction action) {
         new Thread(() -> {
-            String errorMessage = null;
             try {
                 if (!action.run()) {
-                    errorMessage = failureMessage;
+                    runOnUi(() -> showError(failureMessage));
                 }
             } catch (Exception e) {
                 logger.error(errorPrefix + e.getMessage());
-                errorMessage = errorPrefix + e.getMessage();
-            }
-            final String finalErrorMessage = errorMessage;
-            runOnUiThreadIfValid(() -> {
-                safeDismiss(dialog);
-                if (finalErrorMessage != null) {
-                    showError(finalErrorMessage);
-                } else {
+                runOnUi(() -> showError(errorPrefix + e.getMessage()));
+            } finally {
+                runOnUi(() -> {
+                    dismissQuietly(dialog);
                     isShowing = false;
-                }
-            });
+                });
+            }
         }).start();
     }
 
@@ -357,15 +253,13 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
     }
 
     private void showPreviewSelector() {
-        runOnUiThreadIfValid(() -> {
+        runOnUi(() -> {
             try {
-                JSArray previewsRaw = plugin.previewMenuPreviews();
+                JSONArray previewsRaw = plugin.previewMenuPreviews();
                 List<JSObject> previews = new ArrayList<>();
                 for (int i = 0; i < previewsRaw.length(); i++) {
-                    Object raw = previewsRaw.opt(i);
-                    if (raw instanceof JSObject preview) {
-                        previews.add(preview);
-                    } else if (raw instanceof JSONObject json) {
+                    JSONObject json = previewsRaw.optJSONObject(i);
+                    if (json != null) {
                         previews.add(JSObject.fromJSONObject(json));
                     }
                 }
@@ -395,10 +289,6 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
     }
 
     private void presentPreviewPicker(List<JSObject> previews) {
-        if (!isActivityValid()) {
-            isShowing = false;
-            return;
-        }
         try {
             AlertDialog.Builder builder = new AlertDialog.Builder(activity);
             builder.setTitle("Select Preview");
@@ -413,14 +303,8 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             searchField.setSingleLine(true);
             layout.addView(searchField);
 
-            TextView hintView = new TextView(activity);
-            hintView.setPadding(0, dpToPx(4), 0, dpToPx(4));
-            layout.addView(hintView);
-
             final List<JSObject> displayedPreviews = new ArrayList<>();
-            displayedPreviews.addAll(previews.subList(0, Math.min(MAX_VISIBLE_PICKER_ITEMS, previews.size())));
-            updateTruncationHint(hintView, displayedPreviews.size(), previews.size());
-
+            displayedPreviews.addAll(previews.subList(0, Math.min(5, previews.size())));
             final ArrayAdapter<String> adapter = new ArrayAdapter<>(
                 activity,
                 android.R.layout.simple_list_item_1,
@@ -433,17 +317,17 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             listView.setLayoutParams(listParams);
             layout.addView(listView);
 
-            final boolean[] transitioningToSelection = { false };
-
             builder.setView(layout);
             builder.setNegativeButton("Cancel", (dialog, which) -> {
-                safeDismissInterface(dialog);
+                dialog.dismiss();
                 isShowing = false;
             });
 
             AlertDialog dialog = builder.create();
+            // Picking a preview dismisses the picker: the menu stays busy until the switch ends.
+            final boolean[] picked = { false };
             dialog.setOnDismissListener((d) -> {
-                if (!transitioningToSelection[0]) {
+                if (!picked[0]) {
                     isShowing = false;
                 }
             });
@@ -458,20 +342,16 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
 
                     @Override
                     public void afterTextChanged(Editable s) {
-                        String query = s == null ? "" : s.toString().trim().toLowerCase(Locale.ROOT);
+                        String query = s.toString().toLowerCase();
                         displayedPreviews.clear();
 
-                        int totalMatches = 0;
                         for (JSObject preview : previews) {
-                            if (previewLabel(preview).toLowerCase(Locale.ROOT).contains(query)) {
-                                totalMatches++;
-                                if (displayedPreviews.size() < MAX_VISIBLE_PICKER_ITEMS) {
-                                    displayedPreviews.add(preview);
-                                }
+                            if (previewLabel(preview).toLowerCase().contains(query)) {
+                                displayedPreviews.add(preview);
+                                if (displayedPreviews.size() >= 5) break;
                             }
                         }
 
-                        updateTruncationHint(hintView, displayedPreviews.size(), totalMatches);
                         adapter.clear();
                         adapter.addAll(previewLabels(displayedPreviews));
                         adapter.notifyDataSetChanged();
@@ -480,17 +360,14 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             );
 
             listView.setOnItemClickListener((parent, view, position, id) -> {
-                if (position < 0 || position >= displayedPreviews.size()) {
-                    return;
-                }
                 JSObject selectedPreview = displayedPreviews.get(position);
                 String previewId = selectedPreview.optString("id", "");
-                transitioningToSelection[0] = true;
-                safeDismiss(dialog);
+                picked[0] = true;
+                dialog.dismiss();
                 selectPreview(previewId);
             });
 
-            safeShow(dialog);
+            showQuietly(dialog);
         } catch (Exception e) {
             logger.error("Error presenting preview picker: " + e.getMessage());
             isShowing = false;
@@ -507,139 +384,22 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
 
     private void selectPreview(String previewId) {
         new Thread(() -> {
-            String errorMessage = null;
             try {
-                if (!plugin.setPreviewFromShakeMenu(previewId)) {
-                    errorMessage = "Could not switch preview.";
+                if (plugin.setPreviewFromShakeMenu(previewId)) {
+                    isShowing = false;
+                } else {
+                    // The error dialog ends the menu when dismissed.
+                    runOnUi(() -> showError("Could not switch preview."));
                 }
             } catch (Exception e) {
                 logger.error("Error switching preview: " + e.getMessage());
-                errorMessage = "Error switching preview: " + e.getMessage();
-            }
-            final String finalErrorMessage = errorMessage;
-            if (finalErrorMessage != null) {
-                runOnUiThreadIfValid(() -> showError(finalErrorMessage));
-            } else {
-                isShowing = false;
+                runOnUi(() -> showError("Error switching preview: " + e.getMessage()));
             }
         }).start();
     }
 
-    private void showConfiguredDefaultMenu() {
-        runOnUiThreadIfValid(() -> {
-            try {
-                String appName = activity.getPackageManager().getApplicationLabel(activity.getApplicationInfo()).toString();
-                String title = "Preview " + appName + " Menu";
-                String message = "What would you like to do?";
-                String okButtonTitle = "Go Home";
-                String reloadButtonTitle = "Reload app";
-                String cancelButtonTitle = "Close menu";
-
-                CapgoUpdater updater = plugin.implementation;
-                Bridge bridge = activity.getBridge();
-
-                AlertDialog.Builder builder = new AlertDialog.Builder(activity);
-                builder.setTitle(title);
-                builder.setMessage(message);
-
-                // Go Home button
-                builder.setPositiveButton(
-                    okButtonTitle,
-                    new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface dialog, int id) {
-                            try {
-                                BundleInfo current = updater.getCurrentBundle();
-                                logger.info("Current bundle: " + current.toString());
-
-                                BundleInfo next = updater.getNextBundle();
-                                logger.info("Next bundle: " + (next != null ? next.toString() : "null"));
-
-                                if (next != null && !next.isBuiltin()) {
-                                    logger.info("Setting bundle to: " + next.toString());
-                                    // A pending bundle below the native version floor is rejected: fall back to builtin.
-                                    if (!Boolean.TRUE.equals(updater.set(next))) {
-                                        logger.warn("Cannot activate " + next.toString() + ", resetting to builtin");
-                                        updater.reset();
-                                    }
-                                    String path = updater.getCurrentBundlePath();
-                                    logger.info("Setting server path: " + path);
-                                    if (updater.isUsingBuiltin()) {
-                                        bridge.setServerAssetPath(path);
-                                    } else {
-                                        bridge.setServerBasePath(path);
-                                    }
-                                } else {
-                                    logger.info("Resetting to builtin");
-                                    updater.reset();
-                                    String path = updater.getCurrentBundlePath();
-                                    bridge.setServerAssetPath(path);
-                                }
-
-                                try {
-                                    updater.delete(current.getId());
-                                } catch (Exception err) {
-                                    logger.warn("Cannot delete version " + current.getId() + ": " + err.getMessage());
-                                }
-
-                                logger.info("Reload app done");
-                            } catch (Exception e) {
-                                logger.error("Error in Go Home action: " + e.getMessage());
-                            } finally {
-                                safeDismissInterface(dialog);
-                                isShowing = false;
-                            }
-                        }
-                    }
-                );
-
-                // Reload button
-                builder.setNeutralButton(
-                    reloadButtonTitle,
-                    new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface dialog, int id) {
-                            try {
-                                logger.info("Reloading webview");
-                                String pathHot = updater.getCurrentBundlePath();
-                                bridge.setServerBasePath(pathHot);
-                                runOnUiThreadIfValid(() -> {
-                                    if (bridge.getWebView() != null) {
-                                        bridge.getWebView().reload();
-                                    }
-                                });
-                            } catch (Exception e) {
-                                logger.error("Error in Reload action: " + e.getMessage());
-                            } finally {
-                                safeDismissInterface(dialog);
-                                isShowing = false;
-                            }
-                        }
-                    }
-                );
-
-                // Cancel button
-                builder.setNegativeButton(
-                    cancelButtonTitle,
-                    new DialogInterface.OnClickListener() {
-                        public void onClick(DialogInterface dialog, int id) {
-                            logger.info("Shake menu cancelled");
-                            safeDismissInterface(dialog);
-                            isShowing = false;
-                        }
-                    }
-                );
-
-                AlertDialog dialog = builder.create();
-                dialog.setOnDismissListener((dialogInterface) -> isShowing = false);
-                safeShow(dialog);
-            } catch (Exception e) {
-                logger.error("Error showing shake menu: " + e.getMessage());
-                isShowing = false;
-            }
-        });
-    }
-
     private void showChannelSelector() {
-        runOnUiThreadIfValid(() -> {
+        runOnUi(() -> {
             try {
                 // Show loading dialog
                 AlertDialog.Builder loadingBuilder = new AlertDialog.Builder(activity);
@@ -656,7 +416,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
 
                 loadingBuilder.setNegativeButton("Cancel", (dialog, which) -> {
                     didCancel[0] = true;
-                    safeDismissInterface(dialog);
+                    dialog.dismiss();
                     isShowing = false;
                 });
 
@@ -670,50 +430,33 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
                         isShowing = false;
                     }
                 });
-                if (!safeShow(loadingDialog)) {
-                    return;
-                }
+                showQuietly(loadingDialog);
 
                 // Fetch channels in background
                 new Thread(() -> {
-                    final CapgoUpdater updater = plugin.implementation;
-                    updater.listChannels((res) -> {
-                        runOnUiThreadIfValid(() -> {
-                            safeDismiss(loadingDialog);
+                    final JSONObject res = plugin.runEngineMethod("listChannels", new JSONObject());
+                    runOnUi(() -> {
+                        dismissQuietly(loadingDialog);
 
-                            if (didCancel[0]) {
-                                return;
-                            }
+                        if (didCancel[0]) {
+                            return;
+                        }
 
-                            if (res == null) {
-                                showError("Failed to load channels: unknown error");
-                                return;
-                            }
+                        final String error = rejection(res);
+                        if (error != null) {
+                            showError("Failed to load channels: " + error);
+                            return;
+                        }
 
-                            Object errorObj = res.get("error");
-                            if (errorObj != null) {
-                                Object messageObj = res.get("message");
-                                String message = messageObj != null ? messageObj.toString() : errorObj.toString();
-                                showError("Failed to load channels: " + message);
-                                return;
-                            }
+                        final JSONObject result = res.optJSONObject("resolve");
+                        final JSONArray channelsRaw = result == null ? null : result.optJSONArray("channels");
+                        final List<String> channels = channelNames(channelsRaw);
+                        if (channels.isEmpty()) {
+                            showError("No channels available for self-assignment");
+                            return;
+                        }
 
-                            Object channelsObj = res.get("channels");
-                            if (!(channelsObj instanceof List)) {
-                                showError("No channels available for self-assignment");
-                                return;
-                            }
-
-                            List<?> channelsRaw = (List<?>) channelsObj;
-                            List<Map<String, Object>> channels = toChannelList(channelsRaw);
-
-                            if (channels.isEmpty()) {
-                                showError("No channels available for self-assignment");
-                                return;
-                            }
-
-                            presentChannelPicker(channels);
-                        });
+                        presentChannelPicker(channels);
                     });
                 }).start();
             } catch (Exception e) {
@@ -723,32 +466,31 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
         });
     }
 
-    private List<Map<String, Object>> toChannelList(List<?> channelsRaw) {
-        List<Map<String, Object>> channels = new ArrayList<>();
-        for (Object item : channelsRaw) {
-            if (!(item instanceof Map<?, ?> rawMap)) {
-                continue;
-            }
-
-            Map<String, Object> channel = new java.util.HashMap<>();
-            for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
-                if (entry.getKey() instanceof String key) {
-                    channel.put(key, entry.getValue());
-                }
-            }
-
-            if (!channel.isEmpty()) {
-                channels.add(channel);
-            }
+    /** Rejection message of an engine method result, or {@code null} when it resolved. */
+    private static String rejection(JSONObject result) {
+        final JSONObject reject = result == null ? null : result.optJSONObject("reject");
+        if (reject == null) {
+            return result == null ? "unknown error" : null;
         }
-        return channels;
+        return reject.optString("message", "unknown error");
     }
 
-    private void presentChannelPicker(List<Map<String, Object>> channels) {
-        if (!isActivityValid()) {
-            isShowing = false;
-            return;
+    private static List<String> channelNames(JSONArray channels) {
+        final List<String> names = new ArrayList<>();
+        if (channels == null) {
+            return names;
         }
+        for (int i = 0; i < channels.length(); i++) {
+            final JSONObject channel = channels.optJSONObject(i);
+            final String name = channel == null ? "" : channel.optString("name", "");
+            if (!name.isEmpty()) {
+                names.add(name);
+            }
+        }
+        return names;
+    }
+
+    private void presentChannelPicker(List<String> allChannelNames) {
         try {
             AlertDialog.Builder builder = new AlertDialog.Builder(activity);
             builder.setTitle("Select Channel");
@@ -765,23 +507,9 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             searchField.setSingleLine(true);
             layout.addView(searchField);
 
-            TextView hintView = new TextView(activity);
-            hintView.setPadding(0, dpToPx(4), 0, dpToPx(4));
-            layout.addView(hintView);
-
-            // Create list of channel names
-            List<String> allChannelNames = new ArrayList<>();
-            for (Map<String, Object> channel : channels) {
-                Object nameObj = channel.get("name");
-                if (nameObj instanceof String) {
-                    allChannelNames.add((String) nameObj);
-                }
-            }
-
             // Displayed channels (first 5 by default)
             final List<String> displayedChannels = new ArrayList<>();
-            displayedChannels.addAll(allChannelNames.subList(0, Math.min(MAX_VISIBLE_PICKER_ITEMS, allChannelNames.size())));
-            updateTruncationHint(hintView, displayedChannels.size(), allChannelNames.size());
+            displayedChannels.addAll(allChannelNames.subList(0, Math.min(5, allChannelNames.size())));
 
             final ArrayAdapter<String> adapter = new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1, displayedChannels);
 
@@ -793,17 +521,18 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
             listView.setLayoutParams(listParams);
             layout.addView(listView);
 
-            final boolean[] transitioningToSelection = { false };
-
             builder.setView(layout);
             builder.setNegativeButton("Cancel", (dialog, which) -> {
-                safeDismissInterface(dialog);
+                dialog.dismiss();
                 isShowing = false;
             });
 
             AlertDialog dialog = builder.create();
+            // Picking a channel dismisses the picker: the menu stays busy until the switch ends, so a
+            // second gesture cannot start a concurrent switch (one shakeMenuProgress listener).
+            final boolean[] picked = { false };
             dialog.setOnDismissListener((d) -> {
-                if (!transitioningToSelection[0]) {
+                if (!picked[0]) {
                     isShowing = false;
                 }
             });
@@ -819,20 +548,18 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
 
                     @Override
                     public void afterTextChanged(Editable s) {
-                        String query = s == null ? "" : s.toString().trim().toLowerCase(Locale.ROOT);
+                        String query = s.toString().toLowerCase();
                         displayedChannels.clear();
 
-                        int totalMatches = 0;
+                        int count = 0;
                         for (String name : allChannelNames) {
-                            if (name.toLowerCase(Locale.ROOT).contains(query)) {
-                                totalMatches++;
-                                if (displayedChannels.size() < MAX_VISIBLE_PICKER_ITEMS) {
-                                    displayedChannels.add(name);
-                                }
+                            if (name.toLowerCase().contains(query)) {
+                                displayedChannels.add(name);
+                                count++;
+                                if (count >= 5) break;
                             }
                         }
 
-                        updateTruncationHint(hintView, displayedChannels.size(), totalMatches);
                         adapter.notifyDataSetChanged();
                     }
                 }
@@ -840,16 +567,13 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
 
             // Channel selection
             listView.setOnItemClickListener((parent, view, position, id) -> {
-                if (position < 0 || position >= displayedChannels.size()) {
-                    return;
-                }
                 String selectedChannel = displayedChannels.get(position);
-                transitioningToSelection[0] = true;
-                safeDismiss(dialog);
+                picked[0] = true;
+                dialog.dismiss();
                 selectChannel(selectedChannel);
             });
 
-            safeShow(dialog);
+            showQuietly(dialog);
         } catch (Exception e) {
             logger.error("Error presenting channel picker: " + e.getMessage());
             isShowing = false;
@@ -857,7 +581,7 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
     }
 
     private void selectChannel(String channelName) {
-        runOnUiThreadIfValid(() -> {
+        runOnUi(() -> {
             try {
                 // Show progress dialog
                 AlertDialog.Builder progressBuilder = new AlertDialog.Builder(activity);
@@ -872,213 +596,40 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
                 progressBuilder.setView(progressBar);
 
                 AlertDialog progressDialog = progressBuilder.create();
-                if (!safeShow(progressDialog)) {
-                    return;
-                }
+                showQuietly(progressDialog);
 
                 new Thread(() -> {
-                    final CapgoUpdater updater = plugin.implementation;
-                    final String configDefaultChannel = CapacitorUpdaterPlugin.trimmedOrEmpty(
-                        plugin.getConfig().getString("defaultChannel", "")
-                    );
-
-                    // Set the channel - respect plugin's allowSetDefaultChannel config
-                    updater.setChannel(
-                        channelName,
-                        plugin.editPrefs(),
-                        "CapacitorUpdater.defaultChannel",
-                        plugin.allowSetDefaultChannel,
-                        configDefaultChannel,
-                        (setRes) -> {
-                            if (setRes == null) {
-                                runOnUiThreadIfValid(() -> {
-                                    safeDismiss(progressDialog);
-                                    showError("Failed to set channel: unknown error");
-                                });
-                                return;
-                            }
-
-                            Object errorObj = setRes.get("error");
-                            if (errorObj != null) {
-                                Object messageObj = setRes.get("message");
-                                String message = messageObj != null ? messageObj.toString() : errorObj.toString();
-                                runOnUiThreadIfValid(() -> {
-                                    safeDismiss(progressDialog);
-                                    showError("Failed to set channel: " + message);
-                                });
-                                return;
-                            }
-
-                            // Update progress message
-                            runOnUiThreadIfValid(() -> {
-                                if (progressDialog.isShowing()) {
-                                    progressDialog.setMessage("Checking for updates...");
-                                }
-                            });
-
-                            // Check for updates
-                            String updateUrlStr = plugin.getUpdateUrl();
-                            if (updateUrlStr == null || updateUrlStr.isEmpty()) {
-                                updateUrlStr = "https://plugin.capgo.app/updates";
-                            }
-
-                            final String finalUpdateUrlStr = updateUrlStr;
-                            updater.getLatest(finalUpdateUrlStr, channelName, (latestRes) -> {
-                                if (latestRes == null) {
-                                    runOnUiThreadIfValid(() -> {
-                                        safeDismiss(progressDialog);
-                                        showInfo("Channel Updated", "Channel set to " + channelName + ", but checking for updates failed.");
-                                    });
-                                    return;
-                                }
-
-                                String latestError = getString(latestRes, "error");
-                                String latestKind = getString(latestRes, "kind");
-                                String latestMessage = getString(latestRes, "message");
-
-                                String detail =
-                                    latestMessage != null && !latestMessage.isEmpty()
-                                        ? latestMessage
-                                        : latestError != null && !latestError.isEmpty()
-                                          ? latestError
-                                          : latestKind != null && !latestKind.isEmpty()
-                                            ? latestKind
-                                            : "server did not provide a message";
-
-                                // Handle update errors first (before "no new version" check)
-                                if (
-                                    "failed".equals(latestKind) ||
-                                    (latestError != null &&
-                                        !latestError.isEmpty() &&
-                                        !"up_to_date".equals(latestKind) &&
-                                        !"blocked".equals(latestKind))
-                                ) {
-                                    runOnUiThreadIfValid(() -> {
-                                        safeDismiss(progressDialog);
-                                        showError("Channel set to " + channelName + ". Update check failed: " + detail);
-                                    });
-                                    return;
-                                }
-
-                                if ("blocked".equals(latestKind)) {
-                                    runOnUiThreadIfValid(() -> {
-                                        safeDismiss(progressDialog);
-                                        showError("Channel set to " + channelName + ". Update check blocked: " + detail);
-                                    });
-                                    return;
-                                }
-
-                                String latestUrl = getString(latestRes, "url");
-
-                                Object manifestObj = latestRes.get("manifest");
-                                JSONArray manifestArray = null;
-                                if (manifestObj instanceof JSONArray) {
-                                    manifestArray = (JSONArray) manifestObj;
-                                } else if (manifestObj instanceof List) {
-                                    manifestArray = new JSONArray((List<?>) manifestObj);
-                                }
-                                final boolean hasManifest = manifestArray != null && manifestArray.length() > 0;
-
-                                // Check if there's an actual update available. A manifest-only
-                                // response legitimately has no URL (the files come from the
-                                // manifest, not a zip), so only report "already on latest" when
-                                // the URL is empty AND there is no manifest to download from.
-                                if ("up_to_date".equals(latestKind) || ((latestUrl == null || latestUrl.isEmpty()) && !hasManifest)) {
-                                    runOnUiThreadIfValid(() -> {
-                                        safeDismiss(progressDialog);
-                                        showSuccess("Channel set to " + channelName + ". Already on latest version.");
-                                    });
-                                    return;
-                                }
-
-                                String version = getString(latestRes, "version");
-                                if (version == null || version.isEmpty()) {
-                                    runOnUiThreadIfValid(() -> {
-                                        safeDismiss(progressDialog);
-                                        showError("Channel set to " + channelName + ". Update check failed: missing version.");
-                                    });
-                                    return;
-                                }
-
-                                // Update message
-                                final String versionForUi = version;
-                                runOnUiThreadIfValid(() -> {
-                                    if (progressDialog.isShowing()) {
-                                        progressDialog.setMessage("Downloading update " + versionForUi + "...");
+                    // The engine runs setChannel, getLatest, download and next; progress arrives
+                    // through the shakeMenuProgress hook.
+                    plugin.shakeMenuProgressListener = (message) -> runOnUi(() -> progressDialog.setMessage(message));
+                    JSONObject result;
+                    try {
+                        result = plugin.switchChannelFromShakeMenu(channelName);
+                    } catch (RuntimeException e) {
+                        result = jsonOf("status", "error", "message", "Error switching channel: " + e.getMessage());
+                    } finally {
+                        plugin.shakeMenuProgressListener = null;
+                    }
+                    final String status = result.optString("status", "error");
+                    final String message = result.optString("message", "Failed to set channel");
+                    final String bundleId = result.optString("bundleId", "");
+                    runOnUi(() -> {
+                        dismissQuietly(progressDialog);
+                        if ("updateReady".equals(status)) {
+                            showSuccessWithReload(message, () ->
+                                new Thread(() -> {
+                                    final String setBundleError = rejection(plugin.runEngineMethod("set", jsonOf("id", bundleId)));
+                                    if (setBundleError != null) {
+                                        logger.error("Error applying bundle before reload: " + setBundleError);
                                     }
-                                });
-
-                                String sessionKey = getString(latestRes, "sessionKey");
-                                String checksum = getString(latestRes, "checksum");
-
-                                // A manifest-only response has no zip URL; downloadManifest
-                                // tolerates the placeholder URL the plugin already uses.
-                                final String downloadUrl =
-                                    latestUrl == null || latestUrl.isEmpty() ? "https://404.capgo.app/no.zip" : latestUrl;
-
-                                // Download the update
-                                try {
-                                    BundleInfo bundle;
-                                    if (hasManifest) {
-                                        bundle = updater.downloadManifest(
-                                            downloadUrl,
-                                            versionForUi,
-                                            sessionKey != null ? sessionKey : "",
-                                            checksum != null ? checksum : "",
-                                            manifestArray
-                                        );
-                                    } else {
-                                        bundle = updater.download(
-                                            downloadUrl,
-                                            versionForUi,
-                                            sessionKey != null ? sessionKey : "",
-                                            checksum != null ? checksum : ""
-                                        );
-                                    }
-
-                                    // Set as next bundle and verify return value
-                                    if (bundle == null || bundle.isErrorStatus() || !updater.setNextBundle(bundle.getId())) {
-                                        runOnUiThreadIfValid(() -> {
-                                            safeDismiss(progressDialog);
-                                            showError("Failed to queue downloaded update " + versionForUi + ".");
-                                        });
-                                        return;
-                                    }
-
-                                    final BundleInfo downloadedBundle = bundle;
-                                    runOnUiThreadIfValid(() -> {
-                                        safeDismiss(progressDialog);
-                                        showSuccessWithReload("Update downloaded! Reload to apply version " + versionForUi + "?", () -> {
-                                            new Thread(() -> {
-                                                boolean applied = false;
-                                                String applyError = null;
-                                                try {
-                                                    applied = plugin.applyBundleFromShakeMenu(downloadedBundle);
-                                                    if (!applied) {
-                                                        applyError = "Failed to apply update version " + versionForUi + ".";
-                                                    }
-                                                } catch (Exception e) {
-                                                    logger.error("Error applying bundle before reload: " + e.getMessage());
-                                                    applyError = "Error applying update version " + versionForUi + ": " + e.getMessage();
-                                                }
-                                                if (!applied) {
-                                                    final String finalError = applyError;
-                                                    runOnUiThreadIfValid(() -> showError(finalError));
-                                                } else {
-                                                    isShowing = false;
-                                                }
-                                            }).start();
-                                        });
-                                    });
-                                } catch (Exception e) {
-                                    runOnUiThreadIfValid(() -> {
-                                        safeDismiss(progressDialog);
-                                        showError("Failed to download update: " + e.getMessage());
-                                    });
-                                }
-                            });
+                                }).start()
+                            );
+                        } else if ("success".equals(status)) {
+                            showSuccess(message);
+                        } else {
+                            showError(message);
                         }
-                    );
+                    });
                 }).start();
             } catch (Exception e) {
                 logger.error("Error selecting channel: " + e.getMessage());
@@ -1087,95 +638,144 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
         });
     }
 
-    private void showError(String message) {
-        logger.error(message);
-        if (!isActivityValid()) {
-            isShowing = false;
-            return;
-        }
-        AlertDialog dialog = new AlertDialog.Builder(activity)
-            .setTitle("Error")
-            .setMessage(message)
-            .setPositiveButton("OK", (d, w) -> {
-                safeDismissInterface(d);
-                isShowing = false;
-            })
-            .setOnDismissListener((d) -> isShowing = false)
-            .create();
-        safeShow(dialog);
+    private static JSONObject jsonOf(Object... keyValues) {
+        return CapgoCore.input(keyValues);
     }
 
-    private void showInfo(String title, String message) {
-        logger.warn(message);
-        if (!isActivityValid()) {
-            isShowing = false;
-            return;
-        }
-        AlertDialog dialog = new AlertDialog.Builder(activity)
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton("OK", (d, w) -> {
-                safeDismissInterface(d);
-                isShowing = false;
-            })
-            .setOnDismissListener((d) -> isShowing = false)
-            .create();
-        safeShow(dialog);
+    private void showError(String message) {
+        logger.error(message);
+        showQuietly(
+            new AlertDialog.Builder(activity)
+                .setTitle("Error")
+                .setMessage(message)
+                .setPositiveButton("OK", (d, w) -> {
+                    d.dismiss();
+                    isShowing = false;
+                })
+                .setOnDismissListener((d) -> isShowing = false)
+                .create()
+        );
     }
 
     private void showSuccess(String message) {
         logger.info(message);
-        if (!isActivityValid()) {
-            isShowing = false;
-            return;
-        }
-        AlertDialog dialog = new AlertDialog.Builder(activity)
-            .setTitle("Success")
-            .setMessage(message)
-            .setPositiveButton("OK", (d, w) -> {
-                safeDismissInterface(d);
-                isShowing = false;
-            })
-            .setOnDismissListener((d) -> isShowing = false)
-            .create();
-        safeShow(dialog);
+        showQuietly(
+            new AlertDialog.Builder(activity)
+                .setTitle("Success")
+                .setMessage(message)
+                .setPositiveButton("OK", (d, w) -> {
+                    d.dismiss();
+                    isShowing = false;
+                })
+                .setOnDismissListener((d) -> isShowing = false)
+                .create()
+        );
     }
 
     private void showSuccessWithReload(String message, Runnable onReload) {
         logger.info(message);
-        if (!isActivityValid()) {
+        showQuietly(
+            new AlertDialog.Builder(activity)
+                .setTitle("Update Ready")
+                .setMessage(message)
+                .setPositiveButton("Reload Now", (d, w) -> {
+                    d.dismiss();
+                    isShowing = false;
+                    if (onReload != null) {
+                        onReload.run();
+                    }
+                })
+                .setNegativeButton("Later", (d, w) -> {
+                    d.dismiss();
+                    isShowing = false;
+                })
+                .setOnDismissListener((d) -> isShowing = false)
+                .create()
+        );
+    }
+
+    /**
+     * The activity can still show or dismiss a dialog. Background threads post dialog work; once the activity
+     * finished, show() throws BadTokenException and dismiss() "not attached to window manager" on the main thread.
+     */
+    private boolean canUseUi() {
+        final Activity current = this.activity;
+        return current != null && !current.isFinishing() && !current.isDestroyed();
+    }
+
+    boolean isActivityValid() {
+        return canUseUi();
+    }
+
+    void safeDismiss(Dialog dialog) {
+        dismissQuietly(dialog);
+    }
+
+    static String formatTruncationHint(int shownCount, int totalCount) {
+        if (totalCount > shownCount) {
+            return "Showing " + shownCount + " of " + totalCount + " — type to filter";
+        }
+        return null;
+    }
+
+    /** Runs {@code work} on the UI thread while the activity is alive; a failure is logged and ends the menu. */
+    private void runOnUi(Runnable work) {
+        final Activity current = this.activity;
+        if (!canUseUi()) {
+            logger.info("Shake menu UI skipped: the activity is gone");
             isShowing = false;
             return;
         }
-        final boolean[] reloading = { false };
-        AlertDialog dialog = new AlertDialog.Builder(activity)
-            .setTitle("Update Ready")
-            .setMessage(message)
-            .setPositiveButton("Reload Now", (d, w) -> {
-                reloading[0] = true;
-                safeDismissInterface(d);
-                if (onReload != null) {
-                    onReload.run();
-                } else {
+        try {
+            current.runOnUiThread(() -> {
+                // Checked again: the activity can finish before the posted work runs.
+                if (!canUseUi()) {
+                    logger.info("Shake menu UI skipped: the activity is gone");
+                    isShowing = false;
+                    return;
+                }
+                try {
+                    work.run();
+                } catch (Exception e) {
+                    logger.error("Shake menu UI failed: " + e.getMessage());
                     isShowing = false;
                 }
-            })
-            .setNegativeButton("Later", (d, w) -> {
-                safeDismissInterface(d);
-                isShowing = false;
-            })
-            .setOnDismissListener((d) -> {
-                if (!reloading[0]) {
-                    isShowing = false;
-                }
-            })
-            .create();
-        safeShow(dialog);
+            });
+        } catch (RuntimeException e) {
+            logger.error("Shake menu UI failed: " + e.getMessage());
+            isShowing = false;
+        }
     }
 
-    private String getString(Map<String, Object> map, String key) {
-        Object value = map.get(key);
-        return value != null ? value.toString() : null;
+    /** Shows {@code dialog} unless the activity is gone; never throws. */
+    private void showQuietly(Dialog dialog) {
+        if (!canUseUi()) {
+            logger.info("Shake menu dialog skipped: the activity is gone");
+            isShowing = false;
+            return;
+        }
+        try {
+            openDialogs.removeIf((open) -> !open.isShowing());
+            dialog.show();
+            openDialogs.add(dialog);
+        } catch (RuntimeException e) {
+            logger.error("Cannot show shake menu dialog: " + e.getMessage());
+            isShowing = false;
+        }
+    }
+
+    /** Dismisses {@code dialog} only while it shows; never throws. */
+    private void dismissQuietly(Dialog dialog) {
+        if (dialog == null) {
+            return;
+        }
+        try {
+            if (dialog.isShowing()) {
+                dialog.dismiss();
+            }
+        } catch (RuntimeException e) {
+            logger.warn("Cannot dismiss shake menu dialog: " + e.getMessage());
+        }
     }
 
     private int dpToPx(int dp) {

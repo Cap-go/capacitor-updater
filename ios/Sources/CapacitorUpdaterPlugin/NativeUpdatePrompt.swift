@@ -135,18 +135,18 @@ final class NativeUpdatePromptCoordinator {
         enabled && onStoreCheck
     }
 
-    static func isNativeStoreUpdateBlock(response: AppVersion) -> Bool {
-        if response.breaking == true {
+    static func isNativeStoreUpdateBlock(response: [String: Any]) -> Bool {
+        if response["breaking"] as? Bool == true {
             return true
         }
-        if response.message == "store_update_required" {
+        if response["message"] as? String == "store_update_required" {
             return true
         }
-        let error = response.error ?? ""
+        let error = response["error"] as? String ?? ""
         return error.hasPrefix("disable_auto_update")
     }
 
-    func maybeShowForUpdateBlock(response: AppVersion) {
+    func maybeShowForUpdateBlock(response: [String: Any]) {
         guard enabled, Self.isNativeStoreUpdateBlock(response: response) else {
             return
         }

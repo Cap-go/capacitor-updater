@@ -15,6 +15,7 @@ declare module '@capacitor/cli' {
     CapacitorUpdater?: {
       /**
        * Configure the number of milliseconds the native plugin should wait before considering an update 'failed'.
+       * Minimum `1000` ms, maximum `600000` ms (10 minutes); values above `600000` are capped at `600000`.
        *
        * Only available for Android and iOS.
        *
@@ -25,8 +26,9 @@ declare module '@capacitor/cli' {
 
       /**
        * Configure the number of seconds the native plugin should wait before considering an HTTP timeout.
-       * Applies to update checks and file downloads. Android caps each connect, read and write
-       * timeout at 600 seconds. These limits do not cap total download time. On iOS the request
+       * Applies to update checks and file downloads. Both Android and iOS cap this value at `600` seconds
+       * (10 minutes); values above `600` are capped at `600`. On Android each connect, read and write
+       * timeout is capped separately, so these limits do not cap total download time. On iOS the request
        * timeout also bounds the total download duration.
        *
        * Only available for Android and iOS.
@@ -208,7 +210,7 @@ declare module '@capacitor/cli' {
       /**
        * Automatically hide the splashscreen after the specified number of milliseconds when using automatic direct updates.
        * If the timeout elapses, the update continues to download in the background while the splashscreen is dismissed.
-       * Set to `0` (zero) to disable the timeout.
+       * Set to `0` (zero) to disable the timeout. Positive values above `600000` (10 minutes) are capped at `600000`.
        * If installation has not started when the timeout fires, the downloaded bundle is installed on the next background/launch.
        * If installation has already started, the splashscreen still hides at the deadline while the reload and app-ready checks finish.
        * This can briefly expose the previous page while the new bundle loads.

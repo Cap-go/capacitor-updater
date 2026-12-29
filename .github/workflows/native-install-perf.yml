@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - 'scripts/perf/**'
+      - 'core/**'
       - 'android/src/androidTest/java/ee/forgr/capacitor_updater/StoredZipTest.java'
       - 'android/src/main/java/ee/forgr/capacitor_updater/ParallelZip.java'
       - 'android/src/main/java/ee/forgr/capacitor_updater/CapgoUpdater.java'
@@ -31,6 +32,13 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Build Rust core (iOS simulator)
+        if: hashFiles('scripts/build-core.sh') != ''
+        uses: ./.github/actions/build-core
+        env:
+          CAPGO_CORE_IOS_SIMULATOR_ONLY: '1'
+        with:
+          platform: ios
       - run: bash scripts/perf/ios.sh
 
   android:
@@ -43,6 +51,13 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-bun
       - uses: ./.github/actions/setup-android-gradle
+      - name: Build Rust core (Android x86_64)
+        if: hashFiles('scripts/build-core.sh') != ''
+        uses: ./.github/actions/build-core
+        env:
+          CAPGO_CORE_ANDROID_ABIS: 'x86_64'
+        with:
+          platform: android
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

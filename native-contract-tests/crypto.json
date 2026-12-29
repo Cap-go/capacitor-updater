@@ -1,0 +1,386 @@
+{
+  "version": 1,
+  "description": "Session-key, checksum and AES-128-CBC bundle decryption vectors. Ciphertexts are produced like the Capgo CLI: AES key RSA privateEncrypt (PKCS#1 v1.5), bundle AES-128-CBC with PKCS#7 padding. `publicKeyPem: null` in an input means \"use the fixture key\".",
+  "publicKeyPem": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA5x8PTXNeWL7wHZbpl2vCaquKT/DAm1Pisqm+GKimsQVZ9d1BOca5\nuxXo0sUXQ37dlD+d6rVKVZ7azCD6D09PmxZY3jz9xCn6RNrByxE2taA8OWxvu8XJ\njY+CaFgnqA5xWvXlx8ZrhNy8nT/hzQ5icPWlpfY4eH0DuhH+1mLIjZtzocEnFjvz\nSHf2OujTdIVVirusAhh9GfDy4IFqdHrWvaogomiyDjmY2Q14vhc5NeXPHPh2F5ni\nWv7LYscNIJpZonj21NVsYB1jLybNUX3y89hnwSSTKBNOIxfuMfQEnwHY1+n2fJ5z\n3shoOG47RgmFAEAZm9tUnbWy0NxhHBtmEwIDAQAB\n-----END RSA PUBLIC KEY-----",
+  "sessionKeyValid": [
+    {
+      "id": "session-key.valid",
+      "input": {
+        "sessionKey": "aXY=:a2V5"
+      },
+      "expect": {
+        "valid": true
+      }
+    },
+    {
+      "id": "session-key.empty",
+      "input": {
+        "sessionKey": ""
+      },
+      "expect": {
+        "valid": false
+      }
+    },
+    {
+      "id": "session-key.colon-only",
+      "input": {
+        "sessionKey": ":"
+      },
+      "expect": {
+        "valid": false
+      }
+    },
+    {
+      "id": "session-key.missing-key",
+      "input": {
+        "sessionKey": "aXY=:"
+      },
+      "expect": {
+        "valid": false
+      }
+    },
+    {
+      "id": "session-key.missing-iv",
+      "input": {
+        "sessionKey": ":a2V5"
+      },
+      "expect": {
+        "valid": false
+      }
+    },
+    {
+      "id": "session-key.three-parts",
+      "input": {
+        "sessionKey": "a:b:c"
+      },
+      "expect": {
+        "valid": false
+      }
+    },
+    {
+      "id": "session-key.no-separator",
+      "input": {
+        "sessionKey": "abc"
+      },
+      "expect": {
+        "valid": false
+      }
+    }
+  ],
+  "keyId": [
+    {
+      "id": "key-id.fixture",
+      "input": {
+        "publicKey": "-----BEGIN RSA PUBLIC KEY-----\nMIIBCgKCAQEA5x8PTXNeWL7wHZbpl2vCaquKT/DAm1Pisqm+GKimsQVZ9d1BOca5\nuxXo0sUXQ37dlD+d6rVKVZ7azCD6D09PmxZY3jz9xCn6RNrByxE2taA8OWxvu8XJ\njY+CaFgnqA5xWvXlx8ZrhNy8nT/hzQ5icPWlpfY4eH0DuhH+1mLIjZtzocEnFjvz\nSHf2OujTdIVVirusAhh9GfDy4IFqdHrWvaogomiyDjmY2Q14vhc5NeXPHPh2F5ni\nWv7LYscNIJpZonj21NVsYB1jLybNUX3y89hnwSSTKBNOIxfuMfQEnwHY1+n2fJ5z\n3shoOG47RgmFAEAZm9tUnbWy0NxhHBtmEwIDAQAB\n-----END RSA PUBLIC KEY-----"
+      },
+      "expect": {
+        "keyId": "MIIBCgKCAQEA5x8PTXNe"
+      }
+    },
+    {
+      "id": "key-id.empty",
+      "input": {
+        "publicKey": ""
+      },
+      "expect": {
+        "keyId": ""
+      }
+    },
+    {
+      "id": "key-id.short",
+      "input": {
+        "publicKey": "abc"
+      },
+      "expect": {
+        "keyId": "abc"
+      }
+    },
+    {
+      "id": "key-id.crlf-and-spaces",
+      "input": {
+        "publicKey": "-----BEGIN RSA PUBLIC KEY-----\r\nMIIB CgKC\r\nAQEAqJikYizowR4jGct5\r\n-----END RSA PUBLIC KEY-----"
+      },
+      "expect": {
+        "keyId": "MIIBCgKCAQEAqJikYizo"
+      }
+    }
+  ],
+  "publicKeyValid": [
+    {
+      "id": "public-key.fixture",
+      "input": {
+        "publicKey": null
+      },
+      "expect": {
+        "valid": true
+      }
+    },
+    {
+      "id": "public-key.garbage",
+      "input": {
+        "publicKey": "-----BEGIN RSA PUBLIC KEY-----\nnot-base64!!\n-----END RSA PUBLIC KEY-----"
+      },
+      "expect": {
+        "valid": false
+      }
+    },
+    {
+      "id": "public-key.not-a-key",
+      "input": {
+        "publicKey": "not-a-key"
+      },
+      "expect": {
+        "valid": false
+      }
+    }
+  ],
+  "checksumFile": [
+    {
+      "id": "checksum-file.empty",
+      "input": {
+        "contentHex": "",
+        "repeat": 1
+      },
+      "expect": {
+        "checksum": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "id": "checksum-file.abc",
+      "input": {
+        "contentHex": "616263",
+        "repeat": 1
+      },
+      "expect": {
+        "checksum": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      }
+    },
+    {
+      "id": "checksum-file.one-mebibyte-plus-one",
+      "input": {
+        "contentHex": "61",
+        "repeat": 1048577
+      },
+      "expect": {
+        "checksum": "4a3f0c0c213adea174f9a3d4c13177315b588bdb2e9c1012d3d0bf0453ca0f6a"
+      }
+    }
+  ],
+  "decryptChecksum": [
+    {
+      "id": "decrypt-checksum.v4-hex",
+      "input": {
+        "publicKey": null,
+        "checksum": "6a2a677416464a69c570fce1d4c310ca724164246de1fbad12c1b2677802b24516ee62a6b576ecd74a314d9f8047b47fbdb474d5d44f0c11a0fbf5ae227e6e93745671a37fdbe8d2089dc7a522fbec8654600f214420953450536755b2be8a60000bb4322c95dbf902838e501891eecc02c34cd378419fa5b4bad6fb597e497f578e6e508a2f98b5e77b14c761238fd076d00d6bff4af1dfe9a2084227e64428b15af2b13ef04601a149ec39e9e54208a53fcef51b9a8f03a3c8063617fb3a763d4546e088e9bb504fad97d710615feb84c523f863c8a0ef3c4dfcba832171f9fe3a9cf469e397700aaadaa23ebce1d13b38584bd1e6f0628d07a90dea187ac2"
+      },
+      "expect": {
+        "checksum": "02e69324016fdfff184910135b6581c076321b6bb403fee18fe31373edcda590",
+        "ciphertextChecksum": "c7252a41a2047cc4a41239f40538b67310dd9c7e632f9daf735f039fb2a3f627"
+      }
+    },
+    {
+      "id": "decrypt-checksum.base64-legacy",
+      "input": {
+        "publicKey": null,
+        "checksum": "aipndBZGSmnFcPzh1MMQynJBZCRt4futEsGyZ3gCskUW7mKmtXbs10oxTZ+AR7R/vbR01dRPDBGg+/WuIn5uk3RWcaN/2+jSCJ3HpSL77IZUYA8hRCCVNFBTZ1WyvopgAAu0MiyV2/kCg45QGJHuzALDTNN4QZ+ltLrW+1l+SX9Xjm5Qii+Yted7FMdhI4/QdtANa/9K8d/poghCJ+ZEKLFa8rE+8EYBoUnsOenlQgilP871G5qPA6PIBjYX+zp2PUVG4Ijpu1BPrZfXEGFf64TFI/hjyKDvPE38uoMhcfn+Opz0aeOXcAqq2qI+vOHROzhYS9Hm8GKNB6kN6hh6wg=="
+      },
+      "expect": {
+        "error": "invalid_checksum"
+      }
+    },
+    {
+      "id": "decrypt-checksum.odd-length-hex",
+      "input": {
+        "publicKey": null,
+        "checksum": "6a2a677416464a69c570fce1d4c310ca724164246de1fbad12c1b2677802b24516ee62a6b576ecd74a314d9f8047b47fbdb474d5d44f0c11a0fbf5ae227e6e93745671a37fdbe8d2089dc7a522fbec8654600f214420953450536755b2be8a60000bb4322c95dbf902838e501891eecc02c34cd378419fa5b4bad6fb597e497f578e6e508a2f98b5e77b14c761238fd076d00d6bff4af1dfe9a2084227e64428b15af2b13ef04601a149ec39e9e54208a53fcef51b9a8f03a3c8063617fb3a763d4546e088e9bb504fad97d710615feb84c523f863c8a0ef3c4dfcba832171f9fe3a9cf469e397700aaadaa23ebce1d13b38584bd1e6f0628d07a90dea187ac"
+      },
+      "expect": {
+        "error": "invalid_checksum"
+      }
+    },
+    {
+      "id": "decrypt-checksum.plaintext-only-32-bytes",
+      "input": {
+        "publicKey": null,
+        "checksum": "798a14b05df144866b99105a1e06ed89ab01171e8bfb1aee076bc833aef4a166e26a4d7e0ea4b0c1a3f9a4bf9af4054b91148dbeb36e958aa47dbba5e380cb2af225e0c50a942317ce66ed4e340faaaca35f9dbe7c4ce474657065626289a65cc2c59d9ac7f367b45ac287361d278001eb385da59f9deb0eb0b026bfaaf2b2b07061a2a6224ce33003d4711164f96bf85cd83b655f386bbeb981f3ebcb9fa7b2f0d6b7b84a8d045b23d90228061cd9e27416c63fa0341a522d39f28386303a3513ac17e663bfaa7403a70322545cadf065afde2cd49dd3d369dc6bf9f4744f13c8240cd3f41b1494cc96ae3ef40ce9c8beb07a691df719aef8b91e9c782ebf8f"
+      },
+      "expect": {
+        "error": "invalid_checksum"
+      }
+    },
+    {
+      "id": "decrypt-checksum.crc32-payload",
+      "input": {
+        "publicKey": null,
+        "checksum": "9b86e78f9ebc59a20f303ae6851ae846f3de5a0bb1c6a26e8c2edf2f2889179afd9f1efa050162baecb916ea11547ae888a82669b5598234fea363be4632eb927560bd04be1ad227a7466b136a729c50d2fc62c072724d3a612f5f0b353fa028979a3d9d06aad637d2e8b83401dded61d7a60a23b875f1c48d708b6998c3467edabfd53f47ba8fda662ba621078321668aced2cac670cf543d49b36deaf7a2457dea43d14f288bfc0bc8afd85bd90d0043298b5c42a3069a1543b665b5eafe99f4944a911d257c19c4b1a80d7eed3e592099301906c889a884f33c2bdb1c74f5e9c3beafa265df9182461c3f450c22af33a367c9d5863b7e2fcdba8c2754f49e"
+      },
+      "expect": {
+        "error": "invalid_checksum"
+      }
+    },
+    {
+      "id": "decrypt-checksum.no-public-key-passthrough",
+      "input": {
+        "publicKey": "",
+        "checksum": "not-encrypted"
+      },
+      "expect": {
+        "checksum": "not-encrypted"
+      }
+    },
+    {
+      "id": "decrypt-checksum.wrong-size",
+      "input": {
+        "publicKey": null,
+        "checksum": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "expect": {
+        "error": "checksum_not_encrypted"
+      }
+    },
+    {
+      "id": "decrypt-checksum.not-rsa-block",
+      "input": {
+        "publicKey": null,
+        "checksum": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      },
+      "expect": {
+        "error": "decrypt_failed"
+      }
+    }
+  ],
+  "decryptFile": [
+    {
+      "id": "decrypt-file.small",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:1B670Lespxqoty1/3goqgBnopBhD4UJ7HNpfh+eHzmqWAroPKpW3jB+/bOGZYOeqIUSgpj8KSWXM/u4aD4SnAE/w64FzGhHYOOSPRjQ4rxjkPioMaH2lcsIkWHhg5lZdtt3MRdXZLTXBQX3Vy1cylKLdtcCZK/xFehFTulHrbYYU1OgDXdrv5FbomLpfN5AS39vZQroPKCYFHFt55dc2nsuMtDn2+mZiU7pR/+dgsZy4Fo6fqiM1J5EPBxORBh6MR+24Hwp5GBTcqF2QHxgADxfJdV5Sx5vFIYcQdw8boDSameQ/xmgpRPZ4e5a2eocWaLuyzdV2FW29fr41gLuTtA==",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      },
+      "expect": {
+        "plaintextHex": "68656c6c6f20636170676f"
+      }
+    },
+    {
+      "id": "decrypt-file.multi-block",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:1B670Lespxqoty1/3goqgBnopBhD4UJ7HNpfh+eHzmqWAroPKpW3jB+/bOGZYOeqIUSgpj8KSWXM/u4aD4SnAE/w64FzGhHYOOSPRjQ4rxjkPioMaH2lcsIkWHhg5lZdtt3MRdXZLTXBQX3Vy1cylKLdtcCZK/xFehFTulHrbYYU1OgDXdrv5FbomLpfN5AS39vZQroPKCYFHFt55dc2nsuMtDn2+mZiU7pR/+dgsZy4Fo6fqiM1J5EPBxORBh6MR+24Hwp5GBTcqF2QHxgADxfJdV5Sx5vFIYcQdw8boDSameQ/xmgpRPZ4e5a2eocWaLuyzdV2FW29fr41gLuTtA==",
+        "ciphertextHex": "5580eaf48c486370ed5481c9d9b7afaba57fe0be55cad6c53b85b2498c7a72e10b1085656b4e0d7b6d2909e9817787128c430816ab1977fbd0b65838523d53d96711794023be4a86ddcbb780cb559e1743da4e269055b7db9463827e327666b708e5067aee525be66e3a898d4446a03d5b5a2412cd47008ca8cfcc44acf2d1a86db9dd95a5e30b3c68a3788887ff408f21eee2346dd1aa2acf805b98bba341a80fc126e3f34f97dcf6df54cb80dc8d76d3ba1c8f4b8145c7dfcd4d85ff6b0f5413023a0e5bfadc6daf451ed668fd94804bbc1c7f25a68c71a0bd1be87b120e5e0591a3639e4b8391915dea4284f93f68735d211149a44ad3950c6b53b02aa7104164fce278255d3975029025bf434fc8e30d768f4886c7a667b4c110320a4278f94832768eea4262cb3c84e73dcbaa048ef5f8c77ee95d9e7884f3b5f92eb21f483bc9b3f313f13c280c190dd6ee3655c498e88b49ff17803e912ebb54ce63f11889d94178d268bc8ab6ee5f1cf11b543e0085f970a1a583a2316cf6a84551d9761a09cf86320f3c807373c9718f1da63b1e0f7285d39c859dd91cd68977200e5edd8f605cf32b5cd7c805790f40411f0946a6d764a7d552ad8cda1394996622c5f0c482fa56644cb5546d8e467c2a2fb48a62bfb128af0370a43433524882ee90dcd6368a2afc161bbffacb202a5dd147c01ac7369d331e3abf022751aef06fbc63269be743f900d892218460139555864c43a761d7cff18273f29bb8679d1582463fb40e97535e413e8d2d6f268d637e2d2189ba360e823b730c2d595d8c78a86d0802a7704fe9c36da1c6a3dabf9f2e8b92f2b0e364db57ab9a84cef5c10f6ffd7255ea94bee41171d6086ee2e4556a0046a87d0864ca6d68277721dc0f74a4b09355d4ae19ce346cd24acae978e905f1dac5e4f318f36f89cfcdb30b0e69ee5b0c998bc1d9318b68606264f565054edef47ceef7d72488474b8b6c179d490ee979da09813ae8ceca99800384d8b72a2947cd57d96bc2ae4328b7dfeb80186958f49f4e14f6f5f7f3c2465bacc105228f92a440e55c89876f1401673d760c62f4810cfa75666d75f68ad4cb739d980778a9887e06f0ce35fd9a6457be0523bf3425ad7cd9ebc4e74033e226555f3555ae8dcf73ac39738ae396ef926e1076512ca6f2b56d044d5585be58cb2d67c71ed7cc89ee34bdde82a8b5f1fb5ad2419e259ccb90ffa0046bed9a3ac558e54f766dbdeb8e02d8673eeb26dce851122adc6b3eb297f205196fcfa71536b64636d8596cc89a9f9c6c97110eb543c1d60f383a7d0d3a1b987a2c1fcf4a585f659649f7c36594df34577df9911df870165bfcb8b7a94f04571292593bc0325ca6898d261de07f7482fdbc31c03a108068f2de7697a13db7e49dd84034822423a774"
+      },
+      "expect": {
+        "plaintextHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6"
+      }
+    },
+    {
+      "id": "decrypt-file.no-public-key-noop",
+      "input": {
+        "publicKey": "",
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:1B670Lespxqoty1/3goqgBnopBhD4UJ7HNpfh+eHzmqWAroPKpW3jB+/bOGZYOeqIUSgpj8KSWXM/u4aD4SnAE/w64FzGhHYOOSPRjQ4rxjkPioMaH2lcsIkWHhg5lZdtt3MRdXZLTXBQX3Vy1cylKLdtcCZK/xFehFTulHrbYYU1OgDXdrv5FbomLpfN5AS39vZQroPKCYFHFt55dc2nsuMtDn2+mZiU7pR/+dgsZy4Fo6fqiM1J5EPBxORBh6MR+24Hwp5GBTcqF2QHxgADxfJdV5Sx5vFIYcQdw8boDSameQ/xmgpRPZ4e5a2eocWaLuyzdV2FW29fr41gLuTtA==",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      },
+      "expect": {
+        "plaintextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      }
+    },
+    {
+      "id": "decrypt-file.no-session-key-noop",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      },
+      "expect": {
+        "plaintextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      }
+    },
+    {
+      "id": "decrypt-file.invalid-session-key-noop",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "nocolon",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      },
+      "expect": {
+        "plaintextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      }
+    },
+    {
+      "id": "decrypt-file.invalid-public-key",
+      "input": {
+        "publicKey": "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----",
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:1B670Lespxqoty1/3goqgBnopBhD4UJ7HNpfh+eHzmqWAroPKpW3jB+/bOGZYOeqIUSgpj8KSWXM/u4aD4SnAE/w64FzGhHYOOSPRjQ4rxjkPioMaH2lcsIkWHhg5lZdtt3MRdXZLTXBQX3Vy1cylKLdtcCZK/xFehFTulHrbYYU1OgDXdrv5FbomLpfN5AS39vZQroPKCYFHFt55dc2nsuMtDn2+mZiU7pR/+dgsZy4Fo6fqiM1J5EPBxORBh6MR+24Hwp5GBTcqF2QHxgADxfJdV5Sx5vFIYcQdw8boDSameQ/xmgpRPZ4e5a2eocWaLuyzdV2FW29fr41gLuTtA==",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      },
+      "expect": {
+        "error": "invalid_public_key"
+      }
+    },
+    {
+      "id": "decrypt-file.short-iv",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "AQEBAQEBAQE=:1B670Lespxqoty1/3goqgBnopBhD4UJ7HNpfh+eHzmqWAroPKpW3jB+/bOGZYOeqIUSgpj8KSWXM/u4aD4SnAE/w64FzGhHYOOSPRjQ4rxjkPioMaH2lcsIkWHhg5lZdtt3MRdXZLTXBQX3Vy1cylKLdtcCZK/xFehFTulHrbYYU1OgDXdrv5FbomLpfN5AS39vZQroPKCYFHFt55dc2nsuMtDn2+mZiU7pR/+dgsZy4Fo6fqiM1J5EPBxORBh6MR+24Hwp5GBTcqF2QHxgADxfJdV5Sx5vFIYcQdw8boDSameQ/xmgpRPZ4e5a2eocWaLuyzdV2FW29fr41gLuTtA==",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      },
+      "expect": {
+        "error": "invalid_iv"
+      }
+    },
+    {
+      "id": "decrypt-file.garbage-session-key",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:H8MLCzpYRcvdv1L7BFbt0t54MtKMtaryHfV5q4MgkOi3OwH79s4l56CfnpuKRC+3NazKc0sLMlce7P2QY7D4CCF2/C6U69jG0C5fCSepQvtZxDKXaPJX8KsfX+nDvqSj3Sukwgs4RAeff4n18jOEfjLsaPFfUVjYEb5HkUSuzhvmnD3X7foJUtvyG479InpbxJt7bggDidm57PXK/ZRP2J+aXneKh374aCWE0C8z/NH4W7UFOD52yL4KbXikXP7fTit+LohXkcOO7XvyoRF1Zacvt/MGAyAsY/7jBXQ9PzJGMXfa2f9yayl8exC6fg4Z6bAAPBDKy45s3p0BrHtU7A==",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      },
+      "expect": {
+        "error": "session_key_decrypt_failed"
+      }
+    },
+    {
+      "id": "decrypt-file.session-key-too-long",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:Htkr63en2atcMASVfUn0mCRtNExtwO2iIfmTvg+V7z/2CY6kmLlEixvjM+RIUkTV3kZGTQOJLgeg4trAmXXOOVq+C8yDmwEIAfGLNHjel5OyLfa8quOdPNjrxLaQCxieT7z5ZFuprJW+BU6boqeLhuYhiKEQkXETUChij1vFKVSswS2xDTRPfATmkzfKcZD8mYvxt5p2TONK3QuohLXx0mZFbzy9xDdY03ks0kje4BB2zgYX2QVFp00our6VOTZi/whEnK1HP/r2rKXbTqzqcVXtqw7M/g7eoy2sgK7qv4cL0C+ukotjkZ1zvW2KIpKQYj/1CVIW7RKdFpo2z7DbGw==",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f29"
+      },
+      "expect": {
+        "error": "invalid_session_key"
+      }
+    },
+    {
+      "id": "decrypt-file.bad-padding",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:1B670Lespxqoty1/3goqgBnopBhD4UJ7HNpfh+eHzmqWAroPKpW3jB+/bOGZYOeqIUSgpj8KSWXM/u4aD4SnAE/w64FzGhHYOOSPRjQ4rxjkPioMaH2lcsIkWHhg5lZdtt3MRdXZLTXBQX3Vy1cylKLdtcCZK/xFehFTulHrbYYU1OgDXdrv5FbomLpfN5AS39vZQroPKCYFHFt55dc2nsuMtDn2+mZiU7pR/+dgsZy4Fo6fqiM1J5EPBxORBh6MR+24Hwp5GBTcqF2QHxgADxfJdV5Sx5vFIYcQdw8boDSameQ/xmgpRPZ4e5a2eocWaLuyzdV2FW29fr41gLuTtA==",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2fd6"
+      },
+      "expect": {
+        "error": "decrypt_failed"
+      }
+    },
+    {
+      "id": "decrypt-file.not-block-aligned",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:1B670Lespxqoty1/3goqgBnopBhD4UJ7HNpfh+eHzmqWAroPKpW3jB+/bOGZYOeqIUSgpj8KSWXM/u4aD4SnAE/w64FzGhHYOOSPRjQ4rxjkPioMaH2lcsIkWHhg5lZdtt3MRdXZLTXBQX3Vy1cylKLdtcCZK/xFehFTulHrbYYU1OgDXdrv5FbomLpfN5AS39vZQroPKCYFHFt55dc2nsuMtDn2+mZiU7pR/+dgsZy4Fo6fqiM1J5EPBxORBh6MR+24Hwp5GBTcqF2QHxgADxfJdV5Sx5vFIYcQdw8boDSameQ/xmgpRPZ4e5a2eocWaLuyzdV2FW29fr41gLuTtA==",
+        "ciphertextHex": "53c70de3fe81651a1970fd18cb7f2f"
+      },
+      "expect": {
+        "error": "decrypt_failed"
+      }
+    },
+    {
+      "id": "decrypt-file.empty-ciphertext",
+      "input": {
+        "publicKey": null,
+        "sessionKey": "8ODQwLCgkIBwYFBAMCAQAA==:1B670Lespxqoty1/3goqgBnopBhD4UJ7HNpfh+eHzmqWAroPKpW3jB+/bOGZYOeqIUSgpj8KSWXM/u4aD4SnAE/w64FzGhHYOOSPRjQ4rxjkPioMaH2lcsIkWHhg5lZdtt3MRdXZLTXBQX3Vy1cylKLdtcCZK/xFehFTulHrbYYU1OgDXdrv5FbomLpfN5AS39vZQroPKCYFHFt55dc2nsuMtDn2+mZiU7pR/+dgsZy4Fo6fqiM1J5EPBxORBh6MR+24Hwp5GBTcqF2QHxgADxfJdV5Sx5vFIYcQdw8boDSameQ/xmgpRPZ4e5a2eocWaLuyzdV2FW29fr41gLuTtA==",
+        "ciphertextHex": ""
+      },
+      "expect": {
+        "error": "empty_input"
+      }
+    }
+  ]
+}

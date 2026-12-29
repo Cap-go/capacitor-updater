@@ -11,7 +11,7 @@
  * - `allowModifyUrl` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_URL`
  * - `allowModifyAppId` -> iOS `CAPGO_UPDATER_ALLOW_MODIFY_APP_ID`
  * - `autoSplashscreen` -> iOS `WKWebView+CapgoObjcBridge.swift` + `CAPGO_UPDATER_AUTO_SPLASHSCREEN`
- * - `publicKey` (non-empty) -> iOS `AES.swift`, `RSA.swift`, `CapgoRawRsa.swift` + `CAPGO_UPDATER_ENCRYPTION`
+ * - `publicKey` (non-empty) -> `CAPGO_UPDATER_ENCRYPTION` (Rust core handles AES/RSA inside CapgoUpdaterCore.xcframework)
  *
  * Capacitor runs this hook with cwd set to the plugin root.
  */
@@ -117,9 +117,6 @@ function activeSwiftDefines(flags) {
 
 function excludedIosFiles(flags) {
   const files = [];
-  if (!flags.encryption) {
-    files.push('AES.swift', 'CapgoRawRsa.swift', 'RSA.swift');
-  }
   if (!flags.preview) {
     files.push('PreviewSession.swift');
   }
@@ -166,14 +163,16 @@ export function renderPackageSwift(content, flags) {
   mainLines.push(`${innerIndent}.copy("PrivacyInfo.xcprivacy"),`);
   mainLines.push(`${mainIndent}],`);
 
+  const afterMain = content.slice(mainMatch.index + mainMatch[0].length);
+  const trailingComma = /^\s*linkerSettings\s*:/.test(afterMain) ? ',' : '';
   if (defines.length > 0) {
     mainLines.push(`${mainIndent}swiftSettings: [`);
     for (const flag of defines) {
       mainLines.push(`${innerIndent}.define("${flag}"),`);
     }
-    mainLines.push(`${mainIndent}]`);
+    mainLines.push(`${mainIndent}]${trailingComma}`);
   } else {
-    mainLines.push(`${mainIndent}swiftSettings: []`);
+    mainLines.push(`${mainIndent}swiftSettings: []${trailingComma}`);
   }
   mainLines.push(`${mainIndent}// capgo-updater-features:end`);
 

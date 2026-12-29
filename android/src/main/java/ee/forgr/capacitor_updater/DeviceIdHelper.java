@@ -75,7 +75,7 @@ public class DeviceIdHelper {
 
         // Migration: Check legacy SharedPreferences for an existing device ID.
         // Keep durability tracking separate from identity selection so a failed normalization write never replaces an existing ID.
-        String storedLegacyId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
+        String storedLegacyId = legacyPrefs != null ? readLegacyDeviceId(legacyPrefs) : null;
         boolean hasStoredLegacy = storedLegacyId != null && !storedLegacyId.isEmpty();
         boolean hadDurableLegacyCopy = hasStoredLegacy && !storedLegacyId.toLowerCase(Locale.ROOT).equals(unpersistedLegacyDeviceId);
         deviceId = hasStoredLegacy ? storedLegacyId : UUID.randomUUID().toString();
@@ -225,12 +225,27 @@ public class DeviceIdHelper {
         }
     }
 
+    /**
+     * The legacy ID, {@code null} when absent. A value stored with another type makes getString throw
+     * ClassCastException: it is no device ID (as text, "true" would be shared by many devices), so a new one replaces it.
+     */
+    static String readLegacyDeviceId(SharedPreferences legacyPrefs) {
+        if (legacyPrefs == null) {
+            return null;
+        }
+        try {
+            return legacyPrefs.getString(LEGACY_PREFS_KEY, null);
+        } catch (ClassCastException e) {
+            return null;
+        }
+    }
+
     private static boolean saveLegacyDeviceId(SharedPreferences legacyPrefs, String deviceId) {
         if (legacyPrefs == null || deviceId == null || deviceId.isEmpty()) {
             return false;
         }
 
-        if (deviceId.equals(legacyPrefs.getString(LEGACY_PREFS_KEY, null)) && !deviceId.equals(unpersistedLegacyDeviceId)) {
+        if (deviceId.equals(readLegacyDeviceId(legacyPrefs)) && !deviceId.equals(unpersistedLegacyDeviceId)) {
             return true;
         }
 
