@@ -69,9 +69,10 @@ impl Engine {
                         state.foreground_handled = true;
                         state.in_background = false;
                     }
+                    let foreground_at_ms = super::plugin::now_ms();
                     self.invalidate_app_ready_check();
                     self.mark_session_foreground(true);
-                    self.spawn_plugin_task(|engine| engine.app_moved_to_foreground());
+                    self.spawn_plugin_task(move |engine| engine.app_moved_to_foreground(foreground_at_ms));
                     json!({})
                 }
                 "appBackground" => {

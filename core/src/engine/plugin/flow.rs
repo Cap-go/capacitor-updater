@@ -319,10 +319,10 @@ impl Engine {
         self.mark_session_foreground(true);
     }
 
-    pub(crate) fn app_moved_to_foreground(&self) {
+    pub(crate) fn app_moved_to_foreground(&self, foreground_at_ms: i64) {
         let current = self.current_bundle();
         self.send_stats("app_moved_to_foreground", Some(current.version_name()), None, None);
-        self.check_cancel_delay(DelaySource::Foreground);
+        self.check_cancel_delay_at(DelaySource::Foreground, foreground_at_ms);
         self.unset_background_timestamp();
         self.install_queued_bundle_on_foreground_if_needed();
         if self.is_auto_update_enabled() {

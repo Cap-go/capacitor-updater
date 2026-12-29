@@ -628,7 +628,7 @@ impl Engine {
     #[cfg(any(test, feature = "test-support"))]
     pub fn plugin_foreground_for_tests(&self) {
         self.begin_foreground_transition();
-        self.app_moved_to_foreground();
+        self.app_moved_to_foreground(now_ms());
     }
 
     /// One `periodCheckDelay` tick, synchronously (tests; hosts get it from the periodic thread).
