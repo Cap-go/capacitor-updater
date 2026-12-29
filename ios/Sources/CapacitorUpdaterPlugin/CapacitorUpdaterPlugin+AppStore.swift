@@ -11,7 +11,7 @@ import UIKit
 /// App Store methods stay native: iOS has no in-app update API.
 extension CapacitorUpdaterPlugin {
     /// AppUpdateAvailability enum values matching TypeScript definitions
-    private enum AppUpdateAvailability: Int {
+    enum AppUpdateAvailability: Int {
         case unknown = 0
         case updateNotAvailable = 1
         case updateAvailable = 2
@@ -91,13 +91,17 @@ extension CapacitorUpdaterPlugin {
                     result["updateAvailability"] = AppUpdateAvailability.updateNotAvailable.rawValue
                     self.logger.info("App not found in App Store for bundleId: \(bundleId)")
                 }
-                call.resolve(result)
-                if let availability = result["updateAvailability"] as? Int,
-                   availability == AppUpdateAvailability.updateAvailable.rawValue {
-                    self.nativeUpdatePromptCoordinator?.maybeShowForStoreUpdateAvailable()
-                }
+                self.completeAppUpdateInfoLookup(result: result, call: call)
             }
             task.resume()
+        }
+    }
+
+    func completeAppUpdateInfoLookup(result: [String: Any], call: CAPPluginCall) {
+        call.resolve(result)
+        if let availability = result["updateAvailability"] as? Int,
+           availability == AppUpdateAvailability.updateAvailable.rawValue {
+            self.nativeUpdatePromptCoordinator?.maybeShowForStoreUpdateAvailable()
         }
     }
 

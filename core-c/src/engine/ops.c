@@ -55,7 +55,11 @@ static cj *bundle(cg_bundle_info *info) {
 }
 
 static void task_foreground(cg_engine *engine, void *ctx) { cg_flow_app_moved_to_foreground(engine); }
-static void task_background(cg_engine *engine, void *ctx) { cg_flow_background_work(engine); }
+static void drop_bg_ts(void *ctx) { free(ctx); }
+static void task_background(cg_engine *engine, void *ctx) {
+    int64_t ts = ctx ? *(const int64_t *)ctx : cg_plugin_now_ms();
+    cg_flow_background_work(engine, ts);
+}
 
 /* Returns the result (NULL with *err on error). Unknown operations set *handled = false. */
 static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *handled, cg_error *err) {
@@ -101,7 +105,9 @@ static cj *dispatch(cg_engine *engine, const char *op, const cj *input, bool *ha
     }
     if (IS("appBackground")) {
         cg_flow_background_splash(engine);
-        cg_plugin_spawn_plugin_task(engine, task_background, NULL, NULL);
+        int64_t *ts = cg_calloc(1, sizeof(int64_t));
+        *ts = cg_plugin_now_ms();
+        cg_plugin_spawn_plugin_task(engine, task_background, ts, drop_bg_ts);
         return cj_obj();
     }
     if (IS("appTerminate")) {

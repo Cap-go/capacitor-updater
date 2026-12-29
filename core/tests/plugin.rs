@@ -11411,3 +11411,136 @@ fn watchdog_rollback_superseded_inside_resetting_log_preserves_peer() {
         "peer000003"
     );
 }
+
+#[test]
+fn app_background_captures_timestamp_before_queued_lifecycle_work_runs() {
+    use capgo_updater_core::host::{Host, LogLevel, MemoryHost};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    struct PauseFirstBackgroundHost {
+        inner: MemoryHost,
+        end_count: AtomicUsize,
+        pause_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        second_end_tx: Mutex<Option<mpsc::Sender<()>>>,
+    }
+
+    impl Host for PauseFirstBackgroundHost {
+        fn log(&self, level: LogLevel, message: &str) {
+            self.inner.log(level, message);
+        }
+        fn kv_get(&self, key: &str, ns: Option<&str>) -> Option<String> {
+            self.inner.kv_get(key, ns)
+        }
+        fn kv_set(&self, key: &str, value: Option<&str>) {
+            self.inner.kv_set(key, value);
+        }
+        fn kv_keys(&self) -> Vec<String> {
+            self.inner.kv_keys()
+        }
+        fn emit(&self, event: &str, payload: &Value) {
+            self.inner.emit(event, payload);
+        }
+        fn hook(&self, name: &str, payload: &Value) -> Option<Value> {
+            if name == "backgroundTask" && payload["name"] == "CapgoInstallNext" && payload["action"] == "end" {
+                let count = self.end_count.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 1 {
+                    if let Some(tx) = self.pause_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                } else if count == 2 {
+                    if let Some(tx) = self.second_end_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            self.inner.hook(name, payload)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (pause_tx, pause_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (second_end_tx, second_end_rx) = mpsc::channel();
+    let host = Arc::new(PauseFirstBackgroundHost {
+        inner: MemoryHost::default(),
+        end_count: AtomicUsize::new(0),
+        pause_tx: Mutex::new(Some(pause_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        second_end_tx: Mutex::new(Some(second_end_tx)),
+    });
+    let engine = capgo_updater_core::engine::Engine::new(
+        host.clone(),
+        &json!({
+            "platform": "ios",
+            "appId": "app.capgo.test",
+            "pluginVersion": "9.1.9",
+            "versionBuild": "1.0.0",
+            "versionCode": "10",
+            "versionOs": "16",
+            "deviceId": "device-bg-ts",
+            "builtinServerPath": "",
+            "bundleRoot": dir.path().join("versions").to_string_lossy(),
+            "storageRoot": dir.path().to_string_lossy(),
+            "cacheDir": dir.path().join("cache/capgo_downloads").to_string_lossy(),
+        }),
+    )
+    .unwrap();
+    engine
+        .call(
+            "pluginLoad",
+            &json!({
+                "config": {
+                    "autoUpdate": false,
+                    "httpsOnly": false,
+                    "statsUrl": "",
+                },
+                "native": {
+                    "versionName": "1.0.0",
+                    "versionCode": "10",
+                    "noBackupDir": dir.path().join("nobackup").to_string_lossy(),
+                    "trackUncleanExits": false,
+                },
+            }),
+        )
+        .unwrap();
+    engine.wait_for_cleanup_for_tests();
+
+    // Park the lifecycle worker at the end of background_work #1.
+    engine.call("appBackground", &json!({})).unwrap();
+    pause_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    let t0 = now_ms();
+    // Enqueue background_work #2 while the worker is still blocked.
+    engine.call("appBackground", &json!({})).unwrap();
+    let t_after_call = now_ms();
+    std::thread::sleep(Duration::from_millis(100));
+    let t_before_release = now_ms();
+    assert!(t_before_release >= t_after_call + 80);
+
+    let _ = release_tx.send(());
+    second_end_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let stored: i64 = host
+        .inner
+        .kv_get("BACKGROUND_TIMESTAMP_KEY_CAPGO", None)
+        .expect("BACKGROUND_TIMESTAMP_KEY_CAPGO must be written")
+        .parse()
+        .expect("BACKGROUND_TIMESTAMP_KEY_CAPGO must be an integer");
+    assert!(
+        stored >= t0 && stored < t_before_release,
+        "expected stored background timestamp ({stored}) in [{t0}, {t_before_release}), not worker execution time"
+    );
+}

@@ -131,7 +131,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private boolean pageStartDisarmScheduled = false;
     private Object readyGenerationScriptHandler;
     private Object webViewStatsScriptHandler;
-    private NativeUpdatePrompt nativeUpdatePrompt;
+    NativeUpdatePrompt nativeUpdatePrompt;
 
     private static final class HeldPluginEvent {
 
@@ -294,7 +294,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                 @Override
                 public String getNativeBuildVersion() {
-                    return versionCode;
+                    return resolveNativeBuildVersion(packageInfo);
                 }
 
                 @Override
@@ -451,6 +451,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0));
         }
         return packageManager.getPackageInfo(packageName, 0);
+    }
+
+    static String resolveNativeBuildVersion(final PackageInfo packageInfo) {
+        return getVersionCode(packageInfo);
     }
 
     private static String getVersionCode(final PackageInfo packageInfo) {
@@ -2014,13 +2018,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                     result.put("installStatus", appUpdateInfo.installStatus());
 
-                    call.resolve(result);
-                    if (
-                        appUpdateInfo.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE &&
-                        CapacitorUpdaterPlugin.this.nativeUpdatePrompt != null
-                    ) {
-                        CapacitorUpdaterPlugin.this.nativeUpdatePrompt.maybeShowForStoreUpdateAvailable();
-                    }
+                    finishGetAppUpdateInfo(appUpdateInfo, result, call);
                 })
                 .addOnFailureListener((e) -> {
                     logger.error("Failed to get app update info: " + e.getMessage());
@@ -2029,6 +2027,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         } catch (Exception e) {
             logger.error("Error getting app update info: " + e.getMessage());
             call.reject("Error getting app update info: " + e.getMessage());
+        }
+    }
+
+    void finishGetAppUpdateInfo(final AppUpdateInfo appUpdateInfo, final JSObject result, final PluginCall call) {
+        call.resolve(result);
+        if (appUpdateInfo.updateAvailability() == UpdateAvailability.UPDATE_AVAILABLE && this.nativeUpdatePrompt != null) {
+            this.nativeUpdatePrompt.maybeShowForStoreUpdateAvailable();
         }
     }
 

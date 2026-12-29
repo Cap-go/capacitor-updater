@@ -437,14 +437,14 @@ void cg_flow_background_splash(cg_engine *engine) {
     cg_plugin_config_clear(&config);
 }
 
-void cg_flow_background_work(cg_engine *engine) {
+void cg_flow_background_work(cg_engine *engine, int64_t background_at_ms) {
     cg_bundle_info current;
     current_bundle(engine, &current);
     background_task(engine, "begin", "CapgoInstallNext");
     cg_stats_send_stats(engine, "app_moved_to_background", cg_bundle_info_version_name(&current), NULL, NULL);
     cg_stats_persist_stats(engine, false);
     cg_info(&engine->host, "Checking for pending update");
-    cg_delay_set_background_timestamp(engine, cg_plugin_now_ms());
+    cg_delay_set_background_timestamp(engine, background_at_ms);
     cg_delay_check_cancel_delay(engine, CG_DELAY_BACKGROUND);
     cg_flow_install_next(engine);
     background_task(engine, "end", "CapgoInstallNext");

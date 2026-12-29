@@ -7643,6 +7643,187 @@ static bool test_46_torture_hardening(void) {
     return true;
 }
 
+typedef struct bg_ts_ctx {
+    pthread_mutex_t lock;
+    pthread_cond_t cv;
+    pthread_cond_t released_cv;
+    bool released;
+    int end_count;
+    bool first_end_seen;
+    bool allow_release;
+    bool second_end_seen;
+    cj *kv;
+} bg_ts_ctx;
+
+static int64_t wall_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000ll + (int64_t)(ts.tv_nsec / 1000000ll);
+}
+
+static void bg_ts_release(void *ctx) {
+    bg_ts_ctx *c = ctx;
+    pthread_mutex_lock(&c->lock);
+    c->released = true;
+    pthread_cond_broadcast(&c->released_cv);
+    pthread_mutex_unlock(&c->lock);
+}
+
+static char *bg_ts_get(void *ctx, const char *key) {
+    bg_ts_ctx *c = ctx;
+    pthread_mutex_lock(&c->lock);
+    const char *v = cj_get_str(c->kv, key);
+    char *out = v ? cg_strdup(v) : NULL;
+    pthread_mutex_unlock(&c->lock);
+    return out;
+}
+
+static void bg_ts_set(void *ctx, const char *key, const char *val) {
+    bg_ts_ctx *c = ctx;
+    pthread_mutex_lock(&c->lock);
+    cj_set(c->kv, key, val ? cj_str(val) : cj_null());
+    pthread_mutex_unlock(&c->lock);
+}
+
+static char *bg_ts_keys(void *ctx) {
+    (void)ctx;
+    return cg_strdup("[]");
+}
+
+static void bg_ts_free_str(void *ctx, char *s) {
+    (void)ctx;
+    free(s);
+}
+
+static char *bg_ts_hook(void *ctx, const char *name, const char *payload_json) {
+    bg_ts_ctx *c = ctx;
+    if (!name || strcmp(name, "backgroundTask") != 0 || !payload_json) return NULL;
+    cj *p = cj_parse(payload_json, NULL);
+    bool match = streq(cj_get_str(p, "name"), "CapgoInstallNext") && streq(cj_get_str(p, "action"), "end");
+    cj_free(p);
+    if (!match) return NULL;
+
+    pthread_mutex_lock(&c->lock);
+    int n = ++c->end_count;
+    if (n == 1) {
+        c->first_end_seen = true;
+        pthread_cond_broadcast(&c->cv);
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += 5;
+        while (!c->allow_release) {
+            if (pthread_cond_timedwait(&c->cv, &c->lock, &deadline) == ETIMEDOUT) break;
+        }
+    } else if (n == 2) {
+        c->second_end_seen = true;
+        pthread_cond_broadcast(&c->cv);
+    }
+    pthread_mutex_unlock(&c->lock);
+    return NULL;
+}
+
+static bool test_47_app_background_timestamp_capture(void) {
+    char *dir = make_subdir("bg-ts-capture");
+    char *no_backup = cg_fmt("%s/no_backup", dir);
+    mkdir(no_backup, 0700);
+    bg_ts_ctx *c = cg_calloc(1, sizeof *c);
+    pthread_mutex_init(&c->lock, NULL);
+    pthread_cond_init(&c->cv, NULL);
+    pthread_cond_init(&c->released_cv, NULL);
+    c->kv = cj_obj();
+    CapgoHostCallbacks cb = {
+        .context = c,
+        .kv_get = bg_ts_get,
+        .kv_set = bg_ts_set,
+        .kv_keys = bg_ts_keys,
+        .hook = bg_ts_hook,
+        .free_string = bg_ts_free_str,
+        .release = bg_ts_release,
+    };
+    char *cfg = cg_fmt("{\"bundleRoot\":\"%s/versions\",\"storageRoot\":\"%s\",\"cacheDir\":\"%s/cache\","
+                       "\"httpsOnly\":false}",
+                       dir, dir, dir);
+    CapgoEngine *eng = capgo_engine_new(cfg, cb);
+    free(cfg);
+
+    cj *load_in = cj_objv(
+        "config",
+        cj_objv("appId", cj_str("com.test.app"), "httpsOnly", cj_bool(false), "autoUpdate", cj_bool(false),
+                "resetWhenUpdate", cj_bool(false), "updateUrl", cj_str(""), "statsUrl", cj_str(""),
+                "channelUrl", cj_str(""), NULL),
+        "native",
+        cj_objv("versionName", cj_str("1.0.0"), "versionCode", cj_str("1"), "noBackupDir", cj_str(no_backup), NULL),
+        NULL);
+    cj_free(engine_call_take(eng, "pluginLoad", load_in));
+    cj_free(engine_call_take(eng, "appBackground", cj_obj()));
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 5;
+    pthread_mutex_lock(&c->lock);
+    while (!c->first_end_seen) {
+        if (pthread_cond_timedwait(&c->cv, &c->lock, &deadline) == ETIMEDOUT) break;
+    }
+    bool first_seen = c->first_end_seen;
+    pthread_mutex_unlock(&c->lock);
+
+    int64_t t0 = 0;
+    int64_t t_before_release = 0;
+    int64_t stored_ts = 0;
+    bool second_seen = false;
+    bool parsed_ok = false;
+
+    if (first_seen) {
+        cj_free(engine_call_take(eng, "appForeground", cj_obj()));
+        t0 = wall_now_ms();
+        cj_free(engine_call_take(eng, "appBackground", cj_obj()));
+        usleep(100000);
+        t_before_release = wall_now_ms();
+
+        pthread_mutex_lock(&c->lock);
+        c->allow_release = true;
+        pthread_cond_broadcast(&c->cv);
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += 5;
+        while (!c->second_end_seen) {
+            if (pthread_cond_timedwait(&c->cv, &c->lock, &deadline) == ETIMEDOUT) break;
+        }
+        second_seen = c->second_end_seen;
+        const char *raw = cj_get_str(c->kv, "BACKGROUND_TIMESTAMP_KEY_CAPGO");
+        if (raw && raw[0] != '\0') {
+            char *endp = NULL;
+            stored_ts = strtoll(raw, &endp, 10);
+            parsed_ok = (endp && *endp == '\0');
+        }
+        pthread_mutex_unlock(&c->lock);
+    } else {
+        pthread_mutex_lock(&c->lock);
+        c->allow_release = true;
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->lock);
+    }
+
+    capgo_engine_free(eng);
+    pthread_mutex_lock(&c->lock);
+    while (!c->released) pthread_cond_wait(&c->released_cv, &c->lock);
+    pthread_mutex_unlock(&c->lock);
+    cj_free(c->kv);
+    pthread_cond_destroy(&c->released_cv);
+    pthread_cond_destroy(&c->cv);
+    pthread_mutex_destroy(&c->lock);
+    free(c);
+    free(no_backup);
+    rm_tree_shell(dir);
+    free(dir);
+
+    CHECK(first_seen, "first backgroundTask end hook must fire");
+    CHECK(second_seen, "second backgroundTask end hook must fire");
+    CHECK(parsed_ok, "BACKGROUND_TIMESTAMP_KEY_CAPGO must be stored as an integer string");
+    CHECK(stored_ts >= t0 && stored_ts < t_before_release,
+          "expected stored_ts in [%" PRId64 ", %" PRId64 "), got %" PRId64, t0, t_before_release, stored_ts);
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct {
     const char *name;
@@ -7712,6 +7893,7 @@ int main(int argc, char **argv) {
         {"44_atomic_retry_charge_flag", test_44_atomic_retry_charge_flag},
         {"45_connect_framing_and_env_proxy", test_45_connect_framing_and_env_proxy},
         {"46_torture_hardening", test_46_torture_hardening},
+        {"47_app_background_timestamp_capture", test_47_app_background_timestamp_capture},
     };
     /* Count passing tests cleanly via pass counter rather than assuming 1 failed test */
     int passed = 0;

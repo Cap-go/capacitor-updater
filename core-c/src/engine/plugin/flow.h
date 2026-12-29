@@ -9,6 +9,7 @@
 #define CG_PLUGIN_FLOW_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "bundle.h"
 #include "engine/engine_api.h"
@@ -39,7 +40,7 @@ char *cg_flow_stored_native_build(cg_engine *engine);
 void cg_flow_persist_native_build_version(cg_engine *engine);
 void cg_flow_app_moved_to_foreground(cg_engine *engine);
 void cg_flow_background_splash(cg_engine *engine);
-void cg_flow_background_work(cg_engine *engine);
+void cg_flow_background_work(cg_engine *engine, int64_t background_at_ms);
 void cg_flow_app_terminated(cg_engine *engine);
 void cg_flow_install_next(cg_engine *engine);
 bool cg_flow_should_use_direct_update(cg_engine *engine);
