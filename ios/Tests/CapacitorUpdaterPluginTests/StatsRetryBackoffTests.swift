@@ -336,6 +336,30 @@ final class StatsRetryBackoffTests: XCTestCase {
         XCTAssertEqual(try persistedActions(), ["a", "b"], "a missing file must be rewritten")
     }
 
+    func testDeleteBurstPreservesInFlightFailureAcrossRetry() throws {
+        let updater = makeUpdater()
+        updater.sendStats(action: "download_fail", versionName: "previous")
+        for index in 0..<198 {
+            updater.sendStats(action: "delete", versionName: "obsolete-\(index)")
+        }
+        let firstBatch: [String?] = ["download_fail"] + Array(repeating: "delete", count: 198)
+
+        server.respond { [weak updater] _ in
+            updater?.sendStats(action: "delete", versionName: "last-slot")
+            updater?.sendStats(action: "delete", versionName: "overflow")
+            return .init(status: 503, body: Data())
+        }
+        tick(updater)
+        XCTAssertEqual(batches(), [firstBatch])
+        let expected = firstBatch + ["delete"]
+        XCTAssertEqual(try persistedActions(), expected)
+
+        respond(200)
+        tick(updater, 61)
+        XCTAssertEqual(batches(), [firstBatch, expected])
+        XCTAssertEqual(try persistedActions(), [])
+    }
+
     func testEventQueuedWhileASendFailsIsSaved() throws {
         let updater = makeUpdater()
         server.respond { [weak updater] _ in

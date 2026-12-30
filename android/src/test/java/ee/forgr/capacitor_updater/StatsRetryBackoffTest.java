@@ -295,6 +295,36 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
+    public void deleteBurstPreservesInFlightFailureAcrossRetry() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.sendStats("download_fail", "previous");
+        for (int i = 0; i < 198; i++) {
+            updater.sendStats("delete", "obsolete-" + i);
+        }
+        final List<String> firstBatch = new ArrayList<>();
+        firstBatch.add("download_fail");
+        firstBatch.addAll(Collections.nCopies(198, "delete"));
+
+        response = new MockResponse().setResponseCode(503);
+        whileSending = () -> {
+            updater.sendStats("delete", "last-slot");
+            updater.sendStats("delete", "overflow");
+        };
+        tick(updater);
+        assertEquals(List.of(firstBatch), received);
+        final List<String> expected = new ArrayList<>(firstBatch);
+        expected.add("delete");
+        assertEquals(expected, persistedActions());
+        assertEquals(expected, updater.pendingStatsActionsForTests());
+
+        whileSending = () -> {};
+        response = new MockResponse().setResponseCode(200);
+        ticks(updater, MAX_BACKOFF_SECONDS + 1);
+        assertEquals(List.of(firstBatch, expected), received);
+        assertEquals(List.of(), persistedActions());
+    }
+
+    @Test
     public void eventQueuedWhileASendFailsIsSaved() throws Exception {
         response = new MockResponse().setResponseCode(500);
         final CapgoUpdater updater = newUpdater();
