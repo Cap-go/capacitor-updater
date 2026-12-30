@@ -346,6 +346,19 @@ public class CryptoCipher {
         return -1;
     }
 
+    static boolean isHexString(final String value) {
+        if (value == null || value.isEmpty()) {
+            return false;
+        }
+        final int len = value.length();
+        for (int i = 0; i < len; i++) {
+            if (hexNibble(value.charAt(i)) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static boolean isSha256Hex(final String value) {
         if (value == null || value.length() != 64) {
             return false;

@@ -5808,7 +5808,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     func openAppStoreFromNativeUpdatePrompt() {
         let bundleId = implementation.appId
-        DispatchQueue.global(qos: .background).async {
+        self.runAppStoreLookupWork {
             guard let url = self.makeItunesLookupURL(bundleId: bundleId) else {
                 self.logger.error("Invalid App Store lookup URL from native update prompt")
                 return
@@ -6166,6 +6166,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     func runGetLatestWork(_ work: @escaping () -> Void) {
         // Explicit getLatest() checks are user-visible cold-start / foreground work.
         // Using `.background` allows iOS QoS scheduling to starve them behind lower-priority tasks.
+        DispatchQueue.global(qos: .userInitiated).async(execute: work)
+    }
+
+    func runAppStoreLookupWork(_ work: @escaping () -> Void) {
+        // User-facing App Store lookups/prompts must not be starved behind lower-priority background tasks.
         DispatchQueue.global(qos: .userInitiated).async(execute: work)
     }
 
@@ -7757,7 +7762,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         logger.info("Getting App Store update info for \(bundleId) in country \(country)")
 
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .background).async {
+        self.runAppStoreLookupWork {
             guard let url = self.makeItunesLookupURL(bundleId: bundleId, country: country) else {
                 self.rejectCall(call, message: "Invalid URL for App Store lookup")
                 return
@@ -7885,7 +7890,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if let appId = trimmedAppId, !appId.isEmpty {
             openAppStorePage(url: self.makeAppStoreAppURL(appId: appId))
         } else {
-            DispatchQueue.global(qos: .background).async {
+            self.runAppStoreLookupWork {
                 guard let url = self.makeItunesLookupURL(bundleId: bundleId) else {
                     openFallbackAppStorePage()
                     return

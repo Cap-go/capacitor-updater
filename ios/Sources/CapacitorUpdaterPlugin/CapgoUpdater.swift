@@ -1612,7 +1612,7 @@ import UIKit
     static func manifestPartialURL(cacheFolder: URL, downloadId: String, hash: String, fileName: String) -> URL {
         let owner = CryptoCipher.shortPathKey(downloadId)
         let token = safePartialToken(fileName)
-        if isSafeCacheHash(hash) && hash.count == 64 {
+        if isSafeCacheHash(hash) && hash.utf8.count == 64 {
             return cacheFolder.appendingPathComponent("partial_\(owner)_\(hash)_\(token).tmp", isDirectory: false)
         }
         let digest = CryptoCipher.shortPathKey("\(hash)|\(fileName)")
@@ -3417,21 +3417,8 @@ import UIKit
     // Loaded lazily once per process; missing or invalid JSON is cached as an empty map.
     static let builtinHashesFileName = "ota-builtin-hashes.json"
     private static func isSha256Hex(_ value: String) -> Bool {
-        var text = value
-        guard text.utf8.count == 64 else { return false }
-        let hex = hexBytes
-        return text.withUTF8 { bytes in
-            bytes.allSatisfy { hex[Int($0)] }
-        }
+        value.utf8.count == 64 && isSafeCacheHash(value)
     }
-
-    private static let hexBytes: [Bool] = {
-        var table = [Bool](repeating: false, count: 256)
-        for byte in "0123456789abcdefABCDEF".utf8 {
-            table[Int(byte)] = true
-        }
-        return table
-    }()
 
     private struct BuiltinHashEntry {
         let hash: String
@@ -4399,7 +4386,7 @@ import UIKit
     /// enough for non-empty files; empty files are reused only for the empty SHA-256.
     /// CRC32 (8 hex) is too collision-prone to trust without a re-read.
     static func isReusableCacheFilePath(_ path: String, expectedHash: String) -> Bool {
-        guard isSafeCacheHash(expectedHash), expectedHash.count == 64 else {
+        guard isSafeCacheHash(expectedHash), expectedHash.utf8.count == 64 else {
             return false
         }
         var info = Darwin.stat()
@@ -4416,16 +4403,55 @@ import UIKit
         return Self.isReusableCacheFilePath(url.path, expectedHash: expectedHash)
     }
 
+    private static let asciiZeroSIMD16 = SIMD16<UInt8>(repeating: 0x30)
+    private static let asciiNineSpanSIMD16 = SIMD16<UInt8>(repeating: 9)
+    private static let asciiLowercaseMaskSIMD16 = SIMD16<UInt8>(repeating: 0x20)
+    private static let asciiLowerASIMD16 = SIMD16<UInt8>(repeating: 0x61)
+    private static let asciiHexAlphaSpanSIMD16 = SIMD16<UInt8>(repeating: 5)
+
+    @inline(__always)
+    private static func isAsciiHexByte(_ byte: UInt8) -> Bool {
+        (byte &- 0x30) <= 9 || ((byte | 0x20) &- 0x61) <= 5
+    }
+
     static func isSafeCacheHash(_ hash: String) -> Bool {
-        let count = hash.count
-        guard count == 64 || count == 8 else {
+        let utf8 = hash.utf8
+        let byteCount = utf8.count
+        guard byteCount == 64 || byteCount == 8 else {
             return false
         }
-        return hash.unicodeScalars.allSatisfy { scalar in
-            (0x30...0x39).contains(scalar.value) ||
-                (0x41...0x46).contains(scalar.value) ||
-                (0x61...0x66).contains(scalar.value)
+        if let isValid = utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
+            guard let base = buffer.baseAddress else {
+                return false
+            }
+            if byteCount == 64 {
+                let raw = UnsafeRawPointer(base)
+                let chunk0 = raw.loadUnaligned(fromByteOffset: 0, as: SIMD16<UInt8>.self)
+                let chunk1 = raw.loadUnaligned(fromByteOffset: 16, as: SIMD16<UInt8>.self)
+                let chunk2 = raw.loadUnaligned(fromByteOffset: 32, as: SIMD16<UInt8>.self)
+                let chunk3 = raw.loadUnaligned(fromByteOffset: 48, as: SIMD16<UInt8>.self)
+                let bad0 = ((chunk0 &- asciiZeroSIMD16) .> asciiNineSpanSIMD16)
+                    .& (((chunk0 | asciiLowercaseMaskSIMD16) &- asciiLowerASIMD16) .> asciiHexAlphaSpanSIMD16)
+                let bad1 = ((chunk1 &- asciiZeroSIMD16) .> asciiNineSpanSIMD16)
+                    .& (((chunk1 | asciiLowercaseMaskSIMD16) &- asciiLowerASIMD16) .> asciiHexAlphaSpanSIMD16)
+                let bad2 = ((chunk2 &- asciiZeroSIMD16) .> asciiNineSpanSIMD16)
+                    .& (((chunk2 | asciiLowercaseMaskSIMD16) &- asciiLowerASIMD16) .> asciiHexAlphaSpanSIMD16)
+                let bad3 = ((chunk3 &- asciiZeroSIMD16) .> asciiNineSpanSIMD16)
+                    .& (((chunk3 | asciiLowercaseMaskSIMD16) &- asciiLowerASIMD16) .> asciiHexAlphaSpanSIMD16)
+                return !any(bad0 .| bad1 .| bad2 .| bad3)
+            }
+            var idx = 0
+            while idx < 8 {
+                if !isAsciiHexByte(base[idx]) {
+                    return false
+                }
+                idx &+= 1
+            }
+            return true
+        }) {
+            return isValid
         }
+        return utf8.allSatisfy(isAsciiHexByte)
     }
 
     public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
@@ -9077,20 +9103,57 @@ import UIKit
         return self.getBundleInfo(id: self.getCurrentBundleId())
     }
 
+    static func extractBundleId(fromPath bundlePath: String) -> String {
+        if bundlePath.isEmpty {
+            return BundleInfo.ID_BUILTIN
+        }
+        let utf8 = bundlePath.utf8
+        if let extracted = utf8.withContiguousStorageIfAvailable({ buffer -> String in
+            var index = buffer.count
+            while index > 0 {
+                index &-= 1
+                if buffer[index] == 0x2F {
+                    let start = index &+ 1
+                    if start == buffer.count {
+                        return ""
+                    }
+                    // A non-ASCII byte right after "/" may be a combining mark attached to "/".
+                    // Keep the UTF-8 tail so the id stays one path component.
+                    if buffer[start] >= 0x80 {
+                        return String(decoding: buffer[start..<buffer.count], as: UTF8.self)
+                    }
+                    if let tail = String(bytes: buffer[start..<buffer.count], encoding: .utf8) {
+                        return tail
+                    }
+                    return bundlePath.components(separatedBy: "/").last ?? bundlePath
+                }
+            }
+            return bundlePath
+        }) {
+            return extracted
+        }
+        var index = utf8.endIndex
+        while index > utf8.startIndex {
+            utf8.formIndex(before: &index)
+            if utf8[index] == 0x2F {
+                let afterSlash = utf8.index(after: index)
+                if afterSlash == utf8.endIndex {
+                    return ""
+                }
+                if utf8[afterSlash] >= 0x80 {
+                    return String(bundlePath[afterSlash...])
+                }
+                return String(bundlePath[afterSlash...])
+            }
+        }
+        return bundlePath
+    }
+
     public func getCurrentBundleId() -> String {
         guard let bundlePath: String = UserDefaults.standard.string(forKey: self.CAP_SERVER_PATH) else {
             return BundleInfo.ID_BUILTIN
         }
-        if (bundlePath).isEmpty {
-            return BundleInfo.ID_BUILTIN
-        }
-        // Split on the last UTF-8 `/` so an id that starts with a combining mark stays one component.
-        // A trailing slash still yields the empty last component, matching `components(separatedBy:)`.
-        let utf8 = bundlePath.utf8
-        if let lastSlash = utf8.lastIndex(of: 0x2F) {
-            return String(bundlePath[utf8.index(after: lastSlash)...])
-        }
-        return bundlePath
+        return Self.extractBundleId(fromPath: bundlePath)
     }
 
     public func isUsingBuiltin() -> Bool {
