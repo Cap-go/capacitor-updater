@@ -6416,13 +6416,49 @@ public class CapgoUpdater {
         }
     }
 
+    /** Immutable startup stats identity captured before dispatching async telemetry work. */
+    static final class StatsSnapshot {
+
+        final String versionName;
+        final String appId;
+        final String customId;
+        final String defaultChannel;
+        final boolean previewSession;
+        final String statsUrl;
+
+        StatsSnapshot(
+            final String versionName,
+            final String appId,
+            final String customId,
+            final String defaultChannel,
+            final boolean previewSession,
+            final String statsUrl
+        ) {
+            this.versionName = versionName == null ? "" : versionName;
+            this.appId = appId == null ? "" : appId;
+            this.customId = customId == null ? "" : customId;
+            this.defaultChannel = defaultChannel == null ? "" : defaultChannel;
+            this.previewSession = previewSession;
+            this.statsUrl = statsUrl == null ? "" : statsUrl;
+        }
+    }
+
+    StatsSnapshot captureStatsSnapshot() {
+        final BundleInfo current = this.getCurrentBundle();
+        final String currentVersion = current == null ? "" : current.getVersionName();
+        return new StatsSnapshot(currentVersion, this.appId, this.customId, this.defaultChannel, this.previewSession, this.statsUrl);
+    }
+
     /** Whether sendStats would queue an event right now (not stopped, not previewing, stats URL set). */
     boolean canQueueStats() {
         return !this.statsStopped.get() && !this.previewSession && this.hasStatsUrl();
     }
 
     private boolean hasStatsUrl() {
-        final String url = this.statsUrl;
+        return hasStatsUrl(this.statsUrl);
+    }
+
+    private static boolean hasStatsUrl(final String url) {
         return url != null && !url.isEmpty();
     }
 
@@ -7201,25 +7237,54 @@ public class CapgoUpdater {
         final Map<String, String> metadata,
         final Runnable onSent
     ) {
+        return this.enqueueStatsInternal(action, versionName, oldVersionName, metadata, onSent, null);
+    }
+
+    boolean enqueueStatsWithSnapshot(
+        final String action,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final StatsSnapshot snapshot
+    ) {
+        if (snapshot == null) {
+            return false;
+        }
+        return this.enqueueStatsInternal(action, snapshot.versionName, oldVersionName, metadata, null, snapshot);
+    }
+
+    private boolean enqueueStatsInternal(
+        final String action,
+        final String versionName,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final Runnable onSent,
+        final StatsSnapshot snapshot
+    ) {
         if (statsStopped.get()) {
             return false;
         }
 
-        if (this.previewSession) {
+        final boolean isPreview = snapshot != null ? snapshot.previewSession : this.previewSession;
+        if (isPreview) {
             if (logger != null) {
                 logger.debug("Skipping sendStats during preview session.");
             }
             return false;
         }
 
-        String statsUrl = this.statsUrl;
-        if (statsUrl == null || statsUrl.isEmpty()) {
+        final String effectiveStatsUrl = snapshot != null ? snapshot.statsUrl : this.statsUrl;
+        if (!hasStatsUrl(effectiveStatsUrl)) {
             return false;
         }
 
         JSONObject json;
         try {
-            json = this.createInfoObject();
+            json = this.createInfoObject(snapshot != null ? snapshot.appId : null);
+            if (snapshot != null) {
+                json.put("app_id", snapshot.appId);
+                json.put("custom_id", snapshot.customId);
+                json.put("defaultChannel", snapshot.defaultChannel);
+            }
             json.put("version_name", versionName);
             json.put("old_version_name", oldVersionName);
             json.put("action", action);
@@ -7236,7 +7301,9 @@ public class CapgoUpdater {
         }
 
         synchronized (statsQueue) {
-            if (!canQueueStats()) {
+            final boolean allowed =
+                snapshot != null ? !this.statsStopped.get() && !snapshot.previewSession && hasStatsUrl(snapshot.statsUrl) : canQueueStats();
+            if (!allowed) {
                 return false;
             }
             while (statsQueue.size() >= MAX_PENDING_STATS) {

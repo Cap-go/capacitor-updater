@@ -29,7 +29,6 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -163,14 +162,23 @@ public class AndroidRuntimePerfTest {
         return (List<?>) queueField.get(updater);
     }
 
+    private static JSONObject findQueuedStatsEvent(final CapgoUpdater updater, final String action) throws Exception {
+        for (final Object queued : getStatsQueue(updater)) {
+            final Field eventField = queued.getClass().getDeclaredField("event");
+            eventField.setAccessible(true);
+            final JSONObject event = (JSONObject) eventField.get(queued);
+            if (action.equals(event.optString("action"))) {
+                return event;
+            }
+        }
+        return null;
+    }
+
     @Test
     public void startConfiguredUpdaterOffloadsAppExitReasonsOffCallerThreadAndDeliversStats() throws Exception {
         final CountDownLatch ipcEntered = new CountDownLatch(1);
         final CountDownLatch allowIpcFinish = new CountDownLatch(1);
         final AtomicReference<Thread> ipcThread = new AtomicReference<>();
-        final AtomicReference<String> deliveredAction = new AtomicReference<>();
-        final AtomicReference<String> deliveredVersion = new AtomicReference<>();
-        final AtomicReference<Map<String, String>> deliveredMetadata = new AtomicReference<>();
 
         final ActivityManager activityManager = blockingExitManager(
             Collections.singletonList(mockCrashExitInfo(987_654_321L)),
@@ -194,31 +202,8 @@ public class AndroidRuntimePerfTest {
             public BundleInfo getCurrentBundle() {
                 return new BundleInfo("bundle-1", "1.2.3", BundleStatus.SUCCESS, "", "");
             }
-
-            @Override
-            boolean enqueueStats(
-                final String action,
-                final String versionName,
-                final String oldVersionName,
-                final Map<String, String> metadata,
-                final Runnable onSent
-            ) {
-                if ("app_crash".equals(action)) {
-                    deliveredAction.set(action);
-                    deliveredVersion.set(versionName);
-                    deliveredMetadata.set(metadata);
-                }
-                return true;
-            }
         };
-        updater.statsUrl = "https://stats.example.invalid";
-        updater.appId = "com.example.perf";
-        updater.versionBuild = "1.0.0";
-        updater.versionCode = "100";
-        updater.pluginVersion = "9.1.9";
-        updater.prefs = prefs;
-        updater.editor = prefs.edit();
-        updater.appContext = wrappedContext;
+        configureUpdaterForStats(updater, wrappedContext, prefs, true);
 
         final PluginConfig pluginConfig = mock(PluginConfig.class);
         when(pluginConfig.getBoolean(anyString(), anyBoolean())).thenAnswer((inv) -> inv.getArgument(1));
@@ -265,11 +250,13 @@ public class AndroidRuntimePerfTest {
             allowIpcFinish.countDown();
             drainIo(updater);
 
-            assertEquals("app_crash", deliveredAction.get());
-            assertEquals("1.2.3", deliveredVersion.get());
-            assertEquals("crash", deliveredMetadata.get().get("exit_reason"));
-            assertEquals("4242", deliveredMetadata.get().get("pid"));
-            assertEquals("987654321", deliveredMetadata.get().get("exit_timestamp"));
+            final JSONObject crashEvent = findQueuedStatsEvent(updater, "app_crash");
+            assertNotNull("Exit stats event should be enqueued asynchronously", crashEvent);
+            assertEquals("1.2.3", crashEvent.getString("version_name"));
+            final JSONObject metadata = crashEvent.getJSONObject("metadata");
+            assertEquals("crash", metadata.getString("exit_reason"));
+            assertEquals("4242", metadata.getString("pid"));
+            assertEquals("987654321", metadata.getString("exit_timestamp"));
             assertEquals(987_654_321L, prefs.getLong("CapacitorUpdater.lastReportedAppExitTimestamp", 0L));
         } finally {
             allowIpcFinish.countDown();
@@ -358,11 +345,10 @@ public class AndroidRuntimePerfTest {
     }
 
     @Test
-    public void exitReporterAttributesCrashToStartupBundleVersionEvenAfterBundleChange() throws Exception {
+    public void exitReporterPreservesStartupIdentityAndAdmitsAfterPostStartupPreviewTransition() throws Exception {
         final CountDownLatch ipcEntered = new CountDownLatch(1);
         final CountDownLatch allowIpcFinish = new CountDownLatch(1);
         final AtomicReference<String> activeVersion = new AtomicReference<>("1.2.3");
-        final AtomicReference<String> reportedVersion = new AtomicReference<>();
 
         final ActivityManager activityManager = blockingExitManager(
             Collections.singletonList(mockCrashExitInfo(777_000L)),
@@ -381,22 +367,12 @@ public class AndroidRuntimePerfTest {
             public BundleInfo getCurrentBundle() {
                 return new BundleInfo("bundle-active", activeVersion.get(), BundleStatus.SUCCESS, "", "");
             }
-
-            @Override
-            boolean enqueueStats(
-                final String action,
-                final String versionName,
-                final String oldVersionName,
-                final Map<String, String> metadata,
-                final Runnable onSent
-            ) {
-                if ("app_crash".equals(action)) {
-                    reportedVersion.set(versionName);
-                }
-                return true;
-            }
         };
-        configureUpdaterForStats(updater, wrappedContext, prefs, false);
+        configureUpdaterForStats(updater, wrappedContext, prefs, true);
+        updater.appId = "com.example.appA";
+        updater.customId = "custom-startup";
+        updater.defaultChannel = "production";
+        updater.previewSession = false;
         final CapacitorUpdaterPlugin plugin = createExitReporterPlugin(wrappedContext, prefs, updater, logger);
 
         try {
@@ -405,12 +381,21 @@ public class AndroidRuntimePerfTest {
             reportMethod.invoke(plugin);
 
             assertTrue("ActivityManager IPC should be in flight", ipcEntered.await(5, TimeUnit.SECONDS));
-            // Simulate concurrent bundle switch (set/reset/pending install) before the background task enqueues stats.
+            // Mutate bundle version, appId, customId, channel, and previewSession while IPC is in flight.
             activeVersion.set("2.0.0");
+            updater.appId = "com.example.appB";
+            updater.customId = "custom-after";
+            updater.defaultChannel = "beta";
+            updater.previewSession = true;
             allowIpcFinish.countDown();
             drainIo(updater);
 
-            assertEquals("Prior crash must be attributed to startup bundle version", "1.2.3", reportedVersion.get());
+            final JSONObject crashEvent = findQueuedStatsEvent(updater, "app_crash");
+            assertNotNull("Normal-startup exit must still be admitted after later preview transition", crashEvent);
+            assertEquals("1.2.3", crashEvent.getString("version_name"));
+            assertEquals("com.example.appA", crashEvent.getString("app_id"));
+            assertEquals("custom-startup", crashEvent.getString("custom_id"));
+            assertEquals("production", crashEvent.getString("defaultChannel"));
             assertEquals(777_000L, prefs.getLong("CapacitorUpdater.lastReportedAppExitTimestamp", 0L));
         } finally {
             allowIpcFinish.countDown();

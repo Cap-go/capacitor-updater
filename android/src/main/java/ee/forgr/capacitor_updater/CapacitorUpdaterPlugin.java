@@ -2877,9 +2877,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final Context appContext = rawContext.getApplicationContext();
         final Context reportContext = appContext != null ? appContext : rawContext;
         final Logger localLogger = this.logger;
-        final BundleInfo currentBundle = updater.getCurrentBundle();
-        final String startupVersionName = currentBundle == null ? "" : currentBundle.getVersionName();
-        final boolean startupPreviewSession = updater.previewSession;
+        final CapgoUpdater.StatsSnapshot startupStatsSnapshot = updater.captureStatsSnapshot();
 
         updater.executeIo(() -> {
             if (this.destroyed) {
@@ -2891,8 +2889,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 updater,
                 localLogger,
                 LAST_REPORTED_APP_EXIT_TIMESTAMP_PREF_KEY,
-                startupVersionName,
-                startupPreviewSession
+                startupStatsSnapshot
             );
         });
     }

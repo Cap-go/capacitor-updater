@@ -29,10 +29,9 @@ final class AndroidAppExitReporter {
         final CapgoUpdater implementation,
         final Logger logger,
         final String lastReportedAppExitTimestampPrefKey,
-        final String versionName,
-        final boolean previewSession
+        final CapgoUpdater.StatsSnapshot startupStatsSnapshot
     ) {
-        if (context == null || prefs == null || implementation == null) {
+        if (context == null || prefs == null || implementation == null || startupStatsSnapshot == null) {
             return;
         }
         try {
@@ -59,7 +58,6 @@ final class AndroidAppExitReporter {
             pendingExits.sort(Comparator.comparingLong(ApplicationExitInfo::getTimestamp));
 
             long newestReportedTimestamp = lastReportedTimestamp;
-            final String resolvedVersionName = versionName == null ? "" : versionName;
 
             for (final ApplicationExitInfo exitInfo : pendingExits) {
                 final String action = CapacitorUpdaterPlugin.statsActionForApplicationExitReason(exitInfo.getReason());
@@ -68,8 +66,8 @@ final class AndroidAppExitReporter {
                 }
 
                 if (
-                    !previewSession &&
-                    !implementation.enqueueStats(action, resolvedVersionName, "", buildApplicationExitMetadata(exitInfo), null)
+                    !startupStatsSnapshot.previewSession &&
+                    !implementation.enqueueStatsWithSnapshot(action, "", buildApplicationExitMetadata(exitInfo), startupStatsSnapshot)
                 ) {
                     break;
                 }
