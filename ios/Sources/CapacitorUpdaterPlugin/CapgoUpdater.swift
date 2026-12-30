@@ -2860,7 +2860,18 @@ import UIKit
         guard let entry = hashes[relativePath] else {
             return nil
         }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        let path = fileURL.path
+        // Only shortcut plain local file URLs. Keep Foundation's verdict for links,
+        // missing files, stale sizes and paths requiring URL decoding.
+        if let expectedSize = entry.size, fileURL.baseURL == nil,
+           fileURL.absoluteString.utf8.elementsEqual(("file://" + path).utf8),
+           !path.utf8.contains(0), !path.utf8.contains(UInt8(ascii: "%")) {
+            var info = Darwin.stat()
+            if Darwin.lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size == expectedSize {
+                return entry.hash.lowercased() == expectedHash.lowercased()
+            }
+        }
+        guard FileManager.default.fileExists(atPath: path) else {
             return false
         }
         if let expectedSize = entry.size {
