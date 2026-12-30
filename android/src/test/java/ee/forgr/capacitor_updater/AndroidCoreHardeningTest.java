@@ -653,6 +653,69 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void writeFileAtomicKeepsSmallReadsThroughEofAndGrowsForLargeFiles() throws Exception {
+        File out = temporary.newFile();
+        for (int size : new int[] { 0, 2048, 8192, 8193, 2 * 1024 * 1024 }) {
+            byte[] data = new byte[size];
+            new java.util.Random(42).nextBytes(data);
+            AtomicInteger largestRead = new AtomicInteger();
+            InputStream input = new ByteArrayInputStream(data) {
+                @Override
+                public int read(byte[] b, int off, int len) {
+                    largestRead.accumulateAndGet(len, Math::max);
+                    return super.read(b, off, len);
+                }
+            };
+            DownloadService.writeFileAtomic(out, input, CryptoCipher.calcChecksum(new ByteArrayInputStream(data)), size);
+            assertEquals(size <= 8193 ? 8192 : CryptoCipher.ioBufferBytes(), largestRead.get());
+            assertArrayEquals(data, Files.readAllBytes(out.toPath()));
+        }
+    }
+
+    @Test
+    public void writeFileAtomicHandlesShortReadsAndPreservesTargetOnFailure() throws Exception {
+        File dir = temporary.newFolder();
+        File out = new File(dir, "asset");
+        byte[] data = new byte[32769];
+        new java.util.Random(42).nextBytes(data);
+        String hash = CryptoCipher.calcChecksum(new ByteArrayInputStream(data));
+        InputStream shortReads = new ByteArrayInputStream(data) {
+            @Override
+            public int read(byte[] b, int off, int len) {
+                return super.read(b, off, Math.min(len, 509));
+            }
+        };
+        DownloadService.writeFileAtomic(out, shortReads, hash, data.length);
+        assertArrayEquals(data, Files.readAllBytes(out.toPath()));
+
+        byte[] original = { 7 };
+        Files.write(out.toPath(), original);
+        assertThrows(IOException.class, () -> DownloadService.writeFileAtomic(out, new ByteArrayInputStream(data), hash, data.length - 1));
+        assertThrows(IOException.class, () ->
+            DownloadService.writeFileAtomic(out, new ByteArrayInputStream(data, 0, data.length - 1), hash)
+        );
+        InputStream dropped = new java.io.FilterInputStream(new ByteArrayInputStream(data)) {
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (in.available() < data.length) {
+                    throw new SocketException("connection reset");
+                }
+                return super.read(b, off, len);
+            }
+        };
+        assertThrows(SocketException.class, () -> DownloadService.writeFileAtomic(out, dropped, hash));
+        ByteArrayInputStream interrupted = new ByteArrayInputStream(data);
+        IOException stopped = assertThrows(IOException.class, () ->
+            DownloadService.writeFileAtomic(out, interrupted, hash, data.length, () -> interrupted.available() == 0)
+        );
+        assertEquals("download_stopped", stopped.getMessage());
+        data[data.length - 1] ^= 1;
+        assertThrows(IOException.class, () -> DownloadService.writeFileAtomic(out, new ByteArrayInputStream(data), hash));
+        assertArrayEquals(original, Files.readAllBytes(out.toPath()));
+        assertArrayEquals(new String[] { "asset" }, dir.list());
+    }
+
+    @Test
     public void writeFileAtomicAndDecompressBrotliEnforceSizeCapAndErrorClassification() throws Exception {
         File dir = temporary.newFolder("brotli-test");
         File out = new File(dir, "out.bin");

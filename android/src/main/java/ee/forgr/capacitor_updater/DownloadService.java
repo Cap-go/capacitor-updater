@@ -3954,9 +3954,9 @@ public class DownloadService extends Worker {
         File tempFile = File.createTempFile("capgo-", ".tmp", targetFile.getParentFile());
 
         try {
-            // Okio's default segment is 8 KiB. Copy with 256 KiB so 8 MiB wrapper unwraps
-            // are not 1000 tiny writes.
-            byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+            // Wait for a second full read so an exact 8 KiB file stays small through EOF.
+            final int initialBufferSize = 8 * 1024;
+            byte[] buffer = new byte[initialBufferSize];
             MessageDigest digest = null;
             if (expectedChecksum != null && !expectedChecksum.isEmpty()) {
                 try {
@@ -3980,6 +3980,9 @@ public class DownloadService extends Worker {
                         digest.update(buffer, 0, n);
                     }
                     fos.write(buffer, 0, n);
+                    if (buffer.length == initialBufferSize && n == initialBufferSize && totalWritten >= 2L * initialBufferSize) {
+                        buffer = new byte[CryptoCipher.ioBufferBytes()];
+                    }
                 }
             }
             if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
