@@ -529,7 +529,11 @@ final class UpdateLifecycleTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
         resetRetryState()
+        CapgoUpdater.retryWallClock = { [unowned self] in self.hours * 3600 }
     }
+
+    /// The wall clock of the retry budget, in hours. Tests that move it never wait.
+    private var hours = 500_000.0
 
     /// A new plugin and updater, like a new process: only UserDefaults survives.
     private func startApp() throws {
@@ -549,6 +553,7 @@ final class UpdateLifecycleTests: XCTestCase {
     }
 
     override func tearDown() {
+        CapgoUpdater.retryWallClock = { Date().timeIntervalSince1970 }
         plugin.clearDeferredBackgroundWork()
         plugin.onReload = nil
         updater.onDownloadTransfer = nil
@@ -2172,5 +2177,91 @@ final class UpdateLifecycleTests: XCTestCase {
 
         XCTAssertEqual(updater.setErrorCalls, 1)
         XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 0)
+    }
+
+    // MARK: - One automatic try per day after the cap
+
+    /// Two launches `after` hours later; returns how many downloads they started.
+    private func downloads(after: Double, bundleStarts: Bool = false) throws -> Int {
+        hours += after
+        let offer = latest(version: "2.0.0")
+        let first = try launch(offer: offer, bundleStarts: bundleStarts, leftover: rolledBackRecord())
+        return bundleStarts ? first : first + (try launch(offer: offer, bundleStarts: false, leftover: rolledBackRecord()))
+    }
+
+    func testCappedVersionGetsOneTryPerDay() throws {
+        XCTAssertEqual(try launchUntilCapped(offer: latest(version: "2.0.0")), maxDownloads)
+
+        XCTAssertEqual(try downloads(after: 23.9), 0, "before 24 h")
+        XCTAssertEqual(try downloads(after: 0.2), 1, "after 24 h, once")
+        XCTAssertEqual(try downloads(after: 23.9), 0, "right after the daily try")
+        XCTAssertEqual(try downloads(after: 24 * 30), 1, "missed days are not saved up")
+    }
+
+    func testBrokenVersionCostsOneDownloadPerDayAfterTheCap() throws {
+        var perDay: [Int] = []
+        let start = hours
+        for day in 0..<7 {
+            hours = start + Double(day) * 24
+            var count = 0
+            for _ in 0..<6 {
+                let isFirst = perDay.isEmpty && count == 0
+                count += try launch(offer: latest(version: "2.0.0"), bundleStarts: false, leftover: isFirst ? nil : rolledBackRecord())
+                hours += 2
+            }
+            perDay.append(count)
+        }
+        XCTAssertEqual(perDay, [4, 1, 1, 1, 1, 1, 1])
+    }
+
+    func testSlowDeviceRecoversOnTheDailyTry() throws {
+        _ = try launchUntilCapped(offer: latest(version: "2.0.0"))
+
+        XCTAssertEqual(try downloads(after: 24, bundleStarts: true), 1)
+
+        XCTAssertEqual(updater.currentBundleValue.getVersionName(), "2.0.0")
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 0)
+        XCTAssertNil(UserDefaults.standard.object(forKey: "capgo_incomplete_retry_time_2.0.0"))
+    }
+
+    func testKillBetweenTheDailyChargeAndTheDownloadStillSpendsTheTry() throws {
+        _ = try launchUntilCapped(offer: latest(version: "2.0.0"))
+        hours += 24
+        // The process dies right after the charge.
+        XCTAssertTrue(updater.chargeIncompleteDownloadRetry(version: "2.0.0", admittedRetry: true))
+        XCTAssertFalse(updater.chargeIncompleteDownloadRetry(version: "2.0.0", admittedRetry: true), "a concurrent check")
+
+        XCTAssertEqual(try downloads(after: 23.9), 0)
+        XCTAssertEqual(try downloads(after: 0.2), 1)
+    }
+
+    func testClockChangesUnlockAtMostOneTryEach() throws {
+        _ = try launchUntilCapped(offer: latest(version: "2.0.0"))
+
+        XCTAssertEqual(try downloads(after: -24 * 3650), 1, "ten years back")
+        XCTAssertEqual(try downloads(after: 23.9), 0, "not blocked until the old time")
+        XCTAssertEqual(try downloads(after: 0.2), 1)
+        XCTAssertEqual(try downloads(after: 24 * 3650), 1, "ten years forward")
+        XCTAssertEqual(try downloads(after: 23.9), 0)
+        XCTAssertEqual(try downloads(after: -2), 0, "back by less than the time waited")
+        XCTAssertEqual(try downloads(after: 2.2), 1)
+    }
+
+    func testIntegrityBlockedVersionGetsNoDailyTry() throws {
+        _ = try launchUntilCapped(offer: latest(version: "2.0.0"))
+        updater.markIntegrityBlockedVersion(version: "2.0.0")
+
+        XCTAssertEqual(try downloads(after: 24 * 30), 0)
+        XCTAssertFalse(updater.chargeIncompleteDownloadRetry(version: "2.0.0", admittedRetry: true))
+    }
+
+    func testNativeAppUpdateAfterADailyTryRestoresTheFullBudget() throws {
+        _ = try launchUntilCapped(offer: latest(version: "2.0.0"))
+        XCTAssertEqual(try downloads(after: 24), 1)
+
+        updater.resetRetryBudgets(forNativeBuild: "2", nativeBuildVersionChanged: true)
+
+        XCTAssertNil(UserDefaults.standard.object(forKey: "capgo_incomplete_retry_time_2.0.0"))
+        XCTAssertEqual(try downloads(after: 0) + downloads(after: 0) + downloads(after: 0), maxDownloads)
     }
 }

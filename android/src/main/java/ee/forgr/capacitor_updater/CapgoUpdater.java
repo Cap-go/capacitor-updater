@@ -625,7 +625,15 @@ public class CapgoUpdater {
      * Checksum/signature blocks use {@link #markIntegrityBlockedVersion}.
      */
     public static final int MAX_INCOMPLETE_DOWNLOAD_RETRIES = 3;
+    /** Once a version's budget is spent, one more automatic try is allowed per this period. */
+    static final long EXHAUSTED_RETRY_INTERVAL_MS = 24 * 60 * 60 * 1000L;
+    /** Wall clock, because the period spans restarts and reboots. Replaced in unit tests only. */
+    static volatile LongSupplier retryWallClock = System::currentTimeMillis;
     private static final String INCOMPLETE_RETRY_COUNT_PREFIX = "capgo_incomplete_retry_count_";
+    /** Wall time of the charge that spent the budget, or of the last daily try since. */
+    private static final String INCOMPLETE_RETRY_TIME_PREFIX = "capgo_incomplete_retry_time_";
+    /** A manifest download of this version failed verification. Only rules out the daily try. */
+    private static final String MANIFEST_VERIFICATION_FAILED_PREFIX = "capgo_manifest_verification_failed_";
     private static final String RECOVERED_FAILURE_PREFIX = "capgo_recovered_failure_";
     private static final String INCOMPLETE_FAIL_REPORTED_PREFIX = "capgo_incomplete_fail_reported_";
     private static final String INTEGRITY_BLOCKED_VERSION_PREFIX = "capgo_integrity_blocked_version_";
@@ -639,7 +647,23 @@ public class CapgoUpdater {
         return (Boolean.TRUE.equals(this.previewSession) ? "preview:" : "") + version;
     }
 
+    /** Retries spent. A spent budget has one free slot again while the version's daily try is due. */
     int incompleteDownloadRetryCount(final String version) {
+        final int count = this.storedIncompleteDownloadRetryCount(version);
+        return count >= MAX_INCOMPLETE_DOWNLOAD_RETRIES && this.isDailyRetryDue(version) ? MAX_INCOMPLETE_DOWNLOAD_RETRIES - 1 : count;
+    }
+
+    private boolean isDailyRetryDue(final String version) {
+        final String scoped = this.retryScopedVersion(version);
+        if (this.isIntegrityBlockedVersion(version) || this.prefs.getBoolean(MANIFEST_VERIFICATION_FAILED_PREFIX + scoped, false)) {
+            return false;
+        }
+        final long elapsed = retryWallClock.getAsLong() - this.prefs.getLong(INCOMPLETE_RETRY_TIME_PREFIX + scoped, 0);
+        // Negative: the clock was set back. Waiting for the old time could block for years; the try stores the new time.
+        return elapsed < 0 || elapsed >= EXHAUSTED_RETRY_INTERVAL_MS;
+    }
+
+    private int storedIncompleteDownloadRetryCount(final String version) {
         if (this.prefs == null || version == null || version.isEmpty()) {
             return 0;
         }
@@ -651,8 +675,12 @@ public class CapgoUpdater {
         if (prefsEditor == null || version == null || version.isEmpty()) {
             return;
         }
-        final int next = this.incompleteDownloadRetryCount(version) + 1;
+        // A daily try keeps the count at the maximum and renews the time, in one commit.
+        final int next = Math.min(this.storedIncompleteDownloadRetryCount(version) + 1, MAX_INCOMPLETE_DOWNLOAD_RETRIES);
         prefsEditor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), next);
+        if (next >= MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+            prefsEditor.putLong(INCOMPLETE_RETRY_TIME_PREFIX + this.retryScopedVersion(version), retryWallClock.getAsLong());
+        }
         prefsEditor.commit();
     }
 
@@ -662,6 +690,8 @@ public class CapgoUpdater {
             return;
         }
         prefsEditor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
+        prefsEditor.remove(INCOMPLETE_RETRY_TIME_PREFIX + this.retryScopedVersion(version));
+        prefsEditor.remove(MANIFEST_VERIFICATION_FAILED_PREFIX + this.retryScopedVersion(version));
         prefsEditor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
         prefsEditor.remove(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version));
         prefsEditor.remove(this.integrityBlockedVersionKey(version));
@@ -686,6 +716,7 @@ public class CapgoUpdater {
             for (final String key : this.prefs.getAll().keySet()) {
                 if (
                     key.startsWith(INCOMPLETE_RETRY_COUNT_PREFIX) ||
+                    key.startsWith(INCOMPLETE_RETRY_TIME_PREFIX) ||
                     key.startsWith(INCOMPLETE_RETRY_RESERVATION_PREFIX) ||
                     key.startsWith(RETRY_CHARGE_PENDING_PREFIX)
                 ) {
@@ -793,7 +824,7 @@ public class CapgoUpdater {
             }
             prefsEditor.remove(pendingKey);
             if (refund) {
-                final int refunded = Math.max(0, this.incompleteDownloadRetryCount(version) - 1);
+                final int refunded = Math.max(0, this.storedIncompleteDownloadRetryCount(version) - 1);
                 if (refunded == 0) {
                     prefsEditor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
                 } else {
@@ -867,7 +898,7 @@ public class CapgoUpdater {
             prefsEditor.remove(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version));
         }
         if (!started) {
-            final int refunded = Math.max(0, this.incompleteDownloadRetryCount(version) - 1);
+            final int refunded = Math.max(0, this.storedIncompleteDownloadRetryCount(version) - 1);
             if (refunded == 0) {
                 prefsEditor.remove(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version));
             } else {
@@ -904,6 +935,16 @@ public class CapgoUpdater {
             !version.isEmpty() &&
             this.prefs.getBoolean(this.integrityBlockedVersionKey(version), false)
         );
+    }
+
+    /** Manifest files that fail verification are retried like interruptions, but never earn a daily try. */
+    void markManifestVerificationFailed(final String version) {
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor == null || version == null || version.isEmpty()) {
+            return;
+        }
+        prefsEditor.putBoolean(MANIFEST_VERIFICATION_FAILED_PREFIX + this.retryScopedVersion(version), true);
+        prefsEditor.commit();
     }
 
     void markInterruptedDownloadBundle(final String bundleId) {
@@ -1255,7 +1296,7 @@ public class CapgoUpdater {
      * abandoned files (sandboxed bundle dir). The row and marker stay for retry accounting. Caller holds deleteLock.
      */
     private void removeCappedInterruptedBundleFilesLocked(final String id, final String version) {
-        if (!this.isInterruptedDownloadBundle(id) || this.incompleteDownloadRetryCount(version) < MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
+        if (!this.isInterruptedDownloadBundle(id) || this.storedIncompleteDownloadRetryCount(version) < MAX_INCOMPLETE_DOWNLOAD_RETRIES) {
             return;
         }
         try {
@@ -2910,6 +2951,9 @@ public class CapgoUpdater {
             final String failedDest = failedData.getString(DownloadService.FILEDEST);
             final boolean failedManifest = failedData.getBoolean(DownloadService.IS_MANIFEST, false);
             final boolean failedIncompleteDrain = failedData.getBoolean(DownloadService.INCOMPLETE_DRAIN, false);
+            if (failedData.getBoolean(DownloadService.VERIFICATION_FAILED, false)) {
+                CapgoUpdater.this.markManifestVerificationFailed(observedVersion);
+            }
             // A confirmed pre-request refusal never transferred: refund that attempt's retry charge once.
             CapgoUpdater.this.retireChargedRetryAttempt(
                 observedVersion,

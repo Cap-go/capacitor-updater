@@ -153,6 +153,9 @@ public class DownloadService extends Worker {
     public static final String DOCDIR = "docdir";
     /** Output flag: the worker refused before requesting any byte (the attempt never transferred). */
     public static final String PRE_REQUEST_REFUSAL = "pre_request_refusal";
+    /** Output flag: a manifest entry was invalid, or a file failed decryption or its checksum. */
+    static final String VERIFICATION_FAILED = "verification_failed";
+    private volatile boolean manifestVerificationFailed;
     /** Output flag: manifest worker tasks did not finish draining before shutdown timeout; defer staging cleanup. */
     public static final String INCOMPLETE_DRAIN = "incomplete_drain";
 
@@ -760,6 +763,9 @@ public class DownloadService extends Worker {
         }
         if (dest != null) {
             builder.putString(FILEDEST, dest);
+        }
+        if (manifestVerificationFailed) {
+            builder.putBoolean(VERIFICATION_FAILED, true);
         }
         if (isManifest) {
             builder.putBoolean(IS_MANIFEST, true);
@@ -1426,6 +1432,7 @@ public class DownloadService extends Worker {
             // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
             // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
+            if (owner != null && manifestVerificationFailed) owner.markManifestVerificationFailed(version);
             if (owner != null && !isStopped() && !owner.failRecoveredManifest(id, dest, version, preRequestRefusal, incompleteDrain)) {
                 deleteManifestStagingAfterUnregister = false;
                 return retryFailureSettlement(owner, version, dest);
@@ -1710,6 +1717,7 @@ public class DownloadService extends Worker {
             }
 
             if (hasError.get()) {
+                manifestVerificationFailed = true;
                 throw new IOException("Manifest contains invalid or duplicate file paths");
             }
 
@@ -1792,6 +1800,7 @@ public class DownloadService extends Worker {
                             }
                             if (logger != null) logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
                             recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
+                            if (isVerificationFailure(e)) manifestVerificationFailed = true;
                             hasError.set(true);
                         }
                     });
@@ -2687,6 +2696,23 @@ public class DownloadService extends Worker {
                 }
             }
         }
+    }
+
+    /** As on iOS: bad bytes of a fresh response. A damaged resume (DownloadRetryException) is an interruption. */
+    static boolean isVerificationFailure(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof DownloadRetryException) return false;
+            final String message = cause.getMessage();
+            if (
+                message != null &&
+                (message.contains("Checksum verification failed") ||
+                    message.contains("file decryption failed") ||
+                    message.contains("Empty encrypted data") ||
+                    message.contains("Empty decrypted data") ||
+                    message.contains("no signed ciphertext checksum"))
+            ) return true;
+        }
+        return false;
     }
 
     static boolean isRetryableManifestError(Throwable error) {

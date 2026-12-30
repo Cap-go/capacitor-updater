@@ -74,6 +74,8 @@ public class RollbackRedownloadCapTest {
 
     private static final String BROKEN = "2.0.0";
     private static final int MAX_DOWNLOADS = 1 + CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+    private static final long HOUR_MS = TimeUnit.HOURS.toMillis(1);
+    private static final long START_MS = 1_800_000_000_000L;
 
     private final Map<String, Integer> requests = new ConcurrentHashMap<>();
     private final Map<String, Integer> events = new ConcurrentHashMap<>();
@@ -90,6 +92,9 @@ public class RollbackRedownloadCapTest {
     private volatile String offer;
     private TestPlugin plugin;
     private boolean channelCleanupPending;
+    private volatile long now = START_MS;
+    /** Served for manifest files instead of their content when set. */
+    private volatile MockResponse fileResponse;
 
     private static final class TestPlugin extends CapacitorUpdaterPlugin {
 
@@ -146,6 +151,7 @@ public class RollbackRedownloadCapTest {
 
     @Before
     public void setUp() throws Exception {
+        CapgoUpdater.retryWallClock = () -> this.now;
         this.workers = Executors.newFixedThreadPool(2);
         this.workTasks = Executors.newSingleThreadExecutor();
         WorkManagerTestInitHelper.initializeTestWorkManager(
@@ -188,7 +194,8 @@ public class RollbackRedownloadCapTest {
                         return new MockResponse().setResponseCode(404);
                     }
                     RollbackRedownloadCapTest.this.requests.merge("file", 1, Integer::sum);
-                    return new MockResponse().setBody(new Buffer().write(file));
+                    final MockResponse replacement = RollbackRedownloadCapTest.this.fileResponse;
+                    return replacement != null ? replacement.clone() : new MockResponse().setBody(new Buffer().write(file));
                 }
             }
         );
@@ -197,6 +204,7 @@ public class RollbackRedownloadCapTest {
 
     @After
     public void tearDown() throws Exception {
+        CapgoUpdater.retryWallClock = System::currentTimeMillis;
         try {
             this.stopApp();
         } finally {
@@ -613,5 +621,197 @@ public class RollbackRedownloadCapTest {
 
         assertEquals(2, this.count("zip"));
         assertEquals(1, this.plugin.implementation.incompleteDownloadRetryCount(BROKEN));
+    }
+
+    /** Opens the app twice {@code hours} after the last charge and returns how many archives that downloaded. */
+    private int zipsAfter(final double hours, final boolean bundleStarts) throws Exception {
+        final int before = this.count("zip");
+        this.now += (long) (hours * HOUR_MS);
+        this.openTwice(bundleStarts, true);
+        this.openTwice(bundleStarts, true);
+        return this.count("zip") - before;
+    }
+
+    @Test
+    public void cappedVersionGetsOneTryPerDay() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+        assertEquals(MAX_DOWNLOADS, this.count("zip"));
+
+        assertEquals("before 24 h", 0, this.zipsAfter(23.9, false));
+        assertEquals("after 24 h, once", 1, this.zipsAfter(0.1, false));
+        assertEquals("right after the daily try", 0, this.zipsAfter(23.9, false));
+        assertEquals("missed days are not saved up", 1, this.zipsAfter(24 * 30, false));
+        // Every try is reported like any other rollback; refused checks add nothing.
+        assertEquals(MAX_DOWNLOADS + 2, this.count("update_fail"));
+    }
+
+    @Test
+    public void brokenVersionCostsOneDownloadPerDayAfterTheCap() throws Exception {
+        this.offer(BROKEN, false);
+        final int[] perDay = new int[7];
+
+        for (int day = 0; day < perDay.length; day++) {
+            final int before = this.count("zip");
+            this.now = START_MS + day * 24 * HOUR_MS;
+            for (int launch = 0; launch < 6; launch++) {
+                this.openTwice(false, true);
+                this.now += 2 * HOUR_MS;
+            }
+            perDay[day] = this.count("zip") - before;
+        }
+
+        assertEquals("[4, 1, 1, 1, 1, 1, 1]", java.util.Arrays.toString(perDay));
+    }
+
+    @Test
+    public void slowDeviceRecoversOnTheDailyTry() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+
+        assertEquals(1, this.zipsAfter(24, true));
+
+        assertEquals(BROKEN, this.currentVersion());
+        assertEquals(BundleStatus.SUCCESS, this.plugin.implementation.getCurrentBundle().getStatus());
+        assertEquals(0, this.plugin.implementation.incompleteDownloadRetryCount(BROKEN));
+        for (final String key : prefs().getAll().keySet()) {
+            assertFalse(key, key.startsWith("capgo_incomplete_retry_"));
+        }
+    }
+
+    @Test
+    public void killBetweenTheDailyChargeAndTheDownloadStillSpendsTheTry() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+        this.now += 24 * HOUR_MS;
+        // The process dies right after the charge: nothing is settled or refunded.
+        final CapgoUpdater updater = this.plugin.implementation;
+        assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry(BROKEN, true));
+        assertEquals("a concurrent check", CapgoUpdater.RETRY_REFUSED, updater.chargeIncompleteDownloadRetry(BROKEN, true));
+
+        assertEquals(0, this.zipsAfter(23.9, false));
+        assertEquals(1, this.zipsAfter(0.1, false));
+    }
+
+    @Test
+    public void clockChangesUnlockAtMostOneTryEach() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+
+        assertEquals("ten years back", 1, this.zipsAfter(-24 * 3650, false));
+        assertEquals("not blocked until the old time", 0, this.zipsAfter(23.9, false));
+        assertEquals(1, this.zipsAfter(0.1, false));
+        assertEquals("ten years forward", 1, this.zipsAfter(24 * 3650, false));
+        assertEquals(0, this.zipsAfter(23.9, false));
+        assertEquals("back by less than the time waited", 0, this.zipsAfter(-2, false));
+        assertEquals(1, this.zipsAfter(2.1, false));
+    }
+
+    @Test
+    public void zipThatFailsItsChecksumGetsNoDailyTry() throws Exception {
+        this.offer(BROKEN, false);
+        this.offer = new JSONObject(this.offer).put("checksum", sha256(new byte[] { 1 })).toString();
+        this.failUntilCapped();
+        assertEquals(MAX_DOWNLOADS, this.count("zip"));
+        assertTrue(this.plugin.implementation.isIntegrityBlockedVersion(BROKEN));
+
+        assertEquals(0, this.zipsAfter(24 * 30, false));
+    }
+
+    @Test
+    public void manifestThatFailsVerificationGetsNoDailyTry() throws Exception {
+        this.offer(BROKEN, true);
+        this.fileResponse = new MockResponse().setBody("tampered");
+        this.failUntilCapped();
+        assertEquals(MAX_DOWNLOADS, this.count("download_manifest_start"));
+
+        this.now += 24 * 30 * HOUR_MS;
+        this.openTwice(false, true);
+
+        assertEquals(MAX_DOWNLOADS, this.count("download_manifest_start"));
+    }
+
+    @Test
+    public void interruptedManifestGetsADailyTry() throws Exception {
+        this.offer(BROKEN, true);
+        this.fileResponse = new MockResponse().setResponseCode(404);
+        this.failUntilCapped();
+        assertEquals(MAX_DOWNLOADS, this.count("download_manifest_start"));
+
+        this.now += 24 * HOUR_MS;
+        this.openTwice(false, true);
+        this.openTwice(false, true);
+
+        assertEquals(MAX_DOWNLOADS + 1, this.count("download_manifest_start"));
+    }
+
+    @Test
+    public void backgroundWorkerFollowsTheDailyRule() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+        this.now += 24 * HOUR_MS;
+
+        assertEquals("installed", this.runBackgroundWorker());
+        assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
+
+        // The next launch rolls it back. Neither the plugin nor the worker gets another try that day.
+        this.openTwice(false, true);
+        this.now += 23 * HOUR_MS;
+        this.openTwice(false, true);
+        assertEquals("failed", this.runBackgroundWorker());
+        assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
+        assertTrue("nothing is scheduled for the next try", unfinishedWork(System.nanoTime() + TimeUnit.SECONDS.toNanos(30)).isEmpty());
+    }
+
+    @Test
+    public void refundOfADailyTryReturnsOnlyThatTry() throws Exception {
+        this.startApp(true);
+        final CapgoUpdater updater = this.plugin.implementation;
+        for (int retry = 0; retry < CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES; retry++) {
+            updater.chargeIncompleteDownloadRetry(BROKEN, true);
+        }
+        this.now += 24 * HOUR_MS;
+        assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry(BROKEN, true));
+        // The worker can refuse days later, when the next daily try is already due.
+        this.now += 48 * HOUR_MS;
+        updater.settleIncompleteDownloadRetry(BROKEN, true, false, false);
+
+        assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry(BROKEN, true));
+        assertEquals(CapgoUpdater.RETRY_REFUSED, updater.chargeIncompleteDownloadRetry(BROKEN, true));
+    }
+
+    @Test
+    public void previewSessionKeepsItsOwnDailyTry() throws Exception {
+        this.startApp(true);
+        final CapgoUpdater updater = this.plugin.implementation;
+        for (final boolean preview : new boolean[] { false, true }) {
+            updater.previewSession = preview;
+            for (int retry = 0; retry < CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES; retry++) {
+                updater.chargeIncompleteDownloadRetry(BROKEN, true);
+            }
+        }
+        this.now += 24 * HOUR_MS;
+
+        assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry(BROKEN, true));
+        assertEquals(CapgoUpdater.RETRY_REFUSED, updater.chargeIncompleteDownloadRetry(BROKEN, true));
+        updater.previewSession = false;
+        assertEquals(CapgoUpdater.RETRY_CHARGED, updater.chargeIncompleteDownloadRetry(BROKEN, true));
+    }
+
+    @Test
+    public void verificationFailuresAreToldApartFromInterruptions() {
+        for (final String message : new String[] {
+            CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH,
+            "Checksum verification failed expected: a calculated: b",
+            "AES file decryption failed: bad key",
+            "Empty decrypted data"
+        }) {
+            final Exception bad = new java.io.IOException(message);
+            assertTrue(message, DownloadService.isVerificationFailure(new java.io.IOException("Error in downloadAndVerify", bad)));
+            // A damaged resume is an interruption, as on iOS.
+            assertFalse(message, DownloadService.isVerificationFailure(new DownloadService.DownloadRetryException("resumed", bad)));
+        }
+        assertFalse(DownloadService.isVerificationFailure(new java.net.SocketTimeoutException("timeout")));
+        assertFalse(DownloadService.isVerificationFailure(new java.io.IOException("Unexpected response code: 404")));
     }
 }

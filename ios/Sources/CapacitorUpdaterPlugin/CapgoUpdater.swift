@@ -5606,7 +5606,13 @@ import UIKit
     /// Automatic re-downloads of a version whose download was interrupted or whose bundle was rolled back.
     /// Checksum/signature blocks use `markIntegrityBlockedVersion(version:)`.
     public static let maxIncompleteDownloadRetries = 3
+    /// Once a version's budget is spent, one more automatic try is allowed per this period.
+    static let exhaustedRetryInterval: TimeInterval = 24 * 60 * 60
+    /// Wall clock, because the period spans restarts and reboots. Replaced in unit tests only.
+    static var retryWallClock: () -> TimeInterval = { Date().timeIntervalSince1970 }
     private let incompleteRetryCountPrefix = "capgo_incomplete_retry_count_"
+    /// Wall time of the charge that spent the budget, or of the last daily try since.
+    private let incompleteRetryTimePrefix = "capgo_incomplete_retry_time_"
     private let incompleteFailReportedPrefix = "capgo_incomplete_fail_reported_"
     private let integrityBlockedVersionPrefix = "capgo_integrity_blocked_version_"
     private let interruptedDownloadBundlePrefix = "capgo_interrupted_download_bundle_"
@@ -5614,7 +5620,24 @@ import UIKit
     /// Native build the retry budgets were last reset for. Absent until a first native update.
     static let retryBudgetNativeBuildKey = "capgo_retry_budget_native_build"
 
+    /// Retries spent. A spent budget has one free slot again while the version's daily try is due.
     func incompleteDownloadRetryCount(version: String) -> Int {
+        let count = self.storedIncompleteDownloadRetryCount(version: version)
+        return count >= Self.maxIncompleteDownloadRetries && self.isDailyRetryDue(scoped: self.retryScopedVersion(version))
+            ? Self.maxIncompleteDownloadRetries - 1
+            : count
+    }
+
+    private func isDailyRetryDue(scoped: String) -> Bool {
+        guard !UserDefaults.standard.bool(forKey: integrityBlockedVersionPrefix + scoped) else {
+            return false
+        }
+        let elapsed = Self.retryWallClock() - UserDefaults.standard.double(forKey: incompleteRetryTimePrefix + scoped)
+        // Negative: the clock was set back. Waiting for the old time could block for years; the try stores the new time.
+        return elapsed < 0 || elapsed >= Self.exhaustedRetryInterval
+    }
+
+    private func storedIncompleteDownloadRetryCount(version: String) -> Int {
         guard !version.isEmpty else {
             return 0
         }
@@ -5625,8 +5648,17 @@ import UIKit
         guard !version.isEmpty else {
             return
         }
-        let next = self.incompleteDownloadRetryCount(version: version) + 1
-        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
+        self.storeNextRetryCount(scoped: self.retryScopedVersion(version))
+    }
+
+    /// A daily try keeps the count at the maximum and renews the time.
+    private func storeNextRetryCount(scoped: String) {
+        let count = UserDefaults.standard.integer(forKey: incompleteRetryCountPrefix + scoped)
+        let next = min(max(0, count) + 1, Self.maxIncompleteDownloadRetries)
+        if next >= Self.maxIncompleteDownloadRetries {
+            UserDefaults.standard.set(Self.retryWallClock(), forKey: incompleteRetryTimePrefix + scoped)
+        }
+        UserDefaults.standard.set(next, forKey: incompleteRetryCountPrefix + scoped)
         UserDefaults.standard.synchronize()
     }
 
@@ -5635,6 +5667,7 @@ import UIKit
             return
         }
         UserDefaults.standard.removeObject(forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
+        UserDefaults.standard.removeObject(forKey: incompleteRetryTimePrefix + self.retryScopedVersion(version))
         UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.removeObject(forKey: self.integrityBlockedVersionKey(version: version))
         UserDefaults.standard.synchronize()
@@ -5657,7 +5690,8 @@ import UIKit
             return
         }
         for key in UserDefaults.standard.dictionaryRepresentation().keys
-        where key.hasPrefix(incompleteRetryCountPrefix) || key.hasPrefix(incompleteRetryReservationPrefix) {
+        where key.hasPrefix(incompleteRetryCountPrefix) || key.hasPrefix(incompleteRetryTimePrefix)
+            || key.hasPrefix(incompleteRetryReservationPrefix) {
             UserDefaults.standard.removeObject(forKey: key)
         }
         UserDefaults.standard.set(nativeBuild, forKey: CapgoUpdater.retryBudgetNativeBuildKey)
@@ -5713,19 +5747,20 @@ import UIKit
         }
         // Derive the preview/production scope once so the read, the write and the reservation use one key.
         let scoped = self.retryScopedVersion(version)
-        let countKey = incompleteRetryCountPrefix + scoped
         let reservationKey = incompleteRetryReservationPrefix + scoped
         guard admittedRetry || UserDefaults.standard.bool(forKey: reservationKey) else {
             return true
         }
-        let count = UserDefaults.standard.integer(forKey: countKey)
-        if count >= CapgoUpdater.maxIncompleteDownloadRetries {
+        let isDailyTry = UserDefaults.standard.integer(forKey: incompleteRetryCountPrefix + scoped)
+            >= CapgoUpdater.maxIncompleteDownloadRetries
+        if isDailyTry, !self.isDailyRetryDue(scoped: scoped) {
             return false
         }
-        UserDefaults.standard.set(count + 1, forKey: countKey)
+        self.storeNextRetryCount(scoped: scoped)
         UserDefaults.standard.removeObject(forKey: reservationKey)
         UserDefaults.standard.synchronize()
-        if let receipt = Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] as? RetryChargeReceipt {
+        // A daily try is never refunded: a refund after the transfer would allow another download the same day.
+        if !isDailyTry, let receipt = Thread.current.threadDictionary[Self.retryChargeReceiptThreadKey] as? RetryChargeReceipt {
             receipt.chargedVersion = version
         }
         return true
@@ -5906,7 +5941,7 @@ import UIKit
     /// partial files. The record and interruption marker stay for retry accounting. Caller holds `deleteLock`.
     private func removeCappedInterruptedBundleFilesLocked(id: String, version: String) {
         guard self.isInterruptedDownloadBundle(bundleId: id),
-              self.incompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries,
+              self.storedIncompleteDownloadRetryCount(version: version) >= CapgoUpdater.maxIncompleteDownloadRetries,
               let partialDir = try? self.getBundleDirectory(id: id) else {
             return
         }
