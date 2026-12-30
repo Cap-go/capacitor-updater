@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -38,7 +39,7 @@ import org.robolectric.RuntimeEnvironment;
 @RunWith(RobolectricTestRunner.class)
 public class StatsRetryBackoffTest {
 
-    private static final int MAX_BACKOFF_SECONDS = 300;
+    private static final int MAX_BACKOFF_SECONDS = 60;
 
     @Rule
     public TemporaryFolder temporary = new TemporaryFolder();
@@ -47,7 +48,10 @@ public class StatsRetryBackoffTest {
     private final AtomicInteger attempts = new AtomicInteger();
     private final List<List<String>> received = new CopyOnWriteArrayList<>();
     private final List<CapgoUpdater> updaters = new ArrayList<>();
+    /** Runs on the server while a stats request is in flight. */
+    private volatile Runnable whileSending = () -> {};
     private volatile MockResponse response = new MockResponse().setResponseCode(200);
+    private volatile int updateStatus = 200;
     private MockWebServer server;
     private OkHttpClient originalClient;
     private File directory;
@@ -74,12 +78,14 @@ public class StatsRetryBackoffTest {
             new Dispatcher() {
                 @Override
                 public MockResponse dispatch(final RecordedRequest request) {
+                    if (!"/stats".equals(request.getPath())) return new MockResponse().setResponseCode(updateStatus).setBody("{}");
                     try {
                         final JSONArray events = new JSONArray(request.getBody().readUtf8());
                         received.add(actions(events));
                     } catch (final Exception e) {
                         throw new IllegalStateException(e);
                     }
+                    whileSending.run();
                     return response.clone();
                 }
             }
@@ -200,7 +206,7 @@ public class StatsRetryBackoffTest {
         updater.resetStatsBackoff();
         tick(updater);
         assertEquals(before + 1, attempts.get());
-        ticks(updater, 2);
+        tick(updater);
         assertEquals("the first delay after a reset is at most 1 s", before + 2, attempts.get());
     }
 
@@ -270,20 +276,71 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
-    public void unchangedRetryDoesNotRewriteTheFile() throws Exception {
+    public void failedSendDoesNotRewriteTheUnchangedFile() throws Exception {
         response = new MockResponse().setResponseCode(500);
+        whileSending = () -> assertTrue(pendingFile().setLastModified(1_000_000L));
         final CapgoUpdater updater = newUpdater();
         updater.enqueuePendingStatsEventForTests("a");
-        tick(updater);
-        assertTrue(pendingFile().setLastModified(1_000_000L));
-        ticks(updater, 60);
+        for (int i = 0; i < 60; i++) {
+            tick(updater);
+            assertEquals("the write before the POST already saved this batch", 1_000_000L, pendingFile().lastModified());
+        }
         assertTrue(attempts.get() > 1);
-        assertEquals("nothing changed since the last write", 1_000_000L, pendingFile().lastModified());
 
         updater.enqueuePendingStatsEventForTests("b");
+        whileSending = () -> {};
         tick(updater);
         assertNotEquals(1_000_000L, pendingFile().lastModified());
         assertEquals(List.of("a", "b"), persistedActions());
+    }
+
+    @Test
+    public void eventQueuedWhileASendFailsIsSaved() throws Exception {
+        response = new MockResponse().setResponseCode(500);
+        final CapgoUpdater updater = newUpdater();
+        whileSending = () -> updater.enqueuePendingStatsEventForTests("during");
+        updater.enqueuePendingStatsEventForTests("a");
+        tick(updater);
+        assertEquals(1, attempts.get());
+        assertEquals(List.of("a", "during"), persistedActions());
+    }
+
+    @Test
+    public void failedWriteIsRetriedDuringBackoff() throws Exception {
+        response = new MockResponse().setResponseCode(500);
+        final CapgoUpdater updater = newUpdater();
+        updater.documentsDir = new File(directory, "missing/dir");
+        updater.enqueuePendingStatsEventForTests("a");
+        ticks(updater, 20);
+        updater.documentsDir = directory;
+        waitForBackoffStart(updater);
+        assertTrue(pendingFile().delete());
+        updater.documentsDir = new File(directory, "missing/dir");
+        updater.enqueuePendingStatsEventForTests("b");
+        tick(updater);
+        final int before = attempts.get();
+        updater.documentsDir = directory;
+        tick(updater);
+        assertEquals("the retry of the write must not need a send", before, attempts.get());
+        assertEquals(List.of("a", "b"), persistedActions());
+    }
+
+    @Test
+    public void successfulUpdateCheckEndsTheBackoffButAFailedOneDoesNot() throws Exception {
+        response = new MockResponse().setResponseCode(500);
+        final CapgoUpdater updater = newUpdater();
+        updater.enqueuePendingStatsEventForTests("a");
+        ticks(updater, 300);
+        waitForBackoffStart(updater);
+        final int before = received.size();
+        updateStatus = 500;
+        checkForUpdate(updater);
+        tick(updater);
+        assertEquals(before, received.size());
+        updateStatus = 200;
+        checkForUpdate(updater);
+        tick(updater);
+        assertEquals(before + 1, received.size());
     }
 
     @Test
@@ -342,8 +399,8 @@ public class StatsRetryBackoffTest {
                 lastAttemptAt = second;
             }
         }
-        assertTrue("attempts in an hour: " + last, last >= 15 && last <= 35);
-        assertTrue("longest gap: " + longestGap, longestGap >= 150 && longestGap <= MAX_BACKOFF_SECONDS + 1);
+        assertTrue("attempts in an hour: " + last, last >= 60 && last <= 126);
+        assertTrue("longest gap: " + longestGap, longestGap >= 30 && longestGap <= MAX_BACKOFF_SECONDS + 1);
         assertEquals(List.of("a", "b"), updater.pendingStatsActionsForTests());
         assertEquals(List.of("a", "b"), persistedActions());
     }
@@ -385,6 +442,12 @@ public class StatsRetryBackoffTest {
             assertTrue("stats flush did not finish", System.nanoTime() < deadline);
             Thread.sleep(1);
         }
+    }
+
+    private void checkForUpdate(final CapgoUpdater updater) throws Exception {
+        final CountDownLatch done = new CountDownLatch(1);
+        updater.getLatest(server.url("/updates").toString(), null, (result) -> done.countDown());
+        assertTrue("update check did not finish", done.await(10, TimeUnit.SECONDS));
     }
 
     private File pendingFile() {

@@ -75,11 +75,6 @@ final class StatsRetryBackoffTests: XCTestCase {
         try JSONDecoder().decode([StatsEvent].self, from: Data(contentsOf: statsFile)).map(\.action)
     }
 
-    private func statsFileInode() throws -> UInt64 {
-        let attributes = try FileManager.default.attributesOfItem(atPath: statsFile.path)
-        return try XCTUnwrap((attributes[.systemFileNumber] as? NSNumber)?.uint64Value)
-    }
-
     private func assertOutageBacksOff(_ updater: CapgoUpdater) throws {
         updater.sendStats(action: "a", versionName: "1.0.0")
         updater.sendStats(action: "b", versionName: "1.0.0")
@@ -131,7 +126,7 @@ final class StatsRetryBackoffTests: XCTestCase {
 
         respond(200)
         updater.statsUrl = deliverableURL
-        tick(updater, 301)
+        tick(updater, 61)
         XCTAssertEqual(batches(), [["a"]])
         XCTAssertEqual(try persistedActions(), [])
     }
@@ -148,7 +143,7 @@ final class StatsRetryBackoffTests: XCTestCase {
 
         let failed = batches().count
         respond(200)
-        tick(updater, 301)
+        tick(updater, 61)
         XCTAssertEqual(Array(batches().dropFirst(failed)), [["first", "second"]])
         wait(for: [callbacks], timeout: 2)
         XCTAssertEqual(try persistedActions(), [])
@@ -183,7 +178,7 @@ final class StatsRetryBackoffTests: XCTestCase {
         updater.resetStatsBackoff()
         tick(updater)
         XCTAssertEqual(batches().count, before + 1)
-        tick(updater, 2)
+        tick(updater)
         XCTAssertEqual(batches().count, before + 2, "the first delay after a reset is at most 1 s")
     }
 
@@ -208,7 +203,7 @@ final class StatsRetryBackoffTests: XCTestCase {
         updater.sendStats(action: "old", versionName: "1.0.0")
         tick(updater, 600)
         let failed = batches().count
-        for _ in 0...300 where batches().count == failed {
+        for _ in 0...60 where batches().count == failed {
             tick(updater)
         }
         let before = batches().count
@@ -239,22 +234,98 @@ final class StatsRetryBackoffTests: XCTestCase {
         XCTAssertEqual(try persistedActions(), (5..<205).map { "event\($0)" })
     }
 
-    func testUnchangedRetryDoesNotRewriteTheFileButAChangeDoes() throws {
+    func testStatsRequestTimeoutBacksOff() throws {
+        server.respond { _ in
+            var stalled = LoopbackHTTPServer.Response(status: 200, body: Data("ok".utf8))
+            stalled.waitBeforeResponseTimeout = 2
+            stalled.waitBeforeResponse = { false }
+            return stalled
+        }
+        let updater = makeUpdater()
+        updater.statsRequestWaitTimeoutOverride = 0.3
+        updater.sendStats(action: "a", versionName: "1.0.0")
+        tick(updater, 30)
+        XCTAssertGreaterThanOrEqual(batches().count, 1)
+        XCTAssertLessThanOrEqual(batches().count, 7)
+        XCTAssertEqual(try persistedActions(), ["a"])
+    }
+
+    func testShutdownDuringBackoffPersistsUnsavedEvents() throws {
+        respond(500)
+        let updater = makeUpdater()
+        updater.sendStats(action: "old", versionName: "1.0.0")
+        tick(updater, 60)
+        updater.sendStats(action: "new", versionName: "1.0.0")
+        updater.shutdown()
+        XCTAssertEqual(try persistedActions(), ["old", "new"])
+    }
+
+    /// `setStatsUrl` assigns `statsUrl`, and the assignment itself resets the backoff.
+    func testChangingTheStatsUrlEndsTheBackoff() {
         respond(500)
         let updater = makeUpdater()
         updater.sendStats(action: "a", versionName: "1.0.0")
+        tick(updater, 300)
+        waitForBackoffStart(updater)
+        let before = batches().count
+        updater.statsUrl = server.baseURL.appendingPathComponent("new-stats").absoluteString
         tick(updater)
-        // A second link keeps the inode in use, so a rewrite cannot reuse its number.
-        let link = statsDirectory.appendingPathComponent("first-write")
-        try FileManager.default.linkItem(at: statsFile, to: link)
-        let inode = try statsFileInode()
-        tick(updater, 60)
-        XCTAssertGreaterThan(batches().count, 1)
-        XCTAssertEqual(try statsFileInode(), inode, "nothing changed since the last write")
+        XCTAssertEqual(batches().count, before + 1)
+        XCTAssertEqual(server.requests.last?.path, "/new-stats")
+    }
 
+    func testSuccessfulRequestEndsTheBackoffButAFailedOneDoesNot() {
+        var updateStatus = 500
+        server.respond { request in
+            .init(status: request.path.hasSuffix("stats") ? 500 : updateStatus, body: Data("{}".utf8))
+        }
+        let updater = makeUpdater()
+        updater.sendStats(action: "a", versionName: "1.0.0")
+        tick(updater, 300)
+        waitForBackoffStart(updater)
+        let before = batches().count
+        let request = URLRequest(url: server.baseURL.appendingPathComponent("updates"))
+        _ = updater.performRequest(request, label: "getLatest")
+        tick(updater)
+        XCTAssertEqual(batches().count, before)
+        updateStatus = 200
+        _ = updater.performRequest(request, label: "getLatest")
+        tick(updater)
+        XCTAssertEqual(batches().count, before + 1)
+    }
+
+    /// Ticks until an attempt has just failed, so the following ticks are inside a long backoff.
+    private func waitForBackoffStart(_ updater: CapgoUpdater) {
+        let before = batches().count
+        for _ in 0...60 where batches().count == before {
+            tick(updater)
+        }
+        XCTAssertEqual(batches().count, before + 1)
+    }
+
+    private func modificationDate() throws -> Date? {
+        try FileManager.default.attributesOfItem(atPath: statsFile.path)[.modificationDate] as? Date
+    }
+
+    func testFailedSendDoesNotRewriteTheUnchangedFile() throws {
+        let marker = Date(timeIntervalSince1970: 1_000_000)
+        let path = statsFile.path
+        server.respond { _ in
+            try? FileManager.default.setAttributes([.modificationDate: marker], ofItemAtPath: path)
+            return .init(status: 500, body: Data())
+        }
+        let updater = makeUpdater()
+        updater.sendStats(action: "a", versionName: "1.0.0")
+        for _ in 0..<60 {
+            tick(updater)
+            XCTAssertEqual(try modificationDate(), marker, "the write before the POST already saved this batch")
+        }
+        XCTAssertGreaterThan(batches().count, 1)
+
+        respond(500)
         updater.sendStats(action: "b", versionName: "1.0.0")
         tick(updater)
-        XCTAssertNotEqual(try statsFileInode(), inode)
+        XCTAssertNotEqual(try modificationDate(), marker)
         XCTAssertEqual(try persistedActions(), ["a", "b"])
 
         try Data("[]".utf8).write(to: statsFile)
@@ -263,5 +334,35 @@ final class StatsRetryBackoffTests: XCTestCase {
         try FileManager.default.removeItem(at: statsFile)
         updater.persistPendingStats()
         XCTAssertEqual(try persistedActions(), ["a", "b"], "a missing file must be rewritten")
+    }
+
+    func testEventQueuedWhileASendFailsIsSaved() throws {
+        let updater = makeUpdater()
+        server.respond { [weak updater] _ in
+            updater?.sendStats(action: "during", versionName: "1.0.0")
+            return .init(status: 500, body: Data())
+        }
+        updater.sendStats(action: "a", versionName: "1.0.0")
+        tick(updater)
+        XCTAssertEqual(batches().count, 1)
+        XCTAssertEqual(try persistedActions(), ["a", "during"])
+    }
+
+    func testFailedWriteIsRetriedDuringBackoff() throws {
+        respond(500)
+        let updater = makeUpdater()
+        updater.sendStats(action: "a", versionName: "1.0.0")
+        tick(updater, 60)
+        waitForBackoffStart(updater)
+        // A file cannot be a parent directory, so writes fail.
+        updater.pendingStatsDirectoryOverride = statsFile.appendingPathComponent("child")
+        updater.sendStats(action: "b", versionName: "1.0.0")
+        tick(updater)
+        XCTAssertEqual(try persistedActions(), ["a"])
+        let before = batches().count
+        updater.pendingStatsDirectoryOverride = statsDirectory
+        tick(updater)
+        XCTAssertEqual(batches().count, before, "the retry of the write must not need a send")
+        XCTAssertEqual(try persistedActions(), ["a", "b"])
     }
 }

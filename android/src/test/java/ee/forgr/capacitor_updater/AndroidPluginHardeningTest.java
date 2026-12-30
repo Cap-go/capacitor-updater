@@ -1413,6 +1413,31 @@ public class AndroidPluginHardeningTest {
     }
 
     @Test
+    public void setStatsUrl_resetsTheStatsBackoffForTheNewUrl() throws Exception {
+        try (
+            MockedStatic<Looper> loopers = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
+        ) {
+            loopers.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final HardeningTestPlugin plugin = new HardeningTestPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.testConfig = mock(PluginConfig.class);
+            when(plugin.testConfig.getBoolean("allowModifyUrl", false)).thenReturn(true);
+            setField(plugin, "persistModifyUrl", false);
+            final PluginCall call = mock(PluginCall.class);
+            when(call.getString("url")).thenReturn("https://stats.example.com/stats");
+
+            plugin.setStatsUrl(call);
+
+            verify(call).resolve();
+            assertEquals("https://stats.example.com/stats", updater.statsUrl);
+            verify(updater).resetStatsBackoff();
+        }
+    }
+
+    @Test
     public void periodicUpdateCallback_doesNotStartDownloadAfterDestroy() throws Exception {
         try (
             MockedStatic<Looper> loopers = mockStatic(Looper.class);

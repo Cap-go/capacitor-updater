@@ -298,7 +298,7 @@ public class CapgoUpdater {
     private final AtomicBoolean statsStopped = new AtomicBoolean(false);
     private static final long STATS_FLUSH_INTERVAL_MS = 1000;
     // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
-    private static final long STATS_BACKOFF_MAX_MS = 5 * 60 * 1000L;
+    private static final long STATS_BACKOFF_MAX_MS = 60 * 1000L;
     private final Object statsBackoffLock = new Object();
     private int statsFailedAttempts = 0;
     private long statsRetryAtNanos = 0L;
@@ -311,12 +311,8 @@ public class CapgoUpdater {
     static volatile Runnable statsAdoptionBeforeOwnerCheckForTests = null;
     private static final String PENDING_STATS_FILE = "capgo_pending_stats.json";
     private static final int MAX_PENDING_STATS = 200;
-    // Guarded by pendingStatsPersistLock. Counts every write attempt by any instance in this process.
-    private static long pendingStatsWrites = 0L;
-    // Guarded by pendingStatsPersistLock. The events of this instance's last successful write, or null.
-    private List<JSONObject> persistedStats = null;
-    private long persistedStatsWrite = 0L;
-    private long persistedStatsLength = 0L;
+    // True when the queue may hold events that this instance's last file write did not include.
+    private volatile boolean statsUnsaved = false;
     // The live plugin instance owns the stats file. A headless worker hands its unsent events to it
     // instead of writing the file; events handed over before the plugin claims ownership wait here.
     private static final Object statsOwnerLock = new Object();
@@ -6377,6 +6373,7 @@ public class CapgoUpdater {
                 public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
                     try (ResponseBody responseBody = response.body()) {
                         final int statusCode = response.code();
+                        if (response.isSuccessful()) resetStatsBackoff(); // The network and backend are reachable again.
                         final String responseData = responseBody != null ? responseBody.string() : "";
                         JSONObject jsonResponse = null;
                         if (!responseData.isEmpty()) {
@@ -7087,6 +7084,7 @@ public class CapgoUpdater {
                 statsQueue.remove(0);
             }
             statsQueue.add(new QueuedStatsEvent(json, onSent));
+            statsUnsaved = true;
         }
         ensureStatsTimerStarted();
         return true;
@@ -7337,6 +7335,7 @@ public class CapgoUpdater {
     private void rollbackAdoptedEvents(final List<QueuedStatsEvent> adopted, final List<QueuedStatsEvent> displaced) {
         synchronized (statsQueue) {
             statsQueue.removeAll(adopted);
+            statsUnsaved = true;
             if (!displaced.isEmpty()) {
                 statsQueue.addAll(0, displaced);
             }
@@ -7375,6 +7374,7 @@ public class CapgoUpdater {
             json.put("timestamp", 1);
             synchronized (statsQueue) {
                 statsQueue.add(new QueuedStatsEvent(json, null));
+                statsUnsaved = true;
             }
         } catch (final JSONException e) {
             throw new IllegalStateException(e);
@@ -7470,27 +7470,20 @@ public class CapgoUpdater {
             synchronized (statsQueue) {
                 combined = new ArrayList<>(statsInFlight);
                 combined.addAll(statsQueue);
+                statsUnsaved = false;
             }
             try {
                 JSONArray arr = new JSONArray();
-                List<JSONObject> events = null;
                 if (restoredStatsGeneration != statsOwnershipGeneration) {
                     if (combined.stream().allMatch((item) -> item.restored)) return null;
                     arr = mergePendingStats(file, handoff == null ? combined : handoff, handoff != null);
                     if (handoff != null && shutdownStatsWriteFailed) arr = recoverUnsavedStats(arr, combined);
                 } else {
                     final int start = Math.max(0, combined.size() - MAX_PENDING_STATS);
-                    events = new ArrayList<>();
-                    for (int i = start; i < combined.size(); i++) events.add(combined.get(i).event);
-                    for (JSONObject event : events) arr.put(event);
-                    // A shutdown write is never skipped.
-                    if (!force && isStatsFileCurrent(file, events)) return arr.length() == 0 ? null : arr;
+                    for (int i = start; i < combined.size(); i++) arr.put(combined.get(i).event);
                 }
-                pendingStatsWrites++;
-                persistedStats = null;
                 if (arr.length() == 0) {
                     writeFileAtomically(file, "[]".getBytes(StandardCharsets.UTF_8));
-                    rememberPersistedStats(file, events);
                     File backup = new File(file.getAbsolutePath() + ".bak");
                     if (backup.exists() && !backup.delete()) {
                         if (logger != null) {
@@ -7500,9 +7493,9 @@ public class CapgoUpdater {
                     return null;
                 }
                 writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
-                rememberPersistedStats(file, events);
                 return arr;
             } catch (Exception e) {
+                statsUnsaved = true;
                 if (force && handoff == null && !combined.isEmpty()) shutdownStatsWriteFailed = true;
                 if (logger != null) {
                     logger.error("Failed to persist stats queue");
@@ -7511,26 +7504,6 @@ public class CapgoUpdater {
                 return null;
             }
         }
-    }
-
-    private void rememberPersistedStats(final File file, final List<JSONObject> events) {
-        persistedStats = events;
-        persistedStatsWrite = pendingStatsWrites;
-        persistedStatsLength = file.length();
-    }
-
-    /**
-     * True only when the file is still this instance's last write and holds exactly these events. Queued events
-     * are never modified, so comparing references is enough.
-     */
-    private boolean isStatsFileCurrent(final File file, final List<JSONObject> events) {
-        if (persistedStats == null || persistedStatsWrite != pendingStatsWrites || persistedStats.size() != events.size()) {
-            return false;
-        }
-        for (int i = 0; i < events.size(); i++) {
-            if (persistedStats.get(i) != events.get(i)) return false;
-        }
-        return file.exists() && file.length() == persistedStatsLength;
     }
 
     private static String readFileUtf8(final File file) throws IOException {
@@ -7624,7 +7597,7 @@ public class CapgoUpdater {
         }
     }
 
-    /** Lets the next periodic flush send right away: the server answered, or the app returned to the foreground. */
+    /** Lets the next periodic flush send right away: a request succeeded, or the app returned to the foreground. */
     void resetStatsBackoff() {
         synchronized (statsBackoffLock) {
             statsFailedAttempts = 0;
@@ -7676,7 +7649,7 @@ public class CapgoUpdater {
         }
         // The backoff only delays the network call: save events queued since the last write, as a send would.
         if (isStatsBackoffActive()) {
-            persistStatsQueue();
+            if (statsUnsaved) persistStatsQueue();
             statsFlushInFlight.set(false);
             return;
         }
@@ -7897,7 +7870,8 @@ public class CapgoUpdater {
                 statsQueue.remove(0);
             }
         }
-        persistStatsQueue();
+        // The write before the POST already saved this batch; write again only for newer events or a failed write.
+        if (statsUnsaved) persistStatsQueue();
         ensureStatsTimerStarted();
     }
 

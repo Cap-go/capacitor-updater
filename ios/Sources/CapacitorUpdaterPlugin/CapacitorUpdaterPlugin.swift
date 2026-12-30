@@ -1955,7 +1955,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         self.implementation.statsUrl = url
-        self.implementation.resetStatsBackoff()
         call.resolve()
     }
 
