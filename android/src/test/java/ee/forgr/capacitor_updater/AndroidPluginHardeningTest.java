@@ -739,22 +739,26 @@ public class AndroidPluginHardeningTest {
         final DelayUpdateUtils utils = new DelayUpdateUtils(prefs, staleEditor, new Version("1.0.0"), mock(Logger.class));
         utils.checkCancelDelay(DelayUpdateUtils.CancelDelaySource.FOREGROUND);
 
-        final ArgumentCaptor<String> saved = ArgumentCaptor.forClass(String.class);
-        verify(freshEditor).putString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), saved.capture());
-        verify(freshEditor).apply();
+        // Unchanged AND-mode conditions must not trigger a redundant SharedPreferences write or removal.
+        verify(freshEditor, never()).putString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), anyString());
+        verify(freshEditor, never()).remove(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES));
+        verify(freshEditor, never()).apply();
         verify(freshEditor, never()).commit();
         verifyNoInteractions(staleEditor);
 
-        final JSONArray remaining = new JSONArray(saved.getValue());
-        assertEquals(1, remaining.length());
-        assertEquals("background", remaining.getJSONObject(0).getString("kind"));
+        // Absent background timestamp skips prefs write entirely.
+        when(prefs.contains(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY)).thenReturn(false);
+        utils.unsetBackgroundTimestamp();
+        verify(freshEditor, never()).remove(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY);
 
+        // Setting and unsetting a present background timestamp both use asynchronous apply(), never commit().
         utils.setBackgroundTimestamp(123456L);
+        when(prefs.contains(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY)).thenReturn(true);
         utils.unsetBackgroundTimestamp();
         verify(freshEditor).putLong(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY, 123456L);
         verify(freshEditor).remove(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY);
         verify(freshEditor, times(2)).apply();
-        verify(freshEditor, times(1)).commit();
+        verify(freshEditor, never()).commit();
     }
 
     // =========================================================================

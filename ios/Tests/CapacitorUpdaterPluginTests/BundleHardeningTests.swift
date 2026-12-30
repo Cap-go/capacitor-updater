@@ -824,4 +824,113 @@ extension BundleHardeningTests {
             "Extraction disk-space cleanup must never emit delete telemetry; saw \(updater.sentStatsActions)"
         )
     }
+
+    func testDelayUpdateUtilsDateParsingParityAndInvalidInputs() throws {
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56Z")?.timeIntervalSince1970, 1_777_638_896.0)
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56z")?.timeIntervalSince1970, 1_777_638_896.0)
+        XCTAssertEqual(
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.789Z")).timeIntervalSince1970,
+            1_777_638_896.789,
+            accuracy: 0.0005
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.7Z")).timeIntervalSince1970,
+            1_777_638_896.7,
+            accuracy: 0.0005
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.78Z")).timeIntervalSince1970,
+            1_777_638_896.78,
+            accuracy: 0.0005
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.123456Z")).timeIntervalSince1970,
+            1_777_638_896.123,
+            accuracy: 0.0005
+        )
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56+02:00")?.timeIntervalSince1970, 1_777_631_696.0)
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56-05:30")?.timeIntervalSince1970, 1_777_658_696.0)
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56+0000")?.timeIntervalSince1970, 1_777_638_896.0)
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56-0530")?.timeIntervalSince1970, 1_777_658_696.0)
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56+02")?.timeIntervalSince1970, 1_777_631_696.0)
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56-00:00")?.timeIntervalSince1970, 1_777_638_896.0)
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2024-02-29T23:59:59Z")?.timeIntervalSince1970, 1_709_251_199.0)
+        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2000-02-29T00:00:00Z")?.timeIntervalSince1970, 951_782_400.0)
+
+        // Legacy local-time fallback matches Calendar in current time zone.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let expectedLocal = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026,
+            month: 5,
+            day: 1,
+            hour: 12,
+            minute: 34,
+            second: 56
+        )))
+        XCTAssertEqual(
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56")).timeIntervalSince1970,
+            expectedLocal.timeIntervalSince1970,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.321")).timeIntervalSince1970,
+            expectedLocal.timeIntervalSince1970 + 0.321,
+            accuracy: 0.001
+        )
+
+        let invalidInputs = [
+            "",
+            "not-a-date",
+            "2023-02-29T23:59:59Z",
+            "1900-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-05-32T00:00:00Z",
+            "2026-05-01T24:00:00Z",
+            "2026-05-01T12:34:60Z",
+            "2026-05-01 12:34:56Z",
+            "2026-05-01T12:34:56.Z",
+            "2026-05-01T12:34:56+25:00",
+            "2026-05-01T12:34:56+02:60",
+            "2026-05-01T12:34:56Zextra",
+            "2026-05-01t12:34:56Z"
+        ]
+        for input in invalidInputs {
+            XCTAssertNil(DelayUpdateUtils.parseDateCondition(input), "Expected nil for invalid date \(input)")
+        }
+    }
+
+    func testDelayUpdateUtilsSkipsRedundantWritesWhenUnchangedAndAbsent() throws {
+        let utils = DelayUpdateUtils(
+            currentVersionNative: try CapgoSemanticVersion("1.0.0"),
+            logger: Logger(withTag: "delay-noop-tests", options: Logger.Options(level: .silent))
+        )
+        defer {
+            _ = utils.cancelDelay(source: "test-cleanup")
+            utils.unsetBackgroundTimestamp()
+        }
+
+        // Preserve exact JSON spacing when AND-mode check keeps all conditions unchanged (proving setMultiDelay was skipped).
+        let uncompactedJson = #"[ { "kind" : "date", "value" : "2099-12-31T23:59:59Z" }, { "kind" : "kill", "value" : "" } ]"#
+        _ = utils.setMultiDelay(delayConditions: uncompactedJson)
+        _ = utils.setConditionMode(DelayUpdateUtils.DELAY_CONDITION_MODE_AND)
+
+        utils.checkCancelDelay(source: .foreground)
+        XCTAssertEqual(
+            UserDefaults.standard.string(forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES),
+            uncompactedJson,
+            "Unchanged AND-mode conditions must not re-serialize and rewrite UserDefaults"
+        )
+
+        // unsetBackgroundTimestamp when absent must be a safe no-op and remove when present.
+        UserDefaults.standard.removeObject(forKey: DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY)
+        utils.unsetBackgroundTimestamp()
+        XCTAssertNil(UserDefaults.standard.object(forKey: DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY))
+
+        utils.setBackgroundTimestamp(123_456)
+        XCTAssertEqual(UserDefaults.standard.object(forKey: DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY) as? Int64, 123_456)
+        utils.unsetBackgroundTimestamp()
+        XCTAssertNil(UserDefaults.standard.object(forKey: DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY))
+    }
 }

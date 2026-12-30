@@ -366,3 +366,92 @@ final class StatsRetryBackoffTests: XCTestCase {
         XCTAssertEqual(try persistedActions(), ["a", "b"])
     }
 }
+
+extension StatsRetryBackoffTests {
+    func testCreateInfoObjectCachesRuntimeEnvironmentAndSkipsGetCurrentBundle() {
+        final class CountingBundleCapgoUpdater: CapgoUpdater {
+            var currentBundleCalls = 0
+            override func getCurrentBundle() -> BundleInfo {
+                currentBundleCalls += 1
+                return BundleInfo(id: "b1", version: "9.9.9", status: .SUCCESS, downloaded: Date(), checksum: "sum")
+            }
+        }
+
+        let updater = CountingBundleCapgoUpdater()
+        updater.setLogger(Logger(withTag: "stats-cache-tests", options: Logger.Options(level: .silent)))
+        updater.httpsOnly = false
+        updater.pendingStatsDirectoryOverride = statsDirectory
+        updater.statsUrl = server.baseURL.appendingPathComponent("stats").absoluteString
+        updaters.append(updater)
+
+        var probeCount = 0
+        updater.runtimeEnvironmentProbeForTesting = {
+            probeCount += 1
+            return (isEmulator: false, isProd: true, installSource: "app_store")
+        }
+
+        for index in 0..<1_000 {
+            updater.sendStats(action: "event_\(index)", versionName: "1.2.3")
+        }
+
+        XCTAssertEqual(probeCount, 1, "Runtime environment must be probed once across 1,000 events")
+        XCTAssertEqual(updater.currentBundleCalls, 0, "getCurrentBundle must be skipped when versionName is supplied")
+
+        let infoWithDefaultVersion = updater.createInfoObject()
+        XCTAssertEqual(infoWithDefaultVersion.version_name, "9.9.9")
+        XCTAssertEqual(infoWithDefaultVersion.is_prod, true)
+        XCTAssertEqual(infoWithDefaultVersion.installSource, "app_store")
+        XCTAssertEqual(updater.currentBundleCalls, 1)
+        XCTAssertEqual(probeCount, 1)
+    }
+
+    func testIdleStatsTimerStopsWhenDrainedAndRestartsOnNewEventOrRetryBackoff() throws {
+        respond(200)
+        let updater = makeUpdater()
+        updater.statsFlushIntervalOverrideForTesting = 0.05
+
+        XCTAssertFalse(updater.isStatsFlushTimerActiveForTesting, "Timer must be inactive before first stat")
+
+        // 1. First stat starts timer, delivers batch, and stops timer once drained.
+        let firstSent = expectation(description: "first stat sent")
+        updater.sendStats(action: "launch", versionName: "1.0.0", oldVersionName: "", metadata: [:]) {
+            firstSent.fulfill()
+        }
+        wait(for: [firstSent], timeout: 2)
+        spinMainRunLoopUntil(timeout: 2) { !updater.isStatsFlushTimerActiveForTesting }
+        XCTAssertFalse(updater.isStatsFlushTimerActiveForTesting, "Timer must stop once queue drains")
+
+        // 2. New event after idle stop cleanly restarts timer and stops again once drained.
+        let secondSent = expectation(description: "second stat sent after idle")
+        updater.sendStats(action: "after_idle", versionName: "1.0.0", oldVersionName: "", metadata: [:]) {
+            secondSent.fulfill()
+        }
+        wait(for: [secondSent], timeout: 2)
+        spinMainRunLoopUntil(timeout: 2) { !updater.isStatsFlushTimerActiveForTesting }
+        XCTAssertFalse(updater.isStatsFlushTimerActiveForTesting)
+
+        // 3. Transient 500 keeps timer active during retry backoff, delivers on recovery, then stops.
+        respond(500)
+        let failedBefore = batches().count
+        let recoveredSent = expectation(description: "retried stat sent after recovery")
+        updater.sendStats(action: "retry_me", versionName: "1.0.0", oldVersionName: "", metadata: [:]) {
+            recoveredSent.fulfill()
+        }
+        spinMainRunLoopUntil(timeout: 2) { self.batches().count > failedBefore }
+        updater.waitForStatsIdleForTesting()
+        XCTAssertTrue(updater.isStatsFlushTimerActiveForTesting, "Timer must remain active during retry backoff")
+
+        respond(200)
+        updater.resetStatsBackoff()
+        wait(for: [recoveredSent], timeout: 2)
+        spinMainRunLoopUntil(timeout: 2) { !updater.isStatsFlushTimerActiveForTesting }
+        XCTAssertFalse(updater.isStatsFlushTimerActiveForTesting)
+    }
+
+    private func spinMainRunLoopUntil(timeout: TimeInterval, condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+}

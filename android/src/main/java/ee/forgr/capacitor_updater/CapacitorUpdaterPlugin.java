@@ -2808,13 +2808,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             );
         }
 
-        if (!osVersionChanged || !nativeVersionChanged) {
+        final boolean shouldPersistOs = !osVersionChanged && !Objects.equals(previousVersionOs, normalizedVersionOs);
+        final boolean shouldPersistNative =
+            !nativeVersionChanged &&
+            (!Objects.equals(previousVersionBuild, normalizedVersionBuild) || !Objects.equals(previousVersionCode, normalizedVersionCode));
+        if (shouldPersistOs || shouldPersistNative) {
             final SharedPreferences.Editor localEditor = this.editPrefs();
             if (localEditor != null) {
-                if (!osVersionChanged) {
+                if (shouldPersistOs) {
                     localEditor.putString(LAST_VERSION_OS_PREF_KEY, normalizedVersionOs);
                 }
-                if (!nativeVersionChanged) {
+                if (shouldPersistNative) {
                     localEditor.putString(LAST_VERSION_BUILD_PREF_KEY, normalizedVersionBuild);
                     localEditor.putString(LAST_VERSION_CODE_PREF_KEY, normalizedVersionCode);
                 }

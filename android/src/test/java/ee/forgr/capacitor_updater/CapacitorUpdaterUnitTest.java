@@ -2233,6 +2233,32 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testReportNativeVersionStatsSkipsPrefsWritesWhenUnchanged() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final PendingReloadFinalizeCapgoUpdater updater = new PendingReloadFinalizeCapgoUpdater();
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+
+            plugin.implementation = updater;
+            setPrivateField(plugin, "prefs", prefs);
+            setPrivateField(plugin, "editor", editor);
+            when(prefs.getString("CapacitorUpdater.lastVersionOs", "")).thenReturn("14");
+            when(prefs.getString("CapacitorUpdater.lastVersionBuild", "")).thenReturn("1.1.0");
+            when(prefs.getString("CapacitorUpdater.lastVersionCode", "")).thenReturn("101");
+
+            plugin.reportNativeVersionStatsIfChanged("1.1.0", "101", "14");
+
+            assertTrue(updater.sentStatsActions.isEmpty());
+            verify(editor, never()).putString(anyString(), anyString());
+            verify(editor, never()).apply();
+            verify(editor, never()).commit();
+        }
+    }
+
+    @Test
     public void testAutoResetFallsBackToLegacyNativeBuildVersionKey() throws Exception {
         final String bundleId = "legacy-bundle-id";
         final Path tempDir = createExistingBundleDirectory("capgo-autoreset", bundleId);

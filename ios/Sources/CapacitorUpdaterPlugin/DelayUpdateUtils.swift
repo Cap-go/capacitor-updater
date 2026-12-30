@@ -94,11 +94,11 @@ public class DelayUpdateUtils {
             return
         }
 
-        if !delayConditionListToKeep.isEmpty {
+        if delayConditionListToKeep.isEmpty {
+            _ = cancelDelay(source: "checkCancelDelay")
+        } else if delayConditionListToKeep.count != delayConditionList.count {
             let json = toJson(object: delayConditionListToKeep.map { $0.toJSON() })
             _ = setMultiDelay(delayConditions: json)
-        } else {
-            _ = cancelDelay(source: "checkCancelDelay")
         }
     }
 
@@ -265,35 +265,26 @@ public class DelayUpdateUtils {
             logger.warn("Unknown delay condition mode '\(conditionMode)', defaulting to '\(DelayUpdateUtils.DELAY_CONDITION_MODE_AND)'")
         }
         UserDefaults.standard.set(normalized, forKey: DelayUpdateUtils.DELAY_CONDITION_MODE_PREFERENCES)
-        let synchronized = UserDefaults.standard.synchronize()
-        if synchronized {
-            logger.info("Delay condition mode saved: \(normalized)")
-        } else {
-            logger.error("Failed to save delay condition mode: synchronize returned false")
-        }
-        return synchronized
+        logger.info("Delay condition mode saved: \(normalized)")
+        return true
     }
 
     public func setMultiDelay(delayConditions: String) -> Bool {
         UserDefaults.standard.set(delayConditions, forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES)
-        let synchronized = UserDefaults.standard.synchronize()
-        if synchronized {
-            logger.info("Delay update saved")
-        } else {
-            logger.error("Failed to delay update: synchronize returned false")
-        }
-        return synchronized
+        logger.info("Delay update saved")
+        return true
     }
 
     public func setBackgroundTimestamp(_ backgroundTimestamp: Int64) {
         UserDefaults.standard.set(backgroundTimestamp, forKey: DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY)
-        UserDefaults.standard.synchronize()
         logger.info("Background timestamp saved")
     }
 
     public func unsetBackgroundTimestamp() {
+        guard UserDefaults.standard.object(forKey: DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY) != nil else {
+            return
+        }
         UserDefaults.standard.removeObject(forKey: DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY)
-        UserDefaults.standard.synchronize()
         logger.info("Background timestamp removed")
     }
 
@@ -305,7 +296,6 @@ public class DelayUpdateUtils {
     public func cancelDelay(source: String) -> Bool {
         UserDefaults.standard.removeObject(forKey: DelayUpdateUtils.DELAY_CONDITION_PREFERENCES)
         UserDefaults.standard.removeObject(forKey: DelayUpdateUtils.DELAY_CONDITION_MODE_PREFERENCES)
-        UserDefaults.standard.synchronize()
         logger.info("All delays canceled from \(source)")
         return true
     }
@@ -313,32 +303,10 @@ public class DelayUpdateUtils {
     // MARK: - Helper methods
 
     static func parseDateCondition(_ value: String) -> Date? {
-        let withFractionalSeconds = ISO8601DateFormatter()
-        withFractionalSeconds.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFractionalSeconds.date(from: value) {
-            return date
+        if let parsed = value.utf8.withContiguousStorageIfAvailable({ parseDateConditionBytes($0) }) {
+            return parsed
         }
-
-        let withoutFractionalSeconds = ISO8601DateFormatter()
-        withoutFractionalSeconds.formatOptions = [.withInternetDateTime]
-        if let date = withoutFractionalSeconds.date(from: value) {
-            return date
-        }
-
-        // Legacy fallback for strings without timezone.
-        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss"] {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.timeZone = .current
-            formatter.isLenient = false
-            formatter.dateFormat = format
-            if let date = formatter.date(from: value) {
-                return date
-            }
-        }
-
-        return nil
+        return Array(value.utf8).withUnsafeBufferPointer { parseDateConditionBytes($0) }
     }
 
     static func isValidDelayCondition(kind: String, value: String?) -> Bool {
@@ -387,5 +355,167 @@ public class DelayUpdateUtils {
             }
             return DelayCondition(validatedKind: kind, value: object["value"] as? String)
         }
+    }
+}
+
+private extension DelayUpdateUtils {
+    static func parseDateConditionBytes(_ bytes: UnsafeBufferPointer<UInt8>) -> Date? {
+        let count = bytes.count
+        guard count >= 19,
+              bytes[4] == 0x2D, // '-'
+              bytes[7] == 0x2D, // '-'
+              bytes[10] == 0x54, // 'T'
+              bytes[13] == 0x3A, // ':'
+              bytes[16] == 0x3A, // ':'
+              let year = parse4Digits(bytes, at: 0),
+              let month = parse2Digits(bytes, at: 5),
+              let day = parse2Digits(bytes, at: 8),
+              let hour = parse2Digits(bytes, at: 11),
+              let minute = parse2Digits(bytes, at: 14),
+              let second = parse2Digits(bytes, at: 17) else {
+            return nil
+        }
+
+        guard (1...12).contains(month),
+              (1...daysInMonth(year: year, month: month)).contains(day),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...59).contains(second) else {
+            return nil
+        }
+
+        var idx = 19
+        guard let millis = parseFractionalMillis(bytes, index: &idx) else {
+            return nil
+        }
+
+        let utcSeconds = daysFromCivil(year: year, month: month, day: day) * 86_400
+            + Int64(hour * 3_600 + minute * 60 + second)
+
+        if idx == count {
+            return dateFromLocalCivil(utcSeconds: utcSeconds, millis: millis)
+        }
+
+        guard let offsetSeconds = parseTimezoneOffsetSeconds(bytes, from: idx) else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: Double(utcSeconds - offsetSeconds) + Double(millis) / 1000.0)
+    }
+
+    static func parseFractionalMillis(_ bytes: UnsafeBufferPointer<UInt8>, index: inout Int) -> Int? {
+        let count = bytes.count
+        guard index < count && bytes[index] == 0x2E else { // '.'
+            return 0
+        }
+        index += 1
+        let fracStart = index
+        var millis = 0
+        var digitIndex = 0
+        while index < count {
+            let byte = bytes[index]
+            guard byte >= 0x30 && byte <= 0x39 else { break }
+            let digit = Int(byte - 0x30)
+            if digitIndex == 0 {
+                millis += digit * 100
+            } else if digitIndex == 1 {
+                millis += digit * 10
+            } else if digitIndex == 2 {
+                millis += digit
+            }
+            digitIndex += 1
+            index += 1
+        }
+        return index > fracStart ? millis : nil
+    }
+
+    static func parseTimezoneOffsetSeconds(_ bytes: UnsafeBufferPointer<UInt8>, from idx: Int) -> Int64? {
+        let count = bytes.count
+        let first = bytes[idx]
+        if first == 0x5A || first == 0x7A { // 'Z' or 'z'
+            return idx + 1 == count ? 0 : nil
+        }
+        guard first == 0x2B || first == 0x2D else { // '+' or '-'
+            return nil
+        }
+        let sign: Int64 = first == 0x2B ? 1 : -1
+        let remaining = count - (idx + 1)
+        let tzHour: Int
+        let tzMinute: Int
+        if remaining == 2 {
+            guard let parsedHour = parse2Digits(bytes, at: idx + 1) else { return nil }
+            tzHour = parsedHour
+            tzMinute = 0
+        } else if remaining == 4 {
+            guard let parsedHour = parse2Digits(bytes, at: idx + 1),
+                  let parsedMinute = parse2Digits(bytes, at: idx + 3) else { return nil }
+            tzHour = parsedHour
+            tzMinute = parsedMinute
+        } else if remaining == 5 && bytes[idx + 3] == 0x3A { // ':'
+            guard let parsedHour = parse2Digits(bytes, at: idx + 1),
+                  let parsedMinute = parse2Digits(bytes, at: idx + 4) else { return nil }
+            tzHour = parsedHour
+            tzMinute = parsedMinute
+        } else {
+            return nil
+        }
+        guard tzHour <= 23 && tzMinute <= 59 else {
+            return nil
+        }
+        return sign * Int64(tzHour * 3_600 + tzMinute * 60)
+    }
+
+    static func parse2Digits(_ bytes: UnsafeBufferPointer<UInt8>, at idx: Int) -> Int? {
+        let tens = bytes[idx]
+        let ones = bytes[idx + 1]
+        guard tens >= 0x30 && tens <= 0x39 && ones >= 0x30 && ones <= 0x39 else {
+            return nil
+        }
+        return Int(tens - 0x30) * 10 + Int(ones - 0x30)
+    }
+
+    static func parse4Digits(_ bytes: UnsafeBufferPointer<UInt8>, at idx: Int) -> Int? {
+        guard let highPart = parse2Digits(bytes, at: idx),
+              let lowPart = parse2Digits(bytes, at: idx + 2) else {
+            return nil
+        }
+        return highPart * 100 + lowPart
+    }
+
+    static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12:
+            return 31
+        case 4, 6, 9, 11:
+            return 30
+        case 2:
+            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            return isLeap ? 29 : 28
+        default:
+            return 0
+        }
+    }
+
+    /// Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's algorithm).
+    static func daysFromCivil(year: Int, month: Int, day: Int) -> Int64 {
+        let adjustedYear = Int64(year - (month <= 2 ? 1 : 0))
+        let era = (adjustedYear >= 0 ? adjustedYear : adjustedYear - 399) / 400
+        let yoe = adjustedYear - era * 400
+        let doy = (153 * Int64(month + (month > 2 ? -3 : 9)) + 2) / 5 + Int64(day) - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
+    }
+
+    static func dateFromLocalCivil(utcSeconds: Int64, millis: Int) -> Date? {
+        let timeZone = TimeZone.current
+        let offset1 = Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(utcSeconds))))
+        var candidate = utcSeconds - offset1
+        let offset2 = Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate))))
+        if offset2 != offset1 {
+            candidate = utcSeconds - offset2
+            if Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate)))) != offset2 {
+                return nil
+            }
+        }
+        return Date(timeIntervalSince1970: Double(candidate) + Double(millis) / 1000.0)
     }
 }

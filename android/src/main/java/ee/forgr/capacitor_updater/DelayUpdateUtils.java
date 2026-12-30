@@ -1,11 +1,8 @@
 package ee.forgr.capacitor_updater;
 
 import android.content.SharedPreferences;
-import java.text.ParsePosition;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
-import java.util.Locale;
 import java.util.TimeZone;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -97,7 +94,7 @@ public class DelayUpdateUtils {
 
         if (delayConditionListToKeep.isEmpty()) {
             this.cancelDelay("checkCancelDelay", synchronous);
-        } else {
+        } else if (delayConditionListToKeep.size() != delayConditionList.size()) {
             this.setMultiDelay(convertDelayConditionsToJson(delayConditionListToKeep), synchronous);
         }
     }
@@ -341,46 +338,165 @@ public class DelayUpdateUtils {
         return conditions;
     }
 
-    private Date parseDateCondition(String value) {
-        String[] patterns = {
-            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
-            "yyyy-MM-dd'T'HH:mm:ssXXX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSSXX",
-            "yyyy-MM-dd'T'HH:mm:ssXX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSSX",
-            "yyyy-MM-dd'T'HH:mm:ssX",
-            "yyyy-MM-dd'T'HH:mm:ss.SSS",
-            "yyyy-MM-dd'T'HH:mm:ss"
-        };
+    static Date parseDateCondition(String value) {
+        if (value == null) {
+            return null;
+        }
+        final int len = value.length();
+        if (
+            len < 19 ||
+            value.charAt(4) != '-' ||
+            value.charAt(7) != '-' ||
+            value.charAt(10) != 'T' ||
+            value.charAt(13) != ':' ||
+            value.charAt(16) != ':'
+        ) {
+            return null;
+        }
 
-        for (String pattern : patterns) {
-            Date parsed = parseDateWithPattern(value, pattern);
-            if (parsed != null) {
-                return parsed;
+        final int year = parse4Digits(value, 0);
+        final int month = parse2Digits(value, 5);
+        final int day = parse2Digits(value, 8);
+        final int hour = parse2Digits(value, 11);
+        final int minute = parse2Digits(value, 14);
+        final int second = parse2Digits(value, 17);
+        if (year < 0 || month < 1 || month > 12 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+            return null;
+        }
+        if (day < 1 || day > daysInMonth(year, month)) {
+            return null;
+        }
+
+        int idx = 19;
+        int millis = 0;
+        if (idx < len && value.charAt(idx) == '.') {
+            idx++;
+            final int fracStart = idx;
+            int digitIndex = 0;
+            while (idx < len) {
+                final char ch = value.charAt(idx);
+                if (ch < '0' || ch > '9') {
+                    break;
+                }
+                final int digit = ch - '0';
+                if (digitIndex == 0) {
+                    millis += digit * 100;
+                } else if (digitIndex == 1) {
+                    millis += digit * 10;
+                } else if (digitIndex == 2) {
+                    millis += digit;
+                }
+                digitIndex++;
+                idx++;
+            }
+            if (idx == fracStart) {
+                return null;
             }
         }
 
-        return null;
+        final long utcMillis = daysFromCivil(year, month, day) * 86_400_000L + (hour * 3_600L + minute * 60L + second) * 1_000L + millis;
+
+        if (idx == len) {
+            return dateFromLocalCivil(utcMillis);
+        }
+
+        final char tzMarker = value.charAt(idx);
+        if (tzMarker == 'Z' || tzMarker == 'z') {
+            return idx + 1 == len ? new Date(utcMillis) : null;
+        }
+
+        if (tzMarker != '+' && tzMarker != '-') {
+            return null;
+        }
+
+        final long sign = tzMarker == '+' ? 1L : -1L;
+        final int remaining = len - (idx + 1);
+        final int tzHour;
+        final int tzMinute;
+        if (remaining == 2) {
+            tzHour = parse2Digits(value, idx + 1);
+            tzMinute = 0;
+        } else if (remaining == 4) {
+            tzHour = parse2Digits(value, idx + 1);
+            tzMinute = parse2Digits(value, idx + 3);
+        } else if (remaining == 5 && value.charAt(idx + 3) == ':') {
+            tzHour = parse2Digits(value, idx + 1);
+            tzMinute = parse2Digits(value, idx + 4);
+        } else {
+            return null;
+        }
+
+        if (tzHour < 0 || tzHour > 23 || tzMinute < 0 || tzMinute > 59) {
+            return null;
+        }
+
+        final long offsetMillis = sign * (tzHour * 3_600L + tzMinute * 60L) * 1_000L;
+        return new Date(utcMillis - offsetMillis);
     }
 
-    private Date parseDateWithPattern(String value, String pattern) {
-        try {
-            SimpleDateFormat sdf = new SimpleDateFormat(pattern, Locale.US);
-            sdf.setLenient(false);
+    private static int parse2Digits(String value, int idx) {
+        final char c0 = value.charAt(idx);
+        final char c1 = value.charAt(idx + 1);
+        if (c0 < '0' || c0 > '9' || c1 < '0' || c1 > '9') {
+            return -1;
+        }
+        return (c0 - '0') * 10 + (c1 - '0');
+    }
 
-            // If no timezone is provided, keep historical behavior and interpret as local time.
-            if (!pattern.contains("X")) {
-                sdf.setTimeZone(TimeZone.getDefault());
+    private static int parse4Digits(String value, int idx) {
+        final int hi = parse2Digits(value, idx);
+        final int lo = parse2Digits(value, idx + 2);
+        if (hi < 0 || lo < 0) {
+            return -1;
+        }
+        return hi * 100 + lo;
+    }
+
+    private static int daysInMonth(int year, int month) {
+        switch (month) {
+            case 1:
+            case 3:
+            case 5:
+            case 7:
+            case 8:
+            case 10:
+            case 12:
+                return 31;
+            case 4:
+            case 6:
+            case 9:
+            case 11:
+                return 30;
+            case 2:
+                final boolean isLeap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+                return isLeap ? 29 : 28;
+            default:
+                return 0;
+        }
+    }
+
+    /** Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's algorithm). */
+    private static long daysFromCivil(int year, int month, int day) {
+        final long adjustedYear = year - (month <= 2 ? 1 : 0);
+        final long era = (adjustedYear >= 0 ? adjustedYear : adjustedYear - 399) / 400;
+        final long yoe = adjustedYear - era * 400;
+        final long doy = (153L * (month + (month > 2 ? -3 : 9)) + 2L) / 5L + day - 1L;
+        final long doe = yoe * 365L + yoe / 4L - yoe / 100L + doy;
+        return era * 146_097L + doe - 719_468L;
+    }
+
+    private static Date dateFromLocalCivil(long utcMillis) {
+        final TimeZone tz = TimeZone.getDefault();
+        final int offset1 = tz.getOffset(utcMillis);
+        long candidate = utcMillis - offset1;
+        final int offset2 = tz.getOffset(candidate);
+        if (offset2 != offset1) {
+            candidate = utcMillis - offset2;
+            if (tz.getOffset(candidate) != offset2) {
+                return null;
             }
-
-            ParsePosition position = new ParsePosition(0);
-            Date parsed = sdf.parse(value, position);
-            if (parsed != null && position.getIndex() == value.length()) {
-                return parsed;
-            }
-        } catch (Exception ignored) {}
-
-        return null;
+        }
+        return new Date(candidate);
     }
 
     private String convertDelayConditionsToJson(ArrayList<DelayCondition> conditions) {
@@ -435,9 +551,12 @@ public class DelayUpdateUtils {
 
     public void unsetBackgroundTimestamp() {
         try {
+            if (this.prefs != null && !this.prefs.contains(BACKGROUND_TIMESTAMP_KEY)) {
+                return;
+            }
             SharedPreferences.Editor localEditor = this.editPrefs();
             localEditor.remove(BACKGROUND_TIMESTAMP_KEY);
-            localEditor.commit();
+            localEditor.apply();
             logger.info("Background timestamp unset");
         } catch (final Exception e) {
             logger.error("Failed to delay update, [Error calling '_unsetBackgroundTimestamp()'] " + e.getMessage());
