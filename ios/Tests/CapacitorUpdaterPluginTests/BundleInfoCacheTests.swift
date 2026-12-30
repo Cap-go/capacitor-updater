@@ -140,4 +140,26 @@ final class BundleInfoCacheTests: XCTestCase {
         XCTAssertEqual(group.wait(timeout: .now() + 15), .success)
         XCTAssertLessThanOrEqual(cache.cachedCount, 16)
     }
+
+    func testReentrantUserDefaultsObserverDuringSaveDoesNotDeadlock() {
+        let id = makeId("reentrant")
+        let key = "\(id)_info"
+        var observedVersion: String?
+        let observer = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            if UserDefaults.standard.data(forKey: key) != nil {
+                observedVersion = self.updater.getBundleInfo(id: id).getVersionName()
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        let bundle = makeBundle(id: id, version: "7.8.9", status: .SUCCESS)
+        XCTAssertTrue(updater.saveBundleInfo(id: id, bundle: bundle))
+        XCTAssertEqual(observedVersion, "7.8.9")
+        XCTAssertEqual(updater.getBundleInfo(id: id).getVersionName(), "7.8.9")
+    }
 }

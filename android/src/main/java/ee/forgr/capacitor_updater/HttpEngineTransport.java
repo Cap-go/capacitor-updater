@@ -590,6 +590,9 @@ final class HttpEngineTransport implements Http3.Transport {
             @Nullable
             private ByteBuffer buffer;
 
+            @Nullable
+            private IOException terminalError;
+
             private boolean reading;
             private boolean readInFlight;
             private boolean done;
@@ -630,6 +633,9 @@ final class HttpEngineTransport implements Http3.Transport {
                     }
                     if (length == 0) {
                         return 0;
+                    }
+                    if (terminalError != null) {
+                        throw terminalError;
                     }
                     if (done && (buffer == null || !buffer.hasRemaining())) {
                         return -1;
@@ -679,7 +685,17 @@ final class HttpEngineTransport implements Http3.Transport {
                                 }
                             }
                             if (event == null) {
-                                event = next(readTimeoutMs, false);
+                                try {
+                                    event = next(readTimeoutMs, false);
+                                } catch (IOException | RuntimeException e) {
+                                    // Keep readInFlight true and do not touch buf: HttpEngine may still hold it.
+                                    // Mark the stream failed so later reads cannot return stale pooled bytes.
+                                    synchronized (bufferLock) {
+                                        done = true;
+                                        terminalError = e instanceof IOException ? (IOException) e : new IOException(e);
+                                    }
+                                    throw e;
+                                }
                                 if (event != null) {
                                     synchronized (bufferLock) {
                                         readInFlight = false;
@@ -697,8 +713,11 @@ final class HttpEngineTransport implements Http3.Transport {
                             buf.limit(0);
                             throw ((Failed) event).error;
                         } else {
-                            done = true;
-                            buf.limit(0);
+                            SocketTimeoutException timeout = new SocketTimeoutException("HttpEngine read timeout");
+                            synchronized (bufferLock) {
+                                done = true;
+                                terminalError = timeout;
+                            }
                             cancel();
                             // The body timed out on the engine. Skip it for the cooldown so the caller's retry, which
                             // starts a new request and keeps its own partial-file and checksum checks, runs on OkHttp
@@ -706,7 +725,7 @@ final class HttpEngineTransport implements Http3.Transport {
                             // response; nothing switches streams mid-body. One slow body is not a confirmed engine
                             // stall, so other bodies still streaming on the engine keep their normal read timeout.
                             Http3.suspendAfterBodyTimeout(liveness.clock.nanoTime());
-                            throw new SocketTimeoutException("HttpEngine read timeout");
+                            throw timeout;
                         }
                     }
                     int count = Math.min(length, buf.remaining());
@@ -715,7 +734,7 @@ final class HttpEngineTransport implements Http3.Transport {
                 } finally {
                     synchronized (bufferLock) {
                         reading = false;
-                        if (closed || (done && !buf.hasRemaining())) {
+                        if (closed || (done && (terminalError != null || !buf.hasRemaining()))) {
                             releaseBufferLocked();
                         }
                     }
@@ -725,7 +744,7 @@ final class HttpEngineTransport implements Http3.Transport {
             @Override
             public int available() {
                 synchronized (bufferLock) {
-                    return closed || buffer == null || reading ? 0 : buffer.remaining();
+                    return closed || done || terminalError != null || buffer == null || reading ? 0 : buffer.remaining();
                 }
             }
 

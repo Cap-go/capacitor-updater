@@ -1255,4 +1255,52 @@ public class Http3Test {
         );
         verify(request).cancel();
     }
+
+    @Test
+    public void readAfterNextThrowsNeverReturnsStalePooledBytes() throws Exception {
+        HttpEngineTransport.clearReadBufferPoolForTest();
+
+        // Prime the pool with a DirectByteBuffer containing bytes from an earlier response.
+        ByteBuffer primed = HttpEngineTransport.acquireReadBuffer();
+        primed.put("STALE_OTHER_RESPONSE".getBytes(StandardCharsets.UTF_8));
+        HttpEngineTransport.releaseReadBuffer(primed);
+        assertEquals(1, HttpEngineTransport.readBufferPoolSizeForTest());
+
+        FakeClock clock = new FakeClock();
+        HttpEngineTransport.Liveness liveness = new HttpEngineTransport.Liveness(clock);
+        Http3.suspendAfterStall(clock.nanoTime());
+        HttpEngineTransport.EngineCall call = new HttpEngineTransport.EngineCall(FILE_URL, null, liveness, 100);
+        UrlRequest request = mock(UrlRequest.class);
+        UrlResponseInfo info = info();
+        AtomicReference<ByteBuffer> seenBuffer = new AtomicReference<>();
+        doAnswer((invocation) -> {
+            seenBuffer.set(invocation.getArgument(0));
+            return null;
+        })
+            .when(request)
+            .read(any(ByteBuffer.class));
+
+        call.start(request);
+        call.onResponseStarted(request, info);
+        call.awaitResponse(1000);
+        try (InputStream body = call.bodyStream(10_000)) {
+            try {
+                body.read();
+                fail("expected stall exception from next()");
+            } catch (Http3.EngineStalledException expected) {
+                // Expected stall while read is in flight.
+            }
+            assertSame("stream acquired the primed pooled buffer", primed, seenBuffer.get());
+            assertEquals("no readable bytes after next() throws", 0, body.available());
+            assertEquals("in-flight buffer was detached, not pooled", 0, HttpEngineTransport.readBufferPoolSizeForTest());
+            byte[] probe = new byte[32];
+            try {
+                int n = body.read(probe, 0, probe.length);
+                fail("subsequent read must fail instead of returning " + n + " stale bytes");
+            } catch (Http3.EngineStalledException expected) {
+                // Subsequent read replays the terminal error instead of returning stale bytes.
+            }
+        }
+        assertEquals(0, HttpEngineTransport.readBufferPoolSizeForTest());
+    }
 }

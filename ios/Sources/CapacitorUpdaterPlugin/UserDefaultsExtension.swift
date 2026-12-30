@@ -105,17 +105,23 @@ final class BundleInfoCache {
     }
 
     func save(id: String, key: String, bundle: BundleInfo, defaults: UserDefaults = .standard) throws {
-        lock.lock()
-        defer { lock.unlock() }
-
         let data: Data
+        lock.lock()
         do {
             data = try encoder.encode(bundle)
         } catch {
+            lock.unlock()
             throw ObjectSavableError.unableToEncode
         }
+        lock.unlock()
+
+        // Never hold `lock` across defaults.set: it synchronously delivers KVO and
+        // UserDefaults.didChangeNotification callbacks on the calling thread.
         defaults.set(data, forKey: key)
+
+        lock.lock()
         storeLocked(id: id, raw: data, info: bundle)
+        lock.unlock()
     }
 
     func remove(id: String, key: String, defaults: UserDefaults = .standard) {
