@@ -17,15 +17,16 @@ type KeepUrlPathState = {
   resubscribe: () => void;
 };
 
+type HistoryEntry = { index?: unknown; url?: string | null; sameDocument?: boolean };
+
 type CapHistoryWindow = Window & {
   __capgoHistoryPatched?: boolean;
   __capgoKeepUrlPathAfterReload?: boolean;
   __capgoKeepUrlPathNativeSubscribed?: boolean;
   __capgoKeepUrlPathState?: KeepUrlPathState;
   navigation?: {
-    currentEntry?: {
-      index?: unknown;
-    };
+    currentEntry?: HistoryEntry;
+    entries?: () => HistoryEntry[];
   };
   Capacitor?: {
     isNativePlatform?: () => boolean;
@@ -69,6 +70,43 @@ function getNavigationEntryIndex(win: CapHistoryWindow): number | null {
     return typeof idx === 'number' && Number.isFinite(idx) && idx >= 0 ? idx : null;
   } catch {
     return null;
+  }
+}
+
+// A reload can retain the entire SPA stack, including state that our URL-only snapshot cannot reproduce.
+function hasIntactReloadStack(win: CapHistoryWindow, stack: string[], index: number): boolean {
+  if (stack.length < 2 || stack.length > MAX_STACK_ENTRIES || index !== stack.length - 1) {
+    return false;
+  }
+  try {
+    const nav = win.navigation;
+    if (nav?.currentEntry?.index !== index || !nav.entries) {
+      return false;
+    }
+    const timing = win.performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    const { origin, href } = win.location;
+    if (timing?.type !== 'reload' || !origin || origin === 'null' || href !== origin + stack[index]) {
+      return false;
+    }
+    const entries = nav.entries();
+    if (entries.length !== stack.length || entries[index] !== nav.currentEntry) {
+      return false;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (
+        entry.index !== i ||
+        entry.sameDocument !== true ||
+        typeof stack[i] !== 'string' ||
+        !stack[i].startsWith('/') ||
+        entry.url !== origin + stack[i]
+      ) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -828,6 +866,16 @@ if (isBrowser) {
         clearStartupMetadata();
         hasRestored = true;
         restoredEntryCount = 0;
+        return;
+      }
+      if (
+        restoredEntryCount === 0 &&
+        startupStates.length === 0 &&
+        logicalEntryIds.length === 0 &&
+        hasIntactReloadStack(win, stored.stack, stored.index)
+      ) {
+        hasRestored = true;
+        finalizeRestoreNavigation(true, 0);
         return;
       }
       syncStartupMetadataLength(stored.stack.length);
