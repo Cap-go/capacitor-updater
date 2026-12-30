@@ -506,6 +506,91 @@ public class ParallelZipTest {
     }
 
     @Test
+    public void rejectsTruncatedArchiveWithEmbeddedCenAndEocdPayloadBytes() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-embedded-eocd").toFile();
+        List<String> stats = new ArrayList<>();
+        CapgoUpdater updater = createUpdater(testRoot, stats);
+
+        // 1) Exact probe: 32-entry STORED archive with index.html first; entry 2 has a 160-byte
+        //    payload with 0x02014b50 at offset 0 and EOCD-shaped bytes at offset 64
+        //    (diskEntries=1, totalEntries=1, cenSize=64, cenOffset=0, commentLen=0),
+        //    truncated after 31 complete entries and 5 bytes of the 32nd header.
+        byte[] embeddedPayload = new byte[160];
+        ByteBuffer emb = ByteBuffer.wrap(embeddedPayload).order(ByteOrder.LITTLE_ENDIAN);
+        emb.putInt(0, 0x02014b50);
+        emb.putInt(64, 0x06054b50);
+        emb.putShort(64 + 8, (short) 1);
+        emb.putShort(64 + 10, (short) 1);
+        emb.putInt(64 + 12, 64);
+        emb.putInt(64 + 16, 0);
+        emb.putShort(64 + 20, (short) 0);
+
+        List<SyntheticEntry> entries = new ArrayList<>();
+        entries.add(SyntheticEntry.stored("index.html", "<html>ok</html>".getBytes(StandardCharsets.UTF_8), new byte[0], new byte[0]));
+        entries.add(SyntheticEntry.stored("www/embedded.bin", embeddedPayload, new byte[0], new byte[0]));
+        for (int i = 2; i < 32; i++) {
+            entries.add(
+                SyntheticEntry.stored("www/asset-" + i + ".js", ("asset-" + i).getBytes(StandardCharsets.UTF_8), new byte[0], new byte[0])
+            );
+        }
+        File fullZip = new File(testRoot, "embedded-full.zip");
+        writeSyntheticZip(fullZip, entries, "");
+        byte[] fullBytes = Files.readAllBytes(fullZip.toPath());
+        int lastLocalHeaderOffset = 0;
+        for (int i = 0; i < 31; i++) {
+            SyntheticEntry e = entries.get(i);
+            lastLocalHeaderOffset += 30 + e.name.getBytes(StandardCharsets.UTF_8).length + e.localExtra.length + e.compressed.length;
+        }
+        File truncatedEmbeddedZip = new File(testRoot, "embedded-trunc.zip");
+        Files.write(truncatedEmbeddedZip.toPath(), Arrays.copyOf(fullBytes, lastLocalHeaderOffset + 5));
+
+        File parallelTarget = new File(testRoot, "parallel-embedded-out").getCanonicalFile();
+        assertThrows(ZipException.class, () ->
+            ParallelZip.extract(updater, truncatedEmbeddedZip, parallelTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
+        assertFalse(parallelTarget.exists());
+
+        stats.clear();
+        assertThrows(IOException.class, () ->
+            updater.unzip("embedded-trunc", truncatedEmbeddedZip, "unzip-embedded-out", 4096, 1024 * 1024, 64)
+        );
+        assertTrue(stats.contains("unzip_fail"));
+        assertFalse(new File(testRoot, "unzip-embedded-out").exists());
+
+        // 2) Harder probe: embedded payload sets cenOffset == outerFileOffset(payload[0])
+        //    and puts a valid-looking 64-byte CEN entry pointing localHeaderOffset=0 at outer entry 0.
+        int entry2PayloadOffset = 30 + "index.html".length() + "<html>ok</html>".length() + (30 + "www/embedded.bin".length());
+        byte[] craftedPayload = new byte[160];
+        ByteBuffer crafted = ByteBuffer.wrap(craftedPayload).order(ByteOrder.LITTLE_ENDIAN);
+        crafted.putInt(0, 0x02014b50);
+        crafted.putShort(10, (short) ZipEntry.STORED);
+        crafted.putInt(20, "<html>ok</html>".length());
+        crafted.putInt(24, "<html>ok</html>".length());
+        crafted.putShort(28, (short) 18); // 46 + 18 == 64 == cenSize
+        crafted.putInt(42, 0); // points to outer entry 0 local header
+        crafted.putInt(64, 0x06054b50);
+        crafted.putShort(64 + 8, (short) 1);
+        crafted.putShort(64 + 10, (short) 1);
+        crafted.putInt(64 + 12, 64);
+        crafted.putInt(64 + 16, entry2PayloadOffset);
+        crafted.putShort(64 + 20, (short) 0);
+
+        entries.set(1, SyntheticEntry.stored("www/embedded.bin", craftedPayload, new byte[0], new byte[0]));
+        File fullCraftedZip = new File(testRoot, "crafted-full.zip");
+        writeSyntheticZip(fullCraftedZip, entries, "");
+        byte[] fullCraftedBytes = Files.readAllBytes(fullCraftedZip.toPath());
+        File truncatedCraftedZip = new File(testRoot, "crafted-trunc.zip");
+        Files.write(truncatedCraftedZip.toPath(), Arrays.copyOf(fullCraftedBytes, lastLocalHeaderOffset + 5));
+
+        stats.clear();
+        assertThrows(IOException.class, () ->
+            updater.unzip("crafted-trunc", truncatedCraftedZip, "unzip-crafted-out", 4096, 1024 * 1024, 64)
+        );
+        assertTrue(stats.contains("unzip_fail"));
+        assertFalse(new File(testRoot, "unzip-crafted-out").exists());
+    }
+
+    @Test
     public void rejectsUnlocatableOrMalformedEocdLayoutsBeforeZipFile() throws Exception {
         testRoot = Files.createTempDirectory("capgo-pzip-bad-eocd").toFile();
         CapgoUpdater updater = createUpdater(testRoot, null);
@@ -548,14 +633,34 @@ public class ParallelZipTest {
         );
         assertFalse(beyondTarget.exists());
 
-        // 3) ZIP64 locator + trailing bytes still declines cleanly (returns false, no ZipFile indexing)
-        byte[] withLocatorAndTrailing = new byte[baseBytes.length + 20 + 4];
-        System.arraycopy(baseBytes, 0, withLocatorAndTrailing, 0, eocdPos);
-        ByteBuffer.wrap(withLocatorAndTrailing).order(ByteOrder.LITTLE_ENDIAN).putInt(eocdPos, 0x07064b50);
-        System.arraycopy(baseBytes, eocdPos, withLocatorAndTrailing, eocdPos + 20, 22);
-        withLocatorAndTrailing[withLocatorAndTrailing.length - 1] = 0x5a;
+        // 3) Genuine ZIP64 EOCD + locator + trailing bytes still declines cleanly (returns false, no ZipFile indexing)
+        ByteBuffer baseEocd = ByteBuffer.wrap(baseBytes).order(ByteOrder.LITTLE_ENDIAN);
+        long baseCenSize = Integer.toUnsignedLong(baseEocd.getInt(eocdPos + 12));
+        long baseCenOffset = Integer.toUnsignedLong(baseEocd.getInt(eocdPos + 16));
+        byte[] withZip64AndTrailing = new byte[baseBytes.length + 56 + 20 + 4];
+        System.arraycopy(baseBytes, 0, withZip64AndTrailing, 0, eocdPos);
+        ByteBuffer z64Buf = ByteBuffer.wrap(withZip64AndTrailing).order(ByteOrder.LITTLE_ENDIAN);
+        // 56-byte ZIP64 End of Central Directory Record at eocdPos
+        z64Buf.putInt(eocdPos, 0x06064b50);
+        z64Buf.putLong(eocdPos + 4, 44L);
+        z64Buf.putShort(eocdPos + 12, (short) 45);
+        z64Buf.putShort(eocdPos + 14, (short) 45);
+        z64Buf.putInt(eocdPos + 16, 0);
+        z64Buf.putInt(eocdPos + 20, 0);
+        z64Buf.putLong(eocdPos + 24, 32L);
+        z64Buf.putLong(eocdPos + 32, 32L);
+        z64Buf.putLong(eocdPos + 40, baseCenSize);
+        z64Buf.putLong(eocdPos + 48, baseCenOffset);
+        // 20-byte ZIP64 End of Central Directory Locator at eocdPos + 56
+        int locatorPos = eocdPos + 56;
+        z64Buf.putInt(locatorPos, 0x07064b50);
+        z64Buf.putInt(locatorPos + 4, 0);
+        z64Buf.putLong(locatorPos + 8, eocdPos);
+        z64Buf.putInt(locatorPos + 16, 1);
+        System.arraycopy(baseBytes, eocdPos, withZip64AndTrailing, locatorPos + 20, 22);
+        withZip64AndTrailing[withZip64AndTrailing.length - 1] = 0x5a;
         File zip64TrailingZip = new File(testRoot, "zip64-trailing.zip");
-        Files.write(zip64TrailingZip.toPath(), withLocatorAndTrailing);
+        Files.write(zip64TrailingZip.toPath(), withZip64AndTrailing);
         File zip64TrailingTarget = new File(testRoot, "zip64-trailing-out").getCanonicalFile();
         assertFalse(
             ParallelZip.extract(updater, zip64TrailingZip, zip64TrailingTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})

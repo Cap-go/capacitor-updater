@@ -280,8 +280,40 @@ final class ParallelZip {
         long bufStart,
         int eocdPos
     ) throws IOException {
+        long eocdFileOffset = bufStart + eocdPos;
         if (eocdPos >= ZIP64_EOCD_LOCATOR_SIZE && buf.getInt(eocdPos - ZIP64_EOCD_LOCATOR_SIZE) == 0x07064b50) {
-            return true;
+            long locatorFileOffset = eocdFileOffset - ZIP64_EOCD_LOCATOR_SIZE;
+            long zip64EocdOffset = buf.getLong(eocdPos - ZIP64_EOCD_LOCATOR_SIZE + 8);
+            if (zip64EocdOffset >= 0 && zip64EocdOffset <= locatorFileOffset - 56L) {
+                byte[] zip64Header = new byte[56];
+                input.seek(zip64EocdOffset);
+                input.readFully(zip64Header);
+                ByteBuffer z64 = ByteBuffer.wrap(zip64Header).order(ByteOrder.LITTLE_ENDIAN);
+                long recordSize = z64.getLong(4);
+                long z64TotalEntries = z64.getLong(32);
+                long z64CenSize = z64.getLong(40);
+                long z64CenOffset = z64.getLong(48);
+                if (
+                    z64.getInt(0) == 0x06064b50 &&
+                    recordSize >= 44L &&
+                    recordSize <= locatorFileOffset - zip64EocdOffset - 12L &&
+                    z64TotalEntries >= 0 &&
+                    z64CenSize >= 0 &&
+                    z64CenOffset >= 0 &&
+                    z64CenSize <= zip64EocdOffset &&
+                    z64CenOffset == zip64EocdOffset - z64CenSize
+                ) {
+                    if (z64TotalEntries == 0 && z64CenSize == 0 && z64CenOffset == 0) {
+                        return true;
+                    }
+                    if (z64TotalEntries > 0 && z64CenSize >= 46L && z64CenOffset >= 30L) {
+                        input.seek(z64CenOffset);
+                        if (Integer.reverseBytes(input.readInt()) == 0x02014b50) {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         int diskNumber = Short.toUnsignedInt(buf.getShort(eocdPos + 4));
         int cenStartDisk = Short.toUnsignedInt(buf.getShort(eocdPos + 6));
@@ -289,14 +321,64 @@ final class ParallelZip {
         int totalEntries = Short.toUnsignedInt(buf.getShort(eocdPos + 10));
         long cenSize = Integer.toUnsignedLong(buf.getInt(eocdPos + 12));
         long cenOffset = Integer.toUnsignedLong(buf.getInt(eocdPos + 16));
-        if (diskNumber == 0 && cenStartDisk == 0 && diskEntries == 0 && totalEntries == 0 && cenSize == 0 && cenOffset == 0) {
+        if (
+            diskNumber == 0 &&
+            cenStartDisk == 0 &&
+            diskEntries == 0 &&
+            totalEntries == 0 &&
+            cenSize == 0 &&
+            cenOffset == 0 &&
+            eocdFileOffset == 0
+        ) {
             return true;
         }
-        long eocdFileOffset = bufStart + eocdPos;
-        if (cenSize == 0 || cenSize > eocdFileOffset) return false;
-        long cenPos = eocdFileOffset - cenSize;
-        if (cenOffset > cenPos || 4L > fileLength - cenPos) return false;
-        input.seek(cenPos);
+        if (
+            diskNumber != 0 ||
+            cenStartDisk != 0 ||
+            diskEntries != totalEntries ||
+            totalEntries == 0 ||
+            cenSize < 46L ||
+            cenSize > eocdFileOffset ||
+            cenOffset != eocdFileOffset - cenSize ||
+            cenOffset < 30L ||
+            46L > fileLength - cenOffset
+        ) {
+            return false;
+        }
+        byte[] cenHeader = new byte[46];
+        input.seek(cenOffset);
+        input.readFully(cenHeader);
+        ByteBuffer cenBuf = ByteBuffer.wrap(cenHeader).order(ByteOrder.LITTLE_ENDIAN);
+        if (cenBuf.getInt(0) != 0x02014b50) return false;
+        int nameLen = Short.toUnsignedInt(cenBuf.getShort(28));
+        int extraLen = Short.toUnsignedInt(cenBuf.getShort(30));
+        int commentLen = Short.toUnsignedInt(cenBuf.getShort(32));
+        long firstCenEntryLen = 46L + nameLen + extraLen + commentLen;
+        if (firstCenEntryLen > cenSize) return false;
+        if (totalEntries == 1 && firstCenEntryLen != cenSize) return false;
+        long localHeaderOffset = Integer.toUnsignedLong(cenBuf.getInt(42));
+        if (localHeaderOffset > cenOffset - 30L) return false;
+        byte[] lfhHeader = new byte[30];
+        input.seek(localHeaderOffset);
+        input.readFully(lfhHeader);
+        ByteBuffer lfhBuf = ByteBuffer.wrap(lfhHeader).order(ByteOrder.LITTLE_ENDIAN);
+        if (lfhBuf.getInt(0) != 0x04034b50) return false;
+        if (Short.toUnsignedInt(lfhBuf.getShort(8)) != Short.toUnsignedInt(cenBuf.getShort(10))) return false;
+        if (totalEntries == 1) {
+            long lfhHeaderTotal = 30L + Short.toUnsignedInt(lfhBuf.getShort(26)) + Short.toUnsignedInt(lfhBuf.getShort(28));
+            long cenCompressed = Integer.toUnsignedLong(cenBuf.getInt(20));
+            long minEnd = localHeaderOffset + lfhHeaderTotal + cenCompressed;
+            int lfhFlags = Short.toUnsignedInt(lfhBuf.getShort(6));
+            if ((lfhFlags & 8) != 0) {
+                if (cenOffset != minEnd + 12L && cenOffset != minEnd + 16L) return false;
+            } else if (cenOffset != minEnd) {
+                return false;
+            }
+            return true;
+        }
+        long secondCenOffset = cenOffset + firstCenEntryLen;
+        if (46L > eocdFileOffset - secondCenOffset) return false;
+        input.seek(secondCenOffset);
         return Integer.reverseBytes(input.readInt()) == 0x02014b50;
     }
 
