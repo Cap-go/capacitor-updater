@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "82007619fa7d497c0f651d64c834e37a1b43350e",
-  "updatedAt": "2026-12-30T00:18:30.522Z",
+  "lastReviewedMainSha": "05efe99e85c69fd44f07831b0fa6996a3c266fac",
+  "updatedAt": "2026-12-30T01:21:53.524Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -171,6 +171,55 @@
       "reason": "release-or-ci-chore",
       "subject": "chore(release): 9.1.6",
       "updatedAt": "2026-12-30T00:18:30.522Z"
+    },
+    "9d60540bca029e8a499a13fbc3f40af0c64bb8c0": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.1.7",
+      "updatedAt": "2026-12-30T01:21:53.478Z"
+    },
+    "e7e5f7bbe062c1e5fea14ac1f309a339a9efb930": {
+      "status": "backported",
+      "method": "git",
+      "reason": "already-in-v8",
+      "subject": "fix(android): page transition reload readiness follow-ups (Refs #1075) (#1077)",
+      "updatedAt": "2026-12-30T01:21:53.486Z"
+    },
+    "fa43a98d44516f87972de8ba42b542b375d0e196": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "skip-backport-trailer",
+      "subject": "fix: retain Android readiness ownership and synchronize iOS Maestro launches (#1105)",
+      "updatedAt": "2026-12-30T01:21:53.494Z"
+    },
+    "c350e0e35d7833c4ec3cbe3ba8f7ee28493b2403": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.1.8",
+      "updatedAt": "2026-12-30T01:21:53.501Z"
+    },
+    "9be07f0b4d7ff6e4028c294e042d139d7f650c4c": {
+      "status": "backported",
+      "method": "git",
+      "reason": "already-in-v8",
+      "subject": "fix(ios): harden v9 plugin against App Store Guideline 2.5.2 flags (#1107)",
+      "updatedAt": "2026-12-30T01:21:53.509Z"
+    },
+    "1fa81d7b5e18080e5fd03cb948f2709f8b90ae1f": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "skip-backport-trailer",
+      "subject": "ci: exclude idle simulator services before live update tests boot (#1110)",
+      "updatedAt": "2026-12-30T01:21:53.517Z"
+    },
+    "05efe99e85c69fd44f07831b0fa6996a3c266fac": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.1.9",
+      "updatedAt": "2026-12-30T01:21:53.524Z"
     }
   }
 }
