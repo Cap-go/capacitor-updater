@@ -7025,18 +7025,18 @@ import UIKit
         } catch {
             return false
         }
-        let indexPersist: URL = destPersist.appendingPathComponent("index.html")
-        let bundleIndo: BundleInfo = self.getBundleInfo(id: id)
-        if
-            destPersist.exist &&
-                destPersist.isDirectory &&
-                !indexPersist.isDirectory &&
-                indexPersist.exist &&
-                !bundleIndo.isDeleted() &&
-                !bundleIndo.isDeleting() {
-            return true
+        let fileManager = FileManager.default
+        var destIsDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: destPersist.path, isDirectory: &destIsDir), destIsDir.boolValue else {
+            return false
         }
-        return false
+        let indexPersist: URL = destPersist.appendingPathComponent("index.html")
+        var indexIsDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: indexPersist.path, isDirectory: &indexIsDir), !indexIsDir.boolValue else {
+            return false
+        }
+        let bundleIndo: BundleInfo = self.getBundleInfo(id: id)
+        return !bundleIndo.isDeleted() && !bundleIndo.isDeleting()
     }
 
     /// Activates a stored bundle only if it meets the native version floor. Builtin reset is always allowed.

@@ -173,17 +173,20 @@ extension CapacitorUpdaterPlugin {
         self.normalizedPreviewMetadataValue(UserDefaults.standard.string(forKey: key))
     }
 
+    private func isBundleAvailableForPreview(id: String, bundle: BundleInfo) -> Bool {
+        if bundle.isDeleted() || bundle.isErrorStatus() {
+            return false
+        }
+        return bundle.isBuiltin() || self.implementation.bundleExists(id: id)
+    }
+
     private func previewInfo(
         id: String,
         metadata: [String: Any],
-        availableBundleIds: Set<String>,
         currentBundleId: String
     ) -> [String: Any]? {
         let bundle = self.implementation.getBundleInfo(id: id)
-        if !bundle.isBuiltin() && !availableBundleIds.contains(id) {
-            return nil
-        }
-        if bundle.isDeleted() || bundle.isErrorStatus() {
+        guard self.isBundleAvailableForPreview(id: id, bundle: bundle) else {
             return nil
         }
 
@@ -205,15 +208,12 @@ extension CapacitorUpdaterPlugin {
         return info
     }
 
-    private func listPreviewInfos(cleanup: Bool = true) -> [[String: Any]] {
-        guard !self.previewSessions().isEmpty else {
+    func listPreviewInfos(cleanup: Bool = true) -> [[String: Any]] {
+        var sessions = self.previewSessions()
+        guard !sessions.isEmpty else {
             return []
         }
-
-        // Read sessions again after scanning so cleanup includes changes made during the scan.
-        let availableBundleIds = Set(self.implementation.list().map { $0.getId() })
         let currentBundleId = self.implementation.getCurrentBundleId()
-        var sessions = self.previewSessions()
         var previews: [[String: Any]] = []
         var staleIds: [String] = []
 
@@ -221,7 +221,6 @@ extension CapacitorUpdaterPlugin {
             if let info = self.previewInfo(
                 id: id,
                 metadata: metadata,
-                availableBundleIds: availableBundleIds,
                 currentBundleId: currentBundleId
             ) {
                 previews.append(info)
@@ -244,16 +243,14 @@ extension CapacitorUpdaterPlugin {
         }
     }
 
-    private func storedPreviewInfo(id: String) -> [String: Any]? {
+    func storedPreviewInfo(id: String) -> [String: Any]? {
         let sessions = self.previewSessions()
         guard let metadata = sessions[id] else {
             return nil
         }
-        let availableBundleIds = Set(self.implementation.list().map { $0.getId() })
         return self.previewInfo(
             id: id,
             metadata: metadata,
-            availableBundleIds: availableBundleIds,
             currentBundleId: self.implementation.getCurrentBundleId()
         )
     }
