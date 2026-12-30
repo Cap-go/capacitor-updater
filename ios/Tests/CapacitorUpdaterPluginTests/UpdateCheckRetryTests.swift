@@ -324,7 +324,7 @@ final class UpdateCheckRetryTests: XCTestCase {
             foreground(noResponse())
             XCTAssertEqual(scheduler.waitingCount, 1, name)
             let resolved = expectation(description: name)
-            let call = CAPPluginCall(
+            let call: CAPPluginCall = CAPPluginCall(
                 callbackId: "test",
                 methodName: name,
                 options: ["channel": "beta"],
