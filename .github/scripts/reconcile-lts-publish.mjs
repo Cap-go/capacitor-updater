@@ -22,7 +22,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -433,19 +433,19 @@ function hasUsableNpmDistTagsMap(distTags) {
 }
 
 export function inspectTargetNpmChannel({
-  distTags = null,
-  distTagVersion = undefined,
-  hasChannel = undefined,
+  distTags,
+  distTagVersion,
+  hasChannel = false,
   npmTag = '',
-  expectedMajor = null,
+  expectedMajor,
 } = {}) {
   let present;
   let rawValue;
-  if (isPlainObject(distTags) && npmTag) {
+  if (distTags != null && isPlainObject(distTags) && npmTag) {
     present = Object.hasOwn(distTags, npmTag);
     rawValue = present ? distTags[npmTag] : undefined;
   } else {
-    present = hasChannel === true || (distTagVersion !== undefined && distTagVersion !== null && distTagVersion !== '');
+    present = Boolean(hasChannel) || (distTagVersion != null && distTagVersion !== '');
     rawValue = distTagVersion;
   }
   if (!present) {
@@ -482,8 +482,7 @@ export function inspectTargetNpmChannel({
       reason: 'npm-metadata-unavailable',
     };
   }
-  const resolvedMajor =
-    expectedMajor !== undefined && expectedMajor !== null && expectedMajor !== '' ? Number(expectedMajor) : null;
+  const resolvedMajor = expectedMajor != null && expectedMajor !== '' ? Number(expectedMajor) : null;
   if (resolvedMajor != null && Number.isInteger(resolvedMajor) && info.major !== resolvedMajor) {
     return {
       present: true,
@@ -543,7 +542,7 @@ export function isCandidateVersionAllowedByNpm({
   headVersion,
   targetMajor,
   npmVersions,
-  npmDistTagVersion = '',
+  npmDistTagVersion,
   hasNpmDistTag = false,
 }) {
   if (!hasUsableNpmVersionsMap(npmVersions)) {
@@ -551,8 +550,7 @@ export function isCandidateVersionAllowedByNpm({
   }
   const channel = inspectTargetNpmChannel({
     distTagVersion: npmDistTagVersion,
-    hasChannel:
-      hasNpmDistTag || (npmDistTagVersion !== undefined && npmDistTagVersion !== null && npmDistTagVersion !== ''),
+    hasChannel: Boolean(hasNpmDistTag) || (npmDistTagVersion != null && npmDistTagVersion !== ''),
     expectedMajor: targetMajor,
   });
   if (channel.present && !channel.valid) {
@@ -1118,6 +1116,14 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     };
   }
 
+  const tagCommitValues = isPlainObject(tagCommitByName)
+    ? [...new Set(Object.values(tagCommitByName).filter((sha) => FULL_SHA_RE.test(String(sha || ''))))]
+    : [];
+  const hasTagConflict = Boolean(tagConflict) || tagCommitValues.length > 1;
+  if (hasTagConflict) {
+    return { action: 'open-issue', reason: 'conflicting-release-tags', branch, version, headSha };
+  }
+
   const distTagCurrent = isDistTagSatisfyingVersion({
     distTagVersion: channel.valid ? distTagVersion : '',
     version,
@@ -1136,14 +1142,6 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
       npmTag,
       distTagVersion,
     };
-  }
-
-  const tagCommitValues = isPlainObject(tagCommitByName)
-    ? [...new Set(Object.values(tagCommitByName).filter((sha) => FULL_SHA_RE.test(String(sha || ''))))]
-    : [];
-  const hasTagConflict = Boolean(tagConflict) || tagCommitValues.length > 1;
-  if (hasTagConflict) {
-    return { action: 'open-issue', reason: 'conflicting-release-tags', branch, version, headSha };
   }
 
   const allowedPublishBranches = new Set(getVersionTagNames(version));
@@ -1320,11 +1318,16 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   };
 }
 
+let ghCommandOverride = null;
+
 function runCmd(
   cmd,
   args,
   { cwd = REPO_ROOT, env = process.env, timeout = DEFAULT_CMD_TIMEOUT_MS, secrets = [] } = {},
 ) {
+  if (cmd === 'gh' && typeof ghCommandOverride === 'function') {
+    return ghCommandOverride(args, { cwd, env, timeout, secrets });
+  }
   const res = spawnSync(cmd, args, {
     cwd,
     env,
@@ -1511,7 +1514,7 @@ function resolveTagCommitsForMatchingNames({
   initialTagCommitByName = {},
   ghEnv,
   secrets,
-  fetchTagInfo = null,
+  fetchTagInfo,
 }) {
   const tagCommitByName = {};
   for (const tagName of tagNames) {
@@ -1538,6 +1541,11 @@ function resolveTagCommitsForMatchingNames({
     const localTagSha = localTagShaRes.ok ? localTagShaRes.stdout.trim() : '';
     if (FULL_SHA_RE.test(localTagSha)) {
       tagCommitByName[tagName] = localTagSha;
+      continue;
+    }
+    const remoteInfo = fetchRemoteTagInfo(repoSlug, tagName, ghEnv, secrets);
+    if (remoteInfo?.exists && FULL_SHA_RE.test(String(remoteInfo.commitSha || ''))) {
+      tagCommitByName[tagName] = String(remoteInfo.commitSha);
     }
   }
   const uniqueShas = [...new Set(Object.values(tagCommitByName))];
@@ -1812,7 +1820,9 @@ export async function verifyLiveNpmForBranchMutation({
   expectedMajor,
   npmTag,
   tagExists,
-  checkLiveTagExists = null,
+  tagConflict = false,
+  checkLiveTagState,
+  checkLiveTagExists,
   fetchNpmMetadata = fetchNpmPackageMetadata,
 }) {
   let liveNpmMeta;
@@ -1836,11 +1846,21 @@ export async function verifyLiveNpmForBranchMutation({
   const livePublished = Object.hasOwn(liveNpmMeta.versions, version);
   if (livePublished) {
     let effectiveTagExists = Boolean(tagExists);
-    if (!effectiveTagExists && typeof checkLiveTagExists === 'function') {
+    let effectiveTagConflict = Boolean(tagConflict);
+    if (typeof checkLiveTagState === 'function') {
+      const liveTags = checkLiveTagState();
+      if (isPlainObject(liveTags)) {
+        effectiveTagExists = Boolean(liveTags.tagExists);
+        effectiveTagConflict = Boolean(liveTags.tagConflict);
+      }
+    } else if (!effectiveTagExists && typeof checkLiveTagExists === 'function') {
       effectiveTagExists = Boolean(checkLiveTagExists());
     }
     if (!effectiveTagExists) {
       return { ok: false, action: 'open-issue', reason: 'tag-missing-for-published-version', liveNpmMeta };
+    }
+    if (effectiveTagConflict) {
+      return { ok: false, action: 'open-issue', reason: 'conflicting-release-tags', liveNpmMeta };
     }
     if (channel.present && !channel.valid) {
       return { ok: false, action: 'open-issue', reason: channel.reason, liveNpmMeta };
@@ -2698,7 +2718,9 @@ export async function reconcileLtsReleases(options = {}) {
               version,
               expectedMajor,
             });
-            if ((!published || !distTagCurrent) && !(published && channelInvalid)) {
+            const shouldResolveTagCommits =
+              matchingTagNames.length > 1 || ((!published || !distTagCurrent) && !(published && channelInvalid));
+            if (shouldResolveTagCommits) {
               const resolved = resolveTagCommitsForMatchingNames({
                 repoSlug,
                 repoRoot,
@@ -2707,52 +2729,52 @@ export async function reconcileLtsReleases(options = {}) {
                 initialTagCommitByName: tagCommitByName,
                 ghEnv,
                 secrets,
-                fetchTagInfo: options.fetchRemoteTagInfo || null,
+                fetchTagInfo: options.fetchRemoteTagInfo,
               });
               tagCommitByName = resolved.tagCommitByName;
               tagCommitSha = resolved.tagCommitSha;
               tagConflict = resolved.tagConflict;
-              if (!tagConflict) {
-                const seenRunIds = new Set();
-                for (const tagName of getVersionTagNames(version)) {
-                  const publishRunPages = runGhPaginatedArray(
-                    `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(tagName)}&per_page=100`,
-                    { env: ghEnv, secrets },
-                  );
-                  const branchRuns = publishRunPages.flatMap((page) =>
-                    Array.isArray(page?.workflow_runs) ? page.workflow_runs : [],
-                  );
-                  for (const run of branchRuns) {
-                    const runBranch = String(run?.head_branch ?? run?.headBranch ?? '');
-                    if (runBranch !== tagName) {
-                      continue;
-                    }
-                    const runId = String(run?.id ?? '');
-                    if (runId && seenRunIds.has(runId)) {
-                      continue;
-                    }
-                    if (runId) {
-                      seenRunIds.add(runId);
-                    }
-                    publishRuns.push(run);
+            }
+            if ((!published || !distTagCurrent) && !(published && channelInvalid) && !tagConflict) {
+              const seenRunIds = new Set();
+              for (const tagName of getVersionTagNames(version)) {
+                const publishRunPages = runGhPaginatedArray(
+                  `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(tagName)}&per_page=100`,
+                  { env: ghEnv, secrets },
+                );
+                const branchRuns = publishRunPages.flatMap((page) =>
+                  Array.isArray(page?.workflow_runs) ? page.workflow_runs : [],
+                );
+                for (const run of branchRuns) {
+                  const runBranch = String(run?.head_branch ?? run?.headBranch ?? '');
+                  if (runBranch !== tagName) {
+                    continue;
                   }
+                  const runId = String(run?.id ?? '');
+                  if (runId && seenRunIds.has(runId)) {
+                    continue;
+                  }
+                  if (runId) {
+                    seenRunIds.add(runId);
+                  }
+                  publishRuns.push(run);
                 }
-                for (const run of publishRuns) {
-                  const inspected = inspectPublishRunJobs(repoSlug, run.id, ghEnv, secrets);
-                  run.stageSucceeded = inspected.stageSucceeded;
-                  run.stageSucceededAtMs = inspected.stageSucceededAtMs;
-                  run.failedJobs = inspected.failedJobs;
-                }
-                if (publishRuns.length === 0 && bumpRuns.length === 0) {
-                  const bumpPayload = runGhJson(
-                    [
-                      'api',
-                      `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`,
-                    ],
-                    { env: ghEnv, secrets },
-                  );
-                  bumpRuns = (bumpPayload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
-                }
+              }
+              for (const run of publishRuns) {
+                const inspected = inspectPublishRunJobs(repoSlug, run.id, ghEnv, secrets);
+                run.stageSucceeded = inspected.stageSucceeded;
+                run.stageSucceededAtMs = inspected.stageSucceededAtMs;
+                run.failedJobs = inspected.failedJobs;
+              }
+              if (publishRuns.length === 0 && bumpRuns.length === 0) {
+                const bumpPayload = runGhJson(
+                  [
+                    'api',
+                    `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`,
+                  ],
+                  { env: ghEnv, secrets },
+                );
+                bumpRuns = (bumpPayload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
               }
             }
           }
@@ -2798,14 +2820,15 @@ export async function reconcileLtsReleases(options = {}) {
           expectedMajor,
           npmTag,
           tagExists,
-          checkLiveTagExists: () =>
+          tagConflict,
+          checkLiveTagState: () =>
             fetchLiveReleaseTags({
               repoSlug,
               version,
               ghEnv,
               secrets,
               fetchTagInfo: fetchRemoteTagInfoFn,
-            }).tagExists,
+            }),
           fetchNpmMetadata: fetchNpmMetadataFn,
         });
         if (liveNpmCheck.liveNpmMeta) {
@@ -2959,14 +2982,15 @@ export async function reconcileLtsReleases(options = {}) {
           expectedMajor,
           npmTag,
           tagExists,
-          checkLiveTagExists: () =>
+          tagConflict,
+          checkLiveTagState: () =>
             fetchLiveReleaseTags({
               repoSlug,
               version,
               ghEnv,
               secrets,
               fetchTagInfo: fetchRemoteTagInfoFn,
-            }).tagExists,
+            }),
           fetchNpmMetadata: fetchNpmMetadataFn,
         });
         if (liveNpmCheck.liveNpmMeta) {
@@ -5188,125 +5212,123 @@ async function runSelfTestAsync() {
     'npm-metadata-unavailable',
   );
 
-  // Isolated fixture helper for end-to-end reconcileLtsReleases tests with a stub gh binary.
+  // Isolated fixture helper for end-to-end reconcileLtsReleases tests using an in-process gh override (cross-platform).
   async function withReconcileFixture(fn) {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'reconcile-lts-selftest-'));
     try {
       const repoDir = path.join(tmpDir, 'repo');
-      const binDir = path.join(tmpDir, 'bin');
-      const logFile = path.join(tmpDir, 'gh-calls.jsonl');
-      const stateFile = path.join(tmpDir, 'gh-state.json');
       mkdirSync(repoDir, { recursive: true });
-      mkdirSync(binDir, { recursive: true });
-      writeFileSync(logFile, '');
-      const ghBinPath = path.join(binDir, 'gh');
-      writeFileSync(
-        ghBinPath,
-        [
-          '#!/usr/bin/env node',
-          "import { appendFileSync, readFileSync } from 'node:fs';",
-          'const args = process.argv.slice(2);',
-          "if (process.env.MOCK_GH_LOG) appendFileSync(process.env.MOCK_GH_LOG, JSON.stringify(args) + '\\n');",
-          "const state = JSON.parse(readFileSync(process.env.MOCK_GH_STATE, 'utf8'));",
-          'function respond(status, body) {',
-          "  if (status >= 400) { process.stderr.write(typeof body === 'string' ? body : JSON.stringify(body)); process.exit(1); }",
-          "  process.stdout.write(typeof body === 'string' ? body : JSON.stringify(body));",
-          '  process.exit(0);',
-          '}',
-          "if (args[0] === 'api') {",
-          "  let i = 1; while (i < args.length && args[i].startsWith('--')) i += 1;",
-          "  const endpoint = args[i] || '';",
-          "  const slurp = args.includes('--slurp');",
-          "  if (endpoint === 'user') respond(200, 'github-actions[bot]\\n');",
-          "  if (endpoint.startsWith('repos/') && endpoint.includes('/git/ref/heads/')) {",
-          "    const br = decodeURIComponent(endpoint.split('/git/ref/heads/')[1]);",
-          '    const sha = state.heads?.[br];',
-          "    if (!sha) respond(404, 'HTTP 404: Not Found');",
-          "    respond(200, { object: { type: 'commit', sha } });",
-          '  }',
-          "  if (endpoint.startsWith('repos/') && endpoint.includes('/git/ref/tags/')) {",
-          "    const tag = decodeURIComponent(endpoint.split('/git/ref/tags/')[1]);",
-          '    const sha = state.tags?.[tag];',
-          "    if (!sha) respond(404, 'HTTP 404: Not Found');",
-          "    respond(200, { object: { type: 'commit', sha } });",
-          '  }',
-          "  if (endpoint.includes('/git/matching-refs/tags')) {",
-          "    const refs = Object.entries(state.tags || {}).map(([tag, sha]) => ({ ref: 'refs/tags/' + tag, object: { type: 'commit', sha } }));",
-          '    respond(200, slurp ? [refs] : refs);',
-          '  }',
-          "  if (endpoint.includes('/contents/.github/v9-backport-state.json')) {",
-          "    const content = Buffer.from(JSON.stringify(state.queueState || { entries: {}, publishedHeads: {} })).toString('base64');",
-          '    respond(200, { content });',
-          '  }',
-          "  if (endpoint.includes('/contents/package.json?ref=')) {",
-          "    const content = Buffer.from(JSON.stringify({ version: state.prHeadVersion || '8.54.14' })).toString('base64');",
-          '    respond(200, { content });',
-          '  }',
-          "  if (endpoint.includes('/pulls?state=open')) {",
-          '    const prs = state.openPrs || [];',
-          '    respond(200, slurp ? [prs] : prs);',
-          '  }',
-          '  const prMatch = endpoint.match(/\\/pulls\\/(\\d+)$/);',
-          '  if (prMatch) {',
-          '    const detail = state.prDetails?.[prMatch[1]];',
-          "    if (!detail) respond(404, 'HTTP 404: Not Found');",
-          '    respond(200, detail);',
-          '  }',
-          "  if (endpoint.includes('/pulls/') && endpoint.includes('/commits')) {",
-          '    const list = state.prCommits || [];',
-          '    respond(200, slurp ? [list] : list);',
-          '  }',
-          "  if (endpoint.includes('/pulls/') && endpoint.includes('/files')) {",
-          '    const list = state.prFiles || [];',
-          '    respond(200, slurp ? [list] : list);',
-          '  }',
-          "  if (endpoint.includes('/pulls/') && endpoint.includes('/reviews')) {",
-          '    respond(200, slurp ? [[]] : []);',
-          '  }',
-          "  if (endpoint.includes('/issues/') && endpoint.includes('/events')) {",
-          '    respond(200, slurp ? [[]] : []);',
-          '  }',
-          "  if (endpoint.includes('/issues/') && endpoint.includes('/comments')) {",
-          '    respond(200, slurp ? [[]] : []);',
-          '  }',
-          "  if (endpoint.includes('/workflows/test.yml/runs')) {",
-          '    const runs = state.testRuns || [];',
-          '    respond(200, slurp ? [{ workflow_runs: runs }] : { workflow_runs: runs });',
-          '  }',
-          "  if (endpoint.includes('/workflows/bump_version.yml/runs')) {",
-          '    const runs = state.bumpRuns || [];',
-          '    respond(200, { workflow_runs: runs });',
-          '  }',
-          "  if (endpoint.includes('/workflows/build.yml/runs')) {",
-          '    const match = endpoint.match(/branch=([^&]+)/);',
-          "    const br = match ? decodeURIComponent(match[1]) : '';",
-          '    const runs = (state.publishRunsByBranch && state.publishRunsByBranch[br]) || [];',
-          '    respond(200, slurp ? [{ workflow_runs: runs }] : { workflow_runs: runs });',
-          '  }',
-          '  const jobsMatch = endpoint.match(/\\/actions\\/runs\\/(\\d+)\\/jobs/);',
-          '  if (jobsMatch) {',
-          '    const jobs = (state.jobsByRunId && state.jobsByRunId[jobsMatch[1]]) || [];',
-          '    respond(200, slurp ? [{ jobs }] : { jobs });',
-          '  }',
-          "  if (endpoint.includes('/check-runs')) {",
-          '    respond(200, slurp ? [{ check_runs: [] }] : { check_runs: [] });',
-          '  }',
-          "  if (endpoint.includes('/status?')) {",
-          '    respond(200, slurp ? [{ statuses: [] }] : { statuses: [] });',
-          '  }',
-          "  respond(404, 'HTTP 404: unhandled endpoint ' + endpoint);",
-          '}',
-          "if (args[0] === 'issue' && args[1] === 'list') respond(200, []);",
-          "if (args[0] === 'label' && args[1] === 'create') respond(200, '');",
-          "if (args[0] === 'issue' && args[1] === 'create') respond(200, 'https://github.com/Cap-go/capacitor-updater/issues/999\\n');",
-          "if (args[0] === 'pr' && args[1] === 'merge') respond(200, '');",
-          "if (args[0] === 'workflow' && args[1] === 'run') respond(200, '');",
-          "if (args[0] === 'run' && args[1] === 'rerun') respond(200, '');",
-          "respond(404, 'HTTP 404: unhandled gh command ' + args.join(' '));",
-          '',
-        ].join('\n'),
-      );
-      chmodSync(ghBinPath, 0o755);
+      let ghState = {};
+      let ghCalls = [];
+      ghCommandOverride = (args) => {
+        ghCalls.push([...args]);
+        const respond = (status, body) => {
+          const out = typeof body === 'string' ? body : JSON.stringify(body);
+          return status >= 400
+            ? { ok: false, status: 1, stdout: '', stderr: out, error: '', signal: null }
+            : { ok: true, status: 0, stdout: out, stderr: '', error: '', signal: null };
+        };
+        if (args[0] === 'api') {
+          let i = 1;
+          while (i < args.length && String(args[i]).startsWith('--')) i += 1;
+          const endpoint = String(args[i] || '');
+          const slurp = args.includes('--slurp');
+          if (endpoint === 'user') return respond(200, 'github-actions[bot]\n');
+          if (endpoint.startsWith('repos/') && endpoint.includes('/git/ref/heads/')) {
+            const br = decodeURIComponent(endpoint.split('/git/ref/heads/')[1]);
+            const sha = ghState.heads?.[br];
+            if (!sha) return respond(404, 'HTTP 404: Not Found');
+            return respond(200, { object: { type: 'commit', sha } });
+          }
+          if (endpoint.startsWith('repos/') && endpoint.includes('/git/ref/tags/')) {
+            const tag = decodeURIComponent(endpoint.split('/git/ref/tags/')[1]);
+            const sha = ghState.tags?.[tag];
+            if (!sha) return respond(404, 'HTTP 404: Not Found');
+            return respond(200, { object: { type: 'commit', sha } });
+          }
+          if (endpoint.includes('/git/matching-refs/tags')) {
+            const refs = Object.entries(ghState.tags || {}).map(([tag, sha]) => ({
+              ref: `refs/tags/${tag}`,
+              object: { type: 'commit', sha },
+            }));
+            return respond(200, slurp ? [refs] : refs);
+          }
+          if (endpoint.includes('/contents/.github/v9-backport-state.json')) {
+            const content = Buffer.from(
+              JSON.stringify(ghState.queueState || { entries: {}, publishedHeads: {} }),
+            ).toString('base64');
+            return respond(200, { content });
+          }
+          if (endpoint.includes('/contents/package.json?ref=')) {
+            const content = Buffer.from(JSON.stringify({ version: ghState.prHeadVersion || '8.54.14' })).toString(
+              'base64',
+            );
+            return respond(200, { content });
+          }
+          if (endpoint.includes('/pulls?state=open')) {
+            const prs = ghState.openPrs || [];
+            return respond(200, slurp ? [prs] : prs);
+          }
+          const prMatch = /\/pulls\/(\d+)$/.exec(endpoint);
+          if (prMatch) {
+            const detail = ghState.prDetails?.[prMatch[1]];
+            if (!detail) return respond(404, 'HTTP 404: Not Found');
+            return respond(200, detail);
+          }
+          if (endpoint.includes('/pulls/') && endpoint.includes('/commits')) {
+            const list = ghState.prCommits || [];
+            return respond(200, slurp ? [list] : list);
+          }
+          if (endpoint.includes('/pulls/') && endpoint.includes('/files')) {
+            const list = ghState.prFiles || [];
+            return respond(200, slurp ? [list] : list);
+          }
+          if (endpoint.includes('/pulls/') && endpoint.includes('/reviews')) {
+            return respond(200, slurp ? [[]] : []);
+          }
+          if (endpoint.includes('/issues/') && endpoint.includes('/events')) {
+            return respond(200, slurp ? [[]] : []);
+          }
+          if (endpoint.includes('/issues/') && endpoint.includes('/comments')) {
+            return respond(200, slurp ? [[]] : []);
+          }
+          if (endpoint.includes('/workflows/test.yml/runs')) {
+            const runs = ghState.testRuns || [];
+            return respond(200, slurp ? [{ workflow_runs: runs }] : { workflow_runs: runs });
+          }
+          if (endpoint.includes('/workflows/bump_version.yml/runs')) {
+            const runs = ghState.bumpRuns || [];
+            return respond(200, { workflow_runs: runs });
+          }
+          if (endpoint.includes('/workflows/build.yml/runs')) {
+            const match = /branch=([^&]+)/.exec(endpoint);
+            const br = match ? decodeURIComponent(match[1]) : '';
+            const runs = (ghState.publishRunsByBranch && ghState.publishRunsByBranch[br]) || [];
+            return respond(200, slurp ? [{ workflow_runs: runs }] : { workflow_runs: runs });
+          }
+          const jobsMatch = /\/actions\/runs\/(\d+)\/jobs/.exec(endpoint);
+          if (jobsMatch) {
+            const jobs = (ghState.jobsByRunId && ghState.jobsByRunId[jobsMatch[1]]) || [];
+            return respond(200, slurp ? [{ jobs }] : { jobs });
+          }
+          if (endpoint.includes('/check-runs')) {
+            return respond(200, slurp ? [{ check_runs: [] }] : { check_runs: [] });
+          }
+          if (endpoint.includes('/status?')) {
+            return respond(200, slurp ? [{ statuses: [] }] : { statuses: [] });
+          }
+          return respond(404, `HTTP 404: unhandled endpoint ${endpoint}`);
+        }
+        if (args[0] === 'issue' && args[1] === 'list') return respond(200, []);
+        if (args[0] === 'label' && args[1] === 'create') return respond(200, '');
+        if (args[0] === 'issue' && args[1] === 'create') {
+          return respond(200, 'https://github.com/Cap-go/capacitor-updater/issues/999\n');
+        }
+        if (args[0] === 'pr' && args[1] === 'merge') return respond(200, '');
+        if (args[0] === 'workflow' && args[1] === 'run') return respond(200, '');
+        if (args[0] === 'run' && args[1] === 'rerun') return respond(200, '');
+        return respond(404, `HTTP 404: unhandled gh command ${args.join(' ')}`);
+      };
 
       const gitRun = (...gitArgs) => {
         const res = runGit(gitArgs, { cwd: repoDir });
@@ -5335,23 +5357,12 @@ async function runSelfTestAsync() {
       const v8Sha = gitRun('rev-parse', 'HEAD');
       gitRun('update-ref', 'refs/remotes/origin/v8', v8Sha);
 
-      const env = {
-        ...process.env,
-        PATH: `${binDir}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH || ''}`,
-        MOCK_GH_LOG: logFile,
-        MOCK_GH_STATE: stateFile,
-        GH_TOKEN: '',
-        GITHUB_TOKEN: '',
-      };
+      const env = { ...process.env, GH_TOKEN: '', GITHUB_TOKEN: '' };
       const setGhState = (nextState) => {
-        writeFileSync(stateFile, JSON.stringify(nextState));
-        writeFileSync(logFile, '');
+        ghState = nextState;
+        ghCalls = [];
       };
-      const readGhCalls = () =>
-        readFileSync(logFile, 'utf8')
-          .split('\n')
-          .filter(Boolean)
-          .map((line) => JSON.parse(line));
+      const readGhCalls = () => ghCalls.map((call) => [...call]);
       const baseCfg = {
         targets: { v8: { npmTag: 'lts-v8', major: 8 } },
         v9Backport: {
@@ -5365,6 +5376,7 @@ async function runSelfTestAsync() {
       };
       await fn({ repoDir, mainSha, v8Sha, env, setGhState, readGhCalls, baseCfg, gitRun });
     } finally {
+      ghCommandOverride = null;
       rmSync(tmpDir, { recursive: true, force: true });
     }
   }
@@ -5679,7 +5691,7 @@ async function runSelfTestAsync() {
     assert.equal(refreshRes[0].action, 'ok');
     assert.equal(refreshRes[0].reason, 'published');
     assert.equal(
-      readGhCalls().some((c) => String(c[1] || '').includes('/workflows/build.yml/runs')),
+      readGhCalls().some((c) => c.some((arg) => String(arg).includes('/workflows/build.yml/runs'))),
       false,
     );
   });
@@ -5786,6 +5798,10 @@ async function runSelfTestAsync() {
     assert.equal(prefixedRetry[0].action, 'rerun-publish');
     assert.equal(prefixedRetry[0].runId, '801');
     assert.equal(
+      readGhCalls().some((c) => c.some((arg) => String(arg).includes('/workflows/build.yml/runs'))),
+      true,
+    );
+    assert.equal(
       readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
       false,
     );
@@ -5873,6 +5889,113 @@ async function runSelfTestAsync() {
     });
     assert.equal(conflictRes[0].action, 'open-issue');
     assert.equal(conflictRes[0].reason, 'conflicting-release-tags');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+      false,
+    );
+
+    // Published 8.54.13 (lts-v8 = 8.54.13) with conflicting tags in initial snapshot -> conflicting-release-tags
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { '8.54.13': v8Sha, 'v8.54.13': otherSha },
+      publishRunsByBranch: {},
+      jobsByRunId: {},
+    });
+    const pubSnapshotConflict = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['8.54.13', 'v8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: pub85413,
+    });
+    assert.equal(pubSnapshotConflict[0].action, 'open-issue');
+    assert.equal(pubSnapshotConflict[0].reason, 'conflicting-release-tags');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'issue' && c[1] === 'create'),
+      true,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+      false,
+    );
+
+    // Published 8.54.13 (lts-v8 = 8.54.13) with conflicting tags discovered on live lookup -> conflicting-release-tags
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { '8.54.13': v8Sha, 'v8.54.13': otherSha },
+      publishRunsByBranch: {},
+      jobsByRunId: {},
+    });
+    const pubLiveConflict = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: pub85413,
+    });
+    assert.equal(pubLiveConflict[0].action, 'open-issue');
+    assert.equal(pubLiveConflict[0].reason, 'conflicting-release-tags');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+      false,
+    );
+
+    // Pre-dispatch npm refresh discovers 8.54.13 published while live tags conflict -> conflicting-release-tags
+    let refreshIdx = 0;
+    const seqUnpubThenPub = async () => {
+      const val =
+        refreshIdx === 0
+          ? { versions: { '8.54.12': {} }, distTags: { 'lts-v8': '8.54.12' } }
+          : { versions: { '8.54.12': {}, '8.54.13': {} }, distTags: { 'lts-v8': '8.54.13' } };
+      refreshIdx += 1;
+      return val;
+    };
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { '8.54.13': v8Sha, 'v8.54.13': otherSha },
+      bumpRuns: [],
+      publishRunsByBranch: {},
+      jobsByRunId: {},
+    });
+    const preDispatchConflict = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now() + 10 * 60_000,
+      fetchNpmMetadata: seqUnpubThenPub,
+    });
+    assert.equal(preDispatchConflict[0].action, 'open-issue');
+    assert.equal(preDispatchConflict[0].reason, 'conflicting-release-tags');
     assert.equal(
       readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
       false,
