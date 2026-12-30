@@ -2434,3 +2434,296 @@ describe('src/web.ts', () => {
     expect((caught as { error?: string }).error).toBe('platform_not_supported');
   });
 });
+
+describe('src/history.ts caching and fast paths', () => {
+  it('caches sessionStorage reads and skips writes on same-URL and null-URL replaceState', async () => {
+    const initialStack = Array.from({ length: 100 }, (_, i) => `/p/${i}?tab=main`);
+    const env = installMockBrowser({
+      initialPath: initialStack[99],
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: initialStack, index: 99 },
+    });
+    await loadHistoryFresh();
+
+    let getCalls = 0;
+    let setCalls = 0;
+    const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
+    const origSet = env.sessionStorage.setItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = (key: string) => {
+      getCalls += 1;
+      return origGet(key);
+    };
+    env.sessionStorage.setItem = (key: string, value: string) => {
+      setCalls += 1;
+      origSet(key, value);
+    };
+
+    for (let i = 0; i < 50; i += 1) {
+      env.history.replaceState({ scrollY: i }, '', initialStack[99]);
+      env.history.replaceState({ scrollY: i + 1 }, '', null);
+      env.history.replaceState({ scrollY: i + 2 }, '');
+    }
+
+    expect(getCalls).toBe(0);
+    expect(setCalls).toBe(0);
+    expect(JSON.parse(origGet('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: initialStack,
+      index: 99,
+    });
+  });
+
+  it('keeps exact JSON storage across rapid pushState evictions, URL-changing replaceState bursts, and popstate', async () => {
+    const initialStack = Array.from({ length: 20 }, (_, i) => `/init/${i}`);
+    const env = installMockBrowser({
+      initialPath: initialStack[19],
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: initialStack, index: 19 },
+    });
+    await loadHistoryFresh();
+
+    let getCalls = 0;
+    let setCalls = 0;
+    const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
+    const origSet = env.sessionStorage.setItem.bind(env.sessionStorage);
+    env.sessionStorage.getItem = (key: string) => {
+      getCalls += 1;
+      return origGet(key);
+    };
+    env.sessionStorage.setItem = (key: string, value: string) => {
+      setCalls += 1;
+      origSet(key, value);
+    };
+
+    // Push past 100 entries and past the periodic 100-trim rebuild threshold, including special characters.
+    for (let i = 0; i < 230; i += 1) {
+      const url = i === 150 ? '/quote/"a"\\b?x=1&emoji=%F0%9F%9A%80' : `/route/${i}?q=${i}#top`;
+      env.history.pushState({ i }, '', url);
+    }
+    expect(getCalls).toBe(0);
+    expect(setCalls).toBe(230);
+
+    const afterPushesRaw = origGet('__capgo_history_stack__') ?? '';
+    const afterPushes = JSON.parse(afterPushesRaw) as { stack: string[]; index: number };
+    expect(afterPushes.stack).toHaveLength(100);
+    expect(afterPushes.index).toBe(99);
+    expect(afterPushes.stack[0]).toBe('/route/130?q=130#top');
+    expect(afterPushes.stack[20]).toBe('/quote/%22a%22/b?x=1&emoji=%F0%9F%9A%80');
+    expect(afterPushes.stack[99]).toBe('/route/229?q=229#top');
+    expect(afterPushesRaw).toBe(JSON.stringify(afterPushes));
+
+    // Rapid URL-changing replaceState burst at tail (exercises replaceJsonCache).
+    for (let i = 0; i < 25; i += 1) {
+      env.history.replaceState({ filter: i }, '', `/search?q=term-${i}&page=1`);
+    }
+    expect(getCalls).toBe(0);
+    expect(setCalls).toBe(255);
+    const afterReplacesRaw = origGet('__capgo_history_stack__') ?? '';
+    const afterReplaces = JSON.parse(afterReplacesRaw) as { stack: string[]; index: number };
+    expect(afterReplaces.stack[99]).toBe('/search?q=term-24&page=1');
+    expect(afterReplacesRaw).toBe(JSON.stringify(afterReplaces));
+
+    // Popstate back to earlier entry, then duplicate popstate (no write), then middle replace, then branching push.
+    env.setLocationPath('/route/220?q=220#top');
+    env.dispatchWindowEvent(new MockEvent('popstate'));
+    const writesAfterBack = setCalls;
+    env.dispatchWindowEvent(new MockEvent('popstate'));
+    expect(setCalls).toBe(writesAfterBack);
+
+    env.history.replaceState({ mid: true }, '', '/route/220?q=edited');
+    env.history.replaceState({ mid: 2 }, '', '/route/220?q=edited-2');
+    const afterMidRaw = origGet('__capgo_history_stack__') ?? '';
+    const afterMid = JSON.parse(afterMidRaw) as { stack: string[]; index: number };
+    expect(afterMid.index).toBe(90);
+    expect(afterMid.stack[90]).toBe('/route/220?q=edited-2');
+    expect(afterMidRaw).toBe(JSON.stringify(afterMid));
+
+    env.history.pushState({ branch: true }, '', '/branched');
+    const afterBranch = JSON.parse(origGet('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number };
+    expect(afterBranch.index).toBe(91);
+    expect(afterBranch.stack).toHaveLength(92);
+    expect(afterBranch.stack[91]).toBe('/branched');
+    expect(getCalls).toBe(0);
+  });
+
+  it('defers history.state fingerprinting during deferForNativeAuth startup reconcile when URLs are unique', async () => {
+    const env = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/a', '/start'], index: 1 },
+    });
+    captureKeepUrlPathListener(env);
+    let stringifyCalls = 0;
+    const trackedState = {
+      toJSON() {
+        stringifyCalls += 1;
+        return { payload: 'large' };
+      },
+    };
+    env.history.state = trackedState;
+
+    await loadHistoryFresh();
+    // Initial deferForNativeAuth setup must NOT eagerly JSON.stringify history.state.
+    expect(stringifyCalls).toBe(0);
+
+    for (let i = 0; i < 20; i += 1) {
+      env.history.pushState(null, '', `/unique-${i}`);
+      // Restore trackedState on history.state to verify reconcileBeforeWrappedNavigation skips fingerprinting when URLs are unique.
+      env.history.state = trackedState;
+    }
+    expect(stringifyCalls).toBe(0);
+
+    // Duplicate URLs still disambiguate via lazy state fingerprinting when traversed.
+    env.history.pushState({ id: 'first' }, '', '/dup');
+    env.history.pushState({ id: 'second' }, '', '/dup');
+    expect(stringifyCalls).toBe(0);
+    env.history.state = { id: 'first' };
+    env.history.pushState({ id: 'after-back' }, '', '/after-dup');
+    // Reconciled back to first /dup before pushing /after-dup, so second /dup was truncated.
+    expect(env.browserStack.at(-1)).toBe('/after-dup');
+  });
+
+  it('invalidates cached history on disable/re-enable and recovers cleanly after sessionStorage write failures', async () => {
+    const env = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/prev', '/start'], index: 1 },
+    });
+    await loadHistoryFresh();
+
+    // Disable clears storage and invalidates cache.
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: false } }),
+    );
+    expect(env.sessionStorage.getItem('__capgo_history_stack__')).toBeNull();
+
+    // External storage pre-populated while disabled must be read fresh on re-enable.
+    env.sessionStorage.setItem('__capgo_history_stack__', JSON.stringify({ stack: ['/external', '/start'], index: 1 }));
+    env.dispatchWindowEvent(
+      new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
+    );
+    env.history.pushState(null, '', '/after-reenable');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/external', '/start', '/after-reenable'],
+      index: 2,
+    });
+
+    // Simulate transient QuotaExceededError on setItem: cache must be dropped so subsequent reads re-sync from storage.
+    const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
+    const origSet = env.sessionStorage.setItem.bind(env.sessionStorage);
+    let getCallsAfterFail = 0;
+    let failNextWrite = true;
+    env.sessionStorage.getItem = (key: string) => {
+      getCallsAfterFail += 1;
+      return origGet(key);
+    };
+    env.sessionStorage.setItem = (key: string, value: string) => {
+      if (failNextWrite) {
+        failNextWrite = false;
+        throw new Error('QuotaExceededError');
+      }
+      origSet(key, value);
+    };
+    env.history.pushState(null, '', '/lost-on-quota');
+    expect(JSON.parse(origGet('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/external', '/start', '/after-reenable'],
+      index: 2,
+    });
+    // Next navigation re-reads storage (proving cache invalidation), reconciles location, and persists cleanly.
+    env.history.pushState(null, '', '/recovered');
+    expect(getCallsAfterFail).toBe(1);
+    expect(JSON.parse(origGet('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/external', '/start', '/after-reenable', '/lost-on-quota', '/recovered'],
+      index: 4,
+    });
+  });
+
+  it('normalizes relative, dot-segment, trailing delimiter, URL instance, cross-origin, and invalid URLs identically', async () => {
+    const env = installMockBrowser({
+      initialPath: '/base/page',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/base/page'], index: 0 },
+    });
+    await loadHistoryFresh();
+
+    env.history.pushState(null, '', '/a/./b/../c?x=1');
+    env.history.pushState(null, '', '/trailing?');
+    env.history.pushState(null, '', '/trailing-hash#');
+    env.history.pushState(null, '', new URL('https://app.local/from-url?k=v#h'));
+    env.history.pushState(null, '', 'https://other.example/cross?a=1');
+    env.history.pushState(null, '', '//other.example/proto-rel');
+    expect(() => env.history.pushState(null, '', 'http://[::invalid')).toThrow();
+
+    const stored = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}') as {
+      stack: string[];
+      index: number;
+    };
+    expect(stored.stack).toEqual([
+      '/base/page',
+      '/a/c?x=1',
+      '/trailing',
+      '/trailing-hash',
+      '/from-url?k=v#h',
+      '/cross?a=1',
+      '/proto-rel',
+    ]);
+    expect(stored.index).toBe(6);
+
+    // Also verify invalid URL passed through a non-throwing native pushState is ignored gracefully by normalize().
+    restoreGlobals();
+    const envInvalid = installMockBrowser({
+      initialPath: '/ok',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/ok'], index: 0 },
+    });
+    envInvalid.history.pushState = () => undefined;
+    await loadHistoryFresh();
+    envInvalid.history.pushState(null, '', 'http://[::invalid');
+    expect(JSON.parse(envInvalid.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/ok'],
+      index: 0,
+    });
+  });
+
+  it('persists cached navigations across simulated reload when a fresh history instance restores', async () => {
+    const env = installMockBrowser({
+      initialPath: '/home',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: null,
+    });
+    await loadHistoryFresh();
+
+    env.history.pushState({ step: 1 }, '', '/catalog?sort=price');
+    env.history.replaceState({ step: 1, scroll: 200 }, '', '/catalog?sort=price');
+    env.history.pushState({ step: 2 }, '', '/product/42#reviews');
+    env.history.replaceState({ step: 2, tab: 'specs' }, '', '/product/42#specs');
+
+    const persistedRaw = env.sessionStorage.getItem('__capgo_history_stack__');
+    expect(persistedRaw).not.toBeNull();
+    const persisted = JSON.parse(persistedRaw!) as { stack: string[]; index: number };
+    expect(persisted).toEqual({
+      stack: ['/home', '/catalog?sort=price', '/product/42#specs'],
+      index: 2,
+    });
+
+    // Simulate reload into a fresh document with the same persisted sessionStorage payload.
+    restoreGlobals();
+    const reloadedEnv = installMockBrowser({
+      initialPath: '/product/42#specs',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: persisted,
+    });
+    await loadHistoryFresh();
+
+    expect(reloadedEnv.browserStack).toEqual(['/home', '/catalog?sort=price', '/product/42#specs']);
+    expect(reloadedEnv.browserIndex).toBe(2);
+    expect(reloadedEnv.popstateEvents).toHaveLength(1);
+  });
+});
