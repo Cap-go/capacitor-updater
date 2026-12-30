@@ -2252,36 +2252,14 @@ public class CapgoUpdater {
         return expectedHash.equalsIgnoreCase(actualHash);
     }
 
-    private String resolveManifestFileHash(final JSONObject entry, final String sessionKey) {
-        String fileHash = entry.optString("file_hash", "");
-        if (fileHash.isEmpty()) {
-            return "";
-        }
-        if (this.publicKey != null && !this.publicKey.isEmpty()) {
-            if (!CryptoCipher.isValidSessionKey(sessionKey)) {
-                return "";
-            }
-            try {
-                final PublicKey parsedKey = this.getOrParsePublicKey();
-                fileHash = CryptoCipher.decryptChecksum(fileHash, parsedKey);
-            } catch (Exception e) {
-                logger.error("Checksum decryption failed while checking missing manifest files");
-                logger.debug("File: " + entry.optString("file_name", "unknown") + ", Error: " + e.getMessage());
-                return "";
-            }
-        }
-        return fileHash;
-    }
-
     private boolean isManifestEntryAvailableLocally(
         final JSONObject entry,
-        final String sessionKey,
+        final String fileHash,
         final File cacheFolder,
         final File currentBundle
     ) {
         final String fileName = entry.optString("file_name", "");
-        final String fileHash = resolveManifestFileHash(entry, sessionKey);
-        if (fileName.isEmpty() || fileHash.isEmpty() || this.context() == null) {
+        if (fileName.isEmpty() || fileHash == null || fileHash.isEmpty() || this.context() == null) {
             return false;
         }
 
@@ -2375,9 +2353,53 @@ public class CapgoUpdater {
         final File cacheFolder = this.context() != null ? new File(this.context().getCacheDir(), "capgo_downloads") : null;
         final File currentBundle =
             this.prefs != null ? DownloadService.resolveCurrentBundleRoot(this.documentsDir, this.getCurrentBundlePath()) : null;
-        for (int i = 0; i < manifest.length(); i++) {
+        final int total = manifest.length();
+        CryptoCipher.BatchChecksumResult[] decryptedChecksums = null;
+        final boolean isEncrypted = this.publicKey != null && !this.publicKey.isEmpty();
+        if (isEncrypted) {
+            if (!CryptoCipher.isValidSessionKey(sessionKey)) {
+                for (int i = 0; i < total; i++) {
+                    missing.put(manifest.getJSONObject(i));
+                }
+                return missing;
+            }
+            PublicKey parsedKey = null;
+            try {
+                parsedKey = this.getOrParsePublicKey();
+            } catch (Exception e) {
+                logger.error("Checksum decryption failed while checking missing manifest files");
+                logger.debug("Error: " + e.getMessage());
+            }
+            if (parsedKey == null) {
+                for (int i = 0; i < total; i++) {
+                    missing.put(manifest.getJSONObject(i));
+                }
+                return missing;
+            }
+            final String[] rawHashes = new String[total];
+            for (int i = 0; i < total; i++) {
+                rawHashes[i] = manifest.getJSONObject(i).optString("file_hash", "");
+            }
+            decryptedChecksums = CryptoCipher.decryptBundleChecksumsBatch(rawHashes, parsedKey);
+        }
+        for (int i = 0; i < total; i++) {
             final JSONObject entry = manifest.getJSONObject(i);
-            if (!isManifestEntryAvailableLocally(entry, sessionKey, cacheFolder, currentBundle)) {
+            final String resolvedHash;
+            if (decryptedChecksums != null) {
+                final CryptoCipher.BatchChecksumResult batchResult = decryptedChecksums[i];
+                if (batchResult == null) {
+                    resolvedHash = "";
+                } else if (batchResult.error != null) {
+                    logger.error("Checksum decryption failed while checking missing manifest files");
+                    logger.debug("File: " + entry.optString("file_name", "unknown") + ", Error: " + batchResult.error.getMessage());
+                    resolvedHash = "";
+                } else {
+                    resolvedHash = batchResult.checksum.plain;
+                }
+            } else {
+                resolvedHash = entry.optString("file_hash", "");
+            }
+            if (!isManifestEntryAvailableLocally(entry, resolvedHash, cacheFolder, currentBundle)) {
                 missing.put(entry);
             }
         }

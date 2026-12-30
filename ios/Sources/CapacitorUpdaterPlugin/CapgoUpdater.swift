@@ -2474,10 +2474,12 @@ import UIKit
         guard let manifest else {
             return [:]
         }
+        let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
         var lookup: [String: ManifestLookupEntry] = [:]
-        for entry in manifest {
-            guard let fileName = entry.file_name,
-                  let hash = resolveManifestFileHash(entry: entry, sessionKey: sessionKey) else {
+        lookup.reserveCapacity(manifest.count)
+        for index in 0..<manifest.count {
+            guard let fileName = manifest[index].file_name,
+                  let hash = resolvedHashes[index] else {
                 continue
             }
             let destFileName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
@@ -2875,23 +2877,61 @@ import UIKit
             verifyChecksum(file: builtinFilePath, expectedHash: expectedHash)
     }
 
-    private func resolveManifestFileHash(entry: ManifestEntry, sessionKey: String) -> String? {
-        guard var fileHash = entry.file_hash, !fileHash.isEmpty else {
+    private func usablePredecryptedChecksum(for entry: ManifestEntry) -> CryptoCipher.BundleChecksum? {
+        guard let signed = entry.predecryptedChecksum,
+              entry.predecryptedForPublicKey == self.publicKey else {
             return nil
         }
-        if !self.publicKey.isEmpty {
-            if !CryptoCipher.isValidSessionKey(sessionKey) {
-                return nil
+        if !self.publicKey.isEmpty && signed.ciphertext == nil {
+            return nil
+        }
+        return signed
+    }
+
+    private func resolveManifestFileHashes(manifest: [ManifestEntry], sessionKey: String) -> [String?] {
+        let count = manifest.count
+        var resolved = [String?](repeating: nil, count: count)
+        if self.publicKey.isEmpty {
+            for index in 0..<count {
+                if let hash = manifest[index].file_hash, !hash.isEmpty {
+                    resolved[index] = hash
+                }
             }
-            do {
-                fileHash = try CryptoCipher.decryptChecksum(checksum: fileHash, publicKey: self.publicKey)
-            } catch {
-                logger.error("Checksum decryption failed while checking missing manifest files")
-                logger.debug("File: \(entry.file_name ?? "unknown"), Error: \(error.localizedDescription)")
-                return nil
+            return resolved
+        }
+        guard CryptoCipher.isValidSessionKey(sessionKey) else {
+            return resolved
+        }
+        var hashesToDecrypt = [String?](repeating: nil, count: count)
+        var needsDecrypt = false
+        for index in 0..<count {
+            let entry = manifest[index]
+            guard let rawHash = entry.file_hash, !rawHash.isEmpty else {
+                continue
+            }
+            if let predecrypted = usablePredecryptedChecksum(for: entry) {
+                resolved[index] = predecrypted.plain
+            } else {
+                hashesToDecrypt[index] = rawHash
+                needsDecrypt = true
             }
         }
-        return fileHash
+        if needsDecrypt {
+            let batch = CryptoCipher.decryptBundleChecksumsLenient(checksums: hashesToDecrypt, publicKey: self.publicKey)
+            for index in 0..<count {
+                guard let result = batch[index] else {
+                    continue
+                }
+                switch result {
+                case .success(let signed):
+                    resolved[index] = signed.plain
+                case .failure(let error):
+                    logger.error("Checksum decryption failed while checking missing manifest files")
+                    logger.debug("File: \(manifest[index].file_name ?? "unknown"), Error: \(error.localizedDescription)")
+                }
+            }
+        }
+        return resolved
     }
 
     /// Directory of the installed bundle, or nil for builtin, missing, or invalid paths.
@@ -2940,9 +2980,9 @@ import UIKit
         return verifyChecksum(file: temp, expectedHash: expectedHash) && Darwin.rename(temp.path, destination.path) == 0
     }
 
-    private func isManifestEntryAvailableLocally(entry: ManifestEntry, sessionKey: String, currentBundle: URL?) -> Bool {
+    private func isManifestEntryAvailableLocally(entry: ManifestEntry, fileHash: String?, currentBundle: URL?) -> Bool {
         guard let fileName = entry.file_name,
-              let fileHash = resolveManifestFileHash(entry: entry, sessionKey: sessionKey) else {
+              let fileHash, !fileHash.isEmpty else {
             return false
         }
 
@@ -3010,9 +3050,15 @@ import UIKit
 
     public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
         let currentBundle = currentBundleRoot()
-        return manifest.filter { entry in
-            !isManifestEntryAvailableLocally(entry: entry, sessionKey: sessionKey, currentBundle: currentBundle)
+        let resolvedHashes = resolveManifestFileHashes(manifest: manifest, sessionKey: sessionKey)
+        var missing: [ManifestEntry] = []
+        for index in 0..<manifest.count {
+            let entry = manifest[index]
+            if !isManifestEntryAvailableLocally(entry: entry, fileHash: resolvedHashes[index], currentBundle: currentBundle) {
+                missing.append(entry)
+            }
         }
+        return missing
     }
 
     public func missingBundleFilesResult(manifest: [ManifestEntry], sessionKey: String) -> [String: Any] {
@@ -3214,11 +3260,29 @@ import UIKit
 
         var tasks: [ManifestDownloadTask] = []
         var seenTargets = Set<String>()
-        #if CAPGO_UPDATER_ENCRYPTION
-        let cachedRsaKey: RSAPublicKey? = self.publicKey.isEmpty ? nil : RSAPublicKey.load(rsaPublicKey: self.publicKey)
-        #endif
+        var batchDecrypted: [Result<CryptoCipher.BundleChecksum, Error>?]?
+        if !self.publicKey.isEmpty && CryptoCipher.isValidSessionKey(sessionKey) {
+            var hashesToDecrypt = [String?](repeating: nil, count: manifest.count)
+            var needsBatchDecrypt = false
+            for index in 0..<manifest.count {
+                let entry = manifest[index]
+                guard entry.file_name != nil,
+                      entry.download_url != nil,
+                      let rawHash = entry.file_hash, !rawHash.isEmpty else {
+                    continue
+                }
+                if usablePredecryptedChecksum(for: entry) == nil {
+                    hashesToDecrypt[index] = rawHash
+                    needsBatchDecrypt = true
+                }
+            }
+            if needsBatchDecrypt {
+                batchDecrypted = CryptoCipher.decryptBundleChecksumsLenient(checksums: hashesToDecrypt, publicKey: self.publicKey)
+            }
+        }
 
-        for entry in manifest {
+        for index in 0..<manifest.count {
+            let entry = manifest[index]
             autoreleasepool {
                 guard let fileName = entry.file_name,
                       let downloadUrl = entry.download_url else {
@@ -3262,18 +3326,17 @@ import UIKit
                         return
                     }
                     do {
-                        #if CAPGO_UPDATER_ENCRYPTION
-                        let signed = try CryptoCipher.decryptBundleChecksum(
-                            checksum: fileHash,
-                            publicKey: self.publicKey,
-                            cachedKey: cachedRsaKey
-                        )
-                        #else
-                        let signed = try CryptoCipher.decryptBundleChecksum(
-                            checksum: fileHash,
-                            publicKey: self.publicKey
-                        )
-                        #endif
+                        let signed: CryptoCipher.BundleChecksum
+                        if let predecrypted = usablePredecryptedChecksum(for: entry) {
+                            signed = predecrypted
+                        } else if let result = batchDecrypted?[index] {
+                            signed = try result.get()
+                        } else {
+                            signed = try CryptoCipher.decryptBundleChecksum(
+                                checksum: fileHash,
+                                publicKey: self.publicKey
+                            )
+                        }
                         fileHash = signed.plain
                         ciphertextHash = signed.ciphertext
                     } catch {
