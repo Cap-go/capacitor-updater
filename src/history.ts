@@ -219,7 +219,6 @@ if (isBrowser) {
     const UNCOMPUTED_FINGERPRINT = Symbol('uncomputedFingerprint');
     let cachedStored: StoredHistory | null = null;
     let cachedRaw: string | null | undefined = undefined;
-    let lastValidatedStored: StoredHistory | null = null;
     let replaceJsonCache: ReplaceJsonCache | null = null;
     let pushJsonCache: PushJsonCache | null = null;
     let lastLocationHref: string | null = null;
@@ -229,7 +228,6 @@ if (isBrowser) {
     const invalidateStoredCache = (): void => {
       cachedStored = null;
       cachedRaw = undefined;
-      lastValidatedStored = null;
       replaceJsonCache = null;
       pushJsonCache = null;
     };
@@ -783,7 +781,7 @@ if (isBrowser) {
       }
     };
 
-    const record = (replace: boolean, preNormalized?: string | null, preValidatedStored?: StoredHistory | null) => {
+    const record = (replace: boolean, preNormalized?: string | null) => {
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
       }
@@ -802,14 +800,14 @@ if (isBrowser) {
       restoredEntryCount = 0;
       if (!hasRestored) {
         const acceptedState = cloneHistoryState(history.state);
-        const result = applyNavigationWithMeta(preValidatedStored ?? readStored(), normalized, replace, acceptedState);
+        const result = applyNavigationWithMeta(readStored(), normalized, replace, acceptedState);
         writeStored(result.history.stack, result.history.index);
         if (trackPhysicalUntilRestore) {
           updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
         }
         return;
       }
-      const stored = preValidatedStored ?? readStored();
+      const stored = readStored();
       if (replace && stored.stack.length > 0 && stored.stack.length <= MAX_STACK_ENTRIES) {
         const idx = stored.index >= 0 && stored.index < stored.stack.length ? stored.index : stored.stack.length - 1;
         if (stored.stack[idx] === normalized && stored.index === idx) {
@@ -1221,7 +1219,6 @@ if (isBrowser) {
 
     const reconcileBeforeWrappedNavigation = (replace: boolean): boolean => {
       lastPreNavigationUrl = null;
-      lastValidatedStored = null;
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return false;
       }
@@ -1281,7 +1278,6 @@ if (isBrowser) {
           writeStored(updated.stack, updated.index);
           markPopstateReconciled();
         }
-        lastValidatedStored = cachedStored;
         return false;
       }
       const isPendingStartup = !featureActive && pendingNativeFlag;
@@ -1327,9 +1323,6 @@ if (isBrowser) {
         const preState = history.state;
         reconcileStartupPopstate(preUrl, true, preState, preState, isPendingStartup);
         markPopstateReconciled();
-      }
-      if (!isPendingStartup) {
-        lastValidatedStored = cachedStored;
       }
       return false;
     };
@@ -1434,15 +1427,12 @@ if (isBrowser) {
       ) {
         let shouldCancelRewind = false;
         let reusedUrl: string | null = null;
-        let preValidatedStored: StoredHistory | null = null;
         if (generation === patchGeneration) {
           shouldCancelRewind = reconcileBeforeWrappedNavigation(false);
           if (url === undefined || url === null) {
             reusedUrl = lastPreNavigationUrl;
           }
-          preValidatedStored = lastValidatedStored;
           lastPreNavigationUrl = null;
-          lastValidatedStored = null;
         }
         const result = nativePushState.call(history, state, title, url as any);
         if (generation === patchGeneration) {
@@ -1453,7 +1443,7 @@ if (isBrowser) {
             hasRestored = true;
             restoredEntryCount = 0;
           }
-          record(false, reusedUrl, preValidatedStored);
+          record(false, reusedUrl);
           if (!shouldCancelRewind) {
             if (isRewinding) {
               compensateRewindPush?.();
@@ -1471,19 +1461,16 @@ if (isBrowser) {
         url?: string | URL | null,
       ) {
         let reusedUrl: string | null = null;
-        let preValidatedStored: StoredHistory | null = null;
         if (generation === patchGeneration) {
           reconcileBeforeWrappedNavigation(true);
           if (url === undefined || url === null) {
             reusedUrl = lastPreNavigationUrl;
           }
-          preValidatedStored = lastValidatedStored;
           lastPreNavigationUrl = null;
-          lastValidatedStored = null;
         }
         const result = nativeReplaceState.call(history, state, title, url as any);
         if (generation === patchGeneration) {
-          record(true, reusedUrl, preValidatedStored);
+          record(true, reusedUrl);
         }
         return result;
       };

@@ -2535,7 +2535,7 @@ describe('src/history.ts caching and fast paths', () => {
     }
 
     expect(spy.parseCalls()).toBe(0);
-    expect(spy.getCalls()).toBe(150);
+    expect(spy.getCalls()).toBe(300);
     expect(spy.setCalls()).toBe(0);
     expect(spy.readStored()).toEqual({
       stack: initialStack,
@@ -2554,7 +2554,7 @@ describe('src/history.ts caching and fast paths', () => {
       env.history.pushState({ i }, '', url);
     }
     expect(spy.parseCalls()).toBe(0);
-    expect(spy.getCalls()).toBe(230);
+    expect(spy.getCalls()).toBe(460);
     expect(spy.setCalls()).toBe(230);
 
     const afterPushesRaw = spy.readRaw();
@@ -2571,7 +2571,7 @@ describe('src/history.ts caching and fast paths', () => {
       env.history.replaceState({ filter: i }, '', `/search?q=term-${i}&page=1`);
     }
     expect(spy.parseCalls()).toBe(0);
-    expect(spy.getCalls()).toBe(255);
+    expect(spy.getCalls()).toBe(510);
     expect(spy.setCalls()).toBe(255);
     const afterReplacesRaw = spy.readRaw();
     const afterReplaces = spy.readStored();
@@ -2635,6 +2635,26 @@ describe('src/history.ts caching and fast paths', () => {
     env.history.replaceState(null, '', '/ext-replaced');
     expect(spy.parseCalls()).toBe(2);
     expect(spy.readStored()).toEqual({ stack: ['/ext-x', '/ext-replaced'], index: 1 });
+
+    // A preinstalled pushState wrapper that clears sessionStorage during the call must not resurrect prior routes.
+    restoreGlobals();
+    const envWrapped = installMockBrowser({
+      initialPath: '/here',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/old', '/here'], index: 1 },
+    });
+    const basePush = envWrapped.history.pushState.bind(envWrapped.history);
+    envWrapped.history.pushState = (state: unknown, title: string, url?: string | URL | null) => {
+      basePush(state, title, url);
+      envWrapped.sessionStorage.clear();
+    };
+    await loadHistoryFresh();
+    envWrapped.history.pushState(null, '', '/new');
+    expect(JSON.parse(envWrapped.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/new'],
+      index: 0,
+    });
   });
 
   it('defers history.state fingerprinting during deferForNativeAuth startup reconcile when URLs are unique', async () => {
