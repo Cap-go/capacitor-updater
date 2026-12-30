@@ -841,6 +841,26 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
       distTagVersion,
     };
   }
+  const distTagStrictlyNewer = Boolean(
+    !published &&
+      !distTagWrongMajor &&
+      distTagVersion &&
+      distTagParsed &&
+      resolvedMajor != null &&
+      distTagParsed[0] === resolvedMajor &&
+      compareSemver(distTagVersion, version) > 0,
+  );
+  if (distTagStrictlyNewer) {
+    return {
+      action: 'open-issue',
+      reason: 'npm-version-behind-dist-tag',
+      branch,
+      version,
+      headSha,
+      npmTag,
+      distTagVersion,
+    };
+  }
 
   const matchingPublishRuns = (publishRuns || []).filter((run) => {
     const runBranch = run.headBranch ?? run.head_branch;
@@ -1156,6 +1176,106 @@ export function verifyLiveTagForPublishRetry({
     return { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: liveTag.commitSha };
   }
   return { ok: true, liveTagCommitSha: liveTag.commitSha };
+}
+
+export function validateLivePrForMerge(
+  liveDetail,
+  { repoSlug, targetBranch, expectedBaseSha = '', headRefName, headRefOid },
+) {
+  if (!liveDetail || typeof liveDetail !== 'object') {
+    return { ok: false, reason: 'missing-pr-detail' };
+  }
+  const state = String(liveDetail.state || '').toLowerCase();
+  if (state !== 'open') {
+    return { ok: false, reason: `state-changed:${state || 'unknown'}` };
+  }
+  if (liveDetail.draft === true) {
+    return { ok: false, reason: 'became-draft' };
+  }
+  const baseRef = String(liveDetail.base?.ref || '');
+  if (baseRef !== targetBranch) {
+    return { ok: false, reason: `base-ref-changed:${baseRef || 'unknown'}` };
+  }
+  const baseSha = String(liveDetail.base?.sha || '');
+  if (expectedBaseSha && baseSha !== expectedBaseSha) {
+    return { ok: false, reason: 'base-sha-changed' };
+  }
+  const liveHeadRef = String(liveDetail.head?.ref || '');
+  if (liveHeadRef !== headRefName) {
+    return { ok: false, reason: `head-ref-changed:${liveHeadRef || 'unknown'}` };
+  }
+  const liveHeadSha = String(liveDetail.head?.sha || '');
+  if (liveHeadSha !== headRefOid) {
+    return { ok: false, reason: 'head-sha-changed' };
+  }
+  const liveHeadRepo = String(liveDetail.head?.repo?.full_name || '').toLowerCase();
+  if (liveHeadRepo !== String(repoSlug || '').toLowerCase()) {
+    return { ok: false, reason: 'cross-repository-head' };
+  }
+  if (liveDetail.mergeable !== true) {
+    return { ok: false, reason: `not-mergeable:${String(liveDetail.mergeable)}` };
+  }
+  const mergeState = String(liveDetail.mergeable_state || '').toUpperCase();
+  if (mergeState !== 'CLEAN') {
+    return { ok: false, reason: `merge-state:${mergeState || 'UNKNOWN'}` };
+  }
+  return { ok: true, reason: 'ok' };
+}
+
+export function verifyLiveBranchForBumpAction({
+  action,
+  repoSlug,
+  branch,
+  version,
+  expectedHeadSha,
+  ghEnv,
+  secrets,
+  fetchBranchHeadSha,
+  fetchTagInfo = fetchRemoteTagInfo,
+  fetchBumpRuns,
+}) {
+  const loadBranchSha =
+    fetchBranchHeadSha ||
+    (() => {
+      const res = runGhJson(['api', `repos/${repoSlug}/git/ref/heads/${encodeURIComponent(branch)}`], {
+        env: ghEnv,
+        secrets,
+      });
+      return String(res?.object?.sha || '');
+    });
+  const liveBranchSha = String(loadBranchSha() || '');
+  if (!FULL_SHA_RE.test(liveBranchSha) || liveBranchSha !== expectedHeadSha) {
+    return { ok: false, reason: 'branch-head-moved', liveBranchSha };
+  }
+  const liveTag = fetchTagInfo(repoSlug, version, ghEnv, secrets);
+  if (liveTag?.exists) {
+    return { ok: false, reason: 'tag-appeared', liveBranchSha };
+  }
+  if (action === 'dispatch-bump') {
+    const loadRuns =
+      fetchBumpRuns ||
+      (() => {
+        const payload = runGhJson(
+          ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
+          { env: ghEnv, secrets },
+        );
+        return Array.isArray(payload?.workflow_runs) ? payload.workflow_runs : [];
+      });
+    const runs = loadRuns();
+    if (
+      runs.some((run) => {
+        const status = String(run?.status || '').toLowerCase();
+        const runSha = String(run?.headSha ?? run?.head_sha ?? '');
+        return ACTIVE_RUN_STATUSES.has(status) && (!runSha || runSha === expectedHeadSha);
+      })
+    ) {
+      return { ok: false, reason: 'bump-already-active', liveBranchSha };
+    }
+    if (runs.some((run) => String(run?.headSha ?? run?.head_sha ?? '') === expectedHeadSha)) {
+      return { ok: false, reason: 'bump-run-appeared', liveBranchSha };
+    }
+  }
+  return { ok: true, liveBranchSha };
 }
 
 function fetchBackportQueueState(repoSlug, stateBranch, stateFile, ghEnv, secrets) {
@@ -1610,6 +1730,20 @@ function reconcileOpenBackportPrs({
           );
           continue;
         }
+        const liveDetail = runGhJson(['api', `repos/${repoSlug}/pulls/${prNumber}`], { env: ghEnv, secrets });
+        const livePrCheck = validateLivePrForMerge(liveDetail, {
+          repoSlug,
+          targetBranch,
+          expectedBaseSha: initialTargetSha,
+          headRefName,
+          headRefOid,
+        });
+        if (!livePrCheck.ok) {
+          console.log(
+            `Skipping auto-merge of PR #${prNumber} (${headRefName}): live PR state changed before merge (${livePrCheck.reason}).`,
+          );
+          continue;
+        }
         if (dryRun) {
           console.log(
             `[dry-run] Would auto-merge clean backport PR #${prNumber} (${headRefName}, ${headVersion}) at ${headRefOid.slice(0, 8)} onto ${targetBranch}.`,
@@ -1872,8 +2006,17 @@ export async function reconcileLtsReleases(options = {}) {
           const distTagWrongMajor = Boolean(
             distTagVersion && distTagParsed && expectedMajor != null && distTagParsed[0] !== Number(expectedMajor),
           );
+          const distTagStrictlyNewer = Boolean(
+            !published &&
+              !distTagWrongMajor &&
+              distTagVersion &&
+              distTagParsed &&
+              expectedMajor != null &&
+              distTagParsed[0] === Number(expectedMajor) &&
+              compareSemver(distTagVersion, version) > 0,
+          );
           const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor });
-          if ((!published || !distTagCurrent) && !(published && distTagWrongMajor)) {
+          if ((!published || !distTagCurrent) && !(published && distTagWrongMajor) && !distTagStrictlyNewer) {
             if (!tagCommitSha) {
               if (tagObjects.has(version)) {
                 tagCommitSha = peelRemoteTagObject(repoSlug, tagObjects.get(version), ghEnv, secrets);
@@ -1984,6 +2127,25 @@ export async function reconcileLtsReleases(options = {}) {
             continue;
           }
         }
+        if (decision.action === 'rerun-failed-bump') {
+          const liveBumpCheck = verifyLiveBranchForBumpAction({
+            action: decision.action,
+            repoSlug,
+            branch,
+            version,
+            expectedHeadSha: headSha,
+            ghEnv,
+            secrets,
+            fetchBranchHeadSha: options.fetchBranchHeadSha,
+            fetchTagInfo: options.fetchRemoteTagInfo || fetchRemoteTagInfo,
+            fetchBumpRuns: options.fetchBumpRuns,
+          });
+          if (!liveBumpCheck.ok) {
+            results[results.length - 1] = { action: 'wait', reason: liveBumpCheck.reason, branch, version, headSha };
+            console.log(`${branch} (${version}): deferring ${decision.action} (${liveBumpCheck.reason}).`);
+            continue;
+          }
+        }
         const isFullRerun = decision.action === 'rerun-publish';
         const kind = decision.action === 'rerun-failed-bump' ? 'Bump version' : 'Build and publish';
         if (dryRun) {
@@ -2028,6 +2190,23 @@ export async function reconcileLtsReleases(options = {}) {
       }
 
       if (decision.action === 'dispatch-bump') {
+        const liveBumpCheck = verifyLiveBranchForBumpAction({
+          action: decision.action,
+          repoSlug,
+          branch,
+          version,
+          expectedHeadSha: headSha,
+          ghEnv,
+          secrets,
+          fetchBranchHeadSha: options.fetchBranchHeadSha,
+          fetchTagInfo: options.fetchRemoteTagInfo || fetchRemoteTagInfo,
+          fetchBumpRuns: options.fetchBumpRuns,
+        });
+        if (!liveBumpCheck.ok) {
+          results[results.length - 1] = { action: 'wait', reason: liveBumpCheck.reason, branch, version, headSha };
+          console.log(`${branch} (${version}): deferring ${decision.action} (${liveBumpCheck.reason}).`);
+          continue;
+        }
         if (dryRun) {
           console.log(`[dry-run] Would dispatch bump_version.yml on ${branch} (${version}, ${headSha.slice(0, 8)}).`);
           continue;
@@ -3426,6 +3605,165 @@ async function runSelfTestAsync() {
   );
   assert.equal(crossRunPriorStageDecision.action, 'wait');
   assert.equal(crossRunPriorStageDecision.reason, 'awaiting-npm-stage-approval-after-post-stage-failure');
+
+  // 11. Older missing version must NOT retry either mode when same-major dist-tag is strictly newer
+  const behindDistTagCancelled = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      version: '8.54.14',
+      tagExists: true,
+      tagCommitSha: tagCommit,
+      npmVersions: { '8.54.15': {} },
+      npmDistTags: { 'lts-v8': '8.54.15' },
+      publishRuns: [
+        {
+          id: 910,
+          head_branch: '8.54.14',
+          head_sha: tagCommit,
+          status: 'completed',
+          conclusion: 'cancelled',
+          run_attempt: 1,
+          updated_at: new Date(now - 5 * 60_000).toISOString(),
+          failedJobs: [],
+        },
+      ],
+    },
+    branchCtx,
+  );
+  assert.equal(behindDistTagCancelled.action, 'open-issue');
+  assert.equal(behindDistTagCancelled.reason, 'npm-version-behind-dist-tag');
+  const behindDistTagFailed = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      version: '8.54.14',
+      tagExists: true,
+      tagCommitSha: tagCommit,
+      npmVersions: { '8.54.15': {} },
+      npmDistTags: { 'lts-v8': '8.54.15' },
+      publishRuns: [
+        {
+          id: 911,
+          head_branch: '8.54.14',
+          head_sha: tagCommit,
+          status: 'completed',
+          conclusion: 'failure',
+          run_attempt: 1,
+          updated_at: new Date(now - 5 * 60_000).toISOString(),
+          failedJobs: [{ conclusion: 'failure', steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }] }],
+        },
+      ],
+    },
+    branchCtx,
+  );
+  assert.equal(behindDistTagFailed.action, 'open-issue');
+  assert.equal(behindDistTagFailed.reason, 'npm-version-behind-dist-tag');
+
+  // 12. validateLivePrForMerge guards base-only retarget, SHA/ref changes, state, draft, repo, mergeability
+  const cleanLiveDetail = {
+    state: 'open',
+    draft: false,
+    base: { ref: 'v8', sha: staleSha },
+    head: { ref: 'backport/v9-to-v8-12345678', sha: tagCommit, repo: { full_name: 'Cap-go/capacitor-updater' } },
+    mergeable: true,
+    mergeable_state: 'clean',
+  };
+  const mergeExpect = {
+    repoSlug: 'Cap-go/capacitor-updater',
+    targetBranch: 'v8',
+    expectedBaseSha: staleSha,
+    headRefName: 'backport/v9-to-v8-12345678',
+    headRefOid: tagCommit,
+  };
+  assert.deepEqual(validateLivePrForMerge(cleanLiveDetail, mergeExpect), { ok: true, reason: 'ok' });
+  assert.deepEqual(
+    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'main', sha: staleSha } }, mergeExpect),
+    { ok: false, reason: 'base-ref-changed:main' },
+  );
+  assert.deepEqual(
+    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj1 } }, mergeExpect),
+    { ok: false, reason: 'base-sha-changed' },
+  );
+  assert.deepEqual(
+    validateLivePrForMerge({ ...cleanLiveDetail, head: { ...cleanLiveDetail.head, sha: tagObj2 } }, mergeExpect),
+    { ok: false, reason: 'head-sha-changed' },
+  );
+  assert.deepEqual(
+    validateLivePrForMerge({ ...cleanLiveDetail, head: { ...cleanLiveDetail.head, ref: 'other-branch' } }, mergeExpect),
+    { ok: false, reason: 'head-ref-changed:other-branch' },
+  );
+  assert.deepEqual(
+    validateLivePrForMerge(
+      { ...cleanLiveDetail, head: { ...cleanLiveDetail.head, repo: { full_name: 'evil/fork' } } },
+      mergeExpect,
+    ),
+    { ok: false, reason: 'cross-repository-head' },
+  );
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, state: 'closed' }, mergeExpect), {
+    ok: false,
+    reason: 'state-changed:closed',
+  });
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, draft: true }, mergeExpect), {
+    ok: false,
+    reason: 'became-draft',
+  });
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, mergeable: false }, mergeExpect), {
+    ok: false,
+    reason: 'not-mergeable:false',
+  });
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, mergeable_state: 'dirty' }, mergeExpect), {
+    ok: false,
+    reason: 'merge-state:DIRTY',
+  });
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, mergeable_state: 'blocked' }, mergeExpect), {
+    ok: false,
+    reason: 'merge-state:BLOCKED',
+  });
+
+  // 13. verifyLiveBranchForBumpAction guards stale branch head, appeared tag, active/new bump run
+  const bumpBase = {
+    action: 'dispatch-bump',
+    repoSlug: 'org/repo',
+    branch: 'v8',
+    version: '8.54.14',
+    expectedHeadSha: tagCommit,
+    ghEnv: {},
+    secrets: [],
+    fetchBranchHeadSha: () => tagCommit,
+    fetchTagInfo: () => ({ exists: false, commitSha: '' }),
+    fetchBumpRuns: () => [],
+  };
+  assert.deepEqual(verifyLiveBranchForBumpAction(bumpBase), { ok: true, liveBranchSha: tagCommit });
+  assert.deepEqual(verifyLiveBranchForBumpAction({ ...bumpBase, fetchBranchHeadSha: () => staleSha }), {
+    ok: false,
+    reason: 'branch-head-moved',
+    liveBranchSha: staleSha,
+  });
+  assert.deepEqual(
+    verifyLiveBranchForBumpAction({ ...bumpBase, action: 'rerun-failed-bump', fetchBranchHeadSha: () => staleSha }),
+    { ok: false, reason: 'branch-head-moved', liveBranchSha: staleSha },
+  );
+  assert.deepEqual(
+    verifyLiveBranchForBumpAction({ ...bumpBase, fetchTagInfo: () => ({ exists: true, commitSha: tagCommit }) }),
+    { ok: false, reason: 'tag-appeared', liveBranchSha: tagCommit },
+  );
+  assert.deepEqual(
+    verifyLiveBranchForBumpAction({
+      ...bumpBase,
+      fetchBumpRuns: () => [{ status: 'in_progress', head_sha: tagCommit }],
+    }),
+    { ok: false, reason: 'bump-already-active', liveBranchSha: tagCommit },
+  );
+  assert.deepEqual(
+    verifyLiveBranchForBumpAction({
+      ...bumpBase,
+      fetchBumpRuns: () => [{ status: 'completed', head_sha: tagCommit }],
+    }),
+    { ok: false, reason: 'bump-run-appeared', liveBranchSha: tagCommit },
+  );
 
   console.log('reconcile-lts-publish self-test passed');
 }

@@ -10719,29 +10719,103 @@ function selfTest({ fast = false } = {}) {
       recSrc2,
     );
 
-    // Closed-unmerged conflict draft skips recovery candidate in prepareOnly and continues to next source
-    const prepRecClosedConflict = runBackportV9ToV8({
-      repoRoot: fxRecSkip.workDir,
-      configPath: fxRecSkip.cfgPath,
+    // Closed-unmerged conflict draft skips an otherwise exactly recoverable candidate when conflictDrafts is enabled
+    const closedConflictDir = path.join(dirJ, 'recover-closed-conflict-draft');
+    fs.mkdirSync(closedConflictDir, { recursive: true });
+    const fxClosed = createFixtureRepo(closedConflictDir);
+    const closedCfg = JSON.parse(fs.readFileSync(fxClosed.cfgPath, 'utf8'));
+    closedCfg.v9Backport = { ...(closedCfg.v9Backport || {}), conflictDrafts: true };
+    fs.writeFileSync(fxClosed.cfgPath, `${JSON.stringify(closedCfg, null, 2)}\n`);
+    runGit(['checkout', 'main'], { cwd: fxClosed.workDir });
+    fxClosed.write('src/closed1.ts', 'export const closed1 = 1;\n');
+    runGit(['add', 'src/closed1.ts'], { cwd: fxClosed.workDir });
+    runGit(['commit', '-m', 'fix(web): closed draft candidate one'], { cwd: fxClosed.workDir });
+    const closedSrc1 = runGit(['rev-parse', 'HEAD'], { cwd: fxClosed.workDir }).trim();
+    fxClosed.write('src/closed2.ts', 'export const closed2 = 2;\n');
+    runGit(['add', 'src/closed2.ts'], { cwd: fxClosed.workDir });
+    runGit(['commit', '-m', 'fix(web): pending candidate two'], { cwd: fxClosed.workDir });
+    const closedSrc2 = runGit(['rev-parse', 'HEAD'], { cwd: fxClosed.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxClosed.workDir });
+    const closedBranch1 = `backport/v9-to-v8-${closedSrc1.slice(0, 8)}`;
+    const prepClosedSeed = runBackportV9ToV8({
+      repoRoot: fxClosed.workDir,
+      configPath: fxClosed.cfgPath,
+      commitSha: closedSrc1,
       prepareOnly: true,
-      outputDir: path.join(recoverSkipDir, 'art-rec-closed-conflict'),
+      outputDir: path.join(closedConflictDir, 'art-seed'),
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(prepClosedSeed.status, 'prepared-pr');
+    const pubClosedSeed = publishPreparedBackport({
+      repoRoot: fxClosed.workDir,
+      artifactDir: path.join(closedConflictDir, 'art-seed'),
+      configPath: fxClosed.cfgPath,
+      skipPush: false,
+      findOpenPrs: () => [],
+    });
+    assert.equal(pubClosedSeed.status, 'created-pr');
+    const closedHead1 = runGit(['rev-parse', `origin/${closedBranch1}`], { cwd: fxClosed.workDir }).trim();
+    // Clear publishedHeads so source 1 is an unrecorded clean bot PR with an exact recoverable head
+    persistStateToStateBranch({
+      repoRoot: fxClosed.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: {
+        lastReviewedMainSha: fxClosed.mainUntilSha,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        entries: {},
+      },
+      skipPush: false,
+    });
+    const prepClosedControl = runBackportV9ToV8({
+      repoRoot: fxClosed.workDir,
+      configPath: fxClosed.cfgPath,
+      prepareOnly: true,
+      outputDir: path.join(closedConflictDir, 'art-control'),
       skipPush: true,
       skipBuildChecks: true,
       maxOpenPrs: 2,
-      openResolutions: [[recBranch1, () => '8.54.4']],
+      openResolutions: [[closedBranch1, () => '8.54.4']],
       findOpenPrs: () => [
-        { number: '601', headRefName: recBranch1, headRefOid: recHead1, hasConflicts: false, needsRefresh: false, untouchedBotHead: true },
+        { number: '611', headRefName: closedBranch1, headRefOid: closedHead1, hasConflicts: false, needsRefresh: false, untouchedBotHead: true },
       ],
-      lookupPrState: (branch) =>
-        branch === `${recBranch1}-conflict`
-          ? { status: 'closed-unmerged', prNumber: '88' }
-          : { status: 'none', prNumber: null },
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
     });
+    assert.equal(prepClosedControl.status, 'prepared-pr');
+    const closedControlArt = JSON.parse(fs.readFileSync(path.join(closedConflictDir, 'art-control', 'result.json'), 'utf8'));
+    assert.equal(closedControlArt.pr.sha, closedSrc1);
+    assert.equal(closedControlArt.pr.recoverPublishedHeadOnly, true);
+
+    let closedDraftLookups = 0;
+    const prepRecClosedConflict = runBackportV9ToV8({
+      repoRoot: fxClosed.workDir,
+      configPath: fxClosed.cfgPath,
+      prepareOnly: true,
+      outputDir: path.join(closedConflictDir, 'art-rec-closed-conflict'),
+      skipPush: true,
+      skipBuildChecks: true,
+      maxOpenPrs: 2,
+      openResolutions: [[closedBranch1, () => '8.54.4']],
+      findOpenPrs: () => [
+        { number: '611', headRefName: closedBranch1, headRefOid: closedHead1, hasConflicts: false, needsRefresh: false, untouchedBotHead: true },
+      ],
+      lookupPrState: (branch) => {
+        if (branch === `${closedBranch1}-conflict`) {
+          closedDraftLookups += 1;
+          return { status: 'closed-unmerged', prNumber: '88' };
+        }
+        return { status: 'none', prNumber: null };
+      },
+    });
+    assert.ok(closedDraftLookups >= 1);
     assert.equal(prepRecClosedConflict.status, 'prepared-pr');
-    assert.equal(
-      JSON.parse(fs.readFileSync(path.join(recoverSkipDir, 'art-rec-closed-conflict', 'result.json'), 'utf8')).pr.sha,
-      recSrc2,
+    const closedSkipArt = JSON.parse(
+      fs.readFileSync(path.join(closedConflictDir, 'art-rec-closed-conflict', 'result.json'), 'utf8'),
     );
+    assert.equal(closedSkipArt.pr.sha, closedSrc2);
+    assert.notEqual(closedSkipArt.pr.recoverPublishedHeadOnly, true);
 
     // Full-queue recovery prioritization: pending source 1 without PR must not starve recovery of source 2 at maxOpenPrs=1
     const recoverPrioDir = path.join(dirJ, 'recover-priority-full-queue');
