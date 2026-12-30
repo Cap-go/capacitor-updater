@@ -1145,7 +1145,7 @@ import UIKit
         }
 
         func wait(
-            task: URLSessionTask,
+            pollingTask: URLSessionTask?,
             outcome: BlockingResult<DownloadRequestResult>,
             inactivityTimeout: TimeInterval,
             overallTimeout: TimeInterval
@@ -1153,10 +1153,10 @@ import UIKit
             var completedResult: DownloadRequestResult?
             while completedResult == nil {
                 lock.lock()
-                let currentBytes = task.countOfBytesReceived
+                let currentBytes = pollingTask?.countOfBytesReceived
                 let now = ProcessInfo.processInfo.systemUptime
                 let activityNow = activityClock?() ?? now
-                if currentBytes > lastObservedBytes {
+                if let currentBytes, currentBytes > lastObservedBytes {
                     lastObservedBytes = currentBytes
                     lastActivityUptime = max(lastActivityUptime, activityNow)
                 }
@@ -1168,7 +1168,8 @@ import UIKit
                 if remainingInactivity <= 0 || remainingOverall <= 0 {
                     break
                 }
-                let waitSlice = min(0.5, min(remainingInactivity, remainingOverall))
+                let remaining = min(remainingInactivity, remainingOverall)
+                let waitSlice = pollingTask == nil ? remaining : min(0.5, remaining)
                 if let value = outcome.wait(timeout: waitSlice) {
                     completedResult = value
                 }
@@ -1290,7 +1291,7 @@ import UIKit
         downloadTask.resume()
 
         let completedResult = monitor.wait(
-            task: downloadTask,
+            pollingTask: downloadTask,
             outcome: outcome,
             inactivityTimeout: inactivityTimeout,
             overallTimeout: overallTimeout
@@ -2257,7 +2258,9 @@ import UIKit
         dataTask.resume()
 
         let completedResult = monitor.wait(
-            task: dataTask,
+            // Response and data callbacks timestamp activity. Sampling bytes at the deadline
+            // would count old data as fresh. Keep polling for the injected test clock.
+            pollingTask: downloadActivityClockOverride == nil ? nil : dataTask,
             outcome: outcome,
             inactivityTimeout: inactivityTimeout,
             overallTimeout: overallTimeout

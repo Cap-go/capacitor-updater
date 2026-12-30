@@ -446,6 +446,37 @@ final class ZipResumeFaultTests: XCTestCase {
         XCTAssertEqual(kept, Data(archive.prefix(kept.count)), "only clean bytes are left for the next attempt")
     }
 
+    func testStreamingDeadlineDoesNotCountOldBytesAsNewActivity() throws {
+        let chunk = 32_768
+        server.respond { _ in
+            .init(
+                status: 200, body: Data(repeating: 1, count: chunk * 2), chunkSize: chunk,
+                waitBeforeContinuingBody: { false }, waitBeforeContinuingBodyTimeout: 6
+            )
+        }
+        let updater = makeUpdater()
+        updater.downloadInactivityTimeoutOverride = 2
+        updater.downloadOverallTimeoutOverride = 8
+        let file = cacheFolder.appendingPathComponent("partial_zip_idle.tmp")
+        let plan = CapgoUpdater.StreamingTransferPlan(directFileURL: file, inlineMaxBytes: 0, hashWireBytes: false)
+        let key = "com.capgo.streamingTransferPlan"
+        Thread.current.threadDictionary[key] = plan
+        defer { Thread.current.threadDictionary.removeObject(forKey: key) }
+
+        let lock = NSLock()
+        var lastChunk: TimeInterval?
+        let result = updater.performDownloadRequest(URLRequest(url: url), label: "idle") { received, _ in
+            if received == Int64(chunk) {
+                lock.withLock { lastChunk = ProcessInfo.processInfo.systemUptime }
+            }
+        }
+        XCTAssertTrue(result.timedOut)
+        let lastProgress = try XCTUnwrap(lock.withLock { lastChunk })
+        let idle = ProcessInfo.processInfo.systemUptime - lastProgress
+        XCTAssertGreaterThan(idle, 1.8)
+        XCTAssertLessThan(idle, 3.5, "reading the byte counter at the deadline would grant another two seconds")
+    }
+
     /// Manifest transfers share the streaming code but still drop the unwritten block when a timeout cuts them off.
     func testOnlyZipPartialsFlushPendingBytesOnTimeout() throws {
         let sent = 300_000
