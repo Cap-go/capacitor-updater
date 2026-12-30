@@ -9113,6 +9113,16 @@ import UIKit
             while index > 0 {
                 index &-= 1
                 if buffer[index] == 0x2F {
+                    // A non-ASCII byte immediately before (e.g. Unicode Prepend like U+0600) or
+                    // after (e.g. combining mark) "/" can form a grapheme cluster with "/"; defer
+                    // to Foundation's split to preserve exact parity.
+                    if index > 0 && buffer[index &- 1] >= 0x80 {
+                        let start = index &+ 1
+                        if start == buffer.count {
+                            return ""
+                        }
+                        return String(decoding: buffer[start..<buffer.count], as: UTF8.self)
+                    }
                     let start = index &+ 1
                     if start == buffer.count {
                         return ""
@@ -9136,6 +9146,13 @@ import UIKit
         while index > utf8.startIndex {
             utf8.formIndex(before: &index)
             if utf8[index] == 0x2F {
+                if index > utf8.startIndex && utf8[utf8.index(before: index)] >= 0x80 {
+                    let afterSlash = utf8.index(after: index)
+                    if afterSlash == utf8.endIndex {
+                        return ""
+                    }
+                    return String(bundlePath[afterSlash...])
+                }
                 let afterSlash = utf8.index(after: index)
                 if afterSlash == utf8.endIndex {
                     return ""

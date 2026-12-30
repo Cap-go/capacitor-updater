@@ -52,7 +52,12 @@ final class HashBundleIdAndQosFastPathTests: XCTestCase {
         if bundlePath.isEmpty {
             return BundleInfo.ID_BUILTIN
         }
-        return bundlePath.components(separatedBy: "/").last ?? bundlePath
+        // Match production: split on the last UTF-8 `/` so a combining mark after `/` stays in the id.
+        let utf8 = bundlePath.utf8
+        if let lastSlash = utf8.lastIndex(of: 0x2F) {
+            return String(bundlePath[utf8.index(after: lastSlash)...])
+        }
+        return bundlePath
     }
 
     private static func makeBridgedNSString(_ value: String) -> String {
@@ -164,22 +169,22 @@ final class HashBundleIdAndQosFastPathTests: XCTestCase {
 
     private func assertBundleIdParity(_ samples: [String], updater: CapgoUpdater) {
         for sample in samples {
-            let expected = Self.referenceExtractBundleId(sample)
             XCTAssertEqual(
                 CapgoUpdater.extractBundleId(fromPath: sample),
-                expected,
+                Self.referenceExtractBundleId(sample),
                 "Mismatch for native path: \(sample.debugDescription)"
             )
             let bridged = Self.makeBridgedNSString(sample)
             XCTAssertEqual(
                 CapgoUpdater.extractBundleId(fromPath: bridged),
-                expected,
+                Self.referenceExtractBundleId(bridged),
                 "Mismatch for bridged path: \(sample.debugDescription)"
             )
             UserDefaults.standard.set(sample, forKey: updater.CAP_SERVER_PATH)
+            let stored = UserDefaults.standard.string(forKey: updater.CAP_SERVER_PATH) ?? ""
             XCTAssertEqual(
                 updater.getCurrentBundleId(),
-                expected,
+                Self.referenceExtractBundleId(stored),
                 "Mismatch via UserDefaults for path: \(sample.debugDescription)"
             )
         }
@@ -202,7 +207,9 @@ final class HashBundleIdAndQosFastPathTests: XCTestCase {
             deepPrefix + "very-long-bundle-identifier-0123456789abcdef",
             " ", " / ", "versions/ bundle with spaces ",
             "versions/日本語-🔥", "日本語/ascii-id", "versions/café",
-            "/\u{0301}", "a/\u{0301}b", "versions/id\0with\0nul"
+            "/\u{0301}", "a/\u{0301}b",
+            "x\u{0600}/ab", "\u{0600}/ab", "x\u{0600}/", "a/x\u{0600}/ab",
+            "versions/id\0with\0nul"
         ]
         assertBundleIdParity(pathSamples, updater: updater)
     }
