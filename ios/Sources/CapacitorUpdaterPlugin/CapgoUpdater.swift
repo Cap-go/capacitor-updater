@@ -48,7 +48,6 @@ import UIKit
     static let manifestInlineMaxBytes = 512 * 1024
     static let streamBlockBytes = 256 * 1024
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    private let deletePaceSeconds: TimeInterval = 0.075
     private let deleteLock = NSLock()
     /// Guards every write of the stored next bundle so a compare-and-clear cannot drop a concurrent `next(B)`.
     private let nextBundleLock = NSRecursiveLock()
@@ -5260,11 +5259,12 @@ import UIKit
                 logger.warn("drainPendingDeletes was cancelled")
                 return
             }
-            logger.info("Resuming pending delete for bundle: \(id)")
-            if self.delete(id: id, removeInfo: true) {
-                self.dequeuePendingDelete(id: id)
+            autoreleasepool {
+                logger.info("Resuming pending delete for bundle: \(id)")
+                if self.delete(id: id, removeInfo: true) {
+                    self.dequeuePendingDelete(id: id)
+                }
             }
-            Thread.sleep(forTimeInterval: self.deletePaceSeconds)
         }
     }
 

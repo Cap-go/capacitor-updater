@@ -124,7 +124,6 @@ public class CapgoUpdater {
     /** ZIP archive name (under documentsDir) a background download renames its temp file to before unzip. */
     static final String ZIP_DEST_SUFFIX = "_zip_dest";
     private static final String LEGACY_MANIFEST_STAGING_FOLDER_PATTERN = "^[0-9A-Za-z]{10}$";
-    private static final long DELETE_PACE_MS = 75L;
     static final ReentrantLock deleteLock = new ReentrantLock();
     private static final Set<File> activeBundleDeletes = ConcurrentHashMap.newKeySet();
     // Plugin and headless observers share storage, including work queued before handover.
@@ -5435,18 +5434,15 @@ public class CapgoUpdater {
         }
         pendingIds.addAll(this.getPendingDeleteIds());
         for (final String id : pendingIds) {
+            if (Thread.currentThread().isInterrupted()) {
+                return;
+            }
             try {
                 logger.info("Resuming pending delete for bundle: " + id);
                 this.deleteBundle(id, true, DeletionDownloadPolicy.RESUME, false);
             } catch (final Exception e) {
                 logger.error("Pending delete failed, will retry next launch");
                 logger.debug("Bundle ID: " + id + ", Error: " + e.getMessage());
-            }
-            try {
-                Thread.sleep(DELETE_PACE_MS);
-            } catch (final InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                return;
             }
         }
     }
