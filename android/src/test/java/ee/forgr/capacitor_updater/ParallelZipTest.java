@@ -25,6 +25,7 @@ import java.util.Random;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipOutputStream;
 import org.junit.After;
 import org.junit.Test;
@@ -433,31 +434,104 @@ public class ParallelZipTest {
     }
 
     @Test
+    public void rejectsTruncatedStoredArchiveAndCleansUpDestination() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-trunc-stored").toFile();
+        List<String> stats = new ArrayList<>();
+        CapgoUpdater updater = createUpdater(testRoot, stats);
+
+        // Build a 32-entry STORED archive with index.html first, then truncate after
+        // 31 complete entries and 5 bytes of the final (32nd) local file header.
+        List<SyntheticEntry> entries = new ArrayList<>();
+        entries.add(SyntheticEntry.stored("index.html", "<html>ok</html>".getBytes(StandardCharsets.UTF_8), new byte[0], new byte[0]));
+        for (int i = 1; i < 32; i++) {
+            entries.add(
+                SyntheticEntry.stored("www/asset-" + i + ".js", ("asset-" + i).getBytes(StandardCharsets.UTF_8), new byte[0], new byte[0])
+            );
+        }
+        File fullZip = new File(testRoot, "full32.zip");
+        writeSyntheticZip(fullZip, entries, "");
+        byte[] fullBytes = Files.readAllBytes(fullZip.toPath());
+
+        int offsetOfLastLocalHeader = 0;
+        for (int i = 0; i < 31; i++) {
+            SyntheticEntry e = entries.get(i);
+            offsetOfLastLocalHeader += 30 + e.name.getBytes(StandardCharsets.UTF_8).length + e.localExtra.length + e.compressed.length;
+        }
+        assertEquals(0x04034b50, ByteBuffer.wrap(fullBytes).order(ByteOrder.LITTLE_ENDIAN).getInt(offsetOfLastLocalHeader));
+
+        File truncatedZip = new File(testRoot, "truncated32.zip");
+        Files.write(truncatedZip.toPath(), Arrays.copyOf(fullBytes, offsetOfLastLocalHeader + 5));
+
+        File parallelTarget = new File(testRoot, "parallel-trunc-out").getCanonicalFile();
+        assertThrows(ZipException.class, () ->
+            ParallelZip.extract(updater, truncatedZip, parallelTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
+        assertFalse(parallelTarget.exists());
+
+        stats.clear();
+        assertThrows(IOException.class, () -> updater.unzip("trunc", truncatedZip, "unzip-trunc-out", 4096, 1024 * 1024, 64));
+        assertTrue(stats.contains("unzip_fail"));
+        assertFalse(new File(testRoot, "unzip-trunc-out").exists());
+    }
+
+    @Test
     public void rejectsUnlocatableOrMalformedEocdLayoutsBeforeZipFile() throws Exception {
         testRoot = Files.createTempDirectory("capgo-pzip-bad-eocd").toFile();
         CapgoUpdater updater = createUpdater(testRoot, null);
 
-        // 1) Truncated (<22 bytes) and non-ZIP garbage (>=22 bytes)
+        // 1) Truncated (<22 bytes) and non-ZIP garbage (>=22 bytes) throw ZipException (missing EOCD)
         File truncated = new File(testRoot, "truncated.zip");
         Files.write(truncated.toPath(), new byte[] { 0x50, 0x4b, 0x03, 0x04, 0x00 });
         File truncTarget = new File(testRoot, "trunc-out").getCanonicalFile();
-        assertFalse(ParallelZip.extract(updater, truncated, truncTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertThrows(ZipException.class, () ->
+            ParallelZip.extract(updater, truncated, truncTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
         assertFalse(truncTarget.exists());
+        assertThrows(IOException.class, () -> updater.unzip("trunc-tiny", truncated, "trunc-unzip-out", 4096, 1024 * 1024, 64));
+        assertFalse(new File(testRoot, "trunc-unzip-out").exists());
 
         File garbage = new File(testRoot, "garbage.zip");
         byte[] junk = new byte[128];
         Arrays.fill(junk, (byte) 'A');
         Files.write(garbage.toPath(), junk);
         File junkTarget = new File(testRoot, "junk-out").getCanonicalFile();
-        assertFalse(ParallelZip.extract(updater, garbage, junkTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertThrows(ZipException.class, () ->
+            ParallelZip.extract(updater, garbage, junkTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
         assertFalse(junkTarget.exists());
+        assertThrows(IOException.class, () -> updater.unzip("junk", garbage, "junk-unzip-out", 4096, 1024 * 1024, 64));
+        assertFalse(new File(testRoot, "junk-unzip-out").exists());
 
-        // 2) Multi-disk EOCD (diskNumber = 1) and mismatched diskEntries != totalEntries
+        // 2) Trailing data beyond bounded EOCD search window (>65,535 bytes) throws ZipException
         File baseZip = new File(testRoot, "base.zip");
         writeSyntheticZip(baseZip, make32StoredEntries(new byte[0], new byte[0]), "");
         byte[] baseBytes = Files.readAllBytes(baseZip.toPath());
         int eocdPos = baseBytes.length - 22;
 
+        byte[] beyondWindow = Arrays.copyOf(baseBytes, baseBytes.length + 70_000);
+        File beyondWindowZip = new File(testRoot, "beyond-window.zip");
+        Files.write(beyondWindowZip.toPath(), beyondWindow);
+        File beyondTarget = new File(testRoot, "beyond-out").getCanonicalFile();
+        assertThrows(ZipException.class, () ->
+            ParallelZip.extract(updater, beyondWindowZip, beyondTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
+        assertFalse(beyondTarget.exists());
+
+        // 3) ZIP64 locator + trailing bytes still declines cleanly (returns false, no ZipFile indexing)
+        byte[] withLocatorAndTrailing = new byte[baseBytes.length + 20 + 4];
+        System.arraycopy(baseBytes, 0, withLocatorAndTrailing, 0, eocdPos);
+        ByteBuffer.wrap(withLocatorAndTrailing).order(ByteOrder.LITTLE_ENDIAN).putInt(eocdPos, 0x07064b50);
+        System.arraycopy(baseBytes, eocdPos, withLocatorAndTrailing, eocdPos + 20, 22);
+        withLocatorAndTrailing[withLocatorAndTrailing.length - 1] = 0x5a;
+        File zip64TrailingZip = new File(testRoot, "zip64-trailing.zip");
+        Files.write(zip64TrailingZip.toPath(), withLocatorAndTrailing);
+        File zip64TrailingTarget = new File(testRoot, "zip64-trailing-out").getCanonicalFile();
+        assertFalse(
+            ParallelZip.extract(updater, zip64TrailingZip, zip64TrailingTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
+        assertFalse(zip64TrailingTarget.exists());
+
+        // 4) Multi-disk EOCD (diskNumber = 1) and mismatched diskEntries != totalEntries
         byte[] multiDisk = baseBytes.clone();
         ByteBuffer.wrap(multiDisk)
             .order(ByteOrder.LITTLE_ENDIAN)
@@ -480,7 +554,7 @@ public class ParallelZipTest {
         );
         assertFalse(mismatchCountTarget.exists());
 
-        // 3) Fake EOCD appended inside ZIP comment with bogus cenOffset
+        // 5) Fake EOCD appended inside ZIP comment with bogus cenOffset
         ByteBuffer fakeEocd = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN);
         fakeEocd.putInt(0x06054b50);
         fakeEocd.putShort((short) 0);

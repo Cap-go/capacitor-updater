@@ -53,7 +53,7 @@ final class ParallelZip {
         IntConsumer progress
     ) throws IOException {
         long sourceLength = source.length();
-        if (sourceLength < EOCD_MIN_SIZE || sourceLength > MAX_ZIP32_BYTES || root.exists() || bufferSize <= 0) return false;
+        if (sourceLength > MAX_ZIP32_BYTES || root.exists() || bufferSize <= 0) return false;
         Zip32Directory directory = inspectSupportedZip32Directory(source);
         if (directory == null) return false;
         sourceLength = directory.fileLength;
@@ -215,10 +215,18 @@ final class ParallelZip {
         }
     }
 
+    // Inspect EOCD within ZipFile's bounded tail window (22-byte EOCD + up to 65,535-byte comment).
+    // Returns a validated Zip32Directory for parallel extraction, null to safely fall back to
+    // streaming ZipInputStream (ZIP64, >16 MiB CEN, multi-disk, or valid EOCD with trailing bytes),
+    // or throws ZipException when no EOCD exists within the bounded window (truncated/malformed file
+    // or trailing data pushing EOCD past the window, matching ZipFile's tail-search bound).
     private static Zip32Directory inspectSupportedZip32Directory(File source) throws IOException {
         try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
             long actualLength = input.length();
-            if (actualLength < EOCD_MIN_SIZE || actualLength > MAX_ZIP32_BYTES) return null;
+            if (actualLength > MAX_ZIP32_BYTES) return null;
+            if (actualLength < EOCD_MIN_SIZE) {
+                throw new ZipException("Missing ZIP end of central directory");
+            }
 
             int fastSize = (int) Math.min(actualLength, EOCD_MIN_SIZE + ZIP64_EOCD_LOCATOR_SIZE);
             long fastStart = actualLength - fastSize;
@@ -237,17 +245,59 @@ final class ParallelZip {
             input.seek(searchStart);
             input.readFully(tail);
             ByteBuffer tailBuf = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
-            for (int pos = searchSize - EOCD_MIN_SIZE; pos >= 0; pos--) {
+            int minEocdPos = Math.max(0, searchSize - EOCD_MIN_SIZE - EOCD_MAX_COMMENT);
+
+            // Pass 1: exact-EOF EOCD (declared comment extends precisely to EOF).
+            for (int pos = searchSize - EOCD_MIN_SIZE; pos >= minEocdPos; pos--) {
                 if (
                     tailBuf.getInt(pos) == 0x06054b50 && Short.toUnsignedInt(tailBuf.getShort(pos + 20)) == searchSize - EOCD_MIN_SIZE - pos
                 ) {
                     return validateZip32Eocd(input, actualLength, tailBuf, searchStart, pos);
                 }
             }
-            // Reject archives whose EOCD cannot be located (including trailing bytes after EOCD)
-            // so nothing can bypass MAX_CENTRAL_DIRECTORY_BYTES before ZipFile indexes it.
-            return null;
+
+            // Pass 2: structurally valid EOCD with trailing bytes after its declared comment
+            // within the bounded window -> fall back to streaming ZipInputStream without letting
+            // ZipFile index a potentially >16 MiB central directory.
+            for (int pos = searchSize - EOCD_MIN_SIZE - 1; pos >= minEocdPos; pos--) {
+                if (tailBuf.getInt(pos) == 0x06054b50) {
+                    int remainingAfterEocd = searchSize - EOCD_MIN_SIZE - pos;
+                    int commentLen = Short.toUnsignedInt(tailBuf.getShort(pos + 20));
+                    if (commentLen < remainingAfterEocd && isPlausibleEocdRecord(input, actualLength, tailBuf, searchStart, pos)) {
+                        return null;
+                    }
+                }
+            }
+
+            throw new ZipException("Missing ZIP end of central directory");
         }
+    }
+
+    private static boolean isPlausibleEocdRecord(
+        RandomAccessFile input,
+        long fileLength,
+        ByteBuffer buf,
+        long bufStart,
+        int eocdPos
+    ) throws IOException {
+        if (eocdPos >= ZIP64_EOCD_LOCATOR_SIZE && buf.getInt(eocdPos - ZIP64_EOCD_LOCATOR_SIZE) == 0x07064b50) {
+            return true;
+        }
+        int diskNumber = Short.toUnsignedInt(buf.getShort(eocdPos + 4));
+        int cenStartDisk = Short.toUnsignedInt(buf.getShort(eocdPos + 6));
+        int diskEntries = Short.toUnsignedInt(buf.getShort(eocdPos + 8));
+        int totalEntries = Short.toUnsignedInt(buf.getShort(eocdPos + 10));
+        long cenSize = Integer.toUnsignedLong(buf.getInt(eocdPos + 12));
+        long cenOffset = Integer.toUnsignedLong(buf.getInt(eocdPos + 16));
+        if (diskNumber == 0 && cenStartDisk == 0 && diskEntries == 0 && totalEntries == 0 && cenSize == 0 && cenOffset == 0) {
+            return true;
+        }
+        long eocdFileOffset = bufStart + eocdPos;
+        if (cenSize == 0 || cenSize > eocdFileOffset) return false;
+        long cenPos = eocdFileOffset - cenSize;
+        if (cenOffset > cenPos || 4L > fileLength - cenPos) return false;
+        input.seek(cenPos);
+        return Integer.reverseBytes(input.readInt()) == 0x02014b50;
     }
 
     private static Zip32Directory validateZip32Eocd(
