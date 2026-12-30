@@ -324,6 +324,26 @@ public class DelayUpdateUtilsTest {
             Date berlinAfterGap = DelayUpdateUtils.parseDateCondition("2027-03-28T03:30:00");
             assertNotNull(berlinAfterGap);
             assertEquals(DelayUpdateUtils.parseDateCondition("2027-03-28T01:30:00Z").getTime(), berlinAfterGap.getTime());
+
+            // Non-canonical unpadded dates fall back to legacy SimpleDateFormat parity while keeping DST-gap rejection
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3Z").getTime()
+            );
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03.456Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3.456Z").getTime()
+            );
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03").getTime(),
+                DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3").getTime()
+            );
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2027-11-07T06:30:00Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2027-11-7T1:30:00").getTime()
+            );
+            assertNull(DelayUpdateUtils.parseDateCondition("2026-3-8T2:30:00"));
         } finally {
             TimeZone.setDefault(originalTz);
         }

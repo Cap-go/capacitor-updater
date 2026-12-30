@@ -1,8 +1,11 @@
 package ee.forgr.capacitor_updater;
 
 import android.content.SharedPreferences;
+import java.text.ParsePosition;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Locale;
 import java.util.TimeZone;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -338,73 +341,108 @@ public class DelayUpdateUtils {
         return conditions;
     }
 
+    private static final String[] LEGACY_DATE_PATTERNS = {
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXX",
+        "yyyy-MM-dd'T'HH:mm:ssXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+        "yyyy-MM-dd'T'HH:mm:ssX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS",
+        "yyyy-MM-dd'T'HH:mm:ss"
+    };
+
     static Date parseDateCondition(String value) {
         if (value == null) {
             return null;
         }
         final int len = value.length();
+        if (len < 10) {
+            return null;
+        }
+        final char first = value.charAt(0);
+        if (first < '0' || first > '9') {
+            return null;
+        }
+
         if (
-            len < 19 ||
-            value.charAt(4) != '-' ||
-            value.charAt(7) != '-' ||
-            value.charAt(10) != 'T' ||
-            value.charAt(13) != ':' ||
-            value.charAt(16) != ':'
+            len >= 19 &&
+            value.charAt(4) == '-' &&
+            value.charAt(7) == '-' &&
+            value.charAt(10) == 'T' &&
+            value.charAt(13) == ':' &&
+            value.charAt(16) == ':'
         ) {
-            return null;
-        }
-
-        final int year = parse4Digits(value, 0);
-        final int month = parse2Digits(value, 5);
-        final int day = parse2Digits(value, 8);
-        final int hour = parse2Digits(value, 11);
-        final int minute = parse2Digits(value, 14);
-        final int second = parse2Digits(value, 17);
-        if (year < 0 || month < 1 || month > 12 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
-            return null;
-        }
-        if (day < 1 || day > daysInMonth(year, month)) {
-            return null;
-        }
-
-        int idx = 19;
-        int millis = 0;
-        if (idx < len && value.charAt(idx) == '.') {
-            idx++;
-            final int fracStart = idx;
-            int digitIndex = 0;
-            while (idx < len) {
-                final char ch = value.charAt(idx);
-                if (ch < '0' || ch > '9') {
-                    break;
+            final int year = parse4Digits(value, 0);
+            final int month = parse2Digits(value, 5);
+            final int day = parse2Digits(value, 8);
+            final int hour = parse2Digits(value, 11);
+            final int minute = parse2Digits(value, 14);
+            final int second = parse2Digits(value, 17);
+            if (
+                year >= 0 &&
+                month >= 1 &&
+                month <= 12 &&
+                day >= 1 &&
+                day <= daysInMonth(year, month) &&
+                hour >= 0 &&
+                hour <= 23 &&
+                minute >= 0 &&
+                minute <= 59 &&
+                second >= 0 &&
+                second <= 59
+            ) {
+                int idx = 19;
+                int millis = 0;
+                boolean validFraction = true;
+                if (idx < len && value.charAt(idx) == '.') {
+                    idx++;
+                    final int fracStart = idx;
+                    int digitIndex = 0;
+                    while (idx < len) {
+                        final char ch = value.charAt(idx);
+                        if (ch < '0' || ch > '9') {
+                            break;
+                        }
+                        final int digit = ch - '0';
+                        if (digitIndex == 0) {
+                            millis += digit * 100;
+                        } else if (digitIndex == 1) {
+                            millis += digit * 10;
+                        } else if (digitIndex == 2) {
+                            millis += digit;
+                        }
+                        digitIndex++;
+                        idx++;
+                    }
+                    validFraction = idx > fracStart;
                 }
-                final int digit = ch - '0';
-                if (digitIndex == 0) {
-                    millis += digit * 100;
-                } else if (digitIndex == 1) {
-                    millis += digit * 10;
-                } else if (digitIndex == 2) {
-                    millis += digit;
+
+                if (validFraction) {
+                    final long utcMillis =
+                        daysFromCivil(year, month, day) * 86_400_000L + (hour * 3_600L + minute * 60L + second) * 1_000L + millis;
+                    if (idx == len) {
+                        return dateFromLocalCivil(utcMillis);
+                    }
+                    final Long offsetMillis = parseTimezoneOffsetMillis(value, idx, len);
+                    if (offsetMillis != null) {
+                        return new Date(utcMillis - offsetMillis);
+                    }
                 }
-                digitIndex++;
-                idx++;
-            }
-            if (idx == fracStart) {
-                return null;
             }
         }
 
-        final long utcMillis = daysFromCivil(year, month, day) * 86_400_000L + (hour * 3_600L + minute * 60L + second) * 1_000L + millis;
-
-        if (idx == len) {
-            return dateFromLocalCivil(utcMillis);
+        if (!isPlausibleLegacyDateString(value)) {
+            return null;
         }
+        return parseDateConditionLegacy(value);
+    }
 
+    private static Long parseTimezoneOffsetMillis(String value, int idx, int len) {
         final char tzMarker = value.charAt(idx);
         if (tzMarker == 'Z' || tzMarker == 'z') {
-            return idx + 1 == len ? new Date(utcMillis) : null;
+            return idx + 1 == len ? 0L : null;
         }
-
         if (tzMarker != '+' && tzMarker != '-') {
             return null;
         }
@@ -430,8 +468,29 @@ public class DelayUpdateUtils {
             return null;
         }
 
-        final long offsetMillis = sign * (tzHour * 3_600L + tzMinute * 60L) * 1_000L;
-        return new Date(utcMillis - offsetMillis);
+        return sign * (tzHour * 3_600L + tzMinute * 60L) * 1_000L;
+    }
+
+    private static boolean isPlausibleLegacyDateString(String value) {
+        return value.indexOf('-') > 0 && value.indexOf('T') > 0 && value.indexOf(':') > 0;
+    }
+
+    private static Date parseDateConditionLegacy(String value) {
+        for (String pattern : LEGACY_DATE_PATTERNS) {
+            try {
+                SimpleDateFormat sdf = new SimpleDateFormat(pattern, Locale.US);
+                sdf.setLenient(false);
+                if (!pattern.contains("X")) {
+                    sdf.setTimeZone(TimeZone.getDefault());
+                }
+                ParsePosition position = new ParsePosition(0);
+                Date parsed = sdf.parse(value, position);
+                if (parsed != null && position.getIndex() == value.length()) {
+                    return parsed;
+                }
+            } catch (Exception ignored) {}
+        }
+        return null;
     }
 
     private static int parse2Digits(String value, int idx) {

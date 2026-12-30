@@ -303,10 +303,19 @@ public class DelayUpdateUtils {
     // MARK: - Helper methods
 
     static func parseDateCondition(_ value: String, timeZone: TimeZone = .current) -> Date? {
-        if let parsed = value.utf8.withContiguousStorageIfAvailable({ parseDateConditionBytes($0, timeZone: timeZone) }) {
-            return parsed
+        let fastResult = value.utf8.withContiguousStorageIfAvailable {
+            parseDateConditionBytes($0, timeZone: timeZone)
+        } ?? Array(value.utf8).withUnsafeBufferPointer {
+            parseDateConditionBytes($0, timeZone: timeZone)
         }
-        return Array(value.utf8).withUnsafeBufferPointer { parseDateConditionBytes($0, timeZone: timeZone) }
+        switch fastResult {
+        case .parsed(let date):
+            return date
+        case .rejected:
+            return nil
+        case .fallback:
+            return parseDateConditionLegacy(value, timeZone: timeZone)
+        }
     }
 
     static func isValidDelayCondition(kind: String, value: String?) -> Bool {
@@ -358,11 +367,20 @@ public class DelayUpdateUtils {
     }
 }
 
+private enum FastDateParseResult {
+    case parsed(Date)
+    case rejected
+    case fallback
+}
+
 private extension DelayUpdateUtils {
     static let laterDstProbeSeconds: Int64 = 3 * 3_600
 
-    static func parseDateConditionBytes(_ bytes: UnsafeBufferPointer<UInt8>, timeZone: TimeZone = .current) -> Date? {
+    static func parseDateConditionBytes(_ bytes: UnsafeBufferPointer<UInt8>, timeZone: TimeZone = .current) -> FastDateParseResult {
         let count = bytes.count
+        guard count >= 10, bytes[0] >= 0x30 && bytes[0] <= 0x39 else {
+            return .rejected
+        }
         guard count >= 19,
               bytes[4] == 0x2D, // '-'
               bytes[7] == 0x2D, // '-'
@@ -374,34 +392,81 @@ private extension DelayUpdateUtils {
               let day = parse2Digits(bytes, at: 8),
               let hour = parse2Digits(bytes, at: 11),
               let minute = parse2Digits(bytes, at: 14),
-              let second = parse2Digits(bytes, at: 17) else {
-            return nil
-        }
-
-        guard (1...12).contains(month),
+              let second = parse2Digits(bytes, at: 17),
+              (1...12).contains(month),
               (1...daysInMonth(year: year, month: month)).contains(day),
               (0...23).contains(hour),
               (0...59).contains(minute),
               (0...59).contains(second) else {
-            return nil
+            return isPlausibleLegacyDateBytes(bytes) ? .fallback : .rejected
         }
 
         var idx = 19
         guard let millis = parseFractionalMillis(bytes, index: &idx) else {
-            return nil
+            return isPlausibleLegacyDateBytes(bytes) ? .fallback : .rejected
         }
 
         let utcSeconds = daysFromCivil(year: year, month: month, day: day) * 86_400
             + Int64(hour * 3_600 + minute * 60 + second)
 
         if idx == count {
-            return dateFromLocalCivil(utcSeconds: utcSeconds, millis: millis, timeZone: timeZone)
+            if let localDate = dateFromLocalCivil(utcSeconds: utcSeconds, millis: millis, timeZone: timeZone) {
+                return .parsed(localDate)
+            }
+            return .rejected
         }
 
         guard let offsetSeconds = parseTimezoneOffsetSeconds(bytes, from: idx) else {
-            return nil
+            return isPlausibleLegacyDateBytes(bytes) ? .fallback : .rejected
         }
-        return Date(timeIntervalSince1970: Double(utcSeconds - offsetSeconds) + Double(millis) / 1000.0)
+        return .parsed(Date(timeIntervalSince1970: Double(utcSeconds - offsetSeconds) + Double(millis) / 1000.0))
+    }
+
+    static func isPlausibleLegacyDateBytes(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        var hasDash = false
+        var hasT = false
+        var hasColon = false
+        for byte in bytes {
+            if byte == 0x2D {
+                hasDash = true
+            } else if byte == 0x54 {
+                hasT = true
+            } else if byte == 0x3A {
+                hasColon = true
+            }
+            if hasDash && hasT && hasColon {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func parseDateConditionLegacy(_ value: String, timeZone: TimeZone) -> Date? {
+        let withFractionalSeconds = ISO8601DateFormatter()
+        withFractionalSeconds.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFractionalSeconds.date(from: value) {
+            return date
+        }
+
+        let withoutFractionalSeconds = ISO8601DateFormatter()
+        withoutFractionalSeconds.formatOptions = [.withInternetDateTime]
+        if let date = withoutFractionalSeconds.date(from: value) {
+            return date
+        }
+
+        for format in ["yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss"] {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.timeZone = timeZone
+            formatter.isLenient = false
+            formatter.dateFormat = format
+            if let date = formatter.date(from: value) {
+                return date
+            }
+        }
+
+        return nil
     }
 
     static func parseFractionalMillis(_ bytes: UnsafeBufferPointer<UInt8>, index: inout Int) -> Int? {

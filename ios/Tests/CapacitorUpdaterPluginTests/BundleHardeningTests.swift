@@ -879,21 +879,40 @@ extension BundleHardeningTests {
             accuracy: 0.001
         )
 
+        // Non-canonical legacy inputs accepted by ISO8601DateFormatter / DateFormatter:
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3Z"),
+            DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03Z")
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3.456Z")).timeIntervalSince1970,
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03.456Z")).timeIntervalSince1970,
+            accuracy: 0.0005
+        )
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2026-05-01T24:00:00Z"),
+            DelayUpdateUtils.parseDateCondition("2026-05-02T00:00:00Z")
+        )
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2026-02-30T00:00:00Z"),
+            DelayUpdateUtils.parseDateCondition("2026-03-02T00:00:00Z")
+        )
+        let newYork = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3", timeZone: newYork),
+            DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03", timeZone: newYork)
+        )
+        XCTAssertNil(DelayUpdateUtils.parseDateCondition("2026-3-8T2:30:00", timeZone: newYork))
+
         let invalidInputs = [
             "",
             "not-a-date",
-            "2023-02-29T23:59:59Z",
-            "1900-02-29T00:00:00Z",
             "2026-13-01T00:00:00Z",
             "2026-00-01T00:00:00Z",
             "2026-05-32T00:00:00Z",
-            "2026-05-01T24:00:00Z",
             "2026-05-01T12:34:60Z",
             "2026-05-01 12:34:56Z",
             "2026-05-01T12:34:56.Z",
-            "2026-05-01T12:34:56+25:00",
-            "2026-05-01T12:34:56+02:60",
-            "2026-05-01T12:34:56Zextra",
             "2026-05-01t12:34:56Z"
         ]
         for input in invalidInputs {
