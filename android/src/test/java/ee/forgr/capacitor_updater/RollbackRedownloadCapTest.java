@@ -1,0 +1,463 @@
+package ee.forgr.capacitor_updater;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.robolectric.Shadows.shadowOf;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Looper;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.work.Configuration;
+import androidx.work.WorkInfo;
+import androidx.work.WorkManager;
+import androidx.work.WorkQuery;
+import androidx.work.testing.TestDriver;
+import androidx.work.testing.WorkManagerTestInitHelper;
+import com.getcapacitor.JSObject;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginConfig;
+import com.getcapacitor.plugin.WebView;
+import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import okhttp3.mockwebserver.Dispatcher;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
+import okio.Buffer;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+/**
+ * Counts what a server really sends when an update never calls notifyAppReady and keeps being offered.
+ * Real plugin, updater, WorkManager and DownloadService; every launch is a new plugin instance. Only the
+ * WebView reload is stubbed.
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(manifest = Config.NONE, sdk = 34)
+public class RollbackRedownloadCapTest {
+
+    private static final String BROKEN = "2.0.0";
+    private static final int MAX_DOWNLOADS = 1 + CapgoUpdater.MAX_INCOMPLETE_DOWNLOAD_RETRIES;
+
+    private final Map<String, Integer> requests = new ConcurrentHashMap<>();
+    private final Map<String, Integer> events = new ConcurrentHashMap<>();
+    private final Map<String, byte[]> files = Map.of(
+        "index.html",
+        "<html></html>".getBytes(StandardCharsets.UTF_8),
+        "app.js",
+        "broken()".getBytes(StandardCharsets.UTF_8)
+    );
+    private ExecutorService workers;
+    private ExecutorService workTasks;
+    private MockWebServer server;
+    private byte[] zip;
+    private volatile String offer;
+    private CapacitorUpdaterPlugin plugin;
+
+    private static final class TestPlugin extends CapacitorUpdaterPlugin {
+
+        private final PluginConfig testConfig;
+        private final Map<String, Integer> events;
+
+        TestPlugin(final PluginConfig testConfig, final Map<String, Integer> events) {
+            this.testConfig = testConfig;
+            this.events = events;
+        }
+
+        @Override
+        public AppCompatActivity getActivity() {
+            return null;
+        }
+
+        @Override
+        public Context getContext() {
+            return RuntimeEnvironment.getApplication();
+        }
+
+        @Override
+        public PluginConfig getConfig() {
+            return this.testConfig;
+        }
+
+        @Override
+        protected void notifyListeners(final String event, final JSObject data, final boolean retain) {
+            this.events.merge(event, 1, Integer::sum);
+        }
+
+        @Override
+        protected boolean _reload() {
+            return true;
+        }
+    }
+
+    @Before
+    public void setUp() throws Exception {
+        this.workers = Executors.newFixedThreadPool(2);
+        this.workTasks = Executors.newSingleThreadExecutor();
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            RuntimeEnvironment.getApplication(),
+            new Configuration.Builder().setExecutor(this.workers).setTaskExecutor(this.workTasks).build(),
+            WorkManagerTestInitHelper.ExecutorsMode.PRESERVE_EXECUTORS
+        );
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream out = new ZipOutputStream(bytes)) {
+            for (final Map.Entry<String, byte[]> file : this.files.entrySet()) {
+                out.putNextEntry(new ZipEntry(file.getKey()));
+                out.write(file.getValue());
+                out.closeEntry();
+            }
+        }
+        this.zip = bytes.toByteArray();
+        this.server = new MockWebServer();
+        this.server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(final RecordedRequest request) {
+                    final String path = request.getRequestUrl().encodedPath();
+                    if (path.equals("/updates")) {
+                        return new MockResponse().setBody(RollbackRedownloadCapTest.this.offer);
+                    }
+                    if (path.equals("/stats")) {
+                        final String body = request.getBody().readUtf8();
+                        for (final String action : new String[] { "update_fail", "download_fail", "download_manifest_start" }) {
+                            final int count = body.split("\"action\":\"" + action + "\"", -1).length - 1;
+                            RollbackRedownloadCapTest.this.requests.merge(action, count, Integer::sum);
+                        }
+                        return new MockResponse().setBody("{\"status\":\"ok\"}");
+                    }
+                    if (path.equals("/bundle.zip")) {
+                        RollbackRedownloadCapTest.this.requests.merge("zip", 1, Integer::sum);
+                        return new MockResponse().setBody(new Buffer().write(RollbackRedownloadCapTest.this.zip));
+                    }
+                    final byte[] file = RollbackRedownloadCapTest.this.files.get(path.substring(path.lastIndexOf('/') + 1));
+                    if (file == null) {
+                        return new MockResponse().setResponseCode(404);
+                    }
+                    RollbackRedownloadCapTest.this.requests.merge("file", 1, Integer::sum);
+                    return new MockResponse().setBody(new Buffer().write(file));
+                }
+            }
+        );
+        this.server.start();
+    }
+
+    @After
+    public void tearDown() throws Exception {
+        this.stopApp();
+        this.server.shutdown();
+        this.workers.shutdownNow();
+        this.workTasks.shutdownNow();
+    }
+
+    private static String sha256(final byte[] data) throws Exception {
+        final StringBuilder hex = new StringBuilder();
+        for (final byte value : MessageDigest.getInstance("SHA-256").digest(data)) {
+            hex.append(String.format("%02x", value));
+        }
+        return hex.toString();
+    }
+
+    private void offer(final String version, final boolean manifest) throws Exception {
+        final JSONObject response = new JSONObject()
+            .put("version", version)
+            .put("url", this.server.url("/bundle.zip").toString())
+            .put("checksum", sha256(this.zip));
+        if (manifest) {
+            final JSONArray entries = new JSONArray();
+            for (final Map.Entry<String, byte[]> file : this.files.entrySet()) {
+                entries.put(
+                    new JSONObject()
+                        .put("file_name", file.getKey())
+                        .put("file_hash", sha256(file.getValue()))
+                        .put("download_url", this.server.url("/files/" + file.getKey()).toString())
+                );
+            }
+            response.put("manifest", entries);
+        }
+        this.offer = response.toString();
+    }
+
+    private void startApp(final boolean autoDeleteFailed) throws Exception {
+        final Constructor<PluginConfig> constructor = PluginConfig.class.getDeclaredConstructor(JSONObject.class);
+        constructor.setAccessible(true);
+        this.plugin = new TestPlugin(
+            constructor.newInstance(
+                new JSONObject()
+                    .put("httpsOnly", false)
+                    .put("updateUrl", this.server.url("/updates").toString())
+                    .put("statsUrl", this.server.url("/stats").toString())
+                    .put("version", "1.0.0")
+                    .put("appId", "com.example.app")
+                    .put("autoDeleteFailed", autoDeleteFailed)
+            ),
+            this.events
+        );
+        this.plugin.load();
+    }
+
+    private void stopApp() throws Exception {
+        if (this.plugin == null) {
+            return;
+        }
+        final Method destroy = CapacitorUpdaterPlugin.class.getDeclaredMethod("handleOnDestroy");
+        destroy.setAccessible(true);
+        destroy.invoke(this.plugin);
+        this.plugin = null;
+        this.settle();
+    }
+
+    /** Runs the main looper and releases queued downloads until nothing has been running for a while. */
+    private void settle() throws Exception {
+        final Context context = RuntimeEnvironment.getApplication();
+        final WorkManager manager = WorkManager.getInstance(context);
+        final TestDriver driver = WorkManagerTestInitHelper.getTestDriver(context);
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        long idleSince = System.nanoTime();
+        while (System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle();
+            final var query = manager.getWorkInfos(WorkQuery.fromStates(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING));
+            while (!query.isDone()) {
+                shadowOf(Looper.getMainLooper()).idle();
+                Thread.sleep(1);
+            }
+            for (final WorkInfo info : query.get()) {
+                idleSince = System.nanoTime();
+                if (info.getState() == WorkInfo.State.ENQUEUED) {
+                    try {
+                        driver.setAllConstraintsMet(info.getId());
+                    } catch (final IllegalArgumentException ignored) {
+                        // Finished since the query.
+                    }
+                }
+            }
+            if (System.nanoTime() - idleSince > TimeUnit.MILLISECONDS.toNanos(300)) {
+                return;
+            }
+            Thread.sleep(5);
+        }
+        throw new AssertionError("Background work did not settle");
+    }
+
+    private String currentVersion() {
+        return this.plugin.implementation.getCurrentBundle().getVersionName();
+    }
+
+    private int count(final String key) {
+        return this.requests.getOrDefault(key, 0);
+    }
+
+    /** The stubbed reload never records its page; null makes the plugin treat the current page as loaded. */
+    private void markPageLoaded() throws Exception {
+        final Field page = CapacitorUpdaterPlugin.class.getDeclaredField("liveReadyPage");
+        page.setAccessible(true);
+        page.set(this.plugin, null);
+    }
+
+    /** Like the JavaScript side, reports the generation of the page that is loaded. */
+    private void reportReady() throws Exception {
+        this.markPageLoaded();
+        final Field generation = CapacitorUpdaterPlugin.class.getDeclaredField("readyGeneration");
+        generation.setAccessible(true);
+        final PluginCall call = mock(PluginCall.class);
+        when(call.getData()).thenReturn(new JSObject().put("loadGeneration", generation.getInt(this.plugin)));
+        this.plugin.notifyAppReady(call);
+    }
+
+    private void runWatchdog() throws Exception {
+        this.markPageLoaded();
+        final Method check = CapacitorUpdaterPlugin.class.getDeclaredMethod("checkRevert", BundleInfo.class);
+        check.setAccessible(true);
+        check.invoke(this.plugin, this.plugin.implementation.getCurrentBundle());
+    }
+
+    /**
+     * Foreground (check and download on the builtin page), background (install), foreground (the new bundle either
+     * reports ready or is rolled back). The app is restarted first.
+     */
+    private void openTwice(final boolean bundleStarts, final boolean autoDeleteFailed) throws Exception {
+        this.stopApp();
+        this.startApp(autoDeleteFailed);
+        for (int foreground = 0; foreground < 2; foreground++) {
+            this.plugin.appMovedToForeground();
+            if (this.plugin.implementation.getCurrentBundle().isBuiltin() || bundleStarts) {
+                this.reportReady();
+                this.settle();
+            } else {
+                this.settle();
+                this.runWatchdog();
+                this.settle();
+                assertTrue("a bundle that never reports ready is rolled back", this.plugin.implementation.getCurrentBundle().isBuiltin());
+            }
+            this.plugin.appMovedToBackground();
+            this.settle();
+        }
+    }
+
+    private void failUntilCapped() throws Exception {
+        for (int launch = 0; launch < MAX_DOWNLOADS + 2; launch++) {
+            this.openTwice(false, true);
+        }
+    }
+
+    @Test
+    public void brokenZipStopsDownloadingAfterTheRetryCap() throws Exception {
+        this.offer(BROKEN, false);
+
+        this.failUntilCapped();
+
+        assertEquals(MAX_DOWNLOADS, this.count("zip"));
+        assertEquals(MAX_DOWNLOADS, this.events.get("updateFailed").intValue());
+        // A capped check starts no transfer: it must not add a stat for every foreground.
+        assertEquals(MAX_DOWNLOADS, this.count("update_fail"));
+        assertEquals(0, this.count("download_fail"));
+    }
+
+    @Test
+    public void brokenManifestStopsDownloadingAfterTheRetryCap() throws Exception {
+        this.offer(BROKEN, true);
+
+        this.failUntilCapped();
+
+        // Count started downloads: the delta cache can serve the files of a repeated one.
+        assertEquals(MAX_DOWNLOADS, this.count("download_manifest_start"));
+        assertEquals(0, this.count("zip"));
+    }
+
+    @Test
+    public void newVersionInstallsWhileTheBrokenOneIsCapped() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+        this.offer("3.0.0", false);
+
+        this.openTwice(true, true);
+
+        assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
+        assertEquals("3.0.0", this.currentVersion());
+        assertEquals(BundleStatus.SUCCESS, this.plugin.implementation.getCurrentBundle().getStatus());
+    }
+
+    @Test
+    public void successAfterTwoRollbacksRestoresTheFullBudget() throws Exception {
+        this.offer(BROKEN, false);
+        this.openTwice(false, true);
+        this.openTwice(false, true);
+
+        this.openTwice(true, true);
+
+        assertEquals(3, this.count("zip"));
+        assertEquals(BROKEN, this.currentVersion());
+        assertEquals(BundleStatus.SUCCESS, this.plugin.implementation.getCurrentBundle().getStatus());
+        assertEquals(0, this.plugin.implementation.incompleteDownloadRetryCount(BROKEN));
+        assertFalse(this.plugin.implementation.hasIncompleteDownloadRetryReservation(BROKEN));
+    }
+
+    @Test
+    public void manualDownloadStillWorksAfterTheCapAndClearsItOnSuccess() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+        final PluginCall call = mock(PluginCall.class);
+        when(call.getString("url")).thenReturn(this.server.url("/bundle.zip").toString());
+        when(call.getString("version")).thenReturn(BROKEN);
+        when(call.getString(eq("checksum"), anyString())).thenReturn(sha256(this.zip));
+        when(call.getString(eq("sessionKey"), anyString())).thenReturn("");
+        when(call.getData()).thenReturn(new JSObject());
+        final CountDownLatch finished = new CountDownLatch(1);
+        final AtomicReference<JSObject> downloaded = new AtomicReference<>();
+        doAnswer((invocation) -> {
+            downloaded.set(invocation.getArgument(0));
+            finished.countDown();
+            return null;
+        })
+            .when(call)
+            .resolve(any(JSObject.class));
+
+        this.plugin.download(call);
+        for (int attempt = 0; attempt < 20 && finished.getCount() > 0; attempt++) {
+            this.settle();
+        }
+
+        assertEquals(0, finished.getCount());
+        assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
+        assertTrue(this.plugin.implementation.set(downloaded.get().getString("id")));
+        this.reportReady();
+        assertEquals(BROKEN, this.currentVersion());
+        assertEquals(0, this.plugin.implementation.incompleteDownloadRetryCount(BROKEN));
+    }
+
+    @Test
+    public void nativeAppUpdateGivesTheCappedVersionANewBudget() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+        this.plugin.implementation.markIntegrityBlockedVersion("9.9.9");
+        this.stopApp();
+        final SharedPreferences prefs = RuntimeEnvironment.getApplication().getSharedPreferences(
+            WebView.WEBVIEW_PREFS_NAME,
+            Context.MODE_PRIVATE
+        );
+        prefs.edit().putString("LatestNativeBuildVersion", "previous-build").commit();
+
+        this.openTwice(true, true);
+
+        assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
+        assertEquals(BROKEN, this.currentVersion());
+        assertTrue("integrity blocks are not a retry budget", this.plugin.implementation.isIntegrityBlockedVersion("9.9.9"));
+    }
+
+    @Test
+    public void keptFailedBundleIsStillDownloadedOnce() throws Exception {
+        this.offer(BROKEN, false);
+
+        for (int launch = 0; launch < 3; launch++) {
+            this.openTwice(false, false);
+        }
+
+        assertEquals(1, this.count("zip"));
+    }
+
+    @Test
+    public void killBeforeTheErrorStatusIsWrittenStillChargesOneRetry() throws Exception {
+        this.offer(BROKEN, false);
+        this.stopApp();
+        this.startApp(true);
+        this.plugin.appMovedToForeground();
+        this.settle();
+        this.plugin.appMovedToBackground();
+        this.settle();
+        assertEquals(BROKEN, this.currentVersion());
+        // The process dies in checkRevert right after the reservation: the bundle is still current and PENDING.
+        this.plugin.implementation.reserveIncompleteDownloadRetry(BROKEN);
+
+        this.openTwice(false, true);
+
+        assertEquals(2, this.count("zip"));
+        assertEquals(1, this.plugin.implementation.incompleteDownloadRetryCount(BROKEN));
+    }
+}

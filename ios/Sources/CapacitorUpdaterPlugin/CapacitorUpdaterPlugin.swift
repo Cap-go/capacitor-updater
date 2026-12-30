@@ -1497,6 +1497,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         // Check if app was recently installed/updated BEFORE cleanup updates the stored native build version.
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
+        if nativeBuildVersionChanged {
+            self.implementation.resetAllIncompleteDownloadRetryCounts()
+        }
         #if CAPGO_UPDATER_PREVIEW
         if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange()
@@ -4352,6 +4355,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if BundleStatus.SUCCESS.storedValue != current.getStatus() {
             logger.error("notifyAppReady was not called, roll back current bundle: \(current.toString())")
             logger.error("Did you forget to call 'notifyAppReady()' in your Capacitor App code?")
+            // The next automatic download of this version is a retry. Persisted before the ERROR status, so a kill
+            // in between cannot hand out a free download; a bundle that reports ready later clears it (setSuccess).
+            self.implementation.reserveIncompleteDownloadRetry(version: current.getVersionName())
             self.implementation.setError(bundle: current)
             let reportRevertFailure = {
                 self.notifyListenersOnMain("updateFailed", data: [

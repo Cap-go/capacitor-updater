@@ -620,7 +620,10 @@ public class CapgoUpdater {
         return !observedByThisProcess;
     }
 
-    /** Retries for interrupted downloads only. Checksum/signature blocks use {@link #markIntegrityBlockedVersion}. */
+    /**
+     * Automatic re-downloads of a version whose download was interrupted or whose bundle was rolled back.
+     * Checksum/signature blocks use {@link #markIntegrityBlockedVersion}.
+     */
     public static final int MAX_INCOMPLETE_DOWNLOAD_RETRIES = 3;
     private static final String INCOMPLETE_RETRY_COUNT_PREFIX = "capgo_incomplete_retry_count_";
     private static final String RECOVERED_FAILURE_PREFIX = "capgo_recovered_failure_";
@@ -661,6 +664,29 @@ public class CapgoUpdater {
         prefsEditor.remove(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version));
         prefsEditor.remove(this.integrityBlockedVersionKey(version));
         prefsEditor.commit();
+    }
+
+    /**
+     * A native app update can fix what made a version fail: every version gets a fresh automatic retry budget.
+     * Integrity blocks stay.
+     */
+    void resetAllIncompleteDownloadRetryCounts() {
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor == null || this.prefs == null) {
+            return;
+        }
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            for (final String key : this.prefs.getAll().keySet()) {
+                if (
+                    key.startsWith(INCOMPLETE_RETRY_COUNT_PREFIX) ||
+                    key.startsWith(INCOMPLETE_RETRY_RESERVATION_PREFIX) ||
+                    key.startsWith(RETRY_CHARGE_PENDING_PREFIX)
+                ) {
+                    prefsEditor.remove(key);
+                }
+            }
+            prefsEditor.commit();
+        }
     }
 
     /**

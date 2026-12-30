@@ -3744,6 +3744,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private void resetStartupBundleAndReportAppLaunchStart(final boolean resetWhenUpdate, final boolean nativeBuildVersionChanged) {
         this.implementation.autoReset(this.currentBuildVersion, resetWhenUpdate);
         if (nativeBuildVersionChanged) {
+            this.implementation.resetAllIncompleteDownloadRetryCounts();
             this.clearPreviewSessionForNativeBuildChange();
         }
         this.leavePreviewSessionForLaunchIntentIfNeeded();
@@ -11000,6 +11001,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.notifyListeners("updateFailed", ret, false);
             this.reportAppLaunchTimeout(current);
             this.implementation.sendStats("update_fail", current.getVersionName());
+            // The next automatic download of this version is a retry. Persisted before the ERROR status, so a kill
+            // in between cannot hand out a free download; a bundle that reports ready later clears it (setSuccess).
+            this.implementation.reserveIncompleteDownloadRetry(current.getVersionName());
             this.implementation.setError(current);
             this.performReset(true, false, true);
             if (CapacitorUpdaterPlugin.this.autoDeleteFailed && !current.isBuiltin()) {

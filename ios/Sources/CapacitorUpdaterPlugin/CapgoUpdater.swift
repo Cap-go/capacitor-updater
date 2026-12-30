@@ -5603,7 +5603,8 @@ import UIKit
         }
     }
 
-    /// Retries for interrupted downloads only. Checksum/signature blocks use `markIntegrityBlockedVersion(version:)`.
+    /// Automatic re-downloads of a version whose download was interrupted or whose bundle was rolled back.
+    /// Checksum/signature blocks use `markIntegrityBlockedVersion(version:)`.
     public static let maxIncompleteDownloadRetries = 3
     private let incompleteRetryCountPrefix = "capgo_incomplete_retry_count_"
     private let incompleteFailReportedPrefix = "capgo_incomplete_fail_reported_"
@@ -5634,6 +5635,18 @@ import UIKit
         UserDefaults.standard.removeObject(forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
         UserDefaults.standard.removeObject(forKey: self.integrityBlockedVersionKey(version: version))
+        UserDefaults.standard.synchronize()
+    }
+
+    /// A native app update can fix what made a version fail: every version gets a fresh automatic retry budget.
+    /// Integrity blocks stay.
+    func resetAllIncompleteDownloadRetryCounts() {
+        CapgoUpdater.retryAccountingLock.lock()
+        defer { CapgoUpdater.retryAccountingLock.unlock() }
+        for key in UserDefaults.standard.dictionaryRepresentation().keys
+        where key.hasPrefix(incompleteRetryCountPrefix) || key.hasPrefix(incompleteRetryReservationPrefix) {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         UserDefaults.standard.synchronize()
     }
 

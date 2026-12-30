@@ -91,6 +91,7 @@ dependencies {
     testImplementation 'org.robolectric:robolectric:4.18'
     testImplementation 'androidx.arch.core:core-testing:2.2.0'
     testImplementation "com.squareup.okhttp3:mockwebserver:$okhttpVersion"
+    testImplementation "androidx.work:work-testing:$work_version"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation 'org.brotli:dec:0.1.2'
