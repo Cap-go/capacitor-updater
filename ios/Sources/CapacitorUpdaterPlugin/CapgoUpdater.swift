@@ -219,14 +219,14 @@ import UIKit
     }
 
     static func containsPathTraversalSegment(_ relativePath: String) -> Bool {
-        return relativePath.split(separator: "/").contains(where: { $0 == ".." })
+        return relativePath.utf8.split(separator: UInt8(ascii: "/")).contains { $0.elementsEqual("..".utf8) }
     }
 
     static func resolvePathInsideDirectory(baseDirectory: URL, relativePath: String) throws -> URL {
         if relativePath.isEmpty {
             throw SecurePathError.emptyPath
         }
-        if relativePath.contains("\\") || relativePath.contains("\0") {
+        if relativePath.utf8.contains(UInt8(ascii: "\\")) || relativePath.utf8.contains(0) {
             throw SecurePathError.windowsPath
         }
         if containsPathTraversalSegment(relativePath) {
@@ -3071,21 +3071,28 @@ import UIKit
 
     static func normalizedRelativeManifestPath(_ fileName: String) -> String? {
         let targetName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
-        if targetName.isEmpty || targetName.contains("\\") || targetName.contains("\0") {
+        let utf8 = targetName.utf8
+        if utf8.isEmpty || utf8.contains(UInt8(ascii: "\\")) || utf8.contains(0) {
             return nil
         }
-        if containsPathTraversalSegment(targetName) || (targetName as NSString).isAbsolutePath {
+        if utf8.first == UInt8(ascii: "/") || utf8.first == UInt8(ascii: "~") || (targetName as NSString).isAbsolutePath {
             return nil
         }
-        var components: [Substring] = []
-        for part in targetName.split(separator: "/", omittingEmptySubsequences: true) {
-            if part == "." {
+        if containsPathTraversalSegment(targetName) {
+            return nil
+        }
+        var components: [String] = []
+        for part in utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: true) {
+            if part.elementsEqual(".".utf8) {
                 continue
             }
-            if part == ".." {
+            if part.elementsEqual("..".utf8) {
                 return nil
             }
-            components.append(part)
+            guard let segment = String(bytes: part, encoding: .utf8) else {
+                return nil
+            }
+            components.append(segment)
         }
         guard !components.isEmpty else {
             return nil

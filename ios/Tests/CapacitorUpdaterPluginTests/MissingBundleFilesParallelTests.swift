@@ -239,15 +239,44 @@ final class MissingBundleFilesParallelTests: XCTestCase {
         XCTAssertEqual(missing.compactMap(\.file_name), ["~", "~/a.js", "~user/a.js"])
 
         let pathCases = [
-            "", "/", "/a.js", "~", "~/a.js", "~user/a.js", "~foo", "a/~b.js",
+            "", "/", "/a.js", "/\u{0301}a.js", "~", "~/a.js", "~user/a.js", "~foo", "a/~b.js",
             ".", "./", "./a.js", "a/./b.js", "a//b.js", "../a.js", "a/../b.js",
-            "a\\b.js", "a\0b.js", ".br", "a.js.br", "assets/app.js"
+            "../\u{0301}escape.js", "../\u{FE0F}escape.js", "a/../\u{0301}escape.js",
+            "a\\b.js", "a\\\u{0301}b.js", "a\0b.js", ".br", "a.js.br", "assets/app.js"
         ]
         for candidate in pathCases {
             let expectedValid = (try? CapgoUpdater.resolveManifestTargetPath(baseDirectory: currentDir, fileName: candidate)) != nil
             let actualValid = CapgoUpdater.normalizedRelativeManifestPath(candidate) != nil
             XCTAssertEqual(actualValid, expectedValid, "Resolver parity mismatch for path: \(candidate.debugDescription)")
         }
+    }
+
+    func testCombiningMarkTraversalIsRejectedAgainstSiblingFile() throws {
+        let siblingBody = "sibling-secret-\(salt)"
+        let siblingHash = CryptoCipher.sha256Hex(Data(siblingBody.utf8))
+        let parentDir = currentDir.deletingLastPathComponent()
+        let acuteSibling = parentDir.appendingPathComponent("\u{0301}escape-\(salt).js")
+        let vsSibling = parentDir.appendingPathComponent("\u{FE0F}escape-\(salt).js")
+        try write(siblingBody, to: acuteSibling)
+        try write(siblingBody, to: vsSibling)
+        defer {
+            try? manager.removeItem(at: acuteSibling)
+            try? manager.removeItem(at: vsSibling)
+        }
+
+        let acutePath = "../\u{0301}escape-\(salt).js"
+        let vsPath = "../\u{FE0F}escape-\(salt).js"
+        XCTAssertTrue(CapgoUpdater.containsPathTraversalSegment(acutePath))
+        XCTAssertTrue(CapgoUpdater.containsPathTraversalSegment(vsPath))
+        XCTAssertNil(CapgoUpdater.normalizedRelativeManifestPath(acutePath))
+        XCTAssertNil(CapgoUpdater.normalizedRelativeManifestPath(vsPath))
+
+        let manifest = [
+            makeEntry(acutePath, hash: siblingHash),
+            makeEntry(vsPath, hash: siblingHash)
+        ]
+        let missing = updater.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        XCTAssertEqual(missing.compactMap(\.file_name), [acutePath, vsPath])
     }
 
     private func makeEntry(_ name: String, hash: String) -> ManifestEntry {
