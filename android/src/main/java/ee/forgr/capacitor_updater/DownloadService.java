@@ -691,7 +691,7 @@ public class DownloadService extends Worker {
             }
             response = call.execute();
             shouldCloseResponse = true;
-            if (isStopped()) {
+            if (isStopped() || shouldStop.getAsBoolean()) {
                 call.cancel();
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
