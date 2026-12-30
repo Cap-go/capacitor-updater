@@ -326,4 +326,5 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           DRY_RUN: ${{ inputs.dry_run || false }}
           TARGET_BRANCH_FILTER: ${{ inputs.branch || 'all' }}
+          RUN_V9_BACKPORT: ${{ needs.matrix.outputs.run_v9_backport }}
         run: node .github/scripts/reconcile-lts-publish.mjs

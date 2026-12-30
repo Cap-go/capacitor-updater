@@ -95,7 +95,223 @@ const TRANSIENT_STEP_PATTERNS = [
   /^Upload .* artifacts$/,
 ];
 
+const ATTENTION_COMMENT_MARKER = '<!-- lts-reconcile-comment -->';
+
+const DETERMINISTIC_PUBLISH_STEP_PATTERNS = [
+  /^Pick npm dist-tag$/,
+  /^Require release tag to match package version$/,
+  /^Check plugin wiring$/,
+  /^Build$/,
+];
+
+const TRANSIENT_PUBLISH_STEP_PATTERNS = [
+  /^Set up job$/,
+  /^Check out$/,
+  /^Run oven-sh\/setup-bun@/,
+  /^Setup Bun$/,
+  /^Install dependencies$/,
+  /^Setup Node\.js for npm publish$/,
+  /^Install npm CLI for staged publishing$/,
+  /^Stage publish to npm$/,
+  /^Create GitHub release$/,
+  /^Complete job$/,
+];
+
 const SAFE_BRANCH_FILTER_VALUES = new Set(['all', 'v5', 'v6', 'v7', 'v8']);
+
+export function parseBooleanFlag(value, defaultValue = true) {
+  if (value === undefined || value === null || value === '') {
+    return defaultValue;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'true') {
+    return true;
+  }
+  if (normalized === 'false') {
+    return false;
+  }
+  throw new Error(`Invalid boolean flag value: "${value}"`);
+}
+
+export function shouldReconcileV9BackportPrs(branchFilter, runV9Backport = true) {
+  return Boolean(runV9Backport) && (branchFilter === 'all' || branchFilter === 'v8');
+}
+
+export function parseMajorFromBranch(branch) {
+  const match = String(branch || '').trim().match(/^v(\d+)$/);
+  return match ? Number(match[1]) : null;
+}
+
+export function isVersionMatchingMajor(version, expectedMajor) {
+  const parsed = parseVersionTriple(version);
+  if (!parsed) {
+    return false;
+  }
+  if (expectedMajor === undefined || expectedMajor === null || expectedMajor === '') {
+    return true;
+  }
+  const majorNum = Number(expectedMajor);
+  return Number.isInteger(majorNum) && parsed[0] === majorNum;
+}
+
+export function isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor }) {
+  if (!isVersionMatchingMajor(version, expectedMajor)) {
+    return false;
+  }
+  if (!isVersionMatchingMajor(distTagVersion, expectedMajor)) {
+    return false;
+  }
+  return compareSemver(distTagVersion, version) >= 0;
+}
+
+export function collectTouchedPaths(files) {
+  if (!Array.isArray(files)) {
+    return [];
+  }
+  const paths = [];
+  for (const file of files) {
+    if (typeof file === 'string') {
+      if (file) {
+        paths.push(file);
+      }
+      continue;
+    }
+    if (file && typeof file === 'object') {
+      if (file.filename) {
+        paths.push(String(file.filename));
+      }
+      if (file.previous_filename) {
+        paths.push(String(file.previous_filename));
+      }
+    }
+  }
+  return paths;
+}
+
+export function selectPrCiRun(workflowRuns, { prNumber, headSha, headRefName, baseRefName, repoSlug }) {
+  if (!Array.isArray(workflowRuns) || workflowRuns.length === 0) {
+    return null;
+  }
+  const expectedRepo = String(repoSlug || '').toLowerCase();
+  const expectedPrNumber = Number(prNumber);
+  const matching = workflowRuns.filter((run) => {
+    if (!run || String(run.event || '').toLowerCase() !== 'pull_request') {
+      return false;
+    }
+    if (run.head_sha !== headSha || run.head_branch !== headRefName) {
+      return false;
+    }
+    const runRepo = run.head_repository?.full_name ? String(run.head_repository.full_name).toLowerCase() : '';
+    if (expectedRepo && runRepo && runRepo !== expectedRepo) {
+      return false;
+    }
+    return (
+      Array.isArray(run.pull_requests) &&
+      run.pull_requests.some(
+        (pr) =>
+          Number(pr?.number) === expectedPrNumber &&
+          pr?.head?.ref === headRefName &&
+          pr?.base?.ref === baseRefName,
+      )
+    );
+  });
+  return pickLatestRun(matching);
+}
+
+export function tallyCommitStatuses(statusPages) {
+  const pages = Array.isArray(statusPages) ? statusPages : [];
+  const allStatuses = pages.flatMap((page) => (Array.isArray(page?.statuses) ? page.statuses : []));
+  const latestByContext = new Map();
+  for (const st of allStatuses) {
+    if (!st || typeof st !== 'object') {
+      continue;
+    }
+    const key = String(st.context || `__unnamed_${latestByContext.size}`);
+    const existing = latestByContext.get(key);
+    if (!existing) {
+      latestByContext.set(key, st);
+      continue;
+    }
+    const existingMs = Date.parse(existing.updated_at || existing.created_at || '') || 0;
+    const candidateMs = Date.parse(st.updated_at || st.created_at || '') || 0;
+    if (candidateMs >= existingMs) {
+      latestByContext.set(key, st);
+    }
+  }
+  let failingChecks = 0;
+  let pendingChecks = 0;
+  for (const st of latestByContext.values()) {
+    const state = String(st.state || '').toLowerCase();
+    if (state === 'pending') {
+      pendingChecks += 1;
+    } else if (state === 'failure' || state === 'error') {
+      failingChecks += 1;
+    }
+  }
+  return { failingChecks, pendingChecks };
+}
+
+export function buildAttentionIssueMarker(branch, version) {
+  return `<!-- lts-reconcile-issue:${branch}:${version} -->`;
+}
+
+function normalizeBodyForCompare(text) {
+  return String(text || '').replace(/\r\n/g, '\n').trim();
+}
+
+export function shouldSkipAttentionComment({ issueBody = '', comments = [], nextBody = '' }) {
+  const normalizedNext = normalizeBodyForCompare(nextBody);
+  if (!normalizedNext) {
+    return true;
+  }
+  const list = Array.isArray(comments) ? comments : [];
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const commentBody = normalizeBodyForCompare(list[i]?.body);
+    if (commentBody.includes(ATTENTION_COMMENT_MARKER)) {
+      return commentBody === normalizedNext;
+    }
+  }
+  const normalizedIssueBody = normalizeBodyForCompare(issueBody);
+  return normalizedIssueBody === normalizedNext;
+}
+
+export function classifyPublishRunFailure(failedJobs, runConclusion) {
+  const jobs = Array.isArray(failedJobs) ? failedJobs : [];
+  const conclusion = String(runConclusion || '').toLowerCase();
+  let sawFailureOrTimeout = false;
+  for (const job of jobs) {
+    const jobConclusion = String(job?.conclusion || '').toLowerCase();
+    if (jobConclusion === 'failure' || jobConclusion === 'timed_out') {
+      sawFailureOrTimeout = true;
+    }
+    const failingSteps = Array.isArray(job?.steps)
+      ? job.steps.filter((step) => FAILED_RUN_CONCLUSIONS.has(String(step?.conclusion || '').toLowerCase()))
+      : [];
+    for (const step of failingSteps) {
+      const stepName = String(step?.name || '').trim();
+      const stepConclusion = String(step?.conclusion || '').toLowerCase();
+      if (stepConclusion === 'failure' || stepConclusion === 'timed_out') {
+        sawFailureOrTimeout = true;
+      }
+      if (DETERMINISTIC_PUBLISH_STEP_PATTERNS.some((re) => re.test(stepName))) {
+        return { retryable: false, mode: null, reason: 'publish-deterministic-failure' };
+      }
+      if (!TRANSIENT_PUBLISH_STEP_PATTERNS.some((re) => re.test(stepName))) {
+        return { retryable: false, mode: null, reason: 'publish-failed' };
+      }
+    }
+  }
+  if (sawFailureOrTimeout) {
+    return { retryable: true, mode: 'failed', reason: 'transient-publish-failure' };
+  }
+  if (conclusion === 'cancelled') {
+    return { retryable: true, mode: 'full', reason: 'publish-cancelled' };
+  }
+  return { retryable: false, mode: null, reason: 'publish-failed' };
+}
 
 export function compareSemver(a, b) {
   const parsedA = parseVersionTriple(a);
@@ -133,12 +349,16 @@ export function isTransientFlakeFailure(failedJobs) {
     const failingSteps = Array.isArray(job?.steps)
       ? job.steps.filter((step) => FAILED_RUN_CONCLUSIONS.has(String(step?.conclusion || '').toLowerCase()))
       : [];
+    const jobConclusion = String(job?.conclusion || '').toLowerCase();
     const jobMatchesIosMaestro = TRANSIENT_JOB_NAME_RE.test(normalizedName);
     if (failingSteps.length > 0) {
       if (!failingSteps.every((step) => isTransientStepName(step?.name))) {
         return false;
       }
       continue;
+    }
+    if (jobConclusion === 'cancelled' && (!Array.isArray(job?.steps) || job.steps.length === 0)) {
+      return false;
     }
     if (jobMatchesIosMaestro) {
       continue;
@@ -154,10 +374,7 @@ export function parseBackportedFromTrailer(commitMessage) {
 }
 
 function isBotIdentity({ login, name, email }) {
-  if (login === BOT_NAME) {
-    return true;
-  }
-  return name === BOT_NAME && email === BOT_EMAIL;
+  return login === BOT_NAME && name === BOT_NAME && email === BOT_EMAIL;
 }
 
 function isBotSingleCommit(commit) {
@@ -200,6 +417,7 @@ export function evaluateBackportPrForReconcile(pr, context) {
     existingTags = new Set(),
     skipCommits = new Set(),
     protectedPaths = PROTECTED_PATHS,
+    allowedPrAuthors = new Set([BOT_NAME]),
     autoMergeCleanPrs = true,
     maxRerunAttempts = DEFAULT_MAX_RERUN_ATTEMPTS,
     isSourceAncestorOfMain = false,
@@ -217,6 +435,9 @@ export function evaluateBackportPrForReconcile(pr, context) {
   }
   if (pr.isCrossRepository !== false) {
     return { action: 'skip', reason: 'cross-repo-pr' };
+  }
+  if (!pr.authorLogin || !allowedPrAuthors.has(pr.authorLogin)) {
+    return { action: 'skip', reason: 'untrusted-pr-author' };
   }
   const branchMatch = String(pr.headRefName || '').match(MANAGED_BACKPORT_HEAD_RE);
   if (!branchMatch) {
@@ -244,6 +465,13 @@ export function evaluateBackportPrForReconcile(pr, context) {
   }
   if (skipCommits.has(sourceSha)) {
     return { action: 'skip', reason: 'source-in-skip-list' };
+  }
+  if (
+    pr.changedFilesCount != null &&
+    pr.fetchedFilesCount != null &&
+    pr.fetchedFilesCount !== pr.changedFilesCount
+  ) {
+    return { action: 'skip', reason: 'changed-files-count-mismatch' };
   }
   if (!Array.isArray(pr.changedFiles) || pr.changedFiles.length === 0) {
     return { action: 'skip', reason: 'no-changed-files' };
@@ -323,6 +551,7 @@ export function evaluateBackportPrForReconcile(pr, context) {
 export function evaluateBranchReleaseState(branchInfo, context = {}) {
   const {
     branch,
+    expectedMajor,
     npmTag,
     headSha,
     headCommittedAtMs = 0,
@@ -341,12 +570,18 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     recentCommitGraceMs = DEFAULT_RECENT_COMMIT_GRACE_MS,
   } = context;
 
-  if (!parseVersionTriple(version)) {
+  const resolvedMajor =
+    expectedMajor !== undefined && expectedMajor !== null && expectedMajor !== ''
+      ? Number(expectedMajor)
+      : parseMajorFromBranch(branch);
+
+  if (!isVersionMatchingMajor(version, resolvedMajor)) {
     return { action: 'open-issue', reason: 'invalid-package-version', branch, version, headSha };
   }
 
+  const matchingBumpRuns = (bumpRuns || []).filter((run) => !headSha || run.headSha === headSha || run.head_sha === headSha);
+
   if (!tagExists) {
-    const matchingBumpRuns = (bumpRuns || []).filter((run) => !headSha || run.headSha === headSha || run.head_sha === headSha);
     if (matchingBumpRuns.some((run) => ACTIVE_RUN_STATUSES.has(String(run.status || '').toLowerCase()))) {
       return { action: 'wait', reason: 'bump-in-progress', branch, version, headSha };
     }
@@ -391,9 +626,24 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
 
   const published = Boolean(npmVersions && Object.prototype.hasOwnProperty.call(npmVersions, version));
   const distTagVersion = npmDistTags ? npmDistTags[npmTag] : '';
-  const distTagCurrent = Boolean(distTagVersion && parseVersionTriple(distTagVersion) && compareSemver(distTagVersion, version) >= 0);
+  const distTagParsed = parseVersionTriple(distTagVersion);
+  const distTagWrongMajor = Boolean(
+    distTagVersion && distTagParsed && resolvedMajor != null && distTagParsed[0] !== resolvedMajor,
+  );
+  const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor: resolvedMajor });
   if (published && distTagCurrent) {
     return { action: 'ok', reason: 'published', branch, version, headSha, npmTag, distTagVersion };
+  }
+  if (published && distTagWrongMajor) {
+    return {
+      action: 'open-issue',
+      reason: 'dist-tag-wrong-major',
+      branch,
+      version,
+      headSha,
+      npmTag,
+      distTagVersion,
+    };
   }
 
   const matchingPublishRuns = (publishRuns || []).filter((run) => {
@@ -405,7 +655,20 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   }
   const latestPublish = pickLatestRun(matchingPublishRuns);
   if (!latestPublish) {
-    if (tagCreatedAtMs > 0 && nowMs - tagCreatedAtMs < recentCommitGraceMs) {
+    const latestSuccessBump = pickLatestRun(
+      matchingBumpRuns.filter((run) => String(run.conclusion || '').toLowerCase() === 'success'),
+    );
+    const latestSuccessBumpAtMs = latestSuccessBump
+      ? Date.parse(
+          latestSuccessBump.updatedAt ||
+            latestSuccessBump.updated_at ||
+            latestSuccessBump.createdAt ||
+            latestSuccessBump.created_at ||
+            '',
+        ) || 0
+      : 0;
+    const effectiveTagAtMs = Math.max(tagCreatedAtMs || 0, latestSuccessBumpAtMs || 0);
+    if (effectiveTagAtMs > 0 && nowMs - effectiveTagAtMs < recentCommitGraceMs) {
       return { action: 'wait', reason: 'recent-tag-grace', branch, version, headSha };
     }
     return { action: 'open-issue', reason: 'npm-unpublished', branch, version, headSha };
@@ -413,9 +676,10 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   const publishConclusion = String(latestPublish.conclusion || '').toLowerCase();
   const publishAttempt = Number(latestPublish.runAttempt ?? latestPublish.run_attempt ?? 1);
   if (FAILED_RUN_CONCLUSIONS.has(publishConclusion)) {
-    if (publishAttempt < maxRerunAttempts) {
+    const classification = classifyPublishRunFailure(latestPublish.failedJobs || [], publishConclusion);
+    if (publishAttempt < maxRerunAttempts && classification.retryable) {
       return {
-        action: 'rerun-failed-publish',
+        action: classification.mode === 'full' ? 'rerun-publish' : 'rerun-failed-publish',
         runId: String(latestPublish.id),
         runAttempt: publishAttempt,
         branch,
@@ -425,7 +689,10 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     }
     return {
       action: 'open-issue',
-      reason: 'publish-failed',
+      reason:
+        classification.retryable && publishAttempt >= maxRerunAttempts
+          ? 'publish-rerun-limit-reached'
+          : classification.reason || 'publish-failed',
       branch,
       version,
       headSha,
@@ -602,18 +869,13 @@ function countChecksOnCommit(repoSlug, headSha, ghEnv, secrets) {
       failingChecks += 1;
     }
   }
-  const statusPayload = runGhJson([
-    'api',
-    `repos/${repoSlug}/commits/${headSha}/status`,
-  ], { env: ghEnv, secrets });
-  for (const st of statusPayload?.statuses || []) {
-    const state = String(st.state || '').toLowerCase();
-    if (state === 'pending') {
-      pendingChecks += 1;
-    } else if (state === 'failure' || state === 'error') {
-      failingChecks += 1;
-    }
-  }
+  const statusPages = runGhPaginatedArray(
+    `repos/${repoSlug}/commits/${headSha}/status?per_page=100`,
+    { env: ghEnv, secrets },
+  );
+  const statusTallies = tallyCommitStatuses(statusPages);
+  failingChecks += statusTallies.failingChecks;
+  pendingChecks += statusTallies.pendingChecks;
   return { failingChecks, pendingChecks };
 }
 
@@ -651,28 +913,60 @@ function ensureAttentionLabels(repoSlug, ghEnv, secrets) {
   }
 }
 
-function createOrUpdateAttentionIssue({ repoSlug, title, body, searchText, ghEnv, secrets, dryRun }) {
+function resolveAllowedPrAuthors(ghEnv, secrets) {
+  const allowed = new Set([BOT_NAME]);
+  const res = runCmd('gh', ['api', 'user', '--jq', '.login'], { env: ghEnv, secrets });
+  if (res.ok) {
+    const login = res.stdout.trim();
+    if (login) {
+      allowed.add(login);
+    }
+  } else {
+    console.warn(
+      `Warning: could not resolve token owner login; allowing only ${BOT_NAME} PR authors: ${redactSecrets(formatCommandOutput(res, 200), secrets)}`,
+    );
+  }
+  return allowed;
+}
+
+function createOrUpdateAttentionIssue({ repoSlug, title, body, marker, titlePrefix, ghEnv, secrets, dryRun }) {
   if (dryRun) {
     console.log(`[dry-run] Would open/update issue: ${title}`);
-    return;
+    return { ok: true, action: 'dry-run' };
   }
   ensureAttentionLabels(repoSlug, ghEnv, secrets);
-  const existing = runGhJson(
-    ['issue', 'list', '--repo', repoSlug, '--state', 'open', '--search', searchText, '--json', 'number'],
+  const existingIssues = runGhJson(
+    ['issue', 'list', '--repo', repoSlug, '--state', 'open', '--label', 'lts-backport', '--limit', '100', '--json', 'number,title,body'],
     { env: ghEnv, secrets },
   );
-  if (Array.isArray(existing) && existing.length > 0 && existing[0]?.number) {
-    const num = String(existing[0].number);
+  const matched = Array.isArray(existingIssues)
+    ? existingIssues.find((issue) => {
+        const issueBody = String(issue?.body || '');
+        const issueTitle = String(issue?.title || '');
+        return (marker && issueBody.includes(marker)) || (titlePrefix && issueTitle.startsWith(titlePrefix));
+      })
+    : null;
+  if (matched?.number) {
+    const num = String(matched.number);
+    const comments = runGhPaginatedArray(`repos/${repoSlug}/issues/${num}/comments?per_page=100`, {
+      env: ghEnv,
+      secrets,
+    });
+    if (shouldSkipAttentionComment({ issueBody: matched.body || '', comments, nextBody: body })) {
+      console.log(`Attention issue #${num} already reflects current state; skipping duplicate comment.`);
+      return { ok: true, action: 'skipped-duplicate', issueNumber: num };
+    }
     const commentRes = runCmd('gh', ['issue', 'comment', num, '--repo', repoSlug, '--body', body], {
       env: ghEnv,
       secrets,
     });
     if (!commentRes.ok) {
-      console.warn(`Warning: could not comment on issue #${num}: ${redactSecrets(formatCommandOutput(commentRes, 300), secrets)}`);
-    } else {
-      console.log(`Updated existing attention issue #${num}: ${title}`);
+      const error = `Could not comment on issue #${num}: ${redactSecrets(formatCommandOutput(commentRes, 300), secrets)}`;
+      console.warn(`Warning: ${error}`);
+      return { ok: false, action: 'comment-failed', issueNumber: num, error };
     }
-    return;
+    console.log(`Updated existing attention issue #${num}: ${title}`);
+    return { ok: true, action: 'commented', issueNumber: num };
   }
   const createRes = runCmd(
     'gh',
@@ -680,10 +974,12 @@ function createOrUpdateAttentionIssue({ repoSlug, title, body, searchText, ghEnv
     { env: ghEnv, secrets },
   );
   if (!createRes.ok) {
-    console.warn(`Warning: could not create attention issue "${title}": ${redactSecrets(formatCommandOutput(createRes, 300), secrets)}`);
-  } else {
-    console.log(`Created attention issue: ${title}`);
+    const error = `Could not create attention issue "${title}": ${redactSecrets(formatCommandOutput(createRes, 300), secrets)}`;
+    console.warn(`Warning: ${error}`);
+    return { ok: false, action: 'create-failed', error };
   }
+  console.log(`Created attention issue: ${title}`);
+  return { ok: true, action: 'created' };
 }
 
 function reconcileOpenBackportPrs({
@@ -722,172 +1018,236 @@ function reconcileOpenBackportPrs({
   );
   if (candidatePrs.length === 0) {
     console.log(`No open managed non-draft backport PRs targeting ${targetBranch}.`);
-    return { merged: null, rerunIds: [] };
+    return { merged: null, rerunIds: [], errors: [] };
   }
 
+  const allowedPrAuthors = resolveAllowedPrAuthors(ghEnv, secrets);
   let merged = null;
   const rerunIds = [];
+  const errors = [];
 
   for (const summaryPr of candidatePrs) {
     const prNumber = summaryPr.number;
-    const detail = runGhJson(['api', `repos/${repoSlug}/pulls/${prNumber}`], { env: ghEnv, secrets });
-    const headRefOid = detail.head?.sha || '';
-    const headRefName = detail.head?.ref || '';
+    try {
+      const detail = runGhJson(['api', `repos/${repoSlug}/pulls/${prNumber}`], { env: ghEnv, secrets });
+      const headRefOid = detail.head?.sha || '';
+      const headRefName = detail.head?.ref || '';
 
-    const commits = runGhPaginatedArray(`repos/${repoSlug}/pulls/${prNumber}/commits?per_page=100`, {
-      env: ghEnv,
-      secrets,
-    });
-    const files = runGhPaginatedArray(`repos/${repoSlug}/pulls/${prNumber}/files?per_page=100`, {
-      env: ghEnv,
-      secrets,
-    });
-    const singleCommit = commits.length === 1 ? commits[0] : null;
-    let headVersion = '';
-    if (singleCommit) {
-      try {
-        const pkgRes = runGhJson(
-          ['api', `repos/${repoSlug}/contents/package.json?ref=${headRefOid}`],
-          { env: ghEnv, secrets },
-        );
-        if (pkgRes?.content) {
-          headVersion = JSON.parse(Buffer.from(pkgRes.content, 'base64').toString('utf8')).version || '';
-        }
-      } catch {
-        headVersion = '';
-      }
-    }
-
-    const sourceSha = parseBackportedFromTrailer(singleCommit?.commit?.message);
-    const isSourceAncestorOfMain = sourceSha
-      ? runGit(['merge-base', '--is-ancestor', sourceSha, 'origin/main'], { cwd: repoRoot }).ok
-      : false;
-    const hasChangesRequested = hasChangesRequestedReview(repoSlug, prNumber, ghEnv, secrets);
-
-    const testRunsPayload = runGhJson(
-      ['api', `repos/${repoSlug}/actions/workflows/test.yml/runs?head_sha=${headRefOid}&per_page=20`],
-      { env: ghEnv, secrets },
-    );
-    const latestCiRun = pickLatestRun(
-      (testRunsPayload?.workflow_runs || []).filter((r) => r.head_sha === headRefOid),
-    );
-    let failedJobs = [];
-    if (latestCiRun && FAILED_RUN_CONCLUSIONS.has(String(latestCiRun.conclusion || '').toLowerCase())) {
-      failedJobs = summarizeRunJobs(repoSlug, latestCiRun.id, ghEnv, secrets);
-    }
-    const { failingChecks, pendingChecks } = countChecksOnCommit(repoSlug, headRefOid, ghEnv, secrets);
-
-    const decision = evaluateBackportPrForReconcile(
-      {
-        number: prNumber,
-        baseRefName: detail.base?.ref,
-        headRefName,
-        headRefOid,
-        isDraft: Boolean(detail.draft),
-        isCrossRepository: detail.head?.repo?.full_name?.toLowerCase() !== repoSlug.toLowerCase(),
-        mergeable: detail.mergeable === true ? 'MERGEABLE' : detail.mergeable === false ? 'CONFLICTING' : 'UNKNOWN',
-        mergeStateStatus: String(detail.mergeable_state || '').toUpperCase(),
-        commitCount: commits.length,
-        commit: singleCommit
-          ? {
-              sha: singleCommit.sha || '',
-              parentCount: Array.isArray(singleCommit.parents) ? singleCommit.parents.length : 0,
-              message: singleCommit.commit?.message || '',
-              authorLogin: singleCommit.author?.login || '',
-              authorName: singleCommit.commit?.author?.name || '',
-              authorEmail: singleCommit.commit?.author?.email || '',
-              committerLogin: singleCommit.committer?.login || '',
-              committerName: singleCommit.commit?.committer?.name || '',
-              committerEmail: singleCommit.commit?.committer?.email || '',
-            }
-          : null,
-        changedFiles: files.map((f) => f.filename),
-        headVersion,
-        hasChangesRequested,
-      },
-      {
-        targetBranch,
-        targetMajor,
-        targetVersion,
-        existingTags,
-        skipCommits,
-        protectedPaths: PROTECTED_PATHS,
-        autoMergeCleanPrs,
-        maxRerunAttempts,
-        isSourceAncestorOfMain,
-        latestCiRun,
-        failedJobs,
-        failingChecks,
-        pendingChecks,
-      },
-    );
-
-    if (decision.action === 'merge') {
-      if (merged) {
-        console.log(`Skipping auto-merge of PR #${prNumber} (${headRefName}): already merged PR #${merged} in this run.`);
-        continue;
-      }
-      const liveTargetRes = runGhJson(['api', `repos/${repoSlug}/git/ref/heads/${targetBranch}`], {
+      const commits = runGhPaginatedArray(`repos/${repoSlug}/pulls/${prNumber}/commits?per_page=100`, {
         env: ghEnv,
         secrets,
       });
-      const liveTargetSha = liveTargetRes?.object?.sha || '';
-      if (liveTargetSha !== initialTargetSha) {
-        console.log(
-          `Skipping auto-merge of PR #${prNumber} (${headRefName}): origin/${targetBranch} advanced (${initialTargetSha.slice(0, 8)} -> ${liveTargetSha.slice(0, 8)}).`,
-        );
-        continue;
+      const files = runGhPaginatedArray(`repos/${repoSlug}/pulls/${prNumber}/files?per_page=100`, {
+        env: ghEnv,
+        secrets,
+      });
+      const singleCommit = commits.length === 1 ? commits[0] : null;
+      let headVersion = '';
+      if (singleCommit) {
+        try {
+          const pkgRes = runGhJson(
+            ['api', `repos/${repoSlug}/contents/package.json?ref=${headRefOid}`],
+            { env: ghEnv, secrets },
+          );
+          if (pkgRes?.content) {
+            headVersion = JSON.parse(Buffer.from(pkgRes.content, 'base64').toString('utf8')).version || '';
+          }
+        } catch {
+          headVersion = '';
+        }
       }
-      if (dryRun) {
-        console.log(
-          `[dry-run] Would auto-merge clean backport PR #${prNumber} (${headRefName}, ${headVersion}) at ${headRefOid.slice(0, 8)} onto ${targetBranch}.`,
+
+      const sourceSha = parseBackportedFromTrailer(singleCommit?.commit?.message);
+      const isSourceAncestorOfMain = sourceSha
+        ? runGit(['merge-base', '--is-ancestor', sourceSha, 'origin/main'], { cwd: repoRoot }).ok
+        : false;
+      const hasChangesRequested = hasChangesRequestedReview(repoSlug, prNumber, ghEnv, secrets);
+
+      const testRunPages = runGhPaginatedArray(
+        `repos/${repoSlug}/actions/workflows/test.yml/runs?event=pull_request&head_sha=${headRefOid}&per_page=100`,
+        { env: ghEnv, secrets },
+      );
+      const testRuns = testRunPages.flatMap((page) => (Array.isArray(page?.workflow_runs) ? page.workflow_runs : []));
+      const latestCiRun = selectPrCiRun(testRuns, {
+        prNumber,
+        headSha: headRefOid,
+        headRefName,
+        baseRefName: targetBranch,
+        repoSlug,
+      });
+      let failedJobs = [];
+      if (latestCiRun && FAILED_RUN_CONCLUSIONS.has(String(latestCiRun.conclusion || '').toLowerCase())) {
+        failedJobs = summarizeRunJobs(repoSlug, latestCiRun.id, ghEnv, secrets);
+      }
+      const { failingChecks, pendingChecks } = countChecksOnCommit(repoSlug, headRefOid, ghEnv, secrets);
+
+      const decision = evaluateBackportPrForReconcile(
+        {
+          number: prNumber,
+          authorLogin: detail.user?.login || '',
+          baseRefName: detail.base?.ref,
+          headRefName,
+          headRefOid,
+          isDraft: Boolean(detail.draft),
+          isCrossRepository: detail.head?.repo?.full_name?.toLowerCase() !== repoSlug.toLowerCase(),
+          mergeable: detail.mergeable === true ? 'MERGEABLE' : detail.mergeable === false ? 'CONFLICTING' : 'UNKNOWN',
+          mergeStateStatus: String(detail.mergeable_state || '').toUpperCase(),
+          commitCount: commits.length,
+          commit: singleCommit
+            ? {
+                sha: singleCommit.sha || '',
+                parentCount: Array.isArray(singleCommit.parents) ? singleCommit.parents.length : 0,
+                message: singleCommit.commit?.message || '',
+                authorLogin: singleCommit.author?.login || '',
+                authorName: singleCommit.commit?.author?.name || '',
+                authorEmail: singleCommit.commit?.author?.email || '',
+                committerLogin: singleCommit.committer?.login || '',
+                committerName: singleCommit.commit?.committer?.name || '',
+                committerEmail: singleCommit.commit?.committer?.email || '',
+              }
+            : null,
+          changedFiles: collectTouchedPaths(files),
+          fetchedFilesCount: files.length,
+          changedFilesCount: Number.isInteger(detail.changed_files) ? detail.changed_files : null,
+          headVersion,
+          hasChangesRequested,
+        },
+        {
+          targetBranch,
+          targetMajor,
+          targetVersion,
+          existingTags,
+          skipCommits,
+          protectedPaths: PROTECTED_PATHS,
+          allowedPrAuthors,
+          autoMergeCleanPrs,
+          maxRerunAttempts,
+          isSourceAncestorOfMain,
+          latestCiRun,
+          failedJobs,
+          failingChecks,
+          pendingChecks,
+        },
+      );
+
+      if (decision.action === 'merge') {
+        if (merged) {
+          console.log(`Skipping auto-merge of PR #${prNumber} (${headRefName}): already merged PR #${merged} in this run.`);
+          continue;
+        }
+        const liveTargetRes = runGhJson(['api', `repos/${repoSlug}/git/ref/heads/${targetBranch}`], {
+          env: ghEnv,
+          secrets,
+        });
+        const liveTargetSha = liveTargetRes?.object?.sha || '';
+        if (liveTargetSha !== initialTargetSha) {
+          console.log(
+            `Skipping auto-merge of PR #${prNumber} (${headRefName}): origin/${targetBranch} advanced (${initialTargetSha.slice(0, 8)} -> ${liveTargetSha.slice(0, 8)}).`,
+          );
+          continue;
+        }
+        if (dryRun) {
+          console.log(
+            `[dry-run] Would auto-merge clean backport PR #${prNumber} (${headRefName}, ${headVersion}) at ${headRefOid.slice(0, 8)} onto ${targetBranch}.`,
+          );
+          merged = String(prNumber);
+          continue;
+        }
+        const mergeRes = runCmd(
+          'gh',
+          ['pr', 'merge', String(prNumber), '--repo', repoSlug, '--merge', '--match-head-commit', headRefOid, '--delete-branch'],
+          { env: ghEnv, secrets },
         );
+        if (!mergeRes.ok) {
+          console.warn(
+            `Could not auto-merge PR #${prNumber} (${headRefName}): ${redactSecrets(formatCommandOutput(mergeRes, 400), secrets)}`,
+          );
+          continue;
+        }
+        console.log(`Auto-merged clean backport PR #${prNumber} (${headRefName}, ${headVersion}) onto ${targetBranch}.`);
         merged = String(prNumber);
         continue;
       }
-      const mergeRes = runCmd(
-        'gh',
-        ['pr', 'merge', String(prNumber), '--repo', repoSlug, '--merge', '--match-head-commit', headRefOid, '--delete-branch'],
-        { env: ghEnv, secrets },
-      );
-      if (!mergeRes.ok) {
-        console.warn(
-          `Could not auto-merge PR #${prNumber} (${headRefName}): ${redactSecrets(formatCommandOutput(mergeRes, 400), secrets)}`,
-        );
+
+      if (decision.action === 'rerun-failed') {
+        if (dryRun) {
+          console.log(
+            `[dry-run] Would rerun failed CI jobs for backport PR #${prNumber} (${headRefName}, run ${decision.runId}, attempt ${decision.runAttempt}).`,
+          );
+          rerunIds.push(decision.runId);
+          continue;
+        }
+        const rerunRes = runCmd('gh', ['run', 'rerun', decision.runId, '--repo', repoSlug, '--failed'], {
+          env: ghEnv,
+          secrets,
+        });
+        if (!rerunRes.ok) {
+          console.warn(
+            `Could not rerun failed CI run ${decision.runId} for PR #${prNumber}: ${redactSecrets(formatCommandOutput(rerunRes, 400), secrets)}`,
+          );
+        } else {
+          console.log(`Triggered --failed rerun for backport PR #${prNumber} CI run ${decision.runId}.`);
+          rerunIds.push(decision.runId);
+        }
         continue;
       }
-      console.log(`Auto-merged clean backport PR #${prNumber} (${headRefName}, ${headVersion}) onto ${targetBranch}.`);
-      merged = String(prNumber);
-      continue;
-    }
 
-    if (decision.action === 'rerun-failed') {
-      if (dryRun) {
-        console.log(
-          `[dry-run] Would rerun failed CI jobs for backport PR #${prNumber} (${headRefName}, run ${decision.runId}, attempt ${decision.runAttempt}).`,
-        );
-        rerunIds.push(decision.runId);
-        continue;
-      }
-      const rerunRes = runCmd('gh', ['run', 'rerun', decision.runId, '--repo', repoSlug, '--failed'], {
-        env: ghEnv,
-        secrets,
-      });
-      if (!rerunRes.ok) {
-        console.warn(
-          `Could not rerun failed CI run ${decision.runId} for PR #${prNumber}: ${redactSecrets(formatCommandOutput(rerunRes, 400), secrets)}`,
-        );
-      } else {
-        console.log(`Triggered --failed rerun for backport PR #${prNumber} CI run ${decision.runId}.`);
-        rerunIds.push(decision.runId);
-      }
-      continue;
+      console.log(`Backport PR #${prNumber} (${headRefName}): ${decision.action} (${decision.reason}).`);
+    } catch (err) {
+      const msg = redactSecrets(err?.message || String(err), secrets);
+      console.warn(`Backport PR #${prNumber}: error during reconciliation: ${msg}`);
+      errors.push(`PR #${prNumber}: ${msg}`);
     }
-
-    console.log(`Backport PR #${prNumber} (${headRefName}): ${decision.action} (${decision.reason}).`);
   }
 
-  return { merged, rerunIds };
+  return { merged, rerunIds, errors };
+}
+
+function formatAttentionIssueBody({ repoSlug, branch, version, headSha, npmTag, reason, runId, distTagValue, errorDetail }) {
+  const marker = buildAttentionIssueMarker(branch, version);
+  return [
+    marker,
+    ATTENTION_COMMENT_MARKER,
+    `Automated LTS release reconciliation detected an issue for \`${branch}\` version \`${version}\` (\`${String(headSha || '').slice(0, 10) || 'unknown'}\`, npm dist-tag \`${npmTag}\`).`,
+    '',
+    `- Reason: \`${reason}\``,
+    runId ? `- Related workflow run: https://github.com/${repoSlug}/actions/runs/${runId}` : '',
+    `- Current npm \`${npmTag}\`: \`${distTagValue || 'missing'}\``,
+    errorDetail ? `- Error detail: \`${errorDetail.replace(/`/g, "'")}\`` : '',
+    '',
+    'Reconciliation stopped automatically retrying to avoid masking a non-transient failure.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function reportBranchAttention({ repoSlug, branch, version, headSha, npmTag, reason, runId, distTagValue, errorDetail, ghEnv, secrets, dryRun, errors }) {
+  const titlePrefix = `LTS release ${branch} (${version}) needs attention`;
+  const title = `⚠️ ${titlePrefix}: ${reason}`;
+  const body = formatAttentionIssueBody({
+    repoSlug,
+    branch,
+    version,
+    headSha,
+    npmTag,
+    reason,
+    runId,
+    distTagValue,
+    errorDetail,
+  });
+  const issueRes = createOrUpdateAttentionIssue({
+    repoSlug,
+    title,
+    body,
+    marker: buildAttentionIssueMarker(branch, version),
+    titlePrefix: `⚠️ ${titlePrefix}`,
+    ghEnv,
+    secrets,
+    dryRun,
+  });
+  if (!issueRes.ok && issueRes.error) {
+    errors.push(`${branch}: ${issueRes.error}`);
+  }
 }
 
 export async function reconcileLtsReleases(options = {}) {
@@ -898,11 +1258,11 @@ export async function reconcileLtsReleases(options = {}) {
   if (!SAFE_BRANCH_FILTER_VALUES.has(branchFilter)) {
     throw new Error(`Invalid TARGET_BRANCH_FILTER "${branchFilter}"`);
   }
+  const runV9Backport = parseBooleanFlag(options.runV9Backport ?? env.RUN_V9_BACKPORT, true);
   const ghToken = options.ghToken ?? (env.GH_TOKEN || env.GITHUB_TOKEN || '');
   const secrets = ghToken ? [ghToken] : [];
   const ghEnv = { ...env, ...(ghToken ? { GH_TOKEN: ghToken } : {}) };
-  const configPath = options.configPath || resolveConfigPath(SCRIPT_DIR);
-  const config = loadConfig(configPath);
+  const config = options.config || loadConfig(options.configPath || resolveConfigPath(SCRIPT_DIR));
   const repoSlug = options.repoSlug || resolveRepoSlug(repoRoot, env);
   if (!repoSlug) {
     throw new Error('Could not resolve GitHub repository slug');
@@ -914,27 +1274,39 @@ export async function reconcileLtsReleases(options = {}) {
   const recentCommitGraceMs = Number(reconcileCfg.recentCommitGraceSeconds ?? 120) * 1000;
   const nowMs = options.nowMs ?? Date.now();
 
-  const rootPkg = readJsonFromGitRef(repoRoot, 'origin/main', 'package.json');
+  const rootPkg = options.pkgName ? { name: options.pkgName } : readJsonFromGitRef(repoRoot, 'origin/main', 'package.json');
   const pkgName = rootPkg?.name || '@capgo/capacitor-updater';
-  const existingTags = listExistingTags(repoRoot);
+  const existingTags = options.existingTags || listExistingTags(repoRoot);
+  const errors = [];
 
   // Phase 1: Reconcile open automated v9 -> v8 backport PRs
   let mergedPrOntoV8 = null;
-  if (branchFilter === 'all' || branchFilter === 'v8') {
-    const prOutcome = reconcileOpenBackportPrs({
-      repoRoot,
-      repoSlug,
-      config,
-      existingTags,
-      ghEnv,
-      secrets,
-      dryRun,
-      maxRerunAttempts,
-    });
-    if (prOutcome.merged && !dryRun) {
-      mergedPrOntoV8 = prOutcome.merged;
-      console.log(`Merged PR #${prOutcome.merged} onto v8; continuing to remaining LTS branches.`);
+  if (shouldReconcileV9BackportPrs(branchFilter, runV9Backport)) {
+    try {
+      const prOutcome = await (options.reconcilePrs || reconcileOpenBackportPrs)({
+        repoRoot,
+        repoSlug,
+        config,
+        existingTags,
+        ghEnv,
+        secrets,
+        dryRun,
+        maxRerunAttempts,
+      });
+      if (Array.isArray(prOutcome?.errors) && prOutcome.errors.length > 0) {
+        errors.push(...prOutcome.errors);
+      }
+      if (prOutcome?.merged && !dryRun) {
+        mergedPrOntoV8 = prOutcome.merged;
+        console.log(`Merged PR #${prOutcome.merged} onto v8; continuing to remaining LTS branches.`);
+      }
+    } catch (err) {
+      const msg = redactSecrets(err?.message || String(err), secrets);
+      console.warn(`Phase 1 backport PR reconciliation failed: ${msg}`);
+      errors.push(`phase1: ${msg}`);
     }
+  } else if (branchFilter === 'all' || branchFilter === 'v8') {
+    console.log('Skipping Phase 1 backport PR reconciliation (RUN_V9_BACKPORT=false).');
   }
 
   // Phase 2: Reconcile LTS branch tags and npm dist-tags
@@ -951,131 +1323,224 @@ export async function reconcileLtsReleases(options = {}) {
     }
     const targetCfg = config.targets[branch];
     const npmTag = targetCfg.npmTag;
-    const headShaRes = runGit(['rev-parse', `origin/${branch}`], { cwd: repoRoot });
-    if (!headShaRes.ok) {
-      throw new Error(`Could not resolve origin/${branch} SHA`);
-    }
-    const headSha = headShaRes.stdout.trim();
-    const headCommittedAtMs = getCommitTimestampMs(repoRoot, `origin/${branch}`);
-    const branchPkg = readJsonFromGitRef(repoRoot, `origin/${branch}`, 'package.json');
-    const version = branchPkg?.version || '';
-    const tagExists = Boolean(version && existingTags.has(version));
-    const tagCreatedAtMs = tagExists ? getTagCreatedAtMs(repoRoot, version) : 0;
+    const expectedMajor = targetCfg.major ?? parseMajorFromBranch(branch);
 
-    let bumpRuns = [];
-    let publishRuns = [];
-    if (!tagExists) {
-      const payload = runGhJson(
-        ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
-        { env: ghEnv, secrets },
-      );
-      bumpRuns = (payload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
-      for (const run of bumpRuns) {
-        if (FAILED_RUN_CONCLUSIONS.has(String(run.conclusion || '').toLowerCase())) {
-          run.failedJobs = summarizeRunJobs(repoSlug, run.id, ghEnv, secrets);
+    if (options.reconcileBranch) {
+      try {
+        const customDecision = await options.reconcileBranch({
+          branch,
+          targetCfg,
+          npmTag,
+          expectedMajor,
+          npmMeta,
+          nowMs,
+          maxRerunAttempts,
+          publishGraceMs,
+          recentCommitGraceMs,
+          dryRun,
+        });
+        if (customDecision) {
+          results.push(customDecision);
+        }
+      } catch (err) {
+        const msg = redactSecrets(err?.message || String(err), secrets);
+        console.warn(`${branch}: reconciliation failed: ${msg}`);
+        errors.push(`${branch}: ${msg}`);
+      }
+      continue;
+    }
+
+    let headSha = '';
+    let version = '';
+    try {
+      const headShaRes = runGit(['rev-parse', `origin/${branch}`], { cwd: repoRoot });
+      if (!headShaRes.ok) {
+        throw new Error(`Could not resolve origin/${branch} SHA`);
+      }
+      headSha = headShaRes.stdout.trim();
+      const headCommittedAtMs = getCommitTimestampMs(repoRoot, `origin/${branch}`);
+      const branchPkg = readJsonFromGitRef(repoRoot, `origin/${branch}`, 'package.json');
+      version = branchPkg?.version || '';
+      const validVersion = isVersionMatchingMajor(version, expectedMajor);
+      const tagExists = Boolean(validVersion && existingTags.has(version));
+      const tagCreatedAtMs = tagExists ? getTagCreatedAtMs(repoRoot, version) : 0;
+
+      let bumpRuns = [];
+      let publishRuns = [];
+      if (validVersion) {
+        if (!tagExists) {
+          const payload = runGhJson(
+            ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
+            { env: ghEnv, secrets },
+          );
+          bumpRuns = (payload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
+          for (const run of bumpRuns) {
+            if (FAILED_RUN_CONCLUSIONS.has(String(run.conclusion || '').toLowerCase())) {
+              run.failedJobs = summarizeRunJobs(repoSlug, run.id, ghEnv, secrets);
+            }
+          }
+        } else {
+          const published = Object.prototype.hasOwnProperty.call(npmMeta.versions || {}, version);
+          const distTagVersion = npmMeta.distTags?.[npmTag] || '';
+          const distTagParsed = parseVersionTriple(distTagVersion);
+          const distTagWrongMajor = Boolean(
+            distTagVersion && distTagParsed && expectedMajor != null && distTagParsed[0] !== Number(expectedMajor),
+          );
+          const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor });
+          if ((!published || !distTagCurrent) && !(published && distTagWrongMajor)) {
+            const payload = runGhJson(
+              ['api', `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(version)}&per_page=20`],
+              { env: ghEnv, secrets },
+            );
+            publishRuns = payload?.workflow_runs || [];
+            for (const run of publishRuns) {
+              if (FAILED_RUN_CONCLUSIONS.has(String(run.conclusion || '').toLowerCase())) {
+                run.failedJobs = summarizeRunJobs(repoSlug, run.id, ghEnv, secrets);
+              }
+            }
+            if (publishRuns.length === 0) {
+              const bumpPayload = runGhJson(
+                ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
+                { env: ghEnv, secrets },
+              );
+              bumpRuns = (bumpPayload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
+            }
+          }
         }
       }
-    } else {
-      const published = Object.prototype.hasOwnProperty.call(npmMeta.versions || {}, version);
-      const distTagVersion = npmMeta.distTags?.[npmTag] || '';
-      const distTagCurrent = Boolean(
-        distTagVersion && parseVersionTriple(distTagVersion) && compareSemver(distTagVersion, version) >= 0,
+
+      const decision = evaluateBranchReleaseState(
+        {
+          branch,
+          expectedMajor,
+          npmTag,
+          headSha,
+          headCommittedAtMs,
+          version,
+          tagExists,
+          tagCreatedAtMs,
+          npmVersions: npmMeta.versions,
+          npmDistTags: npmMeta.distTags,
+          bumpRuns,
+          publishRuns,
+        },
+        { nowMs, maxRerunAttempts, publishGraceMs, recentCommitGraceMs },
       );
-      if (!published || !distTagCurrent) {
-        const payload = runGhJson(
-          ['api', `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(version)}&per_page=20`],
+      results.push(decision);
+
+      if (decision.action === 'ok' || decision.action === 'wait') {
+        console.log(`${branch} (${version}, ${npmTag}): ${decision.action} (${decision.reason}).`);
+        continue;
+      }
+
+      if (
+        decision.action === 'rerun-failed-bump' ||
+        decision.action === 'rerun-failed-publish' ||
+        decision.action === 'rerun-publish'
+      ) {
+        const isFullRerun = decision.action === 'rerun-publish';
+        const kind = decision.action === 'rerun-failed-bump' ? 'Bump version' : 'Build and publish';
+        if (dryRun) {
+          console.log(
+            `[dry-run] Would rerun ${isFullRerun ? 'cancelled' : 'failed'} ${kind} run ${decision.runId} (attempt ${decision.runAttempt}) for ${branch} (${version}).`,
+          );
+          continue;
+        }
+        const rerunArgs = isFullRerun
+          ? ['run', 'rerun', decision.runId, '--repo', repoSlug]
+          : ['run', 'rerun', decision.runId, '--repo', repoSlug, '--failed'];
+        const rerunRes = runCmd('gh', rerunArgs, {
+          env: ghEnv,
+          secrets,
+        });
+        if (!rerunRes.ok) {
+          const detail = redactSecrets(formatCommandOutput(rerunRes, 500), secrets);
+          const errorMsg = `${branch}: failed to rerun ${kind} run ${decision.runId}: ${detail}`;
+          console.warn(errorMsg);
+          errors.push(errorMsg);
+          reportBranchAttention({
+            repoSlug,
+            branch,
+            version,
+            headSha,
+            npmTag,
+            reason: 'rerun-rejected',
+            runId: decision.runId,
+            distTagValue: npmMeta.distTags?.[npmTag],
+            errorDetail: detail,
+            ghEnv,
+            secrets,
+            dryRun,
+            errors,
+          });
+          continue;
+        }
+        console.log(
+          `Triggered ${isFullRerun ? 'full' : '--failed'} rerun for ${branch} (${version}) ${kind} run ${decision.runId}.`,
+        );
+        continue;
+      }
+
+      if (decision.action === 'dispatch-bump') {
+        if (dryRun) {
+          console.log(`[dry-run] Would dispatch bump_version.yml on ${branch} (${version}, ${headSha.slice(0, 8)}).`);
+          continue;
+        }
+        const dispatchRes = runCmd(
+          'gh',
+          ['workflow', 'run', 'bump_version.yml', '--repo', repoSlug, '--ref', branch],
           { env: ghEnv, secrets },
         );
-        publishRuns = payload?.workflow_runs || [];
-      }
-    }
-
-    const decision = evaluateBranchReleaseState(
-      {
-        branch,
-        npmTag,
-        headSha,
-        headCommittedAtMs,
-        version,
-        tagExists,
-        tagCreatedAtMs,
-        npmVersions: npmMeta.versions,
-        npmDistTags: npmMeta.distTags,
-        bumpRuns,
-        publishRuns,
-      },
-      { nowMs, maxRerunAttempts, publishGraceMs, recentCommitGraceMs },
-    );
-    results.push(decision);
-
-    if (decision.action === 'ok' || decision.action === 'wait') {
-      console.log(`${branch} (${version}, ${npmTag}): ${decision.action} (${decision.reason}).`);
-      continue;
-    }
-
-    if (decision.action === 'rerun-failed-bump' || decision.action === 'rerun-failed-publish') {
-      const kind = decision.action === 'rerun-failed-bump' ? 'Bump version' : 'Build and publish';
-      if (dryRun) {
-        console.log(
-          `[dry-run] Would rerun failed ${kind} run ${decision.runId} (attempt ${decision.runAttempt}) for ${branch} (${version}).`,
-        );
+        if (!dispatchRes.ok) {
+          const detail = redactSecrets(formatCommandOutput(dispatchRes, 500), secrets);
+          const errorMsg = `${branch}: failed to dispatch bump_version.yml: ${detail}`;
+          console.warn(errorMsg);
+          errors.push(errorMsg);
+          reportBranchAttention({
+            repoSlug,
+            branch,
+            version,
+            headSha,
+            npmTag,
+            reason: 'dispatch-bump-failed',
+            distTagValue: npmMeta.distTags?.[npmTag],
+            errorDetail: detail,
+            ghEnv,
+            secrets,
+            dryRun,
+            errors,
+          });
+          continue;
+        }
+        console.log(`Dispatched bump_version.yml on ${branch} (${version}, ${headSha.slice(0, 8)}).`);
         continue;
       }
-      const rerunRes = runCmd('gh', ['run', 'rerun', decision.runId, '--repo', repoSlug, '--failed'], {
-        env: ghEnv,
-        secrets,
-      });
-      if (!rerunRes.ok) {
-        throw new Error(
-          `Failed to rerun ${kind} run ${decision.runId} for ${branch}: ${redactSecrets(formatCommandOutput(rerunRes, 500), secrets)}`,
-        );
-      }
-      console.log(`Triggered --failed rerun for ${branch} (${version}) ${kind} run ${decision.runId}.`);
-      continue;
-    }
 
-    if (decision.action === 'dispatch-bump') {
-      if (dryRun) {
-        console.log(`[dry-run] Would dispatch bump_version.yml on ${branch} (${version}, ${headSha.slice(0, 8)}).`);
-        continue;
+      if (decision.action === 'open-issue') {
+        reportBranchAttention({
+          repoSlug,
+          branch,
+          version,
+          headSha,
+          npmTag,
+          reason: decision.reason,
+          runId: decision.runId,
+          distTagValue: npmMeta.distTags?.[npmTag],
+          ghEnv,
+          secrets,
+          dryRun,
+          errors,
+        });
       }
-      const dispatchRes = runCmd(
-        'gh',
-        ['workflow', 'run', 'bump_version.yml', '--repo', repoSlug, '--ref', branch],
-        { env: ghEnv, secrets },
-      );
-      if (!dispatchRes.ok) {
-        throw new Error(
-          `Failed to dispatch bump_version.yml on ${branch}: ${redactSecrets(formatCommandOutput(dispatchRes, 500), secrets)}`,
-        );
-      }
-      console.log(`Dispatched bump_version.yml on ${branch} (${version}, ${headSha.slice(0, 8)}).`);
-      continue;
+    } catch (err) {
+      const msg = redactSecrets(err?.message || String(err), secrets);
+      console.warn(`${branch} (${version || 'unknown'}): error during reconciliation: ${msg}`);
+      errors.push(`${branch}: ${msg}`);
     }
+  }
 
-    if (decision.action === 'open-issue') {
-      const title = `⚠️ LTS release ${branch} (${version}) needs attention: ${decision.reason}`;
-      const body = [
-        `Automated LTS release reconciliation detected an issue for \`${branch}\` version \`${version}\` (\`${headSha.slice(0, 10)}\`, npm dist-tag \`${npmTag}\`).`,
-        '',
-        `- Reason: \`${decision.reason}\``,
-        decision.runId ? `- Related workflow run: https://github.com/${repoSlug}/actions/runs/${decision.runId}` : '',
-        `- Current npm \`${npmTag}\`: \`${npmMeta.distTags?.[npmTag] || 'missing'}\``,
-        '',
-        'Reconciliation stopped automatically retrying to avoid masking a non-transient failure.',
-      ]
-        .filter(Boolean)
-        .join('\n');
-      createOrUpdateAttentionIssue({
-        repoSlug,
-        title,
-        body,
-        searchText: `LTS release ${branch} (${version}) needs attention in:title`,
-        ghEnv,
-        secrets,
-        dryRun,
-      });
-    }
+  if (errors.length > 0) {
+    throw new Error(`LTS reconciliation completed with ${errors.length} error(s):\n- ${errors.join('\n- ')}`);
   }
 
   return results;
@@ -1108,11 +1573,79 @@ function parseCliArgs(argv) {
 }
 
 function runSelfTest() {
+  return runSelfTestAsync();
+}
+
+async function runSelfTestAsync() {
   // 1. compareSemver
   assert.equal(compareSemver('8.54.12', '8.54.11'), 1);
   assert.equal(compareSemver('8.54.11', '8.54.11'), 0);
   assert.equal(compareSemver('7.54.14', '7.54.19'), -1);
   assert.throws(() => compareSemver('invalid', '8.0.0'));
+
+  // 1b. parseBooleanFlag / shouldReconcileV9BackportPrs / major helpers
+  assert.equal(parseBooleanFlag(undefined, true), true);
+  assert.equal(parseBooleanFlag('', true), true);
+  assert.equal(parseBooleanFlag('false', true), false);
+  assert.equal(parseBooleanFlag('true', false), true);
+  assert.equal(parseBooleanFlag(false, true), false);
+  assert.throws(() => parseBooleanFlag('maybe', true));
+  assert.equal(shouldReconcileV9BackportPrs('all', false), false);
+  assert.equal(shouldReconcileV9BackportPrs('v8', false), false);
+  assert.equal(shouldReconcileV9BackportPrs('all', true), true);
+  assert.equal(shouldReconcileV9BackportPrs('v8', true), true);
+  assert.equal(shouldReconcileV9BackportPrs('v7', true), false);
+  assert.equal(isVersionMatchingMajor('8.54.12', 8), true);
+  assert.equal(isVersionMatchingMajor('9.1.0', 8), false);
+  assert.equal(isVersionMatchingMajor('invalid', 8), false);
+  assert.equal(isDistTagSatisfyingVersion({ distTagVersion: '9.1.0', version: '8.54.12', expectedMajor: 8 }), false);
+  assert.equal(isDistTagSatisfyingVersion({ distTagVersion: '8.54.12', version: '8.54.12', expectedMajor: 8 }), true);
+  assert.equal(isDistTagSatisfyingVersion({ distTagVersion: '8.54.11', version: '8.54.12', expectedMajor: 8 }), false);
+
+  // 1c. collectTouchedPaths / selectPrCiRun / tallyCommitStatuses
+  assert.deepEqual(
+    collectTouchedPaths([{ filename: 'notes.txt', previous_filename: '.github/workflows/test.yml' }, 'package.json']),
+    ['notes.txt', '.github/workflows/test.yml', 'package.json'],
+  );
+  const matchingRun = {
+    id: 202,
+    event: 'pull_request',
+    head_sha: 'a'.repeat(40),
+    head_branch: 'backport/v9-to-v8-12345678',
+    head_repository: { full_name: 'Cap-go/capacitor-updater' },
+    created_at: '2026-12-30T10:00:00Z',
+    pull_requests: [{ number: 1200, head: { ref: 'backport/v9-to-v8-12345678' }, base: { ref: 'v8' } }],
+  };
+  assert.equal(
+    selectPrCiRun(
+      [
+        { ...matchingRun, id: 200, event: 'workflow_dispatch' },
+        { ...matchingRun, id: 201, pull_requests: [{ number: 1200, head: { ref: 'backport/v9-to-v8-12345678' }, base: { ref: 'main' } }] },
+        { ...matchingRun, id: 203, pull_requests: [{ number: 9999, head: { ref: 'backport/v9-to-v8-12345678' }, base: { ref: 'v8' } }] },
+        { ...matchingRun, id: 204, pull_requests: [] },
+        matchingRun,
+      ],
+      {
+        prNumber: 1200,
+        headSha: 'a'.repeat(40),
+        headRefName: 'backport/v9-to-v8-12345678',
+        baseRefName: 'v8',
+        repoSlug: 'Cap-go/capacitor-updater',
+      },
+    )?.id,
+    202,
+  );
+  assert.deepEqual(tallyCommitStatuses([{ state: 'pending', total_count: 0, statuses: [] }]), {
+    failingChecks: 0,
+    pendingChecks: 0,
+  });
+  assert.deepEqual(
+    tallyCommitStatuses([
+      { statuses: [{ context: 'ci/a', state: 'success', updated_at: '2026-12-30T01:00:00Z' }] },
+      { statuses: [{ context: 'ci/b', state: 'failure', updated_at: '2026-12-30T02:00:00Z' }, { context: 'ci/c', state: 'pending', updated_at: '2026-12-30T02:00:00Z' }] },
+    ]),
+    { failingChecks: 1, pendingChecks: 1 },
+  );
 
   // 2. isTransientFlakeFailure
   assert.equal(isTransientFlakeFailure([]), false);
@@ -1134,6 +1667,12 @@ function runSelfTest() {
       { name: 'test / iOS example app Maestro live update / always', steps: [] },
     ]),
     true,
+  );
+  assert.equal(
+    isTransientFlakeFailure([
+      { name: 'test / iOS example app Maestro live update / always', conclusion: 'cancelled', steps: [] },
+    ]),
+    false,
   );
   assert.equal(
     isTransientFlakeFailure([
@@ -1179,10 +1718,39 @@ function runSelfTest() {
     false,
   );
 
+  // 2b. classifyPublishRunFailure
+  for (const stepName of [
+    'Pick npm dist-tag',
+    'Require release tag to match package version',
+    'Check plugin wiring',
+    'Build',
+  ]) {
+    assert.deepEqual(
+      classifyPublishRunFailure(
+        [{ conclusion: 'failure', steps: [{ name: stepName, conclusion: 'failure' }] }],
+        'failure',
+      ),
+      { retryable: false, mode: null, reason: 'publish-deterministic-failure' },
+    );
+  }
+  assert.deepEqual(
+    classifyPublishRunFailure(
+      [{ conclusion: 'failure', steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }] }],
+      'failure',
+    ),
+    { retryable: true, mode: 'failed', reason: 'transient-publish-failure' },
+  );
+  assert.deepEqual(classifyPublishRunFailure([], 'cancelled'), {
+    retryable: true,
+    mode: 'full',
+    reason: 'publish-cancelled',
+  });
+
   // 3. evaluateBackportPrForReconcile
   const srcSha = '1234567890abcdef1234567890abcdef12345678';
   const basePr = {
     number: 1200,
+    authorLogin: BOT_NAME,
     baseRefName: 'v8',
     headRefName: 'backport/v9-to-v8-12345678',
     headRefOid: 'a'.repeat(40),
@@ -1195,14 +1763,16 @@ function runSelfTest() {
       sha: 'a'.repeat(40),
       parentCount: 1,
       message: `chore(backport): fix(android): test (v8)\n\nBackported-from: ${srcSha}\nBackport-method: cherry-pick`,
-      authorLogin: '',
+      authorLogin: BOT_NAME,
       authorName: BOT_NAME,
       authorEmail: BOT_EMAIL,
-      committerLogin: '',
+      committerLogin: BOT_NAME,
       committerName: BOT_NAME,
       committerEmail: BOT_EMAIL,
     },
     changedFiles: ['android/consumer-rules.pro', 'package.json'],
+    fetchedFilesCount: 2,
+    changedFilesCount: 2,
     headVersion: '8.54.13',
     hasChangesRequested: false,
   };
@@ -1213,6 +1783,7 @@ function runSelfTest() {
     existingTags: new Set(['8.54.11']),
     skipCommits: new Set(),
     protectedPaths: PROTECTED_PATHS,
+    allowedPrAuthors: new Set([BOT_NAME]),
     autoMergeCleanPrs: true,
     maxRerunAttempts: 4,
     isSourceAncestorOfMain: true,
@@ -1223,6 +1794,7 @@ function runSelfTest() {
   };
 
   assert.equal(evaluateBackportPrForReconcile(basePr, baseCtx).action, 'merge');
+  assert.equal(evaluateBackportPrForReconcile({ ...basePr, authorLogin: 'random-writer' }, baseCtx).reason, 'untrusted-pr-author');
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, isDraft: true }, baseCtx).reason, 'draft-pr');
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, commitCount: 2 }, baseCtx).reason, 'not-single-commit');
   assert.equal(
@@ -1241,10 +1813,31 @@ function runSelfTest() {
   );
   assert.equal(
     evaluateBackportPrForReconcile(
-      { ...basePr, commit: { ...basePr.commit, authorName: 'Human', authorEmail: 'human@example.com' } },
+      { ...basePr, commit: { ...basePr.commit, authorLogin: 'spoofed', authorName: BOT_NAME, authorEmail: BOT_EMAIL } },
       baseCtx,
     ).reason,
     'not-bot-authored',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, commit: { ...basePr.commit, authorLogin: '', authorName: BOT_NAME, authorEmail: BOT_EMAIL } },
+      baseCtx,
+    ).reason,
+    'not-bot-authored',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, changedFiles: collectTouchedPaths([{ filename: 'notes.txt', previous_filename: '.github/workflows/test.yml' }]) },
+      baseCtx,
+    ).reason,
+    'protected-path:.github/workflows/test.yml',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, fetchedFilesCount: 1, changedFilesCount: 2 },
+      baseCtx,
+    ).reason,
+    'changed-files-count-mismatch',
   );
   assert.equal(
     evaluateBackportPrForReconcile(
@@ -1321,6 +1914,21 @@ function runSelfTest() {
   const branchCtx = { nowMs: now, maxRerunAttempts: 4, publishGraceMs: 30 * 60_000, recentCommitGraceMs: 120_000 };
   const headSha = 'b'.repeat(40);
 
+  // Wrong major version on branch or dist-tag -> open-issue (never ok or dispatch-bump)
+  assert.equal(
+    evaluateBranchReleaseState(
+      { branch: 'v8', expectedMajor: 8, npmTag: 'lts-v8', headSha, headCommittedAtMs: now - 300_000, version: '9.1.0', tagExists: false, bumpRuns: [] },
+      branchCtx,
+    ).reason,
+    'invalid-package-version',
+  );
+  assert.equal(
+    evaluateBranchReleaseState(
+      { branch: 'v8', expectedMajor: 8, npmTag: 'lts-v8', headSha, version: '8.54.12', tagExists: true, npmVersions: { '8.54.12': {} }, npmDistTags: { 'lts-v8': '9.1.0' } },
+      branchCtx,
+    ).reason,
+    'dist-tag-wrong-major',
+  );
   // Missing tag: in progress -> wait
   assert.equal(
     evaluateBranchReleaseState(
@@ -1353,6 +1961,31 @@ function runSelfTest() {
       branchCtx,
     ).action,
     'rerun-failed-bump',
+  );
+  // Missing tag: queued-cancelled with empty steps -> open-issue
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v8',
+        npmTag: 'lts-v8',
+        headSha,
+        headCommittedAtMs: now - 300_000,
+        version: '8.54.12',
+        tagExists: false,
+        bumpRuns: [
+          {
+            id: 22,
+            headSha,
+            status: 'completed',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            failedJobs: [{ name: 'test / iOS example app Maestro smoke / manual-zip', conclusion: 'cancelled', steps: [] }],
+          },
+        ],
+      },
+      branchCtx,
+    ).action,
+    'open-issue',
   );
   // Missing tag: failed deterministic -> open-issue
   assert.equal(
@@ -1411,6 +2044,44 @@ function runSelfTest() {
     ).action,
     'ok',
   );
+  // Lightweight tag on old commit, recent successful bump -> wait (recent-tag-grace)
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        tagCreatedAtMs: now - 6 * 3600_000,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        bumpRuns: [{ id: 9, headSha, status: 'completed', conclusion: 'success', updated_at: new Date(now - 30_000).toISOString() }],
+        publishRuns: [],
+      },
+      branchCtx,
+    ).reason,
+    'recent-tag-grace',
+  );
+  // Lightweight tag on old commit, stale successful bump -> open-issue (npm-unpublished)
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        tagCreatedAtMs: now - 6 * 3600_000,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        bumpRuns: [{ id: 9, headSha, status: 'completed', conclusion: 'success', updated_at: new Date(now - 5 * 60_000).toISOString() }],
+        publishRuns: [],
+      },
+      branchCtx,
+    ).reason,
+    'npm-unpublished',
+  );
   // Tag exists, unpublished, publish run in progress -> wait
   assert.equal(
     evaluateBranchReleaseState(
@@ -1419,13 +2090,74 @@ function runSelfTest() {
     ).reason,
     'publish-in-progress',
   );
-  // Tag exists, unpublished, publish run failed -> rerun
+  // Tag exists, unpublished, publish run failed transiently -> rerun-failed-publish
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v5', npmTag: 'lts-v5', headSha, version: '5.54.19', tagExists: true, npmVersions: {}, npmDistTags: { 'lts-v5': '5.54.18' }, publishRuns: [{ id: 11, head_branch: '5.54.19', status: 'completed', conclusion: 'failure', run_attempt: 1 }] },
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        publishRuns: [
+          {
+            id: 11,
+            head_branch: '5.54.19',
+            status: 'completed',
+            conclusion: 'failure',
+            run_attempt: 1,
+            failedJobs: [{ conclusion: 'failure', steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }] }],
+          },
+        ],
+      },
       branchCtx,
     ).action,
     'rerun-failed-publish',
+  );
+  // Tag exists, unpublished, publish run failed deterministically -> open-issue immediately
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        publishRuns: [
+          {
+            id: 14,
+            head_branch: '5.54.19',
+            status: 'completed',
+            conclusion: 'failure',
+            run_attempt: 1,
+            failedJobs: [{ conclusion: 'failure', steps: [{ name: 'Check plugin wiring', conclusion: 'failure' }] }],
+          },
+        ],
+      },
+      branchCtx,
+    ).reason,
+    'publish-deterministic-failure',
+  );
+  // Tag exists, unpublished, publish run cancelled before any job failed -> rerun-publish
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        publishRuns: [{ id: 15, head_branch: '5.54.19', status: 'completed', conclusion: 'cancelled', run_attempt: 1, failedJobs: [] }],
+      },
+      branchCtx,
+    ).action,
+    'rerun-publish',
   );
   // Tag exists, unpublished, publish run succeeded inside grace window -> wait
   assert.equal(
@@ -1462,6 +2194,66 @@ function runSelfTest() {
     'npm-unpublished',
   );
 
+  // 5. shouldSkipAttentionComment
+  const bodyA = `${buildAttentionIssueMarker('v8', '8.54.12')}\n${ATTENTION_COMMENT_MARKER}\nstate A`;
+  const bodyB = `${buildAttentionIssueMarker('v8', '8.54.12')}\n${ATTENTION_COMMENT_MARKER}\nstate B`;
+  assert.equal(shouldSkipAttentionComment({ issueBody: bodyA, comments: [], nextBody: bodyA }), true);
+  assert.equal(shouldSkipAttentionComment({ issueBody: bodyA, comments: [], nextBody: bodyB }), false);
+  assert.equal(
+    shouldSkipAttentionComment({
+      issueBody: bodyA,
+      comments: [{ body: bodyB }, { body: 'human reply without marker' }],
+      nextBody: bodyB,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldSkipAttentionComment({
+      issueBody: bodyA,
+      comments: [{ body: bodyB }, { body: 'human reply without marker' }],
+      nextBody: bodyA,
+    }),
+    false,
+  );
+
+  // 6. reconcileLtsReleases: runV9Backport=false skips Phase 1, and v8 error does not block v7/v6/v5
+  let phase1Calls = 0;
+  const visitedBranches = [];
+  const mockConfig = {
+    targets: {
+      v8: { npmTag: 'lts-v8', major: 8 },
+      v7: { npmTag: 'lts-v7', major: 7 },
+      v6: { npmTag: 'lts-v6', major: 6 },
+      v5: { npmTag: 'lts-v5', major: 5 },
+    },
+  };
+  await assert.rejects(
+    reconcileLtsReleases({
+      config: mockConfig,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      existingTags: new Set(),
+      branchFilter: 'all',
+      runV9Backport: false,
+      dryRun: true,
+      fetchNpmMetadata: async () => ({ versions: {}, distTags: {} }),
+      reconcilePrs: async () => {
+        phase1Calls += 1;
+        return { merged: null, rerunIds: [], errors: [] };
+      },
+      reconcileBranch: async ({ branch }) => {
+        visitedBranches.push(branch);
+        if (branch === 'v8') {
+          throw new Error('simulated rerun rejection');
+        }
+        return { action: 'ok', branch };
+      },
+    }),
+    /simulated rerun rejection/,
+  );
+  assert.equal(phase1Calls, 0);
+  assert.deepEqual(visitedBranches, ['v8', 'v7', 'v6', 'v5']);
+
   console.log('reconcile-lts-publish self-test passed');
 }
 
@@ -1471,7 +2263,7 @@ const isDirectRun =
 if (isDirectRun) {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.selfTest) {
-    runSelfTest();
+    await runSelfTest();
     process.exit(0);
   }
   await reconcileLtsReleases({

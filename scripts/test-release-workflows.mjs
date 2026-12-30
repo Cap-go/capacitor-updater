@@ -358,6 +358,11 @@ try {
   assert.equal(reconcileCheckoutStep?.with?.['persist-credentials'], false, 'reconcile checkout must set persist-credentials: false');
   const reconcileStepsText = JSON.stringify(reconcileJob.steps);
   assert.ok(!reconcileStepsText.includes('setup-bun') && !/\bbun\b/.test(reconcileStepsText), 'reconcile job must not run bun');
+  assert.ok(
+    reconcileStepsText.includes('RUN_V9_BACKPORT') &&
+      reconcileStepsText.includes('needs.matrix.outputs.run_v9_backport'),
+    'reconcile job must pass RUN_V9_BACKPORT from needs.matrix.outputs.run_v9_backport',
+  );
 
   for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {
     assert.ok(job['timeout-minutes'] > 0 && job['timeout-minutes'] <= 10, `${jobName} must cap timeout-minutes <= 10`);
