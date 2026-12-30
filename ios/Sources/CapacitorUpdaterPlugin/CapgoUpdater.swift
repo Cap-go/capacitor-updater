@@ -4170,13 +4170,7 @@ import UIKit
                     }
                     totalDecodedBytes = nextTotal
                     hasher.update(UnsafeRawBufferPointer(start: outBase, count: have))
-                    var offset = 0
-                    while offset < have {
-                        let written = Darwin.write(fd, outBase.advanced(by: offset), have - offset)
-                        if written < 0 && errno == EINTR { continue }
-                        guard written > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-                        offset += written
-                    }
+                    try Self.writeBrotliChunk(fd, outBase, count: have)
                 }
                 streamPointer.pointee.dst_ptr = outBase
                 streamPointer.pointee.dst_size = chunkSize
@@ -4317,6 +4311,18 @@ import UIKit
         return hasher.hex()
     }
 
+    private static func writeBrotliChunk(_ fd: Int32, _ bytes: UnsafeRawPointer, count: Int) throws {
+        var offset = 0
+        while offset < count {
+            let written = Darwin.write(fd, bytes.advanced(by: offset), count - offset)
+            if written < 0 && errno == EINTR { continue }
+            guard written > 0 else {
+                throw POSIXError(written == 0 ? .EIO : (POSIXErrorCode(rawValue: errno) ?? .EIO))
+            }
+            offset += written
+        }
+    }
+
     private func streamBrotliDecode(from handle: FileHandle, to dest: URL, fileName: String) throws -> String {
         let fileManager = FileManager.default
         let tempURL = dest.deletingLastPathComponent().appendingPathComponent("capgo-br-\(UUID().uuidString).tmp")
@@ -4356,56 +4362,54 @@ import UIKit
         streamPointer.pointee.dst_ptr = outBase
         streamPointer.pointee.dst_size = chunkSize
 
+        // FileHandle owns the descriptors. Keep the input alive through the last raw read.
+        let inputFD = handle.fileDescriptor
+        defer { withExtendedLifetime(handle) {} }
+        let outputFD = output.fileDescriptor
         var flags: Int32 = 0
         var inputExhausted = false
         while true {
-            let finished: Bool = try autoreleasepool {
-                if streamPointer.pointee.src_size == 0 && !inputExhausted {
-                    let chunk = try handle.read(upToCount: chunkSize) ?? Data()
-                    if chunk.isEmpty {
-                        inputExhausted = true
-                        flags = Int32(bitPattern: COMPRESSION_STREAM_FINALIZE.rawValue)
-                    } else {
-                        chunk.copyBytes(to: inBase, count: chunk.count)
-                        streamPointer.pointee.src_ptr = UnsafePointer(inBase)
-                        streamPointer.pointee.src_size = chunk.count
-                    }
+            if streamPointer.pointee.src_size == 0 && !inputExhausted {
+                let count = Darwin.read(inputFD, inBase, chunkSize)
+                if count < 0 && errno == EINTR { continue }
+                guard count >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                if count == 0 {
+                    inputExhausted = true
+                    flags = Int32(bitPattern: COMPRESSION_STREAM_FINALIZE.rawValue)
+                } else {
+                    streamPointer.pointee.src_ptr = UnsafePointer(inBase)
+                    streamPointer.pointee.src_size = count
                 }
-
-                status = compression_stream_process(streamPointer, flags)
-                let have = chunkSize - streamPointer.pointee.dst_size
-                if have > 0 {
-                    let (nextTotal, overflow) = totalDecodedBytes.addingReportingOverflow(UInt64(have))
-                    guard !overflow, nextTotal <= maxDecodedBytes else {
-                        logger.error("Brotli decompressed output exceeds size limit")
-                        logger.debug("File: \(fileName), Limit: \(maxDecodedBytes)")
-                        throw NSError(domain: "BrotliDecompressionError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Brotli output exceeded maximum allowed size for \(fileName)"])
-                    }
-                    totalDecodedBytes = nextTotal
-                    let decoded = Data(bytes: outBase, count: have)
-                    hasher.update(decoded)
-                    try output.write(contentsOf: decoded)
-                }
-                streamPointer.pointee.dst_ptr = outBase
-                streamPointer.pointee.dst_size = chunkSize
-
-                if status == COMPRESSION_STATUS_END {
-                    return true
-                }
-                if status == COMPRESSION_STATUS_ERROR {
-                    logger.error("Brotli process failed")
-                    logger.debug("File: \(fileName), Status: \(status)")
-                    throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
-                }
-                if inputExhausted && streamPointer.pointee.src_size == 0 && have == 0 {
-                    logger.error("Brotli decompression stalled")
-                    logger.debug("File: \(fileName)")
-                    throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
-                }
-                return false
             }
-            if finished {
+
+            status = compression_stream_process(streamPointer, flags)
+            let have = chunkSize - streamPointer.pointee.dst_size
+            if have > 0 {
+                let (nextTotal, overflow) = totalDecodedBytes.addingReportingOverflow(UInt64(have))
+                guard !overflow, nextTotal <= maxDecodedBytes else {
+                    logger.error("Brotli decompressed output exceeds size limit")
+                    logger.debug("File: \(fileName), Limit: \(maxDecodedBytes)")
+                    throw NSError(domain: "BrotliDecompressionError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Brotli output exceeded maximum allowed size for \(fileName)"])
+                }
+                totalDecodedBytes = nextTotal
+                hasher.update(UnsafeRawBufferPointer(start: outBase, count: have))
+                try Self.writeBrotliChunk(outputFD, outBase, count: have)
+            }
+            streamPointer.pointee.dst_ptr = outBase
+            streamPointer.pointee.dst_size = chunkSize
+
+            if status == COMPRESSION_STATUS_END {
                 break
+            }
+            if status == COMPRESSION_STATUS_ERROR {
+                logger.error("Brotli process failed")
+                logger.debug("File: \(fileName), Status: \(status)")
+                throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
+            }
+            if inputExhausted && streamPointer.pointee.src_size == 0 && have == 0 {
+                logger.error("Brotli decompression stalled")
+                logger.debug("File: \(fileName)")
+                throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
             }
         }
 

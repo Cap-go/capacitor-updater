@@ -520,6 +520,35 @@ final class StreamDecodeTests: XCTestCase {
         XCTAssertEqual(hashed, CryptoCipher.calcChecksum(filePath: realOut))
     }
 
+    func testDiskBrotliReusesOutputBufferAndPreservesDestinationOnFailure() throws {
+        let source = tempDir.appendingPathComponent("multi.br")
+        let dest = tempDir.appendingPathComponent("multi")
+        // Brotli quality 4, window 22. Two full 256 KiB chunks and a short tail.
+        let compressed = dataFromHex("5b24000840324868a89a78ac0064eefd8073ef07c203")
+        let expected = Data(repeating: 0x41, count: 262_144)
+            + Data(repeating: 0x42, count: 262_144)
+            + Data(repeating: 0x43, count: 37)
+        try compressed.write(to: source)
+        try Data("old".utf8).write(to: dest)
+        updater.maxBrotliDecompressedBytesOverride = UInt64(expected.count)
+        let hash = try updater.decompressBrotli(from: source, to: dest, fileName: "multi.br")
+        XCTAssertEqual(try Data(contentsOf: dest), expected)
+        XCTAssertEqual(hash, CryptoCipher.calcChecksum(filePath: dest))
+
+        updater.maxBrotliDecompressedBytesOverride = UInt64(expected.count - 1)
+        XCTAssertThrowsError(try updater.decompressBrotli(from: source, to: dest, fileName: "multi.br")) { error in
+            XCTAssertEqual((error as NSError).code, 2)
+        }
+        XCTAssertEqual(try Data(contentsOf: dest), expected)
+        updater.maxBrotliDecompressedBytesOverride = nil
+        try compressed.dropLast().write(to: source)
+        XCTAssertThrowsError(try updater.decompressBrotli(from: source, to: dest, fileName: "multi.br")) { error in
+            XCTAssertEqual((error as NSError).code, 1)
+        }
+        XCTAssertEqual(try Data(contentsOf: dest), expected)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path).sorted(), ["multi", "multi.br"])
+    }
+
     func testShouldAppendHttpBodyOnlyForPartialContent() {
         XCTAssertFalse(CapgoUpdater.shouldAppendHttpBody(statusCode: 200, existingBytes: 100))
         XCTAssertTrue(CapgoUpdater.shouldAppendHttpBody(statusCode: 206, existingBytes: 100))
