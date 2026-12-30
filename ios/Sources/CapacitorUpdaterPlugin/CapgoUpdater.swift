@@ -331,12 +331,12 @@ import UIKit
     }
 
     /// Content-addressed singleflight key for coalescing duplicate manifest entries within a run.
-    /// Coalescing requires an exact 64-hex SHA-256 hash, identical download URL, session key,
+    /// Coalescing requires an exact 64-hex SHA-256 hash, byte-exact UTF-8 download URL and session key,
     /// signed ciphertext hash (when encrypted), and Brotli mode.
     struct ManifestSingleflightKey: Hashable {
         let normalizedHash: String
-        let downloadUrl: String
-        let sessionKey: String
+        let downloadUrlUTF8: Data
+        let sessionKeyUTF8: Data
         let ciphertextHash: String
         let isBrotli: Bool
 
@@ -372,8 +372,8 @@ import UIKit
             }
             return ManifestSingleflightKey(
                 normalizedHash: expectedHash.lowercased(),
-                downloadUrl: downloadUrl,
-                sessionKey: sessionKey,
+                downloadUrlUTF8: Data(downloadUrl.utf8),
+                sessionKeyUTF8: Data(sessionKey.utf8),
                 ciphertextHash: ciphertextHash?.lowercased() ?? "",
                 isBrotli: isBrotli
             )

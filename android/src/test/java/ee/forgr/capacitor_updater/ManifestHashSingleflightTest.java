@@ -282,16 +282,17 @@ public class ManifestHashSingleflightTest {
         remote.put("origin-a/asset.js", sharedBytes);
         remote.put("origin-b/asset.js", sharedBytes);
 
+        // Use distinct basenames so delta-cache reuse cannot mask group separation.
         JSONArray manifest = new JSONArray()
             .put(
                 new JSONObject()
-                    .put("file_name", "a/asset.js")
+                    .put("file_name", "a/asset-a.js")
                     .put("file_hash", sharedHash)
                     .put("download_url", server.url("/origin-a/asset.js").toString())
             )
             .put(
                 new JSONObject()
-                    .put("file_name", "b/asset.js")
+                    .put("file_name", "b/asset-b.js")
                     .put("file_hash", sharedHash)
                     .put("download_url", server.url("/origin-b/asset.js").toString())
             );
@@ -299,8 +300,8 @@ public class ManifestHashSingleflightTest {
         File installed = install(manifest, "", "", new CopyOnWriteArrayList<>());
 
         assertEquals("Distinct downloadUrl must not coalesce", 2, requests.size());
-        assertArrayEquals(sharedBytes, Files.readAllBytes(new File(installed, "a/asset.js").toPath()));
-        assertArrayEquals(sharedBytes, Files.readAllBytes(new File(installed, "b/asset.js").toPath()));
+        assertArrayEquals(sharedBytes, Files.readAllBytes(new File(installed, "a/asset-a.js").toPath()));
+        assertArrayEquals(sharedBytes, Files.readAllBytes(new File(installed, "b/asset-b.js").toPath()));
 
         String urlA = "https://cdn.example.com/a";
         String urlB = "https://cdn.example.com/b";

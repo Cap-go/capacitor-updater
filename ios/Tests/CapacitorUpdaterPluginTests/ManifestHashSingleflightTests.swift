@@ -67,6 +67,22 @@ private enum SingleflightCryptoFixture {
     }()
 }
 
+private func makeSingleflightTask(fileName: String, hash: String, url: String) -> CapgoUpdater.ManifestDownloadTask {
+    let dummy = URL(fileURLWithPath: "/tmp/\(fileName)")
+    return CapgoUpdater.ManifestDownloadTask(
+        fileName: fileName,
+        downloadUrl: url,
+        finalFileHash: hash,
+        ciphertextHash: nil,
+        isBrotli: false,
+        destFileName: fileName,
+        destFilePath: dummy,
+        builtinFilePath: dummy,
+        cacheFilePath: nil,
+        legacyCacheFilePath: nil
+    )
+}
+
 /// Unit tests for content-addressed manifest hash deduplication / singleflight coalescing.
 final class ManifestHashSingleflightTests: XCTestCase {
     private let manager = FileManager.default
@@ -236,7 +252,7 @@ final class ManifestHashSingleflightTests: XCTestCase {
         }
         XCTAssertEqual(recorder.recordedPaths.count, 0)
 
-        let dummyTask = makeTask(fileName: "enc/f0.bin", hash: hash, url: url)
+        let dummyTask = makeSingleflightTask(fileName: "enc/f0.bin", hash: hash, url: url)
         XCTAssertNil(CapgoUpdater.ManifestSingleflightKey.make(task: dummyTask, sessionKey: "", isEncrypted: true))
         XCTAssertNil(CapgoUpdater.ManifestSingleflightKey.make(task: dummyTask, sessionKey: "invalid-key", isEncrypted: true))
     }
@@ -252,31 +268,18 @@ final class ManifestHashSingleflightTests: XCTestCase {
         }
         let urlA = server.baseURL.appendingPathComponent("origin-a/asset.js").absoluteString
         let urlB = server.baseURL.appendingPathComponent("origin-b/asset.js").absoluteString
+        // Use distinct basenames so delta-cache reuse cannot mask group separation.
         let manifest = [
-            ManifestEntry(file_name: "a/asset.js", file_hash: hash, download_url: urlA),
-            ManifestEntry(file_name: "b/asset.js", file_hash: hash, download_url: urlB)
+            ManifestEntry(file_name: "a/asset-a.js", file_hash: hash, download_url: urlA),
+            ManifestEntry(file_name: "b/asset-b.js", file_hash: hash, download_url: urlB)
         ]
 
         let bundle = try updater.downloadManifest(manifest: manifest, version: "2.0.0", sessionKey: "")
         installedBundleIds.append(bundle.getId())
         XCTAssertEqual(recorder.recordedPaths.count, 2)
-    }
-
-    func testSingleflightKeyDistinguishesSessionKeyURLCiphertextAndBrotli() {
-        let hash = CryptoCipher.sha256Hex(Data("key-check-\(salt)".utf8))
-        let otherCipher = CryptoCipher.sha256Hex(Data("other-cipher".utf8))
-        let urlA = "https://cdn.example.com/a"
-        let urlB = "https://cdn.example.com/b"
-        let makeKey = CapgoUpdater.ManifestSingleflightKey.make(
-            expectedHash:downloadUrl:sessionKey:ciphertextHash:isBrotli:
-        )
-        let baseKey = makeKey(hash, urlA, "ivA:keyA", hash, false)
-        XCTAssertNotNil(baseKey)
-        XCTAssertNotEqual(baseKey, makeKey(hash, urlA, "ivB:keyB", hash, false))
-        XCTAssertNotEqual(baseKey, makeKey(hash, urlB, "ivA:keyA", hash, false))
-        XCTAssertNotEqual(baseKey, makeKey(hash, urlA, "ivA:keyA", hash, true))
-        XCTAssertNotEqual(baseKey, makeKey(hash, urlA, "ivA:keyA", otherCipher, false))
-        XCTAssertNil(makeKey("deadbeef", urlA, "", nil, false))
+        let targetRoot = try updater.getBundleDirectory(id: bundle.getId())
+        XCTAssertEqual(try Data(contentsOf: targetRoot.appendingPathComponent("a/asset-a.js")), payload)
+        XCTAssertEqual(try Data(contentsOf: targetRoot.appendingPathComponent("b/asset-b.js")), payload)
     }
 
     func testPathTraversalInFollowerIsRejectedEvenWhenLeaderIsValid() throws {
@@ -298,13 +301,59 @@ final class ManifestHashSingleflightTests: XCTestCase {
         XCTAssertEqual(recorder.recordedPaths.count, 0)
     }
 
+    private func registerHash(_ hash: String) -> String {
+        hashes.insert(hash)
+        return hash
+    }
+}
+
+extension ManifestHashSingleflightTests {
+    func testCanonicallyEquivalentUnicodeURLsAreNotCoalesced() {
+        let hash = String(repeating: "b", count: 64)
+        let nfcURL = "https://cdn.example.com/caf\u{e9}"
+        let nfdURL = "https://cdn.example.com/cafe\u{301}"
+        XCTAssertEqual(nfcURL, nfdURL, "Precondition: Swift String treats NFC and NFD as equal")
+        XCTAssertNotEqual(Data(nfcURL.utf8), Data(nfdURL.utf8))
+
+        let nfcTask = makeSingleflightTask(fileName: "a/nfc.txt", hash: hash, url: nfcURL)
+        let nfdTask = makeSingleflightTask(fileName: "b/nfd.txt", hash: hash, url: nfdURL)
+        let nfcKey = CapgoUpdater.ManifestSingleflightKey.make(task: nfcTask, sessionKey: "", isEncrypted: false)
+        let nfdKey = CapgoUpdater.ManifestSingleflightKey.make(task: nfdTask, sessionKey: "", isEncrypted: false)
+
+        XCTAssertNotNil(nfcKey)
+        XCTAssertNotNil(nfdKey)
+        XCTAssertNotEqual(nfcKey, nfdKey)
+
+        let groups = CapgoUpdater.groupManifestTasks([nfcTask, nfdTask], sessionKey: "", isEncrypted: false)
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertEqual(groups[0].map(\.fileName), ["a/nfc.txt"])
+        XCTAssertEqual(groups[1].map(\.fileName), ["b/nfd.txt"])
+    }
+
+    func testSingleflightKeyDistinguishesSessionKeyURLCiphertextAndBrotli() {
+        let hash = CryptoCipher.sha256Hex(Data("key-check-\(salt)".utf8))
+        let otherCipher = CryptoCipher.sha256Hex(Data("other-cipher".utf8))
+        let urlA = "https://cdn.example.com/a"
+        let urlB = "https://cdn.example.com/b"
+        let makeKey = CapgoUpdater.ManifestSingleflightKey.make(
+            expectedHash:downloadUrl:sessionKey:ciphertextHash:isBrotli:
+        )
+        let baseKey = makeKey(hash, urlA, "ivA:keyA", hash, false)
+        XCTAssertNotNil(baseKey)
+        XCTAssertNotEqual(baseKey, makeKey(hash, urlA, "ivB:keyB", hash, false))
+        XCTAssertNotEqual(baseKey, makeKey(hash, urlB, "ivA:keyA", hash, false))
+        XCTAssertNotEqual(baseKey, makeKey(hash, urlA, "ivA:keyA", hash, true))
+        XCTAssertNotEqual(baseKey, makeKey(hash, urlA, "ivA:keyA", otherCipher, false))
+        XCTAssertNil(makeKey("deadbeef", urlA, "", nil, false))
+    }
+
     func testGroupManifestTasksPreservesOrderAndNeverCoalescesNonSha256() {
         let hash = String(repeating: "a", count: 64)
         let url = "https://cdn.example.com/blob"
-        let first = makeTask(fileName: "a.js", hash: hash, url: url)
-        let second = makeTask(fileName: "b.js", hash: hash.uppercased(), url: url)
-        let crcFirst = makeTask(fileName: "c.js", hash: "1234abcd", url: url)
-        let crcSecond = makeTask(fileName: "d.js", hash: "1234abcd", url: url)
+        let first = makeSingleflightTask(fileName: "a.js", hash: hash, url: url)
+        let second = makeSingleflightTask(fileName: "b.js", hash: hash.uppercased(), url: url)
+        let crcFirst = makeSingleflightTask(fileName: "c.js", hash: "1234abcd", url: url)
+        let crcSecond = makeSingleflightTask(fileName: "d.js", hash: "1234abcd", url: url)
 
         let groups = CapgoUpdater.groupManifestTasks([first, crcFirst, second, crcSecond], sessionKey: "", isEncrypted: false)
 
@@ -312,26 +361,5 @@ final class ManifestHashSingleflightTests: XCTestCase {
         XCTAssertEqual(groups[0].map(\.fileName), ["a.js", "b.js"])
         XCTAssertEqual(groups[1].map(\.fileName), ["c.js"])
         XCTAssertEqual(groups[2].map(\.fileName), ["d.js"])
-    }
-
-    private func registerHash(_ hash: String) -> String {
-        hashes.insert(hash)
-        return hash
-    }
-
-    private func makeTask(fileName: String, hash: String, url: String) -> CapgoUpdater.ManifestDownloadTask {
-        let dummy = URL(fileURLWithPath: "/tmp/\(fileName)")
-        return CapgoUpdater.ManifestDownloadTask(
-            fileName: fileName,
-            downloadUrl: url,
-            finalFileHash: hash,
-            ciphertextHash: nil,
-            isBrotli: false,
-            destFileName: fileName,
-            destFilePath: dummy,
-            builtinFilePath: dummy,
-            cacheFilePath: nil,
-            legacyCacheFilePath: nil
-        )
     }
 }
