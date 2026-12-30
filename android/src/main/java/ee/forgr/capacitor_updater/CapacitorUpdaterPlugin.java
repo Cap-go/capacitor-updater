@@ -4037,24 +4037,27 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             this.implementation.reset(true);
                             final List<BundleInfo> installed = this.implementation.list(false);
                             for (final BundleInfo bundle : installed) {
+                                if (Thread.currentThread().isInterrupted()) {
+                                    return;
+                                }
                                 try {
                                     logger.info("Deleting obsolete bundle: " + bundle.getId());
                                     this.implementation.delete(bundle.getId());
                                 } catch (final Exception e) {
                                     logger.error("Failed to delete: " + bundle.getId() + " " + e.getMessage());
                                 }
-                                try {
-                                    Thread.sleep(75L);
-                                } catch (final InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
-                                    return;
-                                }
+                            }
+                            if (Thread.currentThread().isInterrupted()) {
+                                return;
                             }
                             this.implementation.cleanupDeltaCache();
                         }
 
                         // Resume any DELETING leftovers from prior kills, one-by-one.
                         this.implementation.drainPendingDeletes();
+                        if (Thread.currentThread().isInterrupted()) {
+                            return;
+                        }
 
                         // Always sweep orphan folders so incomplete prior cleanups (or failed deletes)
                         // cannot leave hundreds of MB behind across launches.

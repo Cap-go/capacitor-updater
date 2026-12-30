@@ -15457,6 +15457,16 @@ public class CapacitorUpdaterUnitTest {
         });
         when(editor.commit()).thenReturn(true);
 
+        Thread.currentThread().interrupt();
+        try {
+            updater.drainPendingDeletes();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue("Interrupted cleanup must leave the folder for retry", Files.exists(tempDir.resolve("versions").resolve(id)));
+        assertTrue("Interrupted cleanup must preserve the delete marker", store.containsKey(id + "_info"));
+
         updater.drainPendingDeletes();
 
         assertFalse("Folder must be gone after drain", Files.exists(tempDir.resolve("versions").resolve(id)));
