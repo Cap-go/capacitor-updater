@@ -280,6 +280,27 @@ public class ManifestStagingCleanupTest {
     }
 
     @Test
+    public void cancellationWaitsForLastRunButPreemptionRetainsStaging() throws Exception {
+        Path root = Files.createTempDirectory("capgo-cancel-drain");
+        root.toFile().deleteOnExit();
+        String dest = stagingDest("cancel0002");
+        Path staging = Files.createDirectories(root.resolve(dest));
+        PrefsHarness harness = updaterWithPrefs(root);
+        harness.store.put("bundleCan2" + CapgoUpdater.MANIFEST_DEST_SUFFIX, dest);
+        DownloadService.registerManifestStagingRun(dest);
+        DownloadService.unregisterManifestStagingRun(dest);
+        assertTrue(Files.exists(staging));
+        DownloadService.registerManifestStagingRun(dest);
+        try {
+            harness.updater.cleanupManifestStagingAfterDownloadCancelled("bundleCan2");
+            assertTrue(Files.exists(staging));
+        } finally {
+            DownloadService.unregisterManifestStagingRun(dest);
+        }
+        assertFalse(Files.exists(staging));
+    }
+
+    @Test
     public void downloadBackgroundOrphanRestartClearsStaleManifestStaging() throws Exception {
         final Path tempDir = Files.createTempDirectory("capgo-orphan-bg");
         tempDir.toFile().deleteOnExit();

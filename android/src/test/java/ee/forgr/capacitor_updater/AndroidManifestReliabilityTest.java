@@ -635,7 +635,8 @@ public class AndroidManifestReliabilityTest {
             eq("2.0.0"),
             eq(""),
             eq(Collections.singletonMap("attempt_id", "mstat1")),
-            eq(null)
+            eq(null),
+            eq("app.queued")
         );
         verify(mockClient, never()).newCall(any());
 
@@ -643,7 +644,7 @@ public class AndroidManifestReliabilityTest {
         impl.previewSession = true;
         Mockito.clearInvocations(impl, mockClient);
         send.invoke(worker, "download_manifest_complete", "2.0.0", Collections.singletonMap("attempt_id", "mstat1"));
-        verify(impl, never()).enqueueStats(anyString(), anyString(), anyString(), any(), any());
+        verify(impl, never()).enqueueStats(anyString(), anyString(), anyString(), any(), any(), any());
         verify(mockClient, never()).newCall(any());
     }
 
@@ -653,9 +654,10 @@ public class AndroidManifestReliabilityTest {
         when(pluginConfig.getBoolean("httpsOnly", true)).thenReturn(false);
         when(plugin.getConfig()).thenReturn(pluginConfig);
         CapgoUpdater impl = mock(CapgoUpdater.class);
+        impl.appId = "app.changed";
         impl.statsUrl = statsUrl;
         impl.previewSession = previewSession;
-        when(impl.enqueueStats(anyString(), anyString(), anyString(), any(), any())).thenAnswer((inv) -> {
+        when(impl.enqueueStats(anyString(), anyString(), anyString(), any(), any(), any())).thenAnswer((inv) -> {
             String action = inv.getArgument(0);
             recordedStatsActions.add(action);
             JSONObject payload = new JSONObject();
@@ -686,6 +688,7 @@ public class AndroidManifestReliabilityTest {
                 .putString(DownloadService.SESSIONKEY, "")
                 .putString(DownloadService.CHECKSUM, "")
                 .putString(DownloadService.PUBLIC_KEY, "")
+                .putString(DownloadService.APP_ID, "app.queued")
                 .putString(DownloadService.STATS_URL, STATS_URL)
                 .putBoolean(DownloadService.IS_MANIFEST, true)
                 .putBoolean(DownloadService.HTTP3, false)

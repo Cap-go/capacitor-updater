@@ -114,6 +114,8 @@ public class CapgoUpdater {
     static final int MAX_UNZIP_ENTRIES = 50_000;
     static final long DOWNLOAD_FUTURE_TIMEOUT_MINUTES = 10;
     static final String MANIFEST_STAGING_PREFIX = "capgo_manifest_";
+    private static final String FAILURE_DETAIL_SUFFIX = "_failure_settlement_detail";
+    private static final String RECOVERED_DISK_PREFIX = "capgo_recovered_disk_";
     private static final String FAILURE_COUNT_SUFFIX = "_failure_settlement_count";
     private static final String FAILURE_SETTLEMENT_SUFFIX = "_failure_settlement";
     private static final String RECOVERY_RECEIPT_SUFFIX = "_manifest_publication";
@@ -1043,6 +1045,7 @@ public class CapgoUpdater {
             }
             cleanup.remove(id + FAILURE_SETTLEMENT_SUFFIX);
             cleanup.remove(id + FAILURE_COUNT_SUFFIX);
+            cleanup.remove(id + FAILURE_DETAIL_SUFFIX);
             cleanup.commit();
         } finally {
             deleteLock.unlock();
@@ -1128,7 +1131,9 @@ public class CapgoUpdater {
     }
 
     private static String recoveredFailureId(JSONObject event) {
-        if (event == null || !"download_fail".equals(event.optString("action"))) return null;
+        if (event == null) return null;
+        String action = event.optString("action");
+        if (!"download_fail".equals(action) && !"insufficient_disk_space".equals(action)) return null;
         JSONObject metadata = event.optJSONObject("metadata");
         return metadata == null ? null : metadata.optString("attempt_id", null);
     }
@@ -1147,15 +1152,23 @@ public class CapgoUpdater {
                 for (QueuedStatsEvent item : statsInFlight) queued.add(recoveredFailureId(item.event));
             }
             Map<String, String> reports = new HashMap<>();
+            Set<String> diskFailures = new HashSet<>();
             for (String key : prefs.getAll().keySet()) {
                 if (!key.startsWith(RECOVERED_FAILURE_PREFIX)) continue;
                 String id = key.substring(RECOVERED_FAILURE_PREFIX.length());
                 String version = prefs.getString(key, null);
                 if (version == null) continue;
+                if (prefs.getBoolean(RECOVERED_DISK_PREFIX + id, false)) diskFailures.add(id);
                 if (!queued.contains(id)) {
                     if (
                         statsQueue.size() >= MAX_PENDING_STATS ||
-                        !enqueueStats("download_fail", version, "", java.util.Collections.singletonMap("attempt_id", id), null)
+                        !enqueueStats(
+                            diskFailures.contains(id) ? "insufficient_disk_space" : "download_fail",
+                            version,
+                            "",
+                            java.util.Collections.singletonMap("attempt_id", id),
+                            null
+                        )
                     ) {
                         recoveredReportsWaiting = true;
                         continue;
@@ -1173,7 +1186,7 @@ public class CapgoUpdater {
                 String version = reports.get(id);
                 if (version != null && version.equals(event.optString("version_name"))) {
                     String key = RECOVERED_FAILURE_PREFIX + id;
-                    if (version.equals(prefs.getString(key, null))) acknowledged.remove(key);
+                    if (version.equals(prefs.getString(key, null))) acknowledged.remove(key).remove(RECOVERED_DISK_PREFIX + id);
                 }
             }
             // SharedPreferences can update memory before commit reports a disk
@@ -1183,7 +1196,10 @@ public class CapgoUpdater {
                     SharedPreferences.Editor restore = prefs.edit();
                     reports.forEach((id, version) -> {
                         String key = RECOVERED_FAILURE_PREFIX + id;
-                        if (!prefs.contains(key)) restore.putString(key, version);
+                        if (!prefs.contains(key)) {
+                            restore.putString(key, version);
+                            if (diskFailures.contains(id)) restore.putBoolean(RECOVERED_DISK_PREFIX + id, true);
+                        }
                     });
                     restore.apply();
                 }
@@ -1309,6 +1325,7 @@ public class CapgoUpdater {
         prefsEditor.remove(bundleId + MANIFEST_DEST_SUFFIX);
         prefsEditor.remove(bundleId + FAILURE_SETTLEMENT_SUFFIX);
         prefsEditor.remove(bundleId + FAILURE_COUNT_SUFFIX);
+        prefsEditor.remove(bundleId + FAILURE_DETAIL_SUFFIX);
         // The renamed ZIP is only temporary: retire its record once the archive is confirmed gone and the attempt's
         // worker has finished (a cancelled worker may still rename it), otherwise keep it for the launch sweep.
         if (this.removeAbandonedZip(bundleId) && !this.isBundleWorkUnfinished(bundleId)) {
@@ -1393,12 +1410,12 @@ public class CapgoUpdater {
         } finally {
             deleteLock.unlock();
         }
-        deleteManifestStagingFolder(dest);
+        DownloadService.deleteCancelledStaging(documentsDir, dest);
     }
 
     void cleanupManifestStagingAfterDownloadCancelled(final String bundleId) {
         final String cancelledDest = this.prefs != null ? this.prefs.getString(bundleId + MANIFEST_DEST_SUFFIX, null) : null;
-        this.deleteManifestStagingFolder(cancelledDest);
+        DownloadService.deleteCancelledStaging(documentsDir, cancelledDest);
         this.clearManifestStagingDest(bundleId);
     }
 
@@ -3606,6 +3623,8 @@ public class CapgoUpdater {
     // WorkManager also counts waits for an old executor and transfer retries.
     // Charge only exhausted ERROR transactions against the settlement budget.
     int failedSettlements;
+    // Scoped to the cold worker's recoveryRequestId. Either a file summary JSON or a disk refusal.
+    String recoveryFailureDetail;
 
     boolean failRecoveredManifest(String id, String dest, String version, boolean refund, boolean incompleteDrain) {
         retireChargedRetryAttempt(version, id, refund);
@@ -3618,6 +3637,7 @@ public class CapgoUpdater {
             ) return true;
             if (hasPendingDownloadFinalizationForBundleId(id)) return true;
             if (isBundleBeingDeleted(id)) return true;
+            if (retry) recoveryFailureDetail = prefs.getString(id + FAILURE_DETAIL_SUFFIX, null);
             failedSettlements = retry ? prefs.getInt(id + FAILURE_COUNT_SUFFIX, 0) : 0;
             BundleInfo failed = new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "");
             // Retry only the terminal transaction. A failed commit can already have
@@ -3632,6 +3652,7 @@ public class CapgoUpdater {
                     .edit()
                     .putString(id + FAILURE_SETTLEMENT_SUFFIX, recoveryRequestId + ":" + dest)
                     .putInt(id + FAILURE_COUNT_SUFFIX, failedSettlements)
+                    .putString(id + FAILURE_DETAIL_SUFFIX, recoveryFailureDetail)
                     .commit();
                 logger.error("Could not persist recovered manifest failure; retaining recovery inputs");
                 return false;
@@ -7031,6 +7052,17 @@ public class CapgoUpdater {
         final Map<String, String> metadata,
         final Runnable onSent
     ) {
+        return enqueueStats(action, versionName, oldVersionName, metadata, onSent, null);
+    }
+
+    boolean enqueueStats(
+        final String action,
+        final String versionName,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final Runnable onSent,
+        final String appIdOverride
+    ) {
         if (statsStopped.get()) {
             return false;
         }
@@ -7049,7 +7081,7 @@ public class CapgoUpdater {
 
         JSONObject json;
         try {
-            json = this.createInfoObject();
+            json = this.createInfoObject(appIdOverride);
             json.put("version_name", versionName);
             json.put("old_version_name", oldVersionName);
             json.put("action", action);
@@ -7972,6 +8004,7 @@ public class CapgoUpdater {
             if (recoveredFailure || info == null || info.isDeleted() || info.getStatus() == BundleStatus.DOWNLOADING) {
                 prefsEditor.remove(id + FAILURE_SETTLEMENT_SUFFIX);
                 prefsEditor.remove(id + FAILURE_COUNT_SUFFIX);
+                prefsEditor.remove(id + FAILURE_DETAIL_SUFFIX);
             }
             if (recoveredFailure) {
                 prefsEditor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + id, true);
@@ -7984,6 +8017,7 @@ public class CapgoUpdater {
                     // but a delayed waiter must still see that recovery owns the failure.
                     prefsEditor.putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
                     prefsEditor.putString(RECOVERED_FAILURE_PREFIX + id, info.getVersionName());
+                    if ("insufficient_disk_space".equals(recoveryFailureDetail)) prefsEditor.putBoolean(RECOVERED_DISK_PREFIX + id, true);
                 }
             }
             // The receipt and PENDING row must survive the same crash boundary.

@@ -34,9 +34,10 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -238,6 +239,22 @@ public class DownloadService extends Worker {
     // A replacement run of the same UUID may start while stopped tasks are still draining.
     private static final Set<File> ACTIVE_MANIFEST_PARTIALS = ConcurrentHashMap.newKeySet();
 
+    // Only the terminal cancellation observer requests deletion. WorkManager also
+    // stops workers for rescheduling, in which case the partials must survive.
+    private static final ConcurrentHashMap<String, File> CANCELLED_STAGING = new ConcurrentHashMap<>();
+
+    static void deleteCancelledStaging(File root, String dest) {
+        if (root == null || !CapgoUpdater.isManifestStagingFolderName(dest)) return;
+        CANCELLED_STAGING.put(dest, root);
+        drainCancelledStaging(dest);
+    }
+
+    private static void drainCancelledStaging(String dest) {
+        if (!CANCELLED_STAGING.containsKey(dest) || hasActiveManifestStagingDest(dest)) return;
+        File root = CANCELLED_STAGING.remove(dest);
+        if (root != null) CapgoUpdater.deleteManifestStagingFolderAt(root, dest, logger);
+    }
+
     static void registerManifestStagingRun(final String dest) {
         if (dest == null || dest.isEmpty()) {
             return;
@@ -256,6 +273,7 @@ public class DownloadService extends Worker {
             return;
         }
         ACTIVE_MANIFEST_STAGING_RUNS.computeIfPresent(dest, (key, existing) -> existing.decrementAndGet() > 0 ? existing : null);
+        drainCancelledStaging(dest);
     }
 
     static void registerManifestExecutor(final String dest, final ExecutorService executor) {
@@ -273,10 +291,15 @@ public class DownloadService extends Worker {
         if (dest == null || dest.isEmpty() || executor == null || !executor.isTerminated()) {
             return;
         }
+        unregisterManifestExecutor(dest, executor);
+    }
+
+    private static void unregisterManifestExecutor(String dest, ExecutorService executor) {
         ACTIVE_MANIFEST_EXECUTORS.computeIfPresent(dest, (key, existing) -> {
             existing.remove(executor);
             return existing.isEmpty() ? null : existing;
         });
+        drainCancelledStaging(dest);
     }
 
     static Set<String> getActiveManifestStagingDests() {
@@ -1335,6 +1358,7 @@ public class DownloadService extends Worker {
                             dest
                         );
                         deleteManifestStagingAfterUnregister = true;
+                        reportSettledManifestFailure(owner, version, publicKey);
                         return createFailureResult("Recovered manifest failed", version, dest, true);
                     }
                     // A cold worker cannot re-establish the original preview session.
@@ -1418,7 +1442,11 @@ public class DownloadService extends Worker {
             }
         } catch (DownloadRetryException e) {
             if (!shouldRetryDownload(e)) {
-                boolean settled = owner == null || isStopped() || owner.failRecoveredManifest(id, dest, version, false, false);
+                if (isManifest && isStopped()) return Result.retry();
+                if (owner != null && e instanceof ManifestDownloadRetryException retry) {
+                    owner.recoveryFailureDetail = new JSONObject(retry.failureSummary).toString();
+                }
+                boolean settled = owner == null || owner.failRecoveredManifest(id, dest, version, false, false);
                 if (logger != null) {
                     logger.error("Download exceeded max WorkManager retries (" + MAX_ZIP_WORK_RETRIES + "): " + e.getMessage());
                 }
@@ -1457,6 +1485,7 @@ public class DownloadService extends Worker {
             // Only the first run of this work request is a confirmed pre-request refusal: a WorkManager retry run
             // follows a run that already passed this check and sent the ZIP request, so its charge is kept.
             final boolean preRequestRefusal = e instanceof PreRequestRefusalException && getRunAttemptCount() == 0;
+            if (owner != null && e instanceof InsufficientDiskSpaceException) owner.recoveryFailureDetail = "insufficient_disk_space";
             if (owner != null && !isStopped() && !owner.failRecoveredManifest(id, dest, version, preRequestRefusal, incompleteDrain)) {
                 deleteManifestStagingAfterUnregister = false;
                 return retryFailureSettlement(owner, version, dest);
@@ -1469,6 +1498,24 @@ public class DownloadService extends Worker {
             if (deleteManifestStagingAfterUnregister) {
                 CapgoUpdater.deleteManifestStagingFolderAt(documentsDir != null ? new File(documentsDir) : null, dest, logger);
             }
+        }
+    }
+
+    private void reportSettledManifestFailure(CapgoUpdater owner, String version, String publicKey) {
+        String detail = owner.recoveryFailureDetail;
+        if (owner.previewSession || detail == null || !detail.startsWith("{") || isStopped()) return;
+        try {
+            // Settlement runs bypass transfer setup. Reauthorize the original destination before sending.
+            restoreManifestPolicy(version, publicKey);
+            JSONObject json = new JSONObject(detail);
+            Map<String, String> summary = new HashMap<>();
+            for (Iterator<String> keys = json.keys(); keys.hasNext(); ) {
+                String key = keys.next();
+                summary.put(key, json.getString(key));
+            }
+            sendStatsAsync("download_manifest_file_fail", version, summary);
+        } catch (Exception ignored) {
+            if (logger != null) logger.warn("Cannot restore recovered manifest statistics");
         }
     }
 
@@ -1508,7 +1555,9 @@ public class DownloadService extends Worker {
                         return;
                     }
                     try {
-                        if (impl.enqueueStats(action, version != null ? version : "", "", metadata, null)) {
+                        if (
+                            impl.enqueueStats(action, version != null ? version : "", "", metadata, null, getInputData().getString(APP_ID))
+                        ) {
                             return;
                         }
                     } catch (RuntimeException ignored) {
@@ -1779,7 +1828,14 @@ public class DownloadService extends Worker {
             final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice());
             final AtomicBoolean runCancelled = new AtomicBoolean(false);
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
-            ExecutorService executor = Executors.newFixedThreadPool(Math.min(maxConcurrent, Math.max(1, totalFiles)));
+            int threads = Math.min(maxConcurrent, Math.max(1, totalFiles));
+            ExecutorService executor = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
+                @Override
+                protected void terminated() {
+                    // This may run after the worker's bounded shutdown wait expired.
+                    if (dest != null && !dest.isEmpty()) unregisterManifestExecutor(dest, this);
+                }
+            };
             registerManifestExecutor(dest, executor);
             List<Future<?>> futures = new ArrayList<>();
             boolean interrupted = false;
