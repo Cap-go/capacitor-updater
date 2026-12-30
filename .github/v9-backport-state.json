@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "6b5ca3d74ca4727e3d9d8840ae1a9e53e0d7cdb2",
-  "updatedAt": "2026-12-30T01:58:33.332Z",
+  "lastReviewedMainSha": "31e81126fdbcaf6f2e9fcda9bd405830d3fdc9e0",
+  "updatedAt": "2026-12-30T02:02:42.098Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -227,6 +227,13 @@
       "reason": "protected-paths-only",
       "subject": "fix(ci): prevent LTS backport deadlock and auto-refresh stale PRs (#1134)",
       "updatedAt": "2026-12-30T01:58:33.332Z"
+    },
+    "31e81126fdbcaf6f2e9fcda9bd405830d3fdc9e0": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "skip-backport-trailer",
+      "subject": "chore: drop OS version guards below the Capacitor 9 minimums (#1108)",
+      "updatedAt": "2026-12-30T02:02:42.098Z"
     }
   }
 }
