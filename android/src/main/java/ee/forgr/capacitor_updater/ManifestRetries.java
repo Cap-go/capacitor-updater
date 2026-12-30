@@ -41,7 +41,7 @@ final class ManifestRetries {
 
     /**
      * @param downloadFailed true once another file failed for good
-     * @param launchWaiting read before each wait longer than the quick ones; true keeps a waiting launch from waiting longer
+     * @param launchWaiting read at every step of a wait longer than the quick ones; true ends it, so a launch never waits for it
      */
     ManifestRetries(int maxAttempts, BooleanSupplier downloadFailed, BooleanSupplier launchWaiting) {
         this.maxAttempts = maxAttempts;
@@ -55,13 +55,13 @@ final class ManifestRetries {
         // Jitter only lengthens the wait, so the shortest file still covers the whole window.
         final long delay = base + ThreadLocalRandom.current().nextLong(base / 4 + 1);
         final boolean longWait = attempt >= QUICK_ATTEMPTS;
-        if (longWait && (attempt >= maxAttempts || launchWaiting.getAsBoolean())) return false;
-        // The checks also run after the last step, so no request starts once the download stopped or failed, or when a
-        // stalled process wakes up past the window.
+        if (longWait && attempt >= maxAttempts) return false;
+        // The checks also run after the last step, so no request starts once the download stopped or failed, once a
+        // launch joined, or when a stalled process wakes up past the window.
         for (long left = delay; ; left -= STEP_MS) {
             if (DownloadService.shouldStopTransfer(shouldStop)) throw new IOException(DownloadService.DOWNLOAD_STOPPED_ERROR);
             if (downloadFailed.getAsBoolean()) return false;
-            if (longWait && !fitsWindow(Math.max(left, 0))) return false;
+            if (longWait && (launchWaiting.getAsBoolean() || !fitsWindow(Math.max(left, 0)))) return false;
             if (left <= 0) return true;
             pause.sleep(Math.min(left, STEP_MS));
         }

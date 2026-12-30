@@ -1095,6 +1095,69 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
+    func testManifestLaunchThatJoinsDuringALongWaitEndsItWithinOneStep() {
+        for attempt in ManifestRetries.quickAttempts..<ManifestRetries.maxAttempts {
+            // First step, mid wait, and the last full step of the shortest wait.
+            for joinsAfter in [0.001, 0.5, 0.25 * pow(2, Double(attempt - 1)) - 0.001] {
+                var now: TimeInterval = 0
+                let retries = ManifestRetries(
+                    clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { now >= joinsAfter }
+                )
+                XCTAssertFalse(retries.wait(afterAttempt: attempt, cleanGetFallback: false))
+                XCTAssertGreaterThanOrEqual(now, joinsAfter)
+                XCTAssertLessThan(now, joinsAfter + 0.051)
+            }
+        }
+    }
+
+    func testManifestLaunchThatJoinsDuringALongWaitSendsNoMoreRequests() throws {
+        try withOutageUpdater(files: 1) { updater, download in
+            var isLaunchWaiting = false
+            var pausesAfterJoin = 0
+            updater.isLaunchWaitingForUpdate = { isLaunchWaiting }
+            updater.onPause = { [weak updater] _ in
+                guard let updater else { return }
+                if isLaunchWaiting { pausesAfterJoin += 1 }
+                // Past the two quick waits: the file is riding out the outage.
+                if updater.now > 1 { isLaunchWaiting = true }
+            }
+            updater.status = { _, _ in 503 }
+            XCTAssertThrowsError(try download())
+            XCTAssertTrue(isLaunchWaiting)
+            XCTAssertEqual(pausesAfterJoin, 0)
+            XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts)
+        }
+    }
+
+    func testManifestQuickWaitsNeverReadTheLaunch() {
+        var asked = 0
+        let retries = ManifestRetries(
+            clock: { 0 }, pause: { _ in /* No real waiting in tests. */ }, shouldStop: { false },
+            launchWaiting: {
+                asked += 1
+                return true
+            }
+        )
+        for attempt in 1..<ManifestRetries.quickAttempts {
+            XCTAssertTrue(retries.wait(afterAttempt: attempt, cleanGetFallback: false))
+        }
+        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, cleanGetFallback: true))
+        XCTAssertEqual(asked, 0)
+    }
+
+    func testManifestWaitsWithoutALaunchKeepTheirLength() {
+        var now: TimeInterval = 0
+        let retries = ManifestRetries(clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { false })
+        for attempt in 1..<ManifestRetries.maxAttempts {
+            let start = now
+            XCTAssertTrue(retries.wait(afterAttempt: attempt, cleanGetFallback: false))
+            let base = 0.25 * pow(2, Double(attempt - 1))
+            XCTAssertGreaterThanOrEqual(now - start, base - 0.001)
+            XCTAssertLessThanOrEqual(now - start, base * 1.25 + 0.001)
+        }
+        XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.maxAttempts, cleanGetFallback: false))
+    }
+
     func testManifestFlappingFilesShareOneWindow() {
         var now: TimeInterval = 0
         let retries = ManifestRetries(clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { false })

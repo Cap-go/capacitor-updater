@@ -27,7 +27,8 @@ final class ManifestRetries {
 
     /// - Parameters:
     ///   - shouldStop: true once the download failed or was cancelled.
-    ///   - launchWaiting: read before each wait longer than the quick ones; true keeps a waiting launch from waiting longer.
+    ///   - launchWaiting: read at every step of a wait longer than the quick ones; true ends it, so a launch never
+    ///     waits for it.
     init(
         clock: @escaping () -> TimeInterval,
         pause: @escaping (TimeInterval) -> Void,
@@ -46,12 +47,12 @@ final class ManifestRetries {
         // Jitter only lengthens the wait, so the shortest file still covers the whole window.
         let delay = base + Double.random(in: 0...(base / 4))
         let isLongWait = attempt >= Self.quickAttempts && !cleanGetFallback
-        if isLongWait && (attempt >= Self.maxAttempts || launchWaiting()) { return false }
+        if isLongWait && attempt >= Self.maxAttempts { return false }
         var left = delay
         while !shouldStop() {
-            // Checked after the last step too, so no request starts once the download stopped or failed, or when a
-            // stalled process wakes up past the window.
-            if isLongWait && !fitsWindow(left: max(left, 0)) { return false }
+            // Checked after the last step too, so no request starts once the download stopped or failed, once a
+            // launch joined, or when a stalled process wakes up past the window.
+            if isLongWait && (launchWaiting() || !fitsWindow(left: max(left, 0))) { return false }
             if left <= 0 { return true }
             pause(min(left, Self.step))
             left -= Self.step

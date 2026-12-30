@@ -307,17 +307,70 @@ public class ManifestRetriesTest {
     }
 
     @Test
+    public void launchThatJoinsDuringALongWaitEndsItWithinOneStep() throws Exception {
+        for (int attempt = ManifestRetries.QUICK_ATTEMPTS; attempt < ManifestRetries.MAX_ATTEMPTS; attempt++) {
+            // First step, mid wait, and the last full step of the shortest wait.
+            for (long joinsAfter : new long[] { 1, 500, (250L << (attempt - 1)) - 1 }) {
+                long start = now.get();
+                ManifestRetries retries = new ManifestRetries(
+                    ManifestRetries.MAX_ATTEMPTS,
+                    () -> false,
+                    () -> now.get() >= start + joinsAfter
+                );
+                assertFalse(retries.await(attempt, () -> false));
+                long waited = now.get() - start;
+                assertTrue("joined after " + joinsAfter + ", waited " + waited, waited >= joinsAfter && waited < joinsAfter + 50);
+            }
+        }
+    }
+
+    @Test
+    public void launchThatJoinsDuringALongWaitSendsNoMoreRequests() throws Exception {
+        AtomicBoolean launch = new AtomicBoolean();
+        AtomicInteger pausesAfterJoin = new AtomicInteger();
+        ManifestRetries.pause = (ms) -> {
+            if (launch.get()) pausesAfterJoin.incrementAndGet();
+            // Past the two quick waits: the file is riding out the outage.
+            if (now.addAndGet(ms) > 1_000) launch.set(true);
+        };
+        serve((path) -> 503);
+        withPlugin((plugin) -> {
+            when(plugin.isLaunchWaitingForUpdate()).thenAnswer((call) -> launch.get());
+            assertFails(manifest(1), false);
+        });
+        assertTrue(launch.get());
+        assertEquals(0, pausesAfterJoin.get());
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
+    }
+
+    @Test
+    public void quickWaitsNeverReadTheLaunch() throws Exception {
+        ManifestRetries retries = new ManifestRetries(
+            ManifestRetries.MAX_ATTEMPTS,
+            () -> false,
+            () -> {
+                throw new AssertionError("read during a quick wait");
+            }
+        );
+        assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+    }
+
+    @Test
+    public void waitsWithoutALaunchKeepTheirLength() throws Exception {
+        ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false);
+        for (int attempt = 1; attempt < ManifestRetries.MAX_ATTEMPTS; attempt++) {
+            long start = now.get();
+            assertTrue(retries.await(attempt, () -> false));
+            long base = 250L << (attempt - 1);
+            long waited = now.get() - start;
+            assertTrue("attempt " + attempt + " waited " + waited, waited >= base && waited <= base + base / 4);
+        }
+        assertFalse(retries.await(ManifestRetries.MAX_ATTEMPTS, () -> false));
+    }
+
+    @Test
     public void waitingLaunchKeepsTheQuickAttemptsOnlyAndIsNeverChanged() throws Exception {
-        CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
-        Field loaded = CapacitorUpdaterPlugin.class.getDeclaredField("loadedPlugin");
-        Field instance = CapacitorUpdaterPlugin.class.getDeclaredField("instanceLoaded");
-        loaded.setAccessible(true);
-        instance.setAccessible(true);
-        Object oldLoaded = loaded.get(null);
-        Object oldInstance = instance.get(null);
-        loaded.set(null, new WeakReference<>(plugin));
-        instance.set(null, true);
-        try {
+        withPlugin((plugin) -> {
             when(plugin.isLaunchWaitingForUpdate()).thenReturn(true);
             serve((path) -> 503);
             assertFails(manifest(1), false);
@@ -328,6 +381,26 @@ public class ManifestRetriesTest {
             when(plugin.isLaunchWaitingForUpdate()).thenReturn(false);
             now.set(0);
             assertRecovers(DROP, 5_000);
+        });
+    }
+
+    private interface PluginTest {
+        void run(CapacitorUpdaterPlugin plugin) throws Exception;
+    }
+
+    /** Runs a test with a mocked plugin as the loaded one. */
+    private static void withPlugin(PluginTest test) throws Exception {
+        CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
+        Field loaded = CapacitorUpdaterPlugin.class.getDeclaredField("loadedPlugin");
+        Field instance = CapacitorUpdaterPlugin.class.getDeclaredField("instanceLoaded");
+        loaded.setAccessible(true);
+        instance.setAccessible(true);
+        Object oldLoaded = loaded.get(null);
+        Object oldInstance = instance.get(null);
+        loaded.set(null, new WeakReference<>(plugin));
+        instance.set(null, true);
+        try {
+            test.run(plugin);
         } finally {
             loaded.set(null, oldLoaded);
             instance.set(null, oldInstance);
