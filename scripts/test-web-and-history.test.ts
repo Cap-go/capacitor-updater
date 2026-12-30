@@ -2554,6 +2554,38 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
     expect(asString(indexedGetterCycle)).toBe('a,');
     expect(index0Reads).toBe(1);
 
+    // Trailing indexed getter + reentrant cycle must also match native join ('a,,').
+    let trailingGetterReads = 0;
+    const trailingGetterCycle: unknown[] = ['a'];
+    trailingGetterCycle.push({ toString: () => trailingGetterCycle.join(',') });
+    Object.defineProperty(trailingGetterCycle, 2, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        trailingGetterReads += 1;
+        return '';
+      },
+    });
+    expect(asString(trailingGetterCycle)).toBe('a,,');
+    expect(trailingGetterReads).toBe(1);
+
+    // Throwing Object.prototype.toString getter must not be read when an object defines Symbol.toPrimitive.
+    const origObjToStringDesc = Object.getOwnPropertyDescriptor(Object.prototype, 'toString')!;
+    try {
+      Object.defineProperty(Object.prototype, 'toString', {
+        configurable: true,
+        get() {
+          throw new Error('Object.prototype.toString should not be read');
+        },
+      });
+      const objWithPrimitive = { [Symbol.toPrimitive]: () => 'obj-primitive' };
+      const bigWithObj = new Array<unknown>(MAX_FIELD_CHARS + 10).fill('y');
+      bigWithObj[0] = objWithPrimitive;
+      expect(asString(bigWithObj).startsWith('obj-primitive,y,')).toBe(true);
+    } finally {
+      Object.defineProperty(Object.prototype, 'toString', origObjToStringDesc);
+    }
+
     // Throwing Array.prototype.toString getter must not be invoked when inspecting nested arrays with Symbol.toPrimitive.
     const origArrayToStringDesc = Object.getOwnPropertyDescriptor(Array.prototype, 'toString')!;
     try {

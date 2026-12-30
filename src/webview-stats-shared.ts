@@ -61,12 +61,12 @@ const nativeObjectToString = Object.prototype.toString;
 
 function hasOwnDataValue(obj: object, key: PropertyKey, expected: unknown): boolean {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
-  return desc !== undefined && desc.get === undefined && desc.value === expected;
+  return desc !== undefined && 'value' in desc && desc.value === expected;
 }
 
 function isMissingOrOwnDataValue(obj: object, key: PropertyKey, expected: unknown): boolean {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
-  return desc === undefined || (desc.get === undefined && desc.value === expected);
+  return desc === undefined || ('value' in desc && desc.value === expected);
 }
 
 function isPlainNativeArray(value: unknown): value is readonly unknown[] {
