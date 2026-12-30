@@ -53,8 +53,10 @@ final class ParallelZip {
         IntConsumer progress
     ) throws IOException {
         long sourceLength = source.length();
-        if (sourceLength > MAX_ZIP32_BYTES || root.exists() || bufferSize <= 0) return false;
-        if (!hasSupportedZip32Directory(source, sourceLength)) return false;
+        if (sourceLength < EOCD_MIN_SIZE || sourceLength > MAX_ZIP32_BYTES || root.exists() || bufferSize <= 0) return false;
+        Zip32Directory directory = inspectSupportedZip32Directory(source);
+        if (directory == null) return false;
+        sourceLength = directory.fileLength;
         final ZipFile zip;
         try {
             zip = new ZipFile(source);
@@ -77,6 +79,7 @@ final class ParallelZip {
             if (maxEntries > 0 && entryCount > maxEntries) throw new IOException(
                 "Zip archive exceeds maximum entry count (" + maxEntries + ")"
             );
+            if (entryCount != directory.totalEntries) return false;
             Set<File> parents = new HashSet<>();
             Set<File> targets = new HashSet<>();
             ArrayList<ZipEntry> entries = new ArrayList<>(entryCount);
@@ -85,6 +88,9 @@ final class ParallelZip {
             Enumeration<? extends ZipEntry> enumeration = zip.entries();
             while (enumeration.hasMoreElements()) {
                 ZipEntry entry = enumeration.nextElement();
+                if (maxEntries > 0 && entries.size() >= maxEntries) {
+                    throw new IOException("Zip archive exceeds maximum entry count (" + maxEntries + ")");
+                }
                 File target = updater.resolveZipEntry(root, entry.getName(), true);
                 if (entry.getSize() < 0 || entry.getSize() > Long.MAX_VALUE - total || (limit > 0 && entry.getSize() > limit - total)) {
                     throw new IOException("Zip archive exceeds maximum uncompressed size (" + limit + " bytes)");
@@ -101,6 +107,7 @@ final class ParallelZip {
                 entries.add(entry);
                 files.add(target);
             }
+            if (entries.size() != entryCount) return false;
             // A file that is also an ancestor needs ordered extraction: the first
             // entry determines whether directory creation or file opening fails.
             for (File parent : parents) {
@@ -109,7 +116,7 @@ final class ParallelZip {
                 }
             }
             long[] offsets = new long[entries.size()];
-            if (!localRecordsMatch(source, entries, offsets)) return false;
+            if (!localRecordsMatch(source, directory, entries, offsets)) return false;
             if (!root.mkdirs()) {
                 updater.sendStats("directory_path_fail");
                 throw new IOException("Cannot create extraction directory");
@@ -195,42 +202,63 @@ final class ParallelZip {
         }
     }
 
-    private static boolean hasSupportedZip32Directory(File source, long length) throws IOException {
-        if (length < EOCD_MIN_SIZE) return true; // Let ZipFile report malformed/truncated archives.
+    private static final class Zip32Directory {
+
+        final long fileLength;
+        final long centralDirectoryOffset;
+        final int totalEntries;
+
+        Zip32Directory(long fileLength, long centralDirectoryOffset, int totalEntries) {
+            this.fileLength = fileLength;
+            this.centralDirectoryOffset = centralDirectoryOffset;
+            this.totalEntries = totalEntries;
+        }
+    }
+
+    private static Zip32Directory inspectSupportedZip32Directory(File source) throws IOException {
         try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
             long actualLength = input.length();
-            if (actualLength > MAX_ZIP32_BYTES) return false;
-            if (actualLength < EOCD_MIN_SIZE) return true;
+            if (actualLength < EOCD_MIN_SIZE || actualLength > MAX_ZIP32_BYTES) return null;
 
             int fastSize = (int) Math.min(actualLength, EOCD_MIN_SIZE + ZIP64_EOCD_LOCATOR_SIZE);
+            long fastStart = actualLength - fastSize;
             byte[] fast = new byte[fastSize];
-            input.seek(actualLength - fastSize);
+            input.seek(fastStart);
             input.readFully(fast);
             ByteBuffer fastBuf = ByteBuffer.wrap(fast).order(ByteOrder.LITTLE_ENDIAN);
             int fastEocd = fastSize - EOCD_MIN_SIZE;
             if (fastBuf.getInt(fastEocd) == 0x06054b50 && Short.toUnsignedInt(fastBuf.getShort(fastEocd + 20)) == 0) {
-                return isSupportedZip32Eocd(fastBuf, fastEocd);
+                return validateZip32Eocd(input, actualLength, fastBuf, fastStart, fastEocd);
             }
 
             int searchSize = (int) Math.min(actualLength, EOCD_MIN_SIZE + EOCD_MAX_COMMENT + ZIP64_EOCD_LOCATOR_SIZE);
+            long searchStart = actualLength - searchSize;
             byte[] tail = new byte[searchSize];
-            input.seek(actualLength - searchSize);
+            input.seek(searchStart);
             input.readFully(tail);
             ByteBuffer tailBuf = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
             for (int pos = searchSize - EOCD_MIN_SIZE; pos >= 0; pos--) {
                 if (
                     tailBuf.getInt(pos) == 0x06054b50 && Short.toUnsignedInt(tailBuf.getShort(pos + 20)) == searchSize - EOCD_MIN_SIZE - pos
                 ) {
-                    return isSupportedZip32Eocd(tailBuf, pos);
+                    return validateZip32Eocd(input, actualLength, tailBuf, searchStart, pos);
                 }
             }
-            return true; // No valid EOCD found; let ZipFile throw ZipException.
+            // Reject archives whose EOCD cannot be located (including trailing bytes after EOCD)
+            // so nothing can bypass MAX_CENTRAL_DIRECTORY_BYTES before ZipFile indexes it.
+            return null;
         }
     }
 
-    private static boolean isSupportedZip32Eocd(ByteBuffer buf, int eocdPos) {
+    private static Zip32Directory validateZip32Eocd(
+        RandomAccessFile input,
+        long fileLength,
+        ByteBuffer buf,
+        long bufStart,
+        int eocdPos
+    ) throws IOException {
         if (eocdPos >= ZIP64_EOCD_LOCATOR_SIZE && buf.getInt(eocdPos - ZIP64_EOCD_LOCATOR_SIZE) == 0x07064b50) {
-            return false;
+            return null;
         }
         int diskNumber = Short.toUnsignedInt(buf.getShort(eocdPos + 4));
         int cenStartDisk = Short.toUnsignedInt(buf.getShort(eocdPos + 6));
@@ -238,17 +266,29 @@ final class ParallelZip {
         int totalEntries = Short.toUnsignedInt(buf.getShort(eocdPos + 10));
         long cenSize = Integer.toUnsignedLong(buf.getInt(eocdPos + 12));
         long cenOffset = Integer.toUnsignedLong(buf.getInt(eocdPos + 16));
+        long eocdFileOffset = bufStart + eocdPos;
         if (
             diskNumber != 0 ||
             cenStartDisk != 0 ||
-            diskEntries == 0xffff ||
+            diskEntries != totalEntries ||
+            totalEntries == 0 ||
             totalEntries == 0xffff ||
+            cenSize == 0 ||
             cenSize == 0xffffffffL ||
-            cenOffset == 0xffffffffL
+            cenOffset == 0xffffffffL ||
+            cenSize > MAX_CENTRAL_DIRECTORY_BYTES ||
+            cenSize > eocdFileOffset ||
+            cenOffset != eocdFileOffset - cenSize ||
+            cenOffset < 30 ||
+            4L > fileLength - cenOffset
         ) {
-            return false;
+            return null;
         }
-        return cenSize <= MAX_CENTRAL_DIRECTORY_BYTES;
+        input.seek(0);
+        if (Integer.reverseBytes(input.readInt()) != 0x04034b50) return null;
+        input.seek(cenOffset);
+        if (Integer.reverseBytes(input.readInt()) != 0x02014b50) return null;
+        return new Zip32Directory(fileLength, cenOffset, totalEntries);
     }
 
     static boolean hasValidNonZip64ExtraFields(byte[] bytes, int offset, int length) {
@@ -269,14 +309,20 @@ final class ParallelZip {
 
     // ZipFile skips local data descriptors. Only parallelize ordinary ZIP32 records
     // in physical order. Let ZipInputStream validate other layouts before publication.
-    private static boolean localRecordsMatch(File source, ArrayList<ZipEntry> entries, long[] offsets) throws IOException {
+    private static boolean localRecordsMatch(
+        File source,
+        Zip32Directory directory,
+        ArrayList<ZipEntry> entries,
+        long[] offsets
+    ) throws IOException {
         // ZIP32 local header (30) + max name (65535) + max extra (65535).
         final int headerSize = 30;
         ByteBuffer record = ByteBuffer.allocate(headerSize + 0xffff + 0xffff).order(ByteOrder.LITTLE_ENDIAN);
         byte[] recordBytes = record.array();
         try (RandomAccessFile input = new RandomAccessFile(source, "r")) {
             long length = input.length();
-            if (length > MAX_ZIP32_BYTES) return false;
+            if (length != directory.fileLength || length > MAX_ZIP32_BYTES) return false;
+            long localAreaEnd = directory.centralDirectoryOffset;
             long position = 0;
             for (int i = 0; i < entries.size(); i++) {
                 ZipEntry entry = entries.get(i);
@@ -290,7 +336,7 @@ final class ParallelZip {
                     expectedCrc > 0xffffffffL ||
                     compressedSize >= 0xffffffffL ||
                     uncompressedSize >= 0xffffffffL ||
-                    compressedSize > length
+                    compressedSize > localAreaEnd
                 ) {
                     return false;
                 }
@@ -299,9 +345,10 @@ final class ParallelZip {
                     return false;
                 }
                 byte[] name = entry.getName().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                if (name.length > 0xffff) return false;
                 int headerAndName = headerSize + name.length;
-                if (name.length > 0xffff || headerAndName > length - position) return false;
-                int prefetch = (int) Math.min(length - position, (long) headerAndName + EXTRA_PREFETCH_BYTES);
+                if (headerAndName > localAreaEnd - position) return false;
+                int prefetch = (int) Math.min(localAreaEnd - position, (long) headerAndName + EXTRA_PREFETCH_BYTES);
                 input.readFully(recordBytes, 0, prefetch);
                 if (record.getInt(0) != 0x04034b50 || Short.toUnsignedInt(record.getShort(8)) != entry.getMethod()) {
                     return false;
@@ -322,7 +369,7 @@ final class ParallelZip {
                     return false;
                 }
                 long localHeaderTotal = (long) headerAndName + extraLength;
-                if (localHeaderTotal > length - position) return false;
+                if (localHeaderTotal > localAreaEnd - position) return false;
                 if (extraLength > 0) {
                     int totalNeeded = headerAndName + extraLength;
                     if (totalNeeded > prefetch) {
@@ -339,7 +386,7 @@ final class ParallelZip {
                     return false;
                 }
                 long dataOffset = position + localHeaderTotal;
-                if (compressedSize > length - dataOffset) return false;
+                if (compressedSize > localAreaEnd - dataOffset) return false;
                 offsets[i] = dataOffset;
                 long end = dataOffset + compressedSize;
                 input.seek(end);
@@ -352,7 +399,7 @@ final class ParallelZip {
                     input.readFully(recordBytes, 0, 16);
                     int offset = record.getInt(0) == 0x08074b50 ? 4 : 0;
                     position = end + 12L + offset;
-                    if (position > length) return false;
+                    if (position > localAreaEnd) return false;
                     if (offset == 0) input.seek(position);
                     long descCrc = Integer.toUnsignedLong(record.getInt(offset));
                     long descCompressed = Integer.toUnsignedLong(record.getInt(offset + 4));
@@ -366,7 +413,7 @@ final class ParallelZip {
                     }
                 }
             }
-            if (4L > length - position) return false;
+            if (position != localAreaEnd || 4L > length - position) return false;
             return Integer.reverseBytes(input.readInt()) == 0x02014b50;
         }
     }

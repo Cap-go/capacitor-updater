@@ -7,10 +7,12 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -371,6 +373,135 @@ public class ParallelZipTest {
         assertFalse(new File(testRoot, "out-maxentries").exists());
     }
 
+    @Test
+    public void rejectsArchivesWithTrailingBytesAfterEocdAndOversizedCentralDirectory() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-trailing-eocd").toFile();
+        CapgoUpdater updater = createUpdater(testRoot, null);
+        byte[] infoExtra = buildInfoZipExtra(9, 11);
+
+        // 1) Normal 32-entry archive succeeds in ParallelZip, but adding 1 trailing byte after EOCD
+        //    must be rejected by ParallelZip and safely handled by ZipInputStream fallback.
+        List<SyntheticEntry> entries = make32StoredEntries(infoExtra, new byte[0]);
+        File cleanZip = new File(testRoot, "clean.zip");
+        writeSyntheticZip(cleanZip, entries, "");
+        File cleanTarget = new File(testRoot, "clean-out").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, cleanZip, cleanTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+
+        File trailingZip = new File(testRoot, "trailing.zip");
+        byte[] cleanBytes = Files.readAllBytes(cleanZip.toPath());
+        byte[] trailingBytes = Arrays.copyOf(cleanBytes, cleanBytes.length + 1);
+        trailingBytes[cleanBytes.length] = 0x7f;
+        Files.write(trailingZip.toPath(), trailingBytes);
+        File trailingTarget = new File(testRoot, "trailing-out").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, trailingZip, trailingTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertFalse(trailingTarget.exists());
+
+        File fallbackOut = updater.unzip("fallback", trailingZip, "fallback-out", 4096, 1024 * 1024, 64);
+        assertEquals("entry-content-0", Files.readString(new File(fallbackOut, "www/f0.js").toPath()));
+        assertEquals("entry-content-31", Files.readString(new File(fallbackOut, "www/f31.js").toPath()));
+
+        // 2) Archive whose central directory exceeds 16 MiB (280 * 60 KiB central comments ~= 16.8 MiB)
+        //    must be rejected both cleanly and when trailing bytes are appended after EOCD.
+        File oversizedCenZip = new File(testRoot, "oversized-cen.zip");
+        writeOversizedCenZip(oversizedCenZip, 280, 60_000, new byte[0]);
+        File oversizedTarget = new File(testRoot, "oversized-out").getCanonicalFile();
+        assertFalse(
+            ParallelZip.extract(updater, oversizedCenZip, oversizedTarget, 4096, 16L * 1024 * 1024, 512, () -> false, (ignored) -> {})
+        );
+        assertFalse(oversizedTarget.exists());
+
+        File oversizedTrailingZip = new File(testRoot, "oversized-cen-trailing.zip");
+        writeOversizedCenZip(oversizedTrailingZip, 280, 60_000, new byte[] { 0x01 });
+        File oversizedTrailingTarget = new File(testRoot, "oversized-trailing-out").getCanonicalFile();
+        assertFalse(
+            ParallelZip.extract(
+                updater,
+                oversizedTrailingZip,
+                oversizedTrailingTarget,
+                4096,
+                16L * 1024 * 1024,
+                512,
+                () -> false,
+                (ignored) -> {}
+            )
+        );
+        assertFalse(oversizedTrailingTarget.exists());
+
+        // Fallback streaming ZipInputStream enforces maxEntries without indexing the >16 MiB CEN.
+        assertThrows(IOException.class, () -> updater.unzip("over-cap", oversizedTrailingZip, "over-cap-out", 4096, 16L * 1024 * 1024, 10));
+        assertFalse(new File(testRoot, "over-cap-out").exists());
+    }
+
+    @Test
+    public void rejectsUnlocatableOrMalformedEocdLayoutsBeforeZipFile() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-bad-eocd").toFile();
+        CapgoUpdater updater = createUpdater(testRoot, null);
+
+        // 1) Truncated (<22 bytes) and non-ZIP garbage (>=22 bytes)
+        File truncated = new File(testRoot, "truncated.zip");
+        Files.write(truncated.toPath(), new byte[] { 0x50, 0x4b, 0x03, 0x04, 0x00 });
+        File truncTarget = new File(testRoot, "trunc-out").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, truncated, truncTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertFalse(truncTarget.exists());
+
+        File garbage = new File(testRoot, "garbage.zip");
+        byte[] junk = new byte[128];
+        Arrays.fill(junk, (byte) 'A');
+        Files.write(garbage.toPath(), junk);
+        File junkTarget = new File(testRoot, "junk-out").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, garbage, junkTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertFalse(junkTarget.exists());
+
+        // 2) Multi-disk EOCD (diskNumber = 1) and mismatched diskEntries != totalEntries
+        File baseZip = new File(testRoot, "base.zip");
+        writeSyntheticZip(baseZip, make32StoredEntries(new byte[0], new byte[0]), "");
+        byte[] baseBytes = Files.readAllBytes(baseZip.toPath());
+        int eocdPos = baseBytes.length - 22;
+
+        byte[] multiDisk = baseBytes.clone();
+        ByteBuffer.wrap(multiDisk)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(eocdPos + 4, (short) 1);
+        File multiDiskZip = new File(testRoot, "multidisk.zip");
+        Files.write(multiDiskZip.toPath(), multiDisk);
+        File multiDiskTarget = new File(testRoot, "multidisk-out").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, multiDiskZip, multiDiskTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertFalse(multiDiskTarget.exists());
+
+        byte[] mismatchCount = baseBytes.clone();
+        ByteBuffer.wrap(mismatchCount)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(eocdPos + 8, (short) 31);
+        File mismatchCountZip = new File(testRoot, "mismatch-count.zip");
+        Files.write(mismatchCountZip.toPath(), mismatchCount);
+        File mismatchCountTarget = new File(testRoot, "mismatch-count-out").getCanonicalFile();
+        assertFalse(
+            ParallelZip.extract(updater, mismatchCountZip, mismatchCountTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
+        assertFalse(mismatchCountTarget.exists());
+
+        // 3) Fake EOCD appended inside ZIP comment with bogus cenOffset
+        ByteBuffer fakeEocd = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN);
+        fakeEocd.putInt(0x06054b50);
+        fakeEocd.putShort((short) 0);
+        fakeEocd.putShort((short) 0);
+        fakeEocd.putShort((short) 1);
+        fakeEocd.putShort((short) 1);
+        fakeEocd.putInt(64);
+        fakeEocd.putInt(0);
+        fakeEocd.putShort((short) 0);
+        byte[] withFakeComment = Arrays.copyOf(baseBytes, baseBytes.length + 22);
+        ByteBuffer.wrap(withFakeComment)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(eocdPos + 20, (short) 22);
+        System.arraycopy(fakeEocd.array(), 0, withFakeComment, baseBytes.length, 22);
+        File fakeCommentZip = new File(testRoot, "fake-comment-eocd.zip");
+        Files.write(fakeCommentZip.toPath(), withFakeComment);
+        File fakeCommentTarget = new File(testRoot, "fake-comment-out").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, fakeCommentZip, fakeCommentTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertFalse(fakeCommentTarget.exists());
+    }
+
     private void assertExtraDeclined(CapgoUpdater updater, String label, byte[] badLocalExtra, byte[] badCentralExtra) throws Exception {
         List<SyntheticEntry> entries = make32StoredEntries(buildInfoZipExtra(9, 11), new byte[0]);
         entries.set(
@@ -606,5 +737,79 @@ public class ParallelZipTest {
         out.write(eocd.array());
         out.write(commentBytes);
         Files.write(dest.toPath(), out.toByteArray());
+    }
+
+    private static void writeOversizedCenZip(File dest, int entryCount, int centralCommentLen, byte[] trailingBytes) throws IOException {
+        byte[] payload = "x".getBytes(StandardCharsets.UTF_8);
+        CRC32 crc = new CRC32();
+        crc.update(payload);
+        long crcVal = crc.getValue();
+        byte[] centralComment = new byte[centralCommentLen];
+        Arrays.fill(centralComment, (byte) 'C');
+
+        int[] localOffsets = new int[entryCount];
+        long offset = 0;
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(dest), 65536)) {
+            for (int i = 0; i < entryCount; i++) {
+                localOffsets[i] = (int) offset;
+                byte[] nameBytes = ("www/c" + i + ".txt").getBytes(StandardCharsets.UTF_8);
+                ByteBuffer lfh = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+                lfh.putInt(0x04034b50);
+                lfh.putShort((short) 20);
+                lfh.putShort((short) 0x0800);
+                lfh.putShort((short) ZipEntry.STORED);
+                lfh.putShort((short) 0);
+                lfh.putShort((short) 0);
+                lfh.putInt((int) crcVal);
+                lfh.putInt(payload.length);
+                lfh.putInt(payload.length);
+                lfh.putShort((short) nameBytes.length);
+                lfh.putShort((short) 0);
+                out.write(lfh.array());
+                out.write(nameBytes);
+                out.write(payload);
+                offset += 30L + nameBytes.length + payload.length;
+            }
+            long cenStart = offset;
+            for (int i = 0; i < entryCount; i++) {
+                byte[] nameBytes = ("www/c" + i + ".txt").getBytes(StandardCharsets.UTF_8);
+                ByteBuffer cdh = ByteBuffer.allocate(46).order(ByteOrder.LITTLE_ENDIAN);
+                cdh.putInt(0x02014b50);
+                cdh.putShort((short) 20);
+                cdh.putShort((short) 20);
+                cdh.putShort((short) 0x0800);
+                cdh.putShort((short) ZipEntry.STORED);
+                cdh.putShort((short) 0);
+                cdh.putShort((short) 0);
+                cdh.putInt((int) crcVal);
+                cdh.putInt(payload.length);
+                cdh.putInt(payload.length);
+                cdh.putShort((short) nameBytes.length);
+                cdh.putShort((short) 0);
+                cdh.putShort((short) centralComment.length);
+                cdh.putShort((short) 0);
+                cdh.putShort((short) 0);
+                cdh.putInt(0);
+                cdh.putInt(localOffsets[i]);
+                out.write(cdh.array());
+                out.write(nameBytes);
+                out.write(centralComment);
+                offset += 46L + nameBytes.length + centralComment.length;
+            }
+            long cenSize = offset - cenStart;
+            ByteBuffer eocd = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN);
+            eocd.putInt(0x06054b50);
+            eocd.putShort((short) 0);
+            eocd.putShort((short) 0);
+            eocd.putShort((short) entryCount);
+            eocd.putShort((short) entryCount);
+            eocd.putInt((int) cenSize);
+            eocd.putInt((int) cenStart);
+            eocd.putShort((short) 0);
+            out.write(eocd.array());
+            if (trailingBytes.length > 0) {
+                out.write(trailingBytes);
+            }
+        }
     }
 }
