@@ -113,11 +113,13 @@ public class DeviceIdHelper {
         if (mirrorPath != null) {
             String cachedId = cachedMirroredIdsByPath.get(mirrorPath);
             if (cachedId != null && !cachedId.equals(unpersistedLegacyDeviceId)) {
+                mirrorLegacyDeviceIdAsync(legacyPrefs, cachedId);
                 return cachedId;
             }
             String mirroredId = readMirrorFile(mirrorFile);
             if (mirroredId != null && !mirroredId.equals(unpersistedLegacyDeviceId)) {
                 cachedMirroredIdsByPath.put(mirrorPath, mirroredId);
+                mirrorLegacyDeviceIdAsync(legacyPrefs, mirroredId);
                 return mirroredId;
             }
         }

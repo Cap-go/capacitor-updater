@@ -77,6 +77,7 @@ public class DeviceIdColdStartCacheTest {
         final Context context = mockContextWithNoBackupDir(noBackupDir);
         final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
         final String expected = "abcdef01-2345-6789-abcd-ef0123456789";
+        prefs.putRaw(DeviceIdHelper.LEGACY_PREFS_KEY, expected);
         writeText(new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME), expected);
 
         final CountingKeystore keystore = new CountingKeystore(expected);
@@ -88,6 +89,47 @@ public class DeviceIdColdStartCacheTest {
         assertEquals(0, keystore.saveCalls.get());
         assertEquals(0, prefs.editCalls.get());
         verify(context, never()).getSharedPreferences(anyString(), anyInt());
+    }
+
+    @Test
+    public void coldStartAndWarmMirrorHitsRepairMissingLegacyAppUuid() throws Exception {
+        final File noBackupDir = tempFolder.newFolder("nobackup-repair-legacy");
+        final Context context = mockContextWithNoBackupDir(noBackupDir);
+        final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
+        final String expected = "abcdef01-2345-6789-abcd-ef0123456789";
+        writeText(new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME), expected);
+
+        final CountingKeystore keystore = new CountingKeystore(expected);
+
+        // Cold-start mirror file hit with empty legacyPrefs repairs appUUID asynchronously without hitting Keystore.
+        final String coldResolved = DeviceIdHelper.getOrCreateDeviceId(context, prefs, keystore);
+
+        assertEquals(expected, coldResolved);
+        assertEquals(0, keystore.readCalls.get());
+        assertEquals(0, keystore.saveCalls.get());
+        assertEquals(expected, prefs.getString(DeviceIdHelper.LEGACY_PREFS_KEY, null));
+        assertEquals(1, prefs.applyCalls.get());
+        assertEquals(0, prefs.commitCalls.get());
+        verify(context, never()).getSharedPreferences(anyString(), anyInt());
+
+        // Subsequent warm RAM hit when appUUID already matches performs zero edits.
+        final String warmNoop = DeviceIdHelper.getOrCreateDeviceId(context, prefs, keystore);
+        assertEquals(expected, warmNoop);
+        assertEquals(1, prefs.editCalls.get());
+
+        // If legacyPrefs is cleared in-process, the warm RAM cache fast path also repairs appUUID asynchronously.
+        prefs.edit().clear().commit();
+        final int appliesBeforeRepair = prefs.applyCalls.get();
+        final int commitsBeforeRepair = prefs.commitCalls.get();
+
+        final String warmRepaired = DeviceIdHelper.getOrCreateDeviceId(context, prefs, keystore);
+
+        assertEquals(expected, warmRepaired);
+        assertEquals(0, keystore.readCalls.get());
+        assertEquals(0, keystore.saveCalls.get());
+        assertEquals(expected, prefs.getString(DeviceIdHelper.LEGACY_PREFS_KEY, null));
+        assertEquals(appliesBeforeRepair + 1, prefs.applyCalls.get());
+        assertEquals(commitsBeforeRepair, prefs.commitCalls.get());
     }
 
     @Test
