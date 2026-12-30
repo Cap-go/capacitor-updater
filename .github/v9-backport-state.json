@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "0d3164cca9d965f2f739b82e444cea10c21f9071",
-  "updatedAt": "2026-12-29T18:56:47.337Z",
+  "lastReviewedMainSha": "82007619fa7d497c0f651d64c834e37a1b43350e",
+  "updatedAt": "2026-12-30T00:18:30.522Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -148,6 +148,29 @@
       "reason": "release-or-ci-chore",
       "subject": "chore(release): 9.1.5",
       "updatedAt": "2026-12-29T18:51:50.741Z"
+    },
+    "7dd3a8377fddcce49dd9c84c43d31d51f6361899": {
+      "status": "rejected",
+      "method": "skip",
+      "reason": "pr-closed-unmerged",
+      "prNumber": "1137",
+      "subject": "fix(ci): sync shared LTS sources on cascade and unblock v9-to-v8 backport queue (#1069)",
+      "updatedAt": "2026-12-30T00:18:28.968Z"
+    },
+    "dbebe3b887b0e380964ac156ee8b8dbfa629a843": {
+      "status": "rejected",
+      "method": "skip",
+      "reason": "pr-closed-unmerged",
+      "prNumber": "1140",
+      "subject": "fix(preview): default builtinMinimum off in allowPreview container apps (#1065)",
+      "updatedAt": "2026-12-30T00:18:29.744Z"
+    },
+    "82007619fa7d497c0f651d64c834e37a1b43350e": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "release-or-ci-chore",
+      "subject": "chore(release): 9.1.6",
+      "updatedAt": "2026-12-30T00:18:30.522Z"
     }
   }
 }
