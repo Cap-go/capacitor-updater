@@ -2694,7 +2694,6 @@ public class DownloadService extends Worker {
                     MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
                     shouldStop
                 );
-                retries.onFileDownloaded();
                 return;
             } catch (Exception error) {
                 if (!isRetryableManifestError(error) || !retries.await(attempt, shouldStop)) throw error;

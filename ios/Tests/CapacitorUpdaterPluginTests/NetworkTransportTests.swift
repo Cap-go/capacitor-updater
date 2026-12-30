@@ -1009,7 +1009,7 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
-    func testManifestSlowTimeoutsDoNotAddAttempts() throws {
+    func testManifestSlowTimeoutsAddOneAttemptAtMost() throws {
         try withOutageUpdater(files: 1) { updater, download in
             // Every request hangs until a 20 s timeout.
             updater.status = { [weak updater] _, _ in
@@ -1017,7 +1017,8 @@ final class NetworkTransportTests: XCTestCase {
                 return nil
             }
             XCTAssertThrowsError(try download())
-            XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts)
+            // The first longer wait opens the window and the next timeout uses it up.
+            XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts + 1)
         }
     }
 
@@ -1088,22 +1089,79 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
-    func testManifestFlappingFilesShareOneOutageBudget() {
+    func testManifestFlappingFilesShareOneWindow() {
         var now: TimeInterval = 0
         let retries = ManifestRetries(clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { false })
-        func fails(_ tries: Int) -> Bool {
-            (1...tries).allSatisfy { retries.wait(afterAttempt: $0, cleanGetFallback: false) }
+        var longWaits: TimeInterval = 0
+        for _ in 0..<500 {
+            // The quick attempts never depend on the window.
+            for attempt in 1..<ManifestRetries.quickAttempts {
+                XCTAssertTrue(retries.wait(afterAttempt: attempt, cleanGetFallback: false))
+            }
+            let start = now
+            var attempt = ManifestRetries.quickAttempts
+            while retries.wait(afterAttempt: attempt, cleanGetFallback: false) { attempt += 1 }
+            longWaits += now - start
         }
-        var recovered = 0
-        // Every file would need all of its attempts.
-        while recovered < 500, fails(ManifestRetries.maxAttempts - 1) {
-            retries.onFileDownloaded()
-            recovered += 1
-        }
-        XCTAssertEqual(recovered, 1)
-        XCTAssertLessThanOrEqual(now, ManifestRetries.outageBudget + 0.05)
-        XCTAssertTrue(fails(ManifestRetries.quickAttempts - 1), "the quick attempts never depend on the budget")
+        XCTAssertGreaterThanOrEqual(longWaits, 6.99)
+        XCTAssertLessThanOrEqual(longWaits, ManifestRetries.longWaitWindow + 0.05)
         XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.maxAttempts, cleanGetFallback: true))
+    }
+
+    func testManifestFilesThatFinishDuringALongWaitDoNotExtendTheWindow() throws {
+        // Files 0 to 2 fail five times each, one after the other. Another file arrives early in each of their long waits.
+        let flaky = 3
+        try withOutageUpdater(files: flaky + 9) { updater, download in
+            let done = (0..<flaky).map { _ in DispatchSemaphore(value: 0) }
+            let others = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var flakyRequests = 0
+            var lastReleased = 0
+            updater.onPause = { _ in
+                lock.lock()
+                let release = flakyRequests % 6 >= ManifestRetries.quickAttempts && lastReleased != flakyRequests
+                lastReleased = flakyRequests
+                lock.unlock()
+                if release {
+                    others.signal()
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+            }
+            updater.status = { file, _ in
+                let index = Int(file.dropFirst("file-".count).dropLast(".js".count)) ?? 0
+                if index >= flaky {
+                    _ = others.wait(timeout: .now() + 5)
+                    return 200
+                }
+                if index > 0 { _ = done[index - 1].wait(timeout: .now() + 15) }
+                lock.lock()
+                flakyRequests += 1
+                let fails = flakyRequests % 6 != 0
+                lock.unlock()
+                if fails { return 503 }
+                done[index].signal()
+                return 200
+            }
+            XCTAssertThrowsError(try download())
+            // The window opens after the two quick waits; the two quick waits of a later file may still follow it.
+            XCTAssertLessThanOrEqual(updater.now, ManifestRetries.longWaitWindow + 2 * 0.94)
+        }
+    }
+
+    func testManifestShutdownInTheLastPauseSendsNoMoreRequests() throws {
+        try withOutageUpdater(files: 1) { updater, download in
+            var isShutDown = false
+            updater.onPause = { [weak updater] seconds in
+                // Only the last pause of a wait is shorter than a full step.
+                guard let updater, updater.requests == ManifestRetries.quickAttempts, seconds < 0.05 else { return }
+                isShutDown = true
+                updater.shutdown()
+            }
+            updater.status = { _, _ in 503 }
+            XCTAssertThrowsError(try download())
+            XCTAssertTrue(isShutDown)
+            XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts)
+        }
     }
 
     private func request(_ path: String, method: String = "GET") -> URLRequest {

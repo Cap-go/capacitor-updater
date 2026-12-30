@@ -394,6 +394,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let splashscreenTimeoutStateLock = NSLock()
     private var splashscreenTimeoutGeneration = 0
     private var splashscreenTimedOut = false
+    /// True while a shown splash still counts down to its timeout.
+    private var splashscreenTimeoutPending = false
     /// Splash generation of each running update check that planned a direct update.
     private var launchCheckGenerations: [Int] = []
     private var autoSplashscreenTimedOut: Bool {
@@ -4877,7 +4879,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         splashscreenTimeoutStateLock.lock()
         defer { splashscreenTimeoutStateLock.unlock() }
         splashscreenTimedOut = true
+        splashscreenTimeoutPending = false
         splashscreenTimeoutGeneration += 1
+    }
+
+    private func setSplashscreenTimeoutPending(_ pending: Bool) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        splashscreenTimeoutPending = pending
     }
 
     private func getSplashscreenTimeoutGeneration() -> Int {
@@ -4908,12 +4917,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    /// True while a direct update that may still install waits on an update check, including one that joined another
-    /// download. Manifest retries read it to keep their waits short; it never changes launch state.
+    /// True while a splash counts down, or a direct update that may still install waits on an update check, including
+    /// one that joined another download. A splash shown again counts even if the running check started before it.
+    /// Manifest retries read it to keep their waits short; it never changes launch state.
     func isLaunchWaitingForUpdate() -> Bool {
         splashscreenTimeoutStateLock.lock()
         defer { splashscreenTimeoutStateLock.unlock() }
-        return !splashscreenTimedOut && launchCheckGenerations.contains(splashscreenTimeoutGeneration)
+        return splashscreenTimeoutPending
+            || (!splashscreenTimedOut && launchCheckGenerations.contains(splashscreenTimeoutGeneration))
     }
 
     private func scheduleSplashscreenTimeout() {
@@ -4932,6 +4943,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.hideSplashscreen()
             }
             self.autoSplashscreenTimeoutWorkItem = workItem
+            self.setSplashscreenTimeoutPending(true)
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(self.autoSplashscreenTimeout), execute: workItem)
         }
 
@@ -4948,6 +4960,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let cancelTimeout = {
             self.autoSplashscreenTimeoutWorkItem?.cancel()
             self.autoSplashscreenTimeoutWorkItem = nil
+            self.setSplashscreenTimeoutPending(false)
         }
 
         if Thread.isMainThread {

@@ -3577,8 +3577,8 @@ class CapacitorUpdaterTests: XCTestCase {
             testPlugin.setWasRecentlyInstalledOrUpdatedForTesting(true)
             testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: timeoutMs)
             useManifestResponse(implementation)
-            XCTAssertTrue(ridesOutManifestOutage(testPlugin, seconds: 5), "no launch is waiting yet")
             let splashTimer = testPlugin.hasSplashscreenTimeoutScheduledForTesting()
+            XCTAssertEqual(ridesOutManifestOutage(testPlugin, seconds: 5), !splashTimer, "only a splash can wait before the check")
             implementation.onDownloadStart = {
                 XCTAssertFalse(self.ridesOutManifestOutage(testPlugin, seconds: 1))
                 XCTAssertFalse(self.ridesOutManifestOutage(testPlugin, seconds: 5))
@@ -3589,6 +3589,9 @@ class CapacitorUpdaterTests: XCTestCase {
 
             XCTAssertEqual(implementation.downloadCalls, 1)
             XCTAssertEqual(testPlugin.reloadCalls, 1, "the direct update still installs immediately")
+            // The splash stays up until the new bundle is ready or its timeout fires.
+            XCTAssertEqual(ridesOutManifestOutage(testPlugin, seconds: 5), !splashTimer)
+            testPlugin.fireSplashscreenTimeoutForTesting()
             XCTAssertTrue(ridesOutManifestOutage(testPlugin, seconds: 5), "the launch no longer waits")
         }
     }
@@ -3598,8 +3601,15 @@ class CapacitorUpdaterTests: XCTestCase {
         defer { implementation.onDownloadStart = nil; clearDelayStorage() }
         useManifestResponse(implementation)
         implementation.onDownloadStart = {
-            // The next cycle clears the timeout flag, but this check still cannot install directly.
-            self.resumeAfterSplashTimeout(testPlugin)
+            testPlugin.fireSplashscreenTimeoutForTesting()
+            XCTAssertTrue(self.ridesOutManifestOutage(testPlugin, seconds: 5))
+            // Back in the app a new splash waits, although this check still cannot install directly.
+            testPlugin.appMovedToBackground()
+            testPlugin.appMovedToForeground()
+            XCTAssertTrue(testPlugin.hasSplashscreenTimeoutScheduledForTesting())
+            XCTAssertFalse(self.ridesOutManifestOutage(testPlugin, seconds: 5))
+            XCTAssertTrue(testPlugin.hasSplashscreenTimeoutScheduledForTesting())
+            testPlugin.fireSplashscreenTimeoutForTesting()
             XCTAssertTrue(self.ridesOutManifestOutage(testPlugin, seconds: 5))
         }
 

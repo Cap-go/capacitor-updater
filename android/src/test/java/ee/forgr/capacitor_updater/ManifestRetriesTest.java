@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -122,14 +123,15 @@ public class ManifestRetriesTest {
     }
 
     @Test
-    public void slowTimeoutsDoNotAddAttempts() throws Exception {
+    public void slowTimeoutsAddOneAttemptAtMost() throws Exception {
         // Every request hangs until a 20 s read timeout.
         serve((path) -> {
             now.addAndGet(20_000);
             return DROP;
         });
         assertFails(manifest(1), false);
-        assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
+        // The first longer wait opens the window and the next timeout uses it up.
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS + 1, requests.get());
     }
 
     @Test
@@ -183,18 +185,98 @@ public class ManifestRetriesTest {
     }
 
     @Test
-    public void flappingFilesShareOneOutageBudget() throws Exception {
+    public void flappingFilesShareOneWindow() throws Exception {
         ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false);
-        int recovered = 0;
-        // Every file would need all of its attempts.
-        while (recovered < 500 && fails(retries, ManifestRetries.MAX_ATTEMPTS - 1)) {
-            retries.onFileDownloaded();
-            recovered++;
+        long longWaits = 0;
+        for (int file = 0; file < 500; file++) {
+            // The quick attempts never depend on the window.
+            assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+            long start = now.get();
+            for (int attempt = ManifestRetries.QUICK_ATTEMPTS; retries.await(attempt, () -> false); attempt++);
+            longWaits += now.get() - start;
         }
-        assertEquals(1, recovered);
-        assertTrue("waited " + now.get(), now.get() <= ManifestRetries.OUTAGE_BUDGET_MS);
-        // The quick attempts never depend on the budget.
-        assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+        assertTrue("waited " + longWaits, longWaits >= 7_000 && longWaits <= ManifestRetries.LONG_WAIT_WINDOW_MS);
+    }
+
+    @Test(timeout = 60_000)
+    public void filesThatFinishDuringALongWaitDoNotExtendTheWindow() throws Exception {
+        // Files 0 to 2 fail five times each, one after the other. Another file arrives early in each of their long waits.
+        final int flaky = 3;
+        CountDownLatch[] done = { new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1) };
+        AtomicInteger flakyRequests = new AtomicInteger();
+        AtomicInteger lastReleased = new AtomicInteger();
+        Semaphore others = new Semaphore(0);
+        ManifestRetries.pause = (ms) -> {
+            now.addAndGet(ms);
+            int request = flakyRequests.get();
+            if (request % 6 >= ManifestRetries.QUICK_ATTEMPTS && lastReleased.getAndSet(request) != request) {
+                others.release();
+                Thread.sleep(100);
+            }
+        };
+        serve((path) -> {
+            int file = Integer.parseInt(path.replaceAll(".*file-(\\d+)\\.js", "$1"));
+            if (file >= flaky) {
+                others.tryAcquire(5, TimeUnit.SECONDS);
+                return 200;
+            }
+            if (file > 0) done[file - 1].await(15, TimeUnit.SECONDS);
+            if (flakyRequests.incrementAndGet() % 6 != 0) return 503;
+            done[file].countDown();
+            return 200;
+        });
+
+        assertFails(manifest(flaky + 9), false);
+
+        // The window opens after the two quick waits; the two quick waits of a later file may still follow it.
+        assertTrue("waited " + now.get(), now.get() <= ManifestRetries.LONG_WAIT_WINDOW_MS + 2 * 940);
+    }
+
+    @Test(timeout = 60_000)
+    public void failureOfAnotherFileInTheLastPauseSendsNoMoreRequests() throws Exception {
+        AtomicBoolean failedInLastPause = new AtomicBoolean();
+        // A wait without a shorter last pause (1 in 50) cannot be recognised: try again.
+        for (int run = 0; run < 10 && !failedInLastPause.get(); run++) {
+            AtomicInteger retried = new AtomicInteger();
+            CountDownLatch lastPause = new CountDownLatch(1);
+            ManifestRetries.pause = (ms) -> {
+                now.addAndGet(ms);
+                if (retried.get() == ManifestRetries.QUICK_ATTEMPTS && ms < 50) {
+                    failedInLastPause.set(true);
+                    lastPause.countDown();
+                    // Time for the 404 to arrive.
+                    Thread.sleep(300);
+                } else if (retried.get() > ManifestRetries.QUICK_ATTEMPTS) {
+                    lastPause.countDown();
+                }
+            };
+            serve((path) -> {
+                if (path.endsWith("/file-1.js")) {
+                    lastPause.await(15, TimeUnit.SECONDS);
+                    return 404;
+                }
+                retried.incrementAndGet();
+                return 503;
+            });
+            assertFails(manifest(2), false);
+            if (failedInLastPause.get()) assertEquals(ManifestRetries.QUICK_ATTEMPTS, retried.get());
+        }
+        assertTrue(failedInLastPause.get());
+    }
+
+    @Test
+    public void stopInTheLastPauseSendsNoMoreRequests() throws Exception {
+        ManifestRetries.pause = (ms) -> {
+            now.addAndGet(ms);
+            if (requests.get() == ManifestRetries.QUICK_ATTEMPTS && ms < 50) stopped.set(true);
+        };
+        serve((path) -> 503);
+        for (int run = 0; run < 10 && !stopped.get(); run++) {
+            requests.set(0);
+            assertFails(manifest(1), false);
+        }
+        assertTrue(stopped.get());
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
     }
 
     @Test

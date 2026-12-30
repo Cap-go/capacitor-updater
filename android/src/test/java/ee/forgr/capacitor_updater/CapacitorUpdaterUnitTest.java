@@ -12345,6 +12345,43 @@ public class CapacitorUpdaterUnitTest {
         }
     }
 
+    @Test
+    public void testManifestRetriesRideOutDropsPastThePausedSplashDeadline() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class);
+            MockedStatic<CapConfig> configMock = mockStatic(CapConfig.class)
+        ) {
+            final Looper mainLooper = mock(Looper.class);
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+            configMock.when(() -> CapConfig.loadDefault(any())).thenReturn(mock(CapConfig.class));
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(persistentQueuedInstallUpdater(), new ArrayList<>());
+            plugin.setAutoUpdateModeForTesting("always");
+            setPrivateField(plugin, "autoSplashscreen", true);
+            setPrivateField(plugin, "autoSplashscreenTimeout", 10_000);
+            plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
+            invokeBackgroundDownload(plugin);
+
+            // The direct download is in flight: the timer pauses, the attempt and its deadline stay.
+            plugin.appMovedToBackground();
+            assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            assertEquals(true, getPrivateField(plugin, "launchSplashAttemptActive"));
+            assertFalse("the launch still waits", ridesOutManifestOutage(plugin, 3_000));
+
+            final long deadline = plugin.monotonicNowMs() - 1;
+            final Object generation = getPrivateField(plugin, "splashscreenTimeoutGeneration");
+            setPrivateField(plugin, "launchSplashDeadlineMs", deadline);
+            assertTrue("nothing waits past the deadline", ridesOutManifestOutage(plugin, 3_000));
+
+            // The retries only looked.
+            assertEquals(true, getPrivateField(plugin, "launchSplashAttemptActive"));
+            assertEquals(deadline, getPrivateField(plugin, "launchSplashDeadlineMs"));
+            assertEquals(generation, getPrivateField(plugin, "splashscreenTimeoutGeneration"));
+            assertEquals(false, getPrivateField(plugin, "autoSplashscreenTimedOut"));
+        }
+    }
+
     private static boolean ridesOutManifestOutage(final CapacitorUpdaterPlugin plugin, final long outageMs) throws Exception {
         final java.util.function.LongSupplier clock = ManifestRetries.clock;
         final ManifestRetries.Pause pause = ManifestRetries.pause;

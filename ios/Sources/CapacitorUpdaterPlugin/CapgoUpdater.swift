@@ -3536,7 +3536,6 @@ import UIKit
         while true {
             do {
                 try downloadManifestFileOnce(task, version: version, bundleId: bundleId, decryptionSession: decryptionSession, resume: resume)
-                retries.onFileDownloaded()
                 return
             } catch {
                 let isResumeRejection = Self.manifestFailureCause(error).domain == Self.manifestResumeErrorDomain

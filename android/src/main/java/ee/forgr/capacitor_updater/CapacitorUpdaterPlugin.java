@@ -2601,7 +2601,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
      */
     boolean isLaunchWaitingForUpdate() {
         synchronized (this.splashscreenTimeoutLock) {
-            if (this.launchSplashAttemptActive) return true;
+            // The deadline also counts while the timer is paused in the background.
+            if (this.launchSplashAttemptActive) return this.monotonicNowMs() < this.launchSplashDeadlineMs;
         }
         final CapgoUpdater.BackgroundDownloadContext check = this.backgroundDownloadContext;
         return (
