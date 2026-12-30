@@ -2855,7 +2855,53 @@ import UIKit
         return fileHash
     }
 
-    private func isManifestEntryAvailableLocally(entry: ManifestEntry, sessionKey: String) -> Bool {
+    /// Directory of the installed bundle, or nil for builtin, missing, or invalid paths.
+    private func currentBundleRoot() -> URL? {
+        let id = getCurrentBundleId()
+        guard !isUsingBuiltin(), id != BundleInfo.ID_BUILTIN, let root = try? getBundleDirectory(id: id) else {
+            return nil
+        }
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) && isDirectory.boolValue ? root : nil
+    }
+
+    /// Regular file at the manifest path inside the installed bundle, or nil. Links out of the bundle are rejected.
+    static func resolveCurrentBundleFile(bundleRoot: URL?, fileName: String) -> URL? {
+        guard let bundleRoot, let file = try? resolveManifestTargetPath(baseDirectory: bundleRoot, fileName: fileName) else {
+            return nil
+        }
+        var info = Darwin.stat()
+        guard Darwin.lstat(file.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              let realRoot = Darwin.realpath(bundleRoot.path, nil) else {
+            return nil
+        }
+        defer { free(realRoot) }
+        guard let realFile = Darwin.realpath(file.path, nil) else {
+            return nil
+        }
+        defer { free(realFile) }
+        return String(cString: realFile).hasPrefix(String(cString: realRoot) + "/") ? file : nil
+    }
+
+    /// Reuses a file of the installed bundle when the delta cache lost it. The bundle may be edited or deleted
+    /// meanwhile, so the file is linked under a temporary name and that exact file is hashed before it reaches `destination`.
+    /// A mismatch must never leave a link at `destination`: the download writes there in place.
+    private func tryReuseCurrentBundleFile(bundleRoot: URL?, fileName: String, to destination: URL, expectedHash: String) -> Bool {
+        guard let source = Self.resolveCurrentBundleFile(bundleRoot: bundleRoot, fileName: fileName) else {
+            return false
+        }
+        let temp = destination.deletingLastPathComponent().appendingPathComponent("capgo-reuse-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        do {
+            try linkOrCopyImmutableFile(from: source, to: temp)
+        } catch {
+            logger.debug("Current bundle file unavailable: \(error.localizedDescription)")
+            return false
+        }
+        return verifyChecksum(file: temp, expectedHash: expectedHash) && Darwin.rename(temp.path, destination.path) == 0
+    }
+
+    private func isManifestEntryAvailableLocally(entry: ManifestEntry, sessionKey: String, currentBundle: URL?) -> Bool {
         guard let fileName = entry.file_name,
               let fileHash = resolveManifestFileHash(entry: entry, sessionKey: sessionKey) else {
             return false
@@ -2886,7 +2932,15 @@ import UIKit
             }
         }
 
-        return builtinFileMatches(builtinFilePath, expectedHash: fileHash)
+        if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
+            return true
+        }
+
+        // Same last local source as the download itself, so the reported size matches what is transferred.
+        guard let bundleFile = Self.resolveCurrentBundleFile(bundleRoot: currentBundle, fileName: fileName) else {
+            return false
+        }
+        return verifyChecksum(file: bundleFile, expectedHash: fileHash)
     }
 
     /// SHA-256 hash-named cache files were verified when written. Existence is
@@ -2916,8 +2970,9 @@ import UIKit
     }
 
     public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
+        let currentBundle = currentBundleRoot()
         return manifest.filter { entry in
-            !isManifestEntryAvailableLocally(entry: entry, sessionKey: sessionKey)
+            !isManifestEntryAvailableLocally(entry: entry, sessionKey: sessionKey, currentBundle: currentBundle)
         }
     }
 
@@ -3298,6 +3353,7 @@ import UIKit
 
         var operations: [Operation] = []
         let builtinIndex = builtinHashes()
+        let currentBundle = currentBundleRoot()
         let taskTracker = ActiveDownloadTaskTracker()
 
         for task in tasks {
@@ -3323,6 +3379,12 @@ import UIKit
                     else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash, hashes: builtinIndex) {
                         try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
                         self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
+                    }
+                    // Try the installed bundle
+                    else if self.tryReuseCurrentBundleFile(
+                        bundleRoot: currentBundle, fileName: task.fileName, to: task.destFilePath, expectedHash: task.finalFileHash
+                    ) {
+                        self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(id)")
                     }
                     // Download
                     else {

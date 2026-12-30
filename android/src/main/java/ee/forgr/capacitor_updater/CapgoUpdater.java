@@ -2274,7 +2274,12 @@ public class CapgoUpdater {
         return fileHash;
     }
 
-    private boolean isManifestEntryAvailableLocally(final JSONObject entry, final String sessionKey, final File cacheFolder) {
+    private boolean isManifestEntryAvailableLocally(
+        final JSONObject entry,
+        final String sessionKey,
+        final File cacheFolder,
+        final File currentBundle
+    ) {
         final String fileName = entry.optString("file_name", "");
         final String fileHash = resolveManifestFileHash(entry, sessionKey);
         if (fileName.isEmpty() || fileHash.isEmpty() || this.context() == null) {
@@ -2312,7 +2317,8 @@ public class CapgoUpdater {
             // Invalid paths cannot be reused from the builtin folder.
         }
 
-        return false;
+        // Same last local source as the download itself, so the reported size matches what is transferred.
+        return verifyChecksum(DownloadService.resolveCurrentBundleFile(currentBundle, fileName), fileHash);
     }
 
     static final String EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -2368,9 +2374,11 @@ public class CapgoUpdater {
     public JSONArray getMissingBundleFiles(final JSONArray manifest, final String sessionKey) throws JSONException {
         final JSONArray missing = new JSONArray();
         final File cacheFolder = this.context() != null ? new File(this.context().getCacheDir(), "capgo_downloads") : null;
+        final File currentBundle =
+            this.prefs != null ? DownloadService.resolveCurrentBundleRoot(this.documentsDir, this.getCurrentBundlePath()) : null;
         for (int i = 0; i < manifest.length(); i++) {
             final JSONObject entry = manifest.getJSONObject(i);
-            if (!isManifestEntryAvailableLocally(entry, sessionKey, cacheFolder)) {
+            if (!isManifestEntryAvailableLocally(entry, sessionKey, cacheFolder, currentBundle)) {
                 missing.put(entry);
             }
         }

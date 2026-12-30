@@ -1591,6 +1591,7 @@ public class DownloadService extends Worker {
             File destFolder = new File(documentsDir, dest);
             File cacheFolder = new File(getApplicationContext().getCacheDir(), "capgo_downloads");
             File builtinFolder = new File(getApplicationContext().getFilesDir(), "public");
+            final File currentBundle = currentBundleRoot(getApplicationContext(), new File(documentsDir));
             AssetManager assets = getApplicationContext().getAssets();
 
             // Ensure directories are created
@@ -1758,6 +1759,12 @@ public class DownloadService extends Worker {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else if (tryCopyBuiltinFile(task.builtinFile, task.targetFile, task.finalFileHash, shouldStop)) {
                                 if (logger != null) logger.debug("using builtin file " + task.fileName);
+                            } else if (shouldStopTransfer(shouldStop)) {
+                                throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                            } else if (
+                                tryCopyCurrentBundleFile(currentBundle, task.fileName, task.targetFile, task.finalFileHash, shouldStop)
+                            ) {
+                                if (logger != null) logger.debug("using current bundle file " + task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else {
@@ -3797,6 +3804,72 @@ public class DownloadService extends Worker {
         }
     }
 
+    /** Persisted state only: a recovered worker has no live plugin. */
+    private static File currentBundleRoot(final Context context, final File documentsDir) {
+        try {
+            final android.content.SharedPreferences prefs = context.getSharedPreferences(
+                com.getcapacitor.plugin.WebView.WEBVIEW_PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            return resolveCurrentBundleRoot(documentsDir, prefs.getString(com.getcapacitor.plugin.WebView.CAP_SERVER_PATH, null));
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    /** Canonical directory of the installed bundle, or {@code null} for builtin, missing, or foreign paths. */
+    static File resolveCurrentBundleRoot(final File documentsDir, final String serverPath) {
+        if (documentsDir == null || serverPath == null || !new File(serverPath).isAbsolute()) {
+            return null;
+        }
+        try {
+            final File stored = new File(serverPath);
+            final File root = CapgoUpdater.resolveBundleDirectory(documentsDir, stored.getName());
+            return root.equals(stored.getCanonicalFile()) && root.isDirectory() ? root : null;
+        } catch (IOException invalid) {
+            return null;
+        }
+    }
+
+    /** Regular file at the manifest path inside the installed bundle, or {@code null}. Symlinks are never followed. */
+    static File resolveCurrentBundleFile(final File bundleRoot, final String fileName) {
+        if (bundleRoot == null || fileName == null) {
+            return null;
+        }
+        try {
+            final String name = fileName.endsWith(".br") ? fileName.substring(0, fileName.length() - 3) : fileName;
+            final File resolved = CapgoUpdater.resolveInsideCanonicalBase(bundleRoot, name);
+            return resolved.equals(new File(bundleRoot, name)) && resolved.isFile() ? resolved : null;
+        } catch (IOException invalid) {
+            return null;
+        }
+    }
+
+    /**
+     * Reuses a file of the installed bundle when the delta cache lost it. The bundle may be edited or deleted
+     * meanwhile, so the bytes are hashed while they are copied: only verified bytes reach {@code dest}.
+     */
+    static boolean tryCopyCurrentBundleFile(
+        final File bundleRoot,
+        final String fileName,
+        final File dest,
+        final String expectedHash,
+        final BooleanSupplier shouldStop
+    ) {
+        if (!CryptoCipher.isSha256Hex(expectedHash) || shouldStopTransfer(shouldStop)) {
+            return false;
+        }
+        final File source = resolveCurrentBundleFile(bundleRoot, fileName);
+        if (source == null || source.length() > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+            return false;
+        }
+        try (InputStream input = new FileInputStream(source)) {
+            return copyStreamIfChecksumMatches(input, dest, expectedHash, shouldStop);
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     static void decompressBrotli(File input, File output, String fileName) throws IOException {
         decompressBrotli(input, output, fileName, null, MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES);
     }
@@ -4027,6 +4100,9 @@ public class DownloadService extends Worker {
         }
     }
 
+    // A temporary file older than this process belongs to a killed run: no live copy can still use it.
+    private static final long PROCESS_LOADED_AT = System.currentTimeMillis();
+
     private void cleanupOrphanedAssetTemps(final File directory) {
         if (directory == null || !directory.isDirectory()) {
             return;
@@ -4035,7 +4111,7 @@ public class DownloadService extends Worker {
         if (children == null) {
             return;
         }
-        final long oneHourAgo = System.currentTimeMillis() - 3600000;
+        final long orphanedBefore = Math.max(PROCESS_LOADED_AT, System.currentTimeMillis() - 3600000);
         for (final File child : children) {
             if (child.isDirectory()) {
                 cleanupOrphanedAssetTemps(child);
@@ -4044,7 +4120,7 @@ public class DownloadService extends Worker {
             final String name = child.getName();
             final boolean orphanedAssetTemp = name.startsWith("capgo_asset_") && name.endsWith(".tmp");
             final boolean orphanedBackup = name.startsWith(".capgo_bak_");
-            if ((orphanedAssetTemp || orphanedBackup) && child.lastModified() < oneHourAgo) {
+            if ((orphanedAssetTemp || orphanedBackup) && child.lastModified() < orphanedBefore) {
                 child.delete();
             }
         }
