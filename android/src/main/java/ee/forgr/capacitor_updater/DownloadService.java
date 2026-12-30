@@ -234,6 +234,23 @@ public class DownloadService extends Worker {
         return true;
     }
 
+    /**
+     * Checks usable space on {@code directory} for a ZIP download, draining pending async deletions when below
+     * {@code requiredBytes}. Throws {@link DownloadRetryException} if stopped during the drain so callers keep
+     * any resumable partial files intact instead of deleting them as an insufficient-space failure.
+     */
+    static long checkZipSpaceWithDrain(File directory, long requiredBytes, java.util.function.BooleanSupplier stopped) {
+        long availableSpace = directory.getUsableSpace();
+        if (requiredBytes > 0 && availableSpace < requiredBytes && CapgoUpdater.hasPendingBundleDeletions()) {
+            CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+            if (stopped != null && stopped.getAsBoolean()) {
+                throw new DownloadRetryException("download_stopped");
+            }
+            availableSpace = directory.getUsableSpace();
+        }
+        return availableSpace;
+    }
+
     public static final String ERROR = "error";
     public static final String VERSION = "version";
     public static final String SESSIONKEY = "sessionkey";
@@ -2408,11 +2425,7 @@ public class DownloadService extends Worker {
         File tempFile = new File(documentsDir, "temp_" + id + ".tmp");
 
         // Check available disk space before starting
-        long availableSpace = target.getParentFile().getUsableSpace();
-        if (availableSpace < MIN_ZIP_FREE_BYTES && CapgoUpdater.hasPendingBundleDeletions()) {
-            CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, this::isStopped);
-            availableSpace = target.getParentFile().getUsableSpace();
-        }
+        long availableSpace = checkZipSpaceWithDrain(target.getParentFile(), MIN_ZIP_FREE_BYTES, this::isStopped);
         if (availableSpace < MIN_ZIP_FREE_BYTES) {
             deleteZipTempFiles(tempFile, infoFile);
             throw new PreRequestRefusalException("insufficient_disk_space");
@@ -2510,11 +2523,8 @@ public class DownloadService extends Worker {
                         : responseBodyLength;
 
                     // Recheck usable space now so space reclaimed by deleting a stale 416 partial is reflected.
-                    availableSpace = new File(documentsDir).getUsableSpace();
-                    if (contentLength > 0 && availableSpace < contentLength * 2 && CapgoUpdater.hasPendingBundleDeletions()) {
-                        CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, this::isStopped);
-                        availableSpace = new File(documentsDir).getUsableSpace();
-                    }
+                    long requiredBytes = contentLength > 0 ? contentLength * 2 : 0;
+                    availableSpace = checkZipSpaceWithDrain(new File(documentsDir), requiredBytes, this::isStopped);
                     // Check if we have enough space for the actual file
                     if (contentLength > 0 && availableSpace < contentLength * 2) {
                         throw new RuntimeException("insufficient_disk_space");

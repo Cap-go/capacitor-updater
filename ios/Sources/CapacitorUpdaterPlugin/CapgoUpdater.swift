@@ -6533,6 +6533,13 @@ import UIKit
                 Self.asyncDeleteLock.unlock()
                 if becameIdle {
                     Self.endAsyncDeleteBackgroundTaskIfNeeded()
+                    Self.asyncDeleteLock.lock()
+                    let hasFollowUpWork = Self.pendingAsyncDeleteCount > 0
+                    let currentEpoch = Self.asyncDeleteActiveEpoch
+                    Self.asyncDeleteLock.unlock()
+                    if hasFollowUpWork {
+                        Self.beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: currentEpoch)
+                    }
                 }
                 Self.asyncDeleteGroup.leave()
             }

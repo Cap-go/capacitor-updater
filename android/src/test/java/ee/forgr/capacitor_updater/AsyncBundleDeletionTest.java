@@ -527,4 +527,52 @@ public class AsyncBundleDeletionTest {
         }
         assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
     }
+
+    @Test
+    public void zipLowSpaceDrainThrowsDownloadStoppedWhenWorkerStops() throws Exception {
+        final File docs = temporary.newFolder("docs-zip-stop");
+        final File spyDocs = spy(docs);
+        doReturn(DownloadService.MIN_ZIP_FREE_BYTES / 4L)
+            .when(spyDocs)
+            .getUsableSpace();
+
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final String id = "bundleI009";
+        populateBundle(updater, id, 10);
+
+        final CountDownLatch unlinkStarted = new CountDownLatch(1);
+        final CountDownLatch allowUnlink = new CountDownLatch(1);
+        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
+            unlinkStarted.countDown();
+            try {
+                assertTrue(allowUnlink.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+
+        try {
+            assertTrue(updater.delete(id, true, false));
+            assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
+            assertTrue(CapgoUpdater.hasPendingBundleDeletions());
+
+            final AtomicBoolean stopped = new AtomicBoolean(false);
+            final Thread stopper = new Thread(() -> {
+                try {
+                    Thread.sleep(60L);
+                } catch (InterruptedException ignored) {}
+                stopped.set(true);
+            });
+            stopper.start();
+
+            final DownloadService.DownloadRetryException err = assertThrows(DownloadService.DownloadRetryException.class, () ->
+                DownloadService.checkZipSpaceWithDrain(spyDocs, DownloadService.MIN_ZIP_FREE_BYTES, stopped::get)
+            );
+            assertEquals("download_stopped", err.getMessage());
+            stopper.join(5_000L);
+        } finally {
+            allowUnlink.countDown();
+        }
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+    }
 }
