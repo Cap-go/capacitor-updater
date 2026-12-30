@@ -2657,6 +2657,20 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
     expect(asString(reentrantGetterCycle)).toBe('a,');
     expect(reentrantGetterReads).toBe(1);
 
+    // Proxy object element overriding toString via get trap must bail cleanly to native join ('a,').
+    const proxyCycle: unknown[] = ['a'];
+    proxyCycle.push(
+      new Proxy(
+        {},
+        {
+          get(target, key, receiver) {
+            return key === 'toString' ? () => proxyCycle.join(',') : Reflect.get(target, key, receiver);
+          },
+        },
+      ),
+    );
+    expect(asString(proxyCycle)).toBe('a,');
+
     // Array.prototype.join is never mutated, even during throwing custom coercions.
     const throwingElem: unknown[] = [
       {

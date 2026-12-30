@@ -57,8 +57,6 @@ export function getReportsSentCount(win: CapStatsWindow): number {
 
 const nativeArrayJoin = Array.prototype.join;
 const nativeArrayToString = Array.prototype.toString;
-const nativeObjectToString = Object.prototype.toString;
-const nativeObjectValueOf = Object.prototype.valueOf;
 
 function hasOwnDataValue(obj: object, key: PropertyKey, expected: unknown): boolean {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
@@ -69,11 +67,8 @@ function hasIntactArrayPrototypes(): boolean {
   return (
     hasOwnDataValue(Array.prototype, 'toString', nativeArrayToString) &&
     hasOwnDataValue(Array.prototype, 'join', nativeArrayJoin) &&
-    hasOwnDataValue(Object.prototype, 'toString', nativeObjectToString) &&
-    hasOwnDataValue(Object.prototype, 'valueOf', nativeObjectValueOf) &&
     Object.getOwnPropertyDescriptor(Array.prototype, Symbol.toPrimitive) === undefined &&
-    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined &&
-    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toStringTag) === undefined
+    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined
   );
 }
 
@@ -85,16 +80,6 @@ function isPlainNativeArray(value: unknown): value is readonly unknown[] {
     Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
     Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
     Object.getOwnPropertyDescriptor(value, 'join') === undefined
-  );
-}
-
-function isPlainDefaultObject(value: object): boolean {
-  return (
-    Object.getPrototypeOf(value) === Object.prototype &&
-    Object.getOwnPropertyDescriptor(value, Symbol.toPrimitive) === undefined &&
-    Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
-    Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
-    Object.getOwnPropertyDescriptor(value, Symbol.toStringTag) === undefined
   );
 }
 
@@ -151,8 +136,6 @@ function appendPlainArrayBounded(
         return nestedStatus;
       }
       continue;
-    } else if (typeof el === 'object' && isPlainDefaultObject(el)) {
-      rendered = '[object Object]';
     } else {
       return 'bail';
     }
