@@ -2918,8 +2918,9 @@ export function commitPushAndOpenPr({
 
   if (dryRun || skipPush) {
     const titleFirstLine = commitMsg.split('\n')[0];
+    const headSha = runGit(['rev-parse', 'HEAD'], { cwd: repoRoot }).trim();
     console.log(`[dry-run] Prepared backport commit on ${branchName} (${method}, ${versionInfo?.toVersion}): ${titleFirstLine}`);
-    return { branch: branchName, sha, method, version: versionInfo?.toVersion || null, dryRun: true };
+    return { branch: branchName, sha, method, version: versionInfo?.toVersion || null, headSha, dryRun: true };
   }
 
   if (requireExistingPr && ghToken && repoSlug) {
@@ -2996,6 +2997,7 @@ export function commitPushAndOpenPr({
     requireExistingPr,
     expectedPrNumber,
     expectedHeadOid: requireExistingPr ? pushedHeadOid : '',
+    publishedHeadSha: pushedHeadOid,
   });
 }
 
@@ -3027,8 +3029,15 @@ function openBackportPr({
   requireExistingPr = false,
   expectedPrNumber = '',
   expectedHeadOid = '',
+  publishedHeadSha = '',
 }) {
-  const result = { branch: branchName, sha, method, version: versionInfo?.toVersion || null };
+  const result = {
+    branch: branchName,
+    sha,
+    method,
+    version: versionInfo?.toVersion || null,
+    headSha: publishedHeadSha || expectedHeadOid || null,
+  };
   if (!ghToken || !repoSlug) return result;
 
   ensureLabels(repoSlug, ghEnv);
@@ -5107,15 +5116,38 @@ function mergeStateEntry(remoteEntry, incomingEntry, baseEntry = null, hasBase =
   return incomingEntry;
 }
 
-export function mergeQueueStates(remoteState, incomingState) {
+export function mergeQueueStates(remoteState, incomingState, options = {}) {
+  const allowPublishedHeads = options?.allowPublishedHeads === true;
   const baseEntries =
     incomingState?.baseEntries && typeof incomingState.baseEntries === 'object' ? incomingState.baseEntries : null;
+  const mergedPublishedHeads = {};
+  if (remoteState?.publishedHeads && typeof remoteState.publishedHeads === 'object') {
+    for (const [branch, entry] of Object.entries(remoteState.publishedHeads)) {
+      if (entry && typeof entry === 'object') {
+        mergedPublishedHeads[branch] = entry;
+      }
+    }
+  }
+  if (allowPublishedHeads && incomingState?.publishedHeads && typeof incomingState.publishedHeads === 'object') {
+    for (const [branch, entry] of Object.entries(incomingState.publishedHeads)) {
+      if (entry === null) {
+        delete mergedPublishedHeads[branch];
+      } else if (entry && typeof entry === 'object') {
+        mergedPublishedHeads[branch] = entry;
+      }
+    }
+  }
+  const hasPublishedHeads = Object.keys(mergedPublishedHeads).length > 0;
   if (!remoteState || typeof remoteState !== 'object') {
-    return {
+    const out = {
       lastReviewedMainSha: incomingState?.lastReviewedMainSha || incomingState?.baseLastReviewedMainSha || null,
       updatedAt: incomingState?.updatedAt || null,
       entries: incomingState?.entries ? { ...incomingState.entries } : {},
     };
+    if (hasPublishedHeads) {
+      out.publishedHeads = mergedPublishedHeads;
+    }
+    return out;
   }
   const remoteEntries = remoteState.entries && typeof remoteState.entries === 'object' ? remoteState.entries : {};
   const incomingEntries =
@@ -5137,11 +5169,15 @@ export function mergeQueueStates(remoteState, incomingState) {
       mergedLastReviewed = incomingState.lastReviewedMainSha;
     }
   }
-  return {
+  const out = {
     lastReviewedMainSha: mergedLastReviewed,
     updatedAt: incomingState?.updatedAt || remoteState.updatedAt || null,
     entries: mergedEntries,
   };
+  if (hasPublishedHeads) {
+    out.publishedHeads = mergedPublishedHeads;
+  }
+  return out;
 }
 
 function isSupersededBudgetEscalation(artifact, incomingState, mergedState) {
@@ -5306,7 +5342,7 @@ function updatePublicationQueue(context) {
   return { incomingState, mergedState, effectiveQueueState: mergedState || existingRemoteState, escalationCheck };
 }
 
-function persistPublicationDelta(context, incomingState, existingRemoteState) {
+function persistPublicationDelta(context, incomingState, existingRemoteState, mergeOptions = {}) {
   const { repoRoot, stateBranch, targetBranch, stateFile, skipPush, v9Cfg, ghToken, secretsToRedact } = context;
   const baseRemoteState = existingRemoteState || {
     lastReviewedMainSha:
@@ -5314,7 +5350,7 @@ function persistPublicationDelta(context, incomingState, existingRemoteState) {
     updatedAt: incomingState.updatedAt || null,
     entries: {},
   };
-  const mergedState = mergeQueueStates(baseRemoteState, incomingState);
+  const mergedState = mergeQueueStates(baseRemoteState, incomingState, mergeOptions);
   const persistRes = persistStateToStateBranch({
     repoRoot,
     stateBranch,
@@ -5635,6 +5671,7 @@ function publishValidatedPatch(context, ref) {
         sha: pr.sha,
         method: pr.method,
         version: pr.versionInfo?.toVersion || null,
+        headSha: ref.matchedRefreshPr.headRefOid,
         dryRun: true,
       };
     }
@@ -5655,6 +5692,7 @@ function publishValidatedPatch(context, ref) {
       requireExistingPr: true,
       expectedPrNumber: ref.refreshPrNumber || String(ref.matchedRefreshPr?.number || ''),
       expectedHeadOid: ref.matchedRefreshPr.headRefOid,
+      publishedHeadSha: ref.matchedRefreshPr.headRefOid,
     });
   }
 
@@ -5812,8 +5850,9 @@ function publishClosePrArtifact(context, queue) {
         updatedAt: new Date().toISOString(),
       },
     },
+    publishedHeads: { [closePr.branchName]: null },
   };
-  persistPublicationDelta(context, skipDelta, baseState);
+  persistPublicationDelta(context, skipDelta, baseState, { allowPublishedHeads: true });
   return { status: 'closed-pr', closedPr, createdPrs: [] };
 }
 
@@ -5844,6 +5883,37 @@ function publishBackportArtifact(options, failedNotices) {
   const publishedPr = pr.method === 'conflict'
     ? publishResolutionDraft(context, ref)
     : publishValidatedPatch(context, ref);
+  if (pr.method !== 'conflict' && publishedPr?.headSha && !publishedPr.dryRun) {
+    const currentState =
+      queue.mergedState ||
+      queue.effectiveQueueState ||
+      readCurrentRemoteQueueState({
+        repoRoot: context.repoRoot,
+        stateBranch: context.stateBranch,
+        targetBranch: context.targetBranch,
+        stateFile: context.stateFile,
+        skipPush: context.skipPush,
+      });
+    const nowIso = new Date().toISOString();
+    persistPublicationDelta(
+      context,
+      {
+        updatedAt: nowIso,
+        entries: {},
+        publishedHeads: {
+          [publishedPr.branch]: {
+            headSha: publishedPr.headSha,
+            sourceSha: pr.sha,
+            prNumber: publishedPr.prNumber ? String(publishedPr.prNumber) : null,
+            version: publishedPr.version || null,
+            updatedAt: nowIso,
+          },
+        },
+      },
+      currentState,
+      { allowPublishedHeads: true },
+    );
+  }
   return publicationResult(artifact, queue, publishedPr);
 }
 
@@ -8567,6 +8637,27 @@ function selfTest({ fast = false } = {}) {
   );
   assert.equal(mergedExplicitDelta.lastReviewedMainSha, '3333333');
 
+  // publishedHeads trust boundary: ignored unless allowPublishedHeads === true
+  const trustedHead = { headSha: 'a'.repeat(40), sourceSha: 'b'.repeat(40), prNumber: '42', version: '8.54.9' };
+  const forgedHead = { headSha: 'f'.repeat(40), sourceSha: 'b'.repeat(40), prNumber: '42', version: '8.54.9' };
+  const ignoredPublishedHeads = mergeQueueStates(
+    { lastReviewedMainSha: '1111111', entries: {}, publishedHeads: { 'backport/v9-to-v8-bbbbbbbb': trustedHead } },
+    { entries: {}, publishedHeads: { 'backport/v9-to-v8-bbbbbbbb': forgedHead, 'backport/v9-to-v8-cccccccc': forgedHead } },
+  );
+  assert.deepEqual(ignoredPublishedHeads.publishedHeads, { 'backport/v9-to-v8-bbbbbbbb': trustedHead });
+  const updatedPublishedHeads = mergeQueueStates(
+    ignoredPublishedHeads,
+    { entries: {}, publishedHeads: { 'backport/v9-to-v8-cccccccc': trustedHead } },
+    { allowPublishedHeads: true },
+  );
+  assert.equal(updatedPublishedHeads.publishedHeads['backport/v9-to-v8-cccccccc']?.headSha, trustedHead.headSha);
+  const deletedPublishedHeads = mergeQueueStates(
+    updatedPublishedHeads,
+    { entries: {}, publishedHeads: { 'backport/v9-to-v8-bbbbbbbb': null, 'backport/v9-to-v8-cccccccc': null } },
+    { allowPublishedHeads: true },
+  );
+  assert.equal(deletedPublishedHeads.publishedHeads, undefined);
+
   // Strict CLI flag parsing
   assert.deepEqual(parseCliArgs([]), { mode: 'run', prepareOnly: false, outputDir: '' });
   assert.deepEqual(parseCliArgs(['--self-test']), { mode: 'self-test' });
@@ -9919,6 +10010,10 @@ function selfTest({ fast = false } = {}) {
       cwd: publishCloneJ,
     });
     assert.match(publishedLogJ, new RegExp(`Backported-from: ${fixShaJ}`));
+    const publishedBranchJ = `backport/v9-to-v8-${fixShaJ.slice(0, 8)}`;
+    const expectedHeadShaJ = runGit(['rev-parse', `origin/${publishedBranchJ}`], { cwd: publishCloneJ }).trim();
+    assert.equal(remoteStateJ.publishedHeads?.[publishedBranchJ]?.headSha, expectedHeadShaJ);
+    assert.equal(remoteStateJ.publishedHeads?.[publishedBranchJ]?.sourceSha, fixShaJ);
 
     // Also verify prepared error writes result.json with fatalError and publish throws it after saving skips
     const artifactErrDirJ = path.join(dirJ, 'artifact-err');

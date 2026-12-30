@@ -96,6 +96,8 @@ const TRANSIENT_STEP_PATTERNS = [
 ];
 
 const ATTENTION_COMMENT_MARKER = '<!-- lts-reconcile-comment -->';
+const ATTENTION_STATE_MARKER_RE = /<!-- lts-reconcile-state:([^\n]+) -->/;
+const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 
 const DETERMINISTIC_PUBLISH_STEP_PATTERNS = [
   /^Pick npm dist-tag$/,
@@ -221,6 +223,20 @@ export function selectPrCiRun(workflowRuns, { prNumber, headSha, headRefName, ba
   return pickLatestRun(matching);
 }
 
+function statusSeverity(state) {
+  const normalized = String(state || '').toLowerCase();
+  if (normalized === 'failure' || normalized === 'error') {
+    return 3;
+  }
+  if (normalized === 'pending') {
+    return 2;
+  }
+  if (normalized === 'success') {
+    return 1;
+  }
+  return 0;
+}
+
 export function tallyCommitStatuses(statusPages) {
   const pages = Array.isArray(statusPages) ? statusPages : [];
   const allStatuses = pages.flatMap((page) => (Array.isArray(page?.statuses) ? page.statuses : []));
@@ -237,7 +253,22 @@ export function tallyCommitStatuses(statusPages) {
     }
     const existingMs = Date.parse(existing.updated_at || existing.created_at || '') || 0;
     const candidateMs = Date.parse(st.updated_at || st.created_at || '') || 0;
-    if (candidateMs >= existingMs) {
+    if (candidateMs > existingMs) {
+      latestByContext.set(key, st);
+      continue;
+    }
+    if (candidateMs < existingMs) {
+      continue;
+    }
+    const existingId = Number(existing.id || 0);
+    const candidateId = Number(st.id || 0);
+    if (Number.isFinite(existingId) && Number.isFinite(candidateId) && existingId > 0 && candidateId > 0 && existingId !== candidateId) {
+      if (candidateId > existingId) {
+        latestByContext.set(key, st);
+      }
+      continue;
+    }
+    if (statusSeverity(st.state) > statusSeverity(existing.state)) {
       latestByContext.set(key, st);
     }
   }
@@ -258,6 +289,23 @@ export function buildAttentionIssueMarker(branch, version) {
   return `<!-- lts-reconcile-issue:${branch}:${version} -->`;
 }
 
+export function buildAttentionStateMarker({ branch, version, headSha, reason, runId, distTagValue }) {
+  const payload = JSON.stringify({
+    branch: String(branch || ''),
+    version: String(version || ''),
+    headSha: String(headSha || ''),
+    reason: String(reason || ''),
+    runId: String(runId || ''),
+    distTag: String(distTagValue || ''),
+  }).replace(/--/g, '\\u002d\\u002d');
+  return `<!-- lts-reconcile-state:${payload} -->`;
+}
+
+function extractAttentionStateMarker(text) {
+  const match = String(text || '').match(ATTENTION_STATE_MARKER_RE);
+  return match ? match[1].trim() : null;
+}
+
 function normalizeBodyForCompare(text) {
   return String(text || '').replace(/\r\n/g, '\n').trim();
 }
@@ -267,20 +315,95 @@ export function shouldSkipAttentionComment({ issueBody = '', comments = [], next
   if (!normalizedNext) {
     return true;
   }
+  let latestText = '';
   const list = Array.isArray(comments) ? comments : [];
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const commentBody = normalizeBodyForCompare(list[i]?.body);
     if (commentBody.includes(ATTENTION_COMMENT_MARKER)) {
-      return commentBody === normalizedNext;
+      latestText = commentBody;
+      break;
     }
   }
-  const normalizedIssueBody = normalizeBodyForCompare(issueBody);
-  return normalizedIssueBody === normalizedNext;
+  if (!latestText) {
+    latestText = normalizeBodyForCompare(issueBody);
+  }
+  const latestState = extractAttentionStateMarker(latestText);
+  const nextState = extractAttentionStateMarker(normalizedNext);
+  if (latestState !== null && nextState !== null) {
+    return latestState === nextState;
+  }
+  return latestText === normalizedNext;
+}
+
+export function isPublishedHeadVerified(publishedHeads, { headRefName, headRefOid, sourceSha, prNumber }) {
+  if (!publishedHeads || typeof publishedHeads !== 'object') {
+    return false;
+  }
+  const record = publishedHeads[headRefName];
+  if (!record || typeof record !== 'object') {
+    return false;
+  }
+  const recHeadSha = String(record.headSha || '').trim();
+  const recSourceSha = String(record.sourceSha || '').trim().toLowerCase();
+  if (!FULL_SHA_RE.test(recHeadSha) || recHeadSha !== headRefOid) {
+    return false;
+  }
+  if (!FULL_SHA_RE.test(recSourceSha) || recSourceSha !== String(sourceSha || '').trim().toLowerCase()) {
+    return false;
+  }
+  if (record.prNumber !== null && record.prNumber !== undefined && String(record.prNumber).trim() !== '') {
+    if (String(record.prNumber).trim() !== String(prNumber).trim()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function findHighestTagForMajor(existingTags, targetMajor) {
+  const majorNum = Number(targetMajor);
+  if (!Number.isInteger(majorNum) || !existingTags) {
+    return null;
+  }
+  let bestTag = null;
+  let bestParsed = null;
+  for (const rawTag of existingTags) {
+    const normalized = String(rawTag || '').trim().replace(/^v/, '');
+    const parsed = parseVersionTriple(normalized);
+    if (!parsed || parsed[0] !== majorNum) {
+      continue;
+    }
+    if (!bestParsed || compareVersionTriples(parsed, bestParsed) > 0) {
+      bestParsed = parsed;
+      bestTag = normalized;
+    }
+  }
+  return bestTag;
+}
+
+export function computeTargetVersionFloor({ targetVersion, targetMajor, existingTags }) {
+  if (!isVersionMatchingMajor(targetVersion, targetMajor)) {
+    return null;
+  }
+  const highestTag = findHighestTagForMajor(existingTags, targetMajor);
+  if (!highestTag) {
+    return String(targetVersion).trim();
+  }
+  return compareSemver(highestTag, targetVersion) > 0 ? highestTag : String(targetVersion).trim();
 }
 
 export function classifyPublishRunFailure(failedJobs, runConclusion) {
   const jobs = Array.isArray(failedJobs) ? failedJobs : [];
   const conclusion = String(runConclusion || '').toLowerCase();
+  for (const job of jobs) {
+    const steps = Array.isArray(job?.steps) ? job.steps : [];
+    for (const step of steps) {
+      const stepName = String(step?.name || '').trim();
+      const stepConclusion = String(step?.conclusion || '').toLowerCase();
+      if (/^Stage publish to npm$/.test(stepName) && stepConclusion === 'success') {
+        return { retryable: false, mode: null, stageSucceeded: true, reason: 'post-stage-publish-failure' };
+      }
+    }
+  }
   let sawFailureOrTimeout = false;
   for (const job of jobs) {
     const jobConclusion = String(job?.conclusion || '').toLowerCase();
@@ -288,29 +411,29 @@ export function classifyPublishRunFailure(failedJobs, runConclusion) {
       sawFailureOrTimeout = true;
     }
     const failingSteps = Array.isArray(job?.steps)
-      ? job.steps.filter((step) => FAILED_RUN_CONCLUSIONS.has(String(step?.conclusion || '').toLowerCase()))
+      ? job.steps.filter((step) => {
+          const stepConclusion = String(step?.conclusion || '').toLowerCase();
+          return stepConclusion === 'failure' || stepConclusion === 'timed_out';
+        })
       : [];
     for (const step of failingSteps) {
       const stepName = String(step?.name || '').trim();
-      const stepConclusion = String(step?.conclusion || '').toLowerCase();
-      if (stepConclusion === 'failure' || stepConclusion === 'timed_out') {
-        sawFailureOrTimeout = true;
-      }
+      sawFailureOrTimeout = true;
       if (DETERMINISTIC_PUBLISH_STEP_PATTERNS.some((re) => re.test(stepName))) {
-        return { retryable: false, mode: null, reason: 'publish-deterministic-failure' };
+        return { retryable: false, mode: null, stageSucceeded: false, reason: 'publish-deterministic-failure' };
       }
       if (!TRANSIENT_PUBLISH_STEP_PATTERNS.some((re) => re.test(stepName))) {
-        return { retryable: false, mode: null, reason: 'publish-failed' };
+        return { retryable: false, mode: null, stageSucceeded: false, reason: 'publish-failed' };
       }
     }
   }
   if (sawFailureOrTimeout) {
-    return { retryable: true, mode: 'failed', reason: 'transient-publish-failure' };
+    return { retryable: true, mode: 'failed', stageSucceeded: false, reason: 'transient-publish-failure' };
   }
   if (conclusion === 'cancelled') {
-    return { retryable: true, mode: 'full', reason: 'publish-cancelled' };
+    return { retryable: true, mode: 'full', stageSucceeded: false, reason: 'publish-cancelled' };
   }
-  return { retryable: false, mode: null, reason: 'publish-failed' };
+  return { retryable: false, mode: null, stageSucceeded: false, reason: 'publish-failed' };
 }
 
 export function compareSemver(a, b) {
@@ -418,6 +541,7 @@ export function evaluateBackportPrForReconcile(pr, context) {
     skipCommits = new Set(),
     protectedPaths = PROTECTED_PATHS,
     allowedPrAuthors = new Set([BOT_NAME]),
+    publishedHeads = null,
     autoMergeCleanPrs = true,
     maxRerunAttempts = DEFAULT_MAX_RERUN_ATTEMPTS,
     isSourceAncestorOfMain = false,
@@ -467,6 +591,16 @@ export function evaluateBackportPrForReconcile(pr, context) {
     return { action: 'skip', reason: 'source-in-skip-list' };
   }
   if (
+    !isPublishedHeadVerified(publishedHeads, {
+      headRefName: pr.headRefName,
+      headRefOid: pr.headRefOid,
+      sourceSha,
+      prNumber: pr.number,
+    })
+  ) {
+    return { action: 'skip', reason: 'unverified-published-head' };
+  }
+  if (
     pr.changedFilesCount != null &&
     pr.fetchedFilesCount != null &&
     pr.fetchedFilesCount !== pr.changedFilesCount
@@ -484,15 +618,18 @@ export function evaluateBackportPrForReconcile(pr, context) {
     return { action: 'skip', reason: `protected-path:${touchedProtected}` };
   }
   const headParsed = parseVersionTriple(pr.headVersion);
-  const targetParsed = parseVersionTriple(targetVersion);
-  if (!headParsed || !targetParsed || headParsed[0] !== Number(targetMajor)) {
-    return { action: 'skip', reason: 'invalid-head-version' };
+  const versionFloor = computeTargetVersionFloor({ targetVersion, targetMajor, existingTags });
+  if (!versionFloor) {
+    return { action: 'skip', reason: 'invalid-target-version' };
   }
-  if (compareVersionTriples(headParsed, targetParsed) <= 0) {
-    return { action: 'skip', reason: 'stale-head-version' };
+  if (!headParsed || headParsed[0] !== Number(targetMajor)) {
+    return { action: 'skip', reason: 'invalid-head-version' };
   }
   if (existingTags.has(pr.headVersion)) {
     return { action: 'skip', reason: 'version-already-tagged' };
+  }
+  if (compareVersionTriples(headParsed, parseVersionTriple(versionFloor)) <= 0) {
+    return { action: 'skip', reason: 'stale-head-version' };
   }
   if (pr.hasChangesRequested === true) {
     return { action: 'skip', reason: 'changes-requested' };
@@ -655,6 +792,9 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   }
   const latestPublish = pickLatestRun(matchingPublishRuns);
   if (!latestPublish) {
+    if (matchingBumpRuns.some((run) => ACTIVE_RUN_STATUSES.has(String(run.status || '').toLowerCase()))) {
+      return { action: 'wait', reason: 'bump-in-progress', branch, version, headSha };
+    }
     const latestSuccessBump = pickLatestRun(
       matchingBumpRuns.filter((run) => String(run.conclusion || '').toLowerCase() === 'success'),
     );
@@ -677,6 +817,30 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   const publishAttempt = Number(latestPublish.runAttempt ?? latestPublish.run_attempt ?? 1);
   if (FAILED_RUN_CONCLUSIONS.has(publishConclusion)) {
     const classification = classifyPublishRunFailure(latestPublish.failedJobs || [], publishConclusion);
+    if (classification.stageSucceeded) {
+      const completedAtMs =
+        Date.parse(
+          latestPublish.updatedAt || latestPublish.updated_at || latestPublish.createdAt || latestPublish.created_at || '',
+        ) || 0;
+      if (completedAtMs > 0 && nowMs - completedAtMs < publishGraceMs) {
+        return {
+          action: 'wait',
+          reason: 'awaiting-npm-stage-approval-after-post-stage-failure',
+          branch,
+          version,
+          headSha,
+          runId: String(latestPublish.id),
+        };
+      }
+      return {
+        action: 'open-issue',
+        reason: 'post-stage-publish-failure',
+        branch,
+        version,
+        headSha,
+        runId: String(latestPublish.id),
+      };
+    }
     if (publishAttempt < maxRerunAttempts && classification.retryable) {
       return {
         action: classification.mode === 'full' ? 'rerun-publish' : 'rerun-failed-publish',
@@ -799,7 +963,7 @@ function getTagCreatedAtMs(repoRoot, tag) {
 function listExistingTags(repoRoot) {
   const res = runGit(['tag', '--list'], { cwd: repoRoot });
   if (!res.ok) {
-    return new Set();
+    throw new Error(`Could not list git tags in ${repoRoot}: ${formatCommandOutput(res, 300)}`);
   }
   return new Set(
     res.stdout
@@ -807,6 +971,60 @@ function listExistingTags(repoRoot) {
       .map((line) => line.trim())
       .filter(Boolean),
   );
+}
+
+function fetchLiveRemoteTags(repoSlug, ghEnv, secrets) {
+  const refs = runGhPaginatedArray(`repos/${repoSlug}/git/matching-refs/tags?per_page=100`, {
+    env: ghEnv,
+    secrets,
+  });
+  const tags = new Set();
+  for (const entry of refs) {
+    const refName = String(entry?.ref || '');
+    if (refName.startsWith('refs/tags/')) {
+      tags.add(refName.slice('refs/tags/'.length));
+    }
+  }
+  return tags;
+}
+
+function doesRemoteTagExist(repoSlug, tag, ghEnv, secrets) {
+  const res = runCmd('gh', ['api', `repos/${repoSlug}/git/ref/tags/${encodeURIComponent(tag)}`], {
+    env: ghEnv,
+    secrets,
+  });
+  if (res.ok) {
+    return true;
+  }
+  const output = redactSecrets(formatCommandOutput(res, 300), secrets);
+  if (/HTTP 404|\bNot Found\b/i.test(output)) {
+    return false;
+  }
+  throw new Error(`Failed checking remote tag ${tag}: ${output}`);
+}
+
+function fetchPublishedHeads(repoSlug, stateBranch, stateFile, ghEnv, secrets) {
+  const encodedPath = String(stateFile)
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  const res = runCmd('gh', ['api', `repos/${repoSlug}/contents/${encodedPath}?ref=${encodeURIComponent(stateBranch)}`], {
+    env: ghEnv,
+    secrets,
+  });
+  if (!res.ok) {
+    const output = redactSecrets(formatCommandOutput(res, 300), secrets);
+    if (/HTTP 404|\bNot Found\b|No commit found for the ref/i.test(output)) {
+      return {};
+    }
+    throw new Error(`Failed to fetch publishedHeads from ${stateBranch}:${stateFile}: ${output}`);
+  }
+  const payload = JSON.parse(res.stdout.trim() || '{}');
+  if (!payload?.content) {
+    return {};
+  }
+  const parsed = JSON.parse(Buffer.from(payload.content, 'base64').toString('utf8'));
+  return parsed?.publishedHeads && typeof parsed.publishedHeads === 'object' ? parsed.publishedHeads : {};
 }
 
 async function fetchNpmPackageMetadata(pkgName) {
@@ -1022,6 +1240,9 @@ function reconcileOpenBackportPrs({
   }
 
   const allowedPrAuthors = resolveAllowedPrAuthors(ghEnv, secrets);
+  const stateBranch = v9Cfg.stateBranch || `backport/v9-to-${targetBranch}-state`;
+  const stateFile = v9Cfg.stateFile || '.github/v9-backport-state.json';
+  const publishedHeads = fetchPublishedHeads(repoSlug, stateBranch, stateFile, ghEnv, secrets);
   let merged = null;
   const rerunIds = [];
   const errors = [];
@@ -1120,6 +1341,7 @@ function reconcileOpenBackportPrs({
           skipCommits,
           protectedPaths: PROTECTED_PATHS,
           allowedPrAuthors,
+          publishedHeads,
           autoMergeCleanPrs,
           maxRerunAttempts,
           isSourceAncestorOfMain,
@@ -1146,6 +1368,18 @@ function reconcileOpenBackportPrs({
           );
           continue;
         }
+        const liveTags = fetchLiveRemoteTags(repoSlug, ghEnv, secrets);
+        const liveFloor = computeTargetVersionFloor({
+          targetVersion,
+          targetMajor,
+          existingTags: liveTags,
+        });
+        if (!liveFloor || compareSemver(headVersion, liveFloor) <= 0) {
+          console.log(
+            `Skipping auto-merge of PR #${prNumber} (${headRefName}): version ${headVersion} is not above live ${targetBranch} floor ${liveFloor || 'invalid'}.`,
+          );
+          continue;
+        }
         if (dryRun) {
           console.log(
             `[dry-run] Would auto-merge clean backport PR #${prNumber} (${headRefName}, ${headVersion}) at ${headRefOid.slice(0, 8)} onto ${targetBranch}.`,
@@ -1159,9 +1393,10 @@ function reconcileOpenBackportPrs({
           { env: ghEnv, secrets },
         );
         if (!mergeRes.ok) {
-          console.warn(
-            `Could not auto-merge PR #${prNumber} (${headRefName}): ${redactSecrets(formatCommandOutput(mergeRes, 400), secrets)}`,
-          );
+          const detail = redactSecrets(formatCommandOutput(mergeRes, 400), secrets);
+          const errorMsg = `PR #${prNumber} (${headRefName}): failed to auto-merge: ${detail}`;
+          console.warn(errorMsg);
+          errors.push(errorMsg);
           continue;
         }
         console.log(`Auto-merged clean backport PR #${prNumber} (${headRefName}, ${headVersion}) onto ${targetBranch}.`);
@@ -1182,9 +1417,10 @@ function reconcileOpenBackportPrs({
           secrets,
         });
         if (!rerunRes.ok) {
-          console.warn(
-            `Could not rerun failed CI run ${decision.runId} for PR #${prNumber}: ${redactSecrets(formatCommandOutput(rerunRes, 400), secrets)}`,
-          );
+          const detail = redactSecrets(formatCommandOutput(rerunRes, 400), secrets);
+          const errorMsg = `PR #${prNumber} (${headRefName}): failed to rerun CI run ${decision.runId}: ${detail}`;
+          console.warn(errorMsg);
+          errors.push(errorMsg);
         } else {
           console.log(`Triggered --failed rerun for backport PR #${prNumber} CI run ${decision.runId}.`);
           rerunIds.push(decision.runId);
@@ -1205,8 +1441,10 @@ function reconcileOpenBackportPrs({
 
 function formatAttentionIssueBody({ repoSlug, branch, version, headSha, npmTag, reason, runId, distTagValue, errorDetail }) {
   const marker = buildAttentionIssueMarker(branch, version);
+  const stateMarker = buildAttentionStateMarker({ branch, version, headSha, reason, runId, distTagValue });
   return [
     marker,
+    stateMarker,
     ATTENTION_COMMENT_MARKER,
     `Automated LTS release reconciliation detected an issue for \`${branch}\` version \`${version}\` (\`${String(headSha || '').slice(0, 10) || 'unknown'}\`, npm dist-tag \`${npmTag}\`).`,
     '',
@@ -1276,7 +1514,7 @@ export async function reconcileLtsReleases(options = {}) {
 
   const rootPkg = options.pkgName ? { name: options.pkgName } : readJsonFromGitRef(repoRoot, 'origin/main', 'package.json');
   const pkgName = rootPkg?.name || '@capgo/capacitor-updater';
-  const existingTags = options.existingTags || listExistingTags(repoRoot);
+  const existingTags = options.existingTags || fetchLiveRemoteTags(repoSlug, ghEnv, secrets);
   const errors = [];
 
   // Phase 1: Reconcile open automated v9 -> v8 backport PRs
@@ -1362,7 +1600,7 @@ export async function reconcileLtsReleases(options = {}) {
       const branchPkg = readJsonFromGitRef(repoRoot, `origin/${branch}`, 'package.json');
       version = branchPkg?.version || '';
       const validVersion = isVersionMatchingMajor(version, expectedMajor);
-      const tagExists = Boolean(validVersion && existingTags.has(version));
+      let tagExists = Boolean(validVersion && existingTags.has(version));
       const tagCreatedAtMs = tagExists ? getTagCreatedAtMs(repoRoot, version) : 0;
 
       let bumpRuns = [];
@@ -1379,7 +1617,15 @@ export async function reconcileLtsReleases(options = {}) {
               run.failedJobs = summarizeRunJobs(repoSlug, run.id, ghEnv, secrets);
             }
           }
-        } else {
+          if (
+            String(pickLatestRun(bumpRuns)?.conclusion || '').toLowerCase() === 'success' &&
+            doesRemoteTagExist(repoSlug, version, ghEnv, secrets)
+          ) {
+            tagExists = true;
+            existingTags.add(version);
+          }
+        }
+        if (tagExists) {
           const published = Object.prototype.hasOwnProperty.call(npmMeta.versions || {}, version);
           const distTagVersion = npmMeta.distTags?.[npmTag] || '';
           const distTagParsed = parseVersionTriple(distTagVersion);
@@ -1398,7 +1644,7 @@ export async function reconcileLtsReleases(options = {}) {
                 run.failedJobs = summarizeRunJobs(repoSlug, run.id, ghEnv, secrets);
               }
             }
-            if (publishRuns.length === 0) {
+            if (publishRuns.length === 0 && bumpRuns.length === 0) {
               const bumpPayload = runGhJson(
                 ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
                 { env: ghEnv, secrets },
@@ -1646,6 +1892,36 @@ async function runSelfTestAsync() {
     ]),
     { failingChecks: 1, pendingChecks: 1 },
   );
+  // Conservative same-timestamp tie-breaking
+  assert.deepEqual(
+    tallyCommitStatuses([
+      { statuses: [{ id: 12, context: 'ci/tie', state: 'failure', updated_at: '2026-12-30T02:00:00Z' }] },
+      { statuses: [{ id: 11, context: 'ci/tie', state: 'success', updated_at: '2026-12-30T02:00:00Z' }] },
+    ]),
+    { failingChecks: 1, pendingChecks: 0 },
+  );
+  assert.deepEqual(
+    tallyCommitStatuses([
+      { statuses: [{ id: 11, context: 'ci/tie', state: 'success', updated_at: '2026-12-30T02:00:00Z' }] },
+      { statuses: [{ id: 12, context: 'ci/tie', state: 'failure', updated_at: '2026-12-30T02:00:00Z' }] },
+    ]),
+    { failingChecks: 1, pendingChecks: 0 },
+  );
+  assert.deepEqual(
+    tallyCommitStatuses([
+      { statuses: [{ id: 11, context: 'ci/tie', state: 'failure', updated_at: '2026-12-30T02:00:00Z' }] },
+      { statuses: [{ id: 12, context: 'ci/tie', state: 'success', updated_at: '2026-12-30T02:00:00Z' }] },
+    ]),
+    { failingChecks: 0, pendingChecks: 0 },
+  );
+  assert.deepEqual(
+    tallyCommitStatuses([
+      { statuses: [{ context: 'ci/tie', state: 'failure', updated_at: '2026-12-30T02:00:00Z' }] },
+      { statuses: [{ context: 'ci/tie', state: 'success', updated_at: '2026-12-30T02:00:00Z' }] },
+    ]),
+    { failingChecks: 1, pendingChecks: 0 },
+  );
+  assert.throws(() => listExistingTags('/nonexistent-git-dir-for-self-test'));
 
   // 2. isTransientFlakeFailure
   assert.equal(isTransientFlakeFailure([]), false);
@@ -1730,7 +2006,7 @@ async function runSelfTestAsync() {
         [{ conclusion: 'failure', steps: [{ name: stepName, conclusion: 'failure' }] }],
         'failure',
       ),
-      { retryable: false, mode: null, reason: 'publish-deterministic-failure' },
+      { retryable: false, mode: null, stageSucceeded: false, reason: 'publish-deterministic-failure' },
     );
   }
   assert.deepEqual(
@@ -1738,11 +2014,12 @@ async function runSelfTestAsync() {
       [{ conclusion: 'failure', steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }] }],
       'failure',
     ),
-    { retryable: true, mode: 'failed', reason: 'transient-publish-failure' },
+    { retryable: true, mode: 'failed', stageSucceeded: false, reason: 'transient-publish-failure' },
   );
   assert.deepEqual(classifyPublishRunFailure([], 'cancelled'), {
     retryable: true,
     mode: 'full',
+    stageSucceeded: false,
     reason: 'publish-cancelled',
   });
 
@@ -1784,6 +2061,13 @@ async function runSelfTestAsync() {
     skipCommits: new Set(),
     protectedPaths: PROTECTED_PATHS,
     allowedPrAuthors: new Set([BOT_NAME]),
+    publishedHeads: {
+      [basePr.headRefName]: {
+        headSha: basePr.headRefOid,
+        sourceSha: srcSha,
+        prNumber: String(basePr.number),
+      },
+    },
     autoMergeCleanPrs: true,
     maxRerunAttempts: 4,
     isSourceAncestorOfMain: true,
@@ -1794,6 +2078,44 @@ async function runSelfTestAsync() {
   };
 
   assert.equal(evaluateBackportPrForReconcile(basePr, baseCtx).action, 'merge');
+  assert.equal(
+    evaluateBackportPrForReconcile(basePr, { ...baseCtx, publishedHeads: {} }).reason,
+    'unverified-published-head',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(basePr, {
+      ...baseCtx,
+      publishedHeads: {
+        [basePr.headRefName]: { headSha: 'd'.repeat(40), sourceSha: srcSha, prNumber: String(basePr.number) },
+      },
+    }).reason,
+    'unverified-published-head',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(basePr, {
+      ...baseCtx,
+      publishedHeads: {
+        [basePr.headRefName]: { headSha: basePr.headRefOid, sourceSha: 'e'.repeat(40), prNumber: String(basePr.number) },
+      },
+    }).reason,
+    'unverified-published-head',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(basePr, {
+      ...baseCtx,
+      publishedHeads: {
+        [basePr.headRefName]: { headSha: basePr.headRefOid, sourceSha: srcSha, prNumber: '9999' },
+      },
+    }).reason,
+    'unverified-published-head',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, headVersion: '8.54.14' },
+      { ...baseCtx, targetVersion: '8.54.13', existingTags: new Set(['8.54.15']) },
+    ).reason,
+    'stale-head-version',
+  );
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, authorLogin: 'random-writer' }, baseCtx).reason, 'untrusted-pr-author');
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, isDraft: true }, baseCtx).reason, 'draft-pr');
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, commitCount: 2 }, baseCtx).reason, 'not-single-commit');
@@ -2214,6 +2536,161 @@ async function runSelfTestAsync() {
       nextBody: bodyA,
     }),
     false,
+  );
+  const stateBody1 = formatAttentionIssueBody({
+    repoSlug: 'Cap-go/capacitor-updater',
+    branch: 'v8',
+    version: '8.54.12',
+    headSha,
+    npmTag: 'lts-v8',
+    reason: 'rerun-rejected',
+    runId: '123',
+    distTagValue: '8.54.11',
+    errorDetail: 'HTTP 500 request-id=aaa',
+  });
+  const stateBody1NewReqId = formatAttentionIssueBody({
+    repoSlug: 'Cap-go/capacitor-updater',
+    branch: 'v8',
+    version: '8.54.12',
+    headSha,
+    npmTag: 'lts-v8',
+    reason: 'rerun-rejected',
+    runId: '123',
+    distTagValue: '8.54.11',
+    errorDetail: 'HTTP 500 request-id=bbb',
+  });
+  const stateBody2 = formatAttentionIssueBody({
+    repoSlug: 'Cap-go/capacitor-updater',
+    branch: 'v8',
+    version: '8.54.12',
+    headSha,
+    npmTag: 'lts-v8',
+    reason: 'publish-failed',
+    runId: '124',
+    distTagValue: '8.54.11',
+    errorDetail: 'HTTP 500 request-id=ccc',
+  });
+  assert.equal(shouldSkipAttentionComment({ issueBody: stateBody1, comments: [], nextBody: stateBody1NewReqId }), true);
+  assert.equal(
+    shouldSkipAttentionComment({
+      issueBody: stateBody1,
+      comments: [{ body: stateBody2 }],
+      nextBody: stateBody1NewReqId,
+    }),
+    false,
+  );
+
+  // 5b. Post-stage publish failure & cancelled Build step & active bump with visible lightweight tag
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        publishRuns: [
+          {
+            id: 16,
+            head_branch: '5.54.19',
+            status: 'completed',
+            conclusion: 'failure',
+            run_attempt: 1,
+            updated_at: new Date(now - 5 * 60_000).toISOString(),
+            failedJobs: [
+              {
+                conclusion: 'failure',
+                steps: [
+                  { name: 'Stage publish to npm', conclusion: 'success' },
+                  { name: 'Create GitHub release', conclusion: 'failure' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      branchCtx,
+    ).reason,
+    'awaiting-npm-stage-approval-after-post-stage-failure',
+  );
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        publishRuns: [
+          {
+            id: 17,
+            head_branch: '5.54.19',
+            status: 'completed',
+            conclusion: 'failure',
+            run_attempt: 1,
+            updated_at: new Date(now - 45 * 60_000).toISOString(),
+            failedJobs: [
+              {
+                conclusion: 'failure',
+                steps: [
+                  { name: 'Stage publish to npm', conclusion: 'success' },
+                  { name: 'Create GitHub release', conclusion: 'failure' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      branchCtx,
+    ).reason,
+    'post-stage-publish-failure',
+  );
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        publishRuns: [
+          {
+            id: 18,
+            head_branch: '5.54.19',
+            status: 'completed',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            failedJobs: [{ conclusion: 'cancelled', steps: [{ name: 'Build', conclusion: 'cancelled' }] }],
+          },
+        ],
+      },
+      branchCtx,
+    ).action,
+    'rerun-publish',
+  );
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        tagCreatedAtMs: now - 6 * 3600_000,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        bumpRuns: [{ id: 19, headSha, status: 'in_progress', conclusion: '' }],
+        publishRuns: [],
+      },
+      branchCtx,
+    ).reason,
+    'bump-in-progress',
   );
 
   // 6. reconcileLtsReleases: runV9Backport=false skips Phase 1, and v8 error does not block v7/v6/v5
