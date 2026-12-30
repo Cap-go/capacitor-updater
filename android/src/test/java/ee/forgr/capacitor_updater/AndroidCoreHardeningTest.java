@@ -7808,7 +7808,7 @@ public class AndroidCoreHardeningTest {
         File docs = temporary.newFolder("two-workers");
         File cache = new File(context.getCacheDir(), "capgo_downloads");
         String id = "shared-id";
-        byte[] first = new byte[65537];
+        byte[] first = new byte[DownloadService.MANIFEST_INLINE_MAX_BYTES + 1];
         new java.util.Random(27).nextBytes(first);
         byte[] second = "second version".getBytes(StandardCharsets.UTF_8);
         var release = new java.util.concurrent.CountDownLatch(1);

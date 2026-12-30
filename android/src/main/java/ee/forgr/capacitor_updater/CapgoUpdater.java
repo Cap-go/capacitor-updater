@@ -1932,21 +1932,56 @@ public class CapgoUpdater {
         return resolveInsideCanonicalBase(baseDirectory.getCanonicalFile(), relativePath);
     }
 
-    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+    static File resolveInsideFreshCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+        if (canonicalBase == null) {
+            throw new IOException("Invalid base directory");
+        }
         if (relativePath == null || relativePath.isEmpty()) {
             throw new IOException("Invalid empty path");
         }
-        if (relativePath.contains("\\") || relativePath.indexOf('\0') >= 0) {
-            throw new IOException("Invalid path separator");
-        }
-        if (containsPathTraversalSegment(relativePath)) {
-            throw new IOException("Path traversal segments are not allowed");
-        }
-        if (new File(relativePath).isAbsolute()) {
+        final int len = relativePath.length();
+        if (relativePath.charAt(0) == '/' || (File.separatorChar != '/' && new File(relativePath).isAbsolute())) {
             throw new IOException("Absolute paths are not allowed");
         }
+        final String basePath = canonicalBase.getPath();
+        final String normalizedBasePath = basePath.endsWith(File.separator) ? basePath : basePath + File.separator;
+        final StringBuilder normalized = new StringBuilder(normalizedBasePath.length() + len);
+        normalized.append(normalizedBasePath);
+        int segmentCount = 0;
+        int start = 0;
+        for (int i = 0; i <= len; i++) {
+            final char c = i < len ? relativePath.charAt(i) : '/';
+            if (c == '\\' || c == '\0') {
+                throw new IOException("Invalid path separator");
+            }
+            if (c == '/') {
+                final int segLen = i - start;
+                if (segLen == 2 && relativePath.charAt(start) == '.' && relativePath.charAt(start + 1) == '.') {
+                    throw new IOException("Path traversal segments are not allowed");
+                }
+                if (segLen > 0 && !(segLen == 1 && relativePath.charAt(start) == '.')) {
+                    if (segmentCount > 0) {
+                        normalized.append(File.separatorChar);
+                    }
+                    normalized.append(relativePath, start, i);
+                    segmentCount++;
+                }
+                start = i + 1;
+            }
+        }
+        if (segmentCount == 0) {
+            throw new IOException("Path escapes base directory: " + relativePath);
+        }
+        final String targetPath = normalized.toString();
+        if (!targetPath.startsWith(normalizedBasePath) || targetPath.length() <= normalizedBasePath.length()) {
+            throw new IOException("Path escapes base directory: " + relativePath);
+        }
+        return new File(targetPath);
+    }
 
-        final File canonicalTarget = new File(canonicalBase, relativePath).getCanonicalFile();
+    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+        final File lexicalTarget = resolveInsideFreshCanonicalBase(canonicalBase, relativePath);
+        final File canonicalTarget = lexicalTarget.getCanonicalFile();
         final String basePath = canonicalBase.getPath();
         final String targetPath = canonicalTarget.getPath();
         final String normalizedBasePath = basePath.endsWith(File.separator) ? basePath : basePath + File.separator;
