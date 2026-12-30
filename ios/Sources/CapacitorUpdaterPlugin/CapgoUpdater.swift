@@ -6613,6 +6613,11 @@ import UIKit
             statsQueueLock.unlock()
             return
         }
+        // A cleanup burst must not displace earlier reports from the combined retry snapshot.
+        if action == "delete" && statsQueue.count + statsInFlight.count >= CapgoUpdater.maxPendingStats {
+            statsQueueLock.unlock()
+            return
+        }
         if statsQueue.count >= CapgoUpdater.maxPendingStats {
             statsQueue.removeFirst(statsQueue.count - CapgoUpdater.maxPendingStats + 1)
         }

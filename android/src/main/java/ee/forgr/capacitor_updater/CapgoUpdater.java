@@ -7084,6 +7084,10 @@ public class CapgoUpdater {
             if (!canQueueStats()) {
                 return false;
             }
+            // A cleanup burst must not displace earlier reports from the combined retry snapshot.
+            if ("delete".equals(action) && statsQueue.size() + statsInFlight.size() >= MAX_PENDING_STATS) {
+                return false;
+            }
             while (statsQueue.size() >= MAX_PENDING_STATS) {
                 statsQueue.remove(0);
             }
