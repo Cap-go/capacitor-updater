@@ -122,10 +122,8 @@ export function asStack(value: unknown): string {
 export function installErrorCaptureListeners(
   win: CapStatsWindow,
   emit: (payload: ReporterPayload) => void,
-  isActive: () => boolean = () => true,
+  canCapture: () => boolean = () => getReportsSentCount(win) < MAX_REPORTS,
 ): void {
-  const canCapture = (): boolean => isActive() && getReportsSentCount(win) < MAX_REPORTS;
-
   win.addEventListener(
     'error',
     (event: Event) => {
