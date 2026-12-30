@@ -1772,11 +1772,13 @@ export async function reconcileLtsReleases(options = {}) {
           );
           const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor });
           if ((!published || !distTagCurrent) && !(published && distTagWrongMajor)) {
-            const payload = runGhJson(
-              ['api', `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(version)}&per_page=20`],
+            const publishRunPages = runGhPaginatedArray(
+              `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(version)}&per_page=100`,
               { env: ghEnv, secrets },
             );
-            publishRuns = (payload?.workflow_runs || []).filter((r) => (r.head_branch ?? r.headBranch) === version);
+            publishRuns = publishRunPages
+              .flatMap((page) => (Array.isArray(page?.workflow_runs) ? page.workflow_runs : []))
+              .filter((r) => (r.head_branch ?? r.headBranch) === version);
             for (const run of publishRuns) {
               const inspected = inspectPublishRunJobs(repoSlug, run.id, ghEnv, secrets);
               run.stageSucceeded = inspected.stageSucceeded;
