@@ -6373,7 +6373,6 @@ public class CapgoUpdater {
                 public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
                     try (ResponseBody responseBody = response.body()) {
                         final int statusCode = response.code();
-                        if (response.isSuccessful()) resetStatsBackoff(); // The network and backend are reachable again.
                         final String responseData = responseBody != null ? responseBody.string() : "";
                         JSONObject jsonResponse = null;
                         if (!responseData.isEmpty()) {
@@ -7597,7 +7596,7 @@ public class CapgoUpdater {
         }
     }
 
-    /** Lets the next periodic flush send right away: a request succeeded, or the app returned to the foreground. */
+    /** Lets the next periodic flush send right away: the stats server answered, or the app returned to the foreground. */
     void resetStatsBackoff() {
         synchronized (statsBackoffLock) {
             statsFailedAttempts = 0;
@@ -7870,8 +7869,7 @@ public class CapgoUpdater {
                 statsQueue.remove(0);
             }
         }
-        // The write before the POST already saved this batch; write again only for newer events or a failed write.
-        if (statsUnsaved) persistStatsQueue();
+        persistStatsQueue();
         ensureStatsTimerStarted();
     }
 
