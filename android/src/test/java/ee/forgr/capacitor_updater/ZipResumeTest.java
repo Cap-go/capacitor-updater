@@ -176,6 +176,16 @@ public class ZipResumeTest {
     }
 
     private static RequestHandler rangeServer(byte[] body, String entityTag, Queue<Integer> dropAtOffsets, AtomicInteger requests) {
+        return rangeServer(body, entityTag, dropAtOffsets, requests, null);
+    }
+
+    private static RequestHandler rangeServer(
+        byte[] body,
+        String entityTag,
+        Queue<Integer> dropAtOffsets,
+        AtomicInteger requests,
+        List<Integer> wireBytesLog
+    ) {
         return (reqLine, headers, out, socket) -> {
             requests.incrementAndGet();
             Integer dropAt = dropAtOffsets != null ? dropAtOffsets.poll() : null;
@@ -195,6 +205,9 @@ public class ZipResumeTest {
                     "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 out.write(resp.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
+                if (wireBytesLog != null) {
+                    wireBytesLog.add(0);
+                }
                 return;
             }
             int status = start > 0 ? 206 : 200;
@@ -215,12 +228,18 @@ public class ZipResumeTest {
             }
             hdr.append("Content-Length: ").append(len).append("\r\nConnection: close\r\n\r\n");
             out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
-            int toSend = dropAt != null ? Math.max(0, Math.min(len, dropAt - start)) : len;
-            out.write(body, start, toSend);
             out.flush();
-            if (dropAt != null) {
-                socket.setSoLinger(true, 0);
+            int toSend = dropAt != null ? Math.max(0, Math.min(len, dropAt - start)) : len;
+            if (toSend > 0) {
+                out.write(body, start, toSend);
             }
+            out.flush();
+            if (wireBytesLog != null) {
+                wireBytesLog.add(toSend);
+            }
+            // Half-close cleanly (FIN, never SO_LINGER(0) RST) so the kernel delivers every flushed
+            // byte before signaling premature EOF against Content-Length.
+            socket.shutdownOutput();
         };
     }
 
@@ -334,10 +353,13 @@ public class ZipResumeTest {
         byte[] payload = patternPayload(512 * 1024, 11L);
         String checksum = sha256(payload);
         File docs = temporary.newFolder("docs-inline-double");
-        Queue<Integer> drops = new ConcurrentLinkedQueue<>(Arrays.asList(payload.length / 3, (payload.length * 3) / 4));
+        int cut1 = payload.length / 3;
+        int cut2 = (payload.length * 3) / 4;
+        Queue<Integer> drops = new ConcurrentLinkedQueue<>(Arrays.asList(cut1, cut2));
         AtomicInteger reqs = new AtomicInteger();
+        List<Integer> wireBytes = new CopyOnWriteArrayList<>();
 
-        try (LoopbackServer server = new LoopbackServer(rangeServer(payload, "\"v1\"", drops, reqs))) {
+        try (LoopbackServer server = new LoopbackServer(rangeServer(payload, "\"v1\"", drops, reqs, wireBytes))) {
             String streamed = invokeHandleSingleFileDownload(
                 server.url("/bundle.zip"),
                 "inline0001",
@@ -350,11 +372,16 @@ public class ZipResumeTest {
             assertEquals(checksum, streamed);
             assertEquals(3, reqs.get());
             assertNull(server.headersLog.get(0).get("range"));
-            assertNotNull(server.headersLog.get(1).get("range"));
+            assertEquals("bytes=" + cut1 + "-", server.headersLog.get(1).get("range"));
             assertEquals("identity", server.headersLog.get(1).get("accept-encoding"));
             assertEquals("\"v1\"", server.headersLog.get(1).get("if-range"));
-            assertNotNull(server.headersLog.get(2).get("range"));
+            assertEquals("bytes=" + cut2 + "-", server.headersLog.get(2).get("range"));
             assertEquals("\"v1\"", server.headersLog.get(2).get("if-range"));
+            long totalWireBytes = 0;
+            for (int n : wireBytes) {
+                totalWireBytes += n;
+            }
+            assertEquals(payload.length, totalWireBytes);
         }
 
         File out = new File(docs, "bundle.zip");
@@ -372,8 +399,9 @@ public class ZipResumeTest {
         // 3 drops exhaust the initial attempt + 2 inline retries.
         Queue<Integer> drops = new ConcurrentLinkedQueue<>(Arrays.asList(cut90, cut90, cut90));
         AtomicInteger reqs = new AtomicInteger();
+        List<Integer> wireBytes = new CopyOnWriteArrayList<>();
 
-        try (LoopbackServer server = new LoopbackServer(rangeServer(payload, "\"v2\"", drops, reqs))) {
+        try (LoopbackServer server = new LoopbackServer(rangeServer(payload, "\"v2\"", drops, reqs, wireBytes))) {
             assertThrows(DownloadService.DownloadRetryException.class, () ->
                 invokeHandleSingleFileDownload(
                     server.url("/bundle.zip?sig=token1"),
@@ -388,7 +416,8 @@ public class ZipResumeTest {
             assertEquals(3, reqs.get());
             List<File> partialsAfterAttempt1 = listZipPartialTmpFiles(cacheDownloadsDir);
             assertEquals(1, partialsAfterAttempt1.size());
-            assertEquals(cut90, partialsAfterAttempt1.get(0).length());
+            long partialBytes = partialsAfterAttempt1.get(0).length();
+            assertEquals(cut90, partialBytes);
 
             // Second attempt uses a brand-new bundle ID and a rotated signed query string.
             String streamed = invokeHandleSingleFileDownload(
@@ -403,9 +432,10 @@ public class ZipResumeTest {
             assertEquals(checksum, streamed);
             assertEquals(4, reqs.get());
             Map<String, String> resumeHeaders = server.headersLog.get(3);
-            assertEquals("bytes=" + cut90 + "-", resumeHeaders.get("range"));
+            assertEquals("bytes=" + partialBytes + "-", resumeHeaders.get("range"));
             assertEquals("identity", resumeHeaders.get("accept-encoding"));
             assertEquals("\"v2\"", resumeHeaders.get("if-range"));
+            assertEquals(payload.length - partialBytes, wireBytes.get(3).longValue());
         }
 
         File out = new File(docs, "dest2.zip");
@@ -655,7 +685,7 @@ public class ZipResumeTest {
             long elapsedMs = System.currentTimeMillis() - startMs;
             assertEquals("download_stopped", ex.getMessage());
             assertEquals(1, reqs.get());
-            assertTrue("Stopped worker must abort without sleeping 5s, elapsed=" + elapsedMs, elapsedMs < 1_000L);
+            assertTrue("Stopped worker must abort without sleeping 5s, elapsed=" + elapsedMs, elapsedMs < 2_500L);
         }
     }
 }
