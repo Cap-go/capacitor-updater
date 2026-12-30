@@ -2819,6 +2819,8 @@ import UIKit
         let size: off_t
         let mtimeSec: Int
         let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
     }
 
     private struct CachedBuiltinFileHash {
@@ -2911,7 +2913,9 @@ import UIKit
             ino: fileStat.st_ino,
             size: fileStat.st_size,
             mtimeSec: fileStat.st_mtimespec.tv_sec,
-            mtimeNsec: fileStat.st_mtimespec.tv_nsec
+            mtimeNsec: fileStat.st_mtimespec.tv_nsec,
+            ctimeSec: fileStat.st_ctimespec.tv_sec,
+            ctimeNsec: fileStat.st_ctimespec.tv_nsec
         )
 
         builtinHashesLock.lock()

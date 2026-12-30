@@ -2477,6 +2477,22 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
 
     // Symbol elements throw in Array.prototype.join(',') and must still yield '' via asString.
     expect(asString([Symbol('boom')])).toBe('');
+
+    // Length is snapshotted once before iteration (matching Array.prototype.join), and nested Symbol.toPrimitive is honored.
+    const makeResizing = (): unknown[] => {
+      const target: unknown[] = ['h', null, 't'];
+      target[1] = {
+        toString() {
+          target.push('n');
+          return 'q';
+        },
+      };
+      return target;
+    };
+    expect(asString(makeResizing())).toBe(truncateText(makeResizing().join(','), MAX_FIELD_CHARS));
+
+    const nestedPrimitive = Object.assign([1, 2], { [Symbol.toPrimitive]: () => 'custom-primitive' });
+    expect(asString([nestedPrimitive, 'end'])).toBe(truncateText([nestedPrimitive, 'end'].join(','), MAX_FIELD_CHARS));
   });
 
   it('stops iterating large arrays once MAX_FIELD_CHARS is exceeded', () => {

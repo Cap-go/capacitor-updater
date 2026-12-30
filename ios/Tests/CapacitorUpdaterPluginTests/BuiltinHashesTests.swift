@@ -272,6 +272,47 @@ extension BuiltinHashesTests {
         )
     }
 
+    func testBuiltinFileHashMemoInvalidatesOnSameSizeRewriteRestoringMtime() throws {
+        let fileURL = builtinFolder.appendingPathComponent("same-size.js")
+        let initial = "same-size-initial-payload"
+        try initial.write(to: fileURL, atomically: true, encoding: .utf8)
+        let hashV1 = CryptoCipher.calcChecksum(filePath: fileURL)
+        XCTAssertTrue(
+            implementation.getMissingBundleFiles(
+                manifest: [ManifestEntry(file_name: "same-size.js", file_hash: hashV1, download_url: nil)],
+                sessionKey: ""
+            ).isEmpty
+        )
+        XCTAssertEqual(implementation.builtinFileHashComputeCount, 1)
+
+        // In-place same-size overwrite restoring mtime must still invalidate via ctime.
+        let originalMtime = try FileManager.default.attributesOfItem(atPath: fileURL.path)[.modificationDate] as? Date
+        let replacement = String(repeating: "z", count: initial.utf8.count)
+        let handle = try FileHandle(forWritingTo: fileURL)
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: Data(replacement.utf8))
+        try handle.close()
+        if let originalMtime {
+            try FileManager.default.setAttributes([.modificationDate: originalMtime], ofItemAtPath: fileURL.path)
+        }
+        let hashV2 = CryptoCipher.calcChecksum(filePath: fileURL)
+        XCTAssertNotEqual(hashV1, hashV2)
+        XCTAssertEqual(
+            implementation.getMissingBundleFiles(
+                manifest: [ManifestEntry(file_name: "same-size.js", file_hash: hashV1, download_url: nil)],
+                sessionKey: ""
+            ).count,
+            1
+        )
+        XCTAssertTrue(
+            implementation.getMissingBundleFiles(
+                manifest: [ManifestEntry(file_name: "same-size.js", file_hash: hashV2, download_url: nil)],
+                sessionKey: ""
+            ).isEmpty
+        )
+        XCTAssertEqual(implementation.builtinFileHashComputeCount, 2)
+    }
+
     func testBuiltinFileHashMemoRespectsSymlinkTargetChangesAndBoundedCap() throws {
         XCTAssertEqual(CapgoUpdater.defaultMaxCachedBuiltinFileHashes, 4096)
 

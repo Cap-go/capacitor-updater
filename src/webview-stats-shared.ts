@@ -61,7 +61,8 @@ function appendArrayTruncated(
   state: { out: string },
   seen: Set<unknown> | null,
 ): boolean {
-  for (let i = 0; i < arr.length; i++) {
+  const { length } = arr;
+  for (let i = 0; i < length; i++) {
     if (i > 0) {
       if (state.out.length >= limit) {
         return true;
@@ -77,7 +78,12 @@ function appendArrayTruncated(
       rendered = el;
     } else if (typeof el === 'number' || typeof el === 'boolean' || typeof el === 'bigint') {
       rendered = `${el}`;
-    } else if (Array.isArray(el) && el.toString === Array.prototype.toString && el.join === Array.prototype.join) {
+    } else if (
+      Array.isArray(el) &&
+      el.toString === Array.prototype.toString &&
+      el.join === Array.prototype.join &&
+      !(Symbol.toPrimitive in el)
+    ) {
       const active = seen ?? new Set<unknown>([arr]);
       if (active.has(el)) {
         continue;
