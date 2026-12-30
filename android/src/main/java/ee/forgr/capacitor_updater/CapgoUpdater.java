@@ -649,18 +649,35 @@ public class CapgoUpdater {
 
     /** Retries spent. A spent budget has one free slot again while the version's daily try is due. */
     int incompleteDownloadRetryCount(final String version) {
-        final int count = this.storedIncompleteDownloadRetryCount(version);
-        return count >= MAX_INCOMPLETE_DOWNLOAD_RETRIES && this.isDailyRetryDue(version) ? MAX_INCOMPLETE_DOWNLOAD_RETRIES - 1 : count;
+        synchronized (RETRY_ACCOUNTING_LOCK) {
+            final int count = this.storedIncompleteDownloadRetryCount(version);
+            return count >= MAX_INCOMPLETE_DOWNLOAD_RETRIES && this.isDailyRetryDue(version) ? MAX_INCOMPLETE_DOWNLOAD_RETRIES - 1 : count;
+        }
     }
 
+    /** Caller holds RETRY_ACCOUNTING_LOCK: a clock that was set back restarts the wait here. */
     private boolean isDailyRetryDue(final String version) {
         final String scoped = this.retryScopedVersion(version);
         if (this.isIntegrityBlockedVersion(version) || this.prefs.getBoolean(MANIFEST_VERIFICATION_FAILED_PREFIX + scoped, false)) {
             return false;
         }
-        final long elapsed = retryWallClock.getAsLong() - this.prefs.getLong(INCOMPLETE_RETRY_TIME_PREFIX + scoped, 0);
-        // Negative: the clock was set back. Waiting for the old time could block for years; the try stores the new time.
-        return elapsed < 0 || elapsed >= EXHAUSTED_RETRY_INTERVAL_MS;
+        final String timeKey = INCOMPLETE_RETRY_TIME_PREFIX + scoped;
+        if (!this.prefs.contains(timeKey)) {
+            // Spent before this time was recorded.
+            return true;
+        }
+        final long now = retryWallClock.getAsLong();
+        final long elapsed = now - this.prefs.getLong(timeKey, 0);
+        if (elapsed < 0) {
+            // Neither grant a try for the clock change nor wait for the old time, which can be years away.
+            final SharedPreferences.Editor prefsEditor = this.editPrefs();
+            if (prefsEditor != null) {
+                prefsEditor.putLong(timeKey, now);
+                prefsEditor.commit();
+            }
+            return false;
+        }
+        return elapsed >= EXHAUSTED_RETRY_INTERVAL_MS;
     }
 
     private int storedIncompleteDownloadRetryCount(final String version) {

@@ -694,17 +694,51 @@ public class RollbackRedownloadCapTest {
     }
 
     @Test
-    public void clockChangesUnlockAtMostOneTryEach() throws Exception {
+    public void clockSetBackNeverGrantsATry() throws Exception {
         this.offer(BROKEN, false);
         this.failUntilCapped();
 
-        assertEquals("ten years back", 1, this.zipsAfter(-24 * 3650, false));
+        for (int step = 0; step < 3; step++) {
+            assertEquals("one second back", 0, this.zipsAfter(-1 / 3600.0, false));
+        }
+        assertEquals("the wait restarted", 0, this.zipsAfter(23.9, false));
+        assertEquals("recovers 24 h later", 1, this.zipsAfter(0.1, false));
+
+        assertEquals("ten years back", 0, this.zipsAfter(-24 * 3650, false));
         assertEquals("not blocked until the old time", 0, this.zipsAfter(23.9, false));
         assertEquals(1, this.zipsAfter(0.1, false));
-        assertEquals("ten years forward", 1, this.zipsAfter(24 * 3650, false));
+        assertEquals("ten years forward grants one", 1, this.zipsAfter(24 * 3650, false));
         assertEquals(0, this.zipsAfter(23.9, false));
         assertEquals("back by less than the time waited", 0, this.zipsAfter(-2, false));
         assertEquals(1, this.zipsAfter(2.1, false));
+    }
+
+    @Test
+    public void setBackClockAlsoRestartsTheWaitForTheBackgroundWorker() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+
+        this.now -= 1000;
+        assertEquals("failed", this.runBackgroundWorker());
+        this.now += 23 * HOUR_MS;
+        assertEquals("failed", this.runBackgroundWorker());
+        assertEquals(MAX_DOWNLOADS, this.count("zip"));
+        this.now += HOUR_MS;
+        assertEquals("installed", this.runBackgroundWorker());
+        assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
+    }
+
+    @Test
+    public void versionCappedBeforeTheTimeWasRecordedGetsOneTry() throws Exception {
+        this.offer(BROKEN, false);
+        this.failUntilCapped();
+        prefs()
+            .edit()
+            .remove("capgo_incomplete_retry_time_" + BROKEN)
+            .commit();
+
+        assertEquals("once", 1, this.zipsAfter(0, false));
+        assertEquals(0, this.zipsAfter(23.9, false));
     }
 
     @Test

@@ -418,6 +418,33 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     }
 }
 
+/// All unsigned XCTest processes of a Mac share one standard preferences file, so concurrent runs clear each other's
+/// retry budgets. Gives this process its own while the lifecycle tests run.
+private enum PrivatePreferences {
+    private static let suiteName = FileManager.default.temporaryDirectory
+        .appendingPathComponent("capgo-lifecycle-tests-\(ProcessInfo.processInfo.processIdentifier)").path
+    static let store = UserDefaults(suiteName: suiteName) ?? .standard
+
+    static func toggle() {
+        guard let original = class_getClassMethod(UserDefaults.self, #selector(getter: UserDefaults.standard)),
+              let replacement = class_getClassMethod(UserDefaults.self, #selector(UserDefaults.capgoPrivateStandard)) else {
+            return
+        }
+        _ = store
+        method_exchangeImplementations(original, replacement)
+    }
+
+    static func erase() {
+        store.removePersistentDomain(forName: suiteName)
+    }
+}
+
+private extension UserDefaults {
+    @objc class func capgoPrivateStandard() -> UserDefaults {
+        PrivatePreferences.store
+    }
+}
+
 private final class LifecyclePlugin: CapacitorUpdaterPlugin {
     private(set) var events: [String] = []
     private(set) var payloads: [String: [String: Any]] = [:]
@@ -522,6 +549,17 @@ final class UpdateLifecycleTests: XCTestCase {
     private let delayConditionModeKey = DelayUpdateUtils.DELAY_CONDITION_MODE_PREFERENCES
     private let updateUrl = URL(string: "https://example.com/updates")!
     private let lastFailedBundleKey = "CapacitorUpdater.lastFailedBundle"
+
+    override class func setUp() {
+        super.setUp()
+        PrivatePreferences.toggle()
+    }
+
+    override class func tearDown() {
+        PrivatePreferences.toggle()
+        PrivatePreferences.erase()
+        super.tearDown()
+    }
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -2235,13 +2273,27 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(try downloads(after: 0.2), 1)
     }
 
-    func testClockChangesUnlockAtMostOneTryEach() throws {
+    func testVersionCappedBeforeTheTimeWasRecordedGetsOneTry() throws {
+        _ = try launchUntilCapped(offer: latest(version: "2.0.0"))
+        UserDefaults.standard.removeObject(forKey: "capgo_incomplete_retry_time_2.0.0")
+
+        XCTAssertEqual(try downloads(after: 0), 1, "once")
+        XCTAssertEqual(try downloads(after: 23.9), 0)
+    }
+
+    func testClockSetBackNeverGrantsATry() throws {
         _ = try launchUntilCapped(offer: latest(version: "2.0.0"))
 
-        XCTAssertEqual(try downloads(after: -24 * 3650), 1, "ten years back")
+        for _ in 0..<3 {
+            XCTAssertEqual(try downloads(after: -1.0 / 3600), 0, "one second back")
+        }
+        XCTAssertEqual(try downloads(after: 23.9), 0, "the wait restarted")
+        XCTAssertEqual(try downloads(after: 0.2), 1, "recovers 24 h later")
+
+        XCTAssertEqual(try downloads(after: -24 * 3650), 0, "ten years back")
         XCTAssertEqual(try downloads(after: 23.9), 0, "not blocked until the old time")
         XCTAssertEqual(try downloads(after: 0.2), 1)
-        XCTAssertEqual(try downloads(after: 24 * 3650), 1, "ten years forward")
+        XCTAssertEqual(try downloads(after: 24 * 3650), 1, "ten years forward grants one")
         XCTAssertEqual(try downloads(after: 23.9), 0)
         XCTAssertEqual(try downloads(after: -2), 0, "back by less than the time waited")
         XCTAssertEqual(try downloads(after: 2.2), 1)

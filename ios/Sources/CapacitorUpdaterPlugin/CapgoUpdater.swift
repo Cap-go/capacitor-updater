@@ -5622,19 +5622,33 @@ import UIKit
 
     /// Retries spent. A spent budget has one free slot again while the version's daily try is due.
     func incompleteDownloadRetryCount(version: String) -> Int {
+        CapgoUpdater.retryAccountingLock.lock()
+        defer { CapgoUpdater.retryAccountingLock.unlock() }
         let count = self.storedIncompleteDownloadRetryCount(version: version)
         return count >= Self.maxIncompleteDownloadRetries && self.isDailyRetryDue(scoped: self.retryScopedVersion(version))
             ? Self.maxIncompleteDownloadRetries - 1
             : count
     }
 
+    /// Caller holds `retryAccountingLock`: a clock that was set back restarts the wait here.
     private func isDailyRetryDue(scoped: String) -> Bool {
         guard !UserDefaults.standard.bool(forKey: integrityBlockedVersionPrefix + scoped) else {
             return false
         }
-        let elapsed = Self.retryWallClock() - UserDefaults.standard.double(forKey: incompleteRetryTimePrefix + scoped)
-        // Negative: the clock was set back. Waiting for the old time could block for years; the try stores the new time.
-        return elapsed < 0 || elapsed >= Self.exhaustedRetryInterval
+        let timeKey = incompleteRetryTimePrefix + scoped
+        guard UserDefaults.standard.object(forKey: timeKey) != nil else {
+            // Spent before this time was recorded.
+            return true
+        }
+        let now = Self.retryWallClock()
+        let elapsed = now - UserDefaults.standard.double(forKey: timeKey)
+        guard elapsed >= 0 else {
+            // Neither grant a try for the clock change nor wait for the old time, which can be years away.
+            UserDefaults.standard.set(now, forKey: timeKey)
+            UserDefaults.standard.synchronize()
+            return false
+        }
+        return elapsed >= Self.exhaustedRetryInterval
     }
 
     private func storedIncompleteDownloadRetryCount(version: String) -> Int {
