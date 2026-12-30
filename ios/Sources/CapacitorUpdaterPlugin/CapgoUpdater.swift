@@ -1369,6 +1369,7 @@ import UIKit
             return
         }
         defer { closedir(directory) }
+        let descriptor = dirfd(directory)
 
         while let entry = readdir(directory) {
             let length = Int(entry.pointee.d_namlen)
@@ -1384,7 +1385,14 @@ import UIKit
                       values.isHidden == false, let modified = values.contentModificationDate, modified < cutoff else {
                     return
                 }
-                try? FileManager.default.removeItem(at: url)
+                // Skip changed inodes and links. Unlike removeItem, unlinkat cannot recursively
+                // delete a directory even if the entry changes after the metadata check.
+                var info = stat()
+                guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                      info.st_ino == entry.pointee.d_ino, info.st_mode & S_IFMT == S_IFREG else {
+                    return
+                }
+                _ = unlinkat(descriptor, name, 0)
             }
         }
     }

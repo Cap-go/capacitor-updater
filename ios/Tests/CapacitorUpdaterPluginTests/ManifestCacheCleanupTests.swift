@@ -37,4 +37,23 @@ final class ManifestCacheCleanupTests: XCTestCase {
             XCTAssertTrue(manager.fileExists(atPath: cache.appendingPathComponent(name).path), name)
         }
     }
+
+    func testCleanupPreservesMatchingDirectoriesAndSymlinks() throws {
+        let manager = FileManager.default
+        let cache = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = cache.appendingPathComponent("work_assets", isDirectory: true)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: cache) }
+
+        let child = directory.appendingPathComponent("index.html")
+        let link = cache.appendingPathComponent("partial_link.tmp")
+        try Data().write(to: child)
+        try manager.createSymbolicLink(at: link, withDestinationURL: child)
+
+        // All entries predate this cutoff, including the link itself.
+        CapgoUpdater.cleanupOldManifestPartials(in: cache, cutoff: .distantFuture)
+
+        XCTAssertTrue(manager.fileExists(atPath: child.path))
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: link.path), child.path)
+    }
 }
