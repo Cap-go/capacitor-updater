@@ -558,9 +558,10 @@ public class DownloadService extends Worker {
         return runAttemptCount < MAX_ZIP_WORK_RETRIES;
     }
 
-    private boolean isLowRamDevice() {
+    static boolean isLowRamDevice(Context context) {
+        if (context == null) return false;
         try {
-            ActivityManager am = (ActivityManager) getApplicationContext().getSystemService(Context.ACTIVITY_SERVICE);
+            ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
             return am != null && am.isLowRamDevice();
         } catch (RuntimeException ignored) {
             return false;
@@ -1997,7 +1998,7 @@ public class DownloadService extends Worker {
 
             CryptoCipher.DecryptionSession decryptionSession = new CryptoCipher.DecryptionSession(publicKey, sessionKey, parsedPublicKey);
             final Semaphore decodeSemaphore = new Semaphore(manifestDecodePermits(Runtime.getRuntime().availableProcessors()));
-            final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice());
+            final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice(getApplicationContext()));
             final AtomicBoolean runCancelled = new AtomicBoolean(false);
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
             int threads = Math.min(maxConcurrent, Math.max(1, totalFiles));

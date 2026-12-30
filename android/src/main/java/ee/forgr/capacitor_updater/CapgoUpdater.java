@@ -2116,6 +2116,10 @@ public class CapgoUpdater {
         }
     }
 
+    boolean isLowRamDevice() {
+        return DownloadService.isLowRamDevice(this.appContext);
+    }
+
     void ensureZipDirectory(File directory) throws IOException {
         if (!directory.isDirectory() && !directory.mkdirs()) {
             sendStats("directory_path_fail");
@@ -2230,14 +2234,21 @@ public class CapgoUpdater {
                     }
 
                     try (final FileOutputStream outputStream = new FileOutputStream(file)) {
-                        while ((count = zis.read(buffer)) != -1) {
+                        // Inflated reads are often tiny, so fill the buffer before each write.
+                        int filled = 0;
+                        while ((count = zis.read(buffer, filled, buffer.length - filled)) != -1) {
                             if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
                             totalUncompressedBytes += count;
                             if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
                                 throw new IOException("Zip archive exceeds maximum uncompressed size (" + maxUnzipBytes + " bytes)");
                             }
-                            outputStream.write(buffer, 0, count);
+                            filled += count;
+                            if (filled == buffer.length) {
+                                outputStream.write(buffer, 0, filled);
+                                filled = 0;
+                            }
                         }
+                        if (filled > 0) outputStream.write(buffer, 0, filled);
                     }
 
                     final long compressedSize = entry.getCompressedSize();

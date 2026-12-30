@@ -636,6 +636,176 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void archiveOver48MbExtractsInParallel() throws Exception {
+        CapgoUpdater updater = largeZipUpdater(false);
+        File zip = writeLargeZip("ok.zip", "last.js", "");
+        File target = new File(perfTestRoot, "parallel").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, zip, target, 4096, LARGE_ZIP_BYTES, 34, () -> false, (ignored) -> {}));
+        assertEquals(34, countFiles(target));
+        org.junit.Assert.assertArrayEquals(new byte[4096], Files.readAllBytes(new File(target, "last.js").toPath()));
+        for (int i : new int[] { 0, 32 }) {
+            org.junit.Assert.assertArrayEquals(largeZipPayload(i), Files.readAllBytes(new File(target, "assets/" + i).toPath()));
+        }
+    }
+
+    @Test
+    public void largeArchiveKeepsOrderedReaderOnLowRamOrLargeIndex() throws Exception {
+        CapgoUpdater updater = largeZipUpdater(false);
+        CapgoUpdater lowRam = largeZipUpdater(true);
+        File target = new File(perfTestRoot, "declined").getCanonicalFile();
+        File zip = writeLargeZip("ok.zip", "last.js", "");
+        org.junit.Assert.assertFalse(ParallelZip.extract(lowRam, zip, target, 4096, 0, 0, () -> false, (ignored) -> {}));
+        assertEquals(34, countFiles(lowRam.unzip("test", zip, "low-ram", 262144, LARGE_ZIP_BYTES, 34)));
+
+        // The declared index size decides before ZipFile loads the directory.
+        File index = writeLargeZip("index.zip", "last.js", "x".repeat(ParallelZip.MAX_LARGE_INDEX_BYTES / 33));
+        org.junit.Assert.assertFalse(ParallelZip.extract(updater, index, target, 4096, 0, 0, () -> false, (ignored) -> {}));
+        org.junit.Assert.assertFalse(target.exists());
+        assertEquals(34, countFiles(updater.unzip("test", index, "index", 262144, LARGE_ZIP_BYTES, 34)));
+    }
+
+    @Test
+    public void largeArchiveValidatesLimitsAndPathsInParallel() throws Exception {
+        CapgoUpdater updater = largeZipUpdater(false);
+        File zip = writeLargeZip("ok.zip", "last.js", "");
+        assertLargeZipRejected(updater, zip, LARGE_ZIP_BYTES - 1, 34, "maximum uncompressed size");
+        assertLargeZipRejected(updater, zip, LARGE_ZIP_BYTES, 33, "maximum entry count");
+        assertLargeZipRejected(updater, writeLargeZip("path.zip", "../escape.js", ""), LARGE_ZIP_BYTES, 34, "Path traversal");
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "escape.js").exists());
+    }
+
+    @Test
+    public void largeArchiveRejectsUnderstatedSizeCorruptionAndTruncation() throws Exception {
+        CapgoUpdater updater = largeZipUpdater(false);
+        File zip = writeLargeZip("bad.zip", "last.js", "");
+        byte[] good = Files.readAllBytes(zip.toPath());
+        var records = java.nio.ByteBuffer.wrap(good).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        int directory = records.getInt(good.length - 6);
+        int last = directory;
+        for (int i = 0; i < 33; i++) last += 46 + records.getShort(last + 28);
+
+        // Both size declarations agree, but the stream inflates past them.
+        records.putInt(last + 24, 100);
+        records.putInt(directory - 4, 100);
+        Files.write(zip.toPath(), good);
+        assertLargeZipRejected(updater, zip, LARGE_ZIP_BYTES, 34, "exceeds declared size");
+        records.putInt(last + 24, 4096);
+        records.putInt(directory - 4, 4096);
+
+        good[good.length / 2] ^= 1;
+        Files.write(zip.toPath(), good);
+        assertLargeZipRejected(updater, zip, LARGE_ZIP_BYTES, 34, "CRC mismatch");
+        good[good.length / 2] ^= 1;
+
+        Files.write(zip.toPath(), Arrays.copyOf(good, good.length - 1024 * 1024));
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "truncated"));
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "truncated").exists());
+    }
+
+    @Test
+    public void cancelledLargeArchiveStopsMidwayAndCleansUp() throws Exception {
+        AtomicInteger progress = new AtomicInteger();
+        CapgoUpdater updater = largeZipUpdater(false, progress);
+        File zip = writeLargeZip("ok.zip", "last.js", "");
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException.class, () ->
+            updater.unzip("test", zip, "cancelled", 4096, () -> progress.get() > 75)
+        );
+        assertTrue(progress.get() > 75 && progress.get() < 90);
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "cancelled").exists());
+    }
+
+    @Test
+    public void orderedZipFillsBufferBeforeEachWrite() throws Exception {
+        CapgoUpdater updater = largeZipUpdater(false);
+        byte[] data = new byte[5 * 8192 + 123];
+        new java.util.Random(7).nextBytes(data);
+        File zip = new File(perfTestRoot, "ordered.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+            out.putNextEntry(new ZipEntry("app.js"));
+            out.write(data);
+            out.closeEntry();
+        }
+        File target = new File(perfTestRoot, "ordered/app.js");
+        List<Long> lengths = new ArrayList<>();
+        File output = updater.unzip("test", zip, "ordered", 8192, () -> {
+            lengths.add(target.length());
+            return false;
+        });
+        // Cancellation is still checked for each small read, while the file grows by whole buffers.
+        assertTrue(lengths.size() > 20);
+        for (long length : lengths) assertEquals(0, length % 8192);
+        org.junit.Assert.assertArrayEquals(data, Files.readAllBytes(new File(output, "app.js").toPath()));
+    }
+
+    private static final int LARGE_ZIP_ENTRY_BYTES = 1600 * 1024;
+    private static final long LARGE_ZIP_BYTES = 33L * LARGE_ZIP_ENTRY_BYTES + 4096;
+
+    private CapgoUpdater largeZipUpdater(boolean lowRam) throws IOException {
+        return largeZipUpdater(lowRam, new AtomicInteger());
+    }
+
+    private CapgoUpdater largeZipUpdater(boolean lowRam, AtomicInteger progress) throws IOException {
+        if (perfTestRoot == null) perfTestRoot = Files.createTempDirectory("capgo-large").toFile();
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {}
+
+            @Override
+            void notifyDownload(String id, int percent) {
+                progress.set(percent);
+            }
+        };
+        android.app.ActivityManager manager = mock(android.app.ActivityManager.class);
+        org.mockito.Mockito.when(manager.isLowRamDevice()).thenReturn(lowRam);
+        updater.appContext = mock(android.content.Context.class);
+        org.mockito.Mockito.when(updater.appContext.getSystemService(android.content.Context.ACTIVITY_SERVICE)).thenReturn(manager);
+        updater.documentsDir = perfTestRoot;
+        return updater;
+    }
+
+    private static byte[] largeZipPayload(int index) {
+        byte[] payload = new byte[LARGE_ZIP_ENTRY_BYTES];
+        Arrays.fill(payload, (byte) index);
+        return payload;
+    }
+
+    // 33 stored files and one deflated file, just over 48 MiB together.
+    private File writeLargeZip(String name, String lastEntry, String comment) throws IOException {
+        File zip = new File(perfTestRoot, name);
+        try (ZipOutputStream out = new ZipOutputStream(new java.io.BufferedOutputStream(new FileOutputStream(zip)))) {
+            for (int i = 0; i < 33; i++) {
+                byte[] payload = largeZipPayload(i);
+                CRC32 crc = new CRC32();
+                crc.update(payload);
+                ZipEntry entry = new ZipEntry("assets/" + i);
+                entry.setMethod(ZipEntry.STORED);
+                entry.setSize(payload.length);
+                entry.setCrc(crc.getValue());
+                if (!comment.isEmpty()) entry.setComment(comment);
+                out.putNextEntry(entry);
+                out.write(payload);
+                out.closeEntry();
+            }
+            out.putNextEntry(new ZipEntry(lastEntry));
+            out.write(new byte[4096]);
+            out.closeEntry();
+        }
+        assertTrue(zip.length() > ParallelZip.SMALL_ARCHIVE_BYTES);
+        return zip;
+    }
+
+    private void assertLargeZipRejected(CapgoUpdater updater, File zip, long limit, int entries, String reason) throws IOException {
+        File target = new File(perfTestRoot, "direct").getCanonicalFile();
+        IOException error = org.junit.Assert.assertThrows(IOException.class, () ->
+            ParallelZip.extract(updater, zip, target, 4096, limit, entries, () -> false, (ignored) -> {})
+        );
+        assertTrue(error.getMessage(), error.getMessage().contains(reason));
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "rejected", 4096, limit, entries));
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "rejected").exists());
+        deleteRecursively(target);
+    }
+
+    @Test
     public void compareZipAndManifestInstallBeforeAfter() throws Exception {
         CryptoCipher.setLogger(mock(Logger.class));
         DownloadService.setLogger(mock(Logger.class));

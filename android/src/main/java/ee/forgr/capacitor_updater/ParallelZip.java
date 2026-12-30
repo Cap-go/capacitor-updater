@@ -39,9 +39,15 @@ final class ParallelZip {
     private static final int ZIP64_EOCD_LOCATOR_SIZE = 20;
     private static final int EXTRA_PREFETCH_BYTES = 64;
 
+    // Archives above this size must also leave the device memory headroom and declare a small index.
+    static final long SMALL_ARCHIVE_BYTES = 48L * 1024 * 1024;
+    // Larger archives must declare a small central directory before it is loaded. About 13,000 typical entries.
+    static final int MAX_LARGE_INDEX_BYTES = 1024 * 1024;
+
     private ParallelZip() {}
 
     // Stream entries directly from RandomAccessFile with bounded per-worker memory.
+    // Returning false leaves the archive to the ordered streaming reader.
     static boolean extract(
         CapgoUpdater updater,
         File source,
@@ -54,8 +60,12 @@ final class ParallelZip {
     ) throws IOException {
         long sourceLength = source.length();
         if (sourceLength > MAX_ZIP32_BYTES || root.exists() || bufferSize <= 0) return false;
+        boolean large = sourceLength > SMALL_ARCHIVE_BYTES;
+        if (large && updater.isLowRamDevice()) return false;
         Zip32Directory directory = inspectSupportedZip32Directory(source);
         if (directory == null) return false;
+        // The declared index size decides before ZipFile loads the directory.
+        if (large && directory.centralDirectorySize > MAX_LARGE_INDEX_BYTES) return false;
         sourceLength = directory.fileLength;
         final ZipFile zip;
         try {
@@ -63,9 +73,12 @@ final class ParallelZip {
         } catch (ZipException error) {
             // Android can reject exact duplicates while indexing, before destination preflight.
             // Only that case can use the existing ordered reader. Other indexing errors remain fatal.
+            // Large archives always used that reader, so it also decides on their indexing errors.
             String message = error.getMessage();
             if (
-                "invalid CEN header (duplicate entry)".equals(message) || (message != null && message.startsWith("Duplicate entry name:"))
+                large ||
+                "invalid CEN header (duplicate entry)".equals(message) ||
+                (message != null && message.startsWith("Duplicate entry name:"))
             ) {
                 return false;
             }
@@ -210,11 +223,13 @@ final class ParallelZip {
 
         final long fileLength;
         final long centralDirectoryOffset;
+        final long centralDirectorySize;
         final int totalEntries;
 
-        Zip32Directory(long fileLength, long centralDirectoryOffset, int totalEntries) {
+        Zip32Directory(long fileLength, long centralDirectoryOffset, long centralDirectorySize, int totalEntries) {
             this.fileLength = fileLength;
             this.centralDirectoryOffset = centralDirectoryOffset;
+            this.centralDirectorySize = centralDirectorySize;
             this.totalEntries = totalEntries;
         }
     }
@@ -415,7 +430,7 @@ final class ParallelZip {
         if (Integer.reverseBytes(input.readInt()) != 0x02014b50) {
             throw new ZipException("Invalid ZIP central directory signature");
         }
-        return new Zip32Directory(fileLength, cenOffset, totalEntries);
+        return new Zip32Directory(fileLength, cenOffset, cenSize, totalEntries);
     }
 
     static boolean hasValidNonZip64ExtraFields(byte[] bytes, int offset, int length) {
