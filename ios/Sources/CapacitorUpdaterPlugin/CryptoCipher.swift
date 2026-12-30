@@ -202,13 +202,47 @@ public struct CryptoCipher {
         }
     }
 
+    private static func isPrintableAscii64(_ value: String) -> Bool {
+        guard value.utf8.count == 64 else {
+            return false
+        }
+        if let contiguous = value.utf8.withContiguousStorageIfAvailable({ buffer -> Bool in
+            for index in 0..<64 {
+                let byte = buffer[index]
+                if byte < 0x20 || byte > 0x7E {
+                    return false
+                }
+            }
+            return true
+        }) {
+            return contiguous
+        }
+        return value.utf8.allSatisfy { $0 >= 0x20 && $0 <= 0x7E }
+    }
+
     /// Log checksum info and warn if the checksum is not SHA-256.
     public static func logChecksumInfo(label: String, hexChecksum: String) {
-        let algorithm = detectChecksumAlgorithm(hexChecksum)
-        logger?.debug("\(label): \(algorithm) hex format (length: \(hexChecksum.count) chars)")
-        if algorithm.contains("unknown") {
-            logger?.error("Unknown checksum algorithm detected")
-            logger?.debug("Char count: \(hexChecksum.count), Expected: 64 (SHA-256)")
+        guard let logger else {
+            return
+        }
+        // Printable ASCII (0x20...0x7E) excludes CR/LF and non-ASCII combining sequences, so utf8.count == count.
+        let isAscii64 = isPrintableAscii64(hexChecksum)
+        let debugEnabled = logger.canLog(atLevel: .debug)
+        if !debugEnabled {
+            if hexChecksum.isEmpty || isAscii64 {
+                return
+            }
+            if hexChecksum.count != 64 {
+                logger.error("Unknown checksum algorithm detected")
+            }
+            return
+        }
+        let count = isAscii64 ? 64 : hexChecksum.count
+        let algorithm = count == 0 ? "empty" : (count == 64 ? "SHA-256" : "unknown (\(count) hex chars)")
+        logger.debug("\(label): \(algorithm) hex format (length: \(count) chars)")
+        if count != 0 && count != 64 {
+            logger.error("Unknown checksum algorithm detected")
+            logger.debug("Char count: \(count), Expected: 64 (SHA-256)")
         }
     }
 

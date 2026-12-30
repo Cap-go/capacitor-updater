@@ -24,10 +24,12 @@ import java.security.MessageDigest;
 import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -307,8 +309,11 @@ public class DownloadService extends Worker {
     // When true it overrides allowHttpsToHttpRedirect: an https -> http redirect is rejected even if that flag is set.
     static volatile boolean httpsOnly = true;
     private static volatile String currentAppId = "unknown";
+    private static final String DEFAULT_USER_AGENT = "CapacitorUpdater/unknown (unknown) android/unknown";
+    private static final Object USER_AGENT_LOCK = new Object();
     private static volatile String currentPluginVersion = "unknown";
     private static volatile String currentVersionOs = "unknown";
+    private static volatile String cachedUserAgent = DEFAULT_USER_AGENT;
 
     // OkHttp retains typed tags on redirects. A resumed transfer must never publish its
     // queued options to other workers, or inherit another worker's later initialization.
@@ -384,7 +389,7 @@ public class DownloadService extends Worker {
                 // Reject plain http before OkHttp opens a connection (the network interceptor below covers redirect hops).
                 assertHttpsAllowed(originalRequest);
                 ManifestTransport policy = originalRequest.tag(ManifestTransport.class);
-                String userAgent = policy == null ? buildUserAgent(currentAppId, currentPluginVersion, currentVersionOs) : policy.userAgent;
+                String userAgent = policy == null ? cachedUserAgent : policy.userAgent;
                 Request requestWithUserAgent = originalRequest.newBuilder().header("User-Agent", userAgent).build();
                 // Apply the cold worker's configuration before HTTP/3 or OkHttp opens a connection.
                 if (policy != null) {
@@ -515,15 +520,20 @@ public class DownloadService extends Worker {
         }
     }
 
+    private static String formatSanitizedUserAgent(String safeAppId, String safePluginVersion, String safeVersionOs) {
+        return "CapacitorUpdater/" + safePluginVersion + " (" + safeAppId + ") android/" + safeVersionOs;
+    }
+
     static String buildUserAgent(String appId, String pluginVersion, String versionOs) {
-        return (
-            "CapacitorUpdater/" +
-            sanitizeUserAgentValue(pluginVersion) +
-            " (" +
-            sanitizeUserAgentValue(appId) +
-            ") android/" +
+        return formatSanitizedUserAgent(
+            sanitizeUserAgentValue(appId),
+            sanitizeUserAgentValue(pluginVersion),
             sanitizeUserAgentValue(versionOs)
         );
+    }
+
+    static String currentUserAgent() {
+        return cachedUserAgent;
     }
 
     private static String sanitizeUserAgentValue(String value) {
@@ -546,11 +556,18 @@ public class DownloadService extends Worker {
 
     // Method to update User-Agent values
     public static void updateUserAgent(String appId, String pluginVersion, String versionOs) {
-        currentAppId = sanitizeUserAgentValue(appId);
-        currentPluginVersion = sanitizeUserAgentValue(pluginVersion);
-        currentVersionOs = sanitizeUserAgentValue(versionOs);
+        String safeAppId = sanitizeUserAgentValue(appId);
+        String safePluginVersion = sanitizeUserAgentValue(pluginVersion);
+        String safeVersionOs = sanitizeUserAgentValue(versionOs);
+        String builtUserAgent = formatSanitizedUserAgent(safeAppId, safePluginVersion, safeVersionOs);
+        synchronized (USER_AGENT_LOCK) {
+            currentAppId = safeAppId;
+            currentPluginVersion = safePluginVersion;
+            currentVersionOs = safeVersionOs;
+            cachedUserAgent = builtUserAgent;
+        }
         if (logger != null) {
-            logger.debug("Updated User-Agent: " + buildUserAgent(currentAppId, currentPluginVersion, currentVersionOs));
+            logger.debug("Updated User-Agent: " + builtUserAgent);
         }
     }
 
@@ -1611,6 +1628,8 @@ public class DownloadService extends Worker {
             final AtomicBoolean busyPartial = new AtomicBoolean(false);
             final List<ManifestDownloadTask> tasks = new ArrayList<>();
             final Set<String> seenTargets = new HashSet<>();
+            final Set<String> seenCacheKeys = new HashSet<>();
+            final Set<String> duplicateCacheKeys = new HashSet<>();
 
             for (int i = 0; i < totalFiles; i++) {
                 JSONObject entry = manifest.getJSONObject(i);
@@ -1694,6 +1713,19 @@ public class DownloadService extends Worker {
                 final File legacyCacheFile =
                     isBrotli && cacheFile != null ? new File(cacheFolder, finalFileHash + "_" + new File(fileName).getName()) : null;
 
+                if (cacheFile != null) {
+                    String key = cacheLookupKey(cacheFile.getName());
+                    if (!seenCacheKeys.add(key)) {
+                        duplicateCacheKeys.add(key);
+                    }
+                }
+                if (legacyCacheFile != null) {
+                    String key = cacheLookupKey(legacyCacheFile.getName());
+                    if (!seenCacheKeys.add(key)) {
+                        duplicateCacheKeys.add(key);
+                    }
+                }
+
                 tasks.add(
                     new ManifestDownloadTask(
                         fileName,
@@ -1722,6 +1754,7 @@ public class DownloadService extends Worker {
                 }
             }
 
+            final ManifestCacheSnapshot cacheSnapshot = ManifestCacheSnapshot.fromDirectory(cacheFolder, duplicateCacheKeys);
             CryptoCipher.DecryptionSession decryptionSession = new CryptoCipher.DecryptionSession(publicKey, sessionKey, parsedPublicKey);
             final Semaphore decodeSemaphore = new Semaphore(manifestDecodePermits(Runtime.getRuntime().availableProcessors()));
             final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice());
@@ -1745,10 +1778,10 @@ public class DownloadService extends Worker {
                         }
                         try {
                             if (
-                                tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop) ||
+                                tryCopyFromCache(task.cacheFile, task.targetFile, task.finalFileHash, shouldStop, cacheSnapshot) ||
                                 (!shouldStopTransfer(shouldStop) &&
                                     task.legacyCacheFile != null &&
-                                    tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop))
+                                    tryCopyFromCache(task.legacyCacheFile, task.targetFile, task.finalFileHash, shouldStop, cacheSnapshot))
                             ) {
                                 if (logger != null) logger.debug("already cached " + task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
@@ -1780,6 +1813,7 @@ public class DownloadService extends Worker {
                                     decodeSemaphore,
                                     shouldStop
                                 );
+                                cacheSnapshot.recordWritten(task.cacheFile);
                             }
 
                             long completed = completedFiles.incrementAndGet();
@@ -2465,12 +2499,111 @@ public class DownloadService extends Worker {
 
     // Helper methods
 
+    static String cacheLookupKey(@NonNull String name) {
+        int len = name.length();
+        for (int i = 0; i < len; i++) {
+            char c = name.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || c >= 0x80) {
+                return name.toLowerCase(Locale.ROOT);
+            }
+        }
+        return name;
+    }
+
+    /**
+     * Snapshot of existing {@code capgo_downloads} filenames taken once at the start of a manifest download
+     * so cache misses skip per-file {@code Os.stat}/{@code File.exists} probes in O(1).
+     * A {@code null} directory listing falls back to live filesystem probes.
+     */
+    static final class ManifestCacheSnapshot {
+
+        @Nullable
+        private final Set<String> initialEntries;
+
+        @Nullable
+        private final Set<String> trackedWriteKeys;
+
+        @Nullable
+        private final Set<String> writtenEntries;
+
+        ManifestCacheSnapshot(@Nullable Set<String> initialEntries, @Nullable Set<String> trackedWriteKeys) {
+            this.initialEntries = initialEntries;
+            this.trackedWriteKeys = trackedWriteKeys;
+            this.writtenEntries =
+                initialEntries != null && (trackedWriteKeys == null || !trackedWriteKeys.isEmpty()) ? ConcurrentHashMap.newKeySet() : null;
+        }
+
+        static ManifestCacheSnapshot fromDirectory(@NonNull File cacheFolder, @Nullable Set<String> trackedWriteKeys) {
+            String[] entries = cacheFolder.list();
+            if (entries == null) {
+                return new ManifestCacheSnapshot(null, trackedWriteKeys);
+            }
+            if (entries.length == 0) {
+                return new ManifestCacheSnapshot(Collections.emptySet(), trackedWriteKeys);
+            }
+            HashSet<String> snapshot = new HashSet<>(Math.max(16, (int) (entries.length / 0.75f) + 1));
+            for (String entry : entries) {
+                if (entry != null) {
+                    snapshot.add(cacheLookupKey(entry));
+                }
+            }
+            return new ManifestCacheSnapshot(snapshot, trackedWriteKeys);
+        }
+
+        boolean mayContain(@Nullable File file) {
+            if (file == null) {
+                return false;
+            }
+            if (initialEntries == null) {
+                return true;
+            }
+            if (initialEntries.isEmpty() && writtenEntries == null) {
+                return false;
+            }
+            String key = cacheLookupKey(file.getName());
+            if (initialEntries.contains(key)) {
+                return true;
+            }
+            if (writtenEntries == null) {
+                return false;
+            }
+            if (trackedWriteKeys != null && !trackedWriteKeys.contains(key)) {
+                return false;
+            }
+            return writtenEntries.contains(key);
+        }
+
+        void recordWritten(@Nullable File file) {
+            if (file == null || writtenEntries == null) {
+                return;
+            }
+            String key = cacheLookupKey(file.getName());
+            if (trackedWriteKeys != null && !trackedWriteKeys.contains(key)) {
+                return;
+            }
+            writtenEntries.add(key);
+        }
+    }
+
     /**
      * Atomically try to copy a file from cache - returns true if successful, false if file doesn't exist or copy failed.
      * This handles the race condition where OS can delete cache files between exists() check and copy.
      */
     private boolean tryCopyFromCache(File source, File dest, String expectedHash, BooleanSupplier shouldStop) {
+        return tryCopyFromCache(source, dest, expectedHash, shouldStop, null);
+    }
+
+    boolean tryCopyFromCache(
+        File source,
+        File dest,
+        String expectedHash,
+        BooleanSupplier shouldStop,
+        @Nullable ManifestCacheSnapshot cacheSnapshot
+    ) {
         if (shouldStopTransfer(shouldStop)) {
+            return false;
+        }
+        if (cacheSnapshot != null && !cacheSnapshot.mayContain(source)) {
             return false;
         }
         // First quick check - if file doesn't exist or was truncated, don't bother
