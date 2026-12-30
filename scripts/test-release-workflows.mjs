@@ -358,10 +358,16 @@ try {
   assert.equal(reconcileCheckoutStep?.with?.['persist-credentials'], false, 'reconcile checkout must set persist-credentials: false');
   const reconcileStepsText = JSON.stringify(reconcileJob.steps);
   assert.ok(!reconcileStepsText.includes('setup-bun') && !/\bbun\b/.test(reconcileStepsText), 'reconcile job must not run bun');
-  assert.ok(
-    reconcileStepsText.includes('RUN_V9_BACKPORT') &&
-      reconcileStepsText.includes('needs.matrix.outputs.run_v9_backport'),
-    'reconcile job must pass RUN_V9_BACKPORT from needs.matrix.outputs.run_v9_backport',
+  const reconcileRunStep = reconcileJob.steps.find(
+    (step) =>
+      String(step.run || '').includes('reconcile-lts-publish.mjs') &&
+      !String(step.run || '').includes('--self-test'),
+  );
+  assert.ok(reconcileRunStep, 'reconcile job must define the reconcile-lts-publish.mjs execution step');
+  assert.equal(
+    reconcileRunStep.env?.RUN_V9_BACKPORT,
+    '${{ needs.matrix.outputs.run_v9_backport }}',
+    'reconcile step must bind env.RUN_V9_BACKPORT to needs.matrix.outputs.run_v9_backport',
   );
 
   for (const [jobName, job] of Object.entries(backportWorkflow.jobs)) {
