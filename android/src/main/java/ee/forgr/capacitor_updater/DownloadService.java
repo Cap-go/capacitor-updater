@@ -340,6 +340,7 @@ public class DownloadService extends Worker {
     }
 
     private ManifestTransport recoveredTransport;
+    private volatile boolean workManagerRetry = false;
 
     // A recovered request must never redirect queued identifiers to a different recipient.
     // Recheck persisted overrides at send time, including changes during a long transfer.
@@ -668,7 +669,7 @@ public class DownloadService extends Worker {
         }
     }
 
-    private static final String DOWNLOAD_STOPPED_ERROR = "download_stopped";
+    static final String DOWNLOAD_STOPPED_ERROR = "download_stopped";
 
     private Response executeTrackedCall(Call call) throws IOException {
         return executeTrackedCall(call, () -> false);
@@ -816,7 +817,7 @@ public class DownloadService extends Worker {
         return "public/" + resolvedPath.substring(normalizedBasePath.length()).replace(File.separatorChar, '/');
     }
 
-    private static boolean shouldStopTransfer(final BooleanSupplier shouldStop) {
+    static boolean shouldStopTransfer(final BooleanSupplier shouldStop) {
         return Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean());
     }
 
@@ -1277,6 +1278,7 @@ public class DownloadService extends Worker {
             }
 
             if (isManifest) {
+                workManagerRetry = getRunAttemptCount() > 0;
                 String digest = getInputData().getString(DataManager.MANIFEST_DIGEST);
                 String receipt = null;
                 JSONArray manifest = DataManager.getInstance().queuedManifest(id, digest, getId(), version);
@@ -1541,6 +1543,11 @@ public class DownloadService extends Worker {
         }
     }
 
+    private static boolean releaseLaunchForManifestRetry() {
+        CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
+        return plugin == null || plugin.releaseLaunchForManifestRetry();
+    }
+
     private void handleManifestDownload(
         String id,
         String documentsDir,
@@ -1727,6 +1734,12 @@ public class DownloadService extends Worker {
             final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice());
             final AtomicBoolean runCancelled = new AtomicBoolean(false);
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
+            // A WorkManager retry already waited between runs, so only the first run waits out an outage itself.
+            final ManifestRetries retries = new ManifestRetries(
+                workManagerRetry ? ManifestRetries.QUICK_ATTEMPTS : ManifestRetries.MAX_ATTEMPTS,
+                hasError::get,
+                DownloadService::releaseLaunchForManifestRetry
+            );
             ExecutorService executor = Executors.newFixedThreadPool(Math.min(maxConcurrent, Math.max(1, totalFiles)));
             registerManifestExecutor(dest, executor);
             List<Future<?>> futures = new ArrayList<>();
@@ -1778,7 +1791,8 @@ public class DownloadService extends Worker {
                                     task.isBrotli,
                                     task.fileName,
                                     decodeSemaphore,
-                                    shouldStop
+                                    shouldStop,
+                                    retries
                                 );
                             }
 
@@ -2646,7 +2660,8 @@ public class DownloadService extends Worker {
             isBrotli,
             relativeName,
             decodeSemaphore,
-            this::isStopped
+            this::isStopped,
+            new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> true)
         );
     }
 
@@ -2660,7 +2675,8 @@ public class DownloadService extends Worker {
         boolean isBrotli,
         String relativeName,
         Semaphore decodeSemaphore,
-        BooleanSupplier shouldStop
+        BooleanSupplier shouldStop,
+        ManifestRetries retries
     ) throws Exception {
         for (int attempt = 1; ; attempt++) {
             if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
@@ -2678,13 +2694,10 @@ public class DownloadService extends Worker {
                     MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
                     shouldStop
                 );
+                retries.onFileDownloaded();
                 return;
             } catch (Exception error) {
-                if (attempt >= 3 || !isRetryableManifestError(error)) throw error;
-                for (int tick = 0; tick < 5 * attempt; tick++) {
-                    if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
-                    Thread.sleep(50);
-                }
+                if (!isRetryableManifestError(error) || !retries.await(attempt, shouldStop)) throw error;
             }
         }
     }

@@ -4890,6 +4890,22 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return !splashscreenTimedOut && splashscreenTimeoutGeneration == timeoutGeneration
     }
 
+    /// A manifest download is about to wait out a network outage. Launch must not wait with it: act as if
+    /// autoSplashscreenTimeout elapsed now, so the bundle installs later. False if a direct update still holds launch.
+    private func releaseLaunchForManifestRetry(timeoutGeneration: Int) -> Bool {
+        guard self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration) else {
+            return true
+        }
+        guard self.autoSplashscreen, self.autoSplashscreenTimeout > 0 else {
+            return false
+        }
+        self.recordSplashscreenTimeout()
+        self.cancelSplashscreenTimeout()
+        self.logger.info("Update download is waiting for the network, hiding splashscreen")
+        self.hideSplashscreen()
+        return true
+    }
+
     private func scheduleSplashscreenTimeout() {
         guard self.autoSplashscreenTimeout > 0 else {
             return
@@ -6473,6 +6489,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 }
                             }
                             if let manifest = effectiveManifest {
+                                self.implementation.releaseLaunchForManifestRetry = { [weak self] in
+                                    guard plannedDirectUpdate, let self else { return true }
+                                    return self.releaseLaunchForManifestRetry(timeoutGeneration: timeoutGeneration)
+                                }
+                                defer { self.implementation.releaseLaunchForManifestRetry = nil }
                                 return try self.implementation.downloadManifestWithTransferHook(
                                     manifest: manifest,
                                     version: latestVersionName,

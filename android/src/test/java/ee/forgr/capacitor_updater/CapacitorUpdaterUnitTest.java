@@ -12283,6 +12283,46 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testManifestOutageReleasesLaunchSplashAndDefersTheInstall() throws Exception {
+        assertManifestOutageReleasesLaunch(10_000, true);
+    }
+
+    @Test
+    public void testManifestOutageKeepsQuickRetriesWhenTheSplashHasNoTimeout() throws Exception {
+        assertManifestOutageReleasesLaunch(0, false);
+    }
+
+    private void assertManifestOutageReleasesLaunch(final int timeoutMs, final boolean released) throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> handlerConstruction = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            plugin.implementation = new CapgoUpdater(null);
+            plugin.setLoggerForTesting(mock(Logger.class));
+            plugin.setAutoUpdateModeForTesting("always");
+            setPrivateField(plugin, "autoSplashscreen", true);
+            setPrivateField(plugin, "autoSplashscreenTimeout", timeoutMs);
+            plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
+            assertEquals(released, plugin.hasSplashscreenTimeoutScheduledForTesting());
+
+            assertEquals(released, plugin.releaseLaunchForManifestRetry());
+
+            assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
+            assertEquals("a released launch installs the bundle later", !released, plugin.shouldUseDirectUpdateForTesting());
+            assertEquals(!released, plugin.implementation.directUpdate);
+            // The other waiting files ask too.
+            assertEquals(released, plugin.releaseLaunchForManifestRetry());
+
+            // Without a direct update nothing waits on the download.
+            plugin.setAutoUpdateModeForTesting("atBackground");
+            assertTrue(plugin.releaseLaunchForManifestRetry());
+        }
+    }
+
+    @Test
     public void testRepeatedForegroundPreservesOriginalSplashDeadline() throws Exception {
         assertRepeatedForegroundPreservesSplashDeadline(false);
     }

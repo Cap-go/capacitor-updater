@@ -2595,6 +2595,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
+    /**
+     * A manifest download is about to wait out a network outage. Launch must not wait with it: act as if
+     * autoSplashscreenTimeout elapsed now, so the bundle installs later. False if a direct update still holds launch.
+     */
+    boolean releaseLaunchForManifestRetry() {
+        synchronized (this.splashscreenTimeoutLock) {
+            if (!this.launchSplashAttemptActive || this.launchSplashInstallStarted) {
+                return this.implementation == null || !Boolean.TRUE.equals(this.implementation.directUpdate);
+            }
+            this.pauseSplashscreenTimeoutLocked();
+            this.expireLaunchSplashAttemptLocked();
+        }
+        logger.info("Update download is waiting for the network, hiding splashscreen");
+        this.hideSplashscreen();
+        return true;
+    }
+
     private long getSplashscreenTimeoutGeneration() {
         synchronized (this.splashscreenTimeoutLock) {
             return this.splashscreenTimeoutGeneration;

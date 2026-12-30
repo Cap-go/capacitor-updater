@@ -1,0 +1,290 @@
+package ee.forgr.capacitor_updater;
+
+import static org.junit.Assert.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+import android.content.Context;
+import androidx.work.Data;
+import java.io.File;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
+import okhttp3.mockwebserver.Dispatcher;
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
+import okhttp3.mockwebserver.SocketPolicy;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+/** Manifest downloads against a server that is down for a while. Waits advance a virtual clock, so nothing sleeps. */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34)
+public class ManifestRetriesTest {
+
+    private static final int DROP = 0;
+
+    private final AtomicLong now = new AtomicLong();
+    private final AtomicInteger requests = new AtomicInteger();
+    private final AtomicBoolean stopped = new AtomicBoolean();
+    private final LongSupplier realClock = ManifestRetries.clock;
+    private final ManifestRetries.Pause realPause = ManifestRetries.pause;
+    private Context context;
+    private MockWebServer server;
+    private Method download;
+
+    @Before
+    public void setUp() throws Exception {
+        context = RuntimeEnvironment.getApplication();
+        DownloadService.setLogger(mock(Logger.class));
+        DownloadService.setHttpsOnly(false);
+        ManifestRetries.clock = now::get;
+        ManifestRetries.pause = now::addAndGet;
+        server = new MockWebServer();
+        download = DownloadService.class.getDeclaredMethod(
+            "handleManifestDownload",
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            String.class,
+            JSONArray.class
+        );
+        download.setAccessible(true);
+    }
+
+    @After
+    public void tearDown() throws Exception {
+        ManifestRetries.clock = realClock;
+        ManifestRetries.pause = realPause;
+        DownloadService.setHttpsOnly(true);
+        server.shutdown();
+    }
+
+    @Test
+    public void oneSecondDropRecovers() throws Exception {
+        assertRecovers(DROP, 1_000);
+    }
+
+    @Test
+    public void fiveSecondDropRecovers() throws Exception {
+        assertRecovers(DROP, 5_000);
+    }
+
+    @Test
+    public void shortServerErrorRecovers() throws Exception {
+        assertRecovers(503, 3_000);
+    }
+
+    @Test
+    public void permanentServerErrorStaysBounded() throws Exception {
+        // Each worker thread has its own time here: parallel waits overlap instead of adding up.
+        ThreadLocal<Long> threadTime = ThreadLocal.withInitial(() -> 0L);
+        AtomicLong longest = new AtomicLong();
+        ManifestRetries.clock = threadTime::get;
+        ManifestRetries.pause = (ms) -> {
+            threadTime.set(threadTime.get() + ms);
+            longest.accumulateAndGet(threadTime.get(), Math::max);
+        };
+        serve((path) -> 503);
+
+        assertFails(manifest(200), false);
+
+        int limit = DownloadService.manifestMaxConcurrentFiles() * ManifestRetries.MAX_ATTEMPTS;
+        assertTrue("requests " + requests.get(), requests.get() <= limit);
+        assertTrue("waited " + longest.get(), longest.get() <= 9_700);
+    }
+
+    @Test
+    public void workManagerRetryKeepsTheQuickAttemptsOnly() throws Exception {
+        serve((path) -> 503);
+        assertFails(manifest(1), true);
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
+    }
+
+    @Test
+    public void slowTimeoutsDoNotAddAttempts() throws Exception {
+        // Every request hangs until a 20 s read timeout.
+        serve((path) -> {
+            now.addAndGet(20_000);
+            return DROP;
+        });
+        assertFails(manifest(1), false);
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
+    }
+
+    @Test
+    public void permanentErrorFailsWithoutWaiting() throws Exception {
+        for (int status : new int[] { 404, 403, 429 }) {
+            requests.set(0);
+            serve((path) -> status);
+            assertFails(manifest(1), false);
+            assertEquals(1, requests.get());
+            assertEquals(0, now.get());
+        }
+    }
+
+    @Test(timeout = 20_000)
+    public void permanentErrorOfOneFileEndsTheWaitOfAnother() throws Exception {
+        CountDownLatch longWait = new CountDownLatch(1);
+        ManifestRetries.pause = (ms) -> {
+            // Past the two quick waits: the file is riding out the outage.
+            if (now.addAndGet(ms) > 1_000) {
+                longWait.countDown();
+                Thread.sleep(ms);
+            }
+        };
+        serve((path) -> {
+            if (!path.endsWith("/file-1.js")) return 503;
+            longWait.await(10, TimeUnit.SECONDS);
+            return 404;
+        });
+
+        assertFails(manifest(2), false);
+
+        assertEquals(0, longWait.getCount());
+        assertTrue("requests " + requests.get(), requests.get() <= 1 + ManifestRetries.QUICK_ATTEMPTS + 1);
+    }
+
+    @Test
+    public void stopDuringAWaitEndsItWithinOneStep() throws Exception {
+        AtomicInteger pausesAfterStop = new AtomicInteger();
+        ManifestRetries.pause = (ms) -> {
+            assertTrue(ms <= 50);
+            if (stopped.get()) pausesAfterStop.incrementAndGet();
+            if (now.addAndGet(ms) > 1_000) stopped.set(true);
+        };
+        serve((path) -> 503);
+
+        assertFails(manifest(1), false);
+
+        assertTrue(stopped.get());
+        assertEquals(0, pausesAfterStop.get());
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
+    }
+
+    @Test
+    public void flappingFilesShareOneOutageBudget() throws Exception {
+        ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> true);
+        int recovered = 0;
+        // Every file would need all of its attempts.
+        while (recovered < 500 && fails(retries, ManifestRetries.MAX_ATTEMPTS - 1)) {
+            retries.onFileDownloaded();
+            recovered++;
+        }
+        assertEquals(1, recovered);
+        assertTrue("waited " + now.get(), now.get() <= ManifestRetries.OUTAGE_BUDGET_MS);
+        // The quick attempts never depend on the budget.
+        assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+    }
+
+    @Test
+    public void launchWaitingOnTheDownloadKeepsTheQuickAttemptsOnly() throws Exception {
+        AtomicInteger asked = new AtomicInteger();
+        ManifestRetries retries = new ManifestRetries(
+            ManifestRetries.MAX_ATTEMPTS,
+            () -> false,
+            () -> {
+                asked.incrementAndGet();
+                return false;
+            }
+        );
+        assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
+        assertEquals("quick waits must not touch the launch", 0, asked.get());
+        assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS, () -> false));
+        assertEquals(1, asked.get());
+    }
+
+    /** Fails tries 1..n of one file in a row; false once the policy gives up. */
+    private static boolean fails(ManifestRetries retries, int tries) throws Exception {
+        for (int attempt = 1; attempt <= tries; attempt++) {
+            if (!retries.await(attempt, () -> false)) return false;
+        }
+        return true;
+    }
+
+    private void assertRecovers(int failure, long downMs) throws Exception {
+        serve((path) -> now.get() < downMs ? failure : 200);
+        File staging = run(manifest(1), false);
+        assertEquals("file-0", new String(Files.readAllBytes(new File(staging, "file-0.js").toPath()), StandardCharsets.UTF_8));
+        // Doubling waits: the next try comes at most about one outage length after the network is back.
+        assertTrue("recovered at " + now.get(), now.get() <= 2.5 * downMs + 500);
+    }
+
+    private void assertFails(JSONArray manifest, boolean workManagerRetry) throws Exception {
+        assertThrows(InvocationTargetException.class, () -> run(manifest, workManagerRetry));
+    }
+
+    private interface Status {
+        int of(String path) throws InterruptedException;
+    }
+
+    private void serve(Status status) {
+        server.setDispatcher(
+            new Dispatcher() {
+                @Override
+                public MockResponse dispatch(RecordedRequest request) throws InterruptedException {
+                    requests.incrementAndGet();
+                    String path = request.getPath();
+                    int code = status.of(path);
+                    if (code == DROP) return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST);
+                    if (code != 200) return new MockResponse().setResponseCode(code);
+                    return new MockResponse().setBody(path.substring(path.lastIndexOf('/') + 1).replace(".js", ""));
+                }
+            }
+        );
+    }
+
+    private JSONArray manifest(int files) throws Exception {
+        JSONArray manifest = new JSONArray();
+        String run = UUID.randomUUID().toString();
+        for (int i = 0; i < files; i++) {
+            byte[] body = ("file-" + i).getBytes(StandardCharsets.UTF_8);
+            manifest.put(
+                new JSONObject()
+                    .put("file_name", "file-" + i + ".js")
+                    .put("file_hash", CryptoCipher.sha256Hex(body, 0, body.length))
+                    .put("download_url", server.url("/" + run + "/file-" + i + ".js").toString())
+            );
+        }
+        return manifest;
+    }
+
+    private File run(JSONArray manifest, boolean workManagerRetry) throws Exception {
+        String id = UUID.randomUUID().toString();
+        DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
+        doReturn(context).when(worker).getApplicationContext();
+        doReturn(UUID.randomUUID()).when(worker).getId();
+        doReturn(new Data.Builder().putString(DownloadService.VERSION, "2.0.0").putString(DownloadService.ID, id).build())
+            .when(worker)
+            .getInputData();
+        doAnswer((call) -> stopped.get())
+            .when(worker)
+            .isStopped();
+        doReturn(null).when(worker).setProgressAsync(any());
+        // Set by doWork() from getRunAttemptCount(), which a mocked worker does not have.
+        Field retry = DownloadService.class.getDeclaredField("workManagerRetry");
+        retry.setAccessible(true);
+        retry.set(worker, workManagerRetry);
+        download.invoke(worker, id, context.getFilesDir().getPath(), "staging_" + id, "2.0.0", "", "", manifest);
+        return new File(context.getFilesDir(), "staging_" + id);
+    }
+}
