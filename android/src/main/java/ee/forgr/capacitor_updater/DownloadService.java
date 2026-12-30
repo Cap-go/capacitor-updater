@@ -2965,25 +2965,30 @@ public class DownloadService extends Worker {
                         if (canInline) {
                             final File[] spilledFresh = new File[1];
                             final MessageDigest[] spilledDigest = new MessageDigest[1];
-                            byte[] inlineBuf = readInlineOrSpill(
-                                body,
-                                contentLength,
-                                transferMaxBytes,
-                                shouldStop,
-                                (spilledBytes, spilledLen) -> {
-                                    // Spill to disk when the response exceeds the inline cap.
-                                    File spillDest;
-                                    if (!isBrotli && !decryptionSession.isEncrypted()) {
-                                        spilledFresh[0] = newPlainTransfer(partial);
-                                        spillDest = spilledFresh[0];
-                                    } else {
-                                        spillDest = partial;
+                            final byte[] inlineBuf;
+                            try {
+                                inlineBuf = readInlineOrSpill(
+                                    body,
+                                    contentLength,
+                                    transferMaxBytes,
+                                    shouldStop,
+                                    (spilledBytes, spilledLen) -> {
+                                        // Spill to disk when the response exceeds the inline cap.
+                                        File spillDest;
+                                        if (!isBrotli && !decryptionSession.isEncrypted()) {
+                                            spilledFresh[0] = newPlainTransfer(partial);
+                                            spillDest = spilledFresh[0];
+                                        } else {
+                                            spillDest = partial;
+                                        }
+                                        spilledDigest[0] = CryptoCipher.acquireSha256();
+                                        return new SpillTarget(spillDest, spilledDigest[0]);
                                     }
-                                    spilledDigest[0] = CryptoCipher.acquireSha256();
-                                    return new SpillTarget(spillDest, spilledDigest[0]);
-                                }
-                            );
-                            fresh = spilledFresh[0];
+                                );
+                            } finally {
+                                // Hand ownership to finishPlainTransfer even when the spill fails.
+                                fresh = spilledFresh[0];
+                            }
                             plainDigest = spilledDigest[0];
                             if (inlineBuf != null) {
                                 inlineBytes = inlineBuf;

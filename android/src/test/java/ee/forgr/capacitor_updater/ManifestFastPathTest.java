@@ -688,4 +688,200 @@ public class ManifestFastPathTest {
         );
         assertTrue(maxErr.getMessage().contains("exceeds maximum uncompressed size"));
     }
+
+    @Test
+    public void chunkedPlainSpillFailureResumesFromSpilledOffsetAndLeavesNoFreshOrphans() throws Exception {
+        DownloadService.setLogger(mock(Logger.class));
+        CryptoCipher.setLogger(mock(Logger.class));
+
+        final int totalSize = 600 * 1024;
+        final int cutOffset = 400 * 1024; // > MANIFEST_INLINE_MAX_BYTES (256 KiB), so response spills before failing
+        final byte[] payload = patternBytes(totalSize);
+        final String expectedHash = sha256(payload);
+        final java.util.List<Integer> rangeOffsets = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+
+        try (ServerSocket server = new ServerSocket(0, 16, InetAddress.getLoopbackAddress())) {
+            final ExecutorService srvPool = Executors.newCachedThreadPool();
+            final Thread accept = new Thread(() -> {
+                while (!server.isClosed()) {
+                    try {
+                        final Socket sock = server.accept();
+                        srvPool.submit(() -> {
+                            try (Socket s = sock) {
+                                final BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream()));
+                                final String reqLine = reader.readLine();
+                                int offset = 0;
+                                String line;
+                                while ((line = reader.readLine()) != null && !line.isEmpty()) {
+                                    if (line.regionMatches(true, 0, "Range: bytes=", 0, 13)) {
+                                        final String rangeVal = line.substring(13).trim();
+                                        final int dash = rangeVal.indexOf('-');
+                                        if (dash > 0) {
+                                            offset = Integer.parseInt(rangeVal.substring(0, dash));
+                                        }
+                                    }
+                                }
+                                final boolean testMaxBytes = reqLine != null && reqLine.contains("/oversize");
+                                if (!testMaxBytes) {
+                                    rangeOffsets.add(offset);
+                                }
+                                final OutputStream out = s.getOutputStream();
+                                if (testMaxBytes) {
+                                    out.write(
+                                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".getBytes(
+                                            StandardCharsets.US_ASCII
+                                        )
+                                    );
+                                    final int chunkSize = 32 * 1024;
+                                    int sent = 0;
+                                    while (sent < totalSize) {
+                                        final int len = Math.min(chunkSize, totalSize - sent);
+                                        out.write((Integer.toHexString(len) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                                        out.write(payload, sent, len);
+                                        out.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+                                        sent += len;
+                                    }
+                                    out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                                    out.flush();
+                                } else if (offset == 0) {
+                                    // Chunked transfer with unknown Content-Length cut mid-stream after spilling to disk.
+                                    out.write(
+                                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".getBytes(
+                                            StandardCharsets.US_ASCII
+                                        )
+                                    );
+                                    final int chunkSize = 32 * 1024;
+                                    int sent = 0;
+                                    while (sent < cutOffset) {
+                                        final int len = Math.min(chunkSize, cutOffset - sent);
+                                        out.write((Integer.toHexString(len) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                                        out.write(payload, sent, len);
+                                        out.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+                                        sent += len;
+                                    }
+                                    // Abrupt close without terminating 0\r\n\r\n chunk triggers IOException after spill.
+                                    out.flush();
+                                } else {
+                                    final int remaining = payload.length - offset;
+                                    final String hdr =
+                                        "HTTP/1.1 206 Partial Content\r\n" +
+                                        "Content-Range: bytes " +
+                                        offset +
+                                        "-" +
+                                        (payload.length - 1) +
+                                        "/" +
+                                        payload.length +
+                                        "\r\n" +
+                                        "Content-Length: " +
+                                        remaining +
+                                        "\r\nConnection: close\r\n\r\n";
+                                    out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                                    out.write(payload, offset, remaining);
+                                    out.flush();
+                                }
+                            } catch (IOException ignored) {}
+                        });
+                    } catch (IOException ignored) {
+                        break;
+                    }
+                }
+            });
+            accept.setDaemon(true);
+            accept.start();
+
+            try {
+                final File root = temporary.newFolder("spill-resume-test");
+                final File cacheDir = new File(root, "capgo_downloads");
+                assertTrue(cacheDir.mkdirs());
+                assertTrue(new File(root, "out").mkdirs());
+                final Context ctx = mock(Context.class);
+                when(ctx.getCacheDir()).thenReturn(root);
+                final DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
+                doReturn(ctx).when(worker).getApplicationContext();
+                doReturn(UUID.randomUUID()).when(worker).getId();
+                doReturn(
+                    new Data.Builder().putString(DownloadService.VERSION, "1.0.0").putString(DownloadService.ID, "spill-resume").build()
+                )
+                    .when(worker)
+                    .getInputData();
+                doReturn(false).when(worker).isStopped();
+
+                final Method download = DownloadService.class.getDeclaredMethod(
+                    "downloadAndVerify",
+                    String.class,
+                    File.class,
+                    File.class,
+                    String.class,
+                    String.class,
+                    CryptoCipher.DecryptionSession.class,
+                    boolean.class,
+                    String.class
+                );
+                download.setAccessible(true);
+
+                // 1) Mid-stream drop after spilling past 256 KiB must resume from cutOffset (not byte 0) with 0 .fresh- orphans.
+                final File target = new File(root, "out/app.js");
+                download.invoke(
+                    worker,
+                    "http://127.0.0.1:" + server.getLocalPort() + "/app.js",
+                    target,
+                    null,
+                    expectedHash,
+                    null,
+                    new CryptoCipher.DecryptionSession("", ""),
+                    false,
+                    "app.js"
+                );
+
+                assertArrayEquals(payload, Files.readAllBytes(target.toPath()));
+                assertEquals("Retry must resume from exact spilled offset", Arrays.asList(0, cutOffset), rangeOffsets);
+                File[] orphans = cacheDir.listFiles((dir, name) -> name.contains(".fresh-") || name.startsWith("partial_"));
+                assertEquals("No .fresh- or partial_ files may remain after resumed install", 0, orphans == null ? 0 : orphans.length);
+
+                // 2) Exceeding maxBytes after spilling must delete the spilled .fresh- file (0 orphans).
+                final Method onceWithMax = DownloadService.class.getDeclaredMethod(
+                    "downloadAndVerifyOnce",
+                    String.class,
+                    File.class,
+                    File.class,
+                    String.class,
+                    String.class,
+                    CryptoCipher.DecryptionSession.class,
+                    boolean.class,
+                    String.class,
+                    Semaphore.class,
+                    long.class,
+                    java.util.function.BooleanSupplier.class
+                );
+                onceWithMax.setAccessible(true);
+                final File oversizeTarget = new File(root, "out/oversize.js");
+                final InvocationTargetException ex = assertThrows(InvocationTargetException.class, () ->
+                    onceWithMax.invoke(
+                        worker,
+                        "http://127.0.0.1:" + server.getLocalPort() + "/oversize",
+                        oversizeTarget,
+                        null,
+                        expectedHash,
+                        null,
+                        new CryptoCipher.DecryptionSession("", ""),
+                        false,
+                        "oversize.js",
+                        new Semaphore(2),
+                        350L * 1024L,
+                        (java.util.function.BooleanSupplier) () -> false
+                    )
+                );
+                assertTrue(ex.getCause().getMessage().contains("exceeds maximum uncompressed size"));
+                assertFalse(oversizeTarget.exists());
+                orphans = cacheDir.listFiles((dir, name) -> name.contains(".fresh-") || name.startsWith("partial_"));
+                assertEquals(
+                    "No .fresh- or partial_ files may leak on post-spill maxBytes failure",
+                    0,
+                    orphans == null ? 0 : orphans.length
+                );
+            } finally {
+                srvPool.shutdownNow();
+            }
+        }
+    }
 }
