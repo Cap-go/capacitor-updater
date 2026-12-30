@@ -280,6 +280,24 @@ public class CurrentBundleReuseTest {
         assertRequests("changed.js");
     }
 
+    @Test
+    public void retryAfterKillRemovesTemporaryFilesOfTheDeadProcess() throws Exception {
+        JSONArray manifest = new JSONArray().put(entry("assets/a.js", "same", "same"));
+        File assets = new File(context.getFilesDir(), "staging_killed/assets");
+        File dead = new File(assets, "capgo_asset_dead.tmp");
+        File live = new File(assets, "capgo_asset_live.tmp");
+        write(dead, "partial");
+        write(live, "partial");
+        // Under the one hour limit, but older than this process.
+        assertTrue(dead.setLastModified(System.currentTimeMillis() - 50 * 60_000));
+
+        install(manifest, "killed");
+
+        assertFalse(dead.exists());
+        assertTrue(live.exists());
+        assertContent(assets, "a.js", "same");
+    }
+
     /** Serves {@code content}; the installed bundle holds {@code installed} at the same path, or nothing when null. */
     private JSONObject entry(String name, String content, String installed) throws Exception {
         remote.put(name, content.getBytes(StandardCharsets.UTF_8));
@@ -291,7 +309,10 @@ public class CurrentBundleReuseTest {
     }
 
     private File install(JSONArray manifest) throws Exception {
-        String id = UUID.randomUUID().toString();
+        return install(manifest, UUID.randomUUID().toString());
+    }
+
+    private File install(JSONArray manifest, String id) throws Exception {
         DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
         doReturn(context).when(worker).getApplicationContext();
         doReturn(UUID.randomUUID()).when(worker).getId();

@@ -4100,6 +4100,9 @@ public class DownloadService extends Worker {
         }
     }
 
+    // A temporary file older than this process belongs to a killed run: no live copy can still use it.
+    private static final long PROCESS_LOADED_AT = System.currentTimeMillis();
+
     private void cleanupOrphanedAssetTemps(final File directory) {
         if (directory == null || !directory.isDirectory()) {
             return;
@@ -4108,7 +4111,7 @@ public class DownloadService extends Worker {
         if (children == null) {
             return;
         }
-        final long oneHourAgo = System.currentTimeMillis() - 3600000;
+        final long orphanedBefore = Math.max(PROCESS_LOADED_AT, System.currentTimeMillis() - 3600000);
         for (final File child : children) {
             if (child.isDirectory()) {
                 cleanupOrphanedAssetTemps(child);
@@ -4117,7 +4120,7 @@ public class DownloadService extends Worker {
             final String name = child.getName();
             final boolean orphanedAssetTemp = name.startsWith("capgo_asset_") && name.endsWith(".tmp");
             final boolean orphanedBackup = name.startsWith(".capgo_bak_");
-            if ((orphanedAssetTemp || orphanedBackup) && child.lastModified() < oneHourAgo) {
+            if ((orphanedAssetTemp || orphanedBackup) && child.lastModified() < orphanedBefore) {
                 child.delete();
             }
         }
