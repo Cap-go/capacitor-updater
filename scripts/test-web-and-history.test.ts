@@ -463,6 +463,63 @@ describe('src/history.ts', () => {
     expect(env.originalPushCalls).toEqual(['/b?q=1#top', '/a']);
   });
 
+  it.each(['pushState', 'replaceState'] as const)(
+    'tracks a same-URL jump before an earlier router listener calls %s',
+    async (method) => {
+      const { env } = intactReload();
+      let armed = false;
+      window.addEventListener('popstate', () => {
+        if (armed) env.history[method]({ id: 3 }, '', '/c');
+      });
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      armed = true;
+      env.history.go(-2);
+      const expected = method === 'pushState' ? ['/a', '/c'] : ['/c', '/b?q=1#top', '/a'];
+      expect(env.browserStack).toEqual(expected);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+        stack: expected,
+        index: env.browserIndex,
+      });
+    },
+  );
+
+  it.each(['pushState', 'replaceState'] as const)(
+    'keeps the traversed cursor when an earlier router listener throws in %s',
+    async (method) => {
+      const { env } = intactReload();
+      let armed = false;
+      window.addEventListener('popstate', () => {
+        if (!armed) return;
+        expect(() => env.history[method](() => undefined, '', '/rejected')).toThrow('DataCloneError');
+        expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').index).toBe(0);
+      });
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      armed = true;
+      env.history.go(-2);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+        stack: ['/a', '/b?q=1#top', '/a'],
+        index: 0,
+      });
+    },
+  );
+
+  it('avoids scanning navigation entries on ordinary push and replace calls', async () => {
+    const { env, navigation } = intactReload();
+    await loadHistoryFresh();
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    env.history.go(-1);
+    let scans = 0;
+    navigation.entries = () => {
+      scans++;
+      return [];
+    };
+    env.history.replaceState(null, '', '/unique');
+    env.history.pushState(null, '', '/other');
+    expect(scans).toBe(0);
+  });
+
   it('uses the traversed cursor for replaceState on duplicate paths', async () => {
     const { env } = intactReload();
     await loadHistoryFresh();

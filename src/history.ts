@@ -311,20 +311,25 @@ if (isBrowser) {
       return trimStack(stack, index);
     };
 
+    // An earlier router listener can mutate history before our popstate handler runs.
+    // Check the cursor first so ordinary pushes never need to enumerate navigation entries.
+    const validatedCursorChange = (stack: string[], expected: number, url: string): number | null => {
+      if (!reusedReloadStack) {
+        return null;
+      }
+      const current = getNavigationEntryIndex(win);
+      return current !== null &&
+        current !== expected &&
+        stack[current] === url &&
+        matchesNavigationStack(win, stack, current)
+        ? current
+        : null;
+    };
+
     const applyPopstateToStack = (stored: StoredHistory, normalized: string): StoredHistory => {
       const stack = [...stored.stack];
-      const idx = stack.lastIndexOf(normalized);
-      if (reusedReloadStack && idx > 0 && stack.indexOf(normalized) !== idx) {
-        const current = getNavigationEntryIndex(win);
-        if (
-          current !== null &&
-          current !== idx &&
-          stack[current] === normalized &&
-          matchesNavigationStack(win, stack, current)
-        ) {
-          return { stack, index: current };
-        }
-      }
+      const last = stack.lastIndexOf(normalized);
+      const idx = validatedCursorChange(stack, last, normalized) ?? last;
       let nextIndex: number;
       if (idx >= 0) {
         nextIndex = idx;
@@ -1084,7 +1089,13 @@ if (isBrowser) {
       if (hasRestored) {
         const stored = readStored();
         const currentTracked = stored.index >= 0 ? stored.stack[stored.index] : undefined;
-        if (currentTracked && preUrl !== currentTracked) {
+        if (currentTracked === preUrl) {
+          const cursor = validatedCursorChange(stored.stack, stored.index, preUrl);
+          if (cursor !== null) {
+            writeStored(stored.stack, cursor);
+            markPopstateReconciled();
+          }
+        } else if (currentTracked) {
           restoredEntryCount = 0;
           const updated = applyPopstateToStack(stored, preUrl);
           writeStored(updated.stack, updated.index);
