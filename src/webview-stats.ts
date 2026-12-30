@@ -207,6 +207,7 @@ export function installWebViewStatsReporter(): void {
 
   win.__capgoWebViewReportsSent = getReportsSentCount(win);
   let retries = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   const queue: ReporterPayload[] = [];
   const seen: Record<string, boolean> = win.__capgoWebViewSeenKeys ?? {};
   win.__capgoWebViewSeenKeys = seen;
@@ -237,12 +238,19 @@ export function installWebViewStatsReporter(): void {
   };
 
   const scheduleFlush = (): void => {
-    if (flush()) {
+    if (!queue.length || flush()) {
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
       return;
     }
-    if (retries < MAX_FLUSH_RETRIES) {
-      retries += 1;
-      setTimeout(scheduleFlush, FLUSH_RETRY_MS);
+    if (retryTimer === undefined && retries < MAX_FLUSH_RETRIES) {
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        retries += 1;
+        scheduleFlush();
+      }, FLUSH_RETRY_MS);
     }
   };
 
@@ -345,7 +353,6 @@ export function installWebViewStatsReporter(): void {
   installLoadTimingReporters(win, navigationStartMs, resolveDurationMs, send);
 
   document.addEventListener('deviceready', scheduleFlush, false);
-  setTimeout(scheduleFlush, 0);
 }
 
 installWebViewStatsReporter();
