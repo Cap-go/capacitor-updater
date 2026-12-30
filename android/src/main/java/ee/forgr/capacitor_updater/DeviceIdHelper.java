@@ -36,66 +36,106 @@ public class DeviceIdHelper {
 
     private static final String KEYSTORE_ALIAS = "capgo_device_id_key";
     private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
-    private static final String LEGACY_PREFS_KEY = "appUUID";
+    static final String LEGACY_PREFS_KEY = "appUUID";
+    static final String KEYSTORE_SYNCED_PREFS_KEY = "appUUIDKeystoreSynced";
     private static final String DEVICE_ID_PREFS = "capgo_device_id";
     private static final String DEVICE_ID_KEY = "deviceId";
     private static final String IV_KEY = "iv";
     private static final int GCM_TAG_LENGTH = 128;
     // Tracks an ID whose legacy SharedPreferences.commit() failed so same-process retries do not mistake it for durable.
     private static String unpersistedLegacyDeviceId = null;
+    // Process-local cache of the last validated Keystore-synced mirror value.
+    private static String cachedKeystoreSyncedDeviceId = null;
+
+    interface KeystoreStorage {
+        String read(Context context);
+        void save(Context context, String deviceId) throws Exception;
+    }
+
+    private static final KeystoreStorage DEFAULT_KEYSTORE_STORAGE = new KeystoreStorage() {
+        @Override
+        public String read(Context context) {
+            return getDeviceIdFromKeystore(context);
+        }
+
+        @Override
+        public void save(Context context, String deviceId) throws Exception {
+            saveDeviceIdToKeystore(context, deviceId);
+        }
+    };
 
     static synchronized void resetPersistenceStateForTesting() {
         unpersistedLegacyDeviceId = null;
+        cachedKeystoreSyncedDeviceId = null;
     }
 
     /**
      * Gets or creates a device ID intended to persist across launches and reinstalls.
      *
      * This method:
-     * 1. First checks for an existing ID in Keystore-encrypted storage
-     * 2. Falls back to legacy SharedPreferences restored by Android backup
-     * 3. Generates a new UUID if neither exists
-     * 4. Stores the ID synchronously in both stores for future use.
+     * 1. Returns the in-RAM Keystore-synced mirror from legacy SharedPreferences when present,
+     *    skipping second-XML file open, Android Keystore Binder IPC, and TEE AES-GCM decryption
+     * 2. Otherwise checks for an existing ID in Keystore-encrypted storage
+     * 3. Falls back to legacy SharedPreferences restored by Android backup
+     * 4. Generates a new UUID if neither exists
+     * 5. Persists to Keystore when available and mirrors into legacy SharedPreferences
+     *    (asynchronously via apply() once durable in Keystore, or synchronously via commit()
+     *    when legacy SharedPreferences is the only durable store).
      *    If both Keystore and legacy persistence fail and no durable legacy copy exists,
      *    returns a session-only ID that a later launch may not reproduce.
      *
      * @param context Application context
-     * @param legacyPrefs Legacy SharedPreferences (for migration)
+     * @param legacyPrefs Legacy SharedPreferences (for migration and cold-start mirror)
      * @return Device ID as a lowercase UUID string
      */
     public static synchronized String getOrCreateDeviceId(Context context, SharedPreferences legacyPrefs) {
-        // Try to get device ID from Keystore storage first
-        String deviceId = context != null ? getDeviceIdFromKeystore(context) : null;
+        return getOrCreateDeviceId(context, legacyPrefs, DEFAULT_KEYSTORE_STORAGE);
+    }
 
-        if (deviceId != null && !deviceId.isEmpty()) {
-            deviceId = deviceId.toLowerCase(Locale.ROOT);
-            saveLegacyDeviceId(legacyPrefs, deviceId);
-            return deviceId;
+    static synchronized String getOrCreateDeviceId(Context context, SharedPreferences legacyPrefs, KeystoreStorage keystoreStorage) {
+        // Fast path: once a device ID is confirmed persisted in Keystore, read the mirror directly
+        // from legacyPrefs (already loaded in RAM during plugin init) to avoid opening a second
+        // SharedPreferences XML file, Keystore Binder IPC, and TEE AES-GCM decryption on cold start.
+        String mirroredId = readKeystoreSyncedMirror(legacyPrefs);
+        if (mirroredId != null) {
+            return mirroredId;
+        }
+
+        // Try to get device ID from Keystore storage first
+        String deviceId = context != null ? keystoreStorage.read(context) : null;
+        String normalizedKeystoreId = normalizeDeviceId(deviceId);
+
+        if (normalizedKeystoreId != null) {
+            saveKeystoreSyncedMirror(legacyPrefs, normalizedKeystoreId);
+            return normalizedKeystoreId;
         }
 
         // Migration: Check legacy SharedPreferences for an existing device ID.
         // Keep durability tracking separate from identity selection so a failed normalization write never replaces an existing ID.
-        String storedLegacyId = legacyPrefs != null ? legacyPrefs.getString(LEGACY_PREFS_KEY, null) : null;
-        boolean hasStoredLegacy = storedLegacyId != null && !storedLegacyId.isEmpty();
-        boolean hadDurableLegacyCopy = hasStoredLegacy && !storedLegacyId.toLowerCase(Locale.ROOT).equals(unpersistedLegacyDeviceId);
-        deviceId = hasStoredLegacy ? storedLegacyId : UUID.randomUUID().toString();
-
-        // Ensure lowercase for consistency
-        deviceId = deviceId.toLowerCase(Locale.ROOT);
+        String storedLegacyId = readLegacyDeviceId(legacyPrefs);
+        String normalizedLegacyId = normalizeDeviceId(storedLegacyId);
+        boolean hasStoredLegacy = normalizedLegacyId != null;
+        boolean hadDurableLegacyCopy = hasStoredLegacy && !normalizedLegacyId.equals(unpersistedLegacyDeviceId);
+        deviceId = hasStoredLegacy ? normalizedLegacyId : UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
 
         // Save to Keystore storage when available
         boolean savedInKeystore = false;
         if (context != null) {
             try {
-                saveDeviceIdToKeystore(context, deviceId);
+                keystoreStorage.save(context, deviceId);
                 savedInKeystore = true;
             } catch (Exception ignored) {
                 // Keystore unavailable; fall back to durable legacy write below.
             }
         }
 
+        if (savedInKeystore) {
+            saveKeystoreSyncedMirror(legacyPrefs, deviceId);
+            return deviceId;
+        }
+
         boolean savedInLegacy = saveLegacyDeviceId(legacyPrefs, deviceId);
-        if (!savedInKeystore && !hadDurableLegacyCopy && !savedInLegacy) {
+        if (!hadDurableLegacyCopy && !savedInLegacy) {
             try {
                 android.util.Log.e("CapgoUpdater", "Failed to persist generated device ID; continuing with non-persisted session ID");
             } catch (Exception ignored) {
@@ -225,16 +265,110 @@ public class DeviceIdHelper {
         }
     }
 
+    private static String normalizeDeviceId(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        return trimmed.toLowerCase(Locale.ROOT);
+    }
+
+    private static String readLegacyDeviceId(SharedPreferences legacyPrefs) {
+        if (legacyPrefs == null) {
+            return null;
+        }
+        try {
+            return legacyPrefs.getString(LEGACY_PREFS_KEY, null);
+        } catch (ClassCastException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isKeystoreSyncedFlagSet(SharedPreferences legacyPrefs) {
+        if (legacyPrefs == null) {
+            return false;
+        }
+        try {
+            return legacyPrefs.getBoolean(KEYSTORE_SYNCED_PREFS_KEY, false);
+        } catch (ClassCastException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean hasKeystoreSyncedKey(SharedPreferences legacyPrefs) {
+        if (legacyPrefs == null) {
+            return false;
+        }
+        try {
+            return legacyPrefs.getBoolean(KEYSTORE_SYNCED_PREFS_KEY, false);
+        } catch (ClassCastException ignored) {
+            return true;
+        }
+    }
+
+    private static String readKeystoreSyncedMirror(SharedPreferences legacyPrefs) {
+        if (!isKeystoreSyncedFlagSet(legacyPrefs)) {
+            return null;
+        }
+        String mirrored = readLegacyDeviceId(legacyPrefs);
+        if (mirrored == null) {
+            return null;
+        }
+        if (
+            cachedKeystoreSyncedDeviceId != null &&
+            cachedKeystoreSyncedDeviceId.equals(mirrored) &&
+            !cachedKeystoreSyncedDeviceId.equals(unpersistedLegacyDeviceId)
+        ) {
+            return cachedKeystoreSyncedDeviceId;
+        }
+        String normalized = normalizeDeviceId(mirrored);
+        if (normalized == null || !mirrored.equals(normalized) || normalized.equals(unpersistedLegacyDeviceId)) {
+            return null;
+        }
+        cachedKeystoreSyncedDeviceId = normalized;
+        return normalized;
+    }
+
+    private static void saveKeystoreSyncedMirror(SharedPreferences legacyPrefs, String deviceId) {
+        if (legacyPrefs == null || deviceId == null || deviceId.isEmpty()) {
+            return;
+        }
+
+        if (
+            isKeystoreSyncedFlagSet(legacyPrefs) &&
+            deviceId.equals(readLegacyDeviceId(legacyPrefs)) &&
+            !deviceId.equals(unpersistedLegacyDeviceId)
+        ) {
+            cachedKeystoreSyncedDeviceId = deviceId;
+            return;
+        }
+
+        // Keystore already holds the durable copy; use apply() to avoid blocking the UI thread on disk fsync.
+        legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).putBoolean(KEYSTORE_SYNCED_PREFS_KEY, true).apply();
+        if (deviceId.equals(unpersistedLegacyDeviceId)) {
+            unpersistedLegacyDeviceId = null;
+        }
+        cachedKeystoreSyncedDeviceId = deviceId;
+    }
+
     private static boolean saveLegacyDeviceId(SharedPreferences legacyPrefs, String deviceId) {
         if (legacyPrefs == null || deviceId == null || deviceId.isEmpty()) {
             return false;
         }
 
-        if (deviceId.equals(legacyPrefs.getString(LEGACY_PREFS_KEY, null)) && !deviceId.equals(unpersistedLegacyDeviceId)) {
+        boolean clearStaleSyncedFlag = hasKeystoreSyncedKey(legacyPrefs);
+        if (!clearStaleSyncedFlag && deviceId.equals(readLegacyDeviceId(legacyPrefs)) && !deviceId.equals(unpersistedLegacyDeviceId)) {
             return true;
         }
 
-        boolean committed = legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).commit();
+        SharedPreferences.Editor editor = legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId);
+        if (clearStaleSyncedFlag) {
+            editor.remove(KEYSTORE_SYNCED_PREFS_KEY);
+        }
+        boolean committed = editor.commit();
         if (committed) {
             if (deviceId.equals(unpersistedLegacyDeviceId)) {
                 unpersistedLegacyDeviceId = null;

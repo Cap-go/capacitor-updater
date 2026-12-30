@@ -15,6 +15,10 @@ class DeviceIdHelper {
     private static let keychainService = "app.capgo.updater"
     private static let keychainAccount = "deviceId"
     static let legacyDefaultsKey = "appUUID"
+    static let keychainSyncedDefaultsKey = "appUUIDKeychainSynced"
+
+    private static let cacheLock = NSLock()
+    private static var cachedKeychainSyncedDeviceId: String?
 
     enum KeychainReadResult: Equatable {
         case found(String)
@@ -23,15 +27,24 @@ class DeviceIdHelper {
         case error(OSStatus)
     }
 
+    static func resetCacheForTesting() {
+        cacheLock.lock()
+        cachedKeychainSyncedDeviceId = nil
+        cacheLock.unlock()
+    }
+
     /**
      * Gets or creates a device ID that persists across reinstalls.
      *
      * This method:
-     * 1. First checks for an existing ID in Keychain (persists across reinstalls)
-     * 2. On `errSecInteractionNotAllowed` (device locked), falls back to UserDefaults without deleting or overwriting Keychain
-     * 3. Falls back to UserDefaults (for migration from older versions)
-     * 4. Generates a new UUID if neither exists
-     * 5. Stores the ID in Keychain for future use, or persists fallback UUID to UserDefaults if Keychain write fails
+     * 1. Returns the UserDefaults mirror immediately when previously confirmed synced with Keychain,
+     *    skipping synchronous SecItemCopyMatching XPC IPC to securityd on cold start
+     * 2. Otherwise checks for an existing ID in Keychain (persists across reinstalls)
+     * 3. On `errSecInteractionNotAllowed` (device locked before sync), falls back to UserDefaults without deleting or overwriting Keychain
+     * 4. Falls back to UserDefaults (for migration from older versions)
+     * 5. Generates a new UUID if neither exists
+     * 6. Stores the ID in Keychain for future use and mirrors it into UserDefaults on success,
+     *    or persists fallback UUID to UserDefaults without setting the synced marker if Keychain write fails
      *
      * @return Device ID as a lowercase UUID string
      */
@@ -48,15 +61,29 @@ class DeviceIdHelper {
         readKeychain: () -> KeychainReadResult,
         saveKeychain: (String) -> Bool
     ) -> String {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+
+        // Fast path: once a device ID is confirmed persisted in Keychain, read the mirror
+        // directly from UserDefaults (already cached in process memory) to avoid synchronous
+        // SecItemCopyMatching XPC IPC to securityd on every cold start.
+        if let mirroredId = readKeychainSyncedMirror(from: defaults) {
+            return mirroredId
+        }
+
         let keychainResult = readKeychain()
         switch keychainResult {
         case let .found(keychainDeviceId):
-            return keychainDeviceId.lowercased()
+            if let normalizedId = normalizeDeviceId(keychainDeviceId) {
+                saveKeychainSyncedMirror(normalizedId, to: defaults)
+                return normalizedId
+            }
         case .interactionNotAllowed:
-            // Device is locked / Keychain unavailable: never delete or overwrite the existing Keychain item.
-            if let legacyId = defaults.string(forKey: legacyDefaultsKey),
-               !legacyId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return legacyId.lowercased()
+            // Device is locked / Keychain unavailable: never delete or overwrite the existing Keychain item,
+            // and never mark as Keychain-synced so the next unlocked launch still reconciles with Keychain.
+            clearStaleKeychainSyncedFlag(in: defaults)
+            if let legacyId = normalizeDeviceId(defaults.string(forKey: legacyDefaultsKey)) {
+                return legacyId
             }
             let fallbackId = UUID().uuidString.lowercased()
             defaults.set(fallbackId, forKey: legacyDefaultsKey)
@@ -66,24 +93,57 @@ class DeviceIdHelper {
         }
 
         // Migration: Check UserDefaults for existing device ID
-        let existingId = defaults.string(forKey: legacyDefaultsKey)
-        let rawDeviceId: String
-        if let existingId, !existingId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            rawDeviceId = existingId
+        let normalizedId = normalizeDeviceId(defaults.string(forKey: legacyDefaultsKey)) ?? UUID().uuidString.lowercased()
+
+        // Save to Keychain for persistence across reinstalls; mirror into UserDefaults on success,
+        // or fall back to UserDefaults without setting the synced marker if Keychain write fails.
+        if saveKeychain(normalizedId) {
+            saveKeychainSyncedMirror(normalizedId, to: defaults)
         } else {
-            // Generate new device ID if none exists
-            rawDeviceId = UUID().uuidString
-        }
-
-        // Ensure lowercase for consistency
-        let normalizedId = rawDeviceId.lowercased()
-
-        // Save to Keychain for persistence across reinstalls; fall back to UserDefaults if Keychain write fails
-        if !saveKeychain(normalizedId) {
+            clearStaleKeychainSyncedFlag(in: defaults)
             defaults.set(normalizedId, forKey: legacyDefaultsKey)
         }
 
         return normalizedId
+    }
+
+    private static func normalizeDeviceId(_ raw: String?) -> String? {
+        guard let raw else {
+            return nil
+        }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private static func readKeychainSyncedMirror(from defaults: UserDefaults) -> String? {
+        guard (defaults.object(forKey: keychainSyncedDefaultsKey) as? Bool) == true,
+              let mirrored = defaults.string(forKey: legacyDefaultsKey) else {
+            return nil
+        }
+        if let cached = cachedKeychainSyncedDeviceId, cached == mirrored {
+            return cached
+        }
+        guard let normalized = normalizeDeviceId(mirrored), mirrored == normalized else {
+            return nil
+        }
+        cachedKeychainSyncedDeviceId = normalized
+        return normalized
+    }
+
+    private static func saveKeychainSyncedMirror(_ deviceId: String, to defaults: UserDefaults) {
+        if defaults.string(forKey: legacyDefaultsKey) != deviceId {
+            defaults.set(deviceId, forKey: legacyDefaultsKey)
+        }
+        if (defaults.object(forKey: keychainSyncedDefaultsKey) as? Bool) != true {
+            defaults.set(true, forKey: keychainSyncedDefaultsKey)
+        }
+        cachedKeychainSyncedDeviceId = deviceId
+    }
+
+    private static func clearStaleKeychainSyncedFlag(in defaults: UserDefaults) {
+        if defaults.object(forKey: keychainSyncedDefaultsKey) != nil {
+            defaults.removeObject(forKey: keychainSyncedDefaultsKey)
+        }
     }
 
     /**
