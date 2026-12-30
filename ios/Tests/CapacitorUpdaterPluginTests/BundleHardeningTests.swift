@@ -826,48 +826,23 @@ extension BundleHardeningTests {
     }
 
     func testDelayUpdateUtilsDateParsingParityAndInvalidInputs() throws {
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56Z")?.timeIntervalSince1970, 1_777_638_896.0)
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56z")?.timeIntervalSince1970, 1_777_638_896.0)
-        XCTAssertEqual(
-            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.789Z")).timeIntervalSince1970,
-            1_777_638_896.789,
-            accuracy: 0.0005
-        )
-        XCTAssertEqual(
-            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.7Z")).timeIntervalSince1970,
-            1_777_638_896.7,
-            accuracy: 0.0005
-        )
-        XCTAssertEqual(
-            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.78Z")).timeIntervalSince1970,
-            1_777_638_896.78,
-            accuracy: 0.0005
-        )
-        XCTAssertEqual(
-            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56.123456Z")).timeIntervalSince1970,
-            1_777_638_896.123,
-            accuracy: 0.0005
-        )
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56+02:00")?.timeIntervalSince1970, 1_777_631_696.0)
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56-05:30")?.timeIntervalSince1970, 1_777_658_696.0)
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56+0000")?.timeIntervalSince1970, 1_777_638_896.0)
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56-0530")?.timeIntervalSince1970, 1_777_658_696.0)
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56+02")?.timeIntervalSince1970, 1_777_631_696.0)
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56-00:00")?.timeIntervalSince1970, 1_777_638_896.0)
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2024-02-29T23:59:59Z")?.timeIntervalSince1970, 1_709_251_199.0)
-        XCTAssertEqual(DelayUpdateUtils.parseDateCondition("2000-02-29T00:00:00Z")?.timeIntervalSince1970, 951_782_400.0)
+        let isoCases: [(String, TimeInterval)] = [
+            ("2026-05-01T12:34:56Z", 1_777_638_896.0), ("2026-05-01T12:34:56z", 1_777_638_896.0),
+            ("2026-05-01T12:34:56.789Z", 1_777_638_896.789), ("2026-05-01T12:34:56.7Z", 1_777_638_896.7),
+            ("2026-05-01T12:34:56.78Z", 1_777_638_896.78), ("2026-05-01T12:34:56.123456Z", 1_777_638_896.123),
+            ("2026-05-01T12:34:56+02:00", 1_777_631_696.0), ("2026-05-01T12:34:56-05:30", 1_777_658_696.0),
+            ("2026-05-01T12:34:56+0000", 1_777_638_896.0), ("2026-05-01T12:34:56-0530", 1_777_658_696.0),
+            ("2026-05-01T12:34:56+02", 1_777_631_696.0), ("2026-05-01T12:34:56-00:00", 1_777_638_896.0),
+            ("2024-02-29T23:59:59Z", 1_709_251_199.0), ("2000-02-29T00:00:00Z", 951_782_400.0)
+        ]
+        for (input, expected) in isoCases {
+            XCTAssertEqual(try XCTUnwrap(DelayUpdateUtils.parseDateCondition(input)).timeIntervalSince1970, expected, accuracy: 0.0005, input)
+        }
 
         // Legacy local-time fallback matches Calendar in current time zone.
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .current
-        let expectedLocal = try XCTUnwrap(calendar.date(from: DateComponents(
-            year: 2026,
-            month: 5,
-            day: 1,
-            hour: 12,
-            minute: 34,
-            second: 56
-        )))
+        let expectedLocal = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 5, day: 1, hour: 12, minute: 34, second: 56)))
         XCTAssertEqual(
             try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T12:34:56")).timeIntervalSince1970,
             expectedLocal.timeIntervalSince1970,
@@ -879,41 +854,38 @@ extension BundleHardeningTests {
             accuracy: 0.001
         )
 
-        // Non-canonical legacy inputs accepted by ISO8601DateFormatter / DateFormatter:
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3Z"),
-            DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03Z")
-        )
-        XCTAssertEqual(
-            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3.456Z")).timeIntervalSince1970,
-            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03.456Z")).timeIntervalSince1970,
-            accuracy: 0.0005
-        )
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2026-05-01T24:00:00Z"),
-            DelayUpdateUtils.parseDateCondition("2026-05-02T00:00:00Z")
-        )
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2026-02-30T00:00:00Z"),
-            DelayUpdateUtils.parseDateCondition("2026-03-02T00:00:00Z")
-        )
+        // Non-canonical legacy inputs (unpadded, T24, rolled-over, space-prefixed, signed) match legacy formatters:
+        let legacyEquivalents: [(String, String)] = [
+            ("2026-5-1T1:2:3Z", "2026-05-01T01:02:03Z"),
+            ("2026-5-1T1:2:3.456Z", "2026-05-01T01:02:03.456Z"),
+            ("2026-05-01T24:00:00Z", "2026-05-02T00:00:00Z"),
+            ("2026-02-30T00:00:00Z", "2026-03-02T00:00:00Z"),
+            (" 2099-05-01T12:34:56Z", "2099-05-01T12:34:56Z")
+        ]
+        for (input, control) in legacyEquivalents {
+            XCTAssertEqual(
+                try XCTUnwrap(DelayUpdateUtils.parseDateCondition(input)).timeIntervalSince1970,
+                try XCTUnwrap(DelayUpdateUtils.parseDateCondition(control)).timeIntervalSince1970,
+                accuracy: 0.0005,
+                input
+            )
+        }
         let newYork = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
         XCTAssertEqual(
             DelayUpdateUtils.parseDateCondition("2026-5-1T1:2:3", timeZone: newYork),
             DelayUpdateUtils.parseDateCondition("2026-05-01T01:02:03", timeZone: newYork)
         )
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition(" 2099-05-01T12:34:56", timeZone: newYork),
+            DelayUpdateUtils.parseDateCondition("2099-05-01T12:34:56", timeZone: newYork)
+        )
         XCTAssertNil(DelayUpdateUtils.parseDateCondition("2026-3-8T2:30:00", timeZone: newYork))
+        XCTAssertNil(DelayUpdateUtils.parseDateCondition(" 2026-03-08T02:30:00", timeZone: newYork))
+        XCTAssertNotNil(DelayUpdateUtils.parseDateCondition("-2099-05-01T12:34:56Z"))
 
         let invalidInputs = [
-            "",
-            "not-a-date",
-            "2026-13-01T00:00:00Z",
-            "2026-00-01T00:00:00Z",
-            "2026-05-32T00:00:00Z",
-            "2026-05-01T12:34:60Z",
-            "2026-05-01 12:34:56Z",
-            "2026-05-01T12:34:56.Z",
-            "2026-05-01t12:34:56Z"
+            "", "   ", "abc", "123", "not-a-date", "2026-13-01T00:00:00Z", "2026-00-01T00:00:00Z",
+            "2026-05-32T00:00:00Z", "2026-05-01T12:34:60Z", "2026-05-01 12:34:56Z", "2026-05-01T12:34:56.Z", "2026-05-01t12:34:56Z"
         ]
         for input in invalidInputs {
             XCTAssertNil(DelayUpdateUtils.parseDateCondition(input), "Expected nil for invalid date \(input)")
@@ -922,47 +894,32 @@ extension BundleHardeningTests {
 
     func testDelayUpdateUtilsDstOverlapAndGapResolution() throws {
         let newYork = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2027-11-07T00:30:00", timeZone: newYork),
-            DelayUpdateUtils.parseDateCondition("2027-11-07T04:30:00Z")
-        )
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2027-11-07T01:30:00", timeZone: newYork),
-            DelayUpdateUtils.parseDateCondition("2027-11-07T06:30:00Z")
-        )
-        XCTAssertEqual(
-            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2027-11-07T01:30:00.456", timeZone: newYork)).timeIntervalSince1970,
-            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2027-11-07T06:30:00.456Z")).timeIntervalSince1970,
-            accuracy: 0.0005
-        )
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2027-11-07T02:30:00", timeZone: newYork),
-            DelayUpdateUtils.parseDateCondition("2027-11-07T07:30:00Z")
-        )
-        XCTAssertNil(DelayUpdateUtils.parseDateCondition("2026-03-08T02:30:00", timeZone: newYork))
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2026-03-08T03:30:00", timeZone: newYork),
-            DelayUpdateUtils.parseDateCondition("2026-03-08T07:30:00Z")
-        )
-
         let berlin = try XCTUnwrap(TimeZone(identifier: "Europe/Berlin"))
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2027-10-31T01:30:00", timeZone: berlin),
-            DelayUpdateUtils.parseDateCondition("2027-10-30T23:30:00Z")
-        )
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2027-10-31T02:30:00", timeZone: berlin),
-            DelayUpdateUtils.parseDateCondition("2027-10-31T01:30:00Z")
-        )
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2027-10-31T03:30:00", timeZone: berlin),
-            DelayUpdateUtils.parseDateCondition("2027-10-31T02:30:00Z")
-        )
-        XCTAssertNil(DelayUpdateUtils.parseDateCondition("2027-03-28T02:30:00", timeZone: berlin))
-        XCTAssertEqual(
-            DelayUpdateUtils.parseDateCondition("2027-03-28T03:30:00", timeZone: berlin),
-            DelayUpdateUtils.parseDateCondition("2027-03-28T01:30:00Z")
-        )
+        let cases: [(String, TimeZone, String?)] = [
+            ("2027-11-07T00:30:00", newYork, "2027-11-07T04:30:00Z"),
+            ("2027-11-07T01:30:00", newYork, "2027-11-07T06:30:00Z"),
+            ("2027-11-07T01:30:00.456", newYork, "2027-11-07T06:30:00.456Z"),
+            ("2027-11-07T02:30:00", newYork, "2027-11-07T07:30:00Z"),
+            ("2026-03-08T02:30:00", newYork, nil),
+            ("2026-03-08T03:30:00", newYork, "2026-03-08T07:30:00Z"),
+            ("2027-10-31T01:30:00", berlin, "2027-10-30T23:30:00Z"),
+            ("2027-10-31T02:30:00", berlin, "2027-10-31T01:30:00Z"),
+            ("2027-10-31T03:30:00", berlin, "2027-10-31T02:30:00Z"),
+            ("2027-03-28T02:30:00", berlin, nil),
+            ("2027-03-28T03:30:00", berlin, "2027-03-28T01:30:00Z")
+        ]
+        for (input, timeZone, expectedIso) in cases {
+            if let expectedIso {
+                XCTAssertEqual(
+                    try XCTUnwrap(DelayUpdateUtils.parseDateCondition(input, timeZone: timeZone)).timeIntervalSince1970,
+                    try XCTUnwrap(DelayUpdateUtils.parseDateCondition(expectedIso)).timeIntervalSince1970,
+                    accuracy: 0.0005,
+                    input
+                )
+            } else {
+                XCTAssertNil(DelayUpdateUtils.parseDateCondition(input, timeZone: timeZone), input)
+            }
+        }
     }
 
     func testDelayUpdateUtilsSkipsRedundantWritesWhenUnchangedAndAbsent() throws {

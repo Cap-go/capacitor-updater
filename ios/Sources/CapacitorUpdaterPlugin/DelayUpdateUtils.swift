@@ -378,7 +378,7 @@ private extension DelayUpdateUtils {
 
     static func parseDateConditionBytes(_ bytes: UnsafeBufferPointer<UInt8>, timeZone: TimeZone = .current) -> FastDateParseResult {
         let count = bytes.count
-        guard count >= 10, bytes[0] >= 0x30 && bytes[0] <= 0x39 else {
+        guard count >= 10 else {
             return .rejected
         }
         guard count >= 19,
@@ -423,10 +423,22 @@ private extension DelayUpdateUtils {
     }
 
     static func isPlausibleLegacyDateBytes(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        let count = bytes.count
+        var start = 0
+        while start < count && (bytes[start] == 0x20 || bytes[start] == 0x09 || bytes[start] == 0x0A || bytes[start] == 0x0D) {
+            start += 1
+        }
+        if start < count && (bytes[start] == 0x2D || bytes[start] == 0x2B) { // '-' or '+'
+            start += 1
+        }
+        guard count - start >= 10, bytes[start] >= 0x30 && bytes[start] <= 0x39 else {
+            return false
+        }
         var hasDash = false
         var hasT = false
         var hasColon = false
-        for byte in bytes {
+        for idx in (start + 1)..<count {
+            let byte = bytes[idx]
             if byte == 0x2D {
                 hasDash = true
             } else if byte == 0x54 {

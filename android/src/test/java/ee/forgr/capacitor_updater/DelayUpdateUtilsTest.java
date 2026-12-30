@@ -344,6 +344,18 @@ public class DelayUpdateUtilsTest {
                 DelayUpdateUtils.parseDateCondition("2027-11-7T1:30:00").getTime()
             );
             assertNull(DelayUpdateUtils.parseDateCondition("2026-3-8T2:30:00"));
+
+            // Leading whitespace routes to legacy fallback and matches the unspaced control
+            Date unspacedFuture = DelayUpdateUtils.parseDateCondition("2099-05-01T12:34:56Z");
+            Date spacePrefixedFuture = DelayUpdateUtils.parseDateCondition(" 2099-05-01T12:34:56Z");
+            assertNotNull(unspacedFuture);
+            assertNotNull(spacePrefixedFuture);
+            assertEquals(unspacedFuture.getTime(), spacePrefixedFuture.getTime());
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2099-05-01T12:34:56").getTime(),
+                DelayUpdateUtils.parseDateCondition(" 2099-05-01T12:34:56").getTime()
+            );
+            assertNull(DelayUpdateUtils.parseDateCondition(" 2026-03-08T02:30:00"));
         } finally {
             TimeZone.setDefault(originalTz);
         }

@@ -360,10 +360,6 @@ public class DelayUpdateUtils {
         if (len < 10) {
             return null;
         }
-        final char first = value.charAt(0);
-        if (first < '0' || first > '9') {
-            return null;
-        }
 
         if (
             len >= 19 &&
@@ -472,7 +468,22 @@ public class DelayUpdateUtils {
     }
 
     private static boolean isPlausibleLegacyDateString(String value) {
-        return value.indexOf('-') > 0 && value.indexOf('T') > 0 && value.indexOf(':') > 0;
+        final int len = value.length();
+        int start = 0;
+        while (start < len && Character.isWhitespace(value.charAt(start))) {
+            start++;
+        }
+        if (start < len && (value.charAt(start) == '-' || value.charAt(start) == '+')) {
+            start++;
+        }
+        if (len - start < 10) {
+            return false;
+        }
+        final char first = value.charAt(start);
+        if (first < '0' || first > '9') {
+            return false;
+        }
+        return value.indexOf('-', start + 1) > 0 && value.indexOf('T', start + 1) > 0 && value.indexOf(':', start + 1) > 0;
     }
 
     private static Date parseDateConditionLegacy(String value) {
