@@ -665,6 +665,43 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void largeZip64ArchiveKeepsOrderedReader() throws Exception {
+        CapgoUpdater updater = largeZipUpdater(false);
+        byte[] plain = Files.readAllBytes(writeLargeZip("plain.zip", "last.js", "").toPath());
+        int end = plain.length - 22;
+        int size = java.nio.ByteBuffer.wrap(plain)
+            .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .getInt(end + 12);
+        for (int sentinel : new int[] { 10, 16 }) {
+            // Insert a valid ZIP64 end record and locator, then saturate one classic field.
+            var zip64 = java.nio.ByteBuffer.allocate(plain.length + 76).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            zip64.put(plain, 0, end);
+            zip64
+                .putInt(0x06064b50)
+                .putLong(44)
+                .putShort((short) 45)
+                .putShort((short) 45)
+                .putInt(0)
+                .putInt(0);
+            zip64
+                .putLong(34)
+                .putLong(34)
+                .putLong(size)
+                .putLong(end - size);
+            zip64.putInt(0x07064b50).putInt(0).putLong(end).putInt(1);
+            zip64.put(plain, end, 22);
+            if (sentinel == 10) zip64.putShort(end + 76 + 10, (short) -1);
+            else zip64.putInt(end + 76 + 16, -1);
+            File zip = new File(perfTestRoot, "zip64.zip");
+            Files.write(zip.toPath(), zip64.array());
+            File target = new File(perfTestRoot, "zip64-" + sentinel).getCanonicalFile();
+            org.junit.Assert.assertFalse(ParallelZip.extract(updater, zip, target, 4096, 0, 0, () -> false, (ignored) -> {}));
+            org.junit.Assert.assertFalse(target.exists());
+            assertEquals(34, countFiles(updater.unzip("test", zip, target.getName(), 262144, LARGE_ZIP_BYTES, 34)));
+        }
+    }
+
+    @Test
     public void largeArchiveValidatesLimitsAndPathsInParallel() throws Exception {
         CapgoUpdater updater = largeZipUpdater(false);
         File zip = writeLargeZip("ok.zip", "last.js", "");
