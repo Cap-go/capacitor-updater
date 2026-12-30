@@ -2522,6 +2522,7 @@ import UIKit
             ? resolvedBundleDirPath
             : "\(resolvedBundleDirPath)/"
 
+        var allFilesCached = true
         for case let fileURL as URL in enumerator {
             autoreleasepool {
                 let resourceValues = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
@@ -2541,6 +2542,15 @@ import UIKit
                     return
                 }
 
+                // After the first miss we need the builtin table anyway, so avoid extra cache probes.
+                lazy var cacheFile = cacheFolder.appendingPathComponent("\(checksum)_\(fileURL.lastPathComponent)", isDirectory: false)
+                if allFilesCached {
+                    if fileManager.fileExists(atPath: cacheFile.path) {
+                        return
+                    }
+                    allFilesCached = false
+                }
+
                 // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
                 // so there's no need to also duplicate this file into the delta cache
                 let builtinLookupName = knownEntry?.originalFileName ?? relativePath
@@ -2554,7 +2564,7 @@ import UIKit
                     return
                 }
 
-                let cacheFile = cacheFolder.appendingPathComponent("\(checksum)_\(fileURL.lastPathComponent)")
+                // Check again on the first miss in case a download finished during the builtin lookup.
                 if fileManager.fileExists(atPath: cacheFile.path) {
                     return
                 }
