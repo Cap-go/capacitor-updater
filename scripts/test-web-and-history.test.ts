@@ -2436,18 +2436,21 @@ describe('src/web.ts', () => {
 });
 
 describe('src/history.ts caching and fast paths', () => {
-  it('caches sessionStorage reads and skips writes on same-URL and null-URL replaceState', async () => {
-    const initialStack = Array.from({ length: 100 }, (_, i) => `/p/${i}?tab=main`);
+  const setupActiveHistory = async (initialPath: string, stored: { stack: string[]; index: number } | null) => {
     const env = installMockBrowser({
-      initialPath: initialStack[99],
+      initialPath,
       readyState: 'complete',
       keepFlag: true,
-      stored: { stack: initialStack, index: 99 },
+      stored,
     });
     await loadHistoryFresh();
+    return env;
+  };
 
+  const spySessionStorage = (env: ReturnType<typeof installMockBrowser>, options: { failNextWrite?: boolean } = {}) => {
     let getCalls = 0;
     let setCalls = 0;
+    let failNextWrite = options.failNextWrite ?? false;
     const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
     const origSet = env.sessionStorage.setItem.bind(env.sessionStorage);
     env.sessionStorage.getItem = (key: string) => {
@@ -2455,9 +2458,25 @@ describe('src/history.ts caching and fast paths', () => {
       return origGet(key);
     };
     env.sessionStorage.setItem = (key: string, value: string) => {
+      if (failNextWrite) {
+        failNextWrite = false;
+        throw new Error('QuotaExceededError');
+      }
       setCalls += 1;
       origSet(key, value);
     };
+    return {
+      getCalls: () => getCalls,
+      setCalls: () => setCalls,
+      readRaw: () => origGet('__capgo_history_stack__') ?? '',
+      readStored: () => JSON.parse(origGet('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number },
+    };
+  };
+
+  it('caches sessionStorage reads and skips writes on same-URL and null-URL replaceState', async () => {
+    const initialStack = Array.from({ length: 100 }, (_, i) => `/p/${i}?tab=main`);
+    const env = await setupActiveHistory(initialStack[99], { stack: initialStack, index: 99 });
+    const spy = spySessionStorage(env);
 
     for (let i = 0; i < 50; i += 1) {
       env.history.replaceState({ scrollY: i }, '', initialStack[99]);
@@ -2465,9 +2484,9 @@ describe('src/history.ts caching and fast paths', () => {
       env.history.replaceState({ scrollY: i + 2 }, '');
     }
 
-    expect(getCalls).toBe(0);
-    expect(setCalls).toBe(0);
-    expect(JSON.parse(origGet('__capgo_history_stack__') ?? '{}')).toEqual({
+    expect(spy.getCalls()).toBe(0);
+    expect(spy.setCalls()).toBe(0);
+    expect(spy.readStored()).toEqual({
       stack: initialStack,
       index: 99,
     });
@@ -2475,36 +2494,18 @@ describe('src/history.ts caching and fast paths', () => {
 
   it('keeps exact JSON storage across rapid pushState evictions, URL-changing replaceState bursts, and popstate', async () => {
     const initialStack = Array.from({ length: 20 }, (_, i) => `/init/${i}`);
-    const env = installMockBrowser({
-      initialPath: initialStack[19],
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: initialStack, index: 19 },
-    });
-    await loadHistoryFresh();
-
-    let getCalls = 0;
-    let setCalls = 0;
-    const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
-    const origSet = env.sessionStorage.setItem.bind(env.sessionStorage);
-    env.sessionStorage.getItem = (key: string) => {
-      getCalls += 1;
-      return origGet(key);
-    };
-    env.sessionStorage.setItem = (key: string, value: string) => {
-      setCalls += 1;
-      origSet(key, value);
-    };
+    const env = await setupActiveHistory(initialStack[19], { stack: initialStack, index: 19 });
+    const spy = spySessionStorage(env);
 
     // Push past 100 entries and past the periodic 100-trim rebuild threshold, including special characters.
     for (let i = 0; i < 230; i += 1) {
       const url = i === 150 ? '/quote/"a"\\b?x=1&emoji=%F0%9F%9A%80' : `/route/${i}?q=${i}#top`;
       env.history.pushState({ i }, '', url);
     }
-    expect(getCalls).toBe(0);
-    expect(setCalls).toBe(230);
+    expect(spy.getCalls()).toBe(0);
+    expect(spy.setCalls()).toBe(230);
 
-    const afterPushesRaw = origGet('__capgo_history_stack__') ?? '';
+    const afterPushesRaw = spy.readRaw();
     const afterPushes = JSON.parse(afterPushesRaw) as { stack: string[]; index: number };
     expect(afterPushes.stack).toHaveLength(100);
     expect(afterPushes.index).toBe(99);
@@ -2517,9 +2518,9 @@ describe('src/history.ts caching and fast paths', () => {
     for (let i = 0; i < 25; i += 1) {
       env.history.replaceState({ filter: i }, '', `/search?q=term-${i}&page=1`);
     }
-    expect(getCalls).toBe(0);
-    expect(setCalls).toBe(255);
-    const afterReplacesRaw = origGet('__capgo_history_stack__') ?? '';
+    expect(spy.getCalls()).toBe(0);
+    expect(spy.setCalls()).toBe(255);
+    const afterReplacesRaw = spy.readRaw();
     const afterReplaces = JSON.parse(afterReplacesRaw) as { stack: string[]; index: number };
     expect(afterReplaces.stack[99]).toBe('/search?q=term-24&page=1');
     expect(afterReplacesRaw).toBe(JSON.stringify(afterReplaces));
@@ -2527,24 +2528,24 @@ describe('src/history.ts caching and fast paths', () => {
     // Popstate back to earlier entry, then duplicate popstate (no write), then middle replace, then branching push.
     env.setLocationPath('/route/220?q=220#top');
     env.dispatchWindowEvent(new MockEvent('popstate'));
-    const writesAfterBack = setCalls;
+    const writesAfterBack = spy.setCalls();
     env.dispatchWindowEvent(new MockEvent('popstate'));
-    expect(setCalls).toBe(writesAfterBack);
+    expect(spy.setCalls()).toBe(writesAfterBack);
 
     env.history.replaceState({ mid: true }, '', '/route/220?q=edited');
     env.history.replaceState({ mid: 2 }, '', '/route/220?q=edited-2');
-    const afterMidRaw = origGet('__capgo_history_stack__') ?? '';
+    const afterMidRaw = spy.readRaw();
     const afterMid = JSON.parse(afterMidRaw) as { stack: string[]; index: number };
     expect(afterMid.index).toBe(90);
     expect(afterMid.stack[90]).toBe('/route/220?q=edited-2');
     expect(afterMidRaw).toBe(JSON.stringify(afterMid));
 
     env.history.pushState({ branch: true }, '', '/branched');
-    const afterBranch = JSON.parse(origGet('__capgo_history_stack__') ?? '{}') as { stack: string[]; index: number };
+    const afterBranch = spy.readStored();
     expect(afterBranch.index).toBe(91);
     expect(afterBranch.stack).toHaveLength(92);
     expect(afterBranch.stack[91]).toBe('/branched');
-    expect(getCalls).toBe(0);
+    expect(spy.getCalls()).toBe(0);
   });
 
   it('defers history.state fingerprinting during deferForNativeAuth startup reconcile when URLs are unique', async () => {
@@ -2586,13 +2587,7 @@ describe('src/history.ts caching and fast paths', () => {
   });
 
   it('invalidates cached history on disable/re-enable and recovers cleanly after sessionStorage write failures', async () => {
-    const env = installMockBrowser({
-      initialPath: '/start',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/prev', '/start'], index: 1 },
-    });
-    await loadHistoryFresh();
+    const env = await setupActiveHistory('/start', { stack: ['/prev', '/start'], index: 1 });
 
     // Disable clears storage and invalidates cache.
     env.dispatchWindowEvent(
@@ -2612,43 +2607,23 @@ describe('src/history.ts caching and fast paths', () => {
     });
 
     // Simulate transient QuotaExceededError on setItem: cache must be dropped so subsequent reads re-sync from storage.
-    const origGet = env.sessionStorage.getItem.bind(env.sessionStorage);
-    const origSet = env.sessionStorage.setItem.bind(env.sessionStorage);
-    let getCallsAfterFail = 0;
-    let failNextWrite = true;
-    env.sessionStorage.getItem = (key: string) => {
-      getCallsAfterFail += 1;
-      return origGet(key);
-    };
-    env.sessionStorage.setItem = (key: string, value: string) => {
-      if (failNextWrite) {
-        failNextWrite = false;
-        throw new Error('QuotaExceededError');
-      }
-      origSet(key, value);
-    };
+    const spy = spySessionStorage(env, { failNextWrite: true });
     env.history.pushState(null, '', '/lost-on-quota');
-    expect(JSON.parse(origGet('__capgo_history_stack__') ?? '{}')).toEqual({
+    expect(spy.readStored()).toEqual({
       stack: ['/external', '/start', '/after-reenable'],
       index: 2,
     });
     // Next navigation re-reads storage (proving cache invalidation), reconciles location, and persists cleanly.
     env.history.pushState(null, '', '/recovered');
-    expect(getCallsAfterFail).toBe(1);
-    expect(JSON.parse(origGet('__capgo_history_stack__') ?? '{}')).toEqual({
+    expect(spy.getCalls()).toBe(1);
+    expect(spy.readStored()).toEqual({
       stack: ['/external', '/start', '/after-reenable', '/lost-on-quota', '/recovered'],
       index: 4,
     });
   });
 
   it('normalizes relative, dot-segment, trailing delimiter, URL instance, cross-origin, and invalid URLs identically', async () => {
-    const env = installMockBrowser({
-      initialPath: '/base/page',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: { stack: ['/base/page'], index: 0 },
-    });
-    await loadHistoryFresh();
+    const env = await setupActiveHistory('/base/page', { stack: ['/base/page'], index: 0 });
 
     env.history.pushState(null, '', '/a/./b/../c?x=1');
     env.history.pushState(null, '', '/trailing?');
@@ -2691,13 +2666,7 @@ describe('src/history.ts caching and fast paths', () => {
   });
 
   it('persists cached navigations across simulated reload when a fresh history instance restores', async () => {
-    const env = installMockBrowser({
-      initialPath: '/home',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: null,
-    });
-    await loadHistoryFresh();
+    const env = await setupActiveHistory('/home', null);
 
     env.history.pushState({ step: 1 }, '', '/catalog?sort=price');
     env.history.replaceState({ step: 1, scroll: 200 }, '', '/catalog?sort=price');
@@ -2714,13 +2683,7 @@ describe('src/history.ts caching and fast paths', () => {
 
     // Simulate reload into a fresh document with the same persisted sessionStorage payload.
     restoreGlobals();
-    const reloadedEnv = installMockBrowser({
-      initialPath: '/product/42#specs',
-      readyState: 'complete',
-      keepFlag: true,
-      stored: persisted,
-    });
-    await loadHistoryFresh();
+    const reloadedEnv = await setupActiveHistory('/product/42#specs', persisted);
 
     expect(reloadedEnv.browserStack).toEqual(['/home', '/catalog?sort=price', '/product/42#specs']);
     expect(reloadedEnv.browserIndex).toBe(2);
