@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "05efe99e85c69fd44f07831b0fa6996a3c266fac",
-  "updatedAt": "2026-12-30T01:21:53.524Z",
+  "lastReviewedMainSha": "6b5ca3d74ca4727e3d9d8840ae1a9e53e0d7cdb2",
+  "updatedAt": "2026-12-30T01:58:33.332Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -220,6 +220,13 @@
       "reason": "release-or-ci-chore",
       "subject": "chore(release): 9.1.9",
       "updatedAt": "2026-12-30T01:21:53.524Z"
+    },
+    "6b5ca3d74ca4727e3d9d8840ae1a9e53e0d7cdb2": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "protected-paths-only",
+      "subject": "fix(ci): prevent LTS backport deadlock and auto-refresh stale PRs (#1134)",
+      "updatedAt": "2026-12-30T01:58:33.332Z"
     }
   }
 }
