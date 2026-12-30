@@ -14,10 +14,13 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -576,6 +579,27 @@ public class InstallPerfTest {
         );
         assertTrue(progress.get() < 90);
         org.junit.Assert.assertFalse(new File(perfTestRoot, "cancelled").exists());
+    }
+
+    @Test
+    public void completedZipWorkersPreserveConcurrentInterrupt() throws Exception {
+        CompletableFuture<Void> done = new CompletableFuture<Void>() {
+            @Override
+            public Void get() throws InterruptedException, ExecutionException {
+                // Deliver the interrupt after the caller's pre-check, with no blocking wait.
+                Thread.currentThread().interrupt();
+                return super.get();
+            }
+        };
+        done.complete(null);
+        AtomicReference<IOException> failure = new AtomicReference<>();
+        try {
+            ParallelZip.awaitWorkers(done, failure);
+            assertTrue(failure.get() instanceof java.io.InterruptedIOException);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test

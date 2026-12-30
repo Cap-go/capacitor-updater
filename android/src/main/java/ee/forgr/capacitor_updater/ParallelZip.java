@@ -157,19 +157,7 @@ final class ParallelZip {
                 pool.shutdown();
                 // Cleanup must never race a worker, even on cancellation or submission failure.
                 CompletableFuture<Void> done = CompletableFuture.allOf(workers.toArray(new CompletableFuture<?>[0]));
-                try {
-                    if (Thread.interrupted()) throw new InterruptedException();
-                    done.get();
-                } catch (InterruptedException interrupted) {
-                    failure.compareAndSet(null, new java.io.InterruptedIOException("ZIP extraction interrupted"));
-                    try {
-                        done.handle((ignored, error) -> null).join();
-                    } finally {
-                        Thread.currentThread().interrupt();
-                    }
-                } catch (ExecutionException error) {
-                    throw new IOException("ZIP extraction failed", error.getCause());
-                }
+                awaitWorkers(done, failure);
             }
             if (failure.get() != null) throw failure.get();
             if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
@@ -432,6 +420,24 @@ final class ParallelZip {
             pos += dataSize;
         }
         return true;
+    }
+
+    static void awaitWorkers(CompletableFuture<Void> done, AtomicReference<IOException> failure) throws IOException {
+        try {
+            if (Thread.interrupted()) throw new InterruptedException();
+            done.get();
+            // A completed future can return normally with a concurrent interrupt still pending.
+            if (Thread.interrupted()) throw new InterruptedException();
+        } catch (InterruptedException interrupted) {
+            failure.compareAndSet(null, new java.io.InterruptedIOException("ZIP extraction interrupted"));
+            try {
+                done.handle((ignored, error) -> null).join();
+            } finally {
+                Thread.currentThread().interrupt();
+            }
+        } catch (ExecutionException error) {
+            throw new IOException("ZIP extraction failed", error.getCause());
+        }
     }
 
     // ZipFile skips local data descriptors. Only parallelize ordinary ZIP32 records
