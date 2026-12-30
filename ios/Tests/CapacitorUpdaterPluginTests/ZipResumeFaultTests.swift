@@ -171,7 +171,6 @@ final class ZipResumeFaultTests: XCTestCase {
         writer.addFile("index.html", Data("<html>fresh</html>".utf8))
         let body = writer.build()
         let checksum = CryptoCipher.sha256Hex(body)
-        let wrong = String(repeating: "a", count: 64)
 
         let started = "stats transfer download_zip_start[attempt_id]"
         let failed = "\(started); records error+interrupted; charged 1; blocked false"
@@ -287,6 +286,7 @@ final class ZipResumeFaultTests: XCTestCase {
             case 0: headers["Content-Range"] = nil
             case 1: headers["Content-Range"] = "bytes \(max(0, offset - 7))-\(body.count - 1)/\(body.count)"
             case 2: headers["Content-Range"] = "bytes \(offset)-\(body.count - 2)/\(body.count)"
+            case 3: headers["Content-Range"] = "bytes \(offset)-\(body.count - 1)/\(Int64.min)"
             default: break
             }
         }

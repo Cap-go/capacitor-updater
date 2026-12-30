@@ -316,6 +316,42 @@ final class ZipResumeTests: XCTestCase {
         }
     }
 
+    func testMalformedContentRangesRestartOnce() throws {
+        let body = files.body
+        let end = body.count - 1
+        for header in [
+            "bytes 1500000-\(end)/\(Int64.min)", "bytes 1500000-\(end)/+\(body.count)", "bytes 1500000-\(end)/unknown",
+            "bytes 1500000-\(end)/0", "bytes +1500000-\(end)/\(body.count)", "bytes 1500000-\(end)/\(body.count)/\(body.count)"
+        ] {
+            let before = server.requests.count
+            server.respond { request in
+                request.headers["range"] == nil
+                    ? .init(status: 200, body: body)
+                    : .init(status: 206, body: Data(body.dropFirst(1_500_000)), headers: ["Content-Range": header])
+            }
+            try plantPartial(body.prefix(1_500_000))
+            assertInstalled(try download())
+            XCTAssertEqual(Array(sentRanges().dropFirst(before)), ["bytes=1500000-", nil], header)
+        }
+    }
+
+    func testContinuationMustMatchTheResponseLength() throws {
+        func continues(_ range: String, _ length: String?) throws -> Bool {
+            var headers = ["Content-Range": range]
+            headers["Content-Length"] = length
+            let response = HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: headers)
+            return CapgoUpdater.isContinuation(try XCTUnwrap(response), of: 5)
+        }
+        XCTAssertTrue(try continues("bytes 5-9/10", "5"))
+        XCTAssertTrue(try continues("bytes 5-9/10", nil), "a chunked response has no length")
+        XCTAssertTrue(try continues("bytes 5-9/*", "5"))
+        XCTAssertFalse(try continues("bytes 5-9/10", "3"))
+        XCTAssertFalse(try continues("bytes 5-9/*", "6"))
+        XCTAssertFalse(try continues("bytes 5-9/10", "-5"))
+        XCTAssertFalse(try continues("bytes 5-8/10", "4"))
+        XCTAssertFalse(try continues("bytes 5-\(Int64.max)/*", "5"))
+    }
+
     func testHttpErrorsKeepThePartialOnlyWhenTheyAreTemporary() throws {
         for (status, kept) in [(404, false), (410, false), (403, false), (429, true), (503, true)] {
             try plantPartial(files.body.prefix(1_500_000))
@@ -372,6 +408,47 @@ final class ZipResumeTests: XCTestCase {
         XCTAssertEqual(partials().count, CapgoUpdater.maxZipPartials)
     }
 
+    func testExpiredPartialIsNotResumedByItsOwnRetry() throws {
+        try plantPartial(files.body.prefix(1_500_000))
+        let partial = try XCTUnwrap(partials().first)
+        let old = Date().addingTimeInterval(-CapgoUpdater.zipPartialMaxAge - 3600)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: partial.path)
+        assertInstalled(try download())
+        XCTAssertEqual(sentRanges(), [nil])
+    }
+
+    func testOverlappingFailuresLeaveOnePartial() throws {
+        let body = files.body
+        let server = try XCTUnwrap(self.server)
+        // Each connection drops only after both downloads own their partial.
+        server.respond { _ in
+            .init(
+                status: 200, body: body, truncateBodyAt: 1_000_000, chunkSize: 500_000, chunkDelay: 0.05,
+                waitBeforeContinuingBody: { server.requests.count >= 2 }, waitBeforeContinuingBodyTimeout: 10
+            )
+        }
+        let versions = [version + "-a", version + "-b"]
+        let updaters = [makeUpdater(), makeUpdater()]
+        defer {
+            for (updater, version) in zip(updaters, versions) {
+                updater.resetIncompleteDownloadRetryCount(version: version)
+                for info in updater.list(raw: true) where info.getVersionName() == version {
+                    _ = updater.saveBundleInfo(id: info.getId(), bundle: nil)
+                }
+                updater.shutdown()
+            }
+        }
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            let bundle = try? updaters[index].downloadVerified(
+                url: url, version: versions[index], sessionKey: "", expectedChecksum: checksum
+            )
+            XCTAssertNil(bundle)
+        }
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertEqual(partials().count, CapgoUpdater.maxZipPartials)
+        XCTAssertGreaterThan(size(partials().first), 0)
+    }
+
     func testPartialsAreGivenUpBeforeAnUpdateIsRefusedForDiskSpace() throws {
         try plantPartial(files.body.prefix(1_500_000))
         updater.freeSpace = { [weak self] in self?.partials().isEmpty == false ? 0 : Int64.max }
@@ -388,16 +465,18 @@ final class ZipResumeTests: XCTestCase {
             let encrypted = try Data(contentsOf: directory.appendingPathComponent(try XCTUnwrap(entry["encrypted"] as? String)))
             updater.setPublicKey(try XCTUnwrap(fixture["publicKey"] as? String))
             serve(encrypted)
-            // Once from intact bytes, once from corrupted ones.
-            for partial in [encrypted.prefix(encrypted.count / 2), Data(repeating: 7, count: encrypted.count / 2)] {
+            let intact = Data(encrypted.prefix(encrypted.count / 2))
+            var corrupted = intact
+            corrupted[0] ^= 1
+            let resume: String? = "bytes=\(intact.count)-"
+            for (partial, ranges) in [(intact, [resume]), (corrupted, [resume, nil])] {
                 let before = server.requests.count
                 try plantPartial(partial)
                 let bundle = try updater.downloadVerified(
                     url: url, version: version, sessionKey: try XCTUnwrap(entry["ivSessionKey"] as? String), expectedChecksum: signedChecksum
                 )
                 XCTAssertEqual(bundle.getChecksum(), entry["sha256"] as? String)
-                let resume: String? = "bytes=\(encrypted.count / 2)-"
-                XCTAssertEqual(Array(sentRanges().dropFirst(before)), partial.first == 7 ? [resume, nil] : [resume])
+                XCTAssertEqual(Array(sentRanges().dropFirst(before)), ranges)
                 XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
                 XCTAssertTrue(partials().isEmpty)
             }
@@ -419,8 +498,13 @@ final class ZipResumeTests: XCTestCase {
         XCTAssertEqual(CapgoUpdater.parseContentRange("bytes 5-9/10"), .init(start: 5, end: 9, total: 10))
         XCTAssertEqual(CapgoUpdater.parseContentRange("bytes 5-9/*"), .init(start: 5, end: 9))
         XCTAssertEqual(CapgoUpdater.parseContentRange("bytes */10"), .init(total: 10))
-        XCTAssertNil(CapgoUpdater.parseContentRange("items 5-9/10"))
-        XCTAssertNil(CapgoUpdater.parseContentRange("bytes 5-9"))
+        for malformed in [
+            "items 5-9/10", "bytes 5-9", "bytes 5-9/", "bytes 5-9/-10", "bytes 5-9/+10", "bytes 5-9/ten", "bytes 5-9/0",
+            "bytes 5-9/9", "bytes 9-5/10", "bytes -5-9/10", "bytes +5-9/10", "bytes 5-9-9/10", "bytes 5--9/10", "bytes /10",
+            "bytes */*", "bytes */0", "bytes */-1", "bytes 5-9/99999999999999999999", "bytes 5-9/\(Int64.min)", "bytes 5-9/١٠"
+        ] {
+            XCTAssertNil(CapgoUpdater.parseContentRange(malformed), malformed)
+        }
         XCTAssertNil(CapgoUpdater.parseContentRange(nil))
     }
 
@@ -429,8 +513,17 @@ final class ZipResumeTests: XCTestCase {
         try Data([1]).write(to: file)
         CapgoUpdater.storeEntityTag("\"strong\"", at: file)
         XCTAssertEqual(CapgoUpdater.loadEntityTag(at: file), "\"strong\"")
-        CapgoUpdater.storeEntityTag("W/\"weak\"", at: file)
-        XCTAssertNil(CapgoUpdater.loadEntityTag(at: file))
+        for invalid in [
+            "W/\"weak\"", "\"unterminated", "\"", "plain", "\"one\", \"two\"", "\"a\"b\"", "\"sp ace\"", "\"line\n\"", "\"é\"",
+            "\"" + String(repeating: "a", count: 1024) + "\""
+        ] {
+            CapgoUpdater.storeEntityTag("\"strong\"", at: file)
+            CapgoUpdater.storeEntityTag(invalid, at: file)
+            XCTAssertNil(CapgoUpdater.loadEntityTag(at: file), invalid)
+        }
+        let damaged = Array("\"unterminated".utf8)
+        XCTAssertEqual(setxattr(file.path, "app.capgo.etag", damaged, damaged.count, 0, 0), 0)
+        XCTAssertNil(CapgoUpdater.loadEntityTag(at: file), "a damaged stored tag is never sent")
     }
 
     deinit {

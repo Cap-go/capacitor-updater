@@ -4774,20 +4774,32 @@ import UIKit
     /// Makes the caller the only writer of a partial, or returns nil while another download owns it.
     private func claimZipPartial(url: URL, version: String, wireSha256: String) -> URL? {
         let name = Self.zipPartialFileName(url: url, version: version, wireSha256: wireSha256)
+        let partial = cacheFolder.appendingPathComponent(name)
         Self.zipPartialsLock.lock()
-        let claimed = Self.activeZipPartials.insert(name).inserted
-        Self.zipPartialsLock.unlock()
-        guard claimed else {
+        defer { Self.zipPartialsLock.unlock() }
+        guard Self.activeZipPartials.insert(name).inserted else {
             return nil
         }
-        pruneZipPartials(keeping: Self.maxZipPartials - 1)
-        return cacheFolder.appendingPathComponent(name)
+        // Pruning skips active partials, so the claimed one is checked here.
+        if modificationDate(of: partial) < Date().addingTimeInterval(-Self.zipPartialMaxAge) {
+            removeFileIfPresent(at: partial)
+        }
+        pruneIdleZipPartialsLocked(keeping: Self.maxZipPartials - 1)
+        return partial
     }
 
     private func releaseZipPartial(_ partial: URL) {
         Self.zipPartialsLock.lock()
+        defer { Self.zipPartialsLock.unlock() }
         Self.activeZipPartials.remove(partial.lastPathComponent)
-        Self.zipPartialsLock.unlock()
+        // Downloads that ran at the same time may each leave one behind.
+        if fileSize(at: partial) > 0 {
+            pruneIdleZipPartialsLocked(keeping: Self.maxZipPartials)
+        }
+    }
+
+    private func modificationDate(of file: URL) -> Date {
+        (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
     }
 
     /// Deletes expired partials, then the oldest ones until `limit` are left. Partials being written are skipped.
@@ -4796,6 +4808,12 @@ import UIKit
     func pruneZipPartials(keeping limit: Int) -> Int {
         Self.zipPartialsLock.lock()
         defer { Self.zipPartialsLock.unlock() }
+        return pruneIdleZipPartialsLocked(keeping: limit)
+    }
+
+    /// The caller holds `zipPartialsLock`.
+    @discardableResult
+    private func pruneIdleZipPartialsLocked(keeping limit: Int) -> Int {
         // The delta cache shares this folder and can hold thousands of files: only read the dates of partials.
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: cacheFolder.path) else {
             return 0
@@ -4805,8 +4823,7 @@ import UIKit
             .filter { Self.isZipPartialFileName($0) && !Self.activeZipPartials.contains($0) }
             .map { name in
                 let url = cacheFolder.appendingPathComponent(name)
-                let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
-                return (url: url, modified: values?.contentModificationDate ?? .distantPast)
+                return (url: url, modified: modificationDate(of: url))
             }
             .sorted { $0.modified > $1.modified }
         let removable = idle.enumerated().filter { $0.offset >= limit || $0.element.modified < cutoff }
@@ -4820,20 +4837,33 @@ import UIKit
         var total: Int64?
     }
 
-    /// Parses `bytes start-end/total` and `bytes */total`. An unknown (`*`) part is nil.
+    /// Parses `bytes start-end/total`, `bytes start-end/*` and `bytes */total`. An unknown (`*`) part is nil.
+    /// Anything else is malformed and returns nil.
     static func parseContentRange(_ header: String?) -> ContentRange? {
         guard let header, header.lowercased().hasPrefix("bytes ") else {
             return nil
         }
         let parts = header.dropFirst("bytes ".count).split(separator: "/", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
         guard parts.count == 2 else {
             return nil
         }
-        let bounds = parts[0].split(separator: "-").map { Int64($0) }
-        return bounds.count == 2
-            ? ContentRange(start: bounds[0], end: bounds[1], total: Int64(parts[1]))
-            : ContentRange(total: Int64(parts[1]))
+        let total = parseDecimal(parts[1])
+        guard total.map({ $0 > 0 }) ?? (parts[1] == "*") else {
+            return nil
+        }
+        if parts[0] == "*" {
+            return total.map { ContentRange(total: $0) }
+        }
+        let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false).map(parseDecimal)
+        guard bounds.count == 2, let start = bounds[0], let end = bounds[1], start <= end, end < total ?? .max else {
+            return nil
+        }
+        return ContentRange(start: start, end: end, total: total)
+    }
+
+    /// ASCII digits only: `Int64` alone also accepts a sign.
+    private static func parseDecimal(_ text: Substring) -> Int64? {
+        text.utf8.allSatisfy { (0x30...0x39).contains($0) } ? Int64(text) : nil
     }
 
     /// True when a `206` holds exactly the bytes missing after `existingBytes`.
@@ -4842,21 +4872,22 @@ import UIKit
             return false
         }
         guard let range = parseContentRange(response?.value(forHTTPHeaderField: "Content-Range")),
-              range.start == existingBytes, let end = range.end, end >= existingBytes else {
+              range.start == existingBytes, let end = range.end else {
             return false
         }
-        guard let total = range.total else {
-            return true
+        // Parsed bounds satisfy 0 <= start <= end < Int64.max, so neither sum can overflow.
+        if let length = response?.value(forHTTPHeaderField: "Content-Length"),
+           parseDecimal(Substring(length)) != end - existingBytes + 1 {
+            return false
         }
-        return end == total - 1
+        return range.total.map { $0 == end + 1 } ?? true
     }
 
     private static let entityTagAttribute = "app.capgo.etag"
 
     /// The tag is an extended attribute of the partial, so it can never outlive or be paired with another file.
-    /// `If-Range` only accepts strong tags.
     static func storeEntityTag(_ entityTag: String?, at file: URL) {
-        guard let entityTag, entityTag.hasPrefix("\""), entityTag.utf8.count <= 1024 else {
+        guard let entityTag, isStrongEntityTag(entityTag) else {
             removexattr(file.path, entityTagAttribute, XATTR_NOFOLLOW)
             return
         }
@@ -4869,7 +4900,18 @@ import UIKit
     static func loadEntityTag(at file: URL) -> String? {
         var bytes = [UInt8](repeating: 0, count: 1024)
         let count = getxattr(file.path, entityTagAttribute, &bytes, bytes.count, 0, XATTR_NOFOLLOW)
-        return count > 0 ? String(bytes: bytes.prefix(count), encoding: .utf8) : nil
+        guard count > 0, let entityTag = String(bytes: bytes.prefix(count), encoding: .utf8), isStrongEntityTag(entityTag) else {
+            return nil
+        }
+        return entityTag
+    }
+
+    /// `If-Range` only accepts one strong tag: a quoted string of visible ASCII without quotes inside.
+    private static func isStrongEntityTag(_ entityTag: String) -> Bool {
+        let bytes = Array(entityTag.utf8)
+        let quote = UInt8(ascii: "\"")
+        return (2...1024).contains(bytes.count) && bytes.first == quote && bytes.last == quote
+            && bytes.dropFirst().dropLast().allSatisfy { $0 != quote && (0x21...0x7E).contains($0) }
     }
 
     private func ensureResumableFilesExist(for id: String) {
