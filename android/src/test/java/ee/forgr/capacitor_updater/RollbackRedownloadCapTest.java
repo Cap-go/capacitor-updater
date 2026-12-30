@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import static org.robolectric.Shadows.shadowOf;
 
@@ -21,6 +22,7 @@ import androidx.work.WorkManager;
 import androidx.work.WorkQuery;
 import androidx.work.testing.TestDriver;
 import androidx.work.testing.WorkManagerTestInitHelper;
+import com.getcapacitor.CapConfig;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginConfig;
@@ -31,13 +33,18 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 import okhttp3.mockwebserver.Dispatcher;
@@ -51,6 +58,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.mockito.MockedStatic;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
@@ -80,12 +88,13 @@ public class RollbackRedownloadCapTest {
     private MockWebServer server;
     private byte[] zip;
     private volatile String offer;
-    private CapacitorUpdaterPlugin plugin;
+    private TestPlugin plugin;
 
     private static final class TestPlugin extends CapacitorUpdaterPlugin {
 
         private final PluginConfig testConfig;
         private final Map<String, Integer> events;
+        private final AtomicInteger runningThreads = new AtomicInteger();
 
         TestPlugin(final PluginConfig testConfig, final Map<String, Integer> events) {
             this.testConfig = testConfig;
@@ -115,6 +124,22 @@ public class RollbackRedownloadCapTest {
         @Override
         protected boolean _reload() {
             return true;
+        }
+
+        @Override
+        public Thread startNewThread(final Runnable function, final Number waitTime) {
+            if (function.getClass().getSimpleName().equals("DeferredNotifyAppReadyCheck")) {
+                // Tests call the watchdog themselves: on a slow machine its real timer must not fire first.
+                return new Thread(function);
+            }
+            this.runningThreads.incrementAndGet();
+            return super.startNewThread(() -> {
+                try {
+                    function.run();
+                } finally {
+                    this.runningThreads.decrementAndGet();
+                }
+            }, waitTime);
         }
     }
 
@@ -205,22 +230,43 @@ public class RollbackRedownloadCapTest {
         this.offer = response.toString();
     }
 
-    private void startApp(final boolean autoDeleteFailed) throws Exception {
+    private PluginConfig config(final boolean autoDeleteFailed) throws Exception {
         final Constructor<PluginConfig> constructor = PluginConfig.class.getDeclaredConstructor(JSONObject.class);
         constructor.setAccessible(true);
-        this.plugin = new TestPlugin(
-            constructor.newInstance(
-                new JSONObject()
-                    .put("httpsOnly", false)
-                    .put("updateUrl", this.server.url("/updates").toString())
-                    .put("statsUrl", this.server.url("/stats").toString())
-                    .put("version", "1.0.0")
-                    .put("appId", "com.example.app")
-                    .put("autoDeleteFailed", autoDeleteFailed)
-            ),
-            this.events
+        return constructor.newInstance(
+            new JSONObject()
+                .put("httpsOnly", false)
+                .put("updateUrl", this.server.url("/updates").toString())
+                .put("statsUrl", this.server.url("/stats").toString())
+                .put("version", "1.0.0")
+                .put("appId", "com.example.app")
+                .put("autoDeleteFailed", autoDeleteFailed)
+                // Only bounds how long "appReady" waits for a page that never reports: the watchdog is called by hand.
+                .put("appReadyTimeout", 1000)
         );
+    }
+
+    private void startApp(final boolean autoDeleteFailed) throws Exception {
+        this.plugin = new TestPlugin(this.config(autoDeleteFailed), this.events);
         this.plugin.load();
+    }
+
+    /** Runs the background update worker while the app is closed and returns its result. */
+    private String runBackgroundWorker() throws Exception {
+        this.stopApp();
+        final CapConfig appConfig = mock(CapConfig.class);
+        final PluginConfig pluginConfig = this.config(true);
+        when(appConfig.getPluginConfiguration("CapacitorUpdater")).thenReturn(pluginConfig);
+        final FutureTask<String> worker = new FutureTask<>(() -> {
+            // Static mocks only apply to the thread that opens them.
+            try (MockedStatic<CapConfig> config = mockStatic(CapConfig.class)) {
+                config.when(() -> CapConfig.loadDefault(any(Context.class))).thenReturn(appConfig);
+                return HeadlessUpdateWorker.run(RuntimeEnvironment.getApplication(), new Logger("test"));
+            }
+        });
+        new Thread(worker).start();
+        this.settle(worker::isDone);
+        return worker.get();
     }
 
     private void stopApp() throws Exception {
@@ -234,34 +280,75 @@ public class RollbackRedownloadCapTest {
         this.settle();
     }
 
-    /** Runs the main looper and releases queued downloads until nothing has been running for a while. */
-    private void settle() throws Exception {
-        final Context context = RuntimeEnvironment.getApplication();
-        final WorkManager manager = WorkManager.getInstance(context);
-        final TestDriver driver = WorkManagerTestInitHelper.getTestDriver(context);
-        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        long idleSince = System.nanoTime();
-        while (System.nanoTime() < deadline) {
+    private static boolean isUpdateCheckRunning(final CapacitorUpdaterPlugin plugin) throws Exception {
+        // True from the start of a check until its download is finalized or it ends without one.
+        final Method running = CapacitorUpdaterPlugin.class.getDeclaredMethod("isDownloadStuckOrTimedOut");
+        running.setAccessible(true);
+        return (boolean) running.invoke(plugin);
+    }
+
+    /** Sends queued stats now instead of at the next periodic flush. Returns true once the server has them all. */
+    private static boolean areStatsSent(final CapgoUpdater updater) throws Exception {
+        final Method flush = CapgoUpdater.class.getDeclaredMethod("flushStatsQueue");
+        flush.setAccessible(true);
+        flush.invoke(updater);
+        final Field inFlight = CapgoUpdater.class.getDeclaredField("statsFlushInFlight");
+        inFlight.setAccessible(true);
+        final Field queue = CapgoUpdater.class.getDeclaredField("statsQueue");
+        queue.setAccessible(true);
+        return !((AtomicBoolean) inFlight.get(updater)).get() && ((List<?>) queue.get(updater)).isEmpty();
+    }
+
+    private static List<WorkInfo> unfinishedWork() throws Exception {
+        final var query = WorkManager.getInstance(RuntimeEnvironment.getApplication()).getWorkInfos(
+            WorkQuery.fromStates(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING)
+        );
+        while (!query.isDone()) {
             shadowOf(Looper.getMainLooper()).idle();
-            final var query = manager.getWorkInfos(WorkQuery.fromStates(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING));
-            while (!query.isDone()) {
-                shadowOf(Looper.getMainLooper()).idle();
-                Thread.sleep(1);
-            }
-            for (final WorkInfo info : query.get()) {
-                idleSince = System.nanoTime();
-                if (info.getState() == WorkInfo.State.ENQUEUED) {
-                    try {
-                        driver.setAllConstraintsMet(info.getId());
-                    } catch (final IllegalArgumentException ignored) {
-                        // Finished since the query.
-                    }
+            Thread.sleep(1);
+        }
+        return query.get();
+    }
+
+    private static void releaseQueuedDownloads() throws Exception {
+        final TestDriver driver = WorkManagerTestInitHelper.getTestDriver(RuntimeEnvironment.getApplication());
+        for (final WorkInfo info : unfinishedWork()) {
+            if (info.getState() == WorkInfo.State.ENQUEUED) {
+                try {
+                    driver.setAllConstraintsMet(info.getId());
+                } catch (final IllegalArgumentException ignored) {
+                    // Finished since the query.
                 }
             }
-            if (System.nanoTime() - idleSince > TimeUnit.MILLISECONDS.toNanos(300)) {
+        }
+    }
+
+    /** In the order work is handed over: check, plugin threads, HTTP calls and their callbacks, downloads, stats. */
+    private boolean isIdle() throws Exception {
+        shadowOf(Looper.getMainLooper()).idle();
+        final var http = DownloadService.sharedClient.dispatcher();
+        return (
+            (this.plugin == null || (!isUpdateCheckRunning(this.plugin) && this.plugin.runningThreads.get() == 0)) &&
+            http.queuedCallsCount() + http.runningCallsCount() == 0 &&
+            unfinishedWork().isEmpty() &&
+            (this.plugin == null || areStatsSent(this.plugin.implementation))
+        );
+    }
+
+    private void settle() throws Exception {
+        this.settle(() -> true);
+    }
+
+    /** Runs the main looper until {@code finished} and all work the plugin started has ended. */
+    private void settle(final BooleanSupplier finished) throws Exception {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (System.nanoTime() < deadline) {
+            releaseQueuedDownloads();
+            // Twice: the last work to end can have posted to the main looper.
+            if (this.isIdle() && finished.getAsBoolean() && this.isIdle()) {
                 return;
             }
-            Thread.sleep(5);
+            Thread.sleep(2);
         }
         throw new AssertionError("Background work did not settle");
     }
@@ -400,11 +487,8 @@ public class RollbackRedownloadCapTest {
             .resolve(any(JSObject.class));
 
         this.plugin.download(call);
-        for (int attempt = 0; attempt < 20 && finished.getCount() > 0; attempt++) {
-            this.settle();
-        }
+        this.settle(() -> finished.getCount() == 0);
 
-        assertEquals(0, finished.getCount());
         assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
         assertTrue(this.plugin.implementation.set(downloaded.get().getString("id")));
         this.reportReady();
@@ -429,6 +513,20 @@ public class RollbackRedownloadCapTest {
         assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
         assertEquals(BROKEN, this.currentVersion());
         assertTrue("integrity blocks are not a retry budget", this.plugin.implementation.isIntegrityBlockedVersion("9.9.9"));
+    }
+
+    @Test
+    public void backgroundWorkerSharesTheBudgetOfARolledBackVersion() throws Exception {
+        this.offer(BROKEN, false);
+        this.openTwice(false, true);
+
+        assertEquals("installed", this.runBackgroundWorker());
+        assertEquals(2, this.count("zip"));
+
+        this.failUntilCapped();
+        assertEquals(MAX_DOWNLOADS, this.count("zip"));
+        assertEquals("failed", this.runBackgroundWorker());
+        assertEquals(MAX_DOWNLOADS, this.count("zip"));
     }
 
     @Test
