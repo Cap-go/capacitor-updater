@@ -485,6 +485,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var currentDownloadAttemptId: UInt64 = 0
     private let downloadTimeout: TimeInterval = 600 // 10 minute timeout
 
+    // delete() removes files here, so other plugin calls do not wait for the disk on Capacitor's shared bridge queue.
+    private let bundleDeleteQueue = DispatchQueue(label: "ee.forgr.capacitor-updater.bundle-delete", qos: .userInitiated)
+
     // Lock to ensure cleanup completes before downloads start
     private let cleanupLock = NSLock()
     // Short lock for cleanupComplete/cleanupTimedOut only. Never hold across cleanupGroup.wait.
@@ -2466,6 +2469,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func download(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard let urlString = call.getString("url") else {
             logger.error("Download called without url")
             call.reject("Download called without url")
@@ -2650,6 +2654,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE before changing state.
     @objc func reload(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         // Decide and stage under nextBundleLock, like set() and the direct update, so a concurrent direct update
         // sees this activation through activeBundleGeneration.
         self.nextBundleLock.lock()
@@ -2889,6 +2894,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func next(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard let rawId = call.getString("id") else {
             logger.error("Next called without id")
             call.reject("Next called without id")
@@ -2975,6 +2981,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func set(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard let rawId = call.getString("id") else {
             logger.error("Set called without id")
             call.reject("Set called without id")
@@ -3074,19 +3081,29 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Delete called without id")
             return
         }
-        let res = implementation.delete(id: id)
-        if res {
-            self.downloadLock.lock()
-            self.completedDownloadFingerprintsByBundleId.removeValue(forKey: id)
-            self.downloadLock.unlock()
-            call.resolve()
-        } else {
-            logger.error("Delete failed, id \(id) doesn't exist or it cannot be deleted (perhaps it is the 'next' bundle)")
-            call.reject("Delete failed, id \(id) does not exist or it cannot be deleted (perhaps it is the 'next' bundle)")
+        self.saveCallForAsyncHandling(call)
+        self.bundleDeleteQueue.async {
+            if self.implementation.delete(id: id) {
+                self.downloadLock.lock()
+                self.completedDownloadFingerprintsByBundleId.removeValue(forKey: id)
+                self.downloadLock.unlock()
+                self.resolveCall(call)
+            } else {
+                let message = "Delete failed, id \(id) does not exist or it cannot be deleted (perhaps it is the 'next' bundle)"
+                self.logger.error(message)
+                self.rejectCall(call, message: message)
+            }
         }
     }
 
+    /// Waits for the deletes requested before this call. Every call that reads or changes stored bundles starts with it,
+    /// so an app that does not await delete() gets the same results as when delete() ran on the bridge queue itself.
+    func waitForRequestedDeletes() {
+        self.bundleDeleteQueue.sync { /* Serial queue: returning means every earlier delete is done. */ }
+    }
+
     @objc func setBundleError(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         if !allowManualBundleError {
             logger.error("setBundleError called without allowManualBundleError")
             call.reject("setBundleError not allowed. Set allowManualBundleError to true in your config to enable it.")
@@ -3126,6 +3143,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func list(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         let raw = call.getBool("raw", false)
         let res = implementation.list(raw: raw)
         var resArr: [[String: String]] = []
@@ -3294,6 +3312,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func triggerUpdateCheck(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         let status = self.triggerBackgroundUpdateCheck()
         call.resolve([
             "status": status,
@@ -3452,6 +3471,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func unsetChannel(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate", false)
         self.saveCallForAsyncHandling(call)
         DispatchQueue.global(qos: .utility).async {
@@ -3496,6 +3516,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func setChannel(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard let rawChannel = call.getString("channel") else {
             logger.error("setChannel called without channel")
             call.reject("setChannel called without channel", "SETCHANNEL_INVALID_PARAMS", nil, [
@@ -3818,6 +3839,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func reset(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         let toLastSuccessful = call.getBool("toLastSuccessful") ?? false
         let usePendingBundle = call.getBool("usePendingBundle") ?? false
         if self._reset(toLastSuccessful: toLastSuccessful, usePendingBundle: usePendingBundle) {
@@ -4178,6 +4200,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func notifyAppReady(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         if !self.acceptsReadyCall(call) {
             logger.info("Ignoring notifyAppReady from a page that is no longer current")
             call.resolve(["bundle": self.implementation.getCurrentBundle().toJSON()])
@@ -7174,6 +7197,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func getNextBundle(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         // Heals a next bundle left stored after it was activated (set() did not clear it before).
         self.implementation.clearNextBundleIfCurrent()
         let bundle = self.implementation.getNextBundle()

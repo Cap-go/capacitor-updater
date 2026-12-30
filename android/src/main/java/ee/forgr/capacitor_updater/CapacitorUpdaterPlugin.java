@@ -73,7 +73,9 @@ import java.util.TimerTask;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Phaser;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -455,6 +457,16 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return false;
         }
     };
+
+    // delete() removes files here, so other plugin calls do not wait for the disk on Capacitor's shared bridge thread.
+    private final ThreadPoolExecutor bundleDeleteExecutor = createBundleDeleteExecutor();
+    private volatile CountDownLatch lastRequestedDelete = new CountDownLatch(0);
+
+    private static ThreadPoolExecutor createBundleDeleteExecutor() {
+        final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
 
     // Lock to ensure cleanup completes before downloads start
     private final Object cleanupLock = new Object();
@@ -4341,6 +4353,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void unsetChannel(final PluginCall call) {
+        this.waitForRequestedDeletes();
         final Boolean triggerAutoUpdate = call.getBoolean("triggerAutoUpdate", false);
 
         try {
@@ -4391,6 +4404,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void setChannel(final PluginCall call) {
+        this.waitForRequestedDeletes();
         final String channel = trimmedOrNull(call.getString("channel"));
         final Boolean triggerAutoUpdate = call.getBoolean("triggerAutoUpdate", false);
 
@@ -4587,6 +4601,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void download(final PluginCall call) {
+        this.waitForRequestedDeletes();
         final String url = trimmedOrNull(call.getString("url"));
         final String version = trimmedOrNull(call.getString("version"));
         final String sessionKey = trimmedOrEmpty(call.getString("sessionKey", ""));
@@ -5598,6 +5613,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     /** Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE before changing state. */
     @PluginMethod
     public void reload(final PluginCall call) {
+        this.waitForRequestedDeletes();
         startNewThread(() -> {
             try {
                 final BundleInfo current = this.implementation.getCurrentBundle();
@@ -5691,6 +5707,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void next(final PluginCall call) {
+        this.waitForRequestedDeletes();
         final String id = trimmedOrNull(call.getString("id"));
         if (id == null || id.isEmpty()) {
             logger.error("Next called without id");
@@ -5731,6 +5748,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void set(final PluginCall call) {
+        this.waitForRequestedDeletes();
         final String id = trimmedOrNull(call.getString("id"));
         if (id == null || id.isEmpty()) {
             logger.error("Set called without id");
@@ -6059,6 +6077,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void startPreviewSession(final PluginCall call) {
+        this.waitForRequestedDeletes();
         if (!Boolean.TRUE.equals(this.allowPreview)) {
             this.hidePreviewTransitionLoader("preview-session-not-allowed");
             logger.error("startPreviewSession not allowed set allowPreview in your config to true to enable it");
@@ -6131,6 +6150,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void listPreviews(final PluginCall call) {
+        this.waitForRequestedDeletes();
         if (!Boolean.TRUE.equals(this.allowPreview)) {
             call.reject("listPreviews not allowed");
             return;
@@ -6159,6 +6179,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void setPreview(final PluginCall call) {
+        this.waitForRequestedDeletes();
         if (!Boolean.TRUE.equals(this.allowPreview)) {
             call.reject("setPreview not allowed");
             return;
@@ -6309,6 +6330,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void resetPreview(final PluginCall call) {
+        this.waitForRequestedDeletes();
         if (!Boolean.TRUE.equals(this.previewSessionEnabled)) {
             call.resolve();
             return;
@@ -6330,6 +6352,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void deletePreview(final PluginCall call) {
+        this.waitForRequestedDeletes();
         if (!Boolean.TRUE.equals(this.allowPreview)) {
             call.reject("deletePreview not allowed");
             return;
@@ -6385,6 +6408,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void handlePreviewUpdate(final PluginCall call, final boolean shouldDownload) {
+        this.waitForRequestedDeletes();
         if (!Boolean.TRUE.equals(this.allowPreview)) {
             call.reject("Preview updates not allowed");
             return;
@@ -7407,22 +7431,44 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         logger.info("Deleting id " + id);
-        try {
-            final Boolean res = this.implementation.delete(id);
-            if (res) {
-                call.resolve();
-            } else {
-                logger.error("Delete failed, id " + id + " does not exist");
-                call.reject("Delete failed, id " + id + " does not exist or it cannot be deleted (perhaps it is the 'next' bundle)");
+        final CountDownLatch done = new CountDownLatch(1);
+        this.lastRequestedDelete = done;
+        this.bundleDeleteExecutor.execute(() -> {
+            try {
+                final Boolean res = this.implementation.delete(id);
+                // Release waiting calls first: they need the finished deletion, not its answer.
+                done.countDown();
+                if (res) {
+                    call.resolve();
+                } else {
+                    logger.error("Delete failed, id " + id + " does not exist");
+                    call.reject("Delete failed, id " + id + " does not exist or it cannot be deleted (perhaps it is the 'next' bundle)");
+                }
+            } catch (final Exception e) {
+                logger.error("Could not delete id " + id + " " + e.getMessage());
+                call.reject("Could not delete id " + id, e);
+            } finally {
+                done.countDown();
             }
-        } catch (final Exception e) {
-            logger.error("Could not delete id " + id + " " + e.getMessage());
-            call.reject("Could not delete id " + id, e);
+        });
+    }
+
+    /**
+     * Waits for the deletes requested before this call. Every call that reads or changes stored bundles starts with it,
+     * so an app that does not await delete() gets the same results as when delete() ran on the bridge thread itself.
+     */
+    private void waitForRequestedDeletes() {
+        try {
+            // One thread runs the deletes in order, so the last one finishing means all earlier ones did too.
+            this.lastRequestedDelete.await();
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
     @PluginMethod
     public void setBundleError(final PluginCall call) {
+        this.waitForRequestedDeletes();
         if (!Boolean.TRUE.equals(this.allowManualBundleError)) {
             logger.error("setBundleError called without allowManualBundleError");
             call.reject("setBundleError not allowed. Set allowManualBundleError to true in your config to enable it.");
@@ -7461,6 +7507,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void list(final PluginCall call) {
+        this.waitForRequestedDeletes();
         try {
             final List<BundleInfo> res = this.implementation.list(call.getBoolean("raw", false));
             final JSObject ret = new JSObject();
@@ -7631,6 +7678,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void triggerUpdateCheck(final PluginCall call) {
+        this.waitForRequestedDeletes();
         final String status = this.triggerBackgroundUpdateCheck();
         final JSObject ret = new JSObject();
         ret.put("status", status);
@@ -7824,6 +7872,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void reset(final PluginCall call) {
+        this.waitForRequestedDeletes();
         startNewThread(() -> {
             try {
                 final Boolean toLastSuccessful = call.getBoolean("toLastSuccessful", false);
@@ -7868,6 +7917,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void getNextBundle(final PluginCall call) {
+        this.waitForRequestedDeletes();
         try {
             // Heals a next bundle left stored after it was activated (set() did not clear it before).
             synchronized (this.automaticInstallLock) {
@@ -9228,6 +9278,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @PluginMethod
     public void notifyAppReady(final PluginCall call) {
+        this.waitForRequestedDeletes();
         ensureBridgeSet();
         try {
             final BundleInfo bundle;

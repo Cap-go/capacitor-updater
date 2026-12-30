@@ -456,6 +456,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     @objc func startPreviewSession(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard self.allowPreview else {
             self.hidePreviewTransitionLoader(reason: "preview-session-not-allowed")
             logger.error("startPreviewSession called without allowPreview")
@@ -508,6 +509,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     @objc func listPreviews(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard self.allowPreview else {
             call.reject("listPreviews not allowed. Set allowPreview to true in your config to enable it.")
             return
@@ -528,6 +530,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     @objc func setPreview(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard self.allowPreview else {
             call.reject("setPreview not allowed. Set allowPreview to true in your config to enable it.")
             return
@@ -668,6 +671,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     @objc func resetPreview(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard self.previewSessionEnabled else {
             call.resolve()
             return
@@ -682,6 +686,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     @objc func deletePreview(_ call: CAPPluginCall) {
+        self.waitForRequestedDeletes()
         guard self.allowPreview else {
             call.reject("deletePreview not allowed. Set allowPreview to true in your config to enable it.")
             return
@@ -723,6 +728,7 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func handlePreviewUpdate(_ call: CAPPluginCall, shouldDownload: Bool) {
+        self.waitForRequestedDeletes()
         guard self.allowPreview else {
             call.reject("Preview updates not allowed. Set allowPreview to true in your config to enable it.")
             return
