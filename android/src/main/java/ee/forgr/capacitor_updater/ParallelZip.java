@@ -43,6 +43,9 @@ final class ParallelZip {
     static final long SMALL_ARCHIVE_BYTES = 48L * 1024 * 1024;
     // Larger archives must declare a small central directory before it is loaded. About 13,000 typical entries.
     static final int MAX_LARGE_INDEX_BYTES = 1024 * 1024;
+    private static final int MAX_WORKERS = 4;
+    // Each worker holds its own buffers and writes its own file. Two bound both for a long extraction.
+    static final int MAX_LARGE_WORKERS = 2;
 
     private ParallelZip() {}
 
@@ -141,7 +144,7 @@ final class ParallelZip {
             for (File parent : parents) {
                 updater.ensureZipDirectory(parent);
             }
-            int count = Math.min(4, Math.min(files.size(), Math.max(1, Runtime.getRuntime().availableProcessors())));
+            int count = workerCount(large, files.size(), Math.max(1, Runtime.getRuntime().availableProcessors()));
             AtomicInteger next = new AtomicInteger();
             AtomicReference<IOException> failure = new AtomicReference<>();
             java.util.function.BooleanSupplier abort = () -> failure.get() != null || stopped.getAsBoolean();
@@ -188,6 +191,10 @@ final class ParallelZip {
             if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
             return true;
         }
+    }
+
+    static int workerCount(boolean large, int files, int processors) {
+        return Math.min(large ? MAX_LARGE_WORKERS : MAX_WORKERS, Math.min(files, processors));
     }
 
     private static void runWorker(

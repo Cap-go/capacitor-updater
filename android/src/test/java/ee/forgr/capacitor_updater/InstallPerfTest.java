@@ -649,6 +649,66 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void largeArchiveUsesAtMostTwoWorkers() throws Exception {
+        for (int processors : new int[] { 1, 2, 4, 8 }) {
+            assertEquals(Math.min(2, processors), ParallelZip.workerCount(true, 500, processors));
+            assertEquals(Math.min(4, processors), ParallelZip.workerCount(false, 500, processors));
+        }
+
+        CapgoUpdater updater = largeZipUpdater(false);
+        File large = writeLargeZip("ok.zip", "last.js", "");
+        int processors = Runtime.getRuntime().availableProcessors();
+        assertWorkers(Math.min(2, processors), updater, large, "large");
+
+        File small = new File(perfTestRoot, "small.zip");
+        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(small))) {
+            for (int i = 0; i < 34; i++) {
+                out.putNextEntry(new ZipEntry("assets/" + i));
+                out.write(new byte[4096]);
+                out.closeEntry();
+            }
+        }
+        assertWorkers(Math.min(4, processors), updater, small, "small");
+    }
+
+    // Holds every worker at its first file, so all of them have to show up.
+    private void assertWorkers(int expected, CapgoUpdater updater, File zip, String name) throws Exception {
+        java.util.Set<Thread> workers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        var release = new java.util.concurrent.CountDownLatch(1);
+        ExecutorService runner = Executors.newSingleThreadExecutor();
+        try {
+            Future<Boolean> done = runner.submit(() ->
+                ParallelZip.extract(
+                    updater,
+                    zip,
+                    new File(perfTestRoot, name).getCanonicalFile(),
+                    4096,
+                    0,
+                    0,
+                    () -> false,
+                    (ignored) -> {
+                        workers.add(Thread.currentThread());
+                        try {
+                            release.await();
+                        } catch (InterruptedException error) {
+                            throw new IllegalStateException(error);
+                        }
+                    }
+                )
+            );
+            for (int i = 0; i < 1000 && workers.size() < expected; i++) Thread.sleep(10);
+            // Time for a worker beyond the limit to appear.
+            Thread.sleep(200);
+            release.countDown();
+            assertTrue(done.get());
+            assertEquals(expected, workers.size());
+        } finally {
+            release.countDown();
+            runner.shutdownNow();
+        }
+    }
+
+    @Test
     public void largeArchiveKeepsOrderedReaderOnLowRamOrLargeIndex() throws Exception {
         CapgoUpdater updater = largeZipUpdater(false);
         CapgoUpdater lowRam = largeZipUpdater(true);
