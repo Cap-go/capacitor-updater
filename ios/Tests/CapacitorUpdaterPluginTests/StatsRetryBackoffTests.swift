@@ -5,7 +5,7 @@ import XCTest
 /// Drives the stats queue one simulated second at a time against the real URLSession transport.
 final class StatsRetryBackoffTests: XCTestCase {
     private var server: LoopbackHTTPServer!
-    private var statsDirectory: URL!
+    internal var statsDirectory: URL!
     private var updaters: [CapgoUpdater] = []
     private let clockLock = NSLock()
     private var now: TimeInterval = 1_000
@@ -30,7 +30,7 @@ final class StatsRetryBackoffTests: XCTestCase {
         try super.tearDownWithError()
     }
 
-    private func makeUpdater() -> CapgoUpdater {
+    internal func makeUpdater() -> CapgoUpdater {
         let updater = CapgoUpdater()
         updater.setLogger(Logger(withTag: "stats-backoff-tests", options: Logger.Options(level: .silent)))
         updater.timeout = 5
@@ -46,13 +46,13 @@ final class StatsRetryBackoffTests: XCTestCase {
         return updater
     }
 
-    private func respond(_ status: Int, body: String = "{}", headers: [String: String] = [:]) {
+    internal func respond(_ status: Int, body: String = "{}", headers: [String: String] = [:]) {
         server.respond { _ in .init(status: status, body: Data(body.utf8), headers: headers) }
     }
 
     /// One periodic flush, one second after the previous one, including the response when it sends.
     /// The main run loop never spins here, so the updater's own timer cannot add a flush.
-    private func tick(_ updater: CapgoUpdater, _ count: Int = 1) {
+    internal func tick(_ updater: CapgoUpdater, _ count: Int = 1) {
         for _ in 0..<count {
             clockLock.lock()
             now += 1
@@ -67,11 +67,11 @@ final class StatsRetryBackoffTests: XCTestCase {
         server.requests.compactMap { try? JSONDecoder().decode([StatsEvent].self, from: $0.body).map(\.action) }
     }
 
-    private var statsFile: URL {
+    internal var statsFile: URL {
         statsDirectory.appendingPathComponent("capgo_pending_stats.json")
     }
 
-    private func persistedActions() throws -> [String?] {
+    internal func persistedActions() throws -> [String?] {
         try JSONDecoder().decode([StatsEvent].self, from: Data(contentsOf: statsFile)).map(\.action)
     }
 
@@ -303,7 +303,7 @@ final class StatsRetryBackoffTests: XCTestCase {
         XCTAssertEqual(batches().count, before + 1)
     }
 
-    private func modificationDate() throws -> Date? {
+    internal func modificationDate() throws -> Date? {
         try FileManager.default.attributesOfItem(atPath: statsFile.path)[.modificationDate] as? Date
     }
 

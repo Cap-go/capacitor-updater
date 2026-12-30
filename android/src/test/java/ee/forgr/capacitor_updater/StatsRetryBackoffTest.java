@@ -9,7 +9,9 @@ import static org.mockito.Mockito.mock;
 import android.content.Context;
 import java.io.File;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -26,6 +28,7 @@ import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
 import okhttp3.mockwebserver.SocketPolicy;
 import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -382,6 +385,92 @@ public class StatsRetryBackoffTest {
         final List<String> saved = persistedActions();
         Collections.sort(saved);
         assertEquals(List.of("a", "download_fail"), saved);
+    }
+
+    @Test
+    public void persistPendingStatsSkipsRedundantWritesAndRetriesFailures() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.restorePendingStats();
+
+        // 1. Clean/empty repeated persists perform 0 disk writes and leave file absent.
+        for (int i = 0; i < 20; i++) updater.persistPendingStats();
+        assertFalse(pendingFile().exists());
+
+        // 2. Enqueue marks dirty and writes once; repeated calls leave file key and mtime untouched.
+        updater.enqueuePendingStatsEventForTests("queued");
+        updater.persistPendingStats();
+        assertEquals(List.of("queued"), persistedActions());
+        final BasicFileAttributes savedAttrs = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        for (int i = 0; i < 20; i++) updater.persistPendingStats();
+        final BasicFileAttributes afterRepeat = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        assertEquals(savedAttrs.fileKey(), afterRepeat.fileKey());
+        assertEquals(savedAttrs.lastModifiedTime(), afterRepeat.lastModifiedTime());
+
+        // 3. Flushing to empty writes [] once; subsequent calls perform 0 disk writes.
+        tick(updater);
+        assertEquals(List.of(), persistedActions());
+        final BasicFileAttributes emptyAttrs = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        for (int i = 0; i < 20; i++) updater.persistPendingStats();
+        final BasicFileAttributes afterEmptyRepeat = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        assertEquals(emptyAttrs.fileKey(), afterEmptyRepeat.fileKey());
+        assertEquals(emptyAttrs.lastModifiedTime(), afterEmptyRepeat.lastModifiedTime());
+
+        // 4. Failed persist keeps dirty flag set so the next persistPendingStats retries and succeeds.
+        updater.enqueuePendingStatsEventForTests("retried");
+        updater.documentsDir = new File(directory, "missing/dir");
+        updater.persistPendingStats();
+        assertEquals(List.of(), persistedActions());
+        updater.documentsDir = directory;
+        updater.persistPendingStats();
+        assertEquals(List.of("retried"), persistedActions());
+    }
+
+    @Test
+    public void adoptPendingStatsOverflowPreservesOrderCapAndRollback() throws Exception {
+        final Method adopt = CapgoUpdater.class.getDeclaredMethod("adoptPendingStats", List.class);
+        adopt.setAccessible(true);
+        final CapgoUpdater live = newUpdater();
+        final CapgoUpdater challenger = newUpdater();
+        live.claimStatsOwnership();
+        try {
+            // Seed 150 existing events, then adopt a 2,000-event burst; newest 200 incoming must win in order.
+            for (int i = 0; i < 150; i++) live.enqueuePendingStatsEventForTests("seed_" + i);
+            final List<JSONObject> burst = new ArrayList<>(2000);
+            for (int i = 0; i < 2000; i++) {
+                burst.add(new JSONObject().put("action", "burst_" + i).put("timestamp", i + 1));
+            }
+            assertTrue((boolean) adopt.invoke(live, burst));
+            final List<String> expectedBurst = new ArrayList<>(200);
+            for (int i = 1800; i < 2000; i++) expectedBurst.add("burst_" + i);
+            assertEquals(expectedBurst, live.pendingStatsActionsForTests());
+            assertEquals(expectedBurst, persistedActions());
+
+            // Partial eviction: adopt 50 events into full 200-item queue -> oldest 50 dropped, 150 kept + 50 new.
+            final List<JSONObject> partial = new ArrayList<>(50);
+            for (int i = 0; i < 50; i++) {
+                partial.add(new JSONObject().put("action", "partial_" + i).put("timestamp", 3000 + i));
+            }
+            assertTrue((boolean) adopt.invoke(live, partial));
+            final List<String> expectedPartial = new ArrayList<>(200);
+            for (int i = 1850; i < 2000; i++) expectedPartial.add("burst_" + i);
+            for (int i = 0; i < 50; i++) expectedPartial.add("partial_" + i);
+            assertEquals(expectedPartial, live.pendingStatsActionsForTests());
+            assertEquals(expectedPartial, persistedActions());
+
+            // Rejected 500-event overflow must roll back completely and restore all 200 displaced events in order.
+            final List<JSONObject> rejected = new ArrayList<>(500);
+            for (int i = 0; i < 500; i++) {
+                rejected.add(new JSONObject().put("action", "rejected_" + i).put("timestamp", 4000 + i));
+            }
+            CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = challenger::claimStatsOwnership;
+            assertFalse((boolean) adopt.invoke(live, rejected));
+            assertEquals(expectedPartial, live.pendingStatsActionsForTests());
+        } finally {
+            CapgoUpdater.statsAdoptionBeforeOwnerCheckForTests = null;
+            challenger.releaseStatsOwnership();
+            live.releaseStatsOwnership();
+            setStatic("statsOwner", null);
+        }
     }
 
     private void assertHourLongOutageBacksOff(final CapgoUpdater updater) throws Exception {

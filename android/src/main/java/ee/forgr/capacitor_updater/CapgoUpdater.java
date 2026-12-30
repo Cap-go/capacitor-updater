@@ -37,12 +37,16 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -316,6 +320,46 @@ public class CapgoUpdater {
     private static final int MAX_PENDING_STATS = 200;
     // True when the queue may hold events that this instance's last file write did not include.
     private volatile boolean statsUnsaved = false;
+    // Guarded by pendingStatsPersistLock. Incremented on every stats file write by any instance.
+    private static long pendingStatsWriteGeneration = 0L;
+    private PendingStatsFileStamp lastPersistedStatsStamp = null;
+    private File lastPersistedEmptyDir = null;
+    private long lastPersistedEmptyGeneration = -1L;
+
+    private static final class PendingStatsFileStamp {
+
+        final String path;
+        final long writeGeneration;
+        final Object fileKey;
+        final long size;
+        final FileTime lastModifiedTime;
+
+        PendingStatsFileStamp(
+            final String path,
+            final long writeGeneration,
+            final Object fileKey,
+            final long size,
+            final FileTime lastModifiedTime
+        ) {
+            this.path = path;
+            this.writeGeneration = writeGeneration;
+            this.fileKey = fileKey;
+            this.size = size;
+            this.lastModifiedTime = lastModifiedTime;
+        }
+
+        boolean matches(final PendingStatsFileStamp other) {
+            return (
+                other != null &&
+                this.writeGeneration == other.writeGeneration &&
+                this.size == other.size &&
+                this.path.equals(other.path) &&
+                this.fileKey.equals(other.fileKey) &&
+                this.lastModifiedTime.equals(other.lastModifiedTime)
+            );
+        }
+    }
+
     // The live plugin instance owns the stats file. A headless worker hands its unsent events to it
     // instead of writing the file; events handed over before the plugin claims ownership wait here.
     private static final Object statsOwnerLock = new Object();
@@ -1178,7 +1222,7 @@ public class CapgoUpdater {
                 reports.put(id, version);
             }
             if (reports.isEmpty()) return;
-            JSONArray saved = persistStatsQueue(false);
+            JSONArray saved = persistStatsQueue(false, null, true);
             if (saved == null) return;
             SharedPreferences.Editor acknowledged = prefs.edit();
             for (int i = 0; i < saved.length(); i++) {
@@ -7104,8 +7148,8 @@ public class CapgoUpdater {
             if (!canQueueStats()) {
                 return false;
             }
-            while (statsQueue.size() >= MAX_PENDING_STATS) {
-                statsQueue.remove(0);
+            if (statsQueue.size() >= MAX_PENDING_STATS) {
+                statsQueue.subList(0, statsQueue.size() - MAX_PENDING_STATS + 1).clear();
             }
             statsQueue.add(new QueuedStatsEvent(json, onSent));
             statsUnsaved = true;
@@ -7123,54 +7167,83 @@ public class CapgoUpdater {
     }
 
     public void restorePendingStats() {
-        restoredStatsGeneration = statsOwnershipGeneration;
-        File file = pendingStatsFile();
-        if (file == null) {
-            return;
-        }
-        File backup = new File(file.getAbsolutePath() + ".bak");
-        if (!file.exists() && backup.exists() && !backup.renameTo(file)) {
-            if (logger != null) {
-                logger.error("Failed to restore stats backup");
+        synchronized (pendingStatsPersistLock) {
+            restoredStatsGeneration = statsOwnershipGeneration;
+            final File dir = pendingStatsDirectory();
+            if (dir == null) {
+                return;
             }
-            return;
-        }
-        if (!file.exists()) {
-            return;
-        }
-        try {
-            String raw = readFileUtf8(file);
-            JSONArray arr = new JSONArray(raw);
-            synchronized (statsQueue) {
-                for (int i = 0; i < arr.length(); i++) {
-                    if (statsQueue.size() >= MAX_PENDING_STATS) {
-                        break;
+            final File file = new File(dir, PENDING_STATS_FILE);
+            final File backup = new File(file.getAbsolutePath() + ".bak");
+            if (!file.exists() && backup.exists() && !backup.renameTo(file)) {
+                if (logger != null) {
+                    logger.error("Failed to restore stats backup");
+                }
+                return;
+            }
+            if (!file.exists()) {
+                synchronized (statsQueue) {
+                    if (statsInFlight.isEmpty() && statsQueue.isEmpty() && !statsUnsaved) {
+                        markPendingStatsCleanEmptyLocked(dir, pendingStatsWriteGeneration);
                     }
-                    final JSONObject entry = arr.optJSONObject(i);
-                    if (entry == null) {
-                        if (logger != null) {
-                            logger.warn("Skipping malformed pending stats entry at index " + i);
+                }
+                return;
+            }
+            try {
+                final String raw = readFileUtf8(file);
+                final JSONArray arr = new JSONArray(raw);
+                boolean backupDeletedOrAbsent = true;
+                if (backup.exists() && !backup.delete()) {
+                    backupDeletedOrAbsent = false;
+                    if (logger != null) {
+                        logger.error("Failed to delete stats backup");
+                    }
+                }
+                final PendingStatsFileStamp stamp =
+                    arr.length() > 0 && backupDeletedOrAbsent ? readPendingStatsFileStamp(file, pendingStatsWriteGeneration) : null;
+                boolean hadMalformed = false;
+                final int restoredCount;
+                synchronized (statsQueue) {
+                    final boolean wasEmpty = statsInFlight.isEmpty() && statsQueue.isEmpty();
+                    for (int i = 0; i < arr.length(); i++) {
+                        if (statsQueue.size() >= MAX_PENDING_STATS) {
+                            break;
                         }
-                        continue;
+                        final JSONObject entry = arr.optJSONObject(i);
+                        if (entry == null) {
+                            hadMalformed = true;
+                            if (logger != null) {
+                                logger.warn("Skipping malformed pending stats entry at index " + i);
+                            }
+                            continue;
+                        }
+                        statsQueue.add(new QueuedStatsEvent(entry, null, true));
                     }
-                    statsQueue.add(new QueuedStatsEvent(entry, null, true));
+                    restoredCount = statsQueue.size();
+                    if (wasEmpty && !statsUnsaved && !hadMalformed && backupDeletedOrAbsent) {
+                        if (arr.length() == 0) {
+                            markPendingStatsCleanEmptyLocked(dir, pendingStatsWriteGeneration);
+                        } else if (arr.length() <= MAX_PENDING_STATS && stamp != null) {
+                            markPendingStatsCleanNonEmptyLocked(stamp);
+                        } else {
+                            clearPendingStatsDiskStateLocked();
+                        }
+                    } else if (arr.length() > 0) {
+                        statsUnsaved = true;
+                        clearPendingStatsDiskStateLocked();
+                    }
                 }
-            }
-            if (backup.exists() && !backup.delete()) {
+                if (restoredCount > 0) {
+                    if (logger != null) {
+                        logger.info("Restored " + restoredCount + " pending stats events");
+                    }
+                    ensureStatsTimerStarted();
+                }
+            } catch (Exception e) {
                 if (logger != null) {
-                    logger.error("Failed to delete stats backup");
+                    logger.error("Failed to restore pending stats");
+                    logger.debug("Error: " + e.getMessage());
                 }
-            }
-            if (!statsQueue.isEmpty()) {
-                if (logger != null) {
-                    logger.info("Restored " + statsQueue.size() + " pending stats events");
-                }
-                ensureStatsTimerStarted();
-            }
-        } catch (Exception e) {
-            if (logger != null) {
-                logger.error("Failed to restore pending stats");
-                logger.debug("Error: " + e.getMessage());
             }
         }
     }
@@ -7288,8 +7361,8 @@ public class CapgoUpdater {
 
     private static void addOrphanedStats(final List<JSONObject> events) {
         orphanedStats.addAll(events);
-        while (orphanedStats.size() > MAX_PENDING_STATS) {
-            orphanedStats.remove(0);
+        if (orphanedStats.size() > MAX_PENDING_STATS) {
+            orphanedStats.subList(0, orphanedStats.size() - MAX_PENDING_STATS).clear();
         }
     }
 
@@ -7308,23 +7381,47 @@ public class CapgoUpdater {
         if (events.isEmpty()) {
             return true;
         }
-        final List<QueuedStatsEvent> displaced = new ArrayList<>();
-        final List<QueuedStatsEvent> adopted = new ArrayList<>();
+        final int incomingSize = events.size();
+        final List<QueuedStatsEvent> displaced;
+        final List<QueuedStatsEvent> retainedAdopted;
+        final List<QueuedStatsEvent> allAdopted;
         synchronized (statsQueue) {
             if (statsStopped.get() && !persistStopped) {
                 return false;
             }
-            for (final JSONObject event : events) {
-                while (statsQueue.size() >= MAX_PENDING_STATS) {
-                    final QueuedStatsEvent removed = statsQueue.remove(0);
-                    if (!adopted.contains(removed)) {
-                        displaced.add(removed);
-                    }
-                }
-                final QueuedStatsEvent queued = new QueuedStatsEvent(event, null);
-                statsQueue.add(queued);
-                adopted.add(queued);
+            final int existingSize = statsQueue.size();
+            final int totalEvicted = Math.max(0, existingSize + incomingSize - MAX_PENDING_STATS);
+            final int displacedCount = Math.min(existingSize, totalEvicted);
+            final int evictedIncomingCount = totalEvicted - displacedCount;
+
+            if (displacedCount == 0) {
+                displaced = Collections.emptyList();
+            } else if (displacedCount == existingSize) {
+                displaced = new ArrayList<>(statsQueue);
+                statsQueue.clear();
+            } else {
+                final List<QueuedStatsEvent> evictedSlice = statsQueue.subList(0, displacedCount);
+                displaced = new ArrayList<>(evictedSlice);
+                evictedSlice.clear();
             }
+
+            if (persistStopped) {
+                allAdopted = new ArrayList<>(incomingSize);
+                for (int i = 0; i < incomingSize; i++) {
+                    allAdopted.add(new QueuedStatsEvent(events.get(i), null));
+                }
+                retainedAdopted = evictedIncomingCount == 0 ? allAdopted : allAdopted.subList(evictedIncomingCount, incomingSize);
+            } else {
+                final int retainedCount = incomingSize - evictedIncomingCount;
+                retainedAdopted = new ArrayList<>(retainedCount);
+                for (int i = evictedIncomingCount; i < incomingSize; i++) {
+                    retainedAdopted.add(new QueuedStatsEvent(events.get(i), null));
+                }
+                allAdopted = retainedAdopted;
+            }
+
+            statsQueue.addAll(retainedAdopted);
+            statsUnsaved = true;
         }
         final Runnable beforeOwnerCheck = statsAdoptionBeforeOwnerCheckForTests;
         if (beforeOwnerCheck != null) {
@@ -7332,14 +7429,14 @@ public class CapgoUpdater {
         }
         synchronized (statsOwnerLock) {
             if (statsOwner != null && statsOwner != this) {
-                rollbackAdoptedEvents(adopted, displaced);
+                rollbackAdoptedEvents(retainedAdopted, displaced);
                 return false;
             }
         }
         if (persistStopped) {
-            JSONArray saved = persistStatsQueue(true, adopted);
+            JSONArray saved = persistStatsQueue(true, allAdopted);
             // Retry a transient atomic write failure before relying on process memory.
-            if (saved == null) saved = persistStatsQueue(true, adopted);
+            if (saved == null) saved = persistStatsQueue(true, allAdopted);
             if (saved != null) {
                 shutdownStatsWriteFailed = false;
                 // Match mergePendingStats, which also retains identical events already on disk.
@@ -7348,7 +7445,7 @@ public class CapgoUpdater {
                 events.removeIf((event) -> retained.contains(event.toString()));
                 if (events.isEmpty()) return true;
             }
-            rollbackAdoptedEvents(adopted, displaced);
+            rollbackAdoptedEvents(retainedAdopted, displaced);
             return false;
         }
         persistStatsQueue();
@@ -7357,8 +7454,10 @@ public class CapgoUpdater {
     }
 
     private void rollbackAdoptedEvents(final List<QueuedStatsEvent> adopted, final List<QueuedStatsEvent> displaced) {
+        final Set<QueuedStatsEvent> adoptedSet = Collections.newSetFromMap(new IdentityHashMap<>(adopted.size()));
+        adoptedSet.addAll(adopted);
         synchronized (statsQueue) {
-            statsQueue.removeAll(adopted);
+            statsQueue.removeAll(adoptedSet);
             statsUnsaved = true;
             if (!displaced.isEmpty()) {
                 statsQueue.addAll(0, displaced);
@@ -7423,12 +7522,56 @@ public class CapgoUpdater {
         persistStatsQueue();
     }
 
+    private File pendingStatsDirectory() {
+        return this.noBackupDir != null ? this.noBackupDir : this.documentsDir;
+    }
+
     private File pendingStatsFile() {
-        final File dir = this.noBackupDir != null ? this.noBackupDir : this.documentsDir;
+        final File dir = pendingStatsDirectory();
         if (dir == null) {
             return null;
         }
         return new File(dir, PENDING_STATS_FILE);
+    }
+
+    private static PendingStatsFileStamp readPendingStatsFileStamp(final File file, final long writeGeneration) {
+        try {
+            final BasicFileAttributes attrs = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
+            final Object fileKey = attrs.fileKey();
+            if (fileKey == null) {
+                return null;
+            }
+            return new PendingStatsFileStamp(file.getAbsolutePath(), writeGeneration, fileKey, attrs.size(), attrs.lastModifiedTime());
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private void clearPendingStatsDiskStateLocked() {
+        this.lastPersistedStatsStamp = null;
+        this.lastPersistedEmptyDir = null;
+        this.lastPersistedEmptyGeneration = -1L;
+    }
+
+    private void markPendingStatsCleanEmptyLocked(final File dir, final long generation) {
+        this.lastPersistedStatsStamp = null;
+        this.lastPersistedEmptyDir = dir;
+        this.lastPersistedEmptyGeneration = generation;
+    }
+
+    private void markPendingStatsCleanNonEmptyLocked(final PendingStatsFileStamp stamp) {
+        this.lastPersistedStatsStamp = stamp;
+        this.lastPersistedEmptyDir = null;
+        this.lastPersistedEmptyGeneration = -1L;
+    }
+
+    private static JSONArray buildPendingStatsArray(final List<QueuedStatsEvent> combined) {
+        final JSONArray arr = new JSONArray();
+        final int start = Math.max(0, combined.size() - MAX_PENDING_STATS);
+        for (int i = start; i < combined.size(); i++) {
+            arr.put(combined.get(i).event);
+        }
+        return arr;
     }
 
     private void persistStatsQueue() {
@@ -7473,12 +7616,33 @@ public class CapgoUpdater {
     }
 
     private JSONArray persistStatsQueue(final boolean force) {
-        return persistStatsQueue(force, null);
+        return persistStatsQueue(force, null, false);
     }
 
-    private JSONArray persistStatsQueue(final boolean force, List<QueuedStatsEvent> handoff) {
-        File file = pendingStatsFile();
-        if (file == null) {
+    private JSONArray persistStatsQueue(final boolean force, final List<QueuedStatsEvent> handoff) {
+        return persistStatsQueue(force, handoff, handoff != null);
+    }
+
+    private boolean isCleanEmptyOnDiskLocked(final File dir, final File file) {
+        final File backup = new File(file.getAbsolutePath() + ".bak");
+        if (!file.exists() && !backup.exists()) {
+            markPendingStatsCleanEmptyLocked(dir, pendingStatsWriteGeneration);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean matchesPersistedStatsStampLocked(final File file) {
+        final PendingStatsFileStamp stamp = this.lastPersistedStatsStamp;
+        if (stamp == null || stamp.writeGeneration != pendingStatsWriteGeneration || !stamp.path.equals(file.getAbsolutePath())) {
+            return false;
+        }
+        return stamp.matches(readPendingStatsFileStamp(file, stamp.writeGeneration));
+    }
+
+    private JSONArray persistStatsQueue(final boolean force, final List<QueuedStatsEvent> handoff, final boolean needResult) {
+        final File dir = pendingStatsDirectory();
+        if (dir == null) {
             return null;
         }
         synchronized (pendingStatsPersistLock) {
@@ -7490,36 +7654,105 @@ public class CapgoUpdater {
             if (statsStopped.get() && !force) {
                 return null;
             }
+            File file = null;
+            if (!force && handoff == null) {
+                final boolean checkEmpty;
+                final boolean checkNonEmpty;
+                synchronized (statsQueue) {
+                    final boolean empty = statsInFlight.isEmpty() && statsQueue.isEmpty();
+                    final boolean unsaved = statsUnsaved;
+                    if (!unsaved && empty) {
+                        if (
+                            this.lastPersistedEmptyGeneration == pendingStatsWriteGeneration &&
+                            (dir == this.lastPersistedEmptyDir || dir.equals(this.lastPersistedEmptyDir))
+                        ) {
+                            return null;
+                        }
+                        checkEmpty = true;
+                        checkNonEmpty = false;
+                    } else if (
+                        !unsaved &&
+                        !empty &&
+                        restoredStatsGeneration == statsOwnershipGeneration &&
+                        this.lastPersistedStatsStamp != null &&
+                        this.lastPersistedStatsStamp.writeGeneration == pendingStatsWriteGeneration
+                    ) {
+                        checkEmpty = false;
+                        checkNonEmpty = true;
+                    } else {
+                        checkEmpty = false;
+                        checkNonEmpty = false;
+                    }
+                }
+                if (checkEmpty) {
+                    file = new File(dir, PENDING_STATS_FILE);
+                    if (isCleanEmptyOnDiskLocked(dir, file)) {
+                        synchronized (statsQueue) {
+                            if (statsInFlight.isEmpty() && statsQueue.isEmpty() && !statsUnsaved) {
+                                return null;
+                            }
+                        }
+                    }
+                } else if (checkNonEmpty) {
+                    file = new File(dir, PENDING_STATS_FILE);
+                    if (matchesPersistedStatsStampLocked(file)) {
+                        synchronized (statsQueue) {
+                            if (!statsUnsaved && !(statsInFlight.isEmpty() && statsQueue.isEmpty())) {
+                                if (!needResult) {
+                                    return null;
+                                }
+                                final List<QueuedStatsEvent> snapshot = new ArrayList<>(statsInFlight.size() + statsQueue.size());
+                                snapshot.addAll(statsInFlight);
+                                snapshot.addAll(statsQueue);
+                                return buildPendingStatsArray(snapshot);
+                            }
+                        }
+                    }
+                }
+            }
+            if (file == null) {
+                file = new File(dir, PENDING_STATS_FILE);
+            }
             List<QueuedStatsEvent> combined;
             synchronized (statsQueue) {
-                combined = new ArrayList<>(statsInFlight);
+                combined = new ArrayList<>(statsInFlight.size() + statsQueue.size());
+                combined.addAll(statsInFlight);
                 combined.addAll(statsQueue);
                 statsUnsaved = false;
             }
             try {
-                JSONArray arr = new JSONArray();
+                JSONArray arr;
                 if (restoredStatsGeneration != statsOwnershipGeneration) {
                     if (combined.stream().allMatch((item) -> item.restored)) return null;
                     arr = mergePendingStats(file, handoff == null ? combined : handoff, handoff != null);
                     if (handoff != null && shutdownStatsWriteFailed) arr = recoverUnsavedStats(arr, combined);
                 } else {
-                    final int start = Math.max(0, combined.size() - MAX_PENDING_STATS);
-                    for (int i = start; i < combined.size(); i++) arr.put(combined.get(i).event);
+                    arr = buildPendingStatsArray(combined);
                 }
                 if (arr.length() == 0) {
                     writeFileAtomically(file, "[]".getBytes(StandardCharsets.UTF_8));
+                    final long generation = ++pendingStatsWriteGeneration;
                     File backup = new File(file.getAbsolutePath() + ".bak");
                     if (backup.exists() && !backup.delete()) {
                         if (logger != null) {
                             logger.error("Failed to delete empty stats backup");
                         }
+                        clearPendingStatsDiskStateLocked();
+                    } else {
+                        markPendingStatsCleanEmptyLocked(dir, generation);
                     }
                     return null;
                 }
                 writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
+                final long generation = ++pendingStatsWriteGeneration;
+                markPendingStatsCleanNonEmptyLocked(readPendingStatsFileStamp(file, generation));
                 return arr;
             } catch (Exception e) {
-                statsUnsaved = true;
+                pendingStatsWriteGeneration++;
+                clearPendingStatsDiskStateLocked();
+                synchronized (statsQueue) {
+                    statsUnsaved = true;
+                }
                 if (force && handoff == null && !combined.isEmpty()) shutdownStatsWriteFailed = true;
                 if (logger != null) {
                     logger.error("Failed to persist stats queue");
@@ -7649,8 +7882,11 @@ public class CapgoUpdater {
         String statsUrl = this.statsUrl;
         if (statsUrl == null || statsUrl.isEmpty()) {
             synchronized (statsQueue) {
-                statsQueue.clear();
-                statsInFlight.clear();
+                if (!statsQueue.isEmpty() || !statsInFlight.isEmpty()) {
+                    statsQueue.clear();
+                    statsInFlight.clear();
+                    statsUnsaved = true;
+                }
             }
             persistStatsQueue();
             return;
@@ -7755,20 +7991,12 @@ public class CapgoUpdater {
                                     : SystemClock.elapsedRealtime() - requestStartElapsedRealtime;
                                 checkAndHandleRateLimitResponse(response, "");
                                 if (response.isSuccessful()) {
-                                    resetStatsBackoff();
-                                    synchronized (statsQueue) {
-                                        statsInFlight.clear();
-                                    }
-                                    persistStatsQueue();
+                                    clearStatsInFlightAndPersist();
                                     runStatsCallbacks(eventsToSend);
                                     return;
                                 }
                                 if (!isTransientStatsFailure(response.code())) {
-                                    resetStatsBackoff();
-                                    synchronized (statsQueue) {
-                                        statsInFlight.clear();
-                                    }
-                                    persistStatsQueue();
+                                    clearStatsInFlightAndPersist();
                                     if (logger != null) {
                                         logger.error(
                                             StatsBatchFailureDiagnostics.formatFailureMessage(
@@ -7813,11 +8041,7 @@ public class CapgoUpdater {
                             }
 
                             if (response.isSuccessful()) {
-                                resetStatsBackoff();
-                                synchronized (statsQueue) {
-                                    statsInFlight.clear();
-                                }
-                                persistStatsQueue();
+                                clearStatsInFlightAndPersist();
                                 if (logger != null) {
                                     logger.info("Stats batch sent successfully");
                                     logger.debug("Sent " + eventCount + " events");
@@ -7836,11 +8060,7 @@ public class CapgoUpdater {
                                     );
                                 }
                             } else {
-                                resetStatsBackoff();
-                                synchronized (statsQueue) {
-                                    statsInFlight.clear();
-                                }
-                                persistStatsQueue();
+                                clearStatsInFlightAndPersist();
                                 if (logger != null) {
                                     logger.error(
                                         StatsBatchFailureDiagnostics.formatFailureMessage(
@@ -7882,6 +8102,17 @@ public class CapgoUpdater {
         return statusCode == 429 || statusCode == 408 || statusCode >= 500;
     }
 
+    private void clearStatsInFlightAndPersist() {
+        resetStatsBackoff();
+        synchronized (statsQueue) {
+            if (!statsInFlight.isEmpty()) {
+                statsInFlight.clear();
+                statsUnsaved = true;
+            }
+        }
+        persistStatsQueue();
+    }
+
     private void requeueStatsEvents(final List<QueuedStatsEvent> events) {
         if (statsStopped.get() || events == null || events.isEmpty()) {
             return;
@@ -7890,8 +8121,9 @@ public class CapgoUpdater {
         synchronized (statsQueue) {
             statsInFlight.clear();
             statsQueue.addAll(0, events);
-            while (statsQueue.size() > MAX_PENDING_STATS) {
-                statsQueue.remove(0);
+            if (statsQueue.size() > MAX_PENDING_STATS) {
+                statsQueue.subList(0, statsQueue.size() - MAX_PENDING_STATS).clear();
+                statsUnsaved = true;
             }
         }
         // The write before the POST already saved this batch; write again only for newer events or a failed write.
