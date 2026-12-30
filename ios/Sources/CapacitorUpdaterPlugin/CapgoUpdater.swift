@@ -654,8 +654,6 @@ import UIKit
             return RequestResult(data: nil, response: nil, error: nil, timedOut: true)
         }
 
-        // The network and backend are reachable again.
-        if let status = httpResponse?.statusCode, (200...299).contains(status) { resetStatsBackoff() }
         // URLSession can report its own timeout (NSURLErrorTimedOut) before the semaphore deadline.
         let timedOut = isTimedOutError(requestError)
         if timedOut {
@@ -6736,7 +6734,7 @@ import UIKit
         }
     }
 
-    /// Lets the next periodic flush send right away: a request succeeded, or the app returned to the foreground.
+    /// Lets the next periodic flush send right away: the stats server answered, or the app returned to the foreground.
     func resetStatsBackoff() {
         statsQueueLock.lock()
         statsFailedAttempts = 0
@@ -6895,12 +6893,8 @@ import UIKit
         if statsQueue.count > CapgoUpdater.maxPendingStats {
             statsQueue.removeFirst(statsQueue.count - CapgoUpdater.maxPendingStats)
         }
-        let unsaved = statsUnsaved
         statsQueueLock.unlock()
-        // The write before the POST already saved this batch; write again only for newer events or a failed write.
-        if unsaved {
-            persistStatsQueueAsync()
-        }
+        persistStatsQueueAsync()
         ensureStatsTimerStarted()
     }
 
