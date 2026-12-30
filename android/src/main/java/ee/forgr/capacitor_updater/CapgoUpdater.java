@@ -10,6 +10,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.AssetManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -37,6 +38,8 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -57,6 +60,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -66,6 +70,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
@@ -2257,6 +2262,107 @@ public class CapgoUpdater {
         }
     }
 
+    static final int MISSING_FILES_PARALLEL_THRESHOLD = 64;
+    private static final int MISSING_FILES_MAX_WORKERS = 4;
+    private static final int MISSING_FILES_HASH_BUFFER_BYTES = 64 * 1024;
+    private static final AtomicInteger MISSING_FILES_THREAD_SEQ = new AtomicInteger(1);
+    private static final ExecutorService MISSING_FILES_EXECUTOR = createMissingFilesExecutor();
+
+    private static ExecutorService createMissingFilesExecutor() {
+        final int workers = missingFilesWorkerCount();
+        final ThreadPoolExecutor executor = new ThreadPoolExecutor(
+            workers,
+            workers,
+            30L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            (runnable) -> {
+                final Thread thread = new Thread(runnable, "capgo-missing-files-" + MISSING_FILES_THREAD_SEQ.getAndIncrement());
+                thread.setDaemon(true);
+                return thread;
+            }
+        );
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    static int missingFilesWorkerCount() {
+        return Math.max(1, Math.min(MISSING_FILES_MAX_WORKERS, Runtime.getRuntime().availableProcessors()));
+    }
+
+    private static MessageDigest createSha256Digest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            return null;
+        }
+    }
+
+    private static final class MissingFilesCheckContext {
+
+        final String sessionKey;
+        final boolean hasPublicKey;
+        final PublicKey parsedPublicKey;
+        final AssetManager assets;
+        final boolean hasBuiltinAssets;
+        final File builtinPublicDir;
+        final boolean hasBuiltinPublicFiles;
+        final File cacheFolder;
+        final boolean hasCacheFiles;
+        final File currentBundle;
+        final AtomicBoolean cancelled;
+
+        MissingFilesCheckContext(
+            final String sessionKey,
+            final boolean hasPublicKey,
+            final PublicKey parsedPublicKey,
+            final AssetManager assets,
+            final boolean hasBuiltinAssets,
+            final File builtinPublicDir,
+            final boolean hasBuiltinPublicFiles,
+            final File cacheFolder,
+            final boolean hasCacheFiles,
+            final File currentBundle,
+            final AtomicBoolean cancelled
+        ) {
+            this.sessionKey = sessionKey;
+            this.hasPublicKey = hasPublicKey;
+            this.parsedPublicKey = parsedPublicKey;
+            this.assets = assets;
+            this.hasBuiltinAssets = hasBuiltinAssets;
+            this.builtinPublicDir = builtinPublicDir;
+            this.hasBuiltinPublicFiles = hasBuiltinPublicFiles;
+            this.cacheFolder = cacheFolder;
+            this.hasCacheFiles = hasCacheFiles;
+            this.currentBundle = currentBundle;
+            this.cancelled = cancelled;
+        }
+
+        boolean isCancelled() {
+            return (cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted();
+        }
+    }
+
+    private static boolean hasDirectoryEntries(final File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return false;
+        }
+        final String[] entries = dir.list();
+        return entries != null && entries.length > 0;
+    }
+
+    private static boolean hasBuiltinAssetEntries(final AssetManager assets) {
+        if (assets == null) {
+            return false;
+        }
+        try {
+            final String[] entries = assets.list("public");
+            return entries == null || entries.length > 0;
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
     private boolean verifyChecksum(final File file, final String expectedHash) {
         if (expectedHash == null || expectedHash.isEmpty() || file == null || !file.exists()) {
             return false;
@@ -2265,18 +2371,49 @@ public class CapgoUpdater {
         return expectedHash.equalsIgnoreCase(actualHash);
     }
 
-    private String resolveManifestFileHash(final JSONObject entry, final String sessionKey) {
+    private boolean verifyChecksum(
+        final File file,
+        final String expectedHash,
+        final MessageDigest digest,
+        final byte[] buffer,
+        final AtomicBoolean cancelled
+    ) {
+        if (expectedHash == null || expectedHash.isEmpty() || file == null || !file.isFile()) {
+            return false;
+        }
+        if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+            return false;
+        }
+        if (digest == null || buffer == null) {
+            return verifyChecksum(file, expectedHash);
+        }
+        digest.reset();
+        try (FileInputStream fis = new FileInputStream(file)) {
+            int read;
+            while ((read = fis.read(buffer)) != -1) {
+                if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                    return false;
+                }
+                digest.update(buffer, 0, read);
+            }
+            return expectedHash.equalsIgnoreCase(CryptoCipher.digestToHex(digest));
+        } catch (IOException e) {
+            logger.debug("Checksum read failed for " + file.getPath() + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    private String resolveManifestFileHash(final JSONObject entry, final MissingFilesCheckContext checkCtx) {
         String fileHash = entry.optString("file_hash", "");
         if (fileHash.isEmpty()) {
             return "";
         }
-        if (this.publicKey != null && !this.publicKey.isEmpty()) {
-            if (!CryptoCipher.isValidSessionKey(sessionKey)) {
+        if (checkCtx.hasPublicKey) {
+            if (!CryptoCipher.isValidSessionKey(checkCtx.sessionKey) || checkCtx.parsedPublicKey == null) {
                 return "";
             }
             try {
-                final PublicKey parsedKey = this.getOrParsePublicKey();
-                fileHash = CryptoCipher.decryptChecksum(fileHash, parsedKey);
+                fileHash = CryptoCipher.decryptChecksum(fileHash, checkCtx.parsedPublicKey);
             } catch (Exception e) {
                 logger.error("Checksum decryption failed while checking missing manifest files");
                 logger.debug("File: " + entry.optString("file_name", "unknown") + ", Error: " + e.getMessage());
@@ -2288,21 +2425,26 @@ public class CapgoUpdater {
 
     private boolean isManifestEntryAvailableLocally(
         final JSONObject entry,
-        final String sessionKey,
-        final File cacheFolder,
-        final File currentBundle
+        final MissingFilesCheckContext checkCtx,
+        final MessageDigest digest,
+        final byte[] buffer
     ) {
+        if (checkCtx.isCancelled()) {
+            return false;
+        }
         final String fileName = entry.optString("file_name", "");
-        final String fileHash = resolveManifestFileHash(entry, sessionKey);
-        if (fileName.isEmpty() || fileHash.isEmpty() || this.context() == null) {
+        final String fileHash = resolveManifestFileHash(entry, checkCtx);
+        if (fileName.isEmpty() || fileHash.isEmpty()) {
             return false;
         }
 
-        final boolean isBrotli = fileName.endsWith(".br");
-        final String fileNameWithoutPath = new File(fileName).getName();
-        final String cacheBaseName = isBrotli ? fileNameWithoutPath.substring(0, fileNameWithoutPath.length() - 3) : fileNameWithoutPath;
-        if (isSafeCacheHash(fileHash)) {
-            final File cacheFile = new File(cacheFolder, fileHash + "_" + cacheBaseName);
+        if (checkCtx.hasCacheFiles && isSafeCacheHash(fileHash)) {
+            final boolean isBrotli = fileName.endsWith(".br");
+            final String fileNameWithoutPath = new File(fileName).getName();
+            final String cacheBaseName = isBrotli
+                ? fileNameWithoutPath.substring(0, fileNameWithoutPath.length() - 3)
+                : fileNameWithoutPath;
+            final File cacheFile = new File(checkCtx.cacheFolder, fileHash + "_" + cacheBaseName);
             // Cache files are named `{hash}_{filename}` and were checksum-verified
             // when written. Re-hashing every hit re-reads the whole bundle and
             // OOMs/janks low-RAM devices during getMissing / delta apply.
@@ -2311,26 +2453,34 @@ public class CapgoUpdater {
             }
 
             if (isBrotli) {
-                final File legacyCacheFile = new File(cacheFolder, fileHash + "_" + fileNameWithoutPath);
+                final File legacyCacheFile = new File(checkCtx.cacheFolder, fileHash + "_" + fileNameWithoutPath);
                 if (isReusableCacheFile(legacyCacheFile, fileHash)) return true;
             }
         }
 
-        if (DownloadService.builtinAssetMatches(this.context().getAssets(), fileName, fileHash)) {
+        if (checkCtx.hasBuiltinAssets && DownloadService.builtinAssetMatches(checkCtx.assets, fileName, fileHash)) {
             return true;
         }
 
-        try {
-            final File builtinFile = DownloadService.resolveManifestBuiltinFile(new File(this.context().getFilesDir(), "public"), fileName);
-            if (verifyChecksum(builtinFile, fileHash)) {
-                return true;
+        if (checkCtx.hasBuiltinPublicFiles) {
+            try {
+                final File builtinFile = DownloadService.resolveManifestBuiltinFile(checkCtx.builtinPublicDir, fileName);
+                if (verifyChecksum(builtinFile, fileHash, digest, buffer, checkCtx.cancelled)) {
+                    return true;
+                }
+            } catch (IOException ignored) {
+                // Invalid paths cannot be reused from the builtin folder.
             }
-        } catch (IOException ignored) {
-            // Invalid paths cannot be reused from the builtin folder.
         }
 
         // Same last local source as the download itself, so the reported size matches what is transferred.
-        return verifyChecksum(DownloadService.resolveCurrentBundleFile(currentBundle, fileName), fileHash);
+        return verifyChecksum(
+            DownloadService.resolveCurrentBundleFile(checkCtx.currentBundle, fileName),
+            fileHash,
+            digest,
+            buffer,
+            checkCtx.cancelled
+        );
     }
 
     static final String EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -2384,14 +2534,116 @@ public class CapgoUpdater {
     }
 
     public JSONArray getMissingBundleFiles(final JSONArray manifest, final String sessionKey) throws JSONException {
+        final int count = manifest.length();
         final JSONArray missing = new JSONArray();
-        final File cacheFolder = this.context() != null ? new File(this.context().getCacheDir(), "capgo_downloads") : null;
+        if (count == 0) {
+            return missing;
+        }
+        final JSONObject[] entries = new JSONObject[count];
+        for (int i = 0; i < count; i++) {
+            entries[i] = manifest.getJSONObject(i);
+        }
+        final Context ctx = this.context();
+        if (ctx == null) {
+            for (JSONObject entry : entries) {
+                missing.put(entry);
+            }
+            return missing;
+        }
+
+        final File cacheFolder = new File(ctx.getCacheDir(), "capgo_downloads");
+        final File builtinPublicDir = new File(ctx.getFilesDir(), "public");
+        final AssetManager assets = ctx.getAssets();
         final File currentBundle =
             this.prefs != null ? DownloadService.resolveCurrentBundleRoot(this.documentsDir, this.getCurrentBundlePath()) : null;
-        for (int i = 0; i < manifest.length(); i++) {
-            final JSONObject entry = manifest.getJSONObject(i);
-            if (!isManifestEntryAvailableLocally(entry, sessionKey, cacheFolder, currentBundle)) {
-                missing.put(entry);
+        final boolean hasPublicKey = this.publicKey != null && !this.publicKey.isEmpty();
+        PublicKey parsedPublicKey = null;
+        if (hasPublicKey && CryptoCipher.isValidSessionKey(sessionKey)) {
+            try {
+                parsedPublicKey = this.getOrParsePublicKey();
+            } catch (Exception e) {
+                logger.error("Checksum decryption failed while checking missing manifest files");
+                logger.debug("Error: " + e.getMessage());
+            }
+        }
+
+        final boolean[] available = new boolean[count];
+        final int workerCount = count >= MISSING_FILES_PARALLEL_THRESHOLD ? missingFilesWorkerCount() : 1;
+        final AtomicBoolean cancelled = workerCount > 1 ? new AtomicBoolean(Thread.currentThread().isInterrupted()) : null;
+        final MissingFilesCheckContext checkCtx = new MissingFilesCheckContext(
+            sessionKey,
+            hasPublicKey,
+            parsedPublicKey,
+            assets,
+            hasBuiltinAssetEntries(assets),
+            builtinPublicDir,
+            hasDirectoryEntries(builtinPublicDir),
+            cacheFolder,
+            hasDirectoryEntries(cacheFolder),
+            currentBundle,
+            cancelled
+        );
+        if (workerCount <= 1) {
+            final MessageDigest digest = createSha256Digest();
+            final byte[] buffer = new byte[MISSING_FILES_HASH_BUFFER_BYTES];
+            for (int i = 0; i < count; i++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                available[i] = isManifestEntryAvailableLocally(entries[i], checkCtx, digest, buffer);
+            }
+        } else {
+            final AtomicInteger nextIndex = new AtomicInteger(0);
+            final Runnable workerTask = () -> {
+                final MessageDigest digest = createSha256Digest();
+                final byte[] buffer = new byte[MISSING_FILES_HASH_BUFFER_BYTES];
+                while (!checkCtx.isCancelled()) {
+                    final int idx = nextIndex.getAndIncrement();
+                    if (idx >= count) {
+                        break;
+                    }
+                    available[idx] = isManifestEntryAvailableLocally(entries[idx], checkCtx, digest, buffer);
+                }
+            };
+
+            final List<Future<?>> futures = new ArrayList<>(workerCount - 1);
+            if (!cancelled.get()) {
+                for (int w = 1; w < workerCount; w++) {
+                    futures.add(MISSING_FILES_EXECUTOR.submit(workerTask));
+                }
+                // Caller thread participates so concurrent calls cannot deadlock if the pool is saturated.
+                workerTask.run();
+            }
+
+            boolean interrupted = Thread.currentThread().isInterrupted();
+            if (interrupted) {
+                cancelled.set(true);
+            }
+            for (Future<?> future : futures) {
+                if (cancelled.get()) {
+                    future.cancel(true);
+                }
+                try {
+                    future.get();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    cancelled.set(true);
+                    future.cancel(true);
+                } catch (CancellationException ignored) {
+                    // Cancelled due to caller interruption.
+                } catch (ExecutionException e) {
+                    cancelled.set(true);
+                    logger.debug("Parallel missing-file check worker failed: " + e.getMessage());
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        for (int i = 0; i < count; i++) {
+            if (!available[i]) {
+                missing.put(entries[i]);
             }
         }
         return missing;

@@ -6,6 +6,7 @@
 
 import Foundation
 import Darwin
+import CommonCrypto
 import Compression
 import UIKit
 
@@ -2950,22 +2951,267 @@ import UIKit
         return verifyChecksum(file: temp, expectedHash: expectedHash) && Darwin.rename(temp.path, destination.path) == 0
     }
 
-    private func isManifestEntryAvailableLocally(entry: ManifestEntry, sessionKey: String, currentBundle: URL?) -> Bool {
-        guard let fileName = entry.file_name,
-              let fileHash = resolveManifestFileHash(entry: entry, sessionKey: sessionKey) else {
+    static let missingFilesParallelThreshold = 64
+    private static let missingFilesMaxWorkers = 4
+    private static let missingFilesHashBufferBytes = 64 * 1024
+
+    static func missingFilesWorkerCount() -> Int {
+        return max(1, min(missingFilesMaxWorkers, ProcessInfo.processInfo.activeProcessorCount))
+    }
+
+    @inline(__always)
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x61...0x66: return byte - 0x61 + 10
+        case 0x41...0x46: return byte - 0x41 + 10
+        default: return nil
+        }
+    }
+
+    private static func digestMatchesExpectedHex(_ digest: [UInt8], expectedHash: String) -> Bool {
+        let utf8 = expectedHash.utf8
+        guard utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        var iterator = utf8.makeIterator()
+        for byte in digest {
+            guard let hiChar = iterator.next(),
+                  let loChar = iterator.next(),
+                  let highNibble = hexNibble(hiChar),
+                  let lowNibble = hexNibble(loChar),
+                  ((highNibble << 4) | lowNibble) == byte else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Streams a regular file into a caller-owned scratch buffer using POSIX `O_NOFOLLOW` + `fstat`
+    /// and CommonCrypto SHA-256, avoiding per-file `FileHandle`/`Data` churn while deterministically
+    /// closing the file descriptor. When `requiredRealRootPrefix` is provided, also verifies the
+    /// open descriptor's canonical path via `F_GETPATH` to reject directory symlinks without TOCTOU.
+    static func verifyRegularFileChecksum(
+        file: URL,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int,
+        requiredRealRootPrefix: String? = nil
+    ) -> Bool {
+        return verifyRegularFileChecksum(
+            path: file.path,
+            expectedHash: expectedHash,
+            buffer: buffer,
+            bufferSize: bufferSize,
+            requiredRealRootPrefix: requiredRealRootPrefix
+        )
+    }
+
+    private static func verifyRegularFileChecksum(
+        path: String,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int,
+        requiredRealRootPrefix: String? = nil
+    ) -> Bool {
+        guard expectedHash.utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        let fileDescriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fileDescriptor >= 0 else {
+            return false
+        }
+        defer { _ = Darwin.close(fileDescriptor) }
+
+        var info = Darwin.stat()
+        guard Darwin.fstat(fileDescriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             return false
         }
 
-        let builtinFolder = self.builtinFolderURL()
-        // The .br suffix describes transport; builtin assets are uncompressed.
-        guard let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: fileName) else {
+        if let requiredPrefix = requiredRealRootPrefix {
+            var resolvedPath = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard Darwin.fcntl(fileDescriptor, F_GETPATH, &resolvedPath) == 0 else {
+                return false
+            }
+            guard String(cString: resolvedPath).hasPrefix(requiredPrefix) else {
+                return false
+            }
+        }
+
+        var ctx = CC_SHA256_CTX()
+        CC_SHA256_Init(&ctx)
+        while true {
+            let bytesRead = Darwin.read(fileDescriptor, buffer, bufferSize)
+            if bytesRead > 0 {
+                CC_SHA256_Update(&ctx, buffer, CC_LONG(bytesRead))
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        CC_SHA256_Final(&digest, &ctx)
+        return digestMatchesExpectedHex(digest, expectedHash: expectedHash)
+    }
+
+    private static func normalizedRelativeManifestPath(_ fileName: String) -> String? {
+        let targetName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
+        if targetName.isEmpty || targetName.hasPrefix("/") || targetName.contains("\\") || targetName.contains("\0") {
+            return nil
+        }
+        if containsPathTraversalSegment(targetName) {
+            return nil
+        }
+        var components: [Substring] = []
+        for part in targetName.split(separator: "/", omittingEmptySubsequences: true) {
+            if part == "." {
+                continue
+            }
+            if part == ".." {
+                return nil
+            }
+            components.append(part)
+        }
+        guard !components.isEmpty else {
+            return nil
+        }
+        return components.joined(separator: "/")
+    }
+
+    private struct MissingFilesCheckContext {
+        let sessionKey: String
+        let publicKey: String
+        let cacheDir: URL
+        let hasCacheFiles: Bool
+        let builtinFolder: URL
+        let builtinBasePath: String
+        let hasBuiltinFiles: Bool
+        let builtinHashes: [String: BuiltinHashEntry]
+        let currentBundleRealRootPrefix: String?
+        #if CAPGO_UPDATER_ENCRYPTION
+        var cachedKey: RSAPublicKey?
+        #endif
+    }
+
+    private static func directoryHasEntries(_ url: URL) -> Bool {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: url.path) else {
             return false
         }
-        let fileNameWithoutPath = (fileName as NSString).lastPathComponent
-        let isBrotli = fileName.hasSuffix(".br")
-        let cacheBaseName = isBrotli ? String(fileNameWithoutPath.dropLast(3)) : fileNameWithoutPath
-        if Self.isSafeCacheHash(fileHash) {
-            let cacheFilePath = cacheFolder.appendingPathComponent("\(fileHash)_\(cacheBaseName)")
+        return !entries.isEmpty
+    }
+
+    private static func realDirectoryPrefix(_ url: URL?) -> String? {
+        guard let url, let resolved = Darwin.realpath(url.path, nil) else {
+            return nil
+        }
+        defer { free(resolved) }
+        let path = String(cString: resolved)
+        return path.hasSuffix("/") ? path : path + "/"
+    }
+
+    private final class MissingFilesBatchCursor {
+        private let lock = NSLock()
+        private var nextIndex = 0
+        private let count: Int
+        private let batchSize: Int
+
+        init(count: Int, batchSize: Int) {
+            self.count = count
+            self.batchSize = max(1, batchSize)
+        }
+
+        deinit {}
+
+        func claimBatch() -> Range<Int>? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard nextIndex < count else {
+                return nil
+            }
+            let start = nextIndex
+            let end = min(start + batchSize, count)
+            nextIndex = end
+            return start..<end
+        }
+    }
+
+    private func resolveManifestFileHash(entry: ManifestEntry, context: MissingFilesCheckContext) -> String? {
+        guard var fileHash = entry.file_hash, !fileHash.isEmpty else {
+            return nil
+        }
+        if !context.publicKey.isEmpty {
+            if !CryptoCipher.isValidSessionKey(context.sessionKey) {
+                return nil
+            }
+            do {
+                #if CAPGO_UPDATER_ENCRYPTION
+                fileHash = try CryptoCipher.decryptBundleChecksum(
+                    checksum: fileHash,
+                    publicKey: context.publicKey,
+                    cachedKey: context.cachedKey
+                ).plain
+                #else
+                fileHash = try CryptoCipher.decryptChecksum(checksum: fileHash, publicKey: context.publicKey)
+                #endif
+            } catch {
+                logger.error("Checksum decryption failed while checking missing manifest files")
+                logger.debug("File: \(entry.file_name ?? "unknown"), Error: \(error.localizedDescription)")
+                return nil
+            }
+        }
+        return fileHash
+    }
+
+    private func builtinFileMatches(
+        _ builtinFilePath: URL,
+        expectedHash: String,
+        context: MissingFilesCheckContext,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int
+    ) -> Bool {
+        let builtinPath = builtinFilePath.standardizedFileURL.path
+        if builtinPath.hasPrefix(context.builtinBasePath + "/") {
+            let relativePath = String(builtinPath.dropFirst(context.builtinBasePath.count + 1))
+            if let verdict = builtinTableVerdict(
+                relativePath: relativePath,
+                fileURL: builtinFilePath,
+                expectedHash: expectedHash,
+                hashes: context.builtinHashes
+            ) {
+                return verdict
+            }
+        }
+        return Self.verifyRegularFileChecksum(
+            file: builtinFilePath,
+            expectedHash: expectedHash,
+            buffer: buffer,
+            bufferSize: bufferSize
+        )
+    }
+
+    private func isManifestEntryAvailableLocally(
+        entry: ManifestEntry,
+        context: MissingFilesCheckContext,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int
+    ) -> Bool {
+        guard let fileName = entry.file_name,
+              let fileHash = resolveManifestFileHash(entry: entry, context: context) else {
+            return false
+        }
+
+        // The .br suffix describes transport; builtin and installed assets are uncompressed.
+        guard let normalizedRelative = Self.normalizedRelativeManifestPath(fileName) else {
+            return false
+        }
+        if context.hasCacheFiles && Self.isSafeCacheHash(fileHash) {
+            let fileNameWithoutPath = (fileName as NSString).lastPathComponent
+            let isBrotli = fileName.hasSuffix(".br")
+            let cacheBaseName = isBrotli ? String(fileNameWithoutPath.dropLast(3)) : fileNameWithoutPath
+            let cacheFilePath = context.cacheDir.appendingPathComponent("\(fileHash)_\(cacheBaseName)")
             // Cache files are named `{hash}_{filename}` and were checksum-verified
             // when written. Re-hashing every hit re-reads the whole bundle and
             // OOMs/janks low-RAM devices during getMissing / delta apply.
@@ -2974,22 +3220,36 @@ import UIKit
             }
 
             if isBrotli {
-                let legacyCacheFilePath = cacheFolder.appendingPathComponent("\(fileHash)_\(fileNameWithoutPath)")
+                let legacyCacheFilePath = context.cacheDir.appendingPathComponent("\(fileHash)_\(fileNameWithoutPath)")
                 if isReusableCacheFile(legacyCacheFilePath, expectedHash: fileHash) {
                     return true
                 }
             }
         }
 
-        if builtinFileMatches(builtinFilePath, expectedHash: fileHash) {
+        if context.hasBuiltinFiles,
+           let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: context.builtinFolder, fileName: fileName),
+           builtinFileMatches(
+            builtinFilePath,
+            expectedHash: fileHash,
+            context: context,
+            buffer: buffer,
+            bufferSize: bufferSize
+           ) {
             return true
         }
 
         // Same last local source as the download itself, so the reported size matches what is transferred.
-        guard let bundleFile = Self.resolveCurrentBundleFile(bundleRoot: currentBundle, fileName: fileName) else {
+        guard let realRootPrefix = context.currentBundleRealRootPrefix else {
             return false
         }
-        return verifyChecksum(file: bundleFile, expectedHash: fileHash)
+        return Self.verifyRegularFileChecksum(
+            path: realRootPrefix + normalizedRelative,
+            expectedHash: fileHash,
+            buffer: buffer,
+            bufferSize: bufferSize,
+            requiredRealRootPrefix: realRootPrefix
+        )
     }
 
     /// SHA-256 hash-named cache files were verified when written. Existence is
@@ -3018,11 +3278,77 @@ import UIKit
         }
     }
 
-    public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
+    private func makeMissingFilesCheckContext(sessionKey: String) -> MissingFilesCheckContext {
+        let builtinFolder = self.builtinFolderURL()
         let currentBundle = currentBundleRoot()
-        return manifest.filter { entry in
-            !isManifestEntryAvailableLocally(entry: entry, sessionKey: sessionKey, currentBundle: currentBundle)
+        let keyPem = self.publicKey
+        var context = MissingFilesCheckContext(
+            sessionKey: sessionKey,
+            publicKey: keyPem,
+            cacheDir: self.cacheFolder,
+            hasCacheFiles: Self.directoryHasEntries(self.cacheFolder),
+            builtinFolder: builtinFolder,
+            builtinBasePath: builtinFolder.standardizedFileURL.path,
+            hasBuiltinFiles: Self.directoryHasEntries(builtinFolder),
+            builtinHashes: self.builtinHashes(),
+            currentBundleRealRootPrefix: Self.realDirectoryPrefix(currentBundle)
+        )
+        #if CAPGO_UPDATER_ENCRYPTION
+        if !keyPem.isEmpty && CryptoCipher.isValidSessionKey(sessionKey) {
+            context.cachedKey = RSAPublicKey.load(rsaPublicKey: keyPem)
         }
+        #endif
+        return context
+    }
+
+    public func getMissingBundleFiles(manifest: [ManifestEntry], sessionKey: String) -> [ManifestEntry] {
+        let count = manifest.count
+        guard count > 0 else {
+            return []
+        }
+
+        let checkContext = makeMissingFilesCheckContext(sessionKey: sessionKey)
+        let available = UnsafeMutableBufferPointer<Bool>.allocate(capacity: count)
+        available.initialize(repeating: false)
+        defer { available.deallocate() }
+
+        let workerCount = count >= Self.missingFilesParallelThreshold ? Self.missingFilesWorkerCount() : 1
+        if workerCount <= 1 {
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.missingFilesHashBufferBytes, alignment: 64)
+            defer { buffer.deallocate() }
+            for idx in 0..<count {
+                available[idx] = isManifestEntryAvailableLocally(
+                    entry: manifest[idx],
+                    context: checkContext,
+                    buffer: buffer,
+                    bufferSize: Self.missingFilesHashBufferBytes
+                )
+            }
+        } else {
+            let batchSize = max(1, min(16, count / (workerCount * 4)))
+            let cursor = MissingFilesBatchCursor(count: count, batchSize: batchSize)
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.missingFilesHashBufferBytes, alignment: 64)
+                defer { buffer.deallocate() }
+                while let range = cursor.claimBatch() {
+                    for idx in range {
+                        available[idx] = isManifestEntryAvailableLocally(
+                            entry: manifest[idx],
+                            context: checkContext,
+                            buffer: buffer,
+                            bufferSize: Self.missingFilesHashBufferBytes
+                        )
+                    }
+                }
+            }
+        }
+
+        var missing: [ManifestEntry] = []
+        missing.reserveCapacity(count)
+        for idx in 0..<count where !available[idx] {
+            missing.append(manifest[idx])
+        }
+        return missing
     }
 
     public func missingBundleFilesResult(manifest: [ManifestEntry], sessionKey: String) -> [String: Any] {
