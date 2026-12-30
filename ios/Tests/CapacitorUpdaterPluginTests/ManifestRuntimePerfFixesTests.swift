@@ -118,6 +118,87 @@ final class ManifestRuntimePerfFixesTests: XCTestCase {
         XCTAssertEqual(updater.userAgent, "CapacitorUpdater/unknown (unknown) ios/unknown")
     }
 
+    func testCachedUserAgentInvalidatesBetweenComposedAndDecomposedUnicode() {
+        let updater = CapgoUpdater()
+        updater.pluginVersion = "8.1.0"
+        updater.versionOs = "18.1"
+
+        // Composed U+00E9 is ISO-8859-1 (kept); decomposed "e" + U+0301 strips U+0301 -> "e".
+        // Swift considers "\u{00E9}" == "e\u{0301}" true, so setters must always invalidate.
+        updater.appId = "caf\u{00E9}"
+        XCTAssertEqual(updater.userAgent, "CapacitorUpdater/8.1.0 (caf\u{00E9}) ios/18.1")
+
+        updater.appId = "cafe\u{0301}"
+        XCTAssertEqual(updater.userAgent, "CapacitorUpdater/8.1.0 (cafe) ios/18.1")
+
+        updater.appId = "caf\u{00E9}"
+        XCTAssertEqual(updater.userAgent, "CapacitorUpdater/8.1.0 (caf\u{00E9}) ios/18.1")
+    }
+
+    func testCachedUserAgentIsThreadSafeUnderConcurrentReadsAndWrites() {
+        let updater = CapgoUpdater()
+        updater.appId = "com.example.initial"
+        updater.pluginVersion = "8.0.0"
+        updater.versionOs = "18.0"
+
+        let iterations = 400
+        let queue = DispatchQueue(label: "com.capgo.ua.stress", attributes: .concurrent)
+        let group = DispatchGroup()
+
+        for workerIndex in 0..<4 {
+            group.enter()
+            queue.async {
+                for step in 0..<iterations {
+                    if workerIndex % 2 == 0 {
+                        updater.appId = "com.example.app.\(step % 5)"
+                        updater.pluginVersion = "8.\(step % 3).0"
+                        updater.versionOs = "18.\(step % 4)"
+                    } else {
+                        let header = updater.userAgent
+                        XCTAssertTrue(header.hasPrefix("CapacitorUpdater/"))
+                        XCTAssertTrue(header.contains("ios/18."))
+                    }
+                }
+                group.leave()
+            }
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
+        updater.appId = "com.example.final"
+        updater.pluginVersion = "8.9.0"
+        updater.versionOs = "18.5"
+        XCTAssertEqual(updater.userAgent, "CapacitorUpdater/8.9.0 (com.example.final) ios/18.5")
+    }
+
+    func testMakeJSONPostRequestUsesFreshUserAgentAfterWarmingUrlSession() throws {
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger.quietForTests())
+        updater.appId = "com.example.initial"
+        updater.pluginVersion = "8.1.0"
+        updater.versionOs = "18.1"
+
+        // Warm cached urlSession without hitting the network (httpsOnly rejects plain http immediately).
+        let blockedURL = try XCTUnwrap(URL(string: "http://example.invalid/warm"))
+        let expectation = expectation(description: "blocked warm request completes")
+        updater.startRawDataTask(URLRequest(url: blockedURL)) { _, _, _ in
+            expectation.fulfill()
+        }
+        wait(for: [expectation], timeout: 5)
+
+        let initialRequest = try updater.makeJSONPostRequest(urlString: "https://api.capgo.app/updates") { Data("{}".utf8) }.get()
+        XCTAssertEqual(
+            initialRequest.value(forHTTPHeaderField: "User-Agent"),
+            "CapacitorUpdater/8.1.0 (com.example.initial) ios/18.1"
+        )
+
+        updater.appId = "com.example.updated"
+        let updatedRequest = try updater.makeJSONPostRequest(urlString: "https://api.capgo.app/updates") { Data("{}".utf8) }.get()
+        XCTAssertEqual(
+            updatedRequest.value(forHTTPHeaderField: "User-Agent"),
+            "CapacitorUpdater/8.1.0 (com.example.updated) ios/18.1"
+        )
+    }
+
     func testLogChecksumInfoPreservesErrorAtInfoAndDebugMessagesAtDebug() {
         let infoLogger = Logger(withTag: "ChecksumInfoTest", options: Logger.Options(level: .info))
         var infoEntries: [(level: String, message: String)] = []

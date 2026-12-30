@@ -13,11 +13,25 @@ import UIKit
     private var logger: Logger!
 
     private let versionCode: String = Bundle.main.versionCode ?? ""
-    internal var versionOs: String = UIDevice.current.systemVersion {
-        didSet {
-            if oldValue != versionOs {
-                invalidateUserAgentCache()
-            }
+    private let userAgentLock = NSLock()
+    private var _versionOs: String = UIDevice.current.systemVersion
+    private var _pluginVersion: String = ""
+    private var _appId: String = ""
+    private var cachedUserAgent: String?
+    private var userAgentGeneration: UInt64 = 0
+
+    internal var versionOs: String {
+        get {
+            userAgentLock.lock()
+            defer { userAgentLock.unlock() }
+            return _versionOs
+        }
+        set {
+            userAgentLock.lock()
+            _versionOs = newValue
+            userAgentGeneration &+= 1
+            cachedUserAgent = nil
+            userAgentLock.unlock()
         }
     }
     private let libraryDir: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
@@ -70,11 +84,18 @@ import UIKit
     public let CAP_SERVER_PATH: String = "serverBasePath"
     public var versionBuild: String = ""
     public var customId: String = ""
-    public var pluginVersion: String = "" {
-        didSet {
-            if oldValue != pluginVersion {
-                invalidateUserAgentCache()
-            }
+    public var pluginVersion: String {
+        get {
+            userAgentLock.lock()
+            defer { userAgentLock.unlock() }
+            return _pluginVersion
+        }
+        set {
+            userAgentLock.lock()
+            _pluginVersion = newValue
+            userAgentGeneration &+= 1
+            cachedUserAgent = nil
+            userAgentLock.unlock()
         }
     }
     public var timeout: Double = 20
@@ -85,11 +106,18 @@ import UIKit
     public var beforeDownload: (() throws -> Void)?
     public var channelUrl: String = ""
     public var defaultChannel: String = ""
-    public var appId: String = "" {
-        didSet {
-            if oldValue != appId {
-                invalidateUserAgentCache()
-            }
+    public var appId: String {
+        get {
+            userAgentLock.lock()
+            defer { userAgentLock.unlock() }
+            return _appId
+        }
+        set {
+            userAgentLock.lock()
+            _appId = newValue
+            userAgentGeneration &+= 1
+            cachedUserAgent = nil
+            userAgentLock.unlock()
         }
     }
     public var deviceID = ""
@@ -203,17 +231,6 @@ import UIKit
         return "CapacitorUpdater/\(safePluginVersion) (\(safeAppId)) ios/\(safeVersionOs)"
     }
 
-    private let userAgentLock = NSLock()
-    private var cachedUserAgent: String?
-    private var userAgentGeneration: UInt64 = 0
-
-    private func invalidateUserAgentCache() {
-        userAgentLock.lock()
-        userAgentGeneration &+= 1
-        cachedUserAgent = nil
-        userAgentLock.unlock()
-    }
-
     internal var userAgent: String {
         userAgentLock.lock()
         if let cached = cachedUserAgent {
@@ -221,9 +238,9 @@ import UIKit
             return cached
         }
         let generation = userAgentGeneration
-        let currentAppId = appId
-        let currentPluginVersion = pluginVersion
-        let currentVersionOs = versionOs
+        let currentAppId = _appId
+        let currentPluginVersion = _pluginVersion
+        let currentVersionOs = _versionOs
         userAgentLock.unlock()
 
         let built = CapgoUpdater.buildUserAgent(
@@ -551,6 +568,7 @@ import UIKit
         } catch {
             return .failure(NetworkError.bodyEncodingFailed(error))
         }
+        request.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return .success(request)
     }

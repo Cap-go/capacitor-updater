@@ -66,14 +66,15 @@ public class ManifestRuntimePerfFixesTest {
             osMock
                 .when(() -> Os.link(anyString(), anyString()))
                 .thenAnswer((inv) -> {
-                    Files.createLink(Path.of(inv.getArgument(1)), Path.of(inv.getArgument(0)));
+                    Files.createLink(Path.of(inv.getArgument(1, String.class)), Path.of(inv.getArgument(0, String.class)));
                     return null;
                 });
 
-            // Existing valid entry: snapshot hit runs full validation and links/copies to destination.
+            // Existing valid entry: snapshot hit runs full validation and hard-links to destination.
             final File hitDest = new File(destDir, "app.js");
             assertTrue(snapshot.mayContain(existingValid));
             assertTrue(worker.tryCopyFromCache(existingValid, hitDest, SHA_A, () -> false, snapshot));
+            assertTrue(Files.isSameFile(existingValid.toPath(), hitDest.toPath()));
             assertEquals("console.log(1);", Files.readString(hitDest.toPath()));
 
             // Existing 0-byte non-empty-hash entry: snapshot hit still runs live validation and rejects.
@@ -93,6 +94,7 @@ public class ManifestRuntimePerfFixesTest {
             assertTrue(snapshot.mayContain(dupFile));
             final File dupDest = new File(destDir, "dup.js");
             assertTrue(worker.tryCopyFromCache(dupFile, dupDest, SHA_A, () -> false, snapshot));
+            assertTrue(Files.isSameFile(dupFile.toPath(), dupDest.toPath()));
             assertEquals("dup-content", Files.readString(dupDest.toPath()));
 
             // Null directory listing (missing dir / non-directory) falls back to live filesystem probes.
@@ -103,6 +105,7 @@ public class ManifestRuntimePerfFixesTest {
             assertTrue(fallback.mayContain(untrackedLate));
             final File fallbackDest = new File(destDir, "late-fallback.js");
             assertTrue(worker.tryCopyFromCache(untrackedLate, fallbackDest, SHA_B, () -> false, fallback));
+            assertTrue(Files.isSameFile(untrackedLate.toPath(), fallbackDest.toPath()));
             assertEquals("late", Files.readString(fallbackDest.toPath()));
         }
     }
