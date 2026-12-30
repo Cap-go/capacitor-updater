@@ -643,6 +643,41 @@ final class ZipResumeTests: XCTestCase {
         XCTAssertEqual(partials().count, 1)
     }
 
+    func testSecondBadResumeInOneAttemptDoesNotBlockTheVersion() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        let body = files.body
+        let half = body.count / 2
+        let tail = Data(repeating: 9, count: body.count - half)
+        let lock = NSLock()
+        var count = 0
+        server.respond { request in
+            lock.lock()
+            count += 1
+            let current = count
+            lock.unlock()
+            switch current {
+            case 1, 3:
+                let start = Int(request.headers["range"]?.dropFirst(6).dropLast() ?? "0") ?? 0
+                return .init(
+                    status: 206, body: current == 1 ? Data(body.dropFirst(start)) : Data(tail.suffix(body.count - start)),
+                    headers: ["Content-Range": "bytes \(start)-\(body.count - 1)/\(body.count)"]
+                )
+            case 2:
+                return .init(status: 200, body: body, truncateBodyAt: half, chunkSize: 64 * 1024, chunkDelay: 0.002)
+            default:
+                return .init(status: 200, body: body)
+            }
+        }
+        try plantPartial(Data(repeating: 1, count: half))
+        XCTAssertThrowsError(try download()) { XCTAssertFalse($0 is ObjectSavableError, "\($0)") }
+        XCTAssertEqual(server.requests.count, 3)
+        XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
+        XCTAssertEqual(updater.count("checksum_fail"), 0)
+        XCTAssertTrue(partials().isEmpty)
+        assertInstalled(try download())
+        XCTAssertNil(server.requests[3].headers["range"])
+    }
+
     deinit {
         // SwiftLint required_deinit; no owned resources to release.
     }

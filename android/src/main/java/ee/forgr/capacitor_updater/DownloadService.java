@@ -2596,7 +2596,7 @@ public class DownloadService extends Worker {
                                     retriedFromZeroAfter416 = false;
                                     continue;
                                 }
-                                throw new RuntimeException("HTTP error: 416");
+                                throw new DownloadRetryException("resumed_checksum_mismatch");
                             }
                             verifiedSha256 = fullSha256;
                         }
@@ -2778,7 +2778,7 @@ public class DownloadService extends Worker {
                                     retriedFromZeroAfter416 = false;
                                     continue;
                                 }
-                                streamedSha256 = fullSha256;
+                                throw new DownloadRetryException("resumed_checksum_mismatch");
                             } else {
                                 streamedSha256 = fullSha256;
                             }
@@ -2821,6 +2821,7 @@ public class DownloadService extends Worker {
                         }
                         if (
                             !"download_stopped".equals(e.getMessage()) &&
+                            !"resumed_checksum_mismatch".equals(e.getMessage()) &&
                             !isStopped() &&
                             canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)
                         ) {

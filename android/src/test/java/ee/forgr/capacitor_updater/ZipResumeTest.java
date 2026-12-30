@@ -933,6 +933,90 @@ public class ZipResumeTest {
     }
 
     @Test
+    public void secondBadResumeInOneAttemptDeletesPartialAndRetriesCleanly() throws Throwable {
+        byte[] payload = patternPayload(256 * 1024, 105L);
+        String checksum = sha256(payload);
+        int half = payload.length / 2;
+        byte[] badTail = new byte[payload.length - half];
+        Arrays.fill(badTail, (byte) 9);
+        File docs = temporary.newFolder("docs-second-bad-resume");
+        AtomicInteger reqCount = new AtomicInteger();
+
+        try (
+            LoopbackServer server = new LoopbackServer((reqLine, headers, out, socket) -> {
+                int current = reqCount.incrementAndGet();
+                String range = headers.get("range");
+                if (current == 1 || current == 3) {
+                    int start =
+                        range != null && range.startsWith("bytes=") && range.endsWith("-")
+                            ? Integer.parseInt(range.substring(6, range.length() - 1))
+                            : 0;
+                    int len = payload.length - start;
+                    String hdr =
+                        "HTTP/1.1 206 Partial Content\r\n" +
+                        "Content-Range: bytes " +
+                        start +
+                        "-" +
+                        (payload.length - 1) +
+                        "/" +
+                        payload.length +
+                        "\r\n" +
+                        "Content-Length: " +
+                        len +
+                        "\r\nConnection: close\r\n\r\n";
+                    out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                    if (current == 1) {
+                        out.write(payload, start, len);
+                    } else {
+                        out.write(badTail, badTail.length - len, len);
+                    }
+                    out.flush();
+                } else if (current == 2) {
+                    String hdr = "HTTP/1.1 200 OK\r\n" + "Content-Length: " + payload.length + "\r\nConnection: close\r\n\r\n";
+                    out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                    out.write(payload, 0, half);
+                    out.flush();
+                    socket.shutdownOutput();
+                } else {
+                    String hdr = "HTTP/1.1 200 OK\r\n" + "Content-Length: " + payload.length + "\r\nConnection: close\r\n\r\n";
+                    out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                    out.write(payload);
+                    out.flush();
+                }
+            })
+        ) {
+            HttpUrl url = HttpUrl.get(server.url("/second-bad.zip"));
+            File partial = new File(cacheDownloadsDir, DownloadService.zipPartialFileName(url, "12.0.0", checksum));
+            partial.getParentFile().mkdirs();
+            byte[] badPrefix = new byte[half];
+            Arrays.fill(badPrefix, (byte) 1);
+            Files.write(partial.toPath(), badPrefix);
+
+            DownloadService.DownloadRetryException ex = assertThrows(DownloadService.DownloadRetryException.class, () ->
+                invokeHandleSingleFileDownload(server.url("/second-bad.zip"), "sbr0000001", docs, "attempt1.zip", "12.0.0", checksum, null)
+            );
+            assertEquals("resumed_checksum_mismatch", ex.getMessage());
+            assertEquals(3, reqCount.get());
+            assertFalse("Second bad resume must not publish archive", new File(docs, "attempt1.zip").exists());
+            assertTrue("Second bad resume must leave no partial", listZipPartialTmpFiles(cacheDownloadsDir).isEmpty());
+
+            String streamed = invokeHandleSingleFileDownload(
+                server.url("/second-bad.zip"),
+                "sbr0000002",
+                docs,
+                "attempt2.zip",
+                "12.0.0",
+                checksum,
+                null
+            );
+            assertEquals(checksum, streamed);
+            assertEquals(4, reqCount.get());
+            assertNull("Next attempt after second bad resume must start cleanly from byte 0", server.headersLog.get(3).get("range"));
+            assertArrayEquals(payload, Files.readAllBytes(new File(docs, "attempt2.zip").toPath()));
+        }
+    }
+
+    @Test
     public void concurrentClaimReturnsNullWhilePartialIsActive() throws Exception {
         File dir = temporary.newFolder("partials-claim");
         HttpUrl url = HttpUrl.get("https://cdn.example.com/app.zip");

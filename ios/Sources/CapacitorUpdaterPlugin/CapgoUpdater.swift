@@ -6330,6 +6330,18 @@ import UIKit
             }
             break
         }
+        if transfer.resumeRejected {
+            // Still a file of several responses or an unusable continuation: not evidence against the version.
+            // Discard the partial so the next attempt starts clean.
+            transfer.keepsPartial = false
+            if transfer.error == nil {
+                transfer.error = NSError(
+                    domain: "DownloadError",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Resumed bundle download does not match its checksum"]
+                )
+            }
+        }
 
         if transfer.error == nil {
             // From here the file is decrypted in place: it must no longer look like a resumable download.
