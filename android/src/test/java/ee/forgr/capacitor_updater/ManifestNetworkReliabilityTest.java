@@ -96,38 +96,6 @@ public class ManifestNetworkReliabilityTest {
     }
 
     @Test
-    public void directLinkValidatesTheNewNameAndFailsClosedIfItDisappears() throws Exception {
-        File root = Files.createTempDirectory("capgo-direct-link").toFile().getCanonicalFile();
-        File source = new File(root, "source");
-        File dest = new File(root, "dest");
-        try (var os = mockStatic(android.system.Os.class); var constants = mockStatic(android.system.OsConstants.class)) {
-            byte[] original = "verified".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            Files.write(source.toPath(), original);
-            var stat = mock(android.system.StructStat.class);
-            constants.when(() -> android.system.OsConstants.S_ISREG(stat.st_mode)).thenReturn(true);
-            os.when(() -> android.system.Os.lstat(source.getPath())).thenReturn(stat);
-            os.when(() -> android.system.Os.link(source.getPath(), dest.getPath())).thenAnswer((call) ->
-                Files.createLink(dest.toPath(), source.toPath())
-            );
-            var missing = mock(android.system.ErrnoException.class);
-            os.when(() -> android.system.Os.lstat(dest.getPath()))
-                .thenReturn(stat)
-                .thenThrow(missing);
-
-            DownloadService.linkOrCopyImmutableFile(source, dest);
-            assertTrue(Files.isSameFile(source.toPath(), dest.toPath()));
-            Files.delete(dest.toPath());
-            assertThrows(IOException.class, () -> DownloadService.linkOrCopyImmutableFile(source, dest));
-            assertFalse(dest.exists());
-            assertArrayEquals(original, Files.readAllBytes(source.toPath()));
-        } finally {
-            Files.deleteIfExists(dest.toPath());
-            Files.deleteIfExists(source.toPath());
-            Files.deleteIfExists(root.toPath());
-        }
-    }
-
-    @Test
     public void immutableCacheSurvivesBundleDeletionAndReplacement() throws Exception {
         File root = Files.createTempDirectory("capgo-cache-link").toFile();
         try {

@@ -2681,12 +2681,6 @@ import UIKit
         var before = stat()
         if lstat(resolved.path, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
            Darwin.link(resolved.path, destination.path) == 0 {
-            var after = stat()
-            guard lstat(destination.path, &after) == 0, before.st_dev == after.st_dev,
-                  before.st_ino == after.st_ino, before.st_size == after.st_size else {
-                Darwin.unlink(destination.path)
-                throw POSIXError(.ESTALE)
-            }
             return
         }
         let manager = FileManager.default

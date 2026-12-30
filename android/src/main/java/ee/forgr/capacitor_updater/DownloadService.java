@@ -1489,24 +1489,6 @@ public class DownloadService extends Worker {
     static void linkOrCopyImmutableFile(File source, File dest) throws IOException {
         File parent = dest.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create cache directory");
-        // link creates a new name atomically and never overwrites an existing destination.
-        String resolved = source.getCanonicalPath();
-        try {
-            android.system.StructStat before = android.system.Os.lstat(resolved);
-            if (android.system.OsConstants.S_ISREG(before.st_mode)) {
-                android.system.Os.link(resolved, dest.getAbsolutePath());
-                try {
-                    android.system.StructStat after = android.system.Os.lstat(dest.getAbsolutePath());
-                    if (before.st_dev == after.st_dev && before.st_ino == after.st_ino && before.st_size == after.st_size) return;
-                } catch (android.system.ErrnoException changed) {
-                    // The linked file disappeared before validation.
-                }
-                dest.delete();
-                throw new IOException("Immutable source changed during link");
-            }
-        } catch (android.system.ErrnoException | RuntimeException unavailable) {
-            // Existing destinations and unsupported filesystems use the atomic replacement below.
-        }
         File temp = File.createTempFile("capgo-link-", ".tmp", parent);
         try {
             if (!temp.delete()) throw new IOException("Cannot prepare cache link");
