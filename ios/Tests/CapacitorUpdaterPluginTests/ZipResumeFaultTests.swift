@@ -446,12 +446,38 @@ final class ZipResumeFaultTests: XCTestCase {
         XCTAssertEqual(kept, Data(archive.prefix(kept.count)), "only clean bytes are left for the next attempt")
     }
 
-    func testStreamingDeadlineDoesNotCountOldBytesAsNewActivity() throws {
+    func testStreamingWaitUsesTransportTimestampAndDoesNotPoll() {
+        var activity = CapgoUpdater.DownloadActivity(lastActivityUptime: 0)
+        func wait(at now: TimeInterval, cap: TimeInterval = 600, polling: Bool = false) -> TimeInterval {
+            activity.nextWait(now: now, inactivityTimeout: 25, remainingOverall: cap, polling: polling)
+        }
+        XCTAssertEqual(wait(at: 0), 25)
+        XCTAssertEqual(wait(at: 0, polling: true), 0.5)
+        activity.recordBytes(1024, at: 1)
+        activity.recordBytes(1024, at: 26)
+        XCTAssertEqual(wait(at: 26), 0, "bytes already delivered must not buy another interval")
+
+        activity.recordBytes(2048, at: 27)
+        activity.recordBytes(3072, at: 50)
+        XCTAssertEqual(wait(at: 52), 23, "queued bytes extend the deadline from transport receipt")
+        XCTAssertEqual(wait(at: 52, cap: 3), 3)
+    }
+
+    func testStreamingBytesKeepTransferAliveWhileAnotherTaskBlocksDelegateQueue() throws {
         let chunk = 32_768
-        server.respond { _ in
-            .init(
-                status: 200, body: Data(repeating: 1, count: chunk * 2), chunkSize: chunk,
-                waitBeforeContinuingBody: { false }, waitBeforeContinuingBodyTimeout: 6
+        let payload = Data(repeating: 1, count: chunk * 2)
+        let lock = NSLock()
+        var blockedAt: TimeInterval?
+        server.respond { request in
+            if request.path == "/block" { return .init(status: 200, body: Data()) }
+            return .init(
+                status: 200, body: payload, chunkSize: chunk,
+                waitBeforeContinuingBody: {
+                    lock.withLock {
+                        guard let blockedAt else { return false }
+                        return ProcessInfo.processInfo.systemUptime - blockedAt >= 1.2
+                    }
+                }, waitBeforeContinuingBodyTimeout: 5
             )
         }
         let updater = makeUpdater()
@@ -463,18 +489,18 @@ final class ZipResumeFaultTests: XCTestCase {
         Thread.current.threadDictionary[key] = plan
         defer { Thread.current.threadDictionary.removeObject(forKey: key) }
 
-        let lock = NSLock()
-        var lastChunk: TimeInterval?
-        let result = updater.performDownloadRequest(URLRequest(url: url), label: "idle") { received, _ in
-            if received == Int64(chunk) {
-                lock.withLock { lastChunk = ProcessInfo.processInfo.systemUptime }
+        let blocker = URLRequest(url: server.baseURL.appendingPathComponent("block"))
+        let result = updater.performDownloadRequest(URLRequest(url: url), label: "queued") { received, _ in
+            guard received == Int64(chunk) else { return }
+            updater.startRawDataTask(blocker) { _, _, _ in
+                lock.withLock { blockedAt = ProcessInfo.processInfo.systemUptime }
+                Thread.sleep(forTimeInterval: 2.5)
             }
         }
-        XCTAssertTrue(result.timedOut)
-        let lastProgress = try XCTUnwrap(lock.withLock { lastChunk })
-        let idle = ProcessInfo.processInfo.systemUptime - lastProgress
-        XCTAssertGreaterThan(idle, 1.8)
-        XCTAssertLessThan(idle, 3.5, "reading the byte counter at the deadline would grant another two seconds")
+        XCTAssertNotNil(lock.withLock { blockedAt })
+        XCTAssertFalse(result.timedOut)
+        XCTAssertNil(result.error)
+        XCTAssertEqual(try Data(contentsOf: file), payload)
     }
 
     /// Manifest transfers share the streaming code but still drop the unwritten block when a timeout cuts them off.

@@ -1124,24 +1124,52 @@ import UIKit
         return Int64(start) ?? 0
     }
 
+    struct DownloadActivity {
+        var lastActivityUptime: TimeInterval
+        private(set) var lastObservedBytes: Int64 = 0
+
+        mutating func recordBytes(_ bytes: Int64, at uptime: TimeInterval) {
+            guard bytes > lastObservedBytes else { return }
+            lastObservedBytes = bytes
+            lastActivityUptime = max(lastActivityUptime, uptime)
+        }
+
+        func nextWait(now: TimeInterval, inactivityTimeout: TimeInterval, remainingOverall: TimeInterval, polling: Bool) -> TimeInterval {
+            let remainingIdle = inactivityTimeout - max(0, now - lastActivityUptime)
+            let remaining = min(remainingIdle, remainingOverall)
+            return polling ? min(0.5, remaining) : remaining
+        }
+    }
+
     private final class DownloadActivityMonitor {
         private let lock = NSLock()
         let startUptime: TimeInterval
         private let activityClock: (() -> TimeInterval)?
-        private var lastActivityUptime: TimeInterval
-        private var lastObservedBytes: Int64 = 0
+        private var activity: DownloadActivity
 
         init(activityClock: (() -> TimeInterval)?) {
             let now = ProcessInfo.processInfo.systemUptime
             self.startUptime = now
             self.activityClock = activityClock
-            self.lastActivityUptime = activityClock?() ?? now
+            self.activity = DownloadActivity(lastActivityUptime: activityClock?() ?? now)
         }
 
         func recordActivity() {
             lock.lock()
-            lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
+            activity.lastActivityUptime = activityClock?() ?? ProcessInfo.processInfo.systemUptime
             lock.unlock()
+        }
+
+        func observeStreamingBytes(_ task: URLSessionDataTask) -> NSKeyValueObservation? {
+            guard activityClock == nil else { return nil }
+            // The transport can advance while another task blocks the serial delegate queue.
+            // Timestamp increases when they occur, never when the idle deadline expires.
+            return task.observe(\.countOfBytesReceived, options: [.new]) { _, change in
+                guard let bytes = change.newValue else { return }
+                self.lock.withLock {
+                    self.activity.recordBytes(bytes, at: ProcessInfo.processInfo.systemUptime)
+                }
+            }
         }
 
         func wait(
@@ -1156,20 +1184,17 @@ import UIKit
                 let currentBytes = pollingTask?.countOfBytesReceived
                 let now = ProcessInfo.processInfo.systemUptime
                 let activityNow = activityClock?() ?? now
-                if let currentBytes, currentBytes > lastObservedBytes {
-                    lastObservedBytes = currentBytes
-                    lastActivityUptime = max(lastActivityUptime, activityNow)
+                if let currentBytes {
+                    activity.recordBytes(currentBytes, at: activityNow)
                 }
-                let inactivityElapsed = max(0, activityNow - lastActivityUptime)
+                let waitSlice = activity.nextWait(
+                    now: activityNow,
+                    inactivityTimeout: inactivityTimeout,
+                    remainingOverall: overallTimeout - (now - startUptime),
+                    polling: pollingTask != nil
+                )
                 lock.unlock()
-                let overallElapsed = now - startUptime
-                let remainingInactivity = inactivityTimeout - inactivityElapsed
-                let remainingOverall = overallTimeout - overallElapsed
-                if remainingInactivity <= 0 || remainingOverall <= 0 {
-                    break
-                }
-                let remaining = min(remainingInactivity, remainingOverall)
-                let waitSlice = pollingTask == nil ? remaining : min(0.5, remaining)
+                if waitSlice <= 0 { break }
                 if let value = outcome.wait(timeout: waitSlice) {
                     completedResult = value
                 }
@@ -2250,6 +2275,8 @@ import UIKit
             onMetrics: metricsHandler
         )
         dataTask.delegate = delegate
+        let observation = monitor.observeStreamingBytes(dataTask)
+        defer { observation?.invalidate() }
         let taskTracker = Thread.current.threadDictionary[Self.manifestTaskTrackerKey] as? ActiveDownloadTaskTracker
         taskTracker?.register(dataTask)
         defer {
@@ -2258,9 +2285,7 @@ import UIKit
         dataTask.resume()
 
         let completedResult = monitor.wait(
-            // Response and data callbacks timestamp activity. Sampling bytes at the deadline
-            // would count old data as fresh. Keep polling for the injected test clock.
-            pollingTask: downloadActivityClockOverride == nil ? nil : dataTask,
+            pollingTask: observation == nil ? dataTask : nil,
             outcome: outcome,
             inactivityTimeout: inactivityTimeout,
             overallTimeout: overallTimeout
