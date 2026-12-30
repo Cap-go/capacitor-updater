@@ -382,6 +382,21 @@ public class CapgoUpdater {
         return executor;
     }
 
+    void executeIo(final Runnable task) {
+        if (task == null) {
+            return;
+        }
+        final ExecutorService executor = this.io;
+        if (executor == null) {
+            return;
+        }
+        try {
+            executor.execute(task);
+        } catch (final RejectedExecutionException ignored) {
+            // Best-effort background task skipped if executor is shut down.
+        }
+    }
+
     private volatile Handler mainHandler;
 
     public CapgoUpdater(Logger logger) {
@@ -1817,9 +1832,125 @@ public class CapgoUpdater {
         return 0;
     }
 
+    private static final int FAST_CORE_COMPARE_FALLBACK = 2;
+
     /** Returns whether {@code c} is an ASCII decimal digit ({@code 0} through {@code 9}). */
     private static boolean isAsciiDigit(final char c) {
         return c >= '0' && c <= '9';
+    }
+
+    /** Returns whether {@code c} is ASCII whitespace matching {@link Version#isUnicodeWhitespace(int)}. */
+    private static boolean isAsciiWhitespace(final char c) {
+        return c == ' ' || (c >= '\t' && c <= '\r');
+    }
+
+    /**
+     * Compares two non-negative ASCII decimal digit slices without allocating. Leading zeros are ignored,
+     * so arbitrary-length (>64-bit) components compare identically to {@link BigInteger#compareTo(BigInteger)}.
+     */
+    private static int compareAsciiDigitSpans(
+        final String left,
+        int leftStart,
+        final int leftEnd,
+        final String right,
+        int rightStart,
+        final int rightEnd
+    ) {
+        while (leftStart < leftEnd && left.charAt(leftStart) == '0') {
+            leftStart++;
+        }
+        while (rightStart < rightEnd && right.charAt(rightStart) == '0') {
+            rightStart++;
+        }
+        final int leftDigits = leftEnd - leftStart;
+        final int rightDigits = rightEnd - rightStart;
+        if (leftDigits != rightDigits) {
+            return leftDigits < rightDigits ? -1 : 1;
+        }
+        for (int i = 0; i < leftDigits; i++) {
+            final char lc = left.charAt(leftStart + i);
+            final char rc = right.charAt(rightStart + i);
+            if (lc != rc) {
+                return lc < rc ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Advances past any remaining ASCII non-delimiter characters in a version component.
+     * Returns the next scan index (or {@code len} when {@code '-'} / {@code '+'} ends the core),
+     * or {@code -1} if whitespace or non-ASCII requires falling back to {@link #parseCoreVersionComponents}.
+     */
+    private static int scanAsciiComponentEnd(final String version, int index, final int len) {
+        while (index < len) {
+            final char c = version.charAt(index);
+            if (c == '.') {
+                return index + 1;
+            }
+            if (c == '-' || c == '+') {
+                return len;
+            }
+            if (c >= 128 || isAsciiWhitespace(c)) {
+                return -1;
+            }
+            index++;
+        }
+        return len;
+    }
+
+    /**
+     * Zero-allocation single-pass ASCII fast path for {@link #compareCoreVersionStrings(String, String)}.
+     * Returns {@code -1}, {@code 0}, {@code 1}, {@link Integer#MIN_VALUE} (unparseable), or
+     * {@link #FAST_CORE_COMPARE_FALLBACK} when whitespace or non-ASCII requires the full parser.
+     */
+    private static int compareCoreVersionStringsAsciiFast(final String left, final String right) {
+        if (left == null || right == null) {
+            return Integer.MIN_VALUE;
+        }
+        final int leftLen = left.length();
+        final int rightLen = right.length();
+        if (leftLen == 0 || rightLen == 0) {
+            return Integer.MIN_VALUE;
+        }
+        final char leftFirst = left.charAt(0);
+        final char rightFirst = right.charAt(0);
+        if (leftFirst >= 128 || rightFirst >= 128 || isAsciiWhitespace(leftFirst) || isAsciiWhitespace(rightFirst)) {
+            return FAST_CORE_COMPARE_FALLBACK;
+        }
+        if (!isAsciiDigit(leftFirst) || !isAsciiDigit(rightFirst)) {
+            return Integer.MIN_VALUE;
+        }
+
+        int li = 0;
+        int ri = 0;
+        for (int component = 0; component < 3; component++) {
+            final int lStart = li;
+            while (li < leftLen && isAsciiDigit(left.charAt(li))) {
+                li++;
+            }
+            final int lEnd = li;
+            li = scanAsciiComponentEnd(left, li, leftLen);
+            if (li < 0) {
+                return FAST_CORE_COMPARE_FALLBACK;
+            }
+
+            final int rStart = ri;
+            while (ri < rightLen && isAsciiDigit(right.charAt(ri))) {
+                ri++;
+            }
+            final int rEnd = ri;
+            ri = scanAsciiComponentEnd(right, ri, rightLen);
+            if (ri < 0) {
+                return FAST_CORE_COMPARE_FALLBACK;
+            }
+
+            final int cmp = compareAsciiDigitSpans(left, lStart, lEnd, right, rStart, rEnd);
+            if (cmp != 0) {
+                return cmp;
+            }
+        }
+        return 0;
     }
 
     /**
@@ -1869,6 +2000,10 @@ public class CapgoUpdater {
      * version core is not parseable.
      */
     static int compareCoreVersionStrings(final String left, final String right) {
+        final int fast = compareCoreVersionStringsAsciiFast(left, right);
+        if (fast != FAST_CORE_COMPARE_FALLBACK) {
+            return fast;
+        }
         final BigInteger[] a = parseCoreVersionComponents(left);
         final BigInteger[] b = parseCoreVersionComponents(right);
         if (a == null || b == null) {

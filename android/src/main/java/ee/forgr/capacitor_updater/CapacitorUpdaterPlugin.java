@@ -2858,17 +2858,38 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     private void reportPreviousAppExitReasons() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || this.implementation == null || this.implementation.statsUrl.isEmpty()) {
+        final CapgoUpdater updater = this.implementation;
+        if (
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+            this.destroyed ||
+            updater == null ||
+            updater.statsUrl == null ||
+            updater.statsUrl.isEmpty()
+        ) {
             return;
         }
 
-        AndroidAppExitReporter.reportPreviousAppExitReasons(
-            this.getContext(),
-            this.prefs,
-            this.implementation,
-            this.logger,
-            LAST_REPORTED_APP_EXIT_TIMESTAMP_PREF_KEY
-        );
+        final Context rawContext = this.getContext();
+        final SharedPreferences localPrefs = this.prefs;
+        if (rawContext == null || localPrefs == null) {
+            return;
+        }
+        final Context appContext = rawContext.getApplicationContext();
+        final Context reportContext = appContext != null ? appContext : rawContext;
+        final Logger localLogger = this.logger;
+
+        updater.executeIo(() -> {
+            if (this.destroyed) {
+                return;
+            }
+            AndroidAppExitReporter.reportPreviousAppExitReasons(
+                reportContext,
+                localPrefs,
+                updater,
+                localLogger,
+                LAST_REPORTED_APP_EXIT_TIMESTAMP_PREF_KEY
+            );
+        });
     }
 
     static String statsActionForApplicationExitReason(final int reason) {

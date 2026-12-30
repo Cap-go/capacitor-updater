@@ -28,6 +28,9 @@ final class AndroidAppExitReporter {
         final Logger logger,
         final String lastReportedAppExitTimestampPrefKey
     ) {
+        if (context == null || prefs == null || implementation == null) {
+            return;
+        }
         try {
             final ActivityManager activityManager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
             if (activityManager == null) {
@@ -59,10 +62,15 @@ final class AndroidAppExitReporter {
             }
 
             if (newestReportedTimestamp > lastReportedTimestamp) {
-                prefs.edit().putLong(lastReportedAppExitTimestampPrefKey, newestReportedTimestamp).apply();
+                final SharedPreferences.Editor editor = prefs.edit();
+                if (editor != null) {
+                    editor.putLong(lastReportedAppExitTimestampPrefKey, newestReportedTimestamp).apply();
+                }
             }
         } catch (final Exception e) {
-            logger.warn("Unable to report previous app exit reason: " + e.getMessage());
+            if (logger != null) {
+                logger.warn("Unable to report previous app exit reason: " + e.getMessage());
+            }
         }
     }
 
