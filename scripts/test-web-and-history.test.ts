@@ -2619,6 +2619,61 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
     expect(boundedNestedResult).toHaveLength(MAX_FIELD_CHARS + 3);
     expect(boundedNestedResult.endsWith('...')).toBe(true);
     expect(nestedTailReads).toBe(0);
+
+    // One-element root with a getter returning a 100k-slot array must remain bounded and invoke root getter once.
+    let getterRootReads = 0;
+    let getterHugeTailReads = 0;
+    const getterHuge: unknown[] = new Array(100_000);
+    Object.defineProperty(getterHuge, 99_999, {
+      get() {
+        getterHugeTailReads += 1;
+        return 'tail';
+      },
+    });
+    const getterRoot: unknown[] = [];
+    Object.defineProperty(getterRoot, 0, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        getterRootReads += 1;
+        return getterHuge;
+      },
+    });
+    const boundedGetterRoot = asString(getterRoot);
+    expect(boundedGetterRoot).toHaveLength(MAX_FIELD_CHARS + 3);
+    expect(boundedGetterRoot.endsWith('...')).toBe(true);
+    expect(getterRootReads).toBe(1);
+    expect(getterHugeTailReads).toBe(0);
+
+    // Oversized element followed by a throwing getter must stop at MAX_FIELD_CHARS without invoking the getter.
+    const oversizedThenThrow: unknown[] = ['x'.repeat(MAX_FIELD_CHARS + 1)];
+    Object.defineProperty(oversizedThenThrow, 1, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        throw new Error('should not read getter past MAX_FIELD_CHARS');
+      },
+    });
+    expect(asString(oversizedThenThrow)).toBe(`${'x'.repeat(MAX_FIELD_CHARS)}...`);
+
+    // Large-array reentrant cycle beyond MAX_FIELD_CHARS + 1 must still match native join prefix ('a,,...').
+    const origArrayJoin = Array.prototype.join;
+    const largeCycle: unknown[] = ['a'];
+    largeCycle.push({ toString: () => largeCycle.join(',') });
+    largeCycle.length = MAX_FIELD_CHARS + 2;
+    expect(asString(largeCycle)).toBe(truncateText(largeCycle.join(','), MAX_FIELD_CHARS));
+    expect(Array.prototype.join).toBe(origArrayJoin);
+
+    // Throwing custom coercion must still restore Array.prototype.join cleanly.
+    const throwingElem: unknown[] = [
+      {
+        toString() {
+          throw new Error('custom coercion boom');
+        },
+      },
+    ];
+    expect(asString(throwingElem)).toBe('');
+    expect(Array.prototype.join).toBe(origArrayJoin);
   });
 
   it('stops iterating large arrays once MAX_FIELD_CHARS is exceeded', () => {
