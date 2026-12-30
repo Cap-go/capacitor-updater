@@ -2375,6 +2375,10 @@ public class DownloadService extends Worker {
 
         // Check available disk space before starting
         long availableSpace = target.getParentFile().getUsableSpace();
+        if (availableSpace < MIN_ZIP_FREE_BYTES && CapgoUpdater.hasPendingBundleDeletions()) {
+            CapgoUpdater.drainPendingBundleDeletions();
+            availableSpace = target.getParentFile().getUsableSpace();
+        }
         if (availableSpace < MIN_ZIP_FREE_BYTES) {
             deleteZipTempFiles(tempFile, infoFile);
             throw new PreRequestRefusalException("insufficient_disk_space");
@@ -2473,6 +2477,10 @@ public class DownloadService extends Worker {
 
                     // Recheck usable space now so space reclaimed by deleting a stale 416 partial is reflected.
                     availableSpace = new File(documentsDir).getUsableSpace();
+                    if (contentLength > 0 && availableSpace < contentLength * 2 && CapgoUpdater.hasPendingBundleDeletions()) {
+                        CapgoUpdater.drainPendingBundleDeletions();
+                        availableSpace = new File(documentsDir).getUsableSpace();
+                    }
                     // Check if we have enough space for the actual file
                     if (contentLength > 0 && availableSpace < contentLength * 2) {
                         throw new RuntimeException("insufficient_disk_space");

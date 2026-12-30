@@ -129,6 +129,15 @@ public class CapgoUpdater {
     private static final Object pendingDeleteLock = new Object();
     private static final String bundleDirectory = "versions";
     private static final String TEMP_UNZIP_PREFIX = "capgo_unzip_";
+    static final String TRASH_PREFIX = "capgo_trash_";
+    private static final long DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS = 30_000L;
+    private static final Set<String> inFlightTrashPaths = ConcurrentHashMap.newKeySet();
+    private static final Object asyncDeleteWaitLock = new Object();
+    private static int pendingAsyncDeleteCount = 0;
+    private static final ThreadLocal<Boolean> ON_ASYNC_DELETE_THREAD = new ThreadLocal<>();
+    private static final ExecutorService asyncDeleteExecutor = createAsyncDeleteExecutor();
+    static volatile java.util.function.BiPredicate<File, File> asyncDeleteRenameOverrideForTesting = null;
+    static volatile java.util.function.Consumer<File> asyncDeleteBeforeUnlinkHookForTesting = null;
     static final long MAX_UNZIP_BYTES = 1024L * 1024L * 1024L;
     static final int MAX_UNZIP_ENTRIES = 50_000;
     static final long DOWNLOAD_FUTURE_TIMEOUT_MINUTES = 10;
@@ -390,6 +399,81 @@ public class CapgoUpdater {
     private final Map<String, BackgroundDownloadContext> backgroundDownloadContexts = new ConcurrentHashMap<>();
     private final Object backgroundDownloadRegistrationLock = new Object();
     private final ExecutorService io = createIoExecutor();
+
+    private static ExecutorService createAsyncDeleteExecutor() {
+        final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), (runnable) -> {
+            final Thread thread = new Thread(runnable, "capgo-async-delete");
+            thread.setDaemon(true);
+            thread.setPriority(Thread.MIN_PRIORITY);
+            return thread;
+        });
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    static String canonicalTrashKey(final File parent, final String name) {
+        if (parent != null) {
+            try {
+                return new File(parent.getCanonicalFile(), name).getPath();
+            } catch (IOException ignored) {
+                return new File(parent.getAbsoluteFile(), name).getPath();
+            }
+        }
+        return name;
+    }
+
+    static String canonicalTrashKey(final File file) {
+        if (file == null) {
+            return "";
+        }
+        final File parent = file.getParentFile();
+        if (parent != null) {
+            return canonicalTrashKey(parent, file.getName());
+        }
+        try {
+            return file.getCanonicalPath();
+        } catch (IOException ignored) {
+            return file.getAbsolutePath();
+        }
+    }
+
+    static boolean isTrashPathInFlight(final File file) {
+        return file != null && inFlightTrashPaths.contains(canonicalTrashKey(file));
+    }
+
+    static boolean hasPendingBundleDeletions() {
+        synchronized (asyncDeleteWaitLock) {
+            return pendingAsyncDeleteCount > 0;
+        }
+    }
+
+    static boolean drainPendingBundleDeletions() {
+        return drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS);
+    }
+
+    static boolean drainPendingBundleDeletions(final long timeoutMs) {
+        if (Boolean.TRUE.equals(ON_ASYNC_DELETE_THREAD.get())) {
+            return true;
+        }
+        final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+        synchronized (asyncDeleteWaitLock) {
+            while (pendingAsyncDeleteCount > 0) {
+                final long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    return false;
+                }
+                final long waitMs = remainingNanos / 1_000_000L;
+                final int waitNanos = (int) (remainingNanos % 1_000_000L);
+                try {
+                    asyncDeleteWaitLock.wait(waitMs, waitNanos);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
 
     private static ExecutorService createIoExecutor() {
         final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
@@ -824,7 +908,14 @@ public class CapgoUpdater {
         if (this.documentsDir == null || !this.documentsDir.exists()) {
             return true;
         }
-        return this.documentsDir.getUsableSpace() >= DownloadService.MIN_ZIP_FREE_BYTES;
+        if (this.documentsDir.getUsableSpace() >= DownloadService.MIN_ZIP_FREE_BYTES) {
+            return true;
+        }
+        if (hasPendingBundleDeletions()) {
+            drainPendingBundleDeletions();
+            return this.documentsDir.getUsableSpace() >= DownloadService.MIN_ZIP_FREE_BYTES;
+        }
+        return false;
     }
 
     int chargeIncompleteDownloadRetry(final String version, final boolean admittedRetry) {
@@ -2255,7 +2346,13 @@ public class CapgoUpdater {
     File unzip(String id, File zipFile, String dest, int bufferSize, java.util.function.BooleanSupplier stopped) throws IOException {
         long maxBytes = MAX_UNZIP_BYTES;
         if (this.documentsDir != null && this.documentsDir.exists()) {
-            final long usableSpace = this.documentsDir.getUsableSpace();
+            long usableSpace = this.documentsDir.getUsableSpace();
+            final long zipLength = zipFile != null && zipFile.exists() ? zipFile.length() : 0L;
+            final long lowSpaceThreshold = Math.max(DownloadService.MIN_ZIP_FREE_BYTES, zipLength > 0L ? zipLength * 4L : 0L);
+            if (usableSpace > 0 && usableSpace < lowSpaceThreshold && hasPendingBundleDeletions()) {
+                drainPendingBundleDeletions();
+                usableSpace = this.documentsDir.getUsableSpace();
+            }
             if (usableSpace > 0) {
                 maxBytes = Math.min(MAX_UNZIP_BYTES, usableSpace);
             }
@@ -4702,10 +4799,156 @@ public class CapgoUpdater {
     }
 
     void deleteDirectory(final File file) throws IOException {
-        deleteDirectory(file, null);
+        renameAsideAndDeleteAsync(file, null);
     }
 
-    private void deleteDirectory(final File file, final Thread threadToCheck) throws IOException {
+    private File resolveTrashParent(final File target) {
+        if (target == null) {
+            return null;
+        }
+        final File parent = target.getParentFile();
+        if (parent == null) {
+            return null;
+        }
+        if (this.documentsDir != null) {
+            final File bundleRoot = new File(this.documentsDir, bundleDirectory);
+            if (sameDirectoryPath(parent, bundleRoot)) {
+                return this.documentsDir;
+            }
+        }
+        return parent;
+    }
+
+    private static boolean sameDirectoryPath(final File first, final File second) {
+        try {
+            return first.getCanonicalFile().equals(second.getCanonicalFile());
+        } catch (IOException ignored) {
+            return first.getAbsoluteFile().equals(second.getAbsoluteFile());
+        }
+    }
+
+    private boolean renameForAsyncDelete(final File source, final File destination) {
+        final java.util.function.BiPredicate<File, File> override = asyncDeleteRenameOverrideForTesting;
+        if (override != null) {
+            return override.test(source, destination);
+        }
+        return source.renameTo(destination);
+    }
+
+    /**
+     * Atomically renames a directory aside to a sibling/same-volume {@code capgo_trash_<uuid>} folder
+     * and unlinks it on a dedicated low-priority background daemon thread. Falls back to synchronous
+     * recursive deletion if rename fails or if {@code file} is not a real directory.
+     */
+    private void renameAsideAndDeleteAsync(final File file, final Thread threadToCheck) throws IOException {
+        if (threadToCheck != null && threadToCheck.isInterrupted()) {
+            throw new IOException("Operation cancelled");
+        }
+        if (isSymbolicLinkEntry(file)) {
+            if (!file.delete()) {
+                throw new IOException("Failed to delete symlink: " + file);
+            }
+            return;
+        }
+        if (!file.isDirectory()) {
+            if (!file.delete()) {
+                throw new IOException("Failed to delete: " + file);
+            }
+            return;
+        }
+
+        final File trashParent = resolveTrashParent(file);
+        if (trashParent == null || !trashParent.isDirectory()) {
+            deleteDirectorySynchronously(file, threadToCheck);
+            return;
+        }
+
+        final String trashName = TRASH_PREFIX + java.util.UUID.randomUUID().toString();
+        final File trashDir = new File(trashParent, trashName);
+        final String trashKey = canonicalTrashKey(trashParent, trashName);
+
+        // Register before rename so a concurrent orphan sweep skips this actively deleting folder.
+        inFlightTrashPaths.add(trashKey);
+        final boolean renamed = renameForAsyncDelete(file, trashDir);
+        if (!renamed) {
+            inFlightTrashPaths.remove(trashKey);
+            if (!file.exists()) {
+                return;
+            }
+            if (logger != null) {
+                logger.debug("Atomic rename-aside failed, falling back to synchronous delete for " + file.getName());
+            }
+            deleteDirectorySynchronously(file, threadToCheck);
+            return;
+        }
+
+        synchronized (asyncDeleteWaitLock) {
+            pendingAsyncDeleteCount++;
+        }
+        try {
+            asyncDeleteExecutor.execute(() -> {
+                ON_ASYNC_DELETE_THREAD.set(Boolean.TRUE);
+                try {
+                    final java.util.function.Consumer<File> hook = asyncDeleteBeforeUnlinkHookForTesting;
+                    if (hook != null) {
+                        hook.accept(trashDir);
+                    }
+                    if (trashDir.exists()) {
+                        deleteDirectoryTreeQuietly(trashDir);
+                    }
+                } catch (Throwable t) {
+                    if (logger != null) {
+                        logger.debug("Async trash cleanup error for " + trashName + ": " + t.getMessage());
+                    }
+                } finally {
+                    ON_ASYNC_DELETE_THREAD.remove();
+                    inFlightTrashPaths.remove(trashKey);
+                    synchronized (asyncDeleteWaitLock) {
+                        pendingAsyncDeleteCount = Math.max(0, pendingAsyncDeleteCount - 1);
+                        if (pendingAsyncDeleteCount == 0) {
+                            asyncDeleteWaitLock.notifyAll();
+                        }
+                    }
+                }
+            });
+        } catch (Throwable submitError) {
+            inFlightTrashPaths.remove(trashKey);
+            synchronized (asyncDeleteWaitLock) {
+                pendingAsyncDeleteCount = Math.max(0, pendingAsyncDeleteCount - 1);
+                if (pendingAsyncDeleteCount == 0) {
+                    asyncDeleteWaitLock.notifyAll();
+                }
+            }
+            if (trashDir.exists()) {
+                deleteDirectorySynchronously(trashDir, threadToCheck);
+            }
+        }
+    }
+
+    private void deleteDirectoryTreeQuietly(final File file) {
+        if (file == null) {
+            return;
+        }
+        if (isSymbolicLinkEntry(file)) {
+            if (!file.delete() && logger != null) {
+                logger.debug("Async trash failed to delete symlink: " + file.getName());
+            }
+            return;
+        }
+        if (file.isDirectory()) {
+            final File[] entries = file.listFiles();
+            if (entries != null) {
+                for (final File entry : entries) {
+                    deleteDirectoryTreeQuietly(entry);
+                }
+            }
+        }
+        if (file.exists() && !file.delete() && logger != null) {
+            logger.debug("Async trash failed to delete: " + file.getName());
+        }
+    }
+
+    private void deleteDirectorySynchronously(final File file, final Thread threadToCheck) throws IOException {
         // Check if thread was interrupted (cancelled)
         if (threadToCheck != null && threadToCheck.isInterrupted()) {
             throw new IOException("Operation cancelled");
@@ -4722,7 +4965,7 @@ public class CapgoUpdater {
             final File[] entries = file.listFiles();
             if (entries != null) {
                 for (final File entry : entries) {
-                    this.deleteDirectory(entry, threadToCheck);
+                    this.deleteDirectorySynchronously(entry, threadToCheck);
                 }
             }
         }
@@ -4745,7 +4988,7 @@ public class CapgoUpdater {
             return;
         }
         try {
-            this.deleteDirectory(cacheFolder, threadToCheck);
+            this.renameAsideAndDeleteAsync(cacheFolder, threadToCheck);
             logger.info("Cleaned up delta cache folder");
         } catch (IOException e) {
             logger.error("Failed to cleanup delta cache");
@@ -4788,7 +5031,7 @@ public class CapgoUpdater {
                 }
 
                 try {
-                    this.deleteDirectory(entry, threadToCheck);
+                    this.renameAsideAndDeleteAsync(entry, threadToCheck);
                     if (entry.exists()) {
                         logger.error("Orphan bundle directory still present after delete");
                         logger.debug("Bundle ID: " + id);
@@ -4843,35 +5086,54 @@ public class CapgoUpdater {
     }
 
     public void cleanupOrphanedTempFolders(final Thread threadToCheck) {
-        final File root = this.documentsDir;
-        if (root == null) {
+        if (this.documentsDir == null) {
             logger.warn("Documents directory is null, skipping temp folder cleanup");
             return;
         }
 
-        final String[] entries = root.list();
+        this.sweepOrphanedFoldersInDirectory(this.documentsDir, true, threadToCheck);
+
+        final Context currentContext = this.context();
+        if (currentContext != null) {
+            final File cacheDir = currentContext.getCacheDir();
+            if (cacheDir != null && !sameDirectoryPath(cacheDir, this.documentsDir)) {
+                this.sweepOrphanedFoldersInDirectory(cacheDir, false, threadToCheck);
+            }
+        }
+    }
+
+    private void sweepOrphanedFoldersInDirectory(final File directory, final boolean includeTempUnzip, final Thread threadToCheck) {
+        final File[] entries = directory.listFiles();
         if (entries == null) {
             return;
         }
 
-        for (final String folderName : entries) {
+        for (final File entry : entries) {
             // Check if thread was interrupted (cancelled)
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
                 logger.warn("cleanupOrphanedTempFolders was cancelled");
                 return;
             }
 
-            if (!folderName.startsWith(TEMP_UNZIP_PREFIX)) {
+            if (!entry.isDirectory() || isSymbolicLinkEntry(entry)) {
                 continue;
             }
-            final File entry = new File(root, folderName);
-            if (!entry.isDirectory()) {
+
+            final String folderName = entry.getName();
+            final boolean isTempUnzip = includeTempUnzip && folderName.startsWith(TEMP_UNZIP_PREFIX);
+            final boolean isTrash = folderName.startsWith(TRASH_PREFIX);
+
+            if (!isTempUnzip && !isTrash) {
+                continue;
+            }
+
+            if (isTrash && isTrashPathInFlight(entry)) {
                 continue;
             }
 
             try {
-                this.deleteDirectory(entry, threadToCheck);
-                logger.info("Deleted orphaned temp unzip folder");
+                this.deleteDirectorySynchronously(entry, threadToCheck);
+                logger.info(isTrash ? "Deleted orphaned async trash folder" : "Deleted orphaned temp unzip folder");
                 logger.debug("Folder: " + folderName);
             } catch (IOException e) {
                 logger.error("Failed to delete orphaned temp folder");

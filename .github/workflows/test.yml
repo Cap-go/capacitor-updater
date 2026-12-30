@@ -485,6 +485,7 @@ jobs:
           - shard: rest-a
             parallel_testing: '0'
             select: >-
+              -only-testing:CapacitorUpdaterPluginTests/AsyncBundleDeletionTests
               -only-testing:CapacitorUpdaterPluginTests/BuiltinHashesTests
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
               -only-testing:CapacitorUpdaterPluginTests/BundleInfoCacheTests
