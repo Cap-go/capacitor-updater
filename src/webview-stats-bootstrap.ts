@@ -105,7 +105,7 @@ export function installWebViewStartupBootstrap(): void {
     scheduleFlush();
   };
 
-  installErrorCaptureListeners(win, record);
+  installErrorCaptureListeners(win, record, () => !win.__capgoWebViewErrorReporterInstalled);
 
   if (typeof document.addEventListener === 'function') {
     document.addEventListener('deviceready', scheduleFlush, false);
