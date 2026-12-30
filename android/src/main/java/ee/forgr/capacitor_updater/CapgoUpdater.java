@@ -2082,7 +2082,7 @@ public class CapgoUpdater {
                 long lengthRead = 0;
                 long totalUncompressedBytes = 0;
                 int entryCount = 0;
-                int percent = 0;
+                int lastNotifiedPercent = 75;
 
                 ZipEntry entry;
                 while ((entry = zis.getNextEntry()) != null) {
@@ -2123,10 +2123,11 @@ public class CapgoUpdater {
                         lengthRead += compressedSize;
                     }
                     if (lengthTotal > 0) {
-                        final int newPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
-                        if (newPercent != percent) {
-                            percent = newPercent;
-                            this.notifyDownload(id, this.calcTotalPercent(percent, 75, 90));
+                        final int rawPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
+                        final int percent = this.calcTotalPercent(rawPercent, 75, 90);
+                        if (percent != lastNotifiedPercent) {
+                            lastNotifiedPercent = percent;
+                            this.notifyDownload(id, percent);
                         }
                     }
                 }
