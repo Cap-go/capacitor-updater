@@ -100,6 +100,46 @@ public class LoggerSecurityTest {
         assertEquals(prefix + "...", capped);
     }
 
+    @Test
+    public void formatLogMessage_matchesStringFormatAcrossLabelsNullsAndPercentTokens() {
+        String[] labels = { null, "", "Capgo", "100%s", "\u007F", "\u0080", "🔴", "🟠", "🟢", "\uD83D\uDD0E" };
+        String[] messages = { null, "", "plain message", "progress 50% (%d/%s) %n %% %1$s", "multi\nline" };
+
+        for (String label : labels) {
+            for (String message : messages) {
+                String refLabel = label;
+                String format;
+                if (refLabel != null && !refLabel.isEmpty()) {
+                    format = refLabel.charAt(0) <= 127 ? "[%s]: %s" : "%s %s";
+                } else {
+                    refLabel = "";
+                    format = "%s%s";
+                }
+                String expected = String.format(format, refLabel, message);
+                assertEquals("label=" + label + ", message=" + message, expected, Logger.formatLogMessage(label, message));
+            }
+        }
+    }
+
+    @Test
+    public void logWithTagAtLevel_preservesPercentAndNullMessages() throws org.json.JSONException {
+        Bridge bridge = mock(Bridge.class);
+        WebView webView = mock(WebView.class);
+        when(bridge.getWebView()).thenReturn(webView);
+
+        Logger logger = new Logger("CapgoUpdater", new Logger.Options(Logger.LogLevel.debug));
+        logger.setBridge(bridge);
+
+        logger.logWithTagAtLevel(Logger.LogLevel.info, "ASCII", "CapgoUpdater", "rate 100% %s %d");
+        logger.logWithTagAtLevel(Logger.LogLevel.warn, "", "CapgoUpdater", null);
+
+        ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
+        verify(bridge, times(2)).eval(captor.capture(), eq(null));
+
+        assertSafeConsoleScript(captor.getAllValues().get(0), "info", "[CapgoUpdater] [ASCII]: rate 100% %s %d");
+        assertSafeConsoleScript(captor.getAllValues().get(1), "warn", "[CapgoUpdater] 🟠 null");
+    }
+
     private void assertSafeConsoleScript(String script, String consoleMethod, String expectedPayload) throws org.json.JSONException {
         String expectedScript = "console." + consoleMethod + "(" + Logger.toJsStringLiteral(expectedPayload) + ")";
         assertEquals(expectedScript, script);

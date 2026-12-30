@@ -223,17 +223,7 @@ public class Logger {
             label = labels.get(level);
         }
 
-        // If the label is ASCII, surround it with []
-        String format;
-
-        if (label != null && !label.isEmpty()) {
-            format = label.charAt(0) <= 127 ? "[%s]: %s" : "%s %s";
-        } else {
-            label = "";
-            format = "%s%s";
-        }
-
-        String formattedMessage = String.format(format, label, message);
+        String formattedMessage = formatLogMessage(label, message);
 
         if (tag == null || tag.isEmpty()) {
             tag = this.tag;
@@ -267,6 +257,19 @@ public class Logger {
                 } catch (Exception ignored) {}
             }
         }
+    }
+
+    @NonNull
+    static String formatLogMessage(@Nullable String label, @Nullable String message) {
+        String safeMessage = message != null ? message : "null";
+        if (label != null && !label.isEmpty()) {
+            // If the label is ASCII, surround it with []
+            if (label.charAt(0) <= 127) {
+                return "[" + label + "]: " + safeMessage;
+            }
+            return label + " " + safeMessage;
+        }
+        return safeMessage;
     }
 
     @Nullable

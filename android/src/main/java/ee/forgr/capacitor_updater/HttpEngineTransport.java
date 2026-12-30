@@ -24,6 +24,7 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
@@ -52,9 +53,38 @@ final class HttpEngineTransport implements Http3.Transport {
     // Room for Alt-Svc, QUIC server info and host cache only: DISK_NO_HTTP never stores a response body.
     private static final long STORAGE_BYTES = 1024 * 1024;
     private static final int READ_BUFFER_BYTES = 32 * 1024;
+    // Cap pooled off-heap read buffers at 32 * 32 KiB = 1 MiB to avoid per-stream DirectByteBuffer/Cleaner churn.
+    static final int READ_BUFFER_POOL_MAX = 32;
+    private static final ArrayBlockingQueue<ByteBuffer> READ_BUFFER_POOL = new ArrayBlockingQueue<>(READ_BUFFER_POOL_MAX);
     // Poll slice so a cancelled OkHttp call (WorkManager stop) stops waiting promptly and a stall is seen within
     // 50 ms of the stall window.
     private static final long POLL_MS = 50;
+
+    @NonNull
+    static ByteBuffer acquireReadBuffer() {
+        ByteBuffer pooled = READ_BUFFER_POOL.poll();
+        if (pooled != null) {
+            pooled.clear();
+            return pooled;
+        }
+        return ByteBuffer.allocateDirect(READ_BUFFER_BYTES);
+    }
+
+    static void releaseReadBuffer(@Nullable ByteBuffer buffer) {
+        if (buffer == null || !buffer.isDirect() || buffer.capacity() != READ_BUFFER_BYTES) {
+            return;
+        }
+        buffer.clear();
+        READ_BUFFER_POOL.offer(buffer);
+    }
+
+    static int readBufferPoolSizeForTest() {
+        return READ_BUFFER_POOL.size();
+    }
+
+    static void clearReadBufferPoolForTest() {
+        READ_BUFFER_POOL.clear();
+    }
 
     private final HttpEngine engine;
     private final Executor callbackExecutor;
@@ -554,13 +584,34 @@ final class HttpEngineTransport implements Http3.Transport {
         private final class BodyStream extends InputStream {
 
             private final int readTimeoutMs;
-            private final ByteBuffer buffer = ByteBuffer.allocateDirect(READ_BUFFER_BYTES);
+            // Guards buffer ownership, in-flight UrlRequest.read() tracking, and single-return pooling.
+            private final Object bufferLock = new Object();
+
+            @Nullable
+            private ByteBuffer buffer;
+
+            private boolean reading;
+            private boolean readInFlight;
             private boolean done;
-            private boolean closed;
+            private volatile boolean closed;
 
             BodyStream(int readTimeoutMs) {
                 this.readTimeoutMs = bodyReadTimeoutMs(readTimeoutMs);
-                buffer.limit(0);
+                ByteBuffer acquired = acquireReadBuffer();
+                acquired.limit(0);
+                this.buffer = acquired;
+            }
+
+            private void releaseBufferLocked() {
+                if (buffer == null || reading) {
+                    return;
+                }
+                ByteBuffer toRelease = buffer;
+                buffer = null;
+                // Only pool when no UrlRequest.read(buffer) callback can still write into the buffer.
+                if (!readInFlight) {
+                    releaseReadBuffer(toRelease);
+                }
             }
 
             @Override
@@ -572,85 +623,124 @@ final class HttpEngineTransport implements Http3.Transport {
 
             @Override
             public int read(@NonNull byte[] target, int offset, int length) throws IOException {
-                if (closed) {
-                    throw new IOException("closed");
-                }
-                if (length == 0) {
-                    return 0;
-                }
-                while (!buffer.hasRemaining()) {
-                    if (done) {
+                ByteBuffer buf;
+                synchronized (bufferLock) {
+                    if (closed) {
+                        throw new IOException("closed");
+                    }
+                    if (length == 0) {
+                        return 0;
+                    }
+                    if (done && (buffer == null || !buffer.hasRemaining())) {
                         return -1;
                     }
-                    // Drain any already-queued terminal/read event before calling request.read(),
-                    // which throws IllegalStateException if the request already completed/failed.
-                    Object event = events.poll();
-                    if (event == null) {
-                        buffer.clear();
-                        try {
-                            request.read(buffer);
-                        } catch (IllegalStateException e) {
-                            event = events.poll();
-                            if (event == null) {
-                                try {
-                                    event = liveness.clock.poll(events, POLL_MS);
-                                } catch (InterruptedException ie) {
-                                    Thread.currentThread().interrupt();
+                    if (buffer == null) {
+                        throw new IOException("closed");
+                    }
+                    reading = true;
+                    buf = buffer;
+                }
+
+                try {
+                    while (!buf.hasRemaining()) {
+                        if (done) {
+                            return -1;
+                        }
+                        // Drain any already-queued terminal/read event before calling request.read(),
+                        // which throws IllegalStateException if the request already completed/failed.
+                        Object event = events.poll();
+                        if (event == null) {
+                            buf.clear();
+                            synchronized (bufferLock) {
+                                readInFlight = true;
+                            }
+                            try {
+                                request.read(buf);
+                            } catch (IllegalStateException e) {
+                                synchronized (bufferLock) {
+                                    readInFlight = false;
+                                }
+                                event = events.poll();
+                                if (event == null) {
+                                    try {
+                                        event = liveness.clock.poll(events, POLL_MS);
+                                    } catch (InterruptedException ie) {
+                                        Thread.currentThread().interrupt();
+                                        done = true;
+                                        buf.limit(0);
+                                        cancel();
+                                        throw new InterruptedIOException("interrupted");
+                                    }
+                                }
+                                if (event == null) {
                                     done = true;
-                                    buffer.limit(0);
-                                    cancel();
-                                    throw new InterruptedIOException("interrupted");
+                                    buf.limit(0);
+                                    throw new IOException("HttpEngine read failed: " + e.getMessage(), e);
                                 }
                             }
                             if (event == null) {
-                                done = true;
-                                buffer.limit(0);
-                                throw new IOException("HttpEngine read failed: " + e.getMessage(), e);
+                                event = next(readTimeoutMs, false);
+                                if (event != null) {
+                                    synchronized (bufferLock) {
+                                        readInFlight = false;
+                                    }
+                                }
                             }
                         }
-                        if (event == null) {
-                            event = next(readTimeoutMs, false);
+                        if (event instanceof ReadDone) {
+                            buf.flip();
+                        } else if (event == SUCCEEDED) {
+                            done = true;
+                            buf.limit(0);
+                        } else if (event instanceof Failed) {
+                            done = true;
+                            buf.limit(0);
+                            throw ((Failed) event).error;
+                        } else {
+                            done = true;
+                            buf.limit(0);
+                            cancel();
+                            // The body timed out on the engine. Skip it for the cooldown so the caller's retry, which
+                            // starts a new request and keeps its own partial-file and checksum checks, runs on OkHttp
+                            // instead of waiting on the same engine again. Bytes already delivered stay from this
+                            // response; nothing switches streams mid-body. One slow body is not a confirmed engine
+                            // stall, so other bodies still streaming on the engine keep their normal read timeout.
+                            Http3.suspendAfterBodyTimeout(liveness.clock.nanoTime());
+                            throw new SocketTimeoutException("HttpEngine read timeout");
                         }
                     }
-                    if (event instanceof ReadDone) {
-                        buffer.flip();
-                    } else if (event == SUCCEEDED) {
-                        done = true;
-                        buffer.limit(0);
-                    } else if (event instanceof Failed) {
-                        done = true;
-                        buffer.limit(0);
-                        throw ((Failed) event).error;
-                    } else {
-                        done = true;
-                        buffer.limit(0);
-                        cancel();
-                        // The body timed out on the engine. Skip it for the cooldown so the caller's retry, which
-                        // starts a new request and keeps its own partial-file and checksum checks, runs on OkHttp
-                        // instead of waiting on the same engine again. Bytes already delivered stay from this
-                        // response; nothing switches streams mid-body. One slow body is not a confirmed engine
-                        // stall, so other bodies still streaming on the engine keep their normal read timeout.
-                        Http3.suspendAfterBodyTimeout(liveness.clock.nanoTime());
-                        throw new SocketTimeoutException("HttpEngine read timeout");
+                    int count = Math.min(length, buf.remaining());
+                    buf.get(target, offset, count);
+                    return count;
+                } finally {
+                    synchronized (bufferLock) {
+                        reading = false;
+                        if (closed || (done && !buf.hasRemaining())) {
+                            releaseBufferLocked();
+                        }
                     }
                 }
-                int count = Math.min(length, buffer.remaining());
-                buffer.get(target, offset, count);
-                return count;
             }
 
             @Override
             public int available() {
-                return buffer.remaining();
+                synchronized (bufferLock) {
+                    return closed || buffer == null || reading ? 0 : buffer.remaining();
+                }
             }
 
             @Override
             public void close() {
-                if (closed) {
-                    return;
+                boolean shouldCancel;
+                synchronized (bufferLock) {
+                    if (closed) {
+                        return;
+                    }
+                    closed = true;
+                    shouldCancel = !done;
+                    releaseBufferLocked();
                 }
-                closed = true;
-                if (!done) {
+                if (shouldCancel) {
                     cancel();
                 }
             }

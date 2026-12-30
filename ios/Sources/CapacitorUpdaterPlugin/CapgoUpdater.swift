@@ -50,6 +50,7 @@ import UIKit
     static let streamBlockBytes = 256 * 1024
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     private let deleteLock = NSLock()
+    private let bundleInfoCache = BundleInfoCache()
     /// Guards every write of the stored next bundle so a compare-and-clear cannot drop a concurrent `next(B)`.
     private let nextBundleLock = NSRecursiveLock()
     private let rejectedBelowFloorNextBundleIdKey: String = "capgo_rejected_below_floor_next_bundle_id"
@@ -6939,7 +6940,7 @@ import UIKit
             result = BundleInfo(id: trueId, version: "", status: BundleStatus.ERROR, checksum: "")
         } else {
             do {
-                result = try UserDefaults.standard.getObj(forKey: "\(trueId)\(self.INFO_SUFFIX)", castTo: BundleInfo.self)
+                result = try self.bundleInfoCache.get(id: trueId, key: "\(trueId)\(self.INFO_SUFFIX)")
             } catch {
                 logger.error("Failed to parse bundle info")
                 logger.debug("Bundle ID: \(trueId), Error: \(error.localizedDescription)")
@@ -7023,13 +7024,13 @@ import UIKit
         }
         if bundle == nil {
             logger.info("Removing info for bundle [\(id)]")
-            UserDefaults.standard.removeObject(forKey: "\(id)\(self.INFO_SUFFIX)")
+            self.bundleInfoCache.remove(id: id, key: "\(id)\(self.INFO_SUFFIX)")
             return true
         }
         let update = bundle!.setId(id: id)
         logger.info("Storing info for bundle [\(id)] \(update.toString())")
         do {
-            try UserDefaults.standard.setObj(update, forKey: "\(id)\(self.INFO_SUFFIX)")
+            try self.bundleInfoCache.save(id: id, key: "\(id)\(self.INFO_SUFFIX)", bundle: update)
             return true
         } catch {
             logger.error("Failed to save bundle info")
