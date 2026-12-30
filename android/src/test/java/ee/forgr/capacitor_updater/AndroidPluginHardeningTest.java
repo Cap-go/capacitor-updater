@@ -1655,7 +1655,7 @@ public class AndroidPluginHardeningTest {
         }
     }
 
-    private static SharedPreferences createInMemoryPrefs(final java.util.concurrent.ConcurrentHashMap<String, String> store) {
+    static SharedPreferences createInMemoryPrefs(final java.util.concurrent.ConcurrentHashMap<String, String> store) {
         final SharedPreferences prefs = mock(SharedPreferences.class);
         final java.util.concurrent.ConcurrentHashMap<String, Boolean> boolStore = new java.util.concurrent.ConcurrentHashMap<>();
         when(prefs.getString(anyString(), any())).thenAnswer((inv) -> {

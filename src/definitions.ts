@@ -63,11 +63,6 @@ declare module '@capacitor/cli' {
        * {@link periodCheckDelay} is greater than 0, it also checks on a repeating timer
        * while the app stays open.
        *
-       * If the foreground check gets no response from the server (offline, DNS failure, dropped connection, timeout),
-       * it is retried silently up to 3 times, after about 2, 8 and 30 seconds, while the app stays in the foreground.
-       * An update found by a retry is never applied right away, whatever the mode: it is downloaded and queued like
-       * `"atBackground"` (or only downloaded with `"onlyDownload"`). HTTP errors are not retried.
-       *
        * Boolean values keep their existing behavior:
        * - `true`: Same as `"atBackground"`.
        * - `false`: Same as `"off"`.
@@ -229,6 +224,11 @@ declare module '@capacitor/cli' {
       /**
        * Configure the interval in seconds for repeating update checks while the app stays open.
        * Foreground checks still run when this is 0. Values below 600 are normalized to 600.
+       *
+       * If a foreground check gets no response from the server (offline, DNS failure, dropped connection, timeout),
+       * it is retried silently up to 3 times, after about 2, 8 and 30 seconds, while the app stays in the foreground.
+       * An update found by a retry is never applied right away, whatever the `autoUpdate` mode: it is downloaded and
+       * queued like `"atBackground"` (or only downloaded with `"onlyDownload"`). HTTP and TLS errors are not retried.
        *
        * Only available for Android and iOS.
        * Cannot be less than 600 seconds (10 minutes).

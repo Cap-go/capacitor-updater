@@ -261,6 +261,8 @@ public class CapgoUpdater {
     public volatile boolean previewSession = false;
     public String publicKey = "";
     public String deviceID = "";
+    // Guarded by nextBundleLock.
+    private long nextBundleGeneration;
     public int timeout = 20000;
     /** Refuse bundles whose version is below the native app version (versionBuild). Config builtinMinimum, default true. */
     public volatile boolean builtinMinimum = true;
@@ -521,21 +523,24 @@ public class CapgoUpdater {
         volatile boolean deferredForRetry;
         /** Set when a silent retry answered: the failed check, which keeps owning this session's appReady and splash. */
         final BackgroundDownloadContext recoveredFrom;
+        final UpdateCheckRetry.Recovery recovery;
 
         BackgroundDownloadContext(final long timeoutGeneration, final boolean directUpdate) {
             this(timeoutGeneration, directUpdate, 0);
         }
 
         BackgroundDownloadContext(final long timeoutGeneration, final boolean directUpdate, final long checkSequence) {
-            this(timeoutGeneration, directUpdate, checkSequence, null);
+            this(timeoutGeneration, directUpdate, checkSequence, null, null);
         }
 
         BackgroundDownloadContext(
             final long timeoutGeneration,
             final boolean directUpdate,
             final long checkSequence,
-            final BackgroundDownloadContext recoveredFrom
+            final BackgroundDownloadContext recoveredFrom,
+            final UpdateCheckRetry.Recovery recovery
         ) {
+            this.recovery = recovery;
             this.recoveredFrom = recoveredFrom;
             this.checkSequence = checkSequence;
             this.timeoutGeneration = timeoutGeneration;
@@ -6381,20 +6386,31 @@ public class CapgoUpdater {
     /** Error result of a request that failed before any HTTP response, for a cause that can go away by itself. */
     static final class NoResponseResult extends HashMap<String, Object> {}
 
-    /** Connection, DNS, offline and timeout failures. Certificate, cleartext and protocol errors would only repeat. */
+    /** Request tag: set once any response headers arrived, redirects included. */
+    static final class ResponseSeen {
+
+        volatile boolean seen;
+    }
+
+    /**
+     * Allowlist: DNS, connect, no route, offline, connection lost and timeout. Everything else is final, in
+     * particular any TLS failure, even one caused by a lost connection.
+     */
     static boolean isTransientNetworkFailure(final IOException error) {
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            if (
-                cause instanceof java.net.UnknownServiceException ||
-                cause instanceof java.net.ProtocolException ||
-                cause instanceof javax.net.ssl.SSLPeerUnverifiedException ||
-                cause instanceof java.security.cert.CertificateException ||
-                cause instanceof java.security.cert.CertPathValidatorException
-            ) {
+            if (cause instanceof javax.net.ssl.SSLException || cause instanceof java.security.GeneralSecurityException) {
                 return false;
             }
         }
-        return true;
+        return (
+            error instanceof java.net.UnknownHostException ||
+            // Connect refused, no route, network unreachable, connection reset.
+            error instanceof java.net.SocketException ||
+            error instanceof java.net.SocketTimeoutException ||
+            // OkHttp reports a connection closed before the status line as an IOException caused by an EOFException.
+            error instanceof java.io.EOFException ||
+            error.getCause() instanceof java.io.EOFException
+        );
     }
 
     private static Map<String, Object> networkErrorResult(final Map<String, Object> retError, final IOException e) {
@@ -6419,14 +6435,16 @@ public class CapgoUpdater {
         MediaType JSON = MediaType.get("application/json; charset=utf-8");
         RequestBody body = RequestBody.create(jsonBody.toString(), JSON);
 
-        Request request = new Request.Builder().url(parsedUrl).post(body).build();
+        final ResponseSeen responseSeen = new ResponseSeen();
+        Request request = new Request.Builder().url(parsedUrl).post(body).tag(ResponseSeen.class, responseSeen).build();
 
         final Call requestCall = DownloadService.sharedClient.newCall(request);
         requestCall.enqueue(
             new okhttp3.Callback() {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                    callback.callback(networkErrorResult(isTransientNetworkFailure(e) ? new NoResponseResult() : new HashMap<>(), e));
+                    final boolean noResponse = !call.isCanceled() && !responseSeen.seen && isTransientNetworkFailure(e);
+                    callback.callback(networkErrorResult(noResponse ? new NoResponseResult() : new HashMap<>(), e));
                 }
 
                 @Override
@@ -8445,6 +8463,18 @@ public class CapgoUpdater {
         return this.setNextBundle(next, false);
     }
 
+    /** Counts the bundles put in the next queue, to notice one queued by the app since an earlier point. */
+    long nextBundleGeneration() {
+        synchronized (nextBundleLock) {
+            return this.nextBundleGeneration;
+        }
+    }
+
+    /** Queues {@code next} unless another bundle was queued after {@code sinceGeneration} and is still waiting. */
+    boolean setNextBundleKeepingNewer(final String next, final long sinceGeneration) {
+        return this.setNextBundle(next, false, sinceGeneration);
+    }
+
     boolean clearNextBundleForDirectInstall(final BundleInfo candidate, final java.util.function.BooleanSupplier admitInstall) {
         deleteLock.lock();
         try {
@@ -8491,8 +8521,13 @@ public class CapgoUpdater {
     }
 
     private boolean setNextBundle(final String next, final boolean onlyIfEmpty) {
+        return this.setNextBundle(next, onlyIfEmpty, null);
+    }
+
+    private boolean setNextBundle(final String next, final boolean keepQueued, final Long keepQueuedSince) {
         BundleInfo bundleToNotify = null;
         synchronized (nextBundleLock) {
+            final boolean onlyIfEmpty = keepQueued || (keepQueuedSince != null && keepQueuedSince != this.nextBundleGeneration);
             if (onlyIfEmpty && this.getNextBundle() != null) {
                 return false;
             }
@@ -8624,6 +8659,9 @@ public class CapgoUpdater {
                         return false;
                     }
                 }
+            }
+            if (next != null) {
+                this.nextBundleGeneration++;
             }
         }
         if (bundleToNotify != null) {

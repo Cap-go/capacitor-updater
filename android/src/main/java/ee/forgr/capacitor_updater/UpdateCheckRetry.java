@@ -6,6 +6,7 @@
 
 package ee.forgr.capacitor_updater;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.DoubleSupplier;
 import java.util.function.LongConsumer;
@@ -21,6 +22,21 @@ final class UpdateCheckRetry {
     /** Runs a task after a delay and returns what cancels it. */
     interface Scheduler {
         Runnable schedule(Runnable task, long delayMs);
+    }
+
+    /** Answer of a silent retry, with what it needs to stay cancellable and to respect the app's own queue. */
+    static final class Recovery {
+
+        final Map<String, Object> response;
+        final long token;
+        /** {@link CapgoUpdater#nextBundleGeneration()} when the original check failed. */
+        final long queueGeneration;
+
+        Recovery(final Map<String, Object> response, final long token, final long queueGeneration) {
+            this.response = response;
+            this.token = token;
+            this.queueGeneration = queueGeneration;
+        }
     }
 
     static final int MAX_RETRIES = 3;
@@ -81,7 +97,7 @@ final class UpdateCheckRetry {
     /**
      * Schedules the next retry of a check that got no HTTP response.
      *
-     * @param identity server, app and channel the check was for; see {@link #isCurrent}
+     * @param identity what the check asked for; see {@link #isCurrent}
      * @return the delay in ms, or -1 when the session is closed or its budget is spent
      */
     synchronized long schedule(final String identity, final LongConsumer retry) {
@@ -112,15 +128,18 @@ final class UpdateCheckRetry {
         cancel.run();
     }
 
-    /** Ends the session for a retry whose response is about to be used. Only one caller can win. */
-    synchronized boolean claim(final long retryToken, final String currentIdentity) {
+    /**
+     * Takes a retry whose response is about to be used: no more retries in this session, and only one caller can win.
+     *
+     * @return a new token that {@link #close} still cancels, or -1 when the retry is stale
+     */
+    synchronized long claim(final long retryToken, final String currentIdentity) {
         if (!this.isCurrent(retryToken, currentIdentity)) {
-            return false;
+            return -1L;
         }
-        this.open = false;
-        this.token++;
+        this.attempts = MAX_RETRIES;
         this.cancelPending = null;
         this.cancelRequest = null;
-        return true;
+        return ++this.token;
     }
 }

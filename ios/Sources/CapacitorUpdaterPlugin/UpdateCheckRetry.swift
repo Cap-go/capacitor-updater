@@ -41,6 +41,14 @@ final class RequestCancellation {
 /// retry again before the next foreground. While waiting, only a delayed work item exists: no thread and no
 /// background task.
 final class UpdateCheckRetry {
+    /// Answer of a silent retry, with what it needs to stay cancellable and to respect the app's own queue.
+    struct Recovery {
+        let response: AppVersion
+        let token: UInt64
+        /// `queuedBundleGeneration` when the original check failed.
+        let queueGeneration: UInt64
+    }
+
     /// Runs a task after a delay in seconds and returns what cancels it.
     typealias Scheduler = (_ delay: TimeInterval, _ task: @escaping () -> Void) -> () -> Void
 
@@ -105,8 +113,8 @@ final class UpdateCheckRetry {
         request?()
     }
 
-    /// Schedules the next retry of a check that got no HTTP response. `identity` is the server, app and channel
-    /// the check was for. Returns the delay, or nil when the session is closed or its budget is spent.
+    /// Schedules the next retry of a check that got no HTTP response. `identity` is what the check
+    /// asked for. Returns the delay, or nil when the session is closed or its budget is spent.
     @discardableResult
     func schedule(identity: String, retry: @escaping (UInt64) -> Void) -> TimeInterval? {
         lock.lock()
@@ -144,17 +152,18 @@ final class UpdateCheckRetry {
         }
     }
 
-    /// Ends the session for a retry whose response is about to be used. Only one caller can win.
-    func claim(_ retryToken: UInt64, identity currentIdentity: String) -> Bool {
+    /// Takes a retry whose response is about to be used: no more retries in this session, and only one caller can
+    /// win. Returns a new token that `close` still cancels, or nil when the retry is stale.
+    func claim(_ retryToken: UInt64, identity currentIdentity: String) -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
         guard isOpen, token == retryToken, identity == currentIdentity else {
-            return false
+            return nil
         }
-        isOpen = false
+        attempts = Self.baseDelays.count
         token &+= 1
         cancelPending = nil
         cancelRequest = nil
-        return true
+        return token
     }
 }

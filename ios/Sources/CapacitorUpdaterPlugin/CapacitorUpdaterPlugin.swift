@@ -2666,6 +2666,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     /// Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE and clearing it from the queue.
     @objc func reload(_ call: CAPPluginCall) {
+        self.updateCheckRetry.close()
         // Decide and stage under nextBundleLock, like set() and the direct update, so a concurrent direct update
         // sees this activation through activeBundleGeneration.
         self.nextBundleLock.lock()
@@ -2929,6 +2930,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         logger.info("Setting next active id \(id)")
+        self.updateCheckRetry.close()
         self.nextBundleLock.lock()
         let didSetNext = self.implementation.setNextBundle(next: id)
         if didSetNext {
@@ -2944,6 +2946,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func queueDownloadedBundleFromShakeMenu(_ bundle: BundleInfo) -> Bool {
+        self.updateCheckRetry.close()
         self.nextBundleLock.lock()
         defer { self.nextBundleLock.unlock() }
         let didSetNext = self.implementation.setNextBundle(next: bundle.getId())
@@ -2967,6 +2970,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     func activateAndReloadBundleFromShakeMenu(_ bundle: BundleInfo) -> Bool {
+        self.updateCheckRetry.close()
         self.nextBundleLock.lock()
         let previousState = self.implementation.captureResetState()
         let previousBundleStatus = self.implementation.getBundleInfo(id: bundle.getId()).getStatus()
@@ -3014,6 +3018,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Set called without id")
             return
         }
+        self.updateCheckRetry.close()
         self.nextBundleLock.lock()
         let previousState = self.implementation.captureResetState()
         let previousBundleStatus = self.implementation.getBundleInfo(id: id).getStatus()
@@ -3647,6 +3652,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let customId = rawCustomId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.implementation.customId = customId
+        self.updateCheckRetry.close()
         if customId.isEmpty {
             UserDefaults.standard.removeObject(forKey: customIdDefaultsKey)
             UserDefaults.standard.synchronize()
@@ -5743,6 +5749,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     ) {
         // Clear download in progress flag only if a newer download attempt has not already taken over.
         downloadLock.lock()
+        // Read before the release: the next check resets it.
+        let recovered = downloadAttemptId != nil && self.recoveredDownloadAttemptId == downloadAttemptId
         if downloadAttemptId == nil || self.currentDownloadAttemptId == downloadAttemptId {
             downloadInProgress = false
             downloadActiveVersionName = nil
@@ -5762,7 +5770,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
             self.notifyListenersOnMain("noNeedUpdate", data: ["bundle": current.toJSON()], retainUntilConsumed: true)
         }
-        if !self.isRecoveredDownloadAttempt(downloadAttemptId) {
+        if !recovered {
             self.sendReadyToJs(current: current, msg: msg)
         }
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")
@@ -5976,18 +5984,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         case unavailable
     }
 
-    /// What an update check asks for: a retry stops when any of it changed since the failed check.
+    /// What an update check asks for: a retry stops when any of it changed since the failed check. The other
+    /// request fields (device id, native version, encryption key...) are fixed once the plugin is loaded.
     private func updateCheckIdentity() -> String {
-        [self.getUpdateUrl(), self.implementation.appId, self.implementation.defaultChannel].joined(separator: "\n")
+        [
+            self.getUpdateUrl(),
+            self.implementation.appId,
+            self.implementation.defaultChannel,
+            self.implementation.customId,
+            self.implementation.getCurrentBundle().getVersionName()
+        ].joined(separator: "\n")
     }
 
-    private func isRecoveredDownloadAttempt(_ attemptId: UInt64?) -> Bool {
-        downloadLock.lock()
-        defer { downloadLock.unlock() }
-        return attemptId != nil && recoveredDownloadAttemptId == attemptId
-    }
-
-    private func canRetryUpdateCheck(_ retryToken: UInt64) -> Bool {
+    private func isUpdateCheckRetryWanted(_ retryToken: UInt64) -> Bool {
         #if CAPGO_UPDATER_PREVIEW
         if self.shouldBlockAutoUpdateForPreviewSession() {
             return false
@@ -5996,12 +6005,37 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return self.updateCheckRetry.isCurrent(retryToken, identity: self.updateCheckIdentity())
             && !self.appInBackground
             && self._isAutoUpdateEnabled()
-            && !self.isDownloadStuckOrTimedOut()
     }
 
-    private func scheduleUpdateCheckRetry(identity: String) {
+    private func canRetryUpdateCheck(_ retryToken: UInt64) -> Bool {
+        self.isUpdateCheckRetryWanted(retryToken) && !self.isDownloadStuckOrTimedOut()
+    }
+
+    /// Silently ends a recovered check that was cancelled before its transfer started. A started transfer
+    /// continues, like the one of any other check.
+    private func dropCancelledRecovery(
+        _ recovery: UpdateCheckRetry.Recovery?,
+        downloadAttemptId: UInt64,
+        taskToken: BackgroundTaskToken?
+    ) -> Bool {
+        guard let recovery, !self.isUpdateCheckRetryWanted(recovery.token) else {
+            return false
+        }
+        self.logger.info("Recovered update check was cancelled before its download")
+        self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId)
+        self.endBackGroundTask(token: taskToken)
+        return true
+    }
+
+    private func currentQueueGeneration() -> UInt64 {
+        nextBundleLock.lock()
+        defer { nextBundleLock.unlock() }
+        return self.queuedBundleGeneration
+    }
+
+    private func scheduleUpdateCheckRetry(identity: String, queueGeneration: UInt64) {
         let delay = self.updateCheckRetry.schedule(identity: identity) { [weak self] retryToken in
-            self?.retryUpdateCheck(retryToken, identity: identity)
+            self?.retryUpdateCheck(retryToken, identity: identity, queueGeneration: queueGeneration)
         }
         if let delay {
             self.logger.info("Update check could not reach the server, silent retry in \(Int(delay * 1000)) ms")
@@ -6011,7 +6045,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Asks again after a check that got no HTTP response. The failed check already reported its result and
     /// readiness, so nothing is reported here until the server answers; that answer then goes through the
     /// normal check.
-    private func retryUpdateCheck(_ retryToken: UInt64, identity: String) {
+    private func retryUpdateCheck(_ retryToken: UInt64, identity: String, queueGeneration: UInt64) {
         guard self.canRetryUpdateCheck(retryToken),
               let url = Self.validatedHttpEndpointUrl(self.getUpdateUrl()) else {
             return
@@ -6022,16 +6056,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         // The plugin is not retained during the request, so its deinit can abort it.
         self.runBackgroundDownloadWork { [weak self] in
             let res = implementation.getLatestCancellable(url: url, cancellation: cancellation)
-            self?.finishUpdateCheckRetry(retryToken, identity: identity, res: res)
+            self?.finishUpdateCheckRetry(retryToken, identity: identity, queueGeneration: queueGeneration, res: res)
         }
     }
 
-    private func finishUpdateCheckRetry(_ retryToken: UInt64, identity: String, res: AppVersion) {
+    private func finishUpdateCheckRetry(_ retryToken: UInt64, identity: String, queueGeneration: UInt64, res: AppVersion) {
         guard self.canRetryUpdateCheck(retryToken) else {
             return
         }
         if res.noHttpResponse {
-            self.scheduleUpdateCheckRetry(identity: identity)
+            self.scheduleUpdateCheckRetry(identity: identity, queueGeneration: queueGeneration)
             return
         }
         let hasStatus = res.error?.isEmpty == false || res.kind?.isEmpty == false
@@ -6040,7 +6074,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.updateCheckRetry.close()
             return
         }
-        self.backgroundDownload(foregroundCheck: false, recovered: (retryToken, res))
+        guard let claimed = self.updateCheckRetry.claim(retryToken, identity: self.updateCheckIdentity()) else {
+            return
+        }
+        self.backgroundDownload(
+            foregroundCheck: false,
+            recovered: UpdateCheckRetry.Recovery(response: res, token: claimed, queueGeneration: queueGeneration)
+        )
     }
 
     @discardableResult
@@ -6055,13 +6095,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     @discardableResult
     private func backgroundDownload(
         foregroundCheck: Bool,
-        recovered: (retryToken: UInt64, response: AppVersion)?
+        recovered: UpdateCheckRetry.Recovery?
     ) -> BackgroundDownloadAdmission {
         #if CAPGO_UPDATER_PREVIEW
         if self.shouldBlockAutoUpdateForPreviewSession() {
             return .unavailable
         }
         #endif
+        let checkIdentity = self.updateCheckIdentity()
         // Test and set the in-progress flag in one lock section so two checks cannot both start
         // (and both charge a retry for) the same version.
         downloadLock.lock()
@@ -6072,11 +6113,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 logger.info("Auto-update download already in progress, skipping this check")
                 return .alreadyRunning
             }
-        }
-        let checkIdentity = self.updateCheckIdentity()
-        if let recovered, !self.updateCheckRetry.claim(recovered.retryToken, identity: checkIdentity) {
-            downloadLock.unlock()
-            return .unavailable
         }
         downloadInProgress = true
         downloadActiveVersionName = nil
@@ -6089,9 +6125,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.updateCheckRetry.close()
         }
 
-        nextBundleLock.lock()
-        let initialQueuedBundleGeneration = self.queuedBundleGeneration
-        nextBundleLock.unlock()
+        // A bundle the app queued since the original check failed must survive the recovery.
+        let initialQueuedBundleGeneration = recovered?.queueGeneration ?? self.currentQueueGeneration()
 
         let timeoutGeneration = self.getSplashscreenTimeoutGeneration()
         // Short circuit: shouldUseDirectUpdate() spends the one-time atInstall state.
@@ -6120,6 +6155,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             #endif
             let taskToken = self.startDownloadBackgroundTask(forAttemptId: downloadAttemptId)
+            if self.dropCancelledRecovery(recovered, downloadAttemptId: downloadAttemptId, taskToken: taskToken) {
+                return
+            }
             self.logger.info("Check for update via \(currentUpdateUrl)")
             let res = recovered?.response ?? self.implementation.getLatest(url: url, channel: nil)
             var current = self.implementation.getCurrentBundle()
@@ -6135,6 +6173,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let backendError = res.error ?? ""
             let backendKind = res.kind ?? ""
             if !backendError.isEmpty || !backendKind.isEmpty {
+                let queueGeneration = self.currentQueueGeneration()
                 self.endBackgroundDownloadAfterLatestError(
                     backendError: backendError,
                     res: res,
@@ -6144,7 +6183,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     downloadAttemptId: downloadAttemptId
                 )
                 if foregroundCheck && res.noHttpResponse {
-                    self.scheduleUpdateCheckRetry(identity: checkIdentity)
+                    self.scheduleUpdateCheckRetry(identity: checkIdentity, queueGeneration: queueGeneration)
                 }
                 return
             }
@@ -6155,6 +6194,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 self.logger.error("Cleanup still running, skipping download")
                 self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId)
                 self.endBackGroundTask(token: taskToken)
+                return
+            }
+            if self.dropCancelledRecovery(recovered, downloadAttemptId: downloadAttemptId, taskToken: taskToken) {
                 return
             }
             current = self.implementation.getCurrentBundle()
@@ -6178,7 +6220,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                         self.logger.info("Direct update skipped because splashscreen timeout occurred. Update will apply later.")
                     }
                     self.logger.info("Setting next bundle to builtin")
-                    _ = self.queueBuiltinBundleAsNext()
+                    if let recovered {
+                        _ = self.queueBundleForNextBackgroundInstall(
+                            self.implementation.getBundleInfo(id: BundleInfo.ID_BUILTIN),
+                            preservingAppQueueSince: recovered.queueGeneration
+                        )
+                    } else {
+                        _ = self.queueBuiltinBundleAsNext()
+                    }
                     self.endBackGroundTaskWithNotif(
                         msg: "Next update will be to builtin version",
                         latestVersionName: res.version,
@@ -6464,6 +6513,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                             taskToken: taskToken,
                             downloadAttemptId: downloadAttemptId
                         )
+                        return
+                    }
+                    // Last check before the transfer, or before a stored bundle is queued.
+                    if self.dropCancelledRecovery(recovered, downloadAttemptId: downloadAttemptId, taskToken: taskToken) {
                         return
                     }
                     var retryDownloadSlot = false

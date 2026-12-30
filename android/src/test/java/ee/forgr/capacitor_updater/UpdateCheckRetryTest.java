@@ -69,20 +69,38 @@ public class UpdateCheckRetryTest {
 
     private static final class RetryUpdater extends CapgoUpdater {
 
-        final BundleInfo current = new BundleInfo("current-id", "1.0.0", BundleStatus.SUCCESS, new Date(), "abc123");
+        BundleInfo current = new BundleInfo("current-id", "1.0.0", BundleStatus.SUCCESS, new Date(), "abc123");
         final Deque<Map<String, Object>> responses = new ArrayDeque<>();
         final List<String> stats = new ArrayList<>();
         BundleInfo stored;
-        String queued;
+        Runnable beforeTransfer = () -> {};
         int checks;
         int retries;
         int cancelledRetries;
         boolean holdRetry;
+        boolean allowSet;
         Callback heldRetry;
         BackgroundDownloadContext download;
 
         RetryUpdater() {
             super(mock(Logger.class));
+            this.prefs = AndroidPluginHardeningTest.createInMemoryPrefs(new java.util.concurrent.ConcurrentHashMap<>());
+            this.editor = this.prefs.edit();
+        }
+
+        /** The real next queue, on in-memory preferences. */
+        String queued() {
+            return this.prefs.getString("nextVersion", null);
+        }
+
+        @Override
+        public boolean bundleExists(final String id) {
+            return true;
+        }
+
+        @Override
+        void requireVersionNotBelowBuiltin(final String version) {
+            this.beforeTransfer.run();
         }
 
         @Override
@@ -109,6 +127,9 @@ public class UpdateCheckRetryTest {
 
         @Override
         public BundleInfo getBundleInfo(final String id) {
+            if (id != null && id.equals("chosen-id")) {
+                return new BundleInfo(id, "3.0.0", BundleStatus.PENDING, new Date(), "abc123");
+            }
             return this.stored != null && this.stored.getId().equals(id) ? this.stored : this.current;
         }
 
@@ -128,13 +149,10 @@ public class UpdateCheckRetryTest {
         }
 
         @Override
-        public boolean setNextBundle(final String next) {
-            this.queued = next;
-            return true;
-        }
-
-        @Override
         public Boolean set(final BundleInfo bundle) {
+            if (this.allowSet) {
+                return false;
+            }
             throw new AssertionError("A recovered check must not install");
         }
 
@@ -245,6 +263,7 @@ public class UpdateCheckRetryTest {
     private final FakeScheduler scheduler = new FakeScheduler();
     private RetryPlugin plugin;
     private RetryUpdater updater;
+    private final DelayUpdateUtils delays = mock(DelayUpdateUtils.class);
 
     @Before
     public void setUp() throws Exception {
@@ -263,11 +282,10 @@ public class UpdateCheckRetryTest {
         final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class, RETURNS_SELF);
         when(prefs.edit()).thenReturn(editor);
         when(prefs.getString(anyString(), nullable(String.class))).thenAnswer((invocation) -> invocation.getArgument(1));
-        final DelayUpdateUtils delays = mock(DelayUpdateUtils.class);
-        when(delays.parseDelayConditions(anyString())).thenReturn(new ArrayList<>());
+        when(this.delays.parseDelayConditions(anyString())).thenReturn(new ArrayList<>());
         this.setField("prefs", prefs);
         this.setField("editor", editor);
-        this.setField("delayUpdateUtils", delays);
+        this.setField("delayUpdateUtils", this.delays);
         this.setField("updateUrl", "https://example.com/updates");
         this.plugin.setAutoUpdateModeForTesting("atBackground");
     }
@@ -461,6 +479,20 @@ public class UpdateCheckRetryTest {
             when(call.getString("channel")).thenReturn("beta");
             this.plugin.setChannel(call);
         });
+        causes.put("customId", () -> {
+            when(call.getString("customId")).thenReturn("user-2");
+            this.plugin.setCustomId(call);
+        });
+        causes.put("next", () -> {
+            when(call.getString("id")).thenReturn("chosen-id");
+            this.plugin.next(call);
+        });
+        causes.put("set", () -> {
+            when(call.getString("id")).thenReturn("unknown-id");
+            this.updater.allowSet = true;
+            this.plugin.set(call);
+        });
+        causes.put("reload", () -> this.plugin.reload(call));
         causes.put("reset", () -> this.plugin.reset(call));
         for (final Map.Entry<String, Runnable> cause : causes.entrySet()) {
             foregroundWith(noResponse());
@@ -518,7 +550,7 @@ public class UpdateCheckRetryTest {
     public void aRecoveredCheckOnlyQueuesInEveryDirectMode() throws Exception {
         for (final String mode : new String[] { "always", "atInstall", "onLaunch" }) {
             this.plugin.setAutoUpdateModeForTesting(mode);
-            this.updater.queued = null;
+            this.updater.setNextBundle(null);
             // The first check spends the one-time state exactly as before; what is left must survive the retry.
             this.setField("wasRecentlyInstalledOrUpdated", false);
             foregroundWith(noResponse(), update());
@@ -532,7 +564,7 @@ public class UpdateCheckRetryTest {
             // The transfer ends while the app is still in the foreground.
             final BundleInfo downloaded = new BundleInfo("downloaded-id", "2.0.0", BundleStatus.PENDING, new Date(), "abc123");
             this.plugin.scheduleDirectUpdateFinish(downloaded, this.updater.download);
-            assertEquals(mode, "downloaded-id", this.updater.queued);
+            assertEquals(mode, "downloaded-id", this.updater.queued());
             assertEquals(mode, 0, this.plugin.reloads);
             this.plugin.appMovedToBackground();
         }
@@ -544,7 +576,7 @@ public class UpdateCheckRetryTest {
         this.updater.stored = new BundleInfo("stored-id", "2.0.0", BundleStatus.PENDING, new Date(), "abc123");
         foregroundWith(noResponse(), update());
         this.scheduler.runNext();
-        assertEquals("stored-id", this.updater.queued);
+        assertEquals("stored-id", this.updater.queued());
         assertEquals(1, this.plugin.count("updateAvailable"));
         assertEquals(0, this.plugin.reloads);
     }
@@ -556,7 +588,7 @@ public class UpdateCheckRetryTest {
         foregroundWith(noResponse(), update());
         this.scheduler.runNext();
         assertEquals(1, this.plugin.count("updateAvailable"));
-        assertNull(this.updater.queued);
+        assertNull(this.updater.queued());
     }
 
     @Test
@@ -591,10 +623,109 @@ public class UpdateCheckRetryTest {
         assertEquals("The first check still reports it", 1, this.plugin.count("appReady"));
     }
 
+    @Test
+    public void aRecoveryKeepsABundleQueuedAfterTheOriginalFailure() {
+        final PluginCall call = mock(PluginCall.class);
+        when(call.getString("id")).thenReturn("chosen-id");
+        final BundleInfo downloaded = new BundleInfo("downloaded-id", "2.0.0", BundleStatus.PENDING, new Date(), "abc123");
+
+        // The app calls next() while the recovered transfer runs.
+        foregroundWith(noResponse(), update());
+        this.scheduler.runNext();
+        this.plugin.next(call);
+        this.plugin.scheduleDirectUpdateFinish(downloaded, this.updater.download);
+        assertEquals("chosen-id", this.updater.queued());
+
+        // Queued between the failure and the retry by a path that does not end the session.
+        this.updater.setNextBundle(null);
+        foregroundWith(noResponse(), update());
+        this.updater.setNextBundle("chosen-id");
+        this.scheduler.runNext();
+        this.plugin.scheduleDirectUpdateFinish(downloaded, this.updater.download);
+        assertEquals("chosen-id", this.updater.queued());
+
+        // A bundle that was already waiting when the check failed is replaced, like by any other check.
+        foregroundWith(noResponse(), update());
+        this.scheduler.runNext();
+        this.plugin.scheduleDirectUpdateFinish(downloaded, this.updater.download);
+        assertEquals("downloaded-id", this.updater.queued());
+    }
+
+    @Test
+    public void anAnswerForAnotherUserOrBundleIsIgnored() {
+        this.updater.holdRetry = true;
+        final List<Runnable> changes = Arrays.asList(
+            () -> this.updater.customId = "user-2",
+            () -> this.updater.current = new BundleInfo("other-id", "1.5.0", BundleStatus.SUCCESS, new Date(), "abc123")
+        );
+        for (final Runnable change : changes) {
+            foregroundWith(noResponse());
+            this.scheduler.runNext();
+            change.run();
+            this.updater.heldRetry.callback(update());
+            assertNull(this.updater.download);
+        }
+    }
+
+    @Test
+    public void cancellationAfterTheAnswerStillStopsTheTransfer() {
+        // Paused before the recovered check runs.
+        foregroundWith(noResponse(), update());
+        List<String> events = new ArrayList<>(this.plugin.events);
+        this.plugin.holdThreads = true;
+        this.scheduler.runNext();
+        this.plugin.runHeldThread(); // The retry request: its answer starts the recovered check.
+        this.plugin.appMovedToBackground();
+        this.plugin.holdThreads = false;
+        this.plugin.runHeldThread();
+        assertNull("background", this.updater.download);
+        assertEquals(events, this.plugin.events);
+        this.plugin.heldThreads.clear();
+
+        // Cancelled at the last moment, for a transfer and for a stored bundle.
+        for (final Runnable cause : Arrays.<Runnable>asList(
+            this.plugin::appMovedToBackground,
+            () -> this.updater.customId = "user-2",
+            () -> this.plugin.updateCheckRetry.close(),
+            () -> {
+                this.updater.stored = new BundleInfo("stored-id", "2.0.0", BundleStatus.PENDING, new Date(), "abc123");
+                this.plugin.updateCheckRetry.close();
+            }
+        )) {
+            foregroundWith(noResponse(), update());
+            events = new ArrayList<>(this.plugin.events);
+            this.updater.beforeTransfer = cause;
+            this.scheduler.runNext();
+            this.updater.beforeTransfer = () -> {};
+            assertNull(this.updater.download);
+            assertNull(this.updater.queued());
+            assertEquals("dropped silently", events, this.plugin.events);
+        }
+
+        final int checks = this.updater.checks;
+        foregroundWith(refused("no_new_version_available", "up_to_date", 200));
+        assertEquals("The download state was released", checks + 1, this.updater.checks);
+    }
+
+    @Test
+    public void aDelayedRecoveryDoesNotSpendTheOnLaunchInstall() throws Exception {
+        this.plugin.setAutoUpdateModeForTesting("onLaunch");
+        foregroundWith(noResponse(), update());
+        this.setField("onLaunchDirectUpdateUsed", false);
+        this.scheduler.runNext();
+        when(this.delays.parseDelayConditions(anyString())).thenReturn(
+            new ArrayList<>(Collections.singletonList(mock(DelayCondition.class)))
+        );
+        final BundleInfo downloaded = new BundleInfo("downloaded-id", "2.0.0", BundleStatus.PENDING, new Date(), "abc123");
+        this.plugin.scheduleDirectUpdateFinish(downloaded, this.updater.download);
+        assertEquals("downloaded-id", this.updater.queued());
+        assertFalse(this.plugin.hasConsumedOnLaunchDirectUpdateForTesting());
+    }
+
     // Classification of real transport failures.
 
-    private static Map<String, Object> check(final String url) throws Exception {
-        final CapgoUpdater real = new CapgoUpdater(mock(Logger.class)) {
+    private static CapgoUpdater realUpdater() {
+        return new CapgoUpdater(mock(Logger.class)) {
             @Override
             public BundleInfo getCurrentBundle() {
                 return new BundleInfo("current-id", "1.0.0", BundleStatus.SUCCESS, new Date(), "abc123");
@@ -603,8 +734,11 @@ public class UpdateCheckRetryTest {
             @Override
             public void sendStats(final String action) {}
         };
+    }
+
+    private static Map<String, Object> check(final String url) throws Exception {
         final CompletableFuture<Map<String, Object>> result = new CompletableFuture<>();
-        real.getLatest(url, null, result::complete);
+        realUpdater().getLatest(url, null, result::complete);
         return result.get(10, TimeUnit.SECONDS);
     }
 
@@ -627,6 +761,24 @@ public class UpdateCheckRetryTest {
         try (MockWebServer server = new MockWebServer()) {
             server.start();
             final String url = server.url("/updates").toString();
+            server.enqueue(new MockResponse().setResponseCode(302).addHeader("Location", "/moved"));
+            server.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST));
+            server.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST));
+            assertFalse("a redirect is an answer", check(url) instanceof CapgoUpdater.NoResponseResult);
+        }
+        DownloadService.applyHttpTimeouts(5_000);
+        try (MockWebServer server = new MockWebServer()) {
+            server.start();
+            server.enqueue(new MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE));
+            final CompletableFuture<Map<String, Object>> cancelled = new CompletableFuture<>();
+            final Runnable cancel = realUpdater().getLatestCancellable(server.url("/updates").toString(), cancelled::complete);
+            assertNotNull(server.takeRequest(5, TimeUnit.SECONDS));
+            cancel.run();
+            assertFalse("cancelled", cancelled.get(4, TimeUnit.SECONDS) instanceof CapgoUpdater.NoResponseResult);
+        }
+        try (MockWebServer server = new MockWebServer()) {
+            server.start();
+            final String url = server.url("/updates").toString();
             server.enqueue(
                 new MockResponse().setBody("{\"version\":\"2.0.0\"}").setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
             );
@@ -645,6 +797,14 @@ public class UpdateCheckRetryTest {
 
         assertTrue(CapgoUpdater.isTransientNetworkFailure(new java.net.UnknownHostException("offline")));
         assertTrue(CapgoUpdater.isTransientNetworkFailure(new java.net.ConnectException("refused")));
+        assertTrue(CapgoUpdater.isTransientNetworkFailure(new java.net.NoRouteToHostException("no route")));
+        assertTrue(CapgoUpdater.isTransientNetworkFailure(new java.net.SocketException("Connection reset")));
+        assertTrue(CapgoUpdater.isTransientNetworkFailure(new IOException("unexpected end of stream", new java.io.EOFException())));
+        assertFalse(CapgoUpdater.isTransientNetworkFailure(new IOException("anything else")));
+        final IOException handshake = new javax.net.ssl.SSLHandshakeException("closed");
+        handshake.initCause(new java.io.EOFException());
+        assertFalse(CapgoUpdater.isTransientNetworkFailure(handshake));
+        assertFalse(CapgoUpdater.isTransientNetworkFailure(new javax.net.ssl.SSLException("reset")));
         assertFalse(CapgoUpdater.isTransientNetworkFailure(new java.net.UnknownServiceException("cleartext")));
         assertFalse(CapgoUpdater.isTransientNetworkFailure(new java.net.ProtocolException("bad status line")));
         assertFalse(CapgoUpdater.isTransientNetworkFailure(new IOException(new java.security.cert.CertificateException("untrusted"))));

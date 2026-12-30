@@ -3922,7 +3922,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
             if (!this.queueDeferredDirectUpdate(latest, downloadTask, downloadContext)) {
                 return;
             }
-            if ("onLaunch".equals(this.directUpdateMode) && this.ownsBackgroundDownload(downloadContext)) {
+            if (
+                "onLaunch".equals(this.directUpdateMode) &&
+                (downloadContext == null || downloadContext.directUpdate) &&
+                this.ownsBackgroundDownload(downloadContext)
+            ) {
                 this.onLaunchDirectUpdateUsed = true;
             }
             this.sendReadyToJs(this.implementation.getCurrentBundle(), "Update delayed until delay conditions met", true, downloadContext);
@@ -4337,6 +4341,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             return;
         }
         this.implementation.customId = customId;
+        this.updateCheckRetry.close();
         if (customId.isEmpty()) {
             final SharedPreferences.Editor localEditor = this.editPrefs();
             if (localEditor != null) {
@@ -5627,6 +5632,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     /** Reloads the app, rejecting an incompatible pending bundle with VERSION_BELOW_NATIVE and clearing it from the queue. */
     @PluginMethod
     public void reload(final PluginCall call) {
+        this.updateCheckRetry.close();
         startNewThread(() -> {
             try {
                 final BundleInfo current = this.implementation.getCurrentBundle();
@@ -5735,6 +5741,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         try {
             logger.info("Setting next active id " + id);
+            this.updateCheckRetry.close();
             if (!this.implementation.setNextBundle(id)) {
                 logger.error("Set next id failed. Bundle " + id + " does not exist.");
                 call.reject("Set next id failed. Bundle " + id + " does not exist.");
@@ -5751,6 +5758,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (bundle == null || this.implementation == null) {
             return false;
         }
+        this.updateCheckRetry.close();
         final StagedTransition transition = this.stageTrackedTransition(bundle.isBuiltin(), () -> this.implementation.set(bundle));
         if (transition == null) {
             return false;
@@ -5773,6 +5781,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             call.reject("Set called without id");
             return;
         }
+        this.updateCheckRetry.close();
         startNewThread(() -> {
             try {
                 logger.info("Setting active bundle " + id);
@@ -9952,13 +9961,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final boolean plannedDirectUpdate,
         final CapgoUpdater.BackgroundDownloadContext downloadContext
     ) {
-        if (!this.ownsBackgroundDownload(downloadContext)) {
+        if (!this.ownsBackgroundDownload(downloadContext) || this.dropCancelledRecovery(downloadContext)) {
             return false;
         }
         this.consumeOnLaunchDirectUpdateAttempt(plannedDirectUpdate);
         this.clearBackgroundDownloadState();
         this.acceptBackgroundUpdate(downloadContext);
-        this.implementation.setNextBundle(bundleId);
+        this.queueCheckedBundle(bundleId, downloadContext);
         // A current response still completes readiness if the bundle is no longer queueable.
         return true;
     }
@@ -10142,8 +10151,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (!this.clearDirectUpdateDownloadState(downloadTask, downloadContext)) {
             return false;
         }
-        this.implementation.setNextBundle(latest.getId());
+        this.queueCheckedBundle(latest.getId(), downloadContext);
         return true;
+    }
+
+    /** A recovered check never replaces a bundle the app queued after the original check failed. */
+    private void queueCheckedBundle(final String bundleId, final CapgoUpdater.BackgroundDownloadContext downloadContext) {
+        if (downloadContext != null && downloadContext.recovery != null) {
+            this.implementation.setNextBundleKeepingNewer(bundleId, downloadContext.recovery.queueGeneration);
+        } else {
+            this.implementation.setNextBundle(bundleId);
+        }
     }
 
     private synchronized boolean clearDirectUpdateDownloadState(
@@ -10277,25 +10295,52 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return () -> this.mainHandler.removeCallbacks(task);
     }
 
-    /** What an update check asks for: a retry stops when any of it changed since the failed check. */
+    /**
+     * What an update check asks for: a retry stops when any of it changed since the failed check. The other request
+     * fields (device id, native version, encryption key...) are fixed once the plugin is loaded.
+     */
     private String updateCheckIdentity() {
-        return this.updateUrl + "\n" + this.implementation.appId + "\n" + this.implementation.defaultChannel;
+        final BundleInfo current = this.implementation.getCurrentBundle();
+        return String.join(
+            "\n",
+            String.valueOf(this.updateUrl),
+            String.valueOf(this.implementation.appId),
+            String.valueOf(this.implementation.defaultChannel),
+            String.valueOf(this.implementation.customId),
+            current == null ? "" : String.valueOf(current.getVersionName())
+        );
     }
 
-    private boolean canRetryUpdateCheck(final long retryToken) {
+    private boolean isUpdateCheckRetryWanted(final long retryToken) {
         return (
             this.updateCheckRetry.isCurrent(retryToken, this.updateCheckIdentity()) &&
             !this.destroyed &&
             !this.appInBackground &&
             this._isAutoUpdateEnabled() &&
-            !this.shouldBlockAutoUpdateForPreviewSession() &&
-            !this.isDownloadStuckOrTimedOut()
+            !this.shouldBlockAutoUpdateForPreviewSession()
         );
     }
 
-    private void scheduleUpdateCheckRetry(final String identity) {
+    private boolean canRetryUpdateCheck(final long retryToken) {
+        return this.isUpdateCheckRetryWanted(retryToken) && !this.isDownloadStuckOrTimedOut();
+    }
+
+    /**
+     * Silently ends a recovered check that was cancelled before its transfer started. A started transfer continues,
+     * like the one of any other check.
+     */
+    private synchronized boolean dropCancelledRecovery(final CapgoUpdater.BackgroundDownloadContext downloadContext) {
+        if (downloadContext.recovery == null || this.isUpdateCheckRetryWanted(downloadContext.recovery.token)) {
+            return false;
+        }
+        logger.info("Recovered update check was cancelled before its download");
+        this.clearBackgroundDownloadState(downloadContext);
+        return true;
+    }
+
+    private void scheduleUpdateCheckRetry(final String identity, final long queueGeneration) {
         final long delayMs = this.updateCheckRetry.schedule(identity, (retryToken) ->
-            startNewThread(() -> this.retryUpdateCheck(retryToken, identity))
+            startNewThread(() -> this.retryUpdateCheck(retryToken, identity, queueGeneration))
         );
         if (delayMs >= 0) {
             logger.info("Update check could not reach the server, silent retry in " + delayMs + " ms");
@@ -10306,7 +10351,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
      * Asks again after a check that got no HTTP response. The failed check already reported its result and readiness,
      * so nothing is reported here until the server answers; that answer then goes through the normal check.
      */
-    private void retryUpdateCheck(final long retryToken, final String identity) {
+    private void retryUpdateCheck(final long retryToken, final String identity, final long queueGeneration) {
         if (!this.canRetryUpdateCheck(retryToken)) {
             return;
         }
@@ -10315,7 +10360,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
             if (res instanceof CapgoUpdater.NoResponseResult) {
-                this.scheduleUpdateCheckRetry(identity);
+                this.scheduleUpdateCheckRetry(identity, queueGeneration);
                 return;
             }
             final Object kind = res.get("kind");
@@ -10325,17 +10370,21 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
             synchronized (this) {
-                if (this.canRetryUpdateCheck(retryToken) && this.updateCheckRetry.claim(retryToken, this.updateCheckIdentity())) {
-                    this.backgroundDownload(false, res);
+                if (!this.canRetryUpdateCheck(retryToken)) {
+                    return;
+                }
+                final long claimed = this.updateCheckRetry.claim(retryToken, this.updateCheckIdentity());
+                if (claimed >= 0) {
+                    this.backgroundDownload(false, new UpdateCheckRetry.Recovery(res, claimed, queueGeneration));
                 }
             }
         });
         this.updateCheckRetry.attachRequest(retryToken, cancel);
     }
 
-    private void requestLatestForCheck(final Map<String, Object> recoveredResponse, final Callback callback) {
-        if (recoveredResponse != null) {
-            callback.callback(recoveredResponse);
+    private void requestLatestForCheck(final UpdateCheckRetry.Recovery recovery, final Callback callback) {
+        if (recovery != null) {
+            callback.callback(recovery.response);
             return;
         }
         this.implementation.getLatest(this.updateUrl, null, callback);
@@ -10347,10 +10396,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     /**
      * @param foregroundCheck the automatic check of a foreground session, the only one that is retried
-     * @param recoveredResponse answer of a silent retry, used instead of a new request. It never installs directly:
+     * @param recovery answer of a silent retry, used instead of a new request. It never installs directly:
      *     the bundle is queued like in the at-background mode.
      */
-    private synchronized Thread backgroundDownload(final boolean foregroundCheck, final Map<String, Object> recoveredResponse) {
+    private synchronized Thread backgroundDownload(final boolean foregroundCheck, final UpdateCheckRetry.Recovery recovery) {
         if (this.destroyed || this.shouldBlockAutoUpdateForPreviewSession()) {
             return null;
         }
@@ -10358,7 +10407,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             logger.info("Download already in progress, skipping duplicate download request");
             return this.backgroundDownloadTask;
         }
-        final boolean recovered = recoveredResponse != null;
+        final boolean recovered = recovery != null;
         if (!foregroundCheck && !recovered) {
             this.updateCheckRetry.close();
         }
@@ -10371,7 +10420,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             timeoutGeneration,
             initialDirectUpdateAllowed,
             ++this.backgroundCheckSequence,
-            recovered ? this.backgroundDownloadContext : null
+            recovered ? this.backgroundDownloadContext : null,
+            recovery
         );
         this.backgroundDownloadContext = downloadContext;
         this.downloadStartTimeMs = System.currentTimeMillis();
@@ -10391,10 +10441,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
             logger.info("Check for update via: " + CapacitorUpdaterPlugin.this.updateUrl);
             try {
-                CapacitorUpdaterPlugin.this.requestLatestForCheck(recoveredResponse, (res) -> {
-                    if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {
+                CapacitorUpdaterPlugin.this.requestLatestForCheck(recovery, (res) -> {
+                    if (
+                        !CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext) ||
+                        CapacitorUpdaterPlugin.this.dropCancelledRecovery(downloadContext)
+                    ) {
                         return;
                     }
+                    final long queueGeneration = CapacitorUpdaterPlugin.this.implementation.nextBundleGeneration();
                     if (CapacitorUpdaterPlugin.this.shouldBlockAutoUpdateForPreviewSession()) {
                         CapacitorUpdaterPlugin.this.clearBackgroundDownloadState(downloadContext);
                         return;
@@ -10461,7 +10515,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             downloadContext
                         );
                         if (foregroundCheck && res instanceof CapgoUpdater.NoResponseResult) {
-                            CapacitorUpdaterPlugin.this.scheduleUpdateCheckRetry(checkIdentity);
+                            CapacitorUpdaterPlugin.this.scheduleUpdateCheckRetry(checkIdentity, queueGeneration);
                         }
                         return;
                     }
@@ -10999,6 +11053,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                             false,
                                             downloadContext
                                         );
+                                        return;
+                                    }
+                                    if (CapacitorUpdaterPlugin.this.dropCancelledRecovery(downloadContext)) {
                                         return;
                                     }
                                     final int retryCharge = CapacitorUpdaterPlugin.this.implementation.chargeIncompleteDownloadRetry(

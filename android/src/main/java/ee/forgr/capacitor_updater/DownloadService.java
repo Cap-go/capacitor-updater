@@ -401,6 +401,10 @@ public class DownloadService extends Worker {
                 // Network interceptor: runs once per hop, so a redirect to http is rejected here too.
                 assertHttpsAllowed(chain.request());
                 Response response = chain.proceed(chain.request());
+                CapgoUpdater.ResponseSeen responseSeen = chain.request().tag(CapgoUpdater.ResponseSeen.class);
+                if (responseSeen != null) {
+                    responseSeen.seen = true;
+                }
                 if (isHttpsToHttpRedirect(response)) {
                     if (requiresHttps(chain.request())) {
                         String location = response.header("Location");

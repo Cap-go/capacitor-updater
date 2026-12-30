@@ -342,7 +342,7 @@ import UIKit
         return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
     }
 
-    /// Connection, DNS, offline and timeout failures. Certificate, scheme and protocol errors would only repeat.
+    /// Allowlist: DNS, connect, offline, connection lost and timeout. Everything else is final, in particular TLS.
     static func isTransientNetworkFailure(_ error: Error?) -> Bool {
         if case let .sessionTaskFailed(underlying)? = error as? NetworkError {
             return isTransientNetworkFailure(underlying)
@@ -357,7 +357,6 @@ import UIKit
             NSURLErrorDNSLookupFailed,
             NSURLErrorNetworkConnectionLost,
             NSURLErrorNotConnectedToInternet,
-            NSURLErrorSecureConnectionFailed,
             NSURLErrorInternationalRoamingOff,
             NSURLErrorCallIsActive,
             NSURLErrorDataNotAllowed
@@ -665,6 +664,14 @@ import UIKit
         }
     }
 
+    /// True when no response headers arrived, redirects included. The task keeps the response that the completion
+    /// handler does not get when the body is cut, and its current request changes when it follows a redirect.
+    private static func gotNoResponse(_ task: URLSessionTask) -> Bool {
+        task.response == nil
+            && task.currentRequest?.url == task.originalRequest?.url
+            && task.currentRequest?.httpMethod == task.originalRequest?.httpMethod
+    }
+
     func performRequest(_ request: URLRequest, label: String) -> RequestResult {
         self.performRequest(request, label: label, cancellation: nil)
     }
@@ -678,7 +685,7 @@ import UIKit
         cancellation?.attach(dataTask)
 
         guard let (responseData, httpResponse, requestError) = outcome.wait(timeout: waitTimeout) else {
-            let noHttpResponse = dataTask.response == nil
+            let noHttpResponse = Self.gotNoResponse(dataTask)
             dataTask.cancel()
             logger.error("\(label) timed out after \(Int(waitTimeout))s")
             return RequestResult(data: nil, response: nil, error: nil, timedOut: true, noHttpResponse: noHttpResponse)
@@ -696,8 +703,7 @@ import UIKit
             response: httpResponse,
             error: requestError,
             timedOut: timedOut,
-            // The completion handler gets no response when the body is cut; the task still knows about it.
-            noHttpResponse: dataTask.response == nil && Self.isTransientNetworkFailure(requestError)
+            noHttpResponse: Self.gotNoResponse(dataTask) && Self.isTransientNetworkFailure(requestError)
         )
     }
 

@@ -27,7 +27,8 @@ private final class FakeScheduler {
 }
 
 private final class RetryUpdater: CapgoUpdater {
-    let current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "abc123")
+    let chosen = BundleInfo(id: "chosen-id", version: "3.0.0", status: .PENDING, downloaded: Date(), checksum: "abc123")
+    var current = BundleInfo(id: "current-id", version: "1.0.0", status: .SUCCESS, downloaded: Date(), checksum: "abc123")
     let downloaded = BundleInfo(id: "downloaded-id", version: "2.0.0", status: .PENDING, downloaded: Date(), checksum: "abc123")
     var responses: [AppVersion] = []
     var stats: [String] = []
@@ -35,6 +36,8 @@ private final class RetryUpdater: CapgoUpdater {
     var checks = 0
     var retries = 0
     var downloads = 0
+    var beforeTransfer: () -> Void = {}
+    var onTransfer: () -> Void = {}
     var onRetry: ((RequestCancellation) -> Void)?
 
     override func getLatest(url _: URL, channel _: String?, appIdOverride _: String? = nil) -> AppVersion {
@@ -51,7 +54,13 @@ private final class RetryUpdater: CapgoUpdater {
 
     override func getCurrentBundle() -> BundleInfo { current }
 
-    override func getBundleInfo(id: String?) -> BundleInfo { id == downloaded.getId() ? downloaded : current }
+    override func getBundleInfo(id: String?) -> BundleInfo {
+        [downloaded, chosen].first { $0.getId() == id } ?? current
+    }
+
+    override func getNextBundle() -> BundleInfo? { queued.map { getBundleInfo(id: $0) } }
+
+    override func requireVersionNotBelowBuiltin(_: String) throws { beforeTransfer() }
 
     override func getBundleInfoByVersionName(version _: String) -> BundleInfo? { nil }
 
@@ -75,6 +84,7 @@ private final class RetryUpdater: CapgoUpdater {
     ) throws -> BundleInfo {
         try beforeTransfer?()
         downloads += 1
+        onTransfer()
         return downloaded
     }
 
@@ -114,9 +124,14 @@ private final class RetryPlugin: CapacitorUpdaterPlugin {
     var events: [String] = []
     var readyMessages: [String] = []
     var reloads = 0
+    var onEvent: (String) -> Void = { _ in }
+    var holdWork = false
+    var heldWork: [() -> Void] = []
 
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed _: Bool) {
-        events.append(decodeUpdaterEvent(eventName, data: data).name)
+        let name = decodeUpdaterEvent(eventName, data: data).name
+        events.append(name)
+        onEvent(name)
     }
 
     override func reloadCurrentBundle() -> Bool {
@@ -132,7 +147,13 @@ private final class RetryPlugin: CapacitorUpdaterPlugin {
 
     override func beginDownloadBackgroundTask() {}
 
-    override func runBackgroundDownloadWork(_ work: @escaping () -> Void) { work() }
+    override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
+        if holdWork {
+            heldWork.append(work)
+        } else {
+            work()
+        }
+    }
 
     override func sendReadyToJs(current _: BundleInfo, msg: String) { readyMessages.append(msg) }
 
@@ -194,6 +215,12 @@ final class UpdateCheckRetryTests: XCTestCase {
         response.version = "2.0.0"
         response.url = "https://example.com/update.zip"
         response.checksum = "abc123"
+        return response
+    }
+
+    private func builtin() -> AppVersion {
+        let response = AppVersion()
+        response.version = "builtin"
         return response
     }
 
@@ -300,6 +327,10 @@ final class UpdateCheckRetryTests: XCTestCase {
             ("download", {
                 self.plugin.download(self.makeCall(["url": "https://example.com/a.zip", "version": "3.0.0"]))
             }),
+            ("customId", { self.plugin.setCustomId(self.makeCall(["customId": "user-2"])) }),
+            ("next", { self.plugin.next(self.makeCall(["id": "chosen-id"])) }),
+            ("set", { self.plugin.set(self.makeCall(["id": "chosen-id"])) }),
+            ("reload", { self.plugin.reload(self.makeCall([:])) }),
             ("reset", { _ = self.plugin._reset(toLastSuccessful: false, usePendingBundle: true) })
         ]
         for (name, cause) in causes {
@@ -371,6 +402,98 @@ final class UpdateCheckRetryTests: XCTestCase {
         XCTAssertEqual(updater.retries, 0)
     }
 
+    func testARecoveryKeepsABundleQueuedAfterTheOriginalFailure() {
+        // The app calls next() while the recovered transfer runs.
+        foreground(noResponse(), update())
+        updater.onTransfer = { [plugin] in plugin.next(CAPPluginCall(
+            callbackId: "test", methodName: "next", options: ["id": "chosen-id"], success: { _, _ in }, error: { _ in }
+        )) }
+        scheduler.runNext()
+        XCTAssertEqual(updater.downloads, 1)
+        XCTAssertEqual(updater.queued, "chosen-id")
+
+        // Queued between the failure and the retry by a path that does not end the session.
+        updater.onTransfer = {}
+        for response in [update(), builtin()] {
+            updater.queued = nil
+            foreground(noResponse(), response)
+            updater.queued = "chosen-id"
+            plugin.queuedBundleGeneration &+= 1
+            scheduler.runNext()
+            XCTAssertEqual(updater.queued, "chosen-id", response.version)
+        }
+
+        // A bundle that was already waiting when the check failed is replaced, like by any other check.
+        foreground(noResponse(), update())
+        scheduler.runNext()
+        XCTAssertEqual(updater.queued, "downloaded-id")
+    }
+
+    func testAnAnswerForAnotherUserOrBundleIsIgnored() {
+        let other = BundleInfo(id: "other-id", version: "1.5.0", status: .SUCCESS, downloaded: Date(), checksum: "abc123")
+        let changes: [() -> Void] = [
+            { self.updater.customId = "user-2" },
+            { self.updater.current = other }
+        ]
+        for change in changes {
+            foreground(noResponse(), update())
+            updater.onRetry = { _ in change() }
+            scheduler.runNext()
+            XCTAssertEqual(updater.downloads, 0)
+        }
+    }
+
+    func testCancellationAfterTheAnswerStillStopsTheTransfer() {
+        // Paused before the recovered check runs.
+        foreground(noResponse(), update())
+        var events = plugin.events
+        plugin.holdWork = true
+        scheduler.runNext()
+        plugin.heldWork.removeFirst()() // The retry request: its answer starts the recovered check.
+        plugin.appMovedToBackground()
+        plugin.holdWork = false
+        plugin.heldWork.removeFirst()()
+        XCTAssertEqual(updater.downloads, 0, "background")
+        XCTAssertEqual(plugin.events, events)
+        plugin.heldWork = []
+
+        // Cancelled at the last moment.
+        let causes: [(String, () -> Void)] = [
+            ("background", { self.plugin.appMovedToBackground() }),
+            ("customId", { self.updater.customId = "user-2" }),
+            ("close", { self.plugin.updateCheckRetry.close() })
+        ]
+        for (name, cause) in causes {
+            foreground(noResponse(), update())
+            events = plugin.events
+            updater.beforeTransfer = cause
+            scheduler.runNext()
+            updater.beforeTransfer = {}
+            XCTAssertEqual(updater.downloads, 0, name)
+            XCTAssertNil(updater.queued, name)
+            XCTAssertEqual(plugin.events, events, "dropped silently")
+        }
+
+        let checks = updater.checks
+        foreground(refused("no_new_version_available", status: 200, kind: "up_to_date"))
+        XCTAssertEqual(updater.checks, checks + 1, "The download state was released")
+    }
+
+    func testACheckStartedWhileARecoveryEndsDoesNotDuplicateReadiness() {
+        let upToDate = refused("no_new_version_available", status: 200, kind: "up_to_date")
+        foreground(noResponse(), upToDate, upToDate)
+        XCTAssertEqual(plugin.readyMessages.count, 1)
+        plugin.onEvent = { [plugin] name in
+            if name == "noNeedUpdate" {
+                plugin.onEvent = { _ in }
+                _ = plugin.triggerBackgroundUpdateCheck()
+            }
+        }
+        scheduler.runNext()
+        XCTAssertEqual(updater.checks, 2)
+        XCTAssertEqual(plugin.readyMessages.count, 2, "One per ordinary check, none for the recovery")
+    }
+
     func testBackgroundDuringARunningRetryAbortsItAndIgnoresItsAnswer() {
         foreground(noResponse(), update())
         updater.onRetry = { [plugin] _ in plugin.appMovedToBackground() }
@@ -425,10 +548,17 @@ final class UpdateCheckRetryTests: XCTestCase {
             XCTAssertFalse(real.getLatest(url: url, channel: nil).noHttpResponse)
         }
 
+        server.respond { request in
+            request.path == "/updates"
+                ? .init(status: 302, body: Data(), headers: ["Location": "/moved"])
+                : .init(status: 200, body: Data(), dropConnection: true)
+        }
+        XCTAssertFalse(real.getLatest(url: url, channel: nil).noHttpResponse, "a redirect is an answer")
+
         server.stop()
         XCTAssertTrue(makeRealUpdater().getLatest(url: url, channel: nil).noHttpResponse, "refused")
 
-        for code in [NSURLErrorServerCertificateUntrusted, NSURLErrorAppTransportSecurityRequiresSecureConnection, NSURLErrorCancelled] {
+        for code in [NSURLErrorServerCertificateUntrusted, NSURLErrorSecureConnectionFailed, NSURLErrorUnknown, NSURLErrorAppTransportSecurityRequiresSecureConnection, NSURLErrorCancelled] {
             XCTAssertFalse(CapgoUpdater.isTransientNetworkFailure(NSError(domain: NSURLErrorDomain, code: code)))
         }
     }
