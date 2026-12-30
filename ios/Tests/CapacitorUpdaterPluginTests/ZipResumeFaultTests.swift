@@ -53,7 +53,7 @@ final class ZipResumeFaultTests: XCTestCase {
     private var updaters: [TracingUpdater] = []
     private var statsDir = FileManager.default.temporaryDirectory
     private let cacheFolder = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-        ?? FileManager.default.temporaryDirectory).appendingPathComponent("capgo_downloads")
+                                ?? FileManager.default.temporaryDirectory).appendingPathComponent("capgo_downloads")
     private var url: URL { server.baseURL.appendingPathComponent("bundle.zip") }
 
     override func setUpWithError() throws {
@@ -193,14 +193,16 @@ extension ZipResumeFaultTests {
                 + "\(started) download_zip_complete[attempt_id]; records pending; charged 1; blocked false"
         )
         XCTAssertEqual(
-            try traceFreshAttempt(checksum: checksum) { _ in
+            try traceFreshAttempt(checksum: checksum, configure: { $0.zipInlineRetryMaxRetries = 0 }, response: { _ in
                 .init(status: 200, body: large, truncateBodyAt: cut, chunkSize: cut - 1, chunkDelay: 0.5)
-            },
+            }),
             "network error; requests 1 ranged 0; percents [0, \(cutPercent)]; \(failed)"
         )
         for status in [404, 416, 503] {
             XCTAssertEqual(
-                try traceFreshAttempt(checksum: checksum) { _ in .init(status: status, body: Data("no".utf8)) },
+                try traceFreshAttempt(checksum: checksum, configure: { $0.zipInlineRetryMaxRetries = 0 }, response: { _ in
+                    .init(status: status, body: Data("no".utf8))
+                }),
                 "DownloadError \(status); requests 1 ranged 0; percents [0]; \(failed)"
             )
         }
@@ -210,7 +212,10 @@ extension ZipResumeFaultTests {
                 + "\(started) checksum_fail delete; records ; charged 1; blocked true"
         )
         XCTAssertEqual(
-            try traceFreshAttempt(checksum: checksum, configure: { $0.downloadInactivityTimeoutOverride = 0.3 }, response: { _ in
+            try traceFreshAttempt(checksum: checksum, configure: {
+                $0.downloadInactivityTimeoutOverride = 0.3
+                $0.zipInlineRetryMaxRetries = 0
+            }, response: { _ in
                 .init(status: 200, body: body, waitBeforeResponse: { false }, waitBeforeResponseTimeout: 1)
             }),
             "NSURLErrorDomain -1001; requests 1 ranged 0; percents [0]; \(failed)"
@@ -377,6 +382,7 @@ extension ZipResumeFaultTests {
             let entityTag = ["\"v1\"", "W/\"v1\"", nil].randomElement(using: &generator) ?? nil
             let version = "fault-\(seed)-\(UUID().uuidString)"
             var updater = makeUpdater()
+            updater.zipInlineRetryDelayOverride = { _ in 0 }
             var installed = false
             if Bool.random(using: &generator) {
                 // Half of the scenarios start with what an earlier launch left behind.
@@ -420,7 +426,12 @@ extension ZipResumeFaultTests {
                 let served = log
                 lock.unlock()
                 // URLSession itself repeats a GET that got no response.
-                XCTAssertLessThanOrEqual(served.filter { $0.name != "no response" }.count, 2, "at most one clean restart, " + context(served))
+                let maxRequestsPerAttempt = 1 + updater.zipInlineRetryMaxRetries + 1
+                XCTAssertLessThanOrEqual(
+                    served.filter { $0.name != "no response" }.count,
+                    maxRequestsPerAttempt,
+                    "at most bounded inline retries plus one clean restart, " + context(served)
+                )
                 switch result {
                 case let .success(bundle):
                     installed = true
@@ -441,6 +452,7 @@ extension ZipResumeFaultTests {
                     try killApp(using: &generator)
                     updater.shutdown()
                     updater = makeUpdater()
+                    updater.zipInlineRetryDelayOverride = { _ in 0 }
                 }
             }
             XCTAssertTrue(installed, "seed \(seed)")

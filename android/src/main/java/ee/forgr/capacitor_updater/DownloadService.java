@@ -299,6 +299,17 @@ public class DownloadService extends Worker {
     static final int MANIFEST_MAX_CONCURRENT_FILES = 32;
     static final int MANIFEST_LOW_RAM_CONCURRENT_FILES = 6;
     static final int MAX_ZIP_WORK_RETRIES = 4;
+    static final int MAX_ZIP_INLINE_RETRIES = 2;
+    static final long ZIP_INLINE_RETRY_BASE_DELAY_MS = 250L;
+    static volatile int zipInlineRetryMaxRetries = MAX_ZIP_INLINE_RETRIES;
+    static volatile long zipInlineRetryBaseDelayMs = ZIP_INLINE_RETRY_BASE_DELAY_MS;
+    static final String ZIP_PARTIAL_PREFIX = "partial_zip_";
+    static final String ZIP_PARTIAL_SUFFIX = ".tmp";
+    static final String ZIP_PARTIAL_META_SUFFIX = ".meta";
+    /** Only the newest idle ZIP partial is kept, for two days, matching iOS PR #1144. */
+    static final int MAX_ZIP_PARTIALS = 1;
+    static final long ZIP_PARTIAL_MAX_AGE_MS = 2L * 24L * 60L * 60L * 1000L;
+    static final long MAX_ZIP_PARTIAL_BYTES = 512L * 1024L * 1024L;
     static final int MAX_SETTLEMENT_RETRIES = 3;
     // WorkManager retains this count across process restarts even if preferences lose the
     // settlement counter. Leave room for transfer retries and waits for an old executor.
@@ -311,6 +322,8 @@ public class DownloadService extends Worker {
 
     // A replacement run of the same UUID may start while stopped tasks are still draining.
     private static final Set<File> ACTIVE_MANIFEST_PARTIALS = ConcurrentHashMap.newKeySet();
+    private static final Set<String> ACTIVE_ZIP_PARTIALS = ConcurrentHashMap.newKeySet();
+    private static final Object ZIP_PARTIALS_LOCK = new Object();
 
     // Only the terminal cancellation observer requests deletion. WorkManager also
     // stops workers for rescheduling, in which case the partials must survive.
@@ -2440,22 +2453,29 @@ public class DownloadService extends Worker {
         }
 
         File target = new File(documentsDir, dest);
-        // Use bundle ID in temp file names to prevent collisions when multiple downloads run concurrently
-        File infoFile = new File(documentsDir, "update_" + id + ".dat");
-        File tempFile = new File(documentsDir, "temp_" + id + ".tmp");
+        // Legacy per-attempt temp files (retained for in-flight jobs across upgrade and direct unit tests).
+        File legacyInfoFile = new File(documentsDir, "update_" + id + ".dat");
+        File legacyTempFile = new File(documentsDir, "temp_" + id + ".tmp");
+        File partialDir = zipPartialDirectory(documentsDir);
 
-        // Check available disk space before starting
+        // Check available disk space before starting; reclaim idle partials first so an old partial never blocks an update.
         long availableSpace = checkZipSpaceWithDrain(target.getParentFile(), MIN_ZIP_FREE_BYTES, this::isStopped);
         if (availableSpace < MIN_ZIP_FREE_BYTES) {
-            deleteZipTempFiles(tempFile, infoFile);
-            throw new PreRequestRefusalException("insufficient_disk_space");
+            pruneZipPartials(partialDir, 0);
+            availableSpace = target.getParentFile().getUsableSpace();
+            if (availableSpace < MIN_ZIP_FREE_BYTES) {
+                deleteZipTempFiles(legacyTempFile, legacyInfoFile);
+                throw new PreRequestRefusalException("insufficient_disk_space");
+            }
         }
 
         Response response = null;
         InputStream inputStream = null;
-        BufferedReader reader = null;
         boolean completed = false;
         boolean retryableFailure = false;
+        File keyedPartial = null;
+        File tempFile = legacyTempFile;
+        File infoFile = legacyInfoFile;
 
         try {
             HttpUrl zipUrl = url != null ? HttpUrl.parse(url) : null;
@@ -2463,27 +2483,43 @@ public class DownloadService extends Worker {
                 throw new MalformedURLException("Expected an http or https URL");
             }
 
+            boolean useLegacyTempFiles = legacyTempFile.exists() && legacyInfoFile.exists();
+            String expectedWireSha256 = resolveExpectedZipWireSha256(checksum, sessionKey, publicKey);
+            if (!useLegacyTempFiles && expectedWireSha256 != null) {
+                keyedPartial = claimZipPartial(partialDir, zipUrl, version, expectedWireSha256);
+                if (keyedPartial != null) {
+                    tempFile = keyedPartial;
+                    infoFile = zipPartialMetaFile(keyedPartial);
+                }
+            }
+
             // Reading progress file (if exist)
             long downloadedBytes = 0;
             boolean allowEngine = true;
+            String entityTag = null;
 
-            if (infoFile.exists() && tempFile.exists()) {
-                try {
-                    reader = new BufferedReader(new FileReader(infoFile));
-                    String updateVersion = reader.readLine();
-                    if (updateVersion != null && !updateVersion.equals(version)) {
-                        clearDownloadData(documentsDir, id);
-                    } else {
-                        downloadedBytes = tempFile.length();
+            if (keyedPartial != null) {
+                if (tempFile.isFile() && tempFile.length() > 0) {
+                    downloadedBytes = tempFile.length();
+                    ZipResumeMetadata meta = readZipResumeMetadata(infoFile);
+                    if (meta != null && (meta.version == null || meta.version.equals(version))) {
+                        allowEngine = meta.allowEngine;
+                        entityTag = meta.entityTag;
+                    }
+                } else {
+                    deleteZipTempFiles(tempFile, infoFile);
+                }
+            } else if (useLegacyTempFiles) {
+                ZipResumeMetadata meta = readZipResumeMetadata(infoFile);
+                if (meta != null && meta.version != null && !meta.version.equals(version)) {
+                    clearDownloadData(documentsDir, id);
+                } else {
+                    downloadedBytes = tempFile.length();
+                    if (meta != null) {
                         // An earlier attempt's engine body failed: resume this download on OkHttp, even after the
                         // process-wide cooldown expired, so the retry cannot hit the same engine failure again.
-                        allowEngine = !ZIP_OKHTTP_FALLBACK.equals(reader.readLine());
-                    }
-                } finally {
-                    if (reader != null) {
-                        try {
-                            reader.close();
-                        } catch (Exception ignored) {}
+                        allowEngine = meta.allowEngine;
+                        entityTag = meta.entityTag;
                     }
                 }
             } else {
@@ -2491,12 +2527,44 @@ public class DownloadService extends Worker {
             }
 
             boolean retriedFromZeroAfter416 = false;
+            boolean restartedCleanAfterBadResume = false;
+            boolean resumedFromPartial = false;
+            int inlineRetriesUsed = 0;
+            final long inlineBudgetMs = Math.min(600_000L, Math.max(httpTimeoutMs, 60_000) * 3L);
+            final long inlineDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(inlineBudgetMs);
+
             while (true) {
                 if (isStopped()) {
                     throw new DownloadRetryException("download_stopped");
                 }
+                if (response != null) {
+                    try {
+                        response.close();
+                    } catch (Exception ignored) {}
+                    response = null;
+                }
 
-                response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine));
+                try {
+                    response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine, entityTag));
+                } catch (IOException e) {
+                    if ("download_stopped".equals(e.getMessage()) || isStopped()) {
+                        throw new DownloadRetryException("download_stopped", e);
+                    }
+                    if (isPermanentZipIOException(e)) {
+                        if (isNoSpaceError(e)) {
+                            throw new RuntimeException("insufficient_disk_space", e);
+                        }
+                        throw new RuntimeException(e.getMessage(), e);
+                    }
+                    if (canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)) {
+                        inlineRetriesUsed++;
+                        sleepZipInlineBackoff(inlineRetriesUsed);
+                        downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
+                        retriedFromZeroAfter416 = false;
+                        continue;
+                    }
+                    throw new DownloadRetryException(e.getMessage(), e);
+                }
                 int responseCode = response.code();
 
                 if (responseCode == 416 && downloadedBytes > 0) {
@@ -2505,10 +2573,30 @@ public class DownloadService extends Worker {
                         if (isStopped()) {
                             throw new DownloadRetryException("download_stopped");
                         }
-                        final File finalArchive = new File(documentsDir, dest);
-                        if (!tempFile.renameTo(finalArchive)) {
-                            throw new RuntimeException("Failed to rename temp file to final destination");
+                        String verifiedSha256 = null;
+                        if (keyedPartial != null && expectedWireSha256 != null) {
+                            String fullSha256 = CryptoCipher.calcChecksumOrThrow(tempFile, this::isStopped);
+                            if (!expectedWireSha256.equalsIgnoreCase(fullSha256)) {
+                                response.close();
+                                response = null;
+                                deleteZipTempFiles(tempFile, infoFile);
+                                if (!restartedCleanAfterBadResume) {
+                                    if (logger != null) {
+                                        logger.warn("Resumed zip partial failed checksum after 416; restarting cleanly from byte 0");
+                                    }
+                                    restartedCleanAfterBadResume = true;
+                                    downloadedBytes = 0;
+                                    entityTag = null;
+                                    resumedFromPartial = false;
+                                    retriedFromZeroAfter416 = false;
+                                    continue;
+                                }
+                                throw new RuntimeException("HTTP error: 416");
+                            }
+                            verifiedSha256 = fullSha256;
                         }
+                        final File finalArchive = new File(documentsDir, dest);
+                        moveZipFileToDestination(tempFile, finalArchive, this::isStopped);
                         if (isStopped()) {
                             finalArchive.delete();
                             throw new DownloadRetryException("download_stopped");
@@ -2516,13 +2604,15 @@ public class DownloadService extends Worker {
                         infoFile.delete();
                         completed = true;
                         sendStatsAsync("download_zip_complete", version, java.util.Collections.singletonMap("attempt_id", id));
-                        return null;
+                        return verifiedSha256;
                     }
                     response.close();
                     response = null;
                     deleteZipTempFiles(tempFile, infoFile);
                     if (!retriedFromZeroAfter416) {
                         downloadedBytes = 0;
+                        entityTag = null;
+                        resumedFromPartial = false;
                         retriedFromZeroAfter416 = true;
                         continue;
                     }
@@ -2534,8 +2624,66 @@ public class DownloadService extends Worker {
                     if (responseBody == null) {
                         throw new IOException("Response body is null");
                     }
-                    ZipWritePlan writePlan = planZipResumeWrite(responseCode, downloadedBytes, response.header("Content-Range"));
+                    String contentRangeHeader = response.header("Content-Range");
+                    String contentEncodingHeader = response.header("Content-Encoding");
+                    String responseEtag = validStrongEntityTag(response.header("ETag"));
                     long responseBodyLength = responseBody.contentLength();
+
+                    if (responseCode == HttpURLConnection.HTTP_PARTIAL) {
+                        boolean unusableContinuation = isNonIdentityContentEncoding(contentEncodingHeader);
+                        if (
+                            !unusableContinuation &&
+                            downloadedBytes > 0 &&
+                            entityTag != null &&
+                            responseEtag != null &&
+                            !entityTag.equals(responseEtag)
+                        ) {
+                            unusableContinuation = true;
+                        }
+                        if (
+                            !unusableContinuation &&
+                            keyedPartial != null &&
+                            !isValidZipContinuation(downloadedBytes, contentRangeHeader, responseBodyLength)
+                        ) {
+                            unusableContinuation = true;
+                        }
+                        if (unusableContinuation) {
+                            response.close();
+                            response = null;
+                            if (keyedPartial != null && !restartedCleanAfterBadResume) {
+                                if (logger != null) {
+                                    logger.warn("Unusable 206 continuation for bundle download; restarting cleanly from byte 0");
+                                }
+                                deleteZipTempFiles(tempFile, infoFile);
+                                restartedCleanAfterBadResume = true;
+                                downloadedBytes = 0;
+                                entityTag = null;
+                                resumedFromPartial = false;
+                                retriedFromZeroAfter416 = false;
+                                continue;
+                            }
+                            throw new DownloadRetryException("invalid_content_range");
+                        }
+                    }
+
+                    ZipWritePlan writePlan;
+                    try {
+                        writePlan = planZipResumeWrite(responseCode, downloadedBytes, contentRangeHeader);
+                    } catch (DownloadRetryException planError) {
+                        response.close();
+                        response = null;
+                        if (keyedPartial != null && !restartedCleanAfterBadResume) {
+                            deleteZipTempFiles(tempFile, infoFile);
+                            restartedCleanAfterBadResume = true;
+                            downloadedBytes = 0;
+                            entityTag = null;
+                            resumedFromPartial = false;
+                            retriedFromZeroAfter416 = false;
+                            continue;
+                        }
+                        throw planError;
+                    }
+
                     long contentLength = shouldAppendHttpBody(writePlan.statusCode, writePlan.writeOffset)
                         ? responseBodyLength >= 0
                             ? responseBodyLength + writePlan.writeOffset
@@ -2547,21 +2695,32 @@ public class DownloadService extends Worker {
                     availableSpace = checkZipSpaceWithDrain(new File(documentsDir), requiredBytes, this::isStopped);
                     // Check if we have enough space for the actual file
                     if (contentLength > 0 && availableSpace < contentLength * 2) {
-                        throw new RuntimeException("insufficient_disk_space");
+                        pruneZipPartials(partialDir, 0);
+                        availableSpace = new File(documentsDir).getUsableSpace();
+                        if (availableSpace < contentLength * 2) {
+                            throw new RuntimeException("insufficient_disk_space");
+                        }
                     }
+
+                    String activeEntityTag = writePlan.writeOffset == 0 ? responseEtag : responseEtag != null ? responseEtag : entityTag;
+                    entityTag = activeEntityTag;
 
                     try {
                         inputStream = responseBody.byteStream();
 
-                        if (writePlan.writeOffset == 0 && (downloadedBytes == 0 || !infoFile.exists())) {
-                            writeZipResumeMetadata(infoFile, version, allowEngine);
+                        if (writePlan.writeOffset == 0 || !infoFile.exists() || activeEntityTag != null) {
+                            writeZipResumeMetadata(infoFile, version, allowEngine, activeEntityTag);
                         }
 
                         final int[] lastNotifiedPercent = { 0 };
                         final long totalContentLength = contentLength;
-                        String contentRangeHeader = response.header("Content-Range");
                         boolean freshFullBody =
                             writePlan.writeOffset == 0 && !shouldAppendHttpBody(writePlan.statusCode, writePlan.writeOffset);
+                        if (freshFullBody) {
+                            resumedFromPartial = false;
+                        } else {
+                            resumedFromPartial = true;
+                        }
                         LongConsumer progressCallback = (written) -> {
                             int percent = calcTotalPercent(written, totalContentLength);
                             if (percent > lastNotifiedPercent[0]) {
@@ -2596,15 +2755,36 @@ public class DownloadService extends Worker {
 
                         validateZipDownloadComplete(tempFile, responseCode, contentRangeHeader, writePlan.writeOffset, responseBodyLength);
 
+                        if (resumedFromPartial && keyedPartial != null && expectedWireSha256 != null) {
+                            String fullSha256 = CryptoCipher.calcChecksumOrThrow(tempFile, this::isStopped);
+                            if (!expectedWireSha256.equalsIgnoreCase(fullSha256)) {
+                                response.close();
+                                response = null;
+                                deleteZipTempFiles(tempFile, infoFile);
+                                if (!restartedCleanAfterBadResume) {
+                                    if (logger != null) {
+                                        logger.warn("Resumed zip partial failed checksum; restarting cleanly from byte 0");
+                                    }
+                                    restartedCleanAfterBadResume = true;
+                                    downloadedBytes = 0;
+                                    entityTag = null;
+                                    resumedFromPartial = false;
+                                    retriedFromZeroAfter416 = false;
+                                    continue;
+                                }
+                                streamedSha256 = fullSha256;
+                            } else {
+                                streamedSha256 = fullSha256;
+                            }
+                        }
+
                         // Rename the temp file with the final name (dest), never after a stop request: cleanup of a
                         // cancelled attempt may already have checked that no archive exists.
                         if (isStopped()) {
                             throw new IOException("download_stopped");
                         }
                         final File finalArchive = new File(documentsDir, dest);
-                        if (!tempFile.renameTo(finalArchive)) {
-                            throw new RuntimeException("Failed to rename temp file to final destination");
-                        }
+                        moveZipFileToDestination(tempFile, finalArchive, this::isStopped);
                         if (isStopped()) {
                             // Stopped during the rename: remove the archive this cancelled attempt just produced.
                             finalArchive.delete();
@@ -2618,7 +2798,31 @@ public class DownloadService extends Worker {
                         return streamedSha256;
                     } catch (DownloadRetryException e) {
                         if (Http3.servedByEngine(response)) {
-                            markZipOkHttpFallback(infoFile, version);
+                            allowEngine = false;
+                            markZipOkHttpFallback(infoFile, version, entityTag);
+                        }
+                        if (inputStream != null) {
+                            try {
+                                inputStream.close();
+                            } catch (Exception ignored) {}
+                            inputStream = null;
+                        }
+                        if (response != null) {
+                            try {
+                                response.close();
+                            } catch (Exception ignored) {}
+                            response = null;
+                        }
+                        if (
+                            !"download_stopped".equals(e.getMessage()) &&
+                            !isStopped() &&
+                            canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)
+                        ) {
+                            inlineRetriesUsed++;
+                            sleepZipInlineBackoff(inlineRetriesUsed);
+                            downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
+                            retriedFromZeroAfter416 = false;
+                            continue;
                         }
                         throw e;
                     } catch (OutOfMemoryError e) {
@@ -2627,7 +2831,7 @@ public class DownloadService extends Worker {
                         System.gc();
                         throw new RuntimeException("low_mem_fail");
                     } catch (IOException e) {
-                        if ("download_stopped".equals(e.getMessage())) {
+                        if ("download_stopped".equals(e.getMessage()) || isStopped()) {
                             throw new DownloadRetryException("download_stopped", e);
                         }
                         if (isPermanentZipIOException(e)) {
@@ -2637,7 +2841,27 @@ public class DownloadService extends Worker {
                             throw new RuntimeException(e.getMessage(), e);
                         }
                         if (Http3.servedByEngine(response)) {
-                            markZipOkHttpFallback(infoFile, version);
+                            allowEngine = false;
+                            markZipOkHttpFallback(infoFile, version, entityTag);
+                        }
+                        if (inputStream != null) {
+                            try {
+                                inputStream.close();
+                            } catch (Exception ignored) {}
+                            inputStream = null;
+                        }
+                        if (response != null) {
+                            try {
+                                response.close();
+                            } catch (Exception ignored) {}
+                            response = null;
+                        }
+                        if (canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)) {
+                            inlineRetriesUsed++;
+                            sleepZipInlineBackoff(inlineRetriesUsed);
+                            downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
+                            retriedFromZeroAfter416 = false;
+                            continue;
                         }
                         throw new DownloadRetryException(e.getMessage(), e);
                     } finally {
@@ -2645,8 +2869,20 @@ public class DownloadService extends Worker {
                             try {
                                 inputStream.close();
                             } catch (Exception ignored) {}
+                            inputStream = null;
                         }
                     }
+                } else if (isInlineRetryableHttpStatus(responseCode)) {
+                    response.close();
+                    response = null;
+                    if (canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)) {
+                        inlineRetriesUsed++;
+                        sleepZipInlineBackoff(inlineRetriesUsed);
+                        downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
+                        retriedFromZeroAfter416 = false;
+                        continue;
+                    }
+                    throw new DownloadRetryException("HTTP error: " + responseCode);
                 } else if (isRetryableHttpStatus(responseCode)) {
                     throw new DownloadRetryException("HTTP error: " + responseCode);
                 } else {
@@ -2689,9 +2925,282 @@ public class DownloadService extends Worker {
                     response.close();
                 } catch (Exception ignored) {}
             }
-            if (!completed && !retryableFailure) {
+            if (!completed && (!retryableFailure || !tempFile.isFile() || (keyedPartial != null && tempFile.length() == 0))) {
                 deleteZipTempFiles(tempFile, infoFile);
             }
+            if (keyedPartial != null) {
+                releaseZipPartial(keyedPartial);
+            }
+        }
+    }
+
+    private boolean canInlineRetryZip(int inlineRetriesUsed, long inlineDeadlineNanos) {
+        return !isStopped() && inlineRetriesUsed < Math.max(0, zipInlineRetryMaxRetries) && System.nanoTime() < inlineDeadlineNanos;
+    }
+
+    private void sleepZipInlineBackoff(int retryAttempt) {
+        long baseMs = Math.max(0L, zipInlineRetryBaseDelayMs);
+        long delayMs = baseMs * retryAttempt;
+        if (delayMs <= 0L) {
+            if (isStopped() || Thread.currentThread().isInterrupted()) {
+                throw new DownloadRetryException("download_stopped");
+            }
+            return;
+        }
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs);
+        while (true) {
+            if (isStopped() || Thread.currentThread().isInterrupted()) {
+                throw new DownloadRetryException("download_stopped");
+            }
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
+            if (remainingMs <= 0L) {
+                return;
+            }
+            try {
+                Thread.sleep(Math.min(50L, remainingMs));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DownloadRetryException("download_stopped", e);
+            }
+        }
+    }
+
+    private static void moveZipFileToDestination(File tempFile, File finalArchive, BooleanSupplier shouldStop) throws IOException {
+        if (tempFile.renameTo(finalArchive)) {
+            return;
+        }
+        // Cross-filesystem fallback (e.g. cacheDir on a separate mount from filesDir).
+        copyFileChannel(tempFile, finalArchive, shouldStop);
+        if (tempFile.exists() && !tempFile.delete()) {
+            tempFile.deleteOnExit();
+        }
+    }
+
+    private File zipPartialDirectory(String documentsDir) {
+        Context ctx = getApplicationContext();
+        File cacheDir = ctx != null ? ctx.getCacheDir() : null;
+        if (cacheDir != null) {
+            File dir = new File(cacheDir, "capgo_downloads");
+            if (dir.isDirectory() || dir.mkdirs()) {
+                return dir;
+            }
+        }
+        return new File(documentsDir);
+    }
+
+    static boolean isZipPartialFileName(@Nullable String fileName) {
+        return (
+            fileName != null &&
+            fileName.startsWith(ZIP_PARTIAL_PREFIX) &&
+            (fileName.endsWith(ZIP_PARTIAL_SUFFIX) || fileName.endsWith(ZIP_PARTIAL_META_SUFFIX))
+        );
+    }
+
+    static String zipPartialFileName(HttpUrl url, String version, String wireSha256) {
+        String strippedUrl = url.newBuilder().query(null).fragment(null).build().toString();
+        String key = (version != null ? version : "") + "\n" + strippedUrl + "\n" + wireSha256.toLowerCase(java.util.Locale.ROOT);
+        byte[] keyBytes = key.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            digest.update(keyBytes);
+            return ZIP_PARTIAL_PREFIX + CryptoCipher.digestToHex(digest) + ZIP_PARTIAL_SUFFIX;
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm not available", e);
+        }
+    }
+
+    static File zipPartialMetaFile(File partialFile) {
+        String name = partialFile.getName();
+        String base = name.endsWith(ZIP_PARTIAL_SUFFIX) ? name.substring(0, name.length() - ZIP_PARTIAL_SUFFIX.length()) : name;
+        return new File(partialFile.getParentFile(), base + ZIP_PARTIAL_META_SUFFIX);
+    }
+
+    @Nullable
+    static String resolveExpectedZipWireSha256(String checksum, String sessionKey, String publicKey) {
+        if (checksum == null || checksum.isEmpty()) {
+            return null;
+        }
+        if (publicKey != null && !publicKey.isEmpty()) {
+            if (!CryptoCipher.isValidSessionKey(sessionKey)) {
+                return null;
+            }
+            try {
+                CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(checksum, publicKey);
+                return CryptoCipher.isSha256Hex(signed.ciphertext) ? signed.ciphertext.toLowerCase(java.util.Locale.ROOT) : null;
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        return CryptoCipher.isSha256Hex(checksum) ? checksum.toLowerCase(java.util.Locale.ROOT) : null;
+    }
+
+    @Nullable
+    static File claimZipPartial(File dir, HttpUrl url, String version, String wireSha256) {
+        if (dir == null || url == null || wireSha256 == null || wireSha256.isEmpty()) {
+            return null;
+        }
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            return null;
+        }
+        String name = zipPartialFileName(url, version, wireSha256);
+        synchronized (ZIP_PARTIALS_LOCK) {
+            if (!ACTIVE_ZIP_PARTIALS.add(name)) {
+                return null;
+            }
+            File partial = new File(dir, name);
+            File meta = zipPartialMetaFile(partial);
+            long cutoff = System.currentTimeMillis() - ZIP_PARTIAL_MAX_AGE_MS;
+            if (partial.exists() && (partial.lastModified() < cutoff || partial.length() > MAX_ZIP_PARTIAL_BYTES)) {
+                deleteZipTempFiles(partial, meta);
+            }
+            pruneIdleZipPartialsLocked(dir, Math.max(0, MAX_ZIP_PARTIALS - 1));
+            return partial;
+        }
+    }
+
+    static void releaseZipPartial(@Nullable File partial) {
+        if (partial == null) {
+            return;
+        }
+        synchronized (ZIP_PARTIALS_LOCK) {
+            ACTIVE_ZIP_PARTIALS.remove(partial.getName());
+            File meta = zipPartialMetaFile(partial);
+            if (!partial.isFile() || partial.length() == 0) {
+                deleteZipTempFiles(partial, meta);
+            } else {
+                pruneIdleZipPartialsLocked(partial.getParentFile(), MAX_ZIP_PARTIALS);
+            }
+        }
+    }
+
+    static int pruneZipPartials(@Nullable File dir, int keeping) {
+        if (dir == null || !dir.isDirectory()) {
+            return 0;
+        }
+        synchronized (ZIP_PARTIALS_LOCK) {
+            return pruneIdleZipPartialsLocked(dir, keeping);
+        }
+    }
+
+    private static int pruneIdleZipPartialsLocked(@Nullable File dir, int keeping) {
+        if (dir == null || !dir.isDirectory()) {
+            return 0;
+        }
+        File[] entries = dir.listFiles((d, name) -> isZipPartialFileName(name));
+        if (entries == null || entries.length == 0) {
+            return 0;
+        }
+        long cutoff = System.currentTimeMillis() - ZIP_PARTIAL_MAX_AGE_MS;
+        List<File> idlePartials = new ArrayList<>();
+        List<File> metaFiles = new ArrayList<>();
+        for (File entry : entries) {
+            String name = entry.getName();
+            if (name.endsWith(ZIP_PARTIAL_SUFFIX)) {
+                if (!ACTIVE_ZIP_PARTIALS.contains(name)) {
+                    idlePartials.add(entry);
+                }
+            } else if (name.endsWith(ZIP_PARTIAL_META_SUFFIX)) {
+                metaFiles.add(entry);
+            }
+        }
+        idlePartials.sort((a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        int deleted = 0;
+        int limit = Math.max(0, keeping);
+        for (int i = 0; i < idlePartials.size(); i++) {
+            File partial = idlePartials.get(i);
+            if (i >= limit || partial.lastModified() < cutoff || partial.length() > MAX_ZIP_PARTIAL_BYTES) {
+                deleteZipTempFiles(partial, zipPartialMetaFile(partial));
+                deleted++;
+            }
+        }
+        // Remove orphaned .meta sidecars whose .tmp no longer exists and is not active.
+        for (File meta : metaFiles) {
+            String metaName = meta.getName();
+            String tmpName = metaName.substring(0, metaName.length() - ZIP_PARTIAL_META_SUFFIX.length()) + ZIP_PARTIAL_SUFFIX;
+            if (!ACTIVE_ZIP_PARTIALS.contains(tmpName) && !new File(dir, tmpName).exists()) {
+                meta.delete();
+            }
+        }
+        return deleted;
+    }
+
+    /** If-Range only accepts one strong ETag: a quoted string of visible ASCII without quotes inside. */
+    static boolean isStrongEntityTag(@Nullable String entityTag) {
+        if (entityTag == null) {
+            return false;
+        }
+        int len = entityTag.length();
+        if (len < 2 || len > 1024 || entityTag.charAt(0) != '"' || entityTag.charAt(len - 1) != '"') {
+            return false;
+        }
+        for (int i = 1; i < len - 1; i++) {
+            char c = entityTag.charAt(i);
+            if (c == '"' || c < 0x21 || c > 0x7E) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Nullable
+    static String validStrongEntityTag(@Nullable String entityTag) {
+        return isStrongEntityTag(entityTag) ? entityTag : null;
+    }
+
+    static boolean isNonIdentityContentEncoding(@Nullable String contentEncoding) {
+        if (contentEncoding == null) {
+            return false;
+        }
+        String trimmed = contentEncoding.trim();
+        return !trimmed.isEmpty() && !"identity".equalsIgnoreCase(trimmed);
+    }
+
+    static boolean isValidZipContinuation(long downloadedBytes, @Nullable String contentRangeHeader, long contentLength) {
+        ContentRangeInfo range = parseContentRange(contentRangeHeader);
+        if (range == null) {
+            return false;
+        }
+        if (range.start != downloadedBytes && range.start != 0L) {
+            return false;
+        }
+        long expectedSpan = range.end - range.start + 1L;
+        if (contentLength >= 0L && contentLength != expectedSpan) {
+            return false;
+        }
+        return range.total < 0L || range.total == range.end + 1L;
+    }
+
+    static final class ZipResumeMetadata {
+
+        @Nullable
+        final String version;
+
+        final boolean allowEngine;
+
+        @Nullable
+        final String entityTag;
+
+        ZipResumeMetadata(@Nullable String version, boolean allowEngine, @Nullable String entityTag) {
+            this.version = version;
+            this.allowEngine = allowEngine;
+            this.entityTag = entityTag;
+        }
+    }
+
+    @Nullable
+    static ZipResumeMetadata readZipResumeMetadata(@Nullable File infoFile) {
+        if (infoFile == null || !infoFile.isFile()) {
+            return null;
+        }
+        try (BufferedReader reader = new BufferedReader(new FileReader(infoFile))) {
+            String version = reader.readLine();
+            String second = reader.readLine();
+            String third = reader.readLine();
+            boolean allowEngine = !ZIP_OKHTTP_FALLBACK.equals(second);
+            String entityTag = validStrongEntityTag(third);
+            return new ZipResumeMetadata(version, allowEngine, entityTag);
+        } catch (IOException e) {
+            return null;
         }
     }
 
@@ -2705,10 +3214,14 @@ public class DownloadService extends Worker {
 
     /** Same request; {@code allowEngine} false keeps it on OkHttp (a retry after an engine body failed). */
     static Response executeZipRequest(HttpUrl url, long downloadedBytes, boolean allowEngine) throws IOException {
-        return newZipCall(url, downloadedBytes, allowEngine).execute();
+        return newZipCall(url, downloadedBytes, allowEngine, null).execute();
     }
 
     static Call newZipCall(HttpUrl url, long downloadedBytes, boolean allowEngine) {
+        return newZipCall(url, downloadedBytes, allowEngine, null);
+    }
+
+    static Call newZipCall(HttpUrl url, long downloadedBytes, boolean allowEngine, @Nullable String entityTag) {
         // Zip can stall longer than a JSON API call; keep a floor so
         // responseTimeout cannot shrink large-bundle downloads.
         int zipTimeoutMs = Math.max(httpTimeoutMs, 60_000);
@@ -2718,7 +3231,7 @@ public class DownloadService extends Worker {
             .readTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .build();
-        return zipClient.newCall(zipRequest(url, downloadedBytes, allowEngine));
+        return zipClient.newCall(zipRequest(url, downloadedBytes, allowEngine, entityTag));
     }
 
     static long parseUnsatisfiedContentRangeTotal(String contentRange) {
@@ -2733,12 +3246,7 @@ public class DownloadService extends Worker {
         if (totalPart.isEmpty() || "*".equals(totalPart)) {
             return -1;
         }
-        try {
-            long total = Long.parseLong(totalPart);
-            return total >= 0 ? total : -1;
-        } catch (NumberFormatException e) {
-            return -1;
-        }
+        return parseStrictNonNegativeLong(totalPart);
     }
 
     static boolean isNoSpaceError(Throwable error) {
@@ -2801,12 +3309,21 @@ public class DownloadService extends Worker {
     }
 
     static Request zipRequest(HttpUrl url, long downloadedBytes, boolean allowEngine) {
+        return zipRequest(url, downloadedBytes, allowEngine, null);
+    }
+
+    static Request zipRequest(HttpUrl url, long downloadedBytes, boolean allowEngine, @Nullable String entityTag) {
         Request.Builder builder = new Request.Builder().url(url);
         if (allowEngine) {
             Http3.markDownload(builder);
         }
         if (downloadedBytes > 0) {
             builder.header("Range", "bytes=" + downloadedBytes + "-");
+            // Offsets are only valid on unencoded wire bytes, and Cronet HttpEngine ignores Accept-Encoding.
+            Http3.markIdentityEncoding(builder);
+            if (isStrongEntityTag(entityTag)) {
+                builder.header("If-Range", entityTag);
+            }
         }
         return builder.build();
     }
@@ -2816,19 +3333,35 @@ public class DownloadService extends Worker {
 
     /** Writes ZIP resume metadata with version and current transport selection. */
     static void writeZipResumeMetadata(File infoFile, String version, boolean allowEngine) throws IOException {
+        writeZipResumeMetadata(infoFile, version, allowEngine, null);
+    }
+
+    /** Writes ZIP resume metadata with version, transport selection, and optional strong ETag. */
+    static void writeZipResumeMetadata(File infoFile, String version, boolean allowEngine, @Nullable String entityTag) throws IOException {
+        String validTag = validStrongEntityTag(entityTag);
         try (BufferedWriter out = new BufferedWriter(new FileWriter(infoFile))) {
             out.write(String.valueOf(version));
-            if (!allowEngine) {
+            if (!allowEngine || validTag != null) {
                 out.newLine();
-                out.write(ZIP_OKHTTP_FALLBACK);
+                if (!allowEngine) {
+                    out.write(ZIP_OKHTTP_FALLBACK);
+                }
+                if (validTag != null) {
+                    out.newLine();
+                    out.write(validTag);
+                }
             }
         }
     }
 
     /** Records, next to the partial ZIP, that its retries must skip the engine. Best effort: a failed write keeps the engine. */
     static void markZipOkHttpFallback(File infoFile, String version) {
+        markZipOkHttpFallback(infoFile, version, null);
+    }
+
+    static void markZipOkHttpFallback(File infoFile, String version, @Nullable String entityTag) {
         try {
-            writeZipResumeMetadata(infoFile, version, false);
+            writeZipResumeMetadata(infoFile, version, false, entityTag);
         } catch (IOException e) {
             if (logger != null) {
                 logger.debug("Cannot record the OkHttp fallback for the zip retry: " + e.getMessage());
@@ -2836,8 +3369,29 @@ public class DownloadService extends Worker {
         }
     }
 
+    static boolean isInlineRetryableHttpStatus(int responseCode) {
+        return responseCode >= 500 || responseCode == 408;
+    }
+
     static boolean isRetryableHttpStatus(int responseCode) {
         return responseCode >= 500 || responseCode == 408 || responseCode == 429;
+    }
+
+    private static long parseStrictNonNegativeLong(String text) {
+        if (text == null || text.isEmpty()) {
+            return -1L;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1L;
+            }
+        }
+        try {
+            return Long.parseLong(text);
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
     }
 
     static long parseContentRangeStart(String contentRange) {
@@ -2850,29 +3404,33 @@ public class DownloadService extends Worker {
             return null;
         }
         String trimmed = contentRange.trim();
-        if (!trimmed.startsWith("bytes ")) {
+        if (!trimmed.regionMatches(true, 0, "bytes ", 0, "bytes ".length())) {
             return null;
         }
         int slash = trimmed.indexOf('/');
-        if (slash < 0) {
+        if (slash < 0 || trimmed.indexOf('/', slash + 1) >= 0) {
             return null;
         }
         int dash = trimmed.indexOf('-', 6);
-        if (dash < 0 || dash >= slash) {
+        if (dash < 0 || dash >= slash || (trimmed.indexOf('-', dash + 1) >= 0 && trimmed.indexOf('-', dash + 1) < slash)) {
             return null;
         }
-        try {
-            long start = Long.parseLong(trimmed.substring(6, dash).trim());
-            long end = Long.parseLong(trimmed.substring(dash + 1, slash).trim());
-            String totalPart = trimmed.substring(slash + 1).trim();
-            long total = "*".equals(totalPart) ? -1 : Long.parseLong(totalPart);
-            if (end < start) {
+        long start = parseStrictNonNegativeLong(trimmed.substring(6, dash));
+        long end = parseStrictNonNegativeLong(trimmed.substring(dash + 1, slash));
+        if (start < 0 || end < start) {
+            return null;
+        }
+        String totalPart = trimmed.substring(slash + 1);
+        long total;
+        if ("*".equals(totalPart)) {
+            total = -1L;
+        } else {
+            total = parseStrictNonNegativeLong(totalPart);
+            if (total <= 0L || end >= total) {
                 return null;
             }
-            return new ContentRangeInfo(start, end, total);
-        } catch (NumberFormatException e) {
-            return null;
         }
+        return new ContentRangeInfo(start, end, total);
     }
 
     static void validateZipDownloadComplete(
@@ -5182,13 +5740,14 @@ public class DownloadService extends Worker {
     }
 
     /**
-     * Clean up old temporary files (both .tmp and update_*.dat files)
+     * Clean up old temporary files (both .tmp and update_*.dat files).
+     * Keyed resumable ZIP partials have their own two-day expiry and count cap.
      */
     private void cleanupOldTempFiles(File directory) {
         if (directory == null || !directory.exists()) return;
 
         File[] tempFiles = directory.listFiles(
-            (dir, name) -> name.endsWith(".tmp") || (name.startsWith("update_") && name.endsWith(".dat"))
+            (dir, name) -> !isZipPartialFileName(name) && (name.endsWith(".tmp") || (name.startsWith("update_") && name.endsWith(".dat")))
         );
         if (tempFiles != null) {
             long oneHourAgo = System.currentTimeMillis() - 3600000;
@@ -5198,6 +5757,7 @@ public class DownloadService extends Worker {
                 }
             }
         }
+        pruneZipPartials(directory, MAX_ZIP_PARTIALS);
     }
 
     // A temporary file older than this process belongs to a killed run: no live copy can still use it.

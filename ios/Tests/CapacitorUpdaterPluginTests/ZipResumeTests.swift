@@ -93,7 +93,7 @@ final class ZipResumeTests: XCTestCase {
     private var checksum = ""
     private var statsDir = FileManager.default.temporaryDirectory
     private let cacheFolder = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-        ?? FileManager.default.temporaryDirectory).appendingPathComponent("capgo_downloads")
+                                ?? FileManager.default.temporaryDirectory).appendingPathComponent("capgo_downloads")
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -203,6 +203,8 @@ final class ZipResumeTests: XCTestCase {
     }
 
     func testRepeatedDropsContinueWhereTheyStopped() throws {
+        // Disable inline retries so this test explicitly verifies cross-attempt resume across separate calls.
+        updater.zipInlineRetryMaxRetries = 0
         files.entityTag = "\"v1\""
         files.dropAt = [files.body.count / 2, files.body.count * 8 / 10]
         var offsets = [0]
@@ -353,11 +355,14 @@ final class ZipResumeTests: XCTestCase {
     }
 
     func testHttpErrorsKeepThePartialOnlyWhenTheyAreTemporary() throws {
-        for (status, kept) in [(404, false), (410, false), (403, false), (429, true), (503, true)] {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        for (status, kept, expectedRequests) in [(404, false, 1), (410, false, 1), (403, false, 1), (429, true, 1), (503, true, 3)] {
+            let before = server.requests.count
             try plantPartial(files.body.prefix(1_500_000))
             server.respond { _ in .init(status: status, body: Data("error".utf8)) }
             XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, status) }
             XCTAssertEqual(partials().map { size($0) }, kept ? [1_500_000] : [], "HTTP \(status)")
+            XCTAssertEqual(server.requests.count - before, expectedRequests, "HTTP \(status)")
         }
     }
 
@@ -403,7 +408,8 @@ final class ZipResumeTests: XCTestCase {
         for index in 0..<4 {
             _ = try plant("other\(index)", age: Double(index))
         }
-        files.dropAt = [files.body.count / 2]
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        files.dropAt = [files.body.count / 2, files.body.count * 2 / 3, files.body.count * 3 / 4]
         XCTAssertThrowsError(try download())
         XCTAssertEqual(partials().count, CapgoUpdater.maxZipPartials)
     }
@@ -429,6 +435,7 @@ final class ZipResumeTests: XCTestCase {
         }
         let versions = [version + "-a", version + "-b"]
         let updaters = [makeUpdater(), makeUpdater()]
+        updaters.forEach { $0.zipInlineRetryMaxRetries = 0 }
         defer {
             for (updater, version) in zip(updaters, versions) {
                 updater.resetIncompleteDownloadRetryCount(version: version)
@@ -524,6 +531,70 @@ final class ZipResumeTests: XCTestCase {
         let damaged = Array("\"unterminated".utf8)
         XCTAssertEqual(setxattr(file.path, "app.capgo.etag", damaged, damaged.count, 0, 0), 0)
         XCTAssertNil(CapgoUpdater.loadEntityTag(at: file), "a damaged stored tag is never sent")
+    }
+
+    func testInlineRetryRecoversSingleAndDoubleDropsOnFirstCall() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        files.entityTag = "\"v-inline\""
+        files.dropAt = [files.body.count / 3, files.body.count * 4 / 5]
+
+        assertInstalled(try downloadInBackground())
+        XCTAssertEqual(server.requests.count, 3)
+        XCTAssertNil(server.requests[0].headers["range"])
+        XCTAssertNotNil(server.requests[1].headers["range"])
+        XCTAssertEqual(server.requests[1].headers["if-range"], "\"v-inline\"")
+        XCTAssertEqual(server.requests[1].headers["accept-encoding"], "identity")
+        XCTAssertNotNil(server.requests[2].headers["range"])
+        XCTAssertEqual(server.requests[2].headers["if-range"], "\"v-inline\"")
+        XCTAssertEqual(updater.count("download_zip_start"), 1)
+        XCTAssertEqual(updater.count("download_zip_complete"), 1)
+        let errors = updater.list(raw: true).filter { $0.getVersionName() == version && $0.isErrorStatus() }
+        XCTAssertTrue(errors.isEmpty, "inline recovery must not record an ERROR bundle")
+    }
+
+    func testInlineRetryExhaustionPreservesPartialForNextAttempt() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        files.entityTag = "\"v-exhaust\""
+        files.dropAt = [files.body.count / 3, files.body.count / 2, files.body.count * 4 / 5]
+
+        XCTAssertThrowsError(try download()) { XCTAssertFalse($0 is ObjectSavableError, "\($0)") }
+        XCTAssertEqual(server.requests.count, 3)
+        XCTAssertEqual(partials().count, 1)
+        let preserved = size(partials().first)
+        XCTAssertGreaterThan(preserved, files.body.count / 2)
+
+        assertInstalled(try download())
+        XCTAssertEqual(server.requests.count, 4)
+        XCTAssertEqual(server.requests[3].headers["range"], "bytes=\(preserved)-")
+        XCTAssertEqual(server.requests[3].headers["if-range"], "\"v-exhaust\"")
+    }
+
+    func testInlineRetryRecoversTransient503() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        let body = files.body
+        let lock = NSLock()
+        var attempts = 0
+        server.respond { _ in
+            lock.lock()
+            attempts += 1
+            let current = attempts
+            lock.unlock()
+            return current == 1 ? .init(status: 503, body: Data("busy".utf8)) : .init(status: 200, body: body)
+        }
+        assertInstalled(try download())
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertEqual(updater.count("download_zip_start"), 1)
+    }
+
+    func testInlineRetrySkipsWhenRemainingOverallTimeoutCannotFitBackoff() throws {
+        files.dropAt = [files.body.count / 2]
+        updater.downloadOverallTimeoutOverride = 1.0
+        updater.zipInlineRetryDelayOverride = { _ in 2.0 }
+        let started = ProcessInfo.processInfo.systemUptime
+        XCTAssertThrowsError(try download())
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 1.5)
+        XCTAssertEqual(server.requests.count, 1)
+        XCTAssertEqual(partials().count, 1)
     }
 
     deinit {

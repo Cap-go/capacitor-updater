@@ -1932,6 +1932,10 @@ public class CapgoUpdater {
             }
         }
         this.sweepOrphanedZipTempFiles();
+        final Context ctx = this.context();
+        if (ctx != null && ctx.getCacheDir() != null) {
+            DownloadService.pruneZipPartials(new File(ctx.getCacheDir(), "capgo_downloads"), DownloadService.MAX_ZIP_PARTIALS);
+        }
     }
 
     private static String extractZipTempBundleId(final String fileName) {
