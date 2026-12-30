@@ -3234,7 +3234,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let sessionKey = call.getString("sessionKey", "")
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let res = self.implementation.missingBundleFilesResult(manifest: manifest, sessionKey: sessionKey)
             self.resolveCall(call, data: res)
         }
@@ -3258,7 +3258,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let version = call.getString("version")
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let res = self.implementation.getBundleDownloadSize(updateUrl: updateUrl, version: version, manifest: manifest)
             self.resolveCall(call, data: res)
         }
@@ -3454,7 +3454,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func unsetChannel(_ call: CAPPluginCall) {
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate", false)
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let configDefaultChannel = self.configuredDefaultChannel()
             var localPersistenceFailed = false
             let res = self.implementation.unsetChannel(
@@ -3515,7 +3515,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         let triggerAutoUpdate = call.getBool("triggerAutoUpdate") ?? false
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let (res, persisted) = self.setChannelWithLockedPersistence(channel: channel)
             if res.error != "" {
                 // Fire channelPrivate event if channel doesn't allow self-assignment
@@ -3561,7 +3561,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func getChannel(_ call: CAPPluginCall) {
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let configDefaultChannel = self.configuredDefaultChannel()
             var localPersistenceFailed = false
             let res = self.implementation.getChannel(
@@ -3593,7 +3593,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func listChannels(_ call: CAPPluginCall) {
         self.saveCallForAsyncHandling(call)
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let res = self.implementation.listChannels()
             if res.error != "" {
                 self.rejectCall(call, message: res.error, code: "LISTCHANNELS_FAILED", data: [
