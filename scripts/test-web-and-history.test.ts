@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 
 import { CapacitorUpdaterWeb } from '../src/web';
+import { asString, MAX_FIELD_CHARS, truncateText } from '../src/webview-stats-shared';
 
 type Listener = (event: unknown) => void;
 
@@ -2432,5 +2433,65 @@ describe('src/web.ts', () => {
     expect(caught).toBeInstanceOf(Error);
     expect((caught as Error).message).toBe('Cannot listChannels in web');
     expect((caught as { error?: string }).error).toBe('platform_not_supported');
+  });
+});
+
+describe('src/webview-stats-shared.ts bounded array truncation', () => {
+  it('matches truncateText(arr.join(","), MAX_FIELD_CHARS) across edge cases and 200k-element arrays', () => {
+    const cyclic: unknown[] = ['head'];
+    cyclic.push(cyclic, 'tail');
+    const shared = [1, 2];
+    const customJoin = Object.assign(['x', 'y'], { join: () => 'custom-joined' });
+    const sparseFive = new Array(5);
+    const sparseExact = new Array(MAX_FIELD_CHARS + 1);
+    const sparseOver = new Array(MAX_FIELD_CHARS + 2);
+    const big200k = Array.from({ length: 200_000 }, (_, i) => `item-${i}`);
+    const customToString = { toString: () => 'rendered-obj' };
+
+    const cases: unknown[][] = [
+      [],
+      ['only'],
+      ['a', 'b', 3, true, 4n],
+      [null, undefined, 'mid', null, undefined],
+      sparseFive,
+      sparseExact,
+      sparseOver,
+      [1, [2, [3, null, undefined, 4]], 5],
+      [shared, shared],
+      cyclic,
+      [customToString, { toString: () => '' }, customToString],
+      customJoin,
+      ['a'.repeat(MAX_FIELD_CHARS)],
+      ['a'.repeat(MAX_FIELD_CHARS), ''],
+      ['a'.repeat(MAX_FIELD_CHARS - 1), ''],
+      ['a'.repeat(MAX_FIELD_CHARS - 1), 'x'],
+      ['a'.repeat(MAX_FIELD_CHARS - 2), 'xy'],
+      ['a'.repeat(MAX_FIELD_CHARS + 50)],
+      [['b'.repeat(MAX_FIELD_CHARS)], ''],
+      big200k,
+    ];
+
+    for (const arr of cases) {
+      expect(asString(arr)).toBe(truncateText(arr.join(','), MAX_FIELD_CHARS));
+    }
+
+    // Symbol elements throw in Array.prototype.join(',') and must still yield '' via asString.
+    expect(asString([Symbol('boom')])).toBe('');
+  });
+
+  it('stops iterating large arrays once MAX_FIELD_CHARS is exceeded', () => {
+    let accessedAfterCutoff = 0;
+    const arr: unknown[] = new Array(50_000).fill('abcdefghij');
+    Object.defineProperty(arr, 10_000, {
+      get() {
+        accessedAfterCutoff += 1;
+        return 'should-not-visit';
+      },
+    });
+
+    const result = asString(arr);
+    expect(result).toHaveLength(MAX_FIELD_CHARS + 3);
+    expect(result.endsWith('...')).toBe(true);
+    expect(accessedAfterCutoff).toBe(0);
   });
 });

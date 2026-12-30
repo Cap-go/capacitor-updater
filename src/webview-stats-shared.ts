@@ -55,6 +55,67 @@ export function getReportsSentCount(win: CapStatsWindow): number {
   return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? count : 0;
 }
 
+function appendArrayTruncated(
+  arr: readonly unknown[],
+  limit: number,
+  state: { out: string },
+  seen: Set<unknown> | null,
+): boolean {
+  for (let i = 0; i < arr.length; i++) {
+    if (i > 0) {
+      if (state.out.length >= limit) {
+        return true;
+      }
+      state.out += ',';
+    }
+    const el = arr[i];
+    if (el === null || el === undefined) {
+      continue;
+    }
+    let rendered: string;
+    if (typeof el === 'string') {
+      rendered = el;
+    } else if (typeof el === 'number' || typeof el === 'boolean' || typeof el === 'bigint') {
+      rendered = `${el}`;
+    } else if (Array.isArray(el) && el.toString === Array.prototype.toString && el.join === Array.prototype.join) {
+      const active = seen ?? new Set<unknown>([arr]);
+      if (active.has(el)) {
+        continue;
+      }
+      active.add(el);
+      const exceeded = appendArrayTruncated(el, limit, state, active);
+      active.delete(el);
+      if (exceeded) {
+        return true;
+      }
+      continue;
+    } else {
+      rendered = `${el as string}`;
+    }
+    if (rendered.length === 0) {
+      continue;
+    }
+    const remaining = limit - state.out.length;
+    if (rendered.length > remaining) {
+      if (remaining > 0) {
+        state.out += rendered.slice(0, remaining);
+      }
+      return true;
+    }
+    state.out += rendered;
+  }
+  return false;
+}
+
+function formatArrayValue(value: readonly unknown[], maxChars: number): string {
+  if (value.join !== Array.prototype.join) {
+    return truncateText(value.join(','), maxChars);
+  }
+  const state = { out: '' };
+  const exceeded = appendArrayTruncated(value, maxChars, state, null);
+  return exceeded ? `${state.out}...` : state.out;
+}
+
 function formatObjectValue(value: object): string {
   if ('message' in value) {
     const msg = (value as { message?: unknown }).message;
@@ -69,7 +130,7 @@ function formatObjectValue(value: object): string {
     return truncateText(value.href, MAX_FIELD_CHARS);
   }
   if (Array.isArray(value)) {
-    return truncateText(value.join(','), MAX_FIELD_CHARS);
+    return formatArrayValue(value, MAX_FIELD_CHARS);
   }
   const customToString = (value as { toString?: unknown }).toString;
   if (typeof customToString === 'function' && customToString !== Object.prototype.toString) {
