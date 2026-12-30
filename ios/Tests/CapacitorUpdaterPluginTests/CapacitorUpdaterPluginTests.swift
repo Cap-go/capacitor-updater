@@ -3552,38 +3552,124 @@ class CapacitorUpdaterTests: XCTestCase {
         ]
     }
 
-    func testManifestOutageReleasesLaunchSplashAndDefersTheInstall() throws {
+    /// Runs the retries of any download, related or not, through an outage. False means it gave up after the quick attempts.
+    private func ridesOutManifestOutage(_ plugin: CapacitorUpdaterPlugin, seconds: TimeInterval) -> Bool {
+        var now: TimeInterval = 0
+        let retries = ManifestRetries(
+            clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { plugin.isLaunchWaitingForUpdate() }
+        )
+        var attempt = 1
+        while now < seconds {
+            guard retries.wait(afterAttempt: attempt, cleanGetFallback: false) else {
+                XCTAssertEqual(attempt, ManifestRetries.quickAttempts)
+                return false
+            }
+            attempt += 1
+        }
+        return true
+    }
+
+    func testManifestRetriesNeverChangeALaunchThatWaits() throws {
+        // `atInstall` clears its own flag as soon as the check starts.
+        for (mode, timeoutMs) in [("always", 5000), ("always", 0), ("atInstall", 0)] {
+            let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: mode)
+            defer { implementation.onDownloadStart = nil; clearDelayStorage() }
+            testPlugin.setWasRecentlyInstalledOrUpdatedForTesting(true)
+            testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: timeoutMs)
+            useManifestResponse(implementation)
+            XCTAssertTrue(ridesOutManifestOutage(testPlugin, seconds: 5), "no launch is waiting yet")
+            let splashTimer = testPlugin.hasSplashscreenTimeoutScheduledForTesting()
+            implementation.onDownloadStart = {
+                XCTAssertFalse(self.ridesOutManifestOutage(testPlugin, seconds: 1))
+                XCTAssertFalse(self.ridesOutManifestOutage(testPlugin, seconds: 5))
+                XCTAssertEqual(testPlugin.hasSplashscreenTimeoutScheduledForTesting(), splashTimer)
+            }
+
+            testPlugin.backgroundDownload()
+
+            XCTAssertEqual(implementation.downloadCalls, 1)
+            XCTAssertEqual(testPlugin.reloadCalls, 1, "the direct update still installs immediately")
+            XCTAssertTrue(ridesOutManifestOutage(testPlugin, seconds: 5), "the launch no longer waits")
+        }
+    }
+
+    func testManifestRetriesRideOutDropsOnceTheSplashTimedOut() throws {
         let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: "always")
         defer { implementation.onDownloadStart = nil; clearDelayStorage() }
         useManifestResponse(implementation)
-        var released: [Bool?] = []
         implementation.onDownloadStart = {
-            // Every waiting file asks.
-            released.append(implementation.releaseLaunchForManifestRetry?())
-            released.append(implementation.releaseLaunchForManifestRetry?())
+            // The next cycle clears the timeout flag, but this check still cannot install directly.
+            self.resumeAfterSplashTimeout(testPlugin)
+            XCTAssertTrue(self.ridesOutManifestOutage(testPlugin, seconds: 5))
         }
 
         testPlugin.backgroundDownload()
 
-        XCTAssertEqual(released, [true, true])
-        XCTAssertNil(implementation.releaseLaunchForManifestRetry)
-        XCTAssertFalse(testPlugin.hasSplashscreenTimeoutScheduledForTesting())
+        XCTAssertEqual(implementation.downloadCalls, 1)
         XCTAssertEqual(testPlugin.reloadCalls, 0)
-        assertDeferredBundleInstallsOnNextBackground(plugin: testPlugin, implementation: implementation, expectedBundleId: "downloaded-id")
     }
 
-    func testManifestOutageKeepsQuickRetriesWhenTheSplashHasNoTimeout() throws {
-        let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: "always")
+    func testManifestRetriesRideOutDropsInTheDefaultBackgroundMode() throws {
+        let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: "false")
         defer { implementation.onDownloadStart = nil; clearDelayStorage() }
-        testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 0)
         useManifestResponse(implementation)
-        var released: [Bool?] = []
-        implementation.onDownloadStart = { released.append(implementation.releaseLaunchForManifestRetry?()) }
+        implementation.onDownloadStart = {
+            XCTAssertTrue(self.ridesOutManifestOutage(testPlugin, seconds: 1))
+            XCTAssertTrue(self.ridesOutManifestOutage(testPlugin, seconds: 5))
+        }
 
         testPlugin.backgroundDownload()
 
-        XCTAssertEqual(released, [false])
-        XCTAssertEqual(testPlugin.reloadCalls, 1, "the direct update still installs immediately")
+        XCTAssertEqual(implementation.downloadCalls, 1)
+    }
+
+    func testLaunchThatJoinsAManualManifestDownloadKeepsQuickRetries() throws {
+        let manifest = [
+            ManifestEntry(file_name: "index.html", file_hash: "hash", download_url: "https://example.com/index.html")
+        ]
+        let latest = AppVersion()
+        latest.version = "2.0.0"
+        latest.url = "https://example.com/m"
+        latest.manifest = manifest
+        let downloadEntered = OnceSignal()
+        let waiterJoined = OnceSignal()
+        let allowFinish = OnceSignal()
+        let updater = CoalescingDownloadCapgoUpdater()
+        updater.setLogger(Logger.quietForTests())
+        updater.currentBundleValue = makeOnlyDownloadBundle(id: "current-id", version: "1.0.0", status: .SUCCESS)
+        updater.latestResponse = latest
+        // No bundle value: the download fails, so the launch ends without a reload.
+        updater.onManifestDownloadStart = {
+            downloadEntered.signal()
+            _ = allowFinish.wait(timeout: .now() + 5.0)
+        }
+        let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+        testPlugin.implementation = updater
+        testPlugin.configureDirectUpdateModeForTesting("always")
+        testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 0)
+        testPlugin.setUpdateUrlForTesting("https://example.com/channel")
+        testPlugin.onCoalesceWaiterJoinedForTesting = { _ in waiterJoined.signal() }
+        let manualDone = expectation(description: "manual download finished")
+        let launchDone = expectation(description: "launch finished")
+        launchDone.assertForOverFulfill = false
+        testPlugin.onSendReadyToJs = { _ in launchDone.fulfill() }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { manualDone.fulfill() }
+            _ = try? testPlugin.downloadBundleForTesting(
+                urlString: "https://example.com/m", version: "2.0.0", sessionKey: "", checksum: "", manifestEntries: manifest
+            )
+        }
+        XCTAssertEqual(downloadEntered.wait(timeout: .now() + 5.0), .success)
+        XCTAssertTrue(ridesOutManifestOutage(testPlugin, seconds: 5), "a manual download alone gets the longer waits")
+
+        testPlugin.backgroundDownload()
+        XCTAssertEqual(waiterJoined.wait(timeout: .now() + 5.0), .success)
+        XCTAssertFalse(ridesOutManifestOutage(testPlugin, seconds: 1))
+        XCTAssertFalse(ridesOutManifestOutage(testPlugin, seconds: 5))
+
+        allowFinish.signal()
+        wait(for: [manualDone, launchDone], timeout: 5.0)
     }
 
     /// Control for the expired case: without a splash timeout, `always` installs the download immediately.

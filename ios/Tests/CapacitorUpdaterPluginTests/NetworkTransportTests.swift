@@ -1077,9 +1077,9 @@ final class NetworkTransportTests: XCTestCase {
     func testManifestKeepsQuickAttemptsWhileALaunchWaits() throws {
         try withOutageUpdater(files: 1) { updater, download in
             var asked = 0
-            updater.releaseLaunchForManifestRetry = {
+            updater.isLaunchWaitingForUpdate = {
                 asked += 1
-                return false
+                return true
             }
             updater.status = { _, _ in 503 }
             XCTAssertThrowsError(try download())
@@ -1090,7 +1090,7 @@ final class NetworkTransportTests: XCTestCase {
 
     func testManifestFlappingFilesShareOneOutageBudget() {
         var now: TimeInterval = 0
-        let retries = ManifestRetries(clock: { now }, pause: { now += $0 }, shouldStop: { false }, releaseLaunch: { true })
+        let retries = ManifestRetries(clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { false })
         func fails(_ tries: Int) -> Bool {
             (1...tries).allSatisfy { retries.wait(afterAttempt: $0, cleanGetFallback: false) }
         }

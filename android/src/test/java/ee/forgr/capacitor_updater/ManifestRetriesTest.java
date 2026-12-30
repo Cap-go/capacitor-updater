@@ -7,6 +7,7 @@ import static org.mockito.Mockito.*;
 import android.content.Context;
 import androidx.work.Data;
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -183,7 +184,7 @@ public class ManifestRetriesTest {
 
     @Test
     public void flappingFilesShareOneOutageBudget() throws Exception {
-        ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> true);
+        ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false);
         int recovered = 0;
         // Every file would need all of its attempts.
         while (recovered < 500 && fails(retries, ManifestRetries.MAX_ATTEMPTS - 1)) {
@@ -197,20 +198,31 @@ public class ManifestRetriesTest {
     }
 
     @Test
-    public void launchWaitingOnTheDownloadKeepsTheQuickAttemptsOnly() throws Exception {
-        AtomicInteger asked = new AtomicInteger();
-        ManifestRetries retries = new ManifestRetries(
-            ManifestRetries.MAX_ATTEMPTS,
-            () -> false,
-            () -> {
-                asked.incrementAndGet();
-                return false;
-            }
-        );
-        assertTrue(fails(retries, ManifestRetries.QUICK_ATTEMPTS - 1));
-        assertEquals("quick waits must not touch the launch", 0, asked.get());
-        assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS, () -> false));
-        assertEquals(1, asked.get());
+    public void waitingLaunchKeepsTheQuickAttemptsOnlyAndIsNeverChanged() throws Exception {
+        CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
+        Field loaded = CapacitorUpdaterPlugin.class.getDeclaredField("loadedPlugin");
+        Field instance = CapacitorUpdaterPlugin.class.getDeclaredField("instanceLoaded");
+        loaded.setAccessible(true);
+        instance.setAccessible(true);
+        Object oldLoaded = loaded.get(null);
+        Object oldInstance = instance.get(null);
+        loaded.set(null, new WeakReference<>(plugin));
+        instance.set(null, true);
+        try {
+            when(plugin.isLaunchWaitingForUpdate()).thenReturn(true);
+            serve((path) -> 503);
+            assertFails(manifest(1), false);
+            assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
+            verify(plugin, times(1)).isLaunchWaitingForUpdate();
+            verifyNoMoreInteractions(plugin);
+
+            when(plugin.isLaunchWaitingForUpdate()).thenReturn(false);
+            now.set(0);
+            assertRecovers(DROP, 5_000);
+        } finally {
+            loaded.set(null, oldLoaded);
+            instance.set(null, oldInstance);
+        }
     }
 
     /** Fails tries 1..n of one file in a row; false once the policy gives up. */

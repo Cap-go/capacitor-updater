@@ -288,8 +288,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private Boolean isPreviousMainActivity = true;
 
     private volatile Thread backgroundDownloadTask;
-    // Guarded by this. Check readiness and accepted update work have separate owners.
-    private CapgoUpdater.BackgroundDownloadContext backgroundDownloadContext;
+    // Written under this; volatile for isLaunchWaitingForUpdate(). Check readiness and accepted update work have separate owners.
+    private volatile CapgoUpdater.BackgroundDownloadContext backgroundDownloadContext;
     private CapgoUpdater.BackgroundDownloadContext backgroundUpdateContext;
     private long backgroundCheckSequence;
     private long acceptedBackgroundCheckSequence;
@@ -2596,20 +2596,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
-     * A manifest download is about to wait out a network outage. Launch must not wait with it: act as if
-     * autoSplashscreenTimeout elapsed now, so the bundle installs later. False if a direct update still holds launch.
+     * True while the launch splash, or a direct update that may still install, waits on an update check. Manifest
+     * retries read it from download threads to keep their waits short; it never changes launch state.
      */
-    boolean releaseLaunchForManifestRetry() {
+    boolean isLaunchWaitingForUpdate() {
         synchronized (this.splashscreenTimeoutLock) {
-            if (!this.launchSplashAttemptActive || this.launchSplashInstallStarted) {
-                return this.implementation == null || !Boolean.TRUE.equals(this.implementation.directUpdate);
-            }
-            this.pauseSplashscreenTimeoutLocked();
-            this.expireLaunchSplashAttemptLocked();
+            if (this.launchSplashAttemptActive) return true;
         }
-        logger.info("Update download is waiting for the network, hiding splashscreen");
-        this.hideSplashscreen();
-        return true;
+        final CapgoUpdater.BackgroundDownloadContext check = this.backgroundDownloadContext;
+        return (
+            check != null &&
+            this.downloadStartTimeMs > 0 &&
+            this.isDirectUpdateCurrentlyAllowed(check.directUpdate, check.timeoutGeneration)
+        );
     }
 
     private long getSplashscreenTimeoutGeneration() {

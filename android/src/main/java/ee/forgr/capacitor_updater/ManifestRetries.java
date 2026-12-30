@@ -36,19 +36,19 @@ final class ManifestRetries {
 
     private final int maxAttempts;
     private final BooleanSupplier downloadFailed;
-    private final BooleanSupplier releaseLaunch;
+    private final BooleanSupplier launchWaiting;
     private boolean inOutage = false;
     private long outageStartedAt = 0L;
     private long spentMs = 0L;
 
     /**
      * @param downloadFailed true once another file failed for good
-     * @param releaseLaunch asked before each wait longer than the quick ones; false if a launch still waits on this download
+     * @param launchWaiting read before each wait longer than the quick ones; true keeps a waiting launch from waiting longer
      */
-    ManifestRetries(int maxAttempts, BooleanSupplier downloadFailed, BooleanSupplier releaseLaunch) {
+    ManifestRetries(int maxAttempts, BooleanSupplier downloadFailed, BooleanSupplier launchWaiting) {
         this.maxAttempts = maxAttempts;
         this.downloadFailed = downloadFailed;
-        this.releaseLaunch = releaseLaunch;
+        this.launchWaiting = launchWaiting;
     }
 
     /** Waits before the next try of a file whose try number {@code attempt} failed. False means give up. */
@@ -57,7 +57,7 @@ final class ManifestRetries {
         // Jitter only lengthens the wait, so the shortest file still covers the whole window.
         final long delay = base + ThreadLocalRandom.current().nextLong(base / 4 + 1);
         final boolean withinBudget = enterOutage(delay);
-        if (attempt >= QUICK_ATTEMPTS && (attempt >= maxAttempts || !withinBudget || !releaseLaunch.getAsBoolean())) {
+        if (attempt >= QUICK_ATTEMPTS && (attempt >= maxAttempts || !withinBudget || launchWaiting.getAsBoolean())) {
             return false;
         }
         for (long left = delay; left > 0; left -= STEP_MS) {

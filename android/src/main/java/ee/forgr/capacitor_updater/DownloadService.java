@@ -1543,9 +1543,9 @@ public class DownloadService extends Worker {
         }
     }
 
-    private static boolean releaseLaunchForManifestRetry() {
+    private static boolean isLaunchWaitingForUpdate() {
         CapacitorUpdaterPlugin plugin = CapacitorUpdaterPlugin.currentPlugin();
-        return plugin == null || plugin.releaseLaunchForManifestRetry();
+        return plugin != null && plugin.isLaunchWaitingForUpdate();
     }
 
     private void handleManifestDownload(
@@ -1738,7 +1738,7 @@ public class DownloadService extends Worker {
             final ManifestRetries retries = new ManifestRetries(
                 workManagerRetry ? ManifestRetries.QUICK_ATTEMPTS : ManifestRetries.MAX_ATTEMPTS,
                 hasError::get,
-                DownloadService::releaseLaunchForManifestRetry
+                DownloadService::isLaunchWaitingForUpdate
             );
             ExecutorService executor = Executors.newFixedThreadPool(Math.min(maxConcurrent, Math.max(1, totalFiles)));
             registerManifestExecutor(dest, executor);
@@ -2661,7 +2661,7 @@ public class DownloadService extends Worker {
             relativeName,
             decodeSemaphore,
             this::isStopped,
-            new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> true)
+            new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false)
         );
     }
 

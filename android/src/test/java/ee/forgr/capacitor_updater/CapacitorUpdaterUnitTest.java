@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.zip.ZipEntry;
@@ -12283,42 +12284,89 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
-    public void testManifestOutageReleasesLaunchSplashAndDefersTheInstall() throws Exception {
-        assertManifestOutageReleasesLaunch(10_000, true);
+    public void testManifestRetriesNeverChangeALaunchWithASplashTimeout() throws Exception {
+        assertManifestRetriesDuringLaunch("always", 10_000, true);
     }
 
     @Test
-    public void testManifestOutageKeepsQuickRetriesWhenTheSplashHasNoTimeout() throws Exception {
-        assertManifestOutageReleasesLaunch(0, false);
+    public void testManifestRetriesStayQuickForALaunchWithoutASplashTimeout() throws Exception {
+        assertManifestRetriesDuringLaunch("always", 0, true);
+        // This mode clears its own flag as soon as the check starts.
+        assertManifestRetriesDuringLaunch("atInstall", 0, true);
     }
 
-    private void assertManifestOutageReleasesLaunch(final int timeoutMs, final boolean released) throws Exception {
+    @Test
+    public void testManifestRetriesRideOutDropsInTheDefaultBackgroundMode() throws Exception {
+        assertManifestRetriesDuringLaunch("atBackground", 10_000, false);
+    }
+
+    /** Runs the retries of any download, related or not, while the launch check of {@code mode} is running. */
+    private void assertManifestRetriesDuringLaunch(final String mode, final int timeoutMs, final boolean launchWaits) throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);
-            MockedConstruction<Handler> handlerConstruction = mockConstruction(Handler.class)
+            MockedConstruction<Handler> handlers = mockConstruction(Handler.class)
         ) {
             looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
 
-            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
-            plugin.implementation = new CapgoUpdater(null);
-            plugin.setLoggerForTesting(mock(Logger.class));
-            plugin.setAutoUpdateModeForTesting("always");
+            final QueuedInstallPlugin plugin = queuedInstallPlugin(new CapgoUpdater(null), new ArrayList<>());
+            plugin.setAutoUpdateModeForTesting(mode);
+            setPrivateField(plugin, "wasRecentlyInstalledOrUpdated", true);
             setPrivateField(plugin, "autoSplashscreen", true);
             setPrivateField(plugin, "autoSplashscreenTimeout", timeoutMs);
+            assertTrue("no launch is waiting yet", ridesOutManifestOutage(plugin, 5_000));
+
             plugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting();
-            assertEquals(released, plugin.hasSplashscreenTimeoutScheduledForTesting());
+            invokeBackgroundDownload(plugin);
+            final boolean splashTimer = plugin.hasSplashscreenTimeoutScheduledForTesting();
+            final Object generation = getPrivateField(plugin, "splashscreenTimeoutGeneration");
+            final Object directUpdate = plugin.implementation.directUpdate;
+            assertEquals(launchWaits && timeoutMs > 0, splashTimer);
 
-            assertEquals(released, plugin.releaseLaunchForManifestRetry());
+            assertEquals(launchWaits, plugin.isLaunchWaitingForUpdate());
+            assertEquals(!launchWaits, ridesOutManifestOutage(plugin, 1_000));
+            assertEquals(!launchWaits, ridesOutManifestOutage(plugin, 5_000));
 
-            assertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting());
-            assertEquals("a released launch installs the bundle later", !released, plugin.shouldUseDirectUpdateForTesting());
-            assertEquals(!released, plugin.implementation.directUpdate);
-            // The other waiting files ask too.
-            assertEquals(released, plugin.releaseLaunchForManifestRetry());
+            // The retries only looked.
+            assertEquals(splashTimer, plugin.hasSplashscreenTimeoutScheduledForTesting());
+            assertEquals(generation, getPrivateField(plugin, "splashscreenTimeoutGeneration"));
+            assertEquals(directUpdate, plugin.implementation.directUpdate);
+            assertEquals(false, getPrivateField(plugin, "autoSplashscreenTimedOut"));
 
-            // Without a direct update nothing waits on the download.
-            plugin.setAutoUpdateModeForTesting("atBackground");
-            assertTrue(plugin.releaseLaunchForManifestRetry());
+            if (splashTimer) {
+                final ArgumentCaptor<Runnable> timeout = ArgumentCaptor.forClass(Runnable.class);
+                verify(handlers.constructed().get(0)).postDelayed(timeout.capture(), eq((long) timeoutMs));
+                timeout.getValue().run();
+            } else {
+                final Method finishCheck = CapacitorUpdaterPlugin.class.getDeclaredMethod("clearBackgroundDownloadState");
+                finishCheck.setAccessible(true);
+                finishCheck.invoke(plugin);
+            }
+            assertTrue("the launch no longer waits", ridesOutManifestOutage(plugin, 5_000));
+        }
+    }
+
+    private static boolean ridesOutManifestOutage(final CapacitorUpdaterPlugin plugin, final long outageMs) throws Exception {
+        final java.util.function.LongSupplier clock = ManifestRetries.clock;
+        final ManifestRetries.Pause pause = ManifestRetries.pause;
+        final AtomicLong now = new AtomicLong();
+        ManifestRetries.clock = now::get;
+        ManifestRetries.pause = now::addAndGet;
+        try {
+            final ManifestRetries retries = new ManifestRetries(
+                ManifestRetries.MAX_ATTEMPTS,
+                () -> false,
+                plugin::isLaunchWaitingForUpdate
+            );
+            for (int attempt = 1; now.get() < outageMs; attempt++) {
+                if (!retries.await(attempt, () -> false)) {
+                    assertEquals(ManifestRetries.QUICK_ATTEMPTS, attempt);
+                    return false;
+                }
+            }
+            return true;
+        } finally {
+            ManifestRetries.clock = clock;
+            ManifestRetries.pause = pause;
         }
     }
 

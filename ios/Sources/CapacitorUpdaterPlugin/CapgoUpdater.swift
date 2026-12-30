@@ -153,8 +153,8 @@ import UIKit
     // Replaced in unit tests only.
     internal var manifestRetryClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     internal var manifestRetryPause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
-    /// Set around a manifest download that a launch may wait on; see `ManifestRetries.releaseLaunch`.
-    internal var releaseLaunchForManifestRetry: (() -> Bool)?
+    /// Set once by the plugin; see `ManifestRetries`. Read from download threads.
+    internal var isLaunchWaitingForUpdate: () -> Bool = { false }
     // Guarded by statsQueueLock. True when the queue may hold events that the last file write did not include.
     private var statsUnsaved = false
     private let pendingStatsFileName = "capgo_pending_stats.json"
@@ -3403,7 +3403,7 @@ import UIKit
             clock: manifestRetryClock,
             pause: manifestRetryPause,
             shouldStop: { [weak self] in hasError.value || (self?.isStatsStopped() ?? true) },
-            releaseLaunch: releaseLaunchForManifestRetry ?? { true }
+            launchWaiting: isLaunchWaitingForUpdate
         )
 
         for task in tasks {

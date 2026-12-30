@@ -21,24 +21,24 @@ final class ManifestRetries {
     private let clock: () -> TimeInterval
     private let pause: (TimeInterval) -> Void
     private let shouldStop: () -> Bool
-    private let releaseLaunch: () -> Bool
+    private let launchWaiting: () -> Bool
     private let lock = NSLock()
     private var outageStartedAt: TimeInterval?
     private var spent: TimeInterval = 0
 
     /// - Parameters:
     ///   - shouldStop: true once the download failed or was cancelled.
-    ///   - releaseLaunch: asked before each wait longer than the quick ones; false if a launch still waits on this download.
+    ///   - launchWaiting: read before each wait longer than the quick ones; true keeps a waiting launch from waiting longer.
     init(
         clock: @escaping () -> TimeInterval,
         pause: @escaping (TimeInterval) -> Void,
         shouldStop: @escaping () -> Bool,
-        releaseLaunch: @escaping () -> Bool
+        launchWaiting: @escaping () -> Bool
     ) {
         self.clock = clock
         self.pause = pause
         self.shouldStop = shouldStop
-        self.releaseLaunch = releaseLaunch
+        self.launchWaiting = launchWaiting
     }
 
     /// Waits before the next try of a file whose try number `attempt` failed. False means give up.
@@ -48,7 +48,7 @@ final class ManifestRetries {
         let delay = base + Double.random(in: 0...(base / 4))
         let withinBudget = enterOutage(delay: delay)
         if attempt >= Self.quickAttempts && !cleanGetFallback {
-            guard attempt < Self.maxAttempts, withinBudget, releaseLaunch() else {
+            guard attempt < Self.maxAttempts, withinBudget, !launchWaiting() else {
                 return false
             }
         }

@@ -394,6 +394,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private let splashscreenTimeoutStateLock = NSLock()
     private var splashscreenTimeoutGeneration = 0
     private var splashscreenTimedOut = false
+    /// Splash generation of each running update check that planned a direct update.
+    private var launchCheckGenerations: [Int] = []
     private var autoSplashscreenTimedOut: Bool {
         get {
             splashscreenTimeoutStateLock.lock()
@@ -863,6 +865,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             nativeBuildVersionChanged: nativeBuildVersionChanged
         )
 
+        self.implementation.isLaunchWaitingForUpdate = { [weak self] in self?.isLaunchWaitingForUpdate() ?? false }
         // Downloads (including shake-menu / CapgoUpdater entry points) wait on this gate.
         self.implementation.beforeDownload = { [weak self] in
             try self?.waitForCleanupIfNeeded()
@@ -4890,20 +4893,27 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return !splashscreenTimedOut && splashscreenTimeoutGeneration == timeoutGeneration
     }
 
-    /// A manifest download is about to wait out a network outage. Launch must not wait with it: act as if
-    /// autoSplashscreenTimeout elapsed now, so the bundle installs later. False if a direct update still holds launch.
-    private func releaseLaunchForManifestRetry(timeoutGeneration: Int) -> Bool {
-        guard self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration) else {
-            return true
+    /// Records a check whose direct update holds the launch. Pair with `endLaunchCheck`.
+    private func beginLaunchCheck(timeoutGeneration: Int) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        launchCheckGenerations.append(timeoutGeneration)
+    }
+
+    private func endLaunchCheck(timeoutGeneration: Int) {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        if let index = launchCheckGenerations.firstIndex(of: timeoutGeneration) {
+            launchCheckGenerations.remove(at: index)
         }
-        guard self.autoSplashscreen, self.autoSplashscreenTimeout > 0 else {
-            return false
-        }
-        self.recordSplashscreenTimeout()
-        self.cancelSplashscreenTimeout()
-        self.logger.info("Update download is waiting for the network, hiding splashscreen")
-        self.hideSplashscreen()
-        return true
+    }
+
+    /// True while a direct update that may still install waits on an update check, including one that joined another
+    /// download. Manifest retries read it to keep their waits short; it never changes launch state.
+    func isLaunchWaitingForUpdate() -> Bool {
+        splashscreenTimeoutStateLock.lock()
+        defer { splashscreenTimeoutStateLock.unlock() }
+        return !splashscreenTimedOut && launchCheckGenerations.contains(splashscreenTimeoutGeneration)
     }
 
     private func scheduleSplashscreenTimeout() {
@@ -6005,7 +6015,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return .unavailable
         }
 
+        if plannedDirectUpdate {
+            self.beginLaunchCheck(timeoutGeneration: timeoutGeneration)
+        }
         self.runBackgroundDownloadWork {
+            defer {
+                if plannedDirectUpdate {
+                    self.endLaunchCheck(timeoutGeneration: timeoutGeneration)
+                }
+            }
             #if CAPGO_UPDATER_PREVIEW
             if self.shouldBlockAutoUpdateForPreviewSession() {
                 self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId)
@@ -6489,11 +6507,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                                 }
                             }
                             if let manifest = effectiveManifest {
-                                self.implementation.releaseLaunchForManifestRetry = { [weak self] in
-                                    guard plannedDirectUpdate, let self else { return true }
-                                    return self.releaseLaunchForManifestRetry(timeoutGeneration: timeoutGeneration)
-                                }
-                                defer { self.implementation.releaseLaunchForManifestRetry = nil }
                                 return try self.implementation.downloadManifestWithTransferHook(
                                     manifest: manifest,
                                     version: latestVersionName,
