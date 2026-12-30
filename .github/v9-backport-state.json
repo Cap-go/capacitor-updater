@@ -1,6 +1,6 @@
 {
-  "lastReviewedMainSha": "31e81126fdbcaf6f2e9fcda9bd405830d3fdc9e0",
-  "updatedAt": "2026-12-30T02:02:42.098Z",
+  "lastReviewedMainSha": "957d7c58b9c022878045bcf57b0ddc0e2ad7b790",
+  "updatedAt": "2026-12-30T07:40:45.271Z",
   "entries": {
     "180775cdcb73f375e4507e4f1f826c20d2b830fd": {
       "status": "skipped",
@@ -234,6 +234,20 @@
       "reason": "skip-backport-trailer",
       "subject": "chore: drop OS version guards below the Capacitor 9 minimums (#1108)",
       "updatedAt": "2026-12-30T02:02:42.098Z"
+    },
+    "487fc8619db715edc2d8798c5b988f6dd8ce8b1e": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "protected-paths-only",
+      "subject": "ci: enforce Java 21 in Android build (#1109)",
+      "updatedAt": "2026-12-30T07:40:45.263Z"
+    },
+    "957d7c58b9c022878045bcf57b0ddc0e2ad7b790": {
+      "status": "skipped",
+      "method": "skip",
+      "reason": "protected-paths-only",
+      "subject": "chore(deps): update actions/checkout action to v7 (#1101)",
+      "updatedAt": "2026-12-30T07:40:45.271Z"
     }
   }
 }
