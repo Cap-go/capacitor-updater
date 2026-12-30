@@ -316,6 +316,24 @@ public class CurrentBundleReuseTest {
     }
 
     @Test
+    public void retryAfterKillSweepsDeadReuseTempsWithoutDeletingLiveHardlinkedTemps() throws Exception {
+        JSONArray manifest = new JSONArray().put(entry("assets/a.js", "same", "same"));
+        File assets = new File(context.getFilesDir(), "staging_reuse_killed/assets");
+        File deadReuse = new File(assets, "capgo-reuse-deadbeef-1.tmp");
+        File liveReuse = new File(assets, "capgo-reuse-" + DownloadService.REUSE_TEMP_INSTANCE + "-999999.tmp");
+        write(deadReuse, "partial-from-dead-process");
+        write(liveReuse, "in-flight-hardlink-from-current-process");
+        // Simulate a hardlinked live temp that inherited an old source mtime, and a dead temp with a fresh mtime.
+        assertTrue(liveReuse.setLastModified(System.currentTimeMillis() - 2 * 3600_000L));
+
+        install(manifest, "reuse_killed");
+
+        assertFalse("dead-process reuse temp must be swept", deadReuse.exists());
+        assertTrue("live-process reuse temp must not be swept even with old mtime", liveReuse.exists());
+        assertContent(assets, "a.js", "same");
+    }
+
+    @Test
     public void modifiedFilePerformsZeroDestinationMutations() throws Exception {
         write(new File(current, "assets/app.js"), "old-version-bytes");
         File destParent = new File(context.getFilesDir(), "zero_mutation_staging/assets");

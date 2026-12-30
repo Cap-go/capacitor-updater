@@ -241,6 +241,7 @@ final class CurrentBundleReuseTests: XCTestCase {
             try? manager.removeItem(at: destDir)
         }
         try write("secret", to: outside.appendingPathComponent("escape.js"))
+        try write("secret", to: outside.appendingPathComponent("\u{0301}x.js"))
         try manager.createSymbolicLink(
             at: current.appendingPathComponent("sym.js"),
             withDestinationURL: outside.appendingPathComponent("escape.js")
@@ -253,6 +254,8 @@ final class CurrentBundleReuseTests: XCTestCase {
         for (candidate, outName) in [
             ("sym.js", "sym.js"),
             ("symdir/escape.js", "escape.js"),
+            ("symdir/\u{0301}x.js", "combining.js"),
+            ("../\u{0301}escape.js", "combining-trav.js"),
             ("../\(current.lastPathComponent)/sym.js", "trav.js")
         ] {
             XCTAssertFalse(
@@ -266,6 +269,8 @@ final class CurrentBundleReuseTests: XCTestCase {
                 candidate
             )
         }
+        XCTAssertTrue(CapgoUpdater.containsPathTraversalSegment("../\u{0301}escape.js"))
+        XCTAssertTrue(CapgoUpdater.isStaleUpdaterTempFileName("capgo-cache-deadbeef-1.tmp"))
         XCTAssertEqual(linkCount(), 0)
         XCTAssertFalse(manager.fileExists(atPath: destDir.path))
     }

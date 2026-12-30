@@ -224,7 +224,9 @@ import UIKit
     }
 
     static func containsPathTraversalSegment(_ relativePath: String) -> Bool {
-        return relativePath.split(separator: "/").contains(where: { $0 == ".." })
+        return relativePath.utf8.split(separator: UInt8(ascii: "/")).contains { segment in
+            segment.elementsEqual("..".utf8)
+        }
     }
 
     static func resolvePathInsideDirectory(baseDirectory: URL, relativePath: String) throws -> URL {
@@ -1396,6 +1398,7 @@ import UIKit
             (fileName.hasPrefix("partial_") && fileName.hasSuffix(".tmp") && !isZipPartialFileName(fileName)) ||
             (fileName.hasPrefix("capgo-aes-") && fileName.hasSuffix(".tmp")) ||
             (fileName.hasPrefix("capgo-br-") && fileName.hasSuffix(".tmp")) ||
+            (fileName.hasPrefix("capgo-cache-") && fileName.hasSuffix(".tmp")) ||
             (fileName.hasPrefix("capgo-link-") && fileName.hasSuffix(".tmp")) ||
             fileName.hasPrefix("work_")
     }
@@ -2979,21 +2982,27 @@ import UIKit
         return "\(prefix)-\(reuseTempPrefix)-\(seq).tmp"
     }
 
-    private static func normalizedRelativeManifestComponents(_ fileName: String) -> [Substring]? {
+    private static func normalizedRelativeManifestComponents(_ fileName: String) -> [String]? {
         let target = fileName.hasSuffix(".br") ? fileName.dropLast(3) : Substring(fileName)
-        guard !target.isEmpty,
-              !target.hasPrefix("/"),
-              !target.contains("\\"),
-              !target.contains("\0") else {
+        let utf8 = target.utf8
+        guard !utf8.isEmpty,
+              utf8.first != UInt8(ascii: "/"),
+              !utf8.contains(UInt8(ascii: "\\")),
+              !utf8.contains(0) else {
             return nil
         }
-        var components: [Substring] = []
-        for segment in target.split(separator: "/", omittingEmptySubsequences: true) {
-            if segment == ".." {
+        // Split on UTF-8 '/' bytes (matching POSIX/kernel path resolution) so combining marks after '/'
+        // cannot merge a separator into a grapheme cluster and skip intermediate-directory lstat checks.
+        var components: [String] = []
+        for slice in utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: true) {
+            if slice.elementsEqual("..".utf8) {
                 return nil
             }
-            if segment == "." {
+            if slice.elementsEqual(".".utf8) {
                 continue
+            }
+            guard let segment = String(bytes: slice, encoding: .utf8) else {
+                return nil
             }
             components.append(segment)
         }

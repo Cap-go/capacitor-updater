@@ -3853,7 +3853,7 @@ public class DownloadService extends Worker {
     }
 
     private static final int CURRENT_BUNDLE_HASH_BUFFER_BYTES = 64 * 1024;
-    private static final String REUSE_TEMP_INSTANCE = UUID.randomUUID().toString().substring(0, 8);
+    static final String REUSE_TEMP_INSTANCE = UUID.randomUUID().toString().substring(0, 8);
     private static final AtomicLong REUSE_TEMP_SEQ = new AtomicLong();
     private static final ThreadLocal<java.lang.ref.SoftReference<byte[]>> CURRENT_BUNDLE_HASH_BUFFER = new ThreadLocal<>();
     static volatile Runnable currentBundleAfterHashHookForTesting;
@@ -4462,8 +4462,12 @@ public class DownloadService extends Worker {
             }
             final String name = child.getName();
             final boolean orphanedAssetTemp = name.startsWith("capgo_asset_") && name.endsWith(".tmp");
+            // Hardlinked reuse temps inherit the source file's old mtime, so use the per-process instance token
+            // rather than lastModified to distinguish dead-process orphans from live in-flight reuse temps.
+            final boolean orphanedReuseTemp =
+                name.startsWith("capgo-reuse-") && name.endsWith(".tmp") && !name.startsWith("capgo-reuse-" + REUSE_TEMP_INSTANCE + "-");
             final boolean orphanedBackup = name.startsWith(".capgo_bak_");
-            if ((orphanedAssetTemp || orphanedBackup) && child.lastModified() < orphanedBefore) {
+            if (orphanedReuseTemp || ((orphanedAssetTemp || orphanedBackup) && child.lastModified() < orphanedBefore)) {
                 child.delete();
             }
         }
