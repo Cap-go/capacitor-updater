@@ -2989,35 +2989,57 @@ import UIKit
 
     /// Streams a regular file into a caller-owned scratch buffer using POSIX `O_NOFOLLOW` + `fstat`
     /// and CommonCrypto SHA-256, avoiding per-file `FileHandle`/`Data` churn while deterministically
-    /// closing the file descriptor. When `requiredRealRootPrefix` is provided, also verifies the
-    /// open descriptor's canonical path via `F_GETPATH` to reject directory symlinks without TOCTOU.
+    /// closing the file descriptor.
     static func verifyRegularFileChecksum(
         file: URL,
         expectedHash: String,
         buffer: UnsafeMutableRawPointer,
-        bufferSize: Int,
-        requiredRealRootPrefix: String? = nil
-    ) -> Bool {
-        return verifyRegularFileChecksum(
-            path: file.path,
-            expectedHash: expectedHash,
-            buffer: buffer,
-            bufferSize: bufferSize,
-            requiredRealRootPrefix: requiredRealRootPrefix
-        )
-    }
-
-    private static func verifyRegularFileChecksum(
-        path: String,
-        expectedHash: String,
-        buffer: UnsafeMutableRawPointer,
-        bufferSize: Int,
-        requiredRealRootPrefix: String? = nil
+        bufferSize: Int
     ) -> Bool {
         guard expectedHash.utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
             return false
         }
-        let fileDescriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        let fileDescriptor = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        return verifyOpenRegularFileChecksum(
+            fileDescriptor: fileDescriptor,
+            expectedHash: expectedHash,
+            buffer: buffer,
+            bufferSize: bufferSize
+        )
+    }
+
+    /// Opens a normalized relative path anchored at `directoryFd` with `O_NOFOLLOW_ANY` so any file
+    /// or intermediate directory symlink inside the bundle is rejected atomically while hard-linked
+    /// regular files (such as delta-cache links) remain valid under concurrent lookups.
+    static func verifyRegularFileChecksum(
+        relativePath: String,
+        inDirectoryFd directoryFd: Int32,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int
+    ) -> Bool {
+        guard directoryFd >= 0, expectedHash.utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
+            return false
+        }
+        let fileDescriptor = Darwin.openat(
+            directoryFd,
+            relativePath,
+            O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC
+        )
+        return verifyOpenRegularFileChecksum(
+            fileDescriptor: fileDescriptor,
+            expectedHash: expectedHash,
+            buffer: buffer,
+            bufferSize: bufferSize
+        )
+    }
+
+    private static func verifyOpenRegularFileChecksum(
+        fileDescriptor: Int32,
+        expectedHash: String,
+        buffer: UnsafeMutableRawPointer,
+        bufferSize: Int
+    ) -> Bool {
         guard fileDescriptor >= 0 else {
             return false
         }
@@ -3026,16 +3048,6 @@ import UIKit
         var info = Darwin.stat()
         guard Darwin.fstat(fileDescriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             return false
-        }
-
-        if let requiredPrefix = requiredRealRootPrefix {
-            var resolvedPath = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-            guard Darwin.fcntl(fileDescriptor, F_GETPATH, &resolvedPath) == 0 else {
-                return false
-            }
-            guard String(cString: resolvedPath).hasPrefix(requiredPrefix) else {
-                return false
-            }
         }
 
         var ctx = CC_SHA256_CTX()
@@ -3057,12 +3069,12 @@ import UIKit
         return digestMatchesExpectedHex(digest, expectedHash: expectedHash)
     }
 
-    private static func normalizedRelativeManifestPath(_ fileName: String) -> String? {
+    static func normalizedRelativeManifestPath(_ fileName: String) -> String? {
         let targetName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
-        if targetName.isEmpty || targetName.hasPrefix("/") || targetName.contains("\\") || targetName.contains("\0") {
+        if targetName.isEmpty || targetName.contains("\\") || targetName.contains("\0") {
             return nil
         }
-        if containsPathTraversalSegment(targetName) {
+        if containsPathTraversalSegment(targetName) || (targetName as NSString).isAbsolutePath {
             return nil
         }
         var components: [Substring] = []
@@ -3090,7 +3102,7 @@ import UIKit
         let builtinBasePath: String
         let hasBuiltinFiles: Bool
         let builtinHashes: [String: BuiltinHashEntry]
-        let currentBundleRealRootPrefix: String?
+        let currentBundleDirFd: Int32
         #if CAPGO_UPDATER_ENCRYPTION
         var cachedKey: RSAPublicKey?
         #endif
@@ -3103,13 +3115,11 @@ import UIKit
         return !entries.isEmpty
     }
 
-    private static func realDirectoryPrefix(_ url: URL?) -> String? {
-        guard let url, let resolved = Darwin.realpath(url.path, nil) else {
-            return nil
+    private static func openDirectoryDescriptor(_ url: URL?) -> Int32 {
+        guard let url else {
+            return -1
         }
-        defer { free(resolved) }
-        let path = String(cString: resolved)
-        return path.hasSuffix("/") ? path : path + "/"
+        return Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
     }
 
     private final class MissingFilesBatchCursor {
@@ -3240,15 +3250,12 @@ import UIKit
         }
 
         // Same last local source as the download itself, so the reported size matches what is transferred.
-        guard let realRootPrefix = context.currentBundleRealRootPrefix else {
-            return false
-        }
         return Self.verifyRegularFileChecksum(
-            path: realRootPrefix + normalizedRelative,
+            relativePath: normalizedRelative,
+            inDirectoryFd: context.currentBundleDirFd,
             expectedHash: fileHash,
             buffer: buffer,
-            bufferSize: bufferSize,
-            requiredRealRootPrefix: realRootPrefix
+            bufferSize: bufferSize
         )
     }
 
@@ -3291,7 +3298,7 @@ import UIKit
             builtinBasePath: builtinFolder.standardizedFileURL.path,
             hasBuiltinFiles: Self.directoryHasEntries(builtinFolder),
             builtinHashes: self.builtinHashes(),
-            currentBundleRealRootPrefix: Self.realDirectoryPrefix(currentBundle)
+            currentBundleDirFd: Self.openDirectoryDescriptor(currentBundle)
         )
         #if CAPGO_UPDATER_ENCRYPTION
         if !keyPem.isEmpty && CryptoCipher.isValidSessionKey(sessionKey) {
@@ -3308,6 +3315,11 @@ import UIKit
         }
 
         let checkContext = makeMissingFilesCheckContext(sessionKey: sessionKey)
+        defer {
+            if checkContext.currentBundleDirFd >= 0 {
+                _ = Darwin.close(checkContext.currentBundleDirFd)
+            }
+        }
         let available = UnsafeMutableBufferPointer<Bool>.allocate(capacity: count)
         available.initialize(repeating: false)
         defer { available.deallocate() }

@@ -59,7 +59,7 @@ public class DeviceIdHelper {
     // Tracks an ID whose legacy SharedPreferences.commit() failed so same-process retries do not mistake it for durable.
     private static String unpersistedLegacyDeviceId = null;
     // Memoizes decrypted Keystore device IDs per SharedPreferences instance, validated against the
-    // live ciphertext and IV so any clear/mutation/rotation transparently falls back to Keystore.
+    // live ciphertext and IV so any clear or mutation in preferences transparently falls back to Keystore.
     private static final WeakHashMap<SharedPreferences, CachedKeystoreEntry> keystoreCache = new WeakHashMap<>();
 
     static synchronized void resetPersistenceStateForTesting() {

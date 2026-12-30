@@ -197,6 +197,59 @@ final class MissingBundleFilesParallelTests: XCTestCase {
         XCTAssertLessThanOrEqual(fdAfter - fdBefore, 8, "verifyRegularFileChecksum must not leak file descriptors")
     }
 
+    func testParallelMissingFilesAcceptsHardLinkedFilesOutsideBundle() throws {
+        let outside = manager.temporaryDirectory.appendingPathComponent("capgo-hardlink-\(salt)")
+        defer { try? manager.removeItem(at: outside) }
+        try manager.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        var manifest: [ManifestEntry] = []
+        let assetsDir = currentDir.appendingPathComponent("assets")
+        try manager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+
+        for idx in 0..<96 {
+            let body = "hardlink-entry-\(idx)-\(salt)"
+            let outsideFile = outside.appendingPathComponent("shared_\(idx).js")
+            let insideName = "assets/hl_\(idx).js"
+            let insideFile = currentDir.appendingPathComponent(insideName)
+            try write(body, to: outsideFile)
+            XCTAssertEqual(Darwin.link(outsideFile.path, insideFile.path), 0, "hard link creation must succeed")
+            manifest.append(makeEntry(insideName, hash: CryptoCipher.sha256Hex(Data(body.utf8))))
+        }
+
+        let missing = updater.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        XCTAssertTrue(missing.isEmpty, "Hard-linked bundle files must never be falsely reported missing")
+    }
+
+    func testTildePathsAreRejectedForResolverParity() throws {
+        let tildeBody = "tilde-content-\(salt)"
+        let tildeHash = CryptoCipher.sha256Hex(Data(tildeBody.utf8))
+        try write(tildeBody, to: currentDir.appendingPathComponent("~/a.js"))
+        let cacheTildeRoot = cache.appendingPathComponent("\(tildeHash)_~")
+        let cacheTildeFile = cache.appendingPathComponent("\(tildeHash)_a.js")
+        try write(tildeBody, to: cacheTildeRoot)
+        try write(tildeBody, to: cacheTildeFile)
+        createdCacheFiles.append(contentsOf: [cacheTildeRoot, cacheTildeFile])
+
+        let manifest = [
+            makeEntry("~", hash: tildeHash),
+            makeEntry("~/a.js", hash: tildeHash),
+            makeEntry("~user/a.js", hash: tildeHash)
+        ]
+        let missing = updater.getMissingBundleFiles(manifest: manifest, sessionKey: "")
+        XCTAssertEqual(missing.compactMap(\.file_name), ["~", "~/a.js", "~user/a.js"])
+
+        let pathCases = [
+            "", "/", "/a.js", "~", "~/a.js", "~user/a.js", "~foo", "a/~b.js",
+            ".", "./", "./a.js", "a/./b.js", "a//b.js", "../a.js", "a/../b.js",
+            "a\\b.js", "a\0b.js", ".br", "a.js.br", "assets/app.js"
+        ]
+        for candidate in pathCases {
+            let expectedValid = (try? CapgoUpdater.resolveManifestTargetPath(baseDirectory: currentDir, fileName: candidate)) != nil
+            let actualValid = CapgoUpdater.normalizedRelativeManifestPath(candidate) != nil
+            XCTAssertEqual(actualValid, expectedValid, "Resolver parity mismatch for path: \(candidate.debugDescription)")
+        }
+    }
+
     private func makeEntry(_ name: String, hash: String) -> ManifestEntry {
         ManifestEntry(file_name: name, file_hash: hash, download_url: "https://example.com/\(name)")
     }
