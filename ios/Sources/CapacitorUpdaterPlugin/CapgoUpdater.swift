@@ -23,7 +23,7 @@ import UIKit
     #if CAPGO_UPDATER_PREVIEW
     private let PREVIEW_FALLBACK_VERSION: String = "previewFallbackVersion"
     #endif
-    private let PENDING_DELETE_IDS: String = "pendingDeleteIds"
+    private let pendingDeletes = PendingDeleteStore(defaults: .standard)
     private let TEMP_UNZIP_PREFIX: String = "capgo_unzip_"
     /// 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
     /// capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
@@ -5196,7 +5196,7 @@ import UIKit
         if !hadRegistry && !hadFolder {
             logger.error("Cannot delete unknown bundle")
             logger.debug("Bundle ID: \(id)")
-            self.dequeuePendingDelete(id: id)
+            self.pendingDeletes.remove(id)
             return false
         }
 
@@ -5239,7 +5239,7 @@ import UIKit
             return false
         }
         UserDefaults.standard.synchronize()
-        self.dequeuePendingDelete(id: id)
+        self.pendingDeletes.remove(id)
         logger.info("Bundle deleted and confirmed gone")
         logger.debug("Version: \(deleted.getVersionName())")
         self.sendStats(action: "delete", versionName: deleted.getVersionName())
@@ -5255,7 +5255,7 @@ import UIKit
         }
         _ = self.saveBundleInfo(id: id, bundle: nil)
         UserDefaults.standard.synchronize()
-        self.dequeuePendingDelete(id: id)
+        self.pendingDeletes.remove(id)
         self.clearInterruptedDownloadBundle(bundleId: id)
     }
 
@@ -5267,7 +5267,7 @@ import UIKit
     /// delete() marks DELETING before disk work and only clears registry after confirm.
     public func drainPendingDeletes() {
         var pendingIds = Set(self.list(raw: true).filter { $0.isDeleting() }.map { $0.getId() }.filter { !$0.isEmpty })
-        pendingIds.formUnion(self.getPendingDeleteIds())
+        pendingIds.formUnion(self.pendingDeletes.ids())
         for id in pendingIds {
             if Thread.current.isCancelled {
                 logger.warn("drainPendingDeletes was cancelled")
@@ -5275,38 +5275,10 @@ import UIKit
             }
             autoreleasepool {
                 logger.info("Resuming pending delete for bundle: \(id)")
-                if self.delete(id: id, removeInfo: true) {
-                    self.dequeuePendingDelete(id: id)
-                }
+                // delete owns retirement. A second removal could erase a newer retry for this ID.
+                _ = self.delete(id: id, removeInfo: true)
             }
         }
-    }
-
-    private func getPendingDeleteIds() -> Set<String> {
-        guard let raw = UserDefaults.standard.string(forKey: self.PENDING_DELETE_IDS), !raw.isEmpty else {
-            return []
-        }
-        return Set(raw.split(separator: ",").map { String($0) }.filter { !$0.isEmpty })
-    }
-
-    private func enqueuePendingDelete(id: String) {
-        guard !id.isEmpty else { return }
-        var ids = self.getPendingDeleteIds()
-        guard ids.insert(id).inserted else { return }
-        UserDefaults.standard.set(ids.sorted().joined(separator: ","), forKey: self.PENDING_DELETE_IDS)
-        UserDefaults.standard.synchronize()
-    }
-
-    private func dequeuePendingDelete(id: String) {
-        guard !id.isEmpty else { return }
-        var ids = self.getPendingDeleteIds()
-        guard ids.remove(id) != nil else { return }
-        if ids.isEmpty {
-            UserDefaults.standard.removeObject(forKey: self.PENDING_DELETE_IDS)
-        } else {
-            UserDefaults.standard.set(ids.sorted().joined(separator: ","), forKey: self.PENDING_DELETE_IDS)
-        }
-        UserDefaults.standard.synchronize()
     }
 
     public func cleanupDeltaCache() {
@@ -6077,7 +6049,7 @@ import UIKit
             if !self.saveBundleInfo(id: previousFallbackId, bundle: fallback.setStatus(status: BundleStatus.DELETING.storedValue)) {
                 self.logger.error("Failed to persist DELETING for previous bundle; queueing durable retry")
                 self.logger.debug("Bundle ID: \(previousFallbackId)")
-                self.enqueuePendingDelete(id: previousFallbackId)
+                self.pendingDeletes.insert(previousFallbackId)
             }
             UserDefaults.standard.synchronize()
         }
