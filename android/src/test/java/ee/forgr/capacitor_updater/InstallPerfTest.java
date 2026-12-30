@@ -17,6 +17,8 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
@@ -522,13 +524,18 @@ public class InstallPerfTest {
         File zip = new File(perfTestRoot, "parallel.zip");
         writeStoredZip(zip, 48, 2048);
         Thread caller = Thread.currentThread();
+        AtomicBoolean interrupted = new AtomicBoolean();
         CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
             @Override
             public void sendStats(String action) {}
 
             @Override
             void notifyDownload(String id, int percent) {
-                if (percent > 75) caller.interrupt();
+                if (percent <= 75 || !interrupted.compareAndSet(false, true)) return;
+                caller.interrupt();
+                // Hold this worker until the caller consumes the interrupt, or extraction could finish first.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (caller.isInterrupted() && System.nanoTime() < deadline) Thread.yield();
             }
         };
         updater.documentsDir = perfTestRoot;
