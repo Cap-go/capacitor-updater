@@ -7656,7 +7656,7 @@ public class AndroidCoreHardeningTest {
             Files.write(transfer.toPath(), Arrays.copyOf(content, 5));
             WorkerParameters params = mock(WorkerParameters.class);
             when(params.getId()).thenReturn(retainedId);
-            when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+            when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
                     .putString(DownloadService.APP_ID, "app.queued")
@@ -7829,7 +7829,7 @@ public class AndroidCoreHardeningTest {
         data.markSubmitted(id, request);
         WorkerParameters params = mock(WorkerParameters.class);
         when(params.getId()).thenReturn(request);
-        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
         when(params.getInputData()).thenReturn(
             inputs
                 .putString(DownloadService.ID, id)
@@ -7944,7 +7944,7 @@ public class AndroidCoreHardeningTest {
 
             WorkerParameters params = mock(WorkerParameters.class);
             when(params.getId()).thenReturn(UUID.randomUUID());
-            when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+            when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
             when(params.getInputData()).thenReturn(
                 new Data.Builder()
                     .putString(DownloadService.ID, id)
@@ -9198,7 +9198,7 @@ public class AndroidCoreHardeningTest {
 
         WorkerParameters params = mock(WorkerParameters.class);
         when(params.getId()).thenReturn(UUID.randomUUID());
-        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        when(params.getProgressUpdater()).thenReturn((app, work, progress) -> DownloadProgressTest.ProgressWrite.done());
         when(params.getInputData()).thenReturn(
             new Data.Builder()
                 .putString(DownloadService.ID, id)
@@ -10704,6 +10704,7 @@ public class AndroidCoreHardeningTest {
 
     private DownloadService createDownloadServiceMock() {
         DownloadService service = mock(DownloadService.class);
+        when(service.setProgressAsync(any())).thenReturn(DownloadProgressTest.ProgressWrite.done());
         when(service.getApplicationContext()).thenReturn(RuntimeEnvironment.getApplication());
         when(service.getInputData()).thenReturn(Data.EMPTY);
         when(service.isStopped()).thenReturn(false);

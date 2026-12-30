@@ -320,7 +320,7 @@ public class CurrentBundleReuseTest {
             .when(worker)
             .getInputData();
         doReturn(false).when(worker).isStopped();
-        doReturn(null).when(worker).setProgressAsync(any());
+        doReturn(DownloadProgressTest.ProgressWrite.done()).when(worker).setProgressAsync(any());
         Method download = DownloadService.class.getDeclaredMethod(
             "handleManifestDownload",
             String.class,
