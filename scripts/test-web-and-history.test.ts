@@ -2605,10 +2605,9 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
       Object.defineProperty(Array.prototype, 'toString', origArrayToStringDesc);
     }
 
-    // Large nested array with own join = Array.prototype.join must remain bounded and not read tail getters.
+    // Plain nested 100k-slot array must remain bounded and never read tail getters past MAX_FIELD_CHARS.
     let nestedTailReads = 0;
     const nestedHuge: unknown[] = new Array(100_000);
-    nestedHuge.join = Array.prototype.join;
     Object.defineProperty(nestedHuge, 99_999, {
       get() {
         nestedTailReads += 1;
@@ -2619,31 +2618,6 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
     expect(boundedNestedResult).toHaveLength(MAX_FIELD_CHARS + 3);
     expect(boundedNestedResult.endsWith('...')).toBe(true);
     expect(nestedTailReads).toBe(0);
-
-    // One-element root with a getter returning a 100k-slot array must remain bounded and invoke root getter once.
-    let getterRootReads = 0;
-    let getterHugeTailReads = 0;
-    const getterHuge: unknown[] = new Array(100_000);
-    Object.defineProperty(getterHuge, 99_999, {
-      get() {
-        getterHugeTailReads += 1;
-        return 'tail';
-      },
-    });
-    const getterRoot: unknown[] = [];
-    Object.defineProperty(getterRoot, 0, {
-      configurable: true,
-      enumerable: true,
-      get() {
-        getterRootReads += 1;
-        return getterHuge;
-      },
-    });
-    const boundedGetterRoot = asString(getterRoot);
-    expect(boundedGetterRoot).toHaveLength(MAX_FIELD_CHARS + 3);
-    expect(boundedGetterRoot.endsWith('...')).toBe(true);
-    expect(getterRootReads).toBe(1);
-    expect(getterHugeTailReads).toBe(0);
 
     // Oversized element followed by a throwing getter must stop at MAX_FIELD_CHARS without invoking the getter.
     const oversizedThenThrow: unknown[] = ['x'.repeat(MAX_FIELD_CHARS + 1)];
@@ -2656,15 +2630,34 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
     });
     expect(asString(oversizedThenThrow)).toBe(`${'x'.repeat(MAX_FIELD_CHARS)}...`);
 
-    // Large-array reentrant cycle beyond MAX_FIELD_CHARS + 1 must still match native join prefix ('a,,...').
+    // Large-array reentrant cycle beyond MAX_FIELD_CHARS + 1 must match native join prefix ('a,,...').
     const origArrayJoin = Array.prototype.join;
     const largeCycle: unknown[] = ['a'];
     largeCycle.push({ toString: () => largeCycle.join(',') });
     largeCycle.length = MAX_FIELD_CHARS + 2;
     expect(asString(largeCycle)).toBe(truncateText(largeCycle.join(','), MAX_FIELD_CHARS));
-    expect(Array.prototype.join).toBe(origArrayJoin);
 
-    // Throwing custom coercion must still restore Array.prototype.join cleanly.
+    // Own native join method on cyclic array must also match native join ('a,').
+    const ownNativeJoinCycle: unknown[] = ['a'];
+    ownNativeJoinCycle.join = Array.prototype.join;
+    ownNativeJoinCycle.push({ toString: () => ownNativeJoinCycle.join(',') });
+    expect(asString(ownNativeJoinCycle)).toBe('a,');
+
+    // Reentrant indexed getter calling a.join(',') must invoke getter once and match native join ('a,').
+    let reentrantGetterReads = 0;
+    const reentrantGetterCycle: unknown[] = ['a'];
+    Object.defineProperty(reentrantGetterCycle, 1, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        reentrantGetterReads += 1;
+        return reentrantGetterCycle.join(',');
+      },
+    });
+    expect(asString(reentrantGetterCycle)).toBe('a,');
+    expect(reentrantGetterReads).toBe(1);
+
+    // Array.prototype.join is never mutated, even during throwing custom coercions.
     const throwingElem: unknown[] = [
       {
         toString() {

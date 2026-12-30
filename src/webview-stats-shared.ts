@@ -58,106 +58,76 @@ export function getReportsSentCount(win: CapStatsWindow): number {
 const nativeArrayJoin = Array.prototype.join;
 const nativeArrayToString = Array.prototype.toString;
 const nativeObjectToString = Object.prototype.toString;
-const activeJoinArrays = new Set<unknown>();
-let joinHookDepth = 0;
-
-function hookedArrayJoin(this: unknown, separator?: string): string {
-  if (activeJoinArrays.has(this)) {
-    return '';
-  }
-  return nativeArrayJoin.call(this, separator);
-}
+const nativeObjectValueOf = Object.prototype.valueOf;
 
 function hasOwnDataValue(obj: object, key: PropertyKey, expected: unknown): boolean {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
   return desc !== undefined && 'value' in desc && desc.value === expected;
 }
 
-function isMissingOrOwnDataValue(obj: object, key: PropertyKey, expected: unknown): boolean {
-  const desc = Object.getOwnPropertyDescriptor(obj, key);
-  return desc === undefined || ('value' in desc && desc.value === expected);
-}
-
-function isWritableNativeJoin(): boolean {
-  const desc = Object.getOwnPropertyDescriptor(Array.prototype, 'join');
-  return desc !== undefined && 'value' in desc && desc.value === nativeArrayJoin && desc.writable === true;
+function hasIntactArrayPrototypes(): boolean {
+  return (
+    hasOwnDataValue(Array.prototype, 'toString', nativeArrayToString) &&
+    hasOwnDataValue(Array.prototype, 'join', nativeArrayJoin) &&
+    hasOwnDataValue(Object.prototype, 'toString', nativeObjectToString) &&
+    hasOwnDataValue(Object.prototype, 'valueOf', nativeObjectValueOf) &&
+    Object.getOwnPropertyDescriptor(Array.prototype, Symbol.toPrimitive) === undefined &&
+    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined &&
+    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toStringTag) === undefined
+  );
 }
 
 function isPlainNativeArray(value: unknown): value is readonly unknown[] {
   return (
     Array.isArray(value) &&
     Object.getPrototypeOf(value) === Array.prototype &&
-    hasOwnDataValue(Array.prototype, 'toString', nativeArrayToString) &&
-    (hasOwnDataValue(Array.prototype, 'join', nativeArrayJoin) ||
-      hasOwnDataValue(Array.prototype, 'join', hookedArrayJoin)) &&
     Object.getOwnPropertyDescriptor(value, Symbol.toPrimitive) === undefined &&
-    isMissingOrOwnDataValue(value, 'toString', nativeArrayToString) &&
+    Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
     Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
-    isMissingOrOwnDataValue(value, 'join', nativeArrayJoin) &&
-    Object.getOwnPropertyDescriptor(Array.prototype, Symbol.toPrimitive) === undefined &&
-    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined
+    Object.getOwnPropertyDescriptor(value, 'join') === undefined
   );
 }
 
-function isPlainObject(value: object): boolean {
+function isPlainDefaultObject(value: object): boolean {
   return (
     Object.getPrototypeOf(value) === Object.prototype &&
-    hasOwnDataValue(Object.prototype, 'toString', nativeObjectToString) &&
     Object.getOwnPropertyDescriptor(value, Symbol.toPrimitive) === undefined &&
-    isMissingOrOwnDataValue(value, 'toString', nativeObjectToString) &&
+    Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
     Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
-    Object.getOwnPropertyDescriptor(value, Symbol.toStringTag) === undefined &&
-    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined &&
-    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toStringTag) === undefined
+    Object.getOwnPropertyDescriptor(value, Symbol.toStringTag) === undefined
   );
 }
 
-function coerceElementWithCycleGuard(el: unknown, arr: readonly unknown[], seen: Set<unknown> | null): string {
-  const added: unknown[] = [];
-  if (seen) {
-    for (const item of seen) {
-      if (!activeJoinArrays.has(item)) {
-        activeJoinArrays.add(item);
-        added.push(item);
-      }
-    }
-  } else if (!activeJoinArrays.has(arr)) {
-    activeJoinArrays.add(arr);
-    added.push(arr);
-  }
-  const shouldHook = joinHookDepth === 0 && isWritableNativeJoin();
-  if (shouldHook) {
-    Array.prototype.join = hookedArrayJoin;
-  }
-  joinHookDepth += 1;
-  try {
-    return `${el as string}`;
-  } finally {
-    joinHookDepth -= 1;
-    if (shouldHook && hasOwnDataValue(Array.prototype, 'join', hookedArrayJoin)) {
-      Array.prototype.join = nativeArrayJoin;
-    }
-    for (const item of added) {
-      activeJoinArrays.delete(item);
-    }
-  }
-}
+type BoundedAppendStatus = 'done' | 'exceeded' | 'bail';
 
-function appendArrayTruncated(
+function appendPlainArrayBounded(
   arr: readonly unknown[],
   limit: number,
   state: { out: string },
-  seen: Set<unknown> | null,
-): boolean {
+  visited: Set<unknown> | null,
+): BoundedAppendStatus {
   const { length } = arr;
   for (let i = 0; i < length; i++) {
     if (i > 0) {
       if (state.out.length >= limit) {
-        return true;
+        return 'exceeded';
       }
       state.out += ',';
     }
-    const el = arr[i];
+    const desc = Object.getOwnPropertyDescriptor(arr, i);
+    if (!desc) {
+      if (
+        Object.getOwnPropertyDescriptor(Array.prototype, i) !== undefined ||
+        Object.getOwnPropertyDescriptor(Object.prototype, i) !== undefined
+      ) {
+        return 'bail';
+      }
+      continue;
+    }
+    if (!('value' in desc)) {
+      return 'bail';
+    }
+    const el: unknown = desc.value;
     if (el === null || el === undefined) {
       continue;
     }
@@ -166,22 +136,25 @@ function appendArrayTruncated(
       rendered = el;
     } else if (typeof el === 'number' || typeof el === 'boolean' || typeof el === 'bigint') {
       rendered = `${el}`;
-    } else if (isPlainNativeArray(el)) {
-      const active = seen ?? new Set<unknown>([arr]);
-      if (active.has(el) || activeJoinArrays.has(el)) {
+    } else if (Array.isArray(el)) {
+      if (!isPlainNativeArray(el)) {
+        return 'bail';
+      }
+      const active = visited ?? new Set<unknown>([arr]);
+      if (active.has(el)) {
         continue;
       }
       active.add(el);
-      const exceeded = appendArrayTruncated(el, limit, state, active);
+      const nestedStatus = appendPlainArrayBounded(el, limit, state, active);
       active.delete(el);
-      if (exceeded) {
-        return true;
+      if (nestedStatus !== 'done') {
+        return nestedStatus;
       }
       continue;
-    } else if (typeof el === 'object' && isPlainObject(el)) {
+    } else if (typeof el === 'object' && isPlainDefaultObject(el)) {
       rendered = '[object Object]';
     } else {
-      rendered = coerceElementWithCycleGuard(el, arr, seen);
+      return 'bail';
     }
     if (rendered.length === 0) {
       continue;
@@ -191,24 +164,31 @@ function appendArrayTruncated(
       if (remaining > 0) {
         state.out += rendered.slice(0, remaining);
       }
-      return true;
+      return 'exceeded';
     }
     state.out += rendered;
   }
-  return false;
+  return 'done';
+}
+
+function tryFormatPlainArrayBounded(value: readonly unknown[], maxChars: number): string | null {
+  if (!hasIntactArrayPrototypes() || !isPlainNativeArray(value)) {
+    return null;
+  }
+  const state = { out: '' };
+  const status = appendPlainArrayBounded(value, maxChars, state, null);
+  if (status === 'bail') {
+    return null;
+  }
+  return status === 'exceeded' ? `${state.out}...` : state.out;
 }
 
 function formatArrayValue(value: readonly unknown[], maxChars: number): string {
-  const joinFn = value.join;
-  if (joinFn !== nativeArrayJoin && joinFn !== hookedArrayJoin) {
-    return truncateText(joinFn.call(value, ','), maxChars);
+  const fast = tryFormatPlainArrayBounded(value, maxChars);
+  if (fast !== null) {
+    return fast;
   }
-  if (activeJoinArrays.has(value)) {
-    return '';
-  }
-  const state = { out: '' };
-  const exceeded = appendArrayTruncated(value, maxChars, state, null);
-  return exceeded ? `${state.out}...` : state.out;
+  return truncateText(value.join(','), maxChars);
 }
 
 function formatObjectValue(value: object): string {
