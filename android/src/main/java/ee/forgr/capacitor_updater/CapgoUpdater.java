@@ -296,7 +296,7 @@ public class CapgoUpdater {
     private final AtomicBoolean statsFlushInFlight = new AtomicBoolean(false);
     private final AtomicBoolean statsStopped = new AtomicBoolean(false);
     private static final long STATS_FLUSH_INTERVAL_MS = 1000;
-    // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
+    // Failed sends wait about 1, 2, 4 ... s, up to this cap. A server Retry-After can be longer.
     private static final long STATS_BACKOFF_MAX_MS = 60 * 1000L;
     private final Object statsBackoffLock = new Object();
     private int statsFailedAttempts = 0;
@@ -7619,9 +7619,10 @@ public class CapgoUpdater {
         }
         if (statsQueue.isEmpty() && !recoveredReportsWaiting) return;
 
-        // While Retry-After is active, keep stats queued and skip the network call.
+        // While Retry-After is active, save new events but skip the network call.
         if (isRemoteBlocked()) {
             logger.debug("Deferring stats flush until Retry-After expires.");
+            if (statsUnsaved) persistStatsQueue();
             return;
         }
 

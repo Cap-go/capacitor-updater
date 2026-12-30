@@ -4245,8 +4245,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
         }
+        final boolean changed = !url.equals(this.implementation.statsUrl);
         this.implementation.statsUrl = url;
-        this.implementation.resetStatsBackoff();
+        if (changed) this.implementation.resetStatsBackoff();
         call.resolve();
     }
 

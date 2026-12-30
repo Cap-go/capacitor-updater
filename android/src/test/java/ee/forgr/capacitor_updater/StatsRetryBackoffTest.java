@@ -226,6 +226,18 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
+    public void eventsQueuedDuringRetryAfterAreSaved() throws Exception {
+        response = new MockResponse().setResponseCode(429).setHeader("Retry-After", "60");
+        final CapgoUpdater updater = newUpdater();
+        updater.enqueuePendingStatsEventForTests("old");
+        tick(updater);
+        updater.enqueuePendingStatsEventForTests("new");
+        tick(updater);
+        assertEquals("saving must not send", 1, attempts.get());
+        assertEquals(List.of("old", "new"), persistedActions());
+    }
+
+    @Test
     public void eventsQueuedDuringBackoffSurviveAnAppKill() throws Exception {
         response = new MockResponse().setResponseCode(500);
         final CapgoUpdater updater = newUpdater();

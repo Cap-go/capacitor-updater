@@ -274,6 +274,30 @@ final class StatsRetryBackoffTests: XCTestCase {
         XCTAssertEqual(server.requests.last?.path, "/new-stats")
     }
 
+    func testReapplyingTheSameStatsUrlKeepsTheBackoff() {
+        respond(500)
+        let updater = makeUpdater()
+        updater.sendStats(action: "a", versionName: "1.0.0")
+        let url = updater.statsUrl
+        for _ in 0..<60 {
+            updater.statsUrl = url
+            tick(updater)
+        }
+        XCTAssertGreaterThanOrEqual(batches().count, 5)
+        XCTAssertLessThanOrEqual(batches().count, 9)
+    }
+
+    func testEventsQueuedDuringRetryAfterAreSaved() throws {
+        respond(429, headers: ["Retry-After": "60"])
+        let updater = makeUpdater()
+        updater.sendStats(action: "old", versionName: "1.0.0")
+        tick(updater)
+        updater.sendStats(action: "new", versionName: "1.0.0")
+        tick(updater)
+        XCTAssertEqual(batches(), [["old"]], "saving must not send")
+        XCTAssertEqual(try persistedActions(), ["old", "new"])
+    }
+
     func testSuccessfulUpdatePollingDoesNotDefeatTheBackoff() {
         server.respond { request in
             .init(status: request.path.hasSuffix("stats") ? 500 : 200, body: Data("{}".utf8))
