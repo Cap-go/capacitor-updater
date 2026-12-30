@@ -561,6 +561,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private WebViewListener pageTransitionListener;
     private Object readyGenerationScriptHandler;
     private volatile Object webViewStatsScriptHandler;
+    private volatile java.lang.ref.WeakReference<android.webkit.WebView> webViewStatsScriptWebView;
+    private volatile Set<String> webViewStatsScriptAllowedOrigins;
     private Timer periodicCheckTimer;
     private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
     // Matches the reload dispatch wait. Only reached when the next page never starts.
@@ -3006,7 +3008,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             @Override
             public void onPageStarted(final android.webkit.WebView view) {
                 CapacitorUpdaterPlugin.this.handleWebViewPageStarted(view);
-                if (CapacitorUpdaterPlugin.this.webViewStatsScriptHandler == null) {
+                if (!CapacitorUpdaterPlugin.this.isCoveredByDocumentStartWebViewStatsReporter(view)) {
                     CapacitorUpdaterPlugin.this.evaluateWebViewStatsReporterScript(view, script);
                 }
             }
@@ -3014,7 +3016,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             @Override
             public void onPageLoaded(final android.webkit.WebView view) {
                 CapacitorUpdaterPlugin.this.reportWebViewPageLoaded(view);
-                if (CapacitorUpdaterPlugin.this.webViewStatsScriptHandler == null) {
+                if (!CapacitorUpdaterPlugin.this.isCoveredByDocumentStartWebViewStatsReporter(view)) {
                     CapacitorUpdaterPlugin.this.evaluateWebViewStatsReporterScript(view, script);
                 }
             }
@@ -3040,6 +3042,42 @@ public class CapacitorUpdaterPlugin extends Plugin {
         this.bridge.addWebViewListener(this.webViewRenderProcessGoneListener);
     }
 
+    static String extractOrigin(final String url) {
+        if (url == null || url.isEmpty()) {
+            return null;
+        }
+        try {
+            final java.net.URI uri = new java.net.URI(url);
+            final String scheme = uri.getScheme();
+            final String host = uri.getHost();
+            if (scheme == null || scheme.isEmpty() || host == null || host.isEmpty()) {
+                return null;
+            }
+            final StringBuilder origin = new StringBuilder(scheme.length() + host.length() + 10);
+            origin.append(scheme.toLowerCase(java.util.Locale.ROOT)).append("://").append(host.toLowerCase(java.util.Locale.ROOT));
+            if (uri.getPort() != -1) {
+                origin.append(':').append(uri.getPort());
+            }
+            return origin.toString();
+        } catch (final Exception ignored) {
+            // Unparseable URLs conservatively fall back to evaluateJavascript.
+            return null;
+        }
+    }
+
+    boolean isCoveredByDocumentStartWebViewStatsReporter(final android.webkit.WebView view) {
+        if (view == null || this.webViewStatsScriptHandler == null) {
+            return false;
+        }
+        final java.lang.ref.WeakReference<android.webkit.WebView> registeredRef = this.webViewStatsScriptWebView;
+        final Set<String> allowedOrigins = this.webViewStatsScriptAllowedOrigins;
+        if (registeredRef == null || registeredRef.get() != view || allowedOrigins == null || allowedOrigins.isEmpty()) {
+            return false;
+        }
+        final String currentOrigin = extractOrigin(view.getUrl());
+        return currentOrigin != null && allowedOrigins.contains(currentOrigin);
+    }
+
     private void installDocumentStartWebViewStatsReporter(final android.webkit.WebView webView, final String script) {
         try {
             if (!isDocumentStartScriptSupported() || this.bridge == null || this.bridge.getAppUrl() == null) {
@@ -3053,10 +3091,19 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 .clearQuery()
                 .build()
                 .toString();
+            final String normalizedOrigin = extractOrigin(allowedOrigin);
+            final Set<String> allowedOrigins = java.util.Collections.singleton(normalizedOrigin != null ? normalizedOrigin : allowedOrigin);
             final Object previousHandler = this.webViewStatsScriptHandler;
             this.webViewStatsScriptHandler = null;
+            this.webViewStatsScriptWebView = null;
+            this.webViewStatsScriptAllowedOrigins = null;
             this.removeScriptHandler(previousHandler);
-            this.webViewStatsScriptHandler = this.addDocumentStartJavaScript(webView, script, allowedOrigin);
+            final Object handler = this.addDocumentStartJavaScript(webView, script, allowedOrigin);
+            if (handler != null) {
+                this.webViewStatsScriptWebView = new java.lang.ref.WeakReference<>(webView);
+                this.webViewStatsScriptAllowedOrigins = allowedOrigins;
+                this.webViewStatsScriptHandler = handler;
+            }
         } catch (final Exception e) {
             logger.debug("Unable to install document-start WebView stats reporter: " + e.getMessage());
         }
@@ -3472,12 +3519,13 @@ public class CapacitorUpdaterPlugin extends Plugin {
             "var sessionKey='CapacitorUpdater.webViewSession';" +
             "var sessionId=String(Date.now())+'-'+Math.random().toString(36).slice(2);" +
             "function c(value,limit){return value.length>limit?value.slice(0,limit):value;}" +
-            "function s(value){try{if(value===undefined){return '';}if(value===null){return 'null';}if(typeof value==='string'){return c(value,2048);}if(value&&typeof value.message==='string'){return c(value.message,2048);}return c(String(value),2048);}catch(_){return '';}}" +
-            "function stack(value){try{return value&&value.stack?c(String(value.stack),4096):'';}catch(_){return '';}}" +
+            "function s(value){try{if(value===undefined){return '';}if(value===null){return 'null';}if(typeof value==='string'){return value;}if(value&&typeof value.message==='string'){return value.message;}return String(value);}catch(_){return '';}}" +
+            "function stack(value){try{return value&&value.stack?String(value.stack):'';}catch(_){return '';}}" +
+            "function h(parts){var a=2166136261,b=5381,len=0;for(var p=0;p<parts.length;p++){var str=parts[p]||'';len+=str.length;for(var i=0;i<str.length;i++){var ch=str.charCodeAt(i);a=Math.imul(a^ch,16777619);b=(Math.imul(b,33)^ch)>>>0;}a=Math.imul(a^124,16777619);b=(Math.imul(b,33)^124)>>>0;}return (a>>>0).toString(16)+'-'+(b>>>0).toString(16)+'-'+len;}" +
             "function updater(){var cap=window.Capacitor;if(!cap||!cap.Plugins){return null;}return cap.Plugins.CapacitorUpdater||null;}" +
             "function flush(){var plugin=updater();if(!plugin||typeof plugin.reportWebViewError!=='function'){return false;}while(queue.length){var payload=queue.shift();try{var result=plugin.reportWebViewError(payload);if(result&&typeof result.catch==='function'){result.catch(function(){});}}catch(_){}}return true;}" +
             "var retries=0;function scheduleFlush(){if(flush()){return;}if(retries++<40){setTimeout(scheduleFlush,250);}}" +
-            "function send(payload){try{if(sentReports>=maxReports){return;}payload.href=payload.href||location.href||'';payload.user_agent=navigator.userAgent||'';payload.session_id=sessionId;var key=[payload.type,payload.message,payload.source,payload.line,payload.column,payload.tag_name].join('|');if(seen[key]){return;}seen[key]=true;sentReports+=1;queue.push(payload);scheduleFlush();}catch(_){}}" +
+            "function send(payload){try{if(sentReports>=maxReports){return;}var key=h([payload.type,payload.message,payload.source,payload.line,payload.column,payload.tag_name,payload.stack]);if(seen[key]){return;}seen[key]=true;if(payload.message){payload.message=c(payload.message,2048);}if(payload.source){payload.source=c(payload.source,2048);}if(payload.stack){payload.stack=c(payload.stack,4096);}if(payload.tag_name){payload.tag_name=c(payload.tag_name,2048);}if(payload.previous_href){payload.previous_href=c(payload.previous_href,2048);}if(payload.previous_session_id){payload.previous_session_id=c(payload.previous_session_id,2048);}payload.href=c(payload.href||location.href||'',2048);payload.user_agent=c(navigator.userAgent||'',2048);payload.session_id=sessionId;sentReports+=1;queue.push(payload);scheduleFlush();}catch(_){}}" +
             "function readSession(){try{return JSON.parse(localStorage.getItem(sessionKey)||'null')||null;}catch(_){return null;}}" +
             "function writeSession(active){try{localStorage.setItem(sessionKey,JSON.stringify({id:sessionId,active:active,href:location.href||'',started_at:window.__capgoWebViewSessionStartedAt,updated_at:String(Date.now())}));}catch(_){}}" +
             "window.__capgoWebViewSessionStartedAt=String(Date.now());" +
@@ -7461,7 +7509,27 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private void ensureShakeMenuStarted() {
+    private void runOnMainThreadForShakeMenu(final Runnable action) {
+        final Looper mainLooper = Looper.getMainLooper();
+        if (Looper.myLooper() == mainLooper) {
+            action.run();
+            return;
+        }
+        if (this.mainHandler != null) {
+            try {
+                if (this.mainHandler.post(action)) {
+                    return;
+                }
+            } catch (final RuntimeException ignored) {
+                // In JVM unit tests without Robolectric, unmocked Handler.post throws.
+            }
+        }
+        if (mainLooper == null || mainLooper.getThread() == null) {
+            action.run();
+        }
+    }
+
+    private void ensureShakeMenuStartedOnMainThread(final Activity currentActivity) {
         if (shakeMenu != null && !shakeMenu.usesGesture(this.shakeMenuGesture)) {
             try {
                 shakeMenu.stop();
@@ -7473,9 +7541,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
 
-        if (getActivity() instanceof com.getcapacitor.BridgeActivity && shakeMenu == null) {
+        if (
+            currentActivity instanceof com.getcapacitor.BridgeActivity &&
+            !currentActivity.isFinishing() &&
+            !currentActivity.isDestroyed() &&
+            shakeMenu == null
+        ) {
             try {
-                shakeMenu = ShakeMenuFactory.create(this, (com.getcapacitor.BridgeActivity) getActivity(), logger, this.shakeMenuGesture);
+                shakeMenu = ShakeMenuFactory.create(this, (com.getcapacitor.BridgeActivity) currentActivity, logger, this.shakeMenuGesture);
                 logger.info("Shake menu initialized with " + this.shakeMenuGesture + " gesture");
             } catch (Exception e) {
                 logger.error("Failed to initialize shake menu: " + e.getMessage());
@@ -7483,7 +7556,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private void pauseShakeMenu() {
+    private void pauseShakeMenuOnMainThread() {
         if (shakeMenu != null) {
             try {
                 shakeMenu.pause();
@@ -7493,24 +7566,49 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private void syncShakeMenuLifecycle() {
-        if (!this.shouldListenForShake()) {
-            if (shakeMenu != null) {
-                try {
-                    shakeMenu.stop();
-                    shakeMenu = null;
+    private void stopShakeMenuOnMainThread() {
+        if (shakeMenu != null) {
+            try {
+                shakeMenu.stop();
+                shakeMenu = null;
+                if (logger != null) {
                     logger.info("Shake menu stopped");
-                } catch (Exception e) {
+                }
+            } catch (Exception e) {
+                if (logger != null) {
                     logger.error("Failed to stop shake menu: " + e.getMessage());
                 }
             }
+        }
+    }
+
+    private void pauseShakeMenu() {
+        this.runOnMainThreadForShakeMenu(this::pauseShakeMenuOnMainThread);
+    }
+
+    private void stopShakeMenu() {
+        this.runOnMainThreadForShakeMenu(this::stopShakeMenuOnMainThread);
+    }
+
+    private void syncShakeMenuLifecycle() {
+        this.runOnMainThreadForShakeMenu(this::syncShakeMenuLifecycleOnMainThread);
+    }
+
+    private void syncShakeMenuLifecycleOnMainThread() {
+        if (this.destroyed || !this.shouldListenForShake()) {
+            this.stopShakeMenuOnMainThread();
             return;
         }
-        if (this.activityPaused || this.appInBackground) {
-            this.pauseShakeMenu();
+        final Activity currentActivity = getActivity();
+        if (
+            this.activityPaused ||
+            this.appInBackground ||
+            (currentActivity != null && (currentActivity.isFinishing() || currentActivity.isDestroyed()))
+        ) {
+            this.pauseShakeMenuOnMainThread();
             return;
         }
-        this.ensureShakeMenuStarted();
+        this.ensureShakeMenuStartedOnMainThread(currentActivity);
         if (shakeMenu != null) {
             try {
                 shakeMenu.resume();
@@ -12123,19 +12221,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         // Clean up shake menu
-        if (shakeMenu != null) {
-            try {
-                shakeMenu.stop();
-                shakeMenu = null;
-                if (logger != null) {
-                    logger.info("Shake menu cleaned up");
-                }
-            } catch (Exception e) {
-                if (logger != null) {
-                    logger.error("Failed to clean up shake menu: " + e.getMessage());
-                }
-            }
-        }
+        this.stopShakeMenu();
 
         // Clean up app lifecycle observer
         if (appLifecycleObserver != null) {
@@ -12165,6 +12251,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
         try {
             final Object statsHandler = this.webViewStatsScriptHandler;
             this.webViewStatsScriptHandler = null;
+            this.webViewStatsScriptWebView = null;
+            this.webViewStatsScriptAllowedOrigins = null;
             this.removeScriptHandler(statsHandler);
         } catch (Exception e) {
             if (logger != null) {

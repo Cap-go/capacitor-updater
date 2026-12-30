@@ -93,6 +93,9 @@ public class ShakeMenuHardeningTest {
         final Sensor accelerometer = mock(Sensor.class);
         when(activity.getSystemService(Activity.SENSOR_SERVICE)).thenReturn(sensorManager);
         when(sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)).thenReturn(accelerometer);
+        when(
+            sensorManager.registerListener(any(ShakeDetector.class), eq(accelerometer), eq(android.hardware.SensorManager.SENSOR_DELAY_UI))
+        ).thenReturn(true);
 
         final CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
         final Logger logger = mock(Logger.class);
@@ -131,5 +134,41 @@ public class ShakeMenuHardeningTest {
         // Stop unregisters cleanly
         menu.stop();
         verify(sensorManager, times(2)).unregisterListener(any(ShakeDetector.class));
+    }
+
+    @Test
+    public void shakeDetector_tracksRegisterListenerFailureAndRetriesOnResume() {
+        final android.hardware.SensorManager sensorManager = mock(android.hardware.SensorManager.class);
+        final Sensor accelerometer = mock(Sensor.class);
+        when(sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)).thenReturn(accelerometer);
+        when(
+            sensorManager.registerListener(any(ShakeDetector.class), eq(accelerometer), eq(android.hardware.SensorManager.SENSOR_DELAY_UI))
+        )
+            .thenReturn(false)
+            .thenReturn(true);
+
+        final ShakeDetector detector = new ShakeDetector(() -> {});
+
+        // Failed initial registration must leave isListening == false
+        detector.start(sensorManager);
+        assertFalse(detector.isListeningForTesting());
+
+        // Stopping when not listening must not call unregisterListener
+        detector.stop();
+        verify(sensorManager, never()).unregisterListener(detector);
+
+        // Subsequent resume retries registration and marks listening true on success
+        detector.resume();
+        assertTrue(detector.isListeningForTesting());
+        verify(sensorManager, times(2)).registerListener(
+            eq(detector),
+            eq(accelerometer),
+            eq(android.hardware.SensorManager.SENSOR_DELAY_UI)
+        );
+
+        // Now stop unregisters once
+        detector.stop();
+        assertFalse(detector.isListeningForTesting());
+        verify(sensorManager, times(1)).unregisterListener(detector);
     }
 }

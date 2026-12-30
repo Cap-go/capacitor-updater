@@ -117,6 +117,28 @@ final class LoggerSecurityTests: XCTestCase {
         XCTAssertEqual(exactAscii + "...", logger.capWebViewLogPayload(overByOne))
     }
 
+    func testPublicLogMethodsPreserveFunctionReferenceSourceCompatibility() {
+        let logger = Logger(withTag: "CompatTests", options: Logger.Options(level: .debug))
+        var captured: [(level: String, message: String)] = []
+        logger.setJSLogHandler { level, message in
+            captured.append((level, message))
+        }
+
+        let debugSink: (String) -> Void = logger.debug
+        let infoSink: (String) -> Void = logger.info
+        let warnSink: (String) -> Void = logger.warn
+        let errorSink: (String) -> Void = logger.error
+        let logSink: (String) -> Void = logger.log
+
+        debugSink("d")
+        infoSink("i")
+        warnSink("w")
+        errorSink("e")
+        logSink("l")
+
+        XCTAssertEqual(captured.map(\.level), ["debug", "info", "warn", "error", "info"])
+    }
+
     func testAutoclosureDoesNotEvaluateMessageWhenBelowLogLevel() {
         let logger = Logger(withTag: "AutoclosureTests", options: Logger.Options(level: .info))
         var evaluations = 0
@@ -125,28 +147,27 @@ final class LoggerSecurityTests: XCTestCase {
             return label
         }
 
-        logger.debug(buildMessage("debug-skipped"))
-        logger.log(atLevel: .debug, message: buildMessage("log-debug-skipped"))
-        logger.log(atLevel: .debug, label: "D", tag: "Tag", message: buildMessage("custom-debug-skipped"))
+        logger.debugLazy(buildMessage("debug-skipped"))
+        logger.logLazy(atLevel: .debug, message: buildMessage("log-debug-skipped"))
+        logger.logLazy(atLevel: .debug, label: "D", tag: "Tag", message: buildMessage("custom-debug-skipped"))
         XCTAssertEqual(0, evaluations, "Disabled debug logs must never evaluate their autoclosure")
 
         logger.level = .silent
-        logger.error(buildMessage("error-skipped"))
-        logger.warn(buildMessage("warn-skipped"))
-        logger.info(buildMessage("info-skipped"))
-        logger.log(buildMessage("log-skipped"))
+        logger.errorLazy(buildMessage("error-skipped"))
+        logger.warnLazy(buildMessage("warn-skipped"))
+        logger.infoLazy(buildMessage("info-skipped"))
         XCTAssertEqual(0, evaluations, "Silent logger must never evaluate any log autoclosure")
 
         logger.level = .warn
-        logger.info(buildMessage("info-still-skipped"))
+        logger.infoLazy(buildMessage("info-still-skipped"))
         XCTAssertEqual(0, evaluations)
 
-        logger.warn(buildMessage("warn-evaluated"))
-        logger.error(buildMessage("error-evaluated"))
+        logger.warnLazy(buildMessage("warn-evaluated"))
+        logger.errorLazy(buildMessage("error-evaluated"))
         XCTAssertEqual(2, evaluations)
 
         logger.level = .debug
-        logger.debug(buildMessage("debug-evaluated"))
+        logger.debugLazy(buildMessage("debug-evaluated"))
         XCTAssertEqual(3, evaluations)
     }
 

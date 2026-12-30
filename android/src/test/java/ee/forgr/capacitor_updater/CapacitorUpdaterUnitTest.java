@@ -1822,8 +1822,16 @@ public class CapacitorUpdaterUnitTest {
         assertTrue(script.contains("webview_dom_content_loaded"));
         assertTrue(script.contains("reportWebViewError"));
         assertTrue(script.contains("function c(value,limit){return value.length>limit?value.slice(0,limit):value;}"));
-        assertTrue(script.contains("c(value,2048)"));
-        assertTrue(script.contains("c(String(value.stack),4096)"));
+        assertTrue(script.contains("function h(parts){"));
+        assertTrue(
+            script.contains(
+                "var key=h([payload.type,payload.message,payload.source,payload.line,payload.column,payload.tag_name,payload.stack]);"
+            )
+        );
+        assertTrue(script.contains("payload.message=c(payload.message,2048)"));
+        assertTrue(script.contains("payload.stack=c(payload.stack,4096)"));
+        // Deduplication key must be computed before clipping payload.message/payload.stack
+        assertTrue(script.indexOf("var key=h(") < script.indexOf("payload.message=c(payload.message,2048)"));
         assertTrue(script.contains("addEventListener('error',function(event){if(sentReports>=maxReports){return;}"));
         assertTrue(script.contains("addEventListener('unhandledrejection',function(event){if(sentReports>=maxReports){return;}"));
         assertTrue(script.contains("addEventListener('securitypolicyviolation',function(event){if(sentReports>=maxReports){return;}"));
@@ -1869,7 +1877,7 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
-    public void webViewStatsListenerSkipsRedundantEvaluateJavascriptWhenDocumentStartActive() throws Exception {
+    public void webViewStatsListenerSkipsRedundantEvaluateJavascriptOnlyForMatchingWebViewAndOrigin() throws Exception {
         try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
             looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
             final CapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
@@ -1886,6 +1894,7 @@ public class CapacitorUpdaterUnitTest {
 
             final Bridge bridge = mock(Bridge.class);
             final WebView webView = mock(WebView.class);
+            when(webView.getUrl()).thenReturn("https://localhost/home");
             when(bridge.getWebView()).thenReturn(webView);
             final List<com.getcapacitor.WebViewListener> listeners = new ArrayList<>();
             doAnswer((invocation) -> {
@@ -1905,20 +1914,50 @@ public class CapacitorUpdaterUnitTest {
             // Initial install evaluates once.
             verify(webView, times(1)).evaluateJavascript(anyString(), isNull());
 
-            // When DOCUMENT_START_SCRIPT handler is active, onPageStarted and onPageLoaded skip redundant evaluateJavascript.
+            // Simulate active DOCUMENT_START_SCRIPT registration bound to webView + https://localhost.
             final Field handlerField = CapacitorUpdaterPlugin.class.getDeclaredField("webViewStatsScriptHandler");
             handlerField.setAccessible(true);
             handlerField.set(plugin, new Object());
+            final Field webViewRefField = CapacitorUpdaterPlugin.class.getDeclaredField("webViewStatsScriptWebView");
+            webViewRefField.setAccessible(true);
+            webViewRefField.set(plugin, new java.lang.ref.WeakReference<>(webView));
+            final Field originsField = CapacitorUpdaterPlugin.class.getDeclaredField("webViewStatsScriptAllowedOrigins");
+            originsField.setAccessible(true);
+            originsField.set(plugin, java.util.Collections.singleton("https://localhost"));
 
+            // Matching WebView + matching origin skips redundant evaluateJavascript.
             statsListener.onPageStarted(webView);
             statsListener.onPageLoaded(webView);
             verify(webView, times(1)).evaluateJavascript(anyString(), isNull());
 
-            // When DOCUMENT_START_SCRIPT handler is absent, fallback evaluation still runs on navigation callbacks.
-            handlerField.set(plugin, null);
+            // Different WebView instance (even on same origin) MUST fall back to evaluateJavascript.
+            final WebView secondWebView = mock(WebView.class);
+            when(secondWebView.getUrl()).thenReturn("https://localhost/home");
+            statsListener.onPageStarted(secondWebView);
+            statsListener.onPageLoaded(secondWebView);
+            verify(secondWebView, times(2)).evaluateJavascript(anyString(), isNull());
+
+            // Origin change on the registered WebView MUST fall back to evaluateJavascript.
+            when(webView.getUrl()).thenReturn("https://other.example.com/page");
             statsListener.onPageStarted(webView);
             statsListener.onPageLoaded(webView);
             verify(webView, times(3)).evaluateJavascript(anyString(), isNull());
+
+            // Port change on the registered WebView MUST fall back to evaluateJavascript.
+            when(webView.getUrl()).thenReturn("https://localhost:8443/page");
+            statsListener.onPageStarted(webView);
+            verify(webView, times(4)).evaluateJavascript(anyString(), isNull());
+
+            // Returning to allowed origin (case-insensitive scheme/host) skips again.
+            when(webView.getUrl()).thenReturn("HTTPS://LOCALHOST/settings");
+            statsListener.onPageStarted(webView);
+            verify(webView, times(4)).evaluateJavascript(anyString(), isNull());
+
+            // When DOCUMENT_START_SCRIPT handler is absent, fallback evaluation runs even for matching WebView + origin.
+            handlerField.set(plugin, null);
+            statsListener.onPageStarted(webView);
+            statsListener.onPageLoaded(webView);
+            verify(webView, times(6)).evaluateJavascript(anyString(), isNull());
         }
     }
 
@@ -2002,6 +2041,77 @@ public class CapacitorUpdaterUnitTest {
             // Foreground resumes sensor via resume()
             plugin.appMovedToForeground();
             verify(controller, times(2)).resume();
+        }
+    }
+
+    @Test
+    public void shakeMenuToggleCrossingPauseAndDestroyDoesNotStartOrResumeDetector() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            final Looper mainLooper = mock(Looper.class);
+            when(mainLooper.getThread()).thenReturn(Thread.currentThread());
+            looperMock.when(Looper::getMainLooper).thenReturn(mainLooper);
+
+            final CapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            plugin.setBridge(mock(Bridge.class));
+
+            final java.util.ArrayDeque<Runnable> mainQueue = new java.util.ArrayDeque<>();
+            final Handler queuingHandler = mock(Handler.class);
+            when(queuingHandler.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                mainQueue.add(invocation.getArgument(0, Runnable.class));
+                return true;
+            });
+            final Field mainHandlerField = CapacitorUpdaterPlugin.class.getDeclaredField("mainHandler");
+            mainHandlerField.setAccessible(true);
+            mainHandlerField.set(plugin, queuingHandler);
+
+            final ShakeMenuController controller = mock(ShakeMenuController.class);
+            when(controller.usesGesture(anyString())).thenReturn(true);
+            final Field shakeMenuField = CapacitorUpdaterPlugin.class.getDeclaredField("shakeMenu");
+            shakeMenuField.setAccessible(true);
+            shakeMenuField.set(plugin, controller);
+
+            // Simulate plugin-thread toggle (myLooper() != mainLooper) enabling shake menu
+            looperMock.when(Looper::myLooper).thenReturn(null);
+            plugin.shakeMenuEnabled = true;
+            final Method syncMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("syncShakeMenuLifecycle");
+            syncMethod.setAccessible(true);
+            syncMethod.invoke(plugin);
+            assertEquals("Off-main toggle must post to mainHandler", 1, mainQueue.size());
+            verify(controller, never()).resume();
+
+            // Main thread pauses BEFORE the queued toggle executes
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+            plugin.handleOnPause();
+            verify(controller, times(1)).pause();
+
+            // Drain queued toggle on main thread: must recheck activityPaused and NOT resume
+            while (!mainQueue.isEmpty()) {
+                mainQueue.poll().run();
+            }
+            verify(controller, never()).resume();
+            verify(controller, times(2)).pause();
+
+            // Now simulate another off-main toggle racing with destroy
+            looperMock.when(Looper::myLooper).thenReturn(null);
+            syncMethod.invoke(plugin);
+            assertEquals(1, mainQueue.size());
+
+            // Main thread destroys plugin BEFORE queued toggle executes
+            looperMock.when(Looper::myLooper).thenReturn(mainLooper);
+            final Method destroyMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("handleOnDestroyInternal");
+            destroyMethod.setAccessible(true);
+            destroyMethod.invoke(plugin);
+            verify(controller, times(1)).stop();
+            assertNull(shakeMenuField.get(plugin));
+
+            // Even if the stale queued runnable runs after destroy, it must NOT start or resume
+            while (!mainQueue.isEmpty()) {
+                mainQueue.poll().run();
+            }
+            verify(controller, never()).resume();
+            assertNull(shakeMenuField.get(plugin));
         }
     }
 

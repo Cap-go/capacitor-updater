@@ -288,24 +288,54 @@ public class Logger {
         return nil
     }
 
-    public func error(_ message: @autoclosure () -> String) {
-        log(atLevel: LogLevel.error, message: message())
+    public func error(_ message: String) {
+        log(atLevel: LogLevel.error, message: message)
     }
 
-    public func warn(_ message: @autoclosure () -> String) {
-        log(atLevel: LogLevel.warn, message: message())
+    public func warn(_ message: String) {
+        log(atLevel: LogLevel.warn, message: message)
     }
 
-    public func info(_ message: @autoclosure () -> String) {
-        log(atLevel: LogLevel.info, message: message())
+    public func info(_ message: String) {
+        log(atLevel: LogLevel.info, message: message)
     }
 
-    public func log(_ message: @autoclosure () -> String) {
-        log(atLevel: LogLevel.info, message: message())
+    public func log(_ message: String) {
+        log(atLevel: LogLevel.info, message: message)
     }
 
-    public func debug(_ message: @autoclosure () -> String) {
-        log(atLevel: LogLevel.debug, message: message())
+    public func debug(_ message: String) {
+        log(atLevel: LogLevel.debug, message: message)
+    }
+
+    func errorLazy(_ message: @autoclosure () -> String) {
+        logLazy(atLevel: LogLevel.error, message: message())
+    }
+
+    func warnLazy(_ message: @autoclosure () -> String) {
+        logLazy(atLevel: LogLevel.warn, message: message())
+    }
+
+    func infoLazy(_ message: @autoclosure () -> String) {
+        logLazy(atLevel: LogLevel.info, message: message())
+    }
+
+    func debugLazy(_ message: @autoclosure () -> String) {
+        logLazy(atLevel: LogLevel.debug, message: message())
+    }
+
+    func logLazy(atLevel level: LogLevel, message: @autoclosure () -> String) {
+        guard canLog(atLevel: level) else {
+            return
+        }
+        log(atLevel: level, message: message())
+    }
+
+    func logLazy(atLevel level: LogLevel, label: String?, tag: String, message: @autoclosure () -> String) {
+        guard canLog(atLevel: level) else {
+            return
+        }
+        log(atLevel: level, label: label, tag: tag, message: message())
     }
 
     public func dir(_ value: Any?) {
@@ -315,7 +345,7 @@ public class Logger {
         }
     }
 
-    public func log(atLevel level: LogLevel, message: @autoclosure () -> String) {
+    public func log(atLevel level: LogLevel, message: String) {
         guard canLog(atLevel: level) else {
             return
         }
@@ -332,10 +362,9 @@ public class Logger {
             return
         }
 
-        let resolvedMessage = message()
-        print(atLevel: level, label: label, tag: currentTag, message: resolvedMessage, useSyslog: currentUseSyslog)
+        print(atLevel: level, label: label, tag: currentTag, message: message, useSyslog: currentUseSyslog)
         guard hasJSLogHandler,
-              let entry = buildWebViewLogEntry(level: level, label: label, tag: currentTag, message: resolvedMessage) else {
+              let entry = buildWebViewLogEntry(level: level, label: label, tag: currentTag, message: message) else {
             return
         }
         var handlerToInvoke: ((_ level: String, _ message: String) -> Void)?
@@ -354,7 +383,7 @@ public class Logger {
         handlerToInvoke?(entry.level, entry.message)
     }
 
-    public func log(atLevel level: LogLevel, label: String?, tag: String, message: @autoclosure () -> String) {
+    public func log(atLevel level: LogLevel, label: String?, tag: String, message: String) {
         guard canLog(atLevel: level) else {
             return
         }
@@ -368,7 +397,7 @@ public class Logger {
         guard allowed, let resolvedLabel else {
             return
         }
-        print(atLevel: level, label: resolvedLabel, tag: tag, message: message(), useSyslog: currentUseSyslog)
+        print(atLevel: level, label: resolvedLabel, tag: tag, message: message, useSyslog: currentUseSyslog)
     }
 
     private func canLog(atLevel level: LogLevel) -> Bool {
@@ -410,9 +439,9 @@ public class Logger {
         stateLock.unlock()
 
         if let timer {
-            info(formatTimeInterval(timer.timeIntervalSinceNow))
+            infoLazy(formatTimeInterval(timer.timeIntervalSinceNow))
         } else {
-            warn("timer \(label ?? kDefaultTimerLabel) does not exist")
+            warnLazy("timer \(label ?? kDefaultTimerLabel) does not exist")
         }
     }
 
@@ -537,6 +566,6 @@ extension Logger {
     }
 
     public func trace() {
-        info(String(format: "%@", Thread.callStackSymbols))
+        infoLazy(String(format: "%@", Thread.callStackSymbols))
     }
 }

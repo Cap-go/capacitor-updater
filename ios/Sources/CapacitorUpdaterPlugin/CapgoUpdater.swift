@@ -636,7 +636,7 @@ import UIKit
             return request
         } catch {
             logger.error("Error encoding request body for \(method) \(url.absoluteString)")
-            logger.debug("Error: \(error.localizedDescription)")
+            logger.debugLazy("Error: \(error.localizedDescription)")
             return nil
         }
     }
@@ -1373,7 +1373,7 @@ import UIKit
             try FileManager.default.removeItem(at: destFolder)
         } catch {
             logger.error("Failed to remove partial manifest bundle directory")
-            logger.debug("Path: \(destFolder.path), Error: \(error.localizedDescription)")
+            logger.debugLazy("Path: \(destFolder.path), Error: \(error.localizedDescription)")
         }
     }
 
@@ -1490,7 +1490,7 @@ import UIKit
             logger.info("Stored partial download for retry")
         } catch {
             logger.error("Failed to store partial download")
-            logger.debug("Path: \(downloadedFileURL.path), Error: \(error)")
+            logger.debugLazy("Path: \(downloadedFileURL.path), Error: \(error)")
         }
     }
 
@@ -1911,13 +1911,13 @@ import UIKit
             if let error {
                 CapgoUpdater.releaseRateLimitStatisticClaim()
                 self.logger.error("Error sending rate limit statistic")
-                self.logger.debug("Error: \(error.localizedDescription)")
+                self.logger.debugLazy("Error: \(error.localizedDescription)")
             } else if (200...299).contains(statusCode ?? 0) {
                 self.logger.info("Rate limit statistic sent")
             } else {
                 CapgoUpdater.releaseRateLimitStatisticClaim()
                 self.logger.error("Error sending rate limit statistic")
-                self.logger.debug("Response code: \(statusCode.map(String.init) ?? "nil")")
+                self.logger.debugLazy("Response code: \(statusCode.map(String.init) ?? "nil")")
             }
             semaphore.signal()
         })
@@ -1974,7 +1974,7 @@ import UIKit
                 try FileManager.default.createDirectory(atPath: source.path, withIntermediateDirectories: true, attributes: nil)
             } catch {
                 logger.error("Cannot create directory")
-                logger.debug("Directory path: \(source.path)")
+                logger.debugLazy("Directory path: \(source.path)")
                 throw CustomError.cannotCreateDirectory
             }
         }
@@ -1985,7 +1985,7 @@ import UIKit
             try FileManager.default.removeItem(atPath: source.path)
         } catch {
             logger.error("File not removed")
-            logger.debug("Path: \(source.path)")
+            logger.debugLazy("Path: \(source.path)")
             throw CustomError.cannotDeleteDirectory
         }
     }
@@ -2003,7 +2003,7 @@ import UIKit
             }
         } catch {
             logger.error("File not moved")
-            logger.debug("Source: \(source.path), Dest: \(dest.path)")
+            logger.debugLazy("Source: \(source.path), Dest: \(dest.path)")
             throw CustomError.cannotUnflat
         }
     }
@@ -2013,7 +2013,7 @@ import UIKit
             return try Self.resolvePathInsideDirectory(baseDirectory: destUnZip, relativePath: path)
         } catch SecurePathError.windowsPath {
             logger.error("Unzip failed: Windows path not supported")
-            logger.debug("Invalid path: \(path)")
+            logger.debugLazy("Invalid path: \(path)")
             self.sendStats(action: "windows_path_fail")
             throw CustomError.cannotUnzip
         } catch {
@@ -2107,7 +2107,7 @@ import UIKit
 
             guard let linkPath = String(data: linkData, encoding: .utf8), Self.isSafeZipSymlinkTarget(linkPath) else {
                 logger.error("Unzip failed: unsafe symlink target")
-                logger.debug("Entry: \(entry.path)")
+                logger.debugLazy("Entry: \(entry.path)")
                 self.sendStats(action: "canonical_path_fail")
                 throw CustomError.cannotUnzip
             }
@@ -2397,7 +2397,7 @@ import UIKit
                             try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
                         } catch {
                             logger.error("Unzip failed: entry resolves outside the bundle folder")
-                            logger.debug("Entry: \(entry.path)")
+                            logger.debugLazy("Entry: \(entry.path)")
                             self.sendStats(action: "canonical_path_fail")
                             throw CustomError.cannotUnzip
                         }
@@ -2452,7 +2452,7 @@ import UIKit
             }
         } catch {
             logger.error("Could not delete source zip")
-            logger.debug("Path: \(sourceZip.path), Error: \(error)")
+            logger.debugLazy("Path: \(sourceZip.path), Error: \(error)")
         }
     }
 
@@ -2493,20 +2493,20 @@ import UIKit
         do {
             bundleDir = try self.getBundleDirectory(id: id)
         } catch {
-            logger.debug("Skip delta cache population: invalid bundle id")
+            logger.debugLazy("Skip delta cache population: invalid bundle id")
             return
         }
         let fileManager = FileManager.default
 
         guard fileManager.fileExists(atPath: bundleDir.path) else {
-            logger.debug("Skip delta cache population: bundle dir missing")
+            logger.debugLazy("Skip delta cache population: bundle dir missing")
             return
         }
 
         do {
             try fileManager.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
-            logger.debug("Skip delta cache population: failed to create cache dir")
+            logger.debugLazy("Skip delta cache population: failed to create cache dir")
             return
         }
 
@@ -2562,7 +2562,7 @@ import UIKit
                 do {
                     try linkOrCopyImmutableFile(from: fileURL, to: cacheFile)
                 } catch {
-                    logger.debug("Delta cache copy failed: \(fileURL.path)")
+                    logger.debugLazy("Delta cache copy failed: \(fileURL.path)")
                 }
             }
         }
@@ -2593,7 +2593,7 @@ import UIKit
         let latest: AppVersion = AppVersion()
         if isRemoteBlocked() {
             let blocked = remoteBlockedClientError()
-            logger.debug("Skipping getLatest due to remote block (\(blocked.error)).")
+            logger.debugLazy("Skipping getLatest due to remote block (\(blocked.error)).")
             latest.message = blocked.message
             latest.error = blocked.error
             latest.kind = "failed"
@@ -2676,7 +2676,7 @@ import UIKit
 
         if let error = result.error {
             self.logger.error("Error getting latest version")
-            self.logger.debug("Error: \(error.localizedDescription)")
+            self.logger.debugLazy("Error: \(error.localizedDescription)")
             latest.message = "Error getting Latest"
             latest.error = "response_error"
             latest.kind = "failed"
@@ -2887,7 +2887,7 @@ import UIKit
                 fileHash = try CryptoCipher.decryptChecksum(checksum: fileHash, publicKey: self.publicKey)
             } catch {
                 logger.error("Checksum decryption failed while checking missing manifest files")
-                logger.debug("File: \(entry.file_name ?? "unknown"), Error: \(error.localizedDescription)")
+                logger.debugLazy("File: \(entry.file_name ?? "unknown"), Error: \(error.localizedDescription)")
                 return nil
             }
         }
@@ -2934,7 +2934,7 @@ import UIKit
         do {
             try linkOrCopyImmutableFile(from: source, to: temp)
         } catch {
-            logger.debug("Current bundle file unavailable: \(error.localizedDescription)")
+            logger.debugLazy("Current bundle file unavailable: \(error.localizedDescription)")
             return false
         }
         return verifyChecksum(file: temp, expectedHash: expectedHash) && Darwin.rename(temp.path, destination.path) == 0
@@ -3073,7 +3073,7 @@ import UIKit
         }
         if let error = result.error {
             logger.error("Error getting bundle download size")
-            logger.debug("Error: \(error.localizedDescription)")
+            logger.debugLazy("Error: \(error.localizedDescription)")
             return unavailableBundleSizeResult(manifest: manifest, error: "response_error")
         }
         guard let data = result.data,
@@ -3279,7 +3279,7 @@ import UIKit
                     } catch {
                         recordInvalidEntry(error, entry.file_name)
                         logger.error("Checksum decryption failed")
-                        logger.debug("Bundle: \(id), File: \(fileName), Error: \(error)")
+                        logger.debugLazy("Bundle: \(id), File: \(fileName), Error: \(error)")
                         return
                     }
                 }
@@ -3412,18 +3412,18 @@ import UIKit
                             self.tryCopyFromCache(from: task.cacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) ||
                             (task.legacyCacheFilePath != nil &&
                                 self.tryCopyFromCache(from: task.legacyCacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) {
-                        self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
+                        self.logger.debugLazy("downloadManifest \(task.fileName) copy from cache \(id)")
                     }
                     // Try builtin
                     else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash, hashes: builtinIndex) {
                         try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
-                        self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
+                        self.logger.debugLazy("downloadManifest \(task.fileName) using builtin file \(id)")
                     }
                     // Try the installed bundle
                     else if self.tryReuseCurrentBundleFile(
                         bundleRoot: currentBundle, fileName: task.fileName, to: task.destFilePath, expectedHash: task.finalFileHash
                     ) {
-                        self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(id)")
+                        self.logger.debugLazy("downloadManifest \(task.fileName) using current bundle file \(id)")
                     }
                     // Download
                     else {
@@ -3464,7 +3464,7 @@ import UIKit
                     errorLock.unlock()
                     taskTracker.cancelAll()
                     self.logger.error("Manifest file download failed: \(task.fileName)")
-                    self.logger.debug("Bundle: \(id), File: \(task.fileName), Error: \(error.localizedDescription)")
+                    self.logger.debugLazy("Bundle: \(id), File: \(task.fileName), Error: \(error.localizedDescription)")
                 }
             }
 
@@ -3657,14 +3657,14 @@ import UIKit
                 resume.data = nil
                 try? FileManager.default.removeItem(at: partialURL)
                 self.logger.warn("Resumed download failed for \(fileName), falling back to clean GET")
-                self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
+                self.logger.debugLazy("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
                 throw Self.resumeVerificationError(error, fileName: fileName)
             }
             if streamPlan?.startedWritingFile != true {
                 persistPartialDownload(result, id: bundleId, tempPath: partialURL, existingBytes: existingBytes)
             }
             self.logger.error("Manifest file download network error")
-            self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
+            self.logger.debugLazy("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
             throw error
         }
 
@@ -3726,11 +3726,11 @@ import UIKit
                     throw mismatch
                 }
                 self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
-                self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
+                self.logger.debugLazy("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
                 return
             } catch {
                 self.logger.error("Manifest file download failed")
-                self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
+                self.logger.debugLazy("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
                 throw error
             }
         }
@@ -3763,7 +3763,7 @@ import UIKit
             )
             throw Self.resumeVerificationError(statusError, fileName: fileName)
         } else if statusCode == 416 && existingBytes > 0 {
-            logger.debug("Range not satisfiable, using existing partial \(partialURL.lastPathComponent)")
+            logger.debugLazy("Range not satisfiable, using existing partial \(partialURL.lastPathComponent)")
             resumed = true
         } else if statusCode < 200 || statusCode >= 300 {
             throw NSError(domain: "StatusCodeError", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "Failed to fetch. Status code (\(statusCode)) invalid for file \(fileName) at url \(downloadUrl)"])
@@ -3849,7 +3849,7 @@ import UIKit
                     throw mismatch
                 }
                 self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
-                self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
+                self.logger.debugLazy("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
                 return
             }
 
@@ -3919,10 +3919,10 @@ import UIKit
             self.cacheManifestFileIfNeeded(from: destFilePath, to: cacheFilePath)
             if inputURL == partialURL { try? FileManager.default.removeItem(at: partialURL) }
 
-            self.logger.debug("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
+            self.logger.debugLazy("Bundle: \(bundleId), File: \(fileName), Brotli: \(isBrotli), Encrypted: \(decryptionSession.isEncrypted)")
         } catch {
             self.logger.error("Manifest file download failed")
-            self.logger.debug("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
+            self.logger.debugLazy("Bundle: \(bundleId), File: \(fileName), Error: \(error.localizedDescription)")
             throw error
         }
     }
@@ -3953,7 +3953,7 @@ import UIKit
         do {
             try linkOrCopyImmutableFile(from: destFilePath, to: cacheFilePath)
         } catch {
-            logger.debug("Delta cache write failed: \(error.localizedDescription)")
+            logger.debugLazy("Delta cache write failed: \(error.localizedDescription)")
         }
     }
 
@@ -4221,7 +4221,7 @@ import UIKit
             return true
         } catch {
             // File was deleted between check and copy, or other IO error - caller should download instead
-            logger.debug("Cache copy failed (likely OS eviction): \(error.localizedDescription)")
+            logger.debugLazy("Cache copy failed (likely OS eviction): \(error.localizedDescription)")
             return false
         }
     }
@@ -4262,7 +4262,7 @@ import UIKit
                 let payloadLength = length - 4
                 guard payloadLength <= maxDecodedBytes else {
                     logger.error("Brotli decompressed output exceeds size limit")
-                    logger.debug("File: \(fileName), Limit: \(maxDecodedBytes)")
+                    logger.debugLazy("File: \(fileName), Limit: \(maxDecodedBytes)")
                     throw NSError(domain: "BrotliDecompressionError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Brotli output exceeded maximum allowed size for \(fileName)"])
                 }
                 try handle.seek(toOffset: 3)
@@ -4327,7 +4327,7 @@ import UIKit
         var status = compression_stream_init(streamPointer, COMPRESSION_STREAM_DECODE, COMPRESSION_BROTLI)
         guard status != COMPRESSION_STATUS_ERROR else {
             logger.error("Failed to initialize Brotli stream")
-            logger.debug("File: \(fileName), Status: \(status)")
+            logger.debugLazy("File: \(fileName), Status: \(status)")
             throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Brotli stream for \(fileName)"])
         }
         defer {
@@ -4368,7 +4368,7 @@ import UIKit
                     let (nextTotal, overflow) = totalDecodedBytes.addingReportingOverflow(UInt64(have))
                     guard !overflow, nextTotal <= maxDecodedBytes else {
                         logger.error("Brotli decompressed output exceeds size limit")
-                        logger.debug("File: \(fileName), Limit: \(maxDecodedBytes)")
+                        logger.debugLazy("File: \(fileName), Limit: \(maxDecodedBytes)")
                         throw NSError(domain: "BrotliDecompressionError", code: 2, userInfo: [NSLocalizedDescriptionKey: "Brotli output exceeded maximum allowed size for \(fileName)"])
                     }
                     totalDecodedBytes = nextTotal
@@ -4384,12 +4384,12 @@ import UIKit
                 }
                 if status == COMPRESSION_STATUS_ERROR {
                     logger.error("Brotli process failed")
-                    logger.debug("File: \(fileName), Status: \(status)")
+                    logger.debugLazy("File: \(fileName), Status: \(status)")
                     throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
                 }
                 if inputExhausted && streamPointer.pointee.src_size == 0 && have == 0 {
                     logger.error("Brotli decompression stalled")
-                    logger.debug("File: \(fileName)")
+                    logger.debugLazy("File: \(fileName)")
                     throw NSError(domain: "BrotliDecompressionError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to decompress Brotli data for file \(fileName)"])
                 }
                 return false
@@ -4566,7 +4566,7 @@ import UIKit
 
         if let mainError = transfer.error {
             logger.error("Failed to download bundle")
-            logger.debug("Error: \(String(describing: mainError))")
+            logger.debugLazy("Error: \(String(describing: mainError))")
             self.markInterruptedDownloadBundle(bundleId: id)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             cleanDownloadData(for: id)
@@ -4601,7 +4601,7 @@ import UIKit
                 ciphertextMismatch = false
             }
             logger.error("Failed to decrypt file")
-            logger.debug("Error: \(error)")
+            logger.debugLazy("Error: \(error)")
             self.markIntegrityBlockedVersion(version: version)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             cleanDownloadData(for: id)
@@ -4617,7 +4617,7 @@ import UIKit
             try FileManager.default.moveItem(at: tempPath, to: finalPath)
         } catch {
             logger.error("Failed to move downloaded file")
-            logger.debug("Error: \(error)")
+            logger.debugLazy("Error: \(error)")
             self.markInterruptedDownloadBundle(bundleId: id)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             cleanDownloadData(for: id)
@@ -4657,7 +4657,7 @@ import UIKit
             throw CustomError.insufficientDiskSpace
         } catch {
             logger.error("Failed to unzip file")
-            logger.debug("Error: \(error)")
+            logger.debugLazy("Error: \(error)")
             self.markInterruptedDownloadBundle(bundleId: id)
             self.saveBundleInfo(id: id, bundle: BundleInfo(id: id, version: version, status: BundleStatus.ERROR, downloaded: Date(), checksum: checksum, link: link, comment: comment))
             // Best-effort cleanup of the decrypted zip file when unzip fails
@@ -4667,7 +4667,7 @@ import UIKit
                 }
             } catch {
                 logger.error("Could not delete failed zip")
-                logger.debug("Path: \(finalPath.path), Error: \(error)")
+                logger.debugLazy("Path: \(finalPath.path), Error: \(error)")
             }
             cleanDownloadData(for: id)
             throw error
@@ -5012,21 +5012,21 @@ import UIKit
             try? excludedDir.setResourceValues(values)
         } catch {
             logger.error("Cannot create download temp directory")
-            logger.debug("Path: \(cacheFolder.path), Error: \(error.localizedDescription)")
+            logger.debugLazy("Path: \(cacheFolder.path), Error: \(error.localizedDescription)")
         }
         let tempPath = tempDataPath(for: id)
         let infoPath = updateInfoPath(for: id)
         if !fileManager.fileExists(atPath: tempPath.path) {
             if !fileManager.createFile(atPath: tempPath.path, contents: Data()) {
                 logger.error("Cannot ensure temp data file exists")
-                logger.debug("Path: \(tempPath.path)")
+                logger.debugLazy("Path: \(tempPath.path)")
             }
         }
 
         if !fileManager.fileExists(atPath: infoPath.path) {
             if !fileManager.createFile(atPath: infoPath.path, contents: Data()) {
                 logger.error("Cannot ensure update info file exists")
-                logger.debug("Path: \(infoPath.path)")
+                logger.debugLazy("Path: \(infoPath.path)")
             }
         }
     }
@@ -5041,7 +5041,7 @@ import UIKit
                 try fileManager.removeItem(at: tempPath)
             } catch {
                 logger.error("Could not delete temp data file")
-                logger.debug("Path: \(tempPath), Error: \(error)")
+                logger.debugLazy("Path: \(tempPath), Error: \(error)")
             }
         }
         // Deleting update_<id>.dat
@@ -5050,7 +5050,7 @@ import UIKit
                 try fileManager.removeItem(at: infoPath)
             } catch {
                 logger.error("Could not delete update info file")
-                logger.debug("Path: \(infoPath), Error: \(error)")
+                logger.debugLazy("Path: \(infoPath), Error: \(error)")
             }
         }
         // Best-effort cleanup of legacy Documents staging files from pre-upgrade interrupted downloads
@@ -5080,7 +5080,7 @@ import UIKit
             }
         } catch {
             logger.error("Failed to write partial data")
-            logger.debug("Byte offset: \(byteOffset), Error: \(error)")
+            logger.debugLazy("Byte offset: \(byteOffset), Error: \(error)")
         }
         self.tempData.removeAll() // Clearing tempData to avoid writing the same data multiple times
     }
@@ -5091,7 +5091,7 @@ import UIKit
             try "\(version)".write(to: infoPath, atomically: true, encoding: .utf8)
         } catch {
             logger.error("Failed to save download progress")
-            logger.debug("Error: \(error)")
+            logger.debugLazy("Error: \(error)")
         }
     }
 
@@ -5157,14 +5157,14 @@ import UIKit
             destPersist = try self.getBundleDirectory(id: id)
         } catch {
             logger.error("Cannot delete bundle with invalid id")
-            logger.debug("Bundle ID: \(id), Error: \(error.localizedDescription)")
+            logger.debugLazy("Bundle ID: \(id), Error: \(error.localizedDescription)")
             return false
         }
 
         let deleted: BundleInfo = self.getBundleInfo(id: id)
         if deleted.isBuiltin() || self.getCurrentBundleId() == id {
             logger.info("Cannot delete current or builtin bundle")
-            logger.debug("Bundle ID: \(id)")
+            logger.debugLazy("Bundle ID: \(id)")
             return false
         }
 
@@ -5175,7 +5175,7 @@ import UIKit
            !previewFallback.isDeleting(),
            previewFallback.getId() == id {
             logger.info("Cannot delete the preview fallback bundle")
-            logger.debug("Bundle ID: \(id)")
+            logger.debugLazy("Bundle ID: \(id)")
             return false
         }
         #endif
@@ -5187,7 +5187,7 @@ import UIKit
             !next.isDeleting() &&
             next.getId() == id {
             logger.info("Cannot delete the next bundle")
-            logger.debug("Bundle ID: \(id)")
+            logger.debugLazy("Bundle ID: \(id)")
             return false
         }
 
@@ -5195,7 +5195,7 @@ import UIKit
         let hadFolder = FileManager.default.fileExists(atPath: destPersist.path)
         if !hadRegistry && !hadFolder {
             logger.error("Cannot delete unknown bundle")
-            logger.debug("Bundle ID: \(id)")
+            logger.debugLazy("Bundle ID: \(id)")
             self.dequeuePendingDelete(id: id)
             return false
         }
@@ -5204,7 +5204,7 @@ import UIKit
         if !deleted.isDeleting() {
             if !self.saveBundleInfo(id: id, bundle: deleted.setStatus(status: BundleStatus.DELETING.storedValue)) {
                 logger.error("Failed to persist DELETING marker, aborting disk delete")
-                logger.debug("Bundle ID: \(id)")
+                logger.debugLazy("Bundle ID: \(id)")
                 return false
             }
             UserDefaults.standard.synchronize()
@@ -5215,7 +5215,7 @@ import UIKit
                 try FileManager.default.removeItem(atPath: destPersist.path)
             } catch {
                 logger.error("Bundle folder not removed, will retry later")
-                logger.debug("Path: \(destPersist.path), Error: \(error.localizedDescription)")
+                logger.debugLazy("Path: \(destPersist.path), Error: \(error.localizedDescription)")
                 return false
             }
         }
@@ -5223,7 +5223,7 @@ import UIKit
         // Only drop registry after the folder is confirmed gone.
         if FileManager.default.fileExists(atPath: destPersist.path) {
             logger.error("Bundle folder still present after delete, will retry later")
-            logger.debug("Bundle ID: \(id)")
+            logger.debugLazy("Bundle ID: \(id)")
             return false
         }
 
@@ -5235,13 +5235,13 @@ import UIKit
         }
         guard finalized else {
             logger.error("Failed to finalize delete registry update, will retry later")
-            logger.debug("Bundle ID: \(id)")
+            logger.debugLazy("Bundle ID: \(id)")
             return false
         }
         UserDefaults.standard.synchronize()
         self.dequeuePendingDelete(id: id)
         logger.info("Bundle deleted and confirmed gone")
-        logger.debug("Version: \(deleted.getVersionName())")
+        logger.debugLazy("Version: \(deleted.getVersionName())")
         self.sendStats(action: "delete", versionName: deleted.getVersionName())
         return true
     }
@@ -5329,7 +5329,7 @@ import UIKit
             logger.info("Cleaned up delta cache folder")
         } catch {
             logger.error("Failed to cleanup delta cache")
-            logger.debug("Error: \(error.localizedDescription)")
+            logger.debugLazy("Error: \(error.localizedDescription)")
         }
     }
 
@@ -5370,20 +5370,20 @@ import UIKit
                     try fileManager.removeItem(at: url)
                     if fileManager.fileExists(atPath: url.path) {
                         logger.error("Orphan bundle directory still present after delete")
-                        logger.debug("Bundle ID: \(id)")
+                        logger.debugLazy("Bundle ID: \(id)")
                         continue
                     }
                     self.removeBundleInfo(id: id)
                     logger.info("Deleted orphan bundle directory")
-                    logger.debug("Bundle ID: \(id)")
+                    logger.debugLazy("Bundle ID: \(id)")
                 } catch {
                     logger.error("Failed to delete orphan bundle directory")
-                    logger.debug("Bundle ID: \(id), Error: \(error.localizedDescription)")
+                    logger.debugLazy("Bundle ID: \(id), Error: \(error.localizedDescription)")
                 }
             }
         } catch {
             logger.error("Failed to enumerate bundle directory for cleanup")
-            logger.debug("Error: \(error.localizedDescription)")
+            logger.debugLazy("Error: \(error.localizedDescription)")
         }
     }
 
@@ -5451,15 +5451,15 @@ import UIKit
                 do {
                     try fileManager.removeItem(at: url)
                     logger.info("Deleted orphaned temp unzip folder")
-                    logger.debug("Folder: \(folderName)")
+                    logger.debugLazy("Folder: \(folderName)")
                 } catch {
                     logger.error("Failed to delete orphaned temp folder")
-                    logger.debug("Folder: \(folderName), Error: \(error.localizedDescription)")
+                    logger.debugLazy("Folder: \(folderName), Error: \(error.localizedDescription)")
                 }
             }
         } catch {
             logger.error("Failed to enumerate library directory for temp folder cleanup")
-            logger.debug("Error: \(error.localizedDescription)")
+            logger.debugLazy("Error: \(error.localizedDescription)")
         }
 
         if let thread = threadToCheck, thread.isCancelled {
@@ -5522,14 +5522,14 @@ import UIKit
                        modDate < oneHourAgo {
                         do {
                             try fileManager.removeItem(at: url)
-                            logger.debug("Deleted old download temp file: \(fileName)")
+                            logger.debugLazy("Deleted old download temp file: \(fileName)")
                         } catch {
-                            logger.debug("Failed to delete old download temp file: \(fileName), Error: \(error.localizedDescription)")
+                            logger.debugLazy("Failed to delete old download temp file: \(fileName), Error: \(error.localizedDescription)")
                         }
                     }
                 }
             } catch {
-                logger.debug("Failed to enumerate directory for temp file cleanup: \(error.localizedDescription)")
+                logger.debugLazy("Failed to enumerate directory for temp file cleanup: \(error.localizedDescription)")
             }
         }
     }
@@ -6076,7 +6076,7 @@ import UIKit
             // Mark durable intent before fallback switch so a kill mid-flight still retries.
             if !self.saveBundleInfo(id: previousFallbackId, bundle: fallback.setStatus(status: BundleStatus.DELETING.storedValue)) {
                 self.logger.error("Failed to persist DELETING for previous bundle; queueing durable retry")
-                self.logger.debug("Bundle ID: \(previousFallbackId)")
+                self.logger.debugLazy("Bundle ID: \(previousFallbackId)")
                 self.enqueuePendingDelete(id: previousFallbackId)
             }
             UserDefaults.standard.synchronize()
@@ -6087,10 +6087,10 @@ import UIKit
                 let res = self.delete(id: previousFallbackId)
                 if res {
                     self.logger.info("Deleted previous bundle")
-                    self.logger.debug("Bundle ID: \(previousFallbackId)")
+                    self.logger.debugLazy("Bundle ID: \(previousFallbackId)")
                 } else {
                     self.logger.info("Previous bundle delete incomplete, will retry")
-                    self.logger.debug("Bundle ID: \(previousFallbackId)")
+                    self.logger.debugLazy("Bundle ID: \(previousFallbackId)")
                 }
             }
         }
@@ -6155,7 +6155,7 @@ import UIKit
 
         if isRemoteBlocked() {
             let blocked = remoteBlockedClientError()
-            logger.debug("Skipping setChannel due to remote block (\(blocked.error)).")
+            logger.debugLazy("Skipping setChannel due to remote block (\(blocked.error)).")
             setChannel.message = blocked.message
             setChannel.error = blocked.error
             return setChannel
@@ -6200,7 +6200,7 @@ import UIKit
 
         if let error = result.error {
             self.logger.error("Error setting channel")
-            self.logger.debug("Error: \(error.localizedDescription)")
+            self.logger.debugLazy("Error: \(error.localizedDescription)")
             setChannel.error = "Request failed: \(error.localizedDescription)"
             return setChannel
         }
@@ -6271,7 +6271,7 @@ import UIKit
         // Check if rate limit was exceeded
         if isRemoteBlocked() {
             let blocked = remoteBlockedClientError()
-            logger.debug("Skipping getChannel due to remote block (\(blocked.error)).")
+            logger.debugLazy("Skipping getChannel due to remote block (\(blocked.error)).")
             getChannel.message = blocked.message
             getChannel.error = blocked.error
             return getChannel
@@ -6323,7 +6323,7 @@ import UIKit
             }
 
             self.logger.error("Error getting channel")
-            self.logger.debug("Error: \(error.localizedDescription)")
+            self.logger.debugLazy("Error: \(error.localizedDescription)")
             getChannel.error = "Request failed: \(error.localizedDescription)"
             return getChannel
         }
@@ -6447,7 +6447,7 @@ import UIKit
         // Check if rate limit was exceeded
         if isRemoteBlocked() {
             let blocked = remoteBlockedClientError()
-            logger.debug("Skipping listChannels due to remote block (\(blocked.error)).")
+            logger.debugLazy("Skipping listChannels due to remote block (\(blocked.error)).")
             listChannels.error = blocked.error
             return listChannels
         }
@@ -6499,7 +6499,7 @@ import UIKit
 
         if let error = result.error {
             self.logger.error("Error listing channels")
-            self.logger.debug("Error: \(error.localizedDescription)")
+            self.logger.debugLazy("Error: \(error.localizedDescription)")
             listChannels.error = "Request failed: \(error.localizedDescription)"
             return listChannels
         }
@@ -6574,7 +6574,7 @@ import UIKit
 
         #if CAPGO_UPDATER_PREVIEW
         if previewSession {
-            logger.debug("Skipping sendStats during preview session.")
+            logger.debugLazy("Skipping sendStats during preview session.")
             return
         }
         #endif
@@ -6676,7 +6676,7 @@ import UIKit
             return true
         } catch {
             logger.error("Failed to persist stats queue")
-            logger.debug("Error: \(error.localizedDescription)")
+            logger.debugLazy("Error: \(error.localizedDescription)")
             return false
         }
     }
@@ -6757,7 +6757,7 @@ import UIKit
         }
         // While Retry-After is active, keep stats queued and skip the network call.
         if isRemoteBlocked() {
-            logger.debug("Deferring stats flush until Retry-After expires.")
+            logger.debugLazy("Deferring stats flush until Retry-After expires.")
             return
         }
 
@@ -6818,11 +6818,11 @@ import UIKit
                     if CapgoUpdater.isTransientStatsFailure(statusCode) {
                         self.requeueStatsEvents(queuedEvents)
                         self.logger.error("Error sending stats batch")
-                        self.logger.debug("Retrying later, response code: \(statusCode)")
+                        self.logger.debugLazy("Retrying later, response code: \(statusCode)")
                     } else {
                         self.clearStatsInFlight()
                         self.logger.error("Dropping stats batch after permanent error")
-                        self.logger.debug("Response code: \(statusCode)")
+                        self.logger.debugLazy("Response code: \(statusCode)")
                     }
                     semaphore.signal()
                     return
@@ -6831,11 +6831,11 @@ import UIKit
                 if let error = responseError {
                     self.requeueStatsEvents(queuedEvents)
                     self.logger.error("Error sending stats batch")
-                    self.logger.debug("Response: nil, Error: \(error.localizedDescription)")
+                    self.logger.debugLazy("Response: nil, Error: \(error.localizedDescription)")
                 } else {
                     self.clearStatsInFlight()
                     self.logger.info("Stats batch sent successfully")
-                    self.logger.debug("Sent \(eventsToSend.count) events")
+                    self.logger.debugLazy("Sent \(eventsToSend.count) events")
                     self.runStatsCallbacks(queuedEvents)
                 }
                 semaphore.signal()
@@ -6930,7 +6930,7 @@ import UIKit
                 result = try UserDefaults.standard.getObj(forKey: "\(trueId)\(self.INFO_SUFFIX)", castTo: BundleInfo.self)
             } catch {
                 logger.error("Failed to parse bundle info")
-                logger.debug("Bundle ID: \(trueId), Error: \(error.localizedDescription)")
+                logger.debugLazy("Bundle ID: \(trueId), Error: \(error.localizedDescription)")
                 result = BundleInfo(id: trueId, version: "", status: BundleStatus.PENDING, checksum: "")
             }
         }
@@ -7021,7 +7021,7 @@ import UIKit
             return true
         } catch {
             logger.error("Failed to save bundle info")
-            logger.debug("Bundle ID: \(id), Error: \(error.localizedDescription)")
+            logger.debugLazy("Bundle ID: \(id), Error: \(error.localizedDescription)")
             return false
         }
     }
