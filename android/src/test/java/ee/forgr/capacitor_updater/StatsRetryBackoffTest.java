@@ -423,6 +423,25 @@ public class StatsRetryBackoffTest {
         updater.documentsDir = directory;
         updater.persistPendingStats();
         assertEquals(List.of("retried"), persistedActions());
+
+        // 5. Restoring a clean non-empty file immediately skips redundant persists,
+        //    and external modification or deletion invalidates the clean-skip.
+        final CapgoUpdater restored = newUpdater();
+        restored.restorePendingStats();
+        assertEquals(List.of("retried"), restored.pendingStatsActionsForTests());
+        final BasicFileAttributes restoredAttrs = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        for (int i = 0; i < 10; i++) restored.persistPendingStats();
+        final BasicFileAttributes afterRestorePersist = Files.readAttributes(pendingFile().toPath(), BasicFileAttributes.class);
+        assertEquals(restoredAttrs.fileKey(), afterRestorePersist.fileKey());
+        assertEquals(restoredAttrs.lastModifiedTime(), afterRestorePersist.lastModifiedTime());
+
+        Files.writeString(pendingFile().toPath(), "[]");
+        restored.persistPendingStats();
+        assertEquals(List.of("retried"), persistedActions());
+
+        assertTrue(pendingFile().delete());
+        restored.persistPendingStats();
+        assertEquals(List.of("retried"), persistedActions());
     }
 
     @Test

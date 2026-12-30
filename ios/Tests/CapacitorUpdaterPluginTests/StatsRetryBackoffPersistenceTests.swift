@@ -49,5 +49,25 @@ extension StatsRetryBackoffTests {
         updater.pendingStatsDirectoryOverride = statsDirectory
         updater.persistPendingStats()
         XCTAssertEqual(try persistedActions(), ["retried"], "next persist must retry and persist dirty event")
+
+        // 5. Restoring a clean non-empty file immediately skips redundant persists,
+        //    and external modification or deletion invalidates the clean-skip.
+        let restored = makeUpdater()
+        restored.restorePendingStats()
+        let restoredInode = try fileInode()
+        let restoredDate = try modificationDate()
+        for _ in 0..<10 {
+            restored.persistPendingStats()
+        }
+        XCTAssertEqual(try fileInode(), restoredInode, "persist after clean restore must not replace file")
+        XCTAssertEqual(try modificationDate(), restoredDate, "persist after clean restore must not rewrite file")
+
+        try Data("[]".utf8).write(to: statsFile)
+        restored.persistPendingStats()
+        XCTAssertEqual(try persistedActions(), ["retried"], "external file modification must invalidate clean-skip")
+
+        try FileManager.default.removeItem(at: statsFile)
+        restored.persistPendingStats()
+        XCTAssertEqual(try persistedActions(), ["retried"], "external file deletion must invalidate clean-skip")
     }
 }

@@ -6877,6 +6877,7 @@ import UIKit
             return
         }
 
+        pendingStatsDiskState = .unknown
         statsQueueLock.lock()
         var events = statsInFlight.map(\.event) + statsQueue.map(\.event)
         statsUnsaved = false

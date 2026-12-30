@@ -37,8 +37,6 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.FileTime;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -330,22 +328,14 @@ public class CapgoUpdater {
 
         final String path;
         final long writeGeneration;
-        final Object fileKey;
         final long size;
-        final FileTime lastModifiedTime;
+        final long lastModifiedMs;
 
-        PendingStatsFileStamp(
-            final String path,
-            final long writeGeneration,
-            final Object fileKey,
-            final long size,
-            final FileTime lastModifiedTime
-        ) {
+        PendingStatsFileStamp(final String path, final long writeGeneration, final long size, final long lastModifiedMs) {
             this.path = path;
             this.writeGeneration = writeGeneration;
-            this.fileKey = fileKey;
             this.size = size;
-            this.lastModifiedTime = lastModifiedTime;
+            this.lastModifiedMs = lastModifiedMs;
         }
 
         boolean matches(final PendingStatsFileStamp other) {
@@ -353,9 +343,8 @@ public class CapgoUpdater {
                 other != null &&
                 this.writeGeneration == other.writeGeneration &&
                 this.size == other.size &&
-                this.path.equals(other.path) &&
-                this.fileKey.equals(other.fileKey) &&
-                this.lastModifiedTime.equals(other.lastModifiedTime)
+                this.lastModifiedMs == other.lastModifiedMs &&
+                this.path.equals(other.path)
             );
         }
     }
@@ -7535,16 +7524,10 @@ public class CapgoUpdater {
     }
 
     private static PendingStatsFileStamp readPendingStatsFileStamp(final File file, final long writeGeneration) {
-        try {
-            final BasicFileAttributes attrs = Files.readAttributes(file.toPath(), BasicFileAttributes.class);
-            final Object fileKey = attrs.fileKey();
-            if (fileKey == null) {
-                return null;
-            }
-            return new PendingStatsFileStamp(file.getAbsolutePath(), writeGeneration, fileKey, attrs.size(), attrs.lastModifiedTime());
-        } catch (IOException e) {
+        if (!file.isFile()) {
             return null;
         }
+        return new PendingStatsFileStamp(file.getAbsolutePath(), writeGeneration, file.length(), file.lastModified());
     }
 
     private void clearPendingStatsDiskStateLocked() {
@@ -7713,6 +7696,8 @@ public class CapgoUpdater {
             if (file == null) {
                 file = new File(dir, PENDING_STATS_FILE);
             }
+            clearPendingStatsDiskStateLocked();
+            boolean writeSucceeded = false;
             List<QueuedStatsEvent> combined;
             synchronized (statsQueue) {
                 combined = new ArrayList<>(statsInFlight.size() + statsQueue.size());
@@ -7723,7 +7708,10 @@ public class CapgoUpdater {
             try {
                 JSONArray arr;
                 if (restoredStatsGeneration != statsOwnershipGeneration) {
-                    if (combined.stream().allMatch((item) -> item.restored)) return null;
+                    if (combined.stream().allMatch((item) -> item.restored)) {
+                        writeSucceeded = true;
+                        return null;
+                    }
                     arr = mergePendingStats(file, handoff == null ? combined : handoff, handoff != null);
                     if (handoff != null && shutdownStatsWriteFailed) arr = recoverUnsavedStats(arr, combined);
                 } else {
@@ -7732,6 +7720,7 @@ public class CapgoUpdater {
                 if (arr.length() == 0) {
                     writeFileAtomically(file, "[]".getBytes(StandardCharsets.UTF_8));
                     final long generation = ++pendingStatsWriteGeneration;
+                    writeSucceeded = true;
                     File backup = new File(file.getAbsolutePath() + ".bak");
                     if (backup.exists() && !backup.delete()) {
                         if (logger != null) {
@@ -7745,20 +7734,24 @@ public class CapgoUpdater {
                 }
                 writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
                 final long generation = ++pendingStatsWriteGeneration;
+                writeSucceeded = true;
                 markPendingStatsCleanNonEmptyLocked(readPendingStatsFileStamp(file, generation));
                 return arr;
             } catch (Exception e) {
-                pendingStatsWriteGeneration++;
-                clearPendingStatsDiskStateLocked();
-                synchronized (statsQueue) {
-                    statsUnsaved = true;
-                }
                 if (force && handoff == null && !combined.isEmpty()) shutdownStatsWriteFailed = true;
                 if (logger != null) {
                     logger.error("Failed to persist stats queue");
                     logger.debug("Error: " + e.getMessage());
                 }
                 return null;
+            } finally {
+                if (!writeSucceeded) {
+                    pendingStatsWriteGeneration++;
+                    clearPendingStatsDiskStateLocked();
+                    synchronized (statsQueue) {
+                        statsUnsaved = true;
+                    }
+                }
             }
         }
     }
