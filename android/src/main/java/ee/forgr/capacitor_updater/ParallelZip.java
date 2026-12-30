@@ -107,6 +107,7 @@ final class ParallelZip {
             long total = 0;
             Enumeration<? extends ZipEntry> enumeration = zip.entries();
             while (enumeration.hasMoreElements()) {
+                throwIfStopped(stopped);
                 ZipEntry entry = enumeration.nextElement();
                 if (maxEntries > 0 && entries.size() >= maxEntries) {
                     throw new IOException("Zip archive exceeds maximum entry count (" + maxEntries + ")");
@@ -137,11 +138,13 @@ final class ParallelZip {
             }
             long[] offsets = new long[entries.size()];
             if (!localRecordsMatch(source, directory, entries, offsets)) return false;
+            throwIfStopped(stopped);
             if (!canonicalRoot.mkdirs()) {
                 updater.sendStats("directory_path_fail");
                 throw new IOException("Cannot create extraction directory");
             }
             for (File parent : parents) {
+                throwIfStopped(stopped);
                 updater.ensureZipDirectory(parent);
             }
             int count = workerCount(large, files.size(), Math.max(1, Runtime.getRuntime().availableProcessors()));
@@ -188,9 +191,13 @@ final class ParallelZip {
                 }
             }
             if (failure.get() != null) throw failure.get();
-            if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+            throwIfStopped(stopped);
             return true;
         }
+    }
+
+    private static void throwIfStopped(java.util.function.BooleanSupplier stopped) {
+        if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
     }
 
     static int workerCount(boolean large, int files, int processors) {

@@ -648,6 +648,26 @@ public class InstallPerfTest {
         }
     }
 
+    // Calls the extractor directly: unzip() would hide a leftover directory by cleaning it up.
+    @Test
+    public void parallelZipCancelledBeforeWorkersStopsEarly() throws Exception {
+        CapgoUpdater updater = largeZipUpdater(false);
+        File zip = writeLargeZip("ok.zip", "last.js", "");
+        File root = new File(perfTestRoot, "stopped").getCanonicalFile();
+        AtomicInteger progress = new AtomicInteger();
+
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException.class, () ->
+            ParallelZip.extract(updater, zip, root, 4096, 0, 0, () -> true, (ignored) -> progress.incrementAndGet())
+        );
+        org.junit.Assert.assertFalse(root.exists());
+
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException.class, () ->
+            ParallelZip.extract(updater, zip, root, 4096, 0, 0, root::exists, (ignored) -> progress.incrementAndGet())
+        );
+        assertEquals(0, root.list().length);
+        assertEquals(0, progress.get());
+    }
+
     @Test
     public void largeArchiveUsesAtMostTwoWorkers() throws Exception {
         for (int processors : new int[] { 1, 2, 4, 8 }) {
