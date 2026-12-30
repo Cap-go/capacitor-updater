@@ -2493,6 +2493,51 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
 
     const nestedPrimitive = Object.assign([1, 2], { [Symbol.toPrimitive]: () => 'custom-primitive' });
     expect(asString([nestedPrimitive, 'end'])).toBe(truncateText([nestedPrimitive, 'end'].join(','), MAX_FIELD_CHARS));
+
+    // Nested array with Symbol.toPrimitive and a throwing toString getter must never invoke toString.
+    const nestedPrimitiveWithThrowingToString: unknown[] = [1, 2];
+    Object.defineProperty(nestedPrimitiveWithThrowingToString, Symbol.toPrimitive, {
+      value: () => 'converted',
+    });
+    Object.defineProperty(nestedPrimitiveWithThrowingToString, 'toString', {
+      get() {
+        throw new Error('toString getter should not be read');
+      },
+    });
+    expect(asString([nestedPrimitiveWithThrowingToString, 'end'])).toBe('converted,end');
+
+    // Nested array with a custom toString getter must read the getter only once.
+    let nestedToStringReads = 0;
+    const nestedCountingToString: unknown[] = [1, 2];
+    Object.defineProperty(nestedCountingToString, 'toString', {
+      get() {
+        nestedToStringReads += 1;
+        return () => `read-${nestedToStringReads}`;
+      },
+    });
+    expect(asString([nestedCountingToString])).toBe('read-1');
+    expect(nestedToStringReads).toBe(1);
+
+    // Reentrant cycle via custom toString calling parent.join(',') must match native join.
+    const reentrant: unknown[] = ['a'];
+    reentrant.push({ toString: () => reentrant.join(',') });
+    expect(asString(reentrant)).toBe('a,');
+
+    // Custom join accessor must be read only once and invoked with the array as receiver.
+    let joinReads = 0;
+    const customJoinGetter: unknown[] = ['x'];
+    Object.defineProperty(customJoinGetter, 'join', {
+      get() {
+        joinReads += 1;
+        return joinReads === 1
+          ? function (this: unknown[], sep?: string) {
+              return `${this.length}:${sep ?? ''}:${joinReads}`;
+            }
+          : undefined;
+      },
+    });
+    expect(asString(customJoinGetter)).toBe('1:,:1');
+    expect(joinReads).toBe(1);
   });
 
   it('stops iterating large arrays once MAX_FIELD_CHARS is exceeded', () => {

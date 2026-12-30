@@ -55,17 +55,81 @@ export function getReportsSentCount(win: CapStatsWindow): number {
   return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? count : 0;
 }
 
+const nativeArrayJoin = Array.prototype.join;
+const nativeArrayToString = Array.prototype.toString;
+const nativeObjectToString = Object.prototype.toString;
+
+function isPlainNativeArray(value: unknown): value is readonly unknown[] {
+  return (
+    Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Array.prototype &&
+    Array.prototype.toString === nativeArrayToString &&
+    Array.prototype.join === nativeArrayJoin &&
+    Object.getOwnPropertyDescriptor(value, Symbol.toPrimitive) === undefined &&
+    Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
+    Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
+    Object.getOwnPropertyDescriptor(value, 'join') === undefined &&
+    Object.getOwnPropertyDescriptor(Array.prototype, Symbol.toPrimitive) === undefined &&
+    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined
+  );
+}
+
+function isPlainObject(value: object): boolean {
+  return (
+    Object.getPrototypeOf(value) === Object.prototype &&
+    Object.prototype.toString === nativeObjectToString &&
+    Object.getOwnPropertyDescriptor(value, Symbol.toPrimitive) === undefined &&
+    Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
+    Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
+    Object.getOwnPropertyDescriptor(value, Symbol.toStringTag) === undefined &&
+    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined &&
+    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toStringTag) === undefined
+  );
+}
+
+function isSmallArrayTree(root: readonly unknown[], maxElements: number): boolean {
+  let remaining = maxElements;
+  const seen = new Set<readonly unknown[]>([root]);
+  const stack: (readonly unknown[])[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const { length } = current;
+    if (length > remaining) {
+      return false;
+    }
+    remaining -= length;
+    for (let i = 0; i < length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(current, i);
+      if (!desc) {
+        continue;
+      }
+      if (desc.get !== undefined) {
+        return false;
+      }
+      const child = desc.value;
+      if (isPlainNativeArray(child) && !seen.has(child)) {
+        seen.add(child);
+        stack.push(child);
+      }
+    }
+  }
+  return true;
+}
+
+type AppendArrayResult = 'done' | 'exceeded' | 'fallback';
+
 function appendArrayTruncated(
   arr: readonly unknown[],
   limit: number,
-  state: { out: string },
+  state: { out: string; allowFallback: boolean },
   seen: Set<unknown> | null,
-): boolean {
+  root: readonly unknown[],
+): AppendArrayResult {
   const { length } = arr;
   for (let i = 0; i < length; i++) {
     if (i > 0) {
       if (state.out.length >= limit) {
-        return true;
+        return 'exceeded';
       }
       state.out += ',';
     }
@@ -78,24 +142,27 @@ function appendArrayTruncated(
       rendered = el;
     } else if (typeof el === 'number' || typeof el === 'boolean' || typeof el === 'bigint') {
       rendered = `${el}`;
-    } else if (
-      Array.isArray(el) &&
-      el.toString === Array.prototype.toString &&
-      el.join === Array.prototype.join &&
-      !(Symbol.toPrimitive in el)
-    ) {
+    } else if (isPlainNativeArray(el)) {
       const active = seen ?? new Set<unknown>([arr]);
       if (active.has(el)) {
         continue;
       }
       active.add(el);
-      const exceeded = appendArrayTruncated(el, limit, state, active);
+      const nestedResult = appendArrayTruncated(el, limit, state, active, root);
       active.delete(el);
-      if (exceeded) {
-        return true;
+      if (nestedResult !== 'done') {
+        return nestedResult;
       }
       continue;
+    } else if (typeof el === 'object' && isPlainObject(el)) {
+      rendered = '[object Object]';
     } else {
+      if (state.allowFallback) {
+        if (isSmallArrayTree(root, limit + 1)) {
+          return 'fallback';
+        }
+        state.allowFallback = false;
+      }
       rendered = `${el as string}`;
     }
     if (rendered.length === 0) {
@@ -106,20 +173,24 @@ function appendArrayTruncated(
       if (remaining > 0) {
         state.out += rendered.slice(0, remaining);
       }
-      return true;
+      return 'exceeded';
     }
     state.out += rendered;
   }
-  return false;
+  return 'done';
 }
 
 function formatArrayValue(value: readonly unknown[], maxChars: number): string {
-  if (value.join !== Array.prototype.join) {
-    return truncateText(value.join(','), maxChars);
+  const joinFn = value.join;
+  if (joinFn !== nativeArrayJoin) {
+    return truncateText(joinFn.call(value, ','), maxChars);
   }
-  const state = { out: '' };
-  const exceeded = appendArrayTruncated(value, maxChars, state, null);
-  return exceeded ? `${state.out}...` : state.out;
+  const state = { out: '', allowFallback: true };
+  const result = appendArrayTruncated(value, maxChars, state, null, value);
+  if (result === 'fallback') {
+    return truncateText(nativeArrayJoin.call(value, ','), maxChars);
+  }
+  return result === 'exceeded' ? `${state.out}...` : state.out;
 }
 
 function formatObjectValue(value: object): string {
