@@ -6260,6 +6260,8 @@ import UIKit
         var resumeRejected = false
         /// The bytes on disk are worth continuing in a later attempt.
         var keepsPartial = false
+        /// The server asked us to back off via Retry-After, so skip immediate inline retries.
+        var hasRetryAfter = false
     }
 
     /// Downloads a zip to `privatePath`, continuing what an earlier attempt at the same bytes left on disk.
@@ -6313,6 +6315,7 @@ import UIKit
             if let error = transfer.error,
                transfer.keepsPartial,
                !transfer.resumeRejected,
+               !transfer.hasRetryAfter,
                inlineRetriesUsed < maxInlineRetries,
                !isZipTransferCancelled,
                Self.isRetryableZipTransferError(error) {
@@ -6350,8 +6353,30 @@ import UIKit
         return stopped
     }
 
+    static func hasRetryAfterHeader(_ response: HTTPURLResponse?) -> Bool {
+        guard let value = response?.value(forHTTPHeaderField: "Retry-After") else {
+            return false
+        }
+        return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func computeZipInlineRetryDelay(baseDelay: TimeInterval, retryAttempt: Int) -> TimeInterval {
+        guard baseDelay > 0, retryAttempt > 0 else {
+            return 0
+        }
+        let nominal = baseDelay * Double(retryAttempt)
+        // Bounded +/-20% jitter so devices do not synchronize retries during transient blips.
+        let factor = Double.random(in: 0.8...1.2)
+        return max(0.001, nominal * factor)
+    }
+
     private func sleepZipInlineBackoff(retryAttempt: Int, remainingTimeout: TimeInterval) -> Bool {
-        let delay = max(0, zipInlineRetryDelayOverride?(retryAttempt) ?? (Self.defaultZipInlineRetryBaseDelay * Double(retryAttempt)))
+        let delay: TimeInterval
+        if let override = zipInlineRetryDelayOverride {
+            delay = max(0, override(retryAttempt))
+        } else {
+            delay = Self.computeZipInlineRetryDelay(baseDelay: Self.defaultZipInlineRetryBaseDelay, retryAttempt: retryAttempt)
+        }
         guard remainingTimeout > delay + 0.05 else {
             return false
         }
@@ -6437,6 +6462,7 @@ import UIKit
             }
             logger.error("Download failed")
             transfer.keepsPartial = Self.isTemporaryHTTPFailure(statusCode)
+            transfer.hasRetryAfter = Self.hasRetryAfterHeader(result.response)
             transfer.error = NSError(
                 domain: "DownloadError",
                 code: statusCode,

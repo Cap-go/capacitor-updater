@@ -586,6 +586,52 @@ final class ZipResumeTests: XCTestCase {
         XCTAssertEqual(updater.count("download_zip_start"), 1)
     }
 
+    func testInlineRetrySkips503WithRetryAfterAndPreservesPartial() throws {
+        let withSeconds = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: ["Retry-After": "30"])
+        let withDate = HTTPURLResponse(
+            url: url,
+            statusCode: 503,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"]
+        )
+        let withBlank = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: ["Retry-After": "   "])
+        let withoutHeader = HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)
+        XCTAssertTrue(CapgoUpdater.hasRetryAfterHeader(withSeconds))
+        XCTAssertTrue(CapgoUpdater.hasRetryAfterHeader(withDate))
+        XCTAssertFalse(CapgoUpdater.hasRetryAfterHeader(withBlank))
+        XCTAssertFalse(CapgoUpdater.hasRetryAfterHeader(withoutHeader))
+        XCTAssertFalse(CapgoUpdater.hasRetryAfterHeader(nil))
+
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        try plantPartial(files.body.prefix(1_000_000))
+        server.respond { _ in .init(status: 503, body: Data("busy".utf8), headers: ["Retry-After": "30"]) }
+
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 503) }
+        XCTAssertEqual(server.requests.count, 1, "503 with Retry-After must skip inline retries")
+        XCTAssertEqual(partials().map { size($0) }, [1_000_000], "503 with Retry-After must preserve the partial")
+    }
+
+    func testInlineRetryBackoffDelayAppliesBoundedJitter() {
+        XCTAssertEqual(CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0, retryAttempt: 1), 0)
+        XCTAssertEqual(CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0.25, retryAttempt: 0), 0)
+
+        var attempt1Values = Set<Int>()
+        var attempt2Values = Set<Int>()
+        for _ in 0..<64 {
+            let delay1 = CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0.25, retryAttempt: 1)
+            XCTAssertGreaterThanOrEqual(delay1, 0.20)
+            XCTAssertLessThanOrEqual(delay1, 0.30)
+            attempt1Values.insert(Int((delay1 * 10_000).rounded()))
+
+            let delay2 = CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0.25, retryAttempt: 2)
+            XCTAssertGreaterThanOrEqual(delay2, 0.40)
+            XCTAssertLessThanOrEqual(delay2, 0.60)
+            attempt2Values.insert(Int((delay2 * 10_000).rounded()))
+        }
+        XCTAssertGreaterThan(attempt1Values.count, 1)
+        XCTAssertGreaterThan(attempt2Values.count, 1)
+    }
+
     func testInlineRetrySkipsWhenRemainingOverallTimeoutCannotFitBackoff() throws {
         files.dropAt = [files.body.count / 2]
         updater.downloadOverallTimeoutOverride = 1.0

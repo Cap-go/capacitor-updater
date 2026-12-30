@@ -38,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -45,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
+import java.util.function.ToLongFunction;
 import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.ConnectionPool;
@@ -303,13 +305,14 @@ public class DownloadService extends Worker {
     static final long ZIP_INLINE_RETRY_BASE_DELAY_MS = 250L;
     static volatile int zipInlineRetryMaxRetries = MAX_ZIP_INLINE_RETRIES;
     static volatile long zipInlineRetryBaseDelayMs = ZIP_INLINE_RETRY_BASE_DELAY_MS;
+    static volatile ToLongFunction<File> zipUsableSpaceProvider = null;
+    static volatile Call.Factory zipCallFactoryOverride = null;
     static final String ZIP_PARTIAL_PREFIX = "partial_zip_";
     static final String ZIP_PARTIAL_SUFFIX = ".tmp";
     static final String ZIP_PARTIAL_META_SUFFIX = ".meta";
-    /** Only the newest idle ZIP partial is kept, for two days, matching iOS PR #1144. */
-    static final int MAX_ZIP_PARTIALS = 1;
+    /** Keep at least two recent ZIP partials (for up to two days) so a second version does not evict a waiting retry. */
+    static final int MAX_ZIP_PARTIALS = 2;
     static final long ZIP_PARTIAL_MAX_AGE_MS = 2L * 24L * 60L * 60L * 1000L;
-    static final long MAX_ZIP_PARTIAL_BYTES = 512L * 1024L * 1024L;
     static final int MAX_SETTLEMENT_RETRIES = 3;
     // WorkManager retains this count across process restarts even if preferences lose the
     // settlement counter. Leave room for transfer retries and waits for an old executor.
@@ -2462,7 +2465,7 @@ public class DownloadService extends Worker {
         long availableSpace = checkZipSpaceWithDrain(target.getParentFile(), MIN_ZIP_FREE_BYTES, this::isStopped);
         if (availableSpace < MIN_ZIP_FREE_BYTES) {
             pruneZipPartials(partialDir, 0);
-            availableSpace = target.getParentFile().getUsableSpace();
+            availableSpace = usableSpaceBytes(target.getParentFile());
             if (availableSpace < MIN_ZIP_FREE_BYTES) {
                 deleteZipTempFiles(legacyTempFile, legacyInfoFile);
                 throw new PreRequestRefusalException("insufficient_disk_space");
@@ -2546,6 +2549,8 @@ public class DownloadService extends Worker {
 
                 try {
                     response = executeTrackedCall(newZipCall(zipUrl, downloadedBytes, allowEngine, entityTag));
+                } catch (BlockedRedirectException | MalformedURLException e) {
+                    throw e;
                 } catch (IOException e) {
                     if ("download_stopped".equals(e.getMessage()) || isStopped()) {
                         throw new DownloadRetryException("download_stopped", e);
@@ -2650,7 +2655,7 @@ public class DownloadService extends Worker {
                         if (unusableContinuation) {
                             response.close();
                             response = null;
-                            if (keyedPartial != null && !restartedCleanAfterBadResume) {
+                            if (!restartedCleanAfterBadResume) {
                                 if (logger != null) {
                                     logger.warn("Unusable 206 continuation for bundle download; restarting cleanly from byte 0");
                                 }
@@ -2672,7 +2677,7 @@ public class DownloadService extends Worker {
                     } catch (DownloadRetryException planError) {
                         response.close();
                         response = null;
-                        if (keyedPartial != null && !restartedCleanAfterBadResume) {
+                        if (!restartedCleanAfterBadResume) {
                             deleteZipTempFiles(tempFile, infoFile);
                             restartedCleanAfterBadResume = true;
                             downloadedBytes = 0;
@@ -2684,20 +2689,21 @@ public class DownloadService extends Worker {
                         throw planError;
                     }
 
-                    long contentLength = shouldAppendHttpBody(writePlan.statusCode, writePlan.writeOffset)
+                    boolean append = shouldAppendHttpBody(writePlan.statusCode, writePlan.writeOffset);
+                    long contentLength = append
                         ? responseBodyLength >= 0
                             ? responseBodyLength + writePlan.writeOffset
                             : -1
                         : responseBodyLength;
 
                     // Recheck usable space now so space reclaimed by deleting a stale 416 partial is reflected.
-                    long requiredBytes = contentLength > 0 ? contentLength * 2 : 0;
-                    availableSpace = checkZipSpaceWithDrain(new File(documentsDir), requiredBytes, this::isStopped);
-                    // Check if we have enough space for the actual file
-                    if (contentLength > 0 && availableSpace < contentLength * 2) {
+                    long requiredSpace = requiredZipDiskSpaceBytes(contentLength, append, writePlan.writeOffset);
+                    availableSpace = checkZipSpaceWithDrain(new File(documentsDir), requiredSpace, this::isStopped);
+                    // Check if we have enough space for the remaining zip bytes plus extraction.
+                    if (requiredSpace > 0L && availableSpace < requiredSpace) {
                         pruneZipPartials(partialDir, 0);
-                        availableSpace = new File(documentsDir).getUsableSpace();
-                        if (availableSpace < contentLength * 2) {
+                        availableSpace = usableSpaceBytes(new File(documentsDir));
+                        if (availableSpace < requiredSpace) {
                             throw new RuntimeException("insufficient_disk_space");
                         }
                     }
@@ -2873,9 +2879,10 @@ public class DownloadService extends Worker {
                         }
                     }
                 } else if (isInlineRetryableHttpStatus(responseCode)) {
+                    boolean hasRetryAfter = hasRetryAfterHeader(response.header("Retry-After"));
                     response.close();
                     response = null;
-                    if (canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)) {
+                    if (!hasRetryAfter && canInlineRetryZip(inlineRetriesUsed, inlineDeadlineNanos)) {
                         inlineRetriesUsed++;
                         sleepZipInlineBackoff(inlineRetriesUsed);
                         downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
@@ -2934,13 +2941,47 @@ public class DownloadService extends Worker {
         }
     }
 
+    private static long usableSpaceBytes(@Nullable File dir) {
+        ToLongFunction<File> provider = zipUsableSpaceProvider;
+        if (provider != null) {
+            return provider.applyAsLong(dir);
+        }
+        return dir != null ? dir.getUsableSpace() : 0L;
+    }
+
+    static long requiredZipDiskSpaceBytes(long contentLength, boolean append, long writeOffset) {
+        if (contentLength <= 0L) {
+            return 0L;
+        }
+        long alreadyWritten = append && writeOffset > 0L ? Math.min(writeOffset, contentLength) : 0L;
+        long remainingZipBytes = contentLength - alreadyWritten;
+        if (remainingZipBytes > Long.MAX_VALUE - contentLength) {
+            return Long.MAX_VALUE;
+        }
+        return contentLength + remainingZipBytes;
+    }
+
+    static boolean hasRetryAfterHeader(@Nullable String retryAfterHeader) {
+        return retryAfterHeader != null && !retryAfterHeader.trim().isEmpty();
+    }
+
+    static long computeZipInlineRetryDelayMs(long baseDelayMs, int retryAttempt) {
+        if (baseDelayMs <= 0L || retryAttempt <= 0) {
+            return 0L;
+        }
+        long nominalMs = baseDelayMs * retryAttempt;
+        // Bounded +/-20% jitter so devices do not synchronize retries during transient blips.
+        long jitterRangeMs = Math.max(1L, nominalMs / 5L);
+        long jitterOffsetMs = ThreadLocalRandom.current().nextLong(-jitterRangeMs, jitterRangeMs + 1L);
+        return Math.max(1L, nominalMs + jitterOffsetMs);
+    }
+
     private boolean canInlineRetryZip(int inlineRetriesUsed, long inlineDeadlineNanos) {
         return !isStopped() && inlineRetriesUsed < Math.max(0, zipInlineRetryMaxRetries) && System.nanoTime() < inlineDeadlineNanos;
     }
 
     private void sleepZipInlineBackoff(int retryAttempt) {
-        long baseMs = Math.max(0L, zipInlineRetryBaseDelayMs);
-        long delayMs = baseMs * retryAttempt;
+        long delayMs = computeZipInlineRetryDelayMs(Math.max(0L, zipInlineRetryBaseDelayMs), retryAttempt);
         if (delayMs <= 0L) {
             if (isStopped() || Thread.currentThread().isInterrupted()) {
                 throw new DownloadRetryException("download_stopped");
@@ -3050,7 +3091,7 @@ public class DownloadService extends Worker {
             File partial = new File(dir, name);
             File meta = zipPartialMetaFile(partial);
             long cutoff = System.currentTimeMillis() - ZIP_PARTIAL_MAX_AGE_MS;
-            if (partial.exists() && (partial.lastModified() < cutoff || partial.length() > MAX_ZIP_PARTIAL_BYTES)) {
+            if (partial.exists() && partial.lastModified() < cutoff) {
                 deleteZipTempFiles(partial, meta);
             }
             pruneIdleZipPartialsLocked(dir, Math.max(0, MAX_ZIP_PARTIALS - 1));
@@ -3108,7 +3149,7 @@ public class DownloadService extends Worker {
         int limit = Math.max(0, keeping);
         for (int i = 0; i < idlePartials.size(); i++) {
             File partial = idlePartials.get(i);
-            if (i >= limit || partial.lastModified() < cutoff || partial.length() > MAX_ZIP_PARTIAL_BYTES) {
+            if (i >= limit || partial.lastModified() < cutoff) {
                 deleteZipTempFiles(partial, zipPartialMetaFile(partial));
                 deleted++;
             }
@@ -3222,6 +3263,11 @@ public class DownloadService extends Worker {
     }
 
     static Call newZipCall(HttpUrl url, long downloadedBytes, boolean allowEngine, @Nullable String entityTag) {
+        Request request = zipRequest(url, downloadedBytes, allowEngine, entityTag);
+        Call.Factory override = zipCallFactoryOverride;
+        if (override != null) {
+            return override.newCall(request);
+        }
         // Zip can stall longer than a JSON API call; keep a floor so
         // responseTimeout cannot shrink large-bundle downloads.
         int zipTimeoutMs = Math.max(httpTimeoutMs, 60_000);
@@ -3231,7 +3277,7 @@ public class DownloadService extends Worker {
             .readTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(zipTimeoutMs, TimeUnit.MILLISECONDS)
             .build();
-        return zipClient.newCall(zipRequest(url, downloadedBytes, allowEngine, entityTag));
+        return zipClient.newCall(request);
     }
 
     static long parseUnsatisfiedContentRangeTotal(String contentRange) {

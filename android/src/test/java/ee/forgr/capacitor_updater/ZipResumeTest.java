@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import okhttp3.Call;
 import okhttp3.HttpUrl;
 import okhttp3.Request;
 import org.junit.After;
@@ -47,6 +48,8 @@ public class ZipResumeTest {
         CryptoCipher.setLogger(new Logger("zip-resume-test"));
         DownloadService.zipInlineRetryBaseDelayMs = 0L;
         DownloadService.zipInlineRetryMaxRetries = DownloadService.MAX_ZIP_INLINE_RETRIES;
+        DownloadService.zipUsableSpaceProvider = null;
+        DownloadService.zipCallFactoryOverride = null;
         cacheDownloadsDir = new File(RuntimeEnvironment.getApplication().getCacheDir(), "capgo_downloads");
         clearZipPartials(cacheDownloadsDir);
     }
@@ -56,6 +59,8 @@ public class ZipResumeTest {
         DownloadService.setHttpsOnly(true);
         DownloadService.zipInlineRetryBaseDelayMs = DownloadService.ZIP_INLINE_RETRY_BASE_DELAY_MS;
         DownloadService.zipInlineRetryMaxRetries = DownloadService.MAX_ZIP_INLINE_RETRIES;
+        DownloadService.zipUsableSpaceProvider = null;
+        DownloadService.zipCallFactoryOverride = null;
         clearZipPartials(cacheDownloadsDir);
     }
 
@@ -607,32 +612,324 @@ public class ZipResumeTest {
 
     @Test
     public void partialsExpireAfterTwoDaysAndStayBoundedToMaxCount() throws Exception {
+        assertTrue("MAX_ZIP_PARTIALS must keep at least 2 recent partials", DownloadService.MAX_ZIP_PARTIALS >= 2);
         File dir = temporary.newFolder("partials-prune");
         long now = System.currentTimeMillis();
 
         File expired = new File(dir, DownloadService.ZIP_PARTIAL_PREFIX + "expired.tmp");
         File expiredMeta = DownloadService.zipPartialMetaFile(expired);
-        File older = new File(dir, DownloadService.ZIP_PARTIAL_PREFIX + "older.tmp");
+        File oldest = new File(dir, DownloadService.ZIP_PARTIAL_PREFIX + "oldest.tmp");
+        File middle = new File(dir, DownloadService.ZIP_PARTIAL_PREFIX + "middle.tmp");
         File newest = new File(dir, DownloadService.ZIP_PARTIAL_PREFIX + "newest.tmp");
         File orphanMeta = new File(dir, DownloadService.ZIP_PARTIAL_PREFIX + "orphan.meta");
 
         Files.writeString(expired.toPath(), "a");
         Files.writeString(expiredMeta.toPath(), "1.0.0");
-        Files.writeString(older.toPath(), "b");
-        Files.writeString(newest.toPath(), "c");
+        Files.writeString(oldest.toPath(), "b");
+        Files.writeString(middle.toPath(), "c");
+        Files.writeString(newest.toPath(), "d");
         Files.writeString(orphanMeta.toPath(), "1.0.0");
 
         expired.setLastModified(now - DownloadService.ZIP_PARTIAL_MAX_AGE_MS - 60_000L);
-        older.setLastModified(now - 10_000L);
+        oldest.setLastModified(now - 20_000L);
+        middle.setLastModified(now - 10_000L);
         newest.setLastModified(now - 1_000L);
 
         int deleted = DownloadService.pruneZipPartials(dir, DownloadService.MAX_ZIP_PARTIALS);
         assertEquals(2, deleted);
         assertFalse(expired.exists());
         assertFalse(expiredMeta.exists());
-        assertFalse(older.exists());
+        assertFalse(oldest.exists());
+        assertTrue(middle.exists());
         assertTrue(newest.exists());
         assertFalse(orphanMeta.exists());
+    }
+
+    @Test
+    public void partialLargerThan512MiBIsPreservedAcrossClaimReleaseAndPrune() throws Exception {
+        File dir = temporary.newFolder("partials-large");
+        HttpUrl url = HttpUrl.get("https://cdn.example.com/large.zip");
+        String sha = "d".repeat(64);
+        long largeSize = 600L * 1024L * 1024L;
+
+        File partial = new File(dir, DownloadService.zipPartialFileName(url, "8.0.0", sha));
+        File meta = DownloadService.zipPartialMetaFile(partial);
+        try (RandomAccessFile raf = new RandomAccessFile(partial, "rw")) {
+            raf.setLength(largeSize);
+        }
+        DownloadService.writeZipResumeMetadata(meta, "8.0.0", true, "\"large-etag\"");
+
+        File claimed = DownloadService.claimZipPartial(dir, url, "8.0.0", sha);
+        assertEquals(partial, claimed);
+        assertTrue("Claim must preserve >512 MiB partial", partial.isFile());
+        assertEquals(largeSize, partial.length());
+        assertTrue("Claim must preserve >512 MiB partial metadata", meta.isFile());
+
+        DownloadService.releaseZipPartial(claimed);
+        assertTrue("Release must preserve >512 MiB partial", partial.isFile());
+        assertEquals(largeSize, partial.length());
+
+        int deleted = DownloadService.pruneZipPartials(dir, DownloadService.MAX_ZIP_PARTIALS);
+        assertEquals(0, deleted);
+        assertTrue("Prune must preserve >512 MiB partial within count and age limits", partial.isFile());
+        assertEquals(largeSize, partial.length());
+    }
+
+    @Test
+    public void claimingSecondVersionDoesNotEvictWaitingRetryPartial() throws Exception {
+        File dir = temporary.newFolder("partials-multi-version");
+        HttpUrl url = HttpUrl.get("https://cdn.example.com/app.zip");
+        long now = System.currentTimeMillis();
+
+        File partialA = DownloadService.claimZipPartial(dir, url, "1.0.0", "a".repeat(64));
+        assertNotNull(partialA);
+        Files.writeString(partialA.toPath(), "partial-a");
+        partialA.setLastModified(now - 20_000L);
+        DownloadService.releaseZipPartial(partialA);
+        assertTrue(partialA.isFile());
+
+        // Second version starts while version A is waiting in WorkManager retry backoff.
+        File partialB = DownloadService.claimZipPartial(dir, url, "2.0.0", "b".repeat(64));
+        assertNotNull(partialB);
+        assertTrue("Claiming version B must not evict version A's waiting partial", partialA.isFile());
+        Files.writeString(partialB.toPath(), "partial-b");
+        partialB.setLastModified(now - 10_000L);
+        DownloadService.releaseZipPartial(partialB);
+        assertTrue(partialA.isFile());
+        assertTrue(partialB.isFile());
+
+        // Third version keeps the newest idle partial (B) and evicts the oldest (A) to stay bounded.
+        File partialC = DownloadService.claimZipPartial(dir, url, "3.0.0", "c".repeat(64));
+        assertNotNull(partialC);
+        assertFalse("Oldest idle partial must be evicted once cap is exceeded", partialA.exists());
+        assertTrue("Most recent waiting partial must be kept", partialB.isFile());
+        DownloadService.releaseZipPartial(partialC);
+    }
+
+    @Test
+    public void blockedRedirectPreservesBlockedRedirectErrorPrefix() throws Exception {
+        File docs = temporary.newFolder("docs-blocked-redirect");
+        String checksum = "e".repeat(64);
+        AtomicInteger calls = new AtomicInteger();
+
+        DownloadService.zipCallFactoryOverride = (request) -> {
+            Call call = mock(Call.class);
+            try {
+                when(call.execute()).thenAnswer((inv) -> {
+                    calls.incrementAndGet();
+                    throw new DownloadService.BlockedRedirectException();
+                });
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+            return call;
+        };
+
+        RuntimeException ex = assertThrows(RuntimeException.class, () ->
+            invokeHandleSingleFileDownload("https://cdn.example.com/redirect.zip", "redir00001", docs, "redir.zip", "9.0.0", checksum, null)
+        );
+        assertFalse("Blocked redirect must not be retryable", ex instanceof DownloadService.DownloadRetryException);
+        assertNotNull(ex.getMessage());
+        assertTrue("Expected blocked_redirect: prefix, got: " + ex.getMessage(), ex.getMessage().startsWith("blocked_redirect: "));
+        assertEquals("Blocked redirect must not retry inline", 1, calls.get());
+    }
+
+    @Test
+    public void http503WithRetryAfterSkipsInlineRetryAndPreservesPartial() throws Throwable {
+        assertTrue(DownloadService.hasRetryAfterHeader("30"));
+        assertTrue(DownloadService.hasRetryAfterHeader("Wed, 21 Oct 2026 07:28:00 GMT"));
+        assertFalse(DownloadService.hasRetryAfterHeader(null));
+        assertFalse(DownloadService.hasRetryAfterHeader(""));
+        assertFalse(DownloadService.hasRetryAfterHeader("   "));
+
+        byte[] payload = patternPayload(64 * 1024, 88L);
+        String checksum = sha256(payload);
+        File docs = temporary.newFolder("docs-503-retry-after");
+        AtomicInteger attempts = new AtomicInteger();
+
+        try (
+            LoopbackServer server = new LoopbackServer((reqLine, headers, out, socket) -> {
+                attempts.incrementAndGet();
+                out.write(
+                    (
+                        "HTTP/1.1 503 Service Unavailable\r\n" +
+                        "Retry-After: 30\r\n" +
+                        "Content-Length: 0\r\n" +
+                        "Connection: close\r\n\r\n"
+                    ).getBytes(StandardCharsets.US_ASCII)
+                );
+                out.flush();
+            })
+        ) {
+            HttpUrl url = HttpUrl.get(server.url("/b503ra.zip"));
+            File partial = new File(cacheDownloadsDir, DownloadService.zipPartialFileName(url, "5.1.0", checksum));
+            partial.getParentFile().mkdirs();
+            Files.write(partial.toPath(), Arrays.copyOf(payload, 2048));
+
+            assertThrows(DownloadService.DownloadRetryException.class, () ->
+                invokeHandleSingleFileDownload(server.url("/b503ra.zip"), "s503ra0001", docs, "f503ra.zip", "5.1.0", checksum, null)
+            );
+            assertEquals("503 with Retry-After must skip inline retries", 1, attempts.get());
+            assertTrue("503 with Retry-After must preserve partial", partial.isFile());
+            assertEquals(2048L, partial.length());
+            partial.delete();
+        }
+    }
+
+    @Test
+    public void inlineRetryBackoffDelayAppliesBoundedJitter() {
+        assertEquals(0L, DownloadService.computeZipInlineRetryDelayMs(0L, 1));
+        assertEquals(0L, DownloadService.computeZipInlineRetryDelayMs(250L, 0));
+
+        Set<Long> attempt1Values = new HashSet<>();
+        Set<Long> attempt2Values = new HashSet<>();
+        for (int i = 0; i < 64; i++) {
+            long d1 = DownloadService.computeZipInlineRetryDelayMs(250L, 1);
+            assertTrue("Attempt 1 delay out of +/-20% bounds: " + d1, d1 >= 200L && d1 <= 300L);
+            attempt1Values.add(d1);
+
+            long d2 = DownloadService.computeZipInlineRetryDelayMs(250L, 2);
+            assertTrue("Attempt 2 delay out of +/-20% bounds: " + d2, d2 >= 400L && d2 <= 600L);
+            attempt2Values.add(d2);
+        }
+        assertTrue("Expected jitter variation on attempt 1", attempt1Values.size() > 1);
+        assertTrue("Expected jitter variation on attempt 2", attempt2Values.size() > 1);
+    }
+
+    @Test
+    public void mismatchedEtagOn206RestartsCleanlyForBothKeyedAndUnkeyedFiles() throws Throwable {
+        byte[] v1 = patternPayload(128 * 1024, 91L);
+        byte[] v2 = patternPayload(128 * 1024, 92L);
+        String shaV2 = sha256(v2);
+        int offset = v1.length / 2;
+
+        // Server ignores If-Range and returns 206 with a mismatched strong ETag when Range is present,
+        // and 200 OK with v2 when Range is omitted.
+        RequestHandler ignoringIfRangeServer = (reqLine, headers, out, socket) -> {
+            String range = headers.get("range");
+            if (range != null) {
+                int len = v2.length - offset;
+                String hdr =
+                    "HTTP/1.1 206 Partial Content\r\n" +
+                    "ETag: \"etag-v2\"\r\n" +
+                    "Content-Range: bytes " +
+                    offset +
+                    "-" +
+                    (v2.length - 1) +
+                    "/" +
+                    v2.length +
+                    "\r\n" +
+                    "Content-Length: " +
+                    len +
+                    "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(v2, offset, len);
+            } else {
+                String hdr =
+                    "HTTP/1.1 200 OK\r\n" + "ETag: \"etag-v2\"\r\n" + "Content-Length: " + v2.length + "\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.write(v2);
+            }
+            out.flush();
+        };
+
+        // 1. Keyed partial
+        File docsKeyed = temporary.newFolder("docs-mismatch-206-keyed");
+        try (LoopbackServer server = new LoopbackServer(ignoringIfRangeServer)) {
+            HttpUrl url = HttpUrl.get(server.url("/keyed.zip"));
+            File partial = new File(cacheDownloadsDir, DownloadService.zipPartialFileName(url, "10.0.0", shaV2));
+            partial.getParentFile().mkdirs();
+            Files.write(partial.toPath(), Arrays.copyOf(v1, offset));
+            DownloadService.writeZipResumeMetadata(DownloadService.zipPartialMetaFile(partial), "10.0.0", true, "\"etag-v1\"");
+
+            String streamed = invokeHandleSingleFileDownload(
+                server.url("/keyed.zip"),
+                "mk206key01",
+                docsKeyed,
+                "keyed.zip",
+                "10.0.0",
+                shaV2,
+                null
+            );
+            assertEquals(shaV2, streamed);
+            assertEquals(2, server.headersLog.size());
+            assertEquals("bytes=" + offset + "-", server.headersLog.get(0).get("range"));
+            assertNull("Keyed partial must restart from byte 0 after mismatched-ETag 206", server.headersLog.get(1).get("range"));
+            assertArrayEquals(v2, Files.readAllBytes(new File(docsKeyed, "keyed.zip").toPath()));
+        }
+
+        // 2. Unkeyed legacy temp file (temp_<id>.tmp + update_<id>.dat)
+        File docsUnkeyed = temporary.newFolder("docs-mismatch-206-unkeyed");
+        String legacyId = "mk206leg01";
+        File legacyTemp = new File(docsUnkeyed, "temp_" + legacyId + ".tmp");
+        File legacyInfo = new File(docsUnkeyed, "update_" + legacyId + ".dat");
+        Files.write(legacyTemp.toPath(), Arrays.copyOf(v1, offset));
+        DownloadService.writeZipResumeMetadata(legacyInfo, "10.0.1", true, "\"etag-v1\"");
+
+        try (LoopbackServer server = new LoopbackServer(ignoringIfRangeServer)) {
+            String streamed = invokeHandleSingleFileDownload(
+                server.url("/unkeyed.zip"),
+                legacyId,
+                docsUnkeyed,
+                "unkeyed.zip",
+                "10.0.1",
+                shaV2,
+                null
+            );
+            assertEquals(shaV2, streamed);
+            assertEquals(2, server.headersLog.size());
+            assertEquals("bytes=" + offset + "-", server.headersLog.get(0).get("range"));
+            assertNull("Unkeyed temp file must restart from byte 0 after mismatched-ETag 206", server.headersLog.get(1).get("range"));
+            assertArrayEquals(v2, Files.readAllBytes(new File(docsUnkeyed, "unkeyed.zip").toPath()));
+            assertFalse(legacyTemp.exists());
+            assertFalse(legacyInfo.exists());
+        }
+    }
+
+    @Test
+    public void requiredZipDiskSpaceSubtractsResumedBytesAndAllowsTightResume() throws Throwable {
+        long size = 200L * 1024L * 1024L;
+        long offset = 180L * 1024L * 1024L;
+        assertEquals(size * 2L, DownloadService.requiredZipDiskSpaceBytes(size, false, 0L));
+        assertEquals(size * 2L - offset, DownloadService.requiredZipDiskSpaceBytes(size, true, offset));
+        assertEquals(size, DownloadService.requiredZipDiskSpaceBytes(size, true, size));
+        assertEquals(0L, DownloadService.requiredZipDiskSpaceBytes(-1L, true, offset));
+
+        byte[] payload = patternPayload(256 * 1024, 99L);
+        String checksum = sha256(payload);
+        int partialLen = (payload.length * 4) / 5;
+        long requiredForResume = DownloadService.requiredZipDiskSpaceBytes(payload.length, true, partialLen);
+        assertTrue(requiredForResume < payload.length * 2L);
+        // Tight free space: enough for remaining bytes + extraction, but strictly less than 2x full payload.
+        long tightFreeSpace = requiredForResume + 1024L;
+        assertTrue(tightFreeSpace < payload.length * 2L);
+
+        File docs = temporary.newFolder("docs-tight-disk");
+        AtomicInteger reqs = new AtomicInteger();
+        try (LoopbackServer server = new LoopbackServer(rangeServer(payload, "\"disk-v1\"", null, reqs))) {
+            HttpUrl url = HttpUrl.get(server.url("/tight.zip"));
+            File partial = new File(cacheDownloadsDir, DownloadService.zipPartialFileName(url, "11.0.0", checksum));
+            partial.getParentFile().mkdirs();
+            Files.write(partial.toPath(), Arrays.copyOf(payload, partialLen));
+            DownloadService.writeZipResumeMetadata(DownloadService.zipPartialMetaFile(partial), "11.0.0", true, "\"disk-v1\"");
+
+            AtomicInteger spaceChecks = new AtomicInteger();
+            DownloadService.zipUsableSpaceProvider = (dir) ->
+                spaceChecks.getAndIncrement() == 0 ? DownloadService.MIN_ZIP_FREE_BYTES : tightFreeSpace;
+            String streamed = invokeHandleSingleFileDownload(
+                server.url("/tight.zip"),
+                "disk000001",
+                docs,
+                "tight.zip",
+                "11.0.0",
+                checksum,
+                null
+            );
+            assertEquals(checksum, streamed);
+            assertEquals(1, reqs.get());
+            assertEquals("bytes=" + partialLen + "-", server.headersLog.get(0).get("range"));
+            assertArrayEquals(payload, Files.readAllBytes(new File(docs, "tight.zip").toPath()));
+        }
     }
 
     @Test
