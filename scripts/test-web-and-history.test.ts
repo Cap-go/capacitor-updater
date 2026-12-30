@@ -399,10 +399,17 @@ describe('src/history.ts', () => {
     env.originalPushCalls.length = 0;
     env.originalReplaceCalls.length = 0;
     const entries = stack.map((path, index) => ({ index, sameDocument: true, url: 'https://app.local' + path }));
-    const navigation = { currentEntry: entries[2], entries: () => entries };
+    const navigation = {
+      get currentEntry() {
+        return entries[env.browserIndex];
+      },
+      entries: () => entries,
+    };
     env.window.navigation = navigation;
     env.window.performance = { getEntriesByType: () => [{ type: 'reload' }] };
-    return { env, entries, navigation };
+    env.window.__capgoKeepUrlPathAfterReload = true;
+    const listener = captureKeepUrlPathListener(env);
+    return { env, entries, navigation, listener };
   }
 
   it('keeps distinct router states on an intact reload and still notifies listeners once', async () => {
@@ -416,8 +423,56 @@ describe('src/history.ts', () => {
     expect(env.history.state).toEqual({ id: 1 });
     env.history.go(-1);
     expect(env.history.state).toEqual({ id: 0 });
+    const saved = () => JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}');
+    expect(saved().index).toBe(0);
     env.history.go(2);
     expect(env.history.state).toEqual({ id: 2 });
+    expect(saved().index).toBe(2);
+    env.history.go(-2);
+    env.history.pushState({ id: 3 }, '', '/c');
+    expect(saved()).toEqual({ stack: ['/a', '/c'], index: 1 });
+    expect(env.browserStack).toEqual(['/a', '/c']);
+  });
+
+  it.each(['changed hash', 'missing API', 'throwing API', 'different document', 'trimmed stack'])(
+    'falls back to URL tracking when traversing duplicates with %s',
+    async (scenario) => {
+      const { env, entries, navigation } = intactReload();
+      await loadHistoryFresh();
+      env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+      if (scenario === 'changed hash') entries[1].url += '2';
+      if (scenario === 'missing API') delete env.window.navigation;
+      if (scenario === 'throwing API') {
+        navigation.entries = () => {
+          throw new Error('unavailable');
+        };
+      }
+      if (scenario === 'different document') entries[1].sameDocument = false;
+      if (scenario === 'trimmed stack') entries.push({ ...entries[2], index: 3 });
+      env.history.go(-2);
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').index).toBe(2);
+    },
+  );
+
+  it('keeps delayed native activation on the replay path even when entries match', async () => {
+    const { env, listener } = intactReload();
+    delete env.window.__capgoKeepUrlPathAfterReload;
+    await loadHistoryFresh();
+    listener.getCallback()!({ enabled: true });
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    expect(env.originalPushCalls).toEqual(['/b?q=1#top', '/a']);
+  });
+
+  it('uses the traversed cursor for replaceState on duplicate paths', async () => {
+    const { env } = intactReload();
+    await loadHistoryFresh();
+    env.dispatchWindowEvent(new MockEvent('DOMContentLoaded'));
+    env.history.go(-2);
+    env.history.replaceState(null, '', '/first');
+    expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/first', '/b?q=1#top', '/a'],
+      index: 0,
+    });
   });
 
   it.each([
@@ -439,7 +494,7 @@ describe('src/history.ts', () => {
     if (scenario === 'other document') entries[0].sameDocument = false;
     if (scenario === 'hash mismatch') entries[1].url = 'https://app.local/b?q=1#other';
     if (scenario === 'extra entry') entries.push({ ...entries[2], index: 3 });
-    if (scenario === 'wrong index') navigation.currentEntry = entries[0];
+    if (scenario === 'wrong index') env.window.navigation = { ...navigation, currentEntry: entries[0] };
     if (scenario === 'missing entries') env.window.navigation = { currentEntry: entries[2] };
     if (scenario === 'throwing entries')
       navigation.entries = () => {

@@ -73,9 +73,15 @@ function getNavigationEntryIndex(win: CapHistoryWindow): number | null {
   }
 }
 
-// A reload can retain the entire SPA stack, including state that our URL-only snapshot cannot reproduce.
-function hasIntactReloadStack(win: CapHistoryWindow, stack: string[], index: number): boolean {
-  if (stack.length < 2 || stack.length > MAX_STACK_ENTRIES || index !== stack.length - 1) {
+// Revalidate every entry before trusting an index. Browser eviction and hash navigation can shift the stack.
+function matchesNavigationStack(win: CapHistoryWindow, stack: string[], index: number): boolean {
+  if (
+    stack.length < 2 ||
+    stack.length > MAX_STACK_ENTRIES ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= stack.length
+  ) {
     return false;
   }
   try {
@@ -83,9 +89,8 @@ function hasIntactReloadStack(win: CapHistoryWindow, stack: string[], index: num
     if (nav?.currentEntry?.index !== index || !nav.entries) {
       return false;
     }
-    const timing = win.performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
     const { origin, href } = win.location;
-    if (timing?.type !== 'reload' || !origin || origin === 'null' || href !== origin + stack[index]) {
+    if (!origin || origin === 'null' || href !== origin + stack[index]) {
       return false;
     }
     const entries = nav.entries();
@@ -105,6 +110,19 @@ function hasIntactReloadStack(win: CapHistoryWindow, stack: string[], index: num
       }
     }
     return true;
+  } catch {
+    return false;
+  }
+}
+
+// A reload can retain the entire SPA stack, including state that our URL-only snapshot cannot reproduce.
+function hasIntactReloadStack(win: CapHistoryWindow, stack: string[], index: number): boolean {
+  if (index !== stack.length - 1 || !matchesNavigationStack(win, stack, index)) {
+    return false;
+  }
+  try {
+    const timing = win.performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    return timing?.type === 'reload';
   } catch {
     return false;
   }
@@ -262,6 +280,7 @@ if (isBrowser) {
     let lateRewindDeferredPushes = 0;
     let isRestoring = false;
     let hasRestored = false;
+    let reusedReloadStack = false;
     let restoreScheduled = false;
     let restoredEntryCount = 0;
     let ignoreNextRestorePopstate = false;
@@ -295,6 +314,17 @@ if (isBrowser) {
     const applyPopstateToStack = (stored: StoredHistory, normalized: string): StoredHistory => {
       const stack = [...stored.stack];
       const idx = stack.lastIndexOf(normalized);
+      if (reusedReloadStack && idx > 0 && stack.indexOf(normalized) !== idx) {
+        const current = getNavigationEntryIndex(win);
+        if (
+          current !== null &&
+          current !== idx &&
+          stack[current] === normalized &&
+          matchesNavigationStack(win, stack, current)
+        ) {
+          return { stack, index: current };
+        }
+      }
       let nextIndex: number;
       if (idx >= 0) {
         nextIndex = idx;
@@ -874,6 +904,7 @@ if (isBrowser) {
         logicalEntryIds.length === 0 &&
         hasIntactReloadStack(win, stored.stack, stored.index)
       ) {
+        reusedReloadStack = true;
         hasRestored = true;
         finalizeRestoreNavigation(true, 0);
         return;
@@ -1262,6 +1293,7 @@ if (isBrowser) {
         clearPendingReconciledMarker();
         clearPendingRewindMatchMarker();
         hasRestored = false;
+        reusedReloadStack = false;
         restoredEntryCount = 0;
         ignoreNextRestorePopstate = false;
         unpatchHistory();
