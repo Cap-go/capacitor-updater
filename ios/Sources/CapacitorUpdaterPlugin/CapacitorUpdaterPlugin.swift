@@ -1497,9 +1497,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         // Check if app was recently installed/updated BEFORE cleanup updates the stored native build version.
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
-        if nativeBuildVersionChanged {
-            self.implementation.resetAllIncompleteDownloadRetryCounts()
-        }
+        self.implementation.resetRetryBudgets(
+            forNativeBuild: self.currentBuildVersion,
+            nativeBuildVersionChanged: nativeBuildVersionChanged
+        )
         #if CAPGO_UPDATER_PREVIEW
         if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange()

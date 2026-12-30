@@ -5611,6 +5611,8 @@ import UIKit
     private let integrityBlockedVersionPrefix = "capgo_integrity_blocked_version_"
     private let interruptedDownloadBundlePrefix = "capgo_interrupted_download_bundle_"
     private let incompleteRetryReservationPrefix = "capgo_incomplete_retry_reserved_"
+    /// Native build the retry budgets were last reset for. Absent until a first native update.
+    static let retryBudgetNativeBuildKey = "capgo_retry_budget_native_build"
 
     func incompleteDownloadRetryCount(version: String) -> Int {
         guard !version.isEmpty else {
@@ -5638,15 +5640,27 @@ import UIKit
         UserDefaults.standard.synchronize()
     }
 
-    /// A native app update can fix what made a version fail: every version gets a fresh automatic retry budget.
-    /// Integrity blocks stay.
-    func resetAllIncompleteDownloadRetryCounts() {
+    /// A native app update can fix what made a version fail: every version gets a fresh automatic retry budget, once
+    /// per native build. `nativeBuildVersionChanged` only decides while no build is recorded here: it stays true on
+    /// every launch while a default channel cleanup is pending. Integrity blocks stay.
+    func resetRetryBudgets(forNativeBuild nativeBuild: String, nativeBuildVersionChanged: Bool) {
+        guard !nativeBuild.isEmpty else {
+            return
+        }
         CapgoUpdater.retryAccountingLock.lock()
         defer { CapgoUpdater.retryAccountingLock.unlock() }
+        if let resetFor = UserDefaults.standard.string(forKey: CapgoUpdater.retryBudgetNativeBuildKey) {
+            guard resetFor != nativeBuild else {
+                return
+            }
+        } else if !nativeBuildVersionChanged {
+            return
+        }
         for key in UserDefaults.standard.dictionaryRepresentation().keys
         where key.hasPrefix(incompleteRetryCountPrefix) || key.hasPrefix(incompleteRetryReservationPrefix) {
             UserDefaults.standard.removeObject(forKey: key)
         }
+        UserDefaults.standard.set(nativeBuild, forKey: CapgoUpdater.retryBudgetNativeBuildKey)
         UserDefaults.standard.synchronize()
     }
 

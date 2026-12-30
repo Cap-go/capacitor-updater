@@ -89,6 +89,7 @@ public class RollbackRedownloadCapTest {
     private byte[] zip;
     private volatile String offer;
     private TestPlugin plugin;
+    private boolean channelCleanupPending;
 
     private static final class TestPlugin extends CapacitorUpdaterPlugin {
 
@@ -196,10 +197,17 @@ public class RollbackRedownloadCapTest {
 
     @After
     public void tearDown() throws Exception {
-        this.stopApp();
-        this.server.shutdown();
-        this.workers.shutdownNow();
-        this.workTasks.shutdownNow();
+        try {
+            this.stopApp();
+        } finally {
+            try {
+                WorkManagerTestInitHelper.closeWorkDatabase();
+            } finally {
+                this.workers.shutdownNow();
+                this.workTasks.shutdownNow();
+                this.server.shutdown();
+            }
+        }
     }
 
     private static String sha256(final byte[] data) throws Exception {
@@ -248,6 +256,10 @@ public class RollbackRedownloadCapTest {
 
     private void startApp(final boolean autoDeleteFailed) throws Exception {
         this.plugin = new TestPlugin(this.config(autoDeleteFailed), this.events);
+        // As after a default channel cleanup that failed: the stored native build stays the previous one.
+        final Field cleanupMustRetry = CapacitorUpdaterPlugin.class.getDeclaredField("defaultChannelCleanupMustRetry");
+        cleanupMustRetry.setAccessible(true);
+        cleanupMustRetry.set(this.plugin, this.channelCleanupPending);
         this.plugin.load();
     }
 
@@ -299,20 +311,23 @@ public class RollbackRedownloadCapTest {
         return !((AtomicBoolean) inFlight.get(updater)).get() && ((List<?>) queue.get(updater)).isEmpty();
     }
 
-    private static List<WorkInfo> unfinishedWork() throws Exception {
+    private static List<WorkInfo> unfinishedWork(final long deadline) throws Exception {
         final var query = WorkManager.getInstance(RuntimeEnvironment.getApplication()).getWorkInfos(
             WorkQuery.fromStates(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING)
         );
         while (!query.isDone()) {
+            if (System.nanoTime() - deadline > 0) {
+                throw new AssertionError("WorkManager did not answer a query before the settle deadline");
+            }
             shadowOf(Looper.getMainLooper()).idle();
             Thread.sleep(1);
         }
         return query.get();
     }
 
-    private static void releaseQueuedDownloads() throws Exception {
+    private static void releaseQueuedDownloads(final long deadline) throws Exception {
         final TestDriver driver = WorkManagerTestInitHelper.getTestDriver(RuntimeEnvironment.getApplication());
-        for (final WorkInfo info : unfinishedWork()) {
+        for (final WorkInfo info : unfinishedWork(deadline)) {
             if (info.getState() == WorkInfo.State.ENQUEUED) {
                 try {
                     driver.setAllConstraintsMet(info.getId());
@@ -324,13 +339,13 @@ public class RollbackRedownloadCapTest {
     }
 
     /** In the order work is handed over: check, plugin threads, HTTP calls and their callbacks, downloads, stats. */
-    private boolean isIdle() throws Exception {
+    private boolean isIdle(final long deadline) throws Exception {
         shadowOf(Looper.getMainLooper()).idle();
         final var http = DownloadService.sharedClient.dispatcher();
         return (
             (this.plugin == null || (!isUpdateCheckRunning(this.plugin) && this.plugin.runningThreads.get() == 0)) &&
             http.queuedCallsCount() + http.runningCallsCount() == 0 &&
-            unfinishedWork().isEmpty() &&
+            unfinishedWork(deadline).isEmpty() &&
             (this.plugin == null || areStatsSent(this.plugin.implementation))
         );
     }
@@ -343,9 +358,9 @@ public class RollbackRedownloadCapTest {
     private void settle(final BooleanSupplier finished) throws Exception {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (System.nanoTime() < deadline) {
-            releaseQueuedDownloads();
+            releaseQueuedDownloads(deadline);
             // Twice: the last work to end can have posted to the main looper.
-            if (this.isIdle() && finished.getAsBoolean() && this.isIdle()) {
+            if (this.isIdle(deadline) && finished.getAsBoolean() && this.isIdle(deadline)) {
                 return;
             }
             Thread.sleep(2);
@@ -406,6 +421,10 @@ public class RollbackRedownloadCapTest {
             this.plugin.appMovedToBackground();
             this.settle();
         }
+    }
+
+    private static SharedPreferences prefs() {
+        return RuntimeEnvironment.getApplication().getSharedPreferences(WebView.WEBVIEW_PREFS_NAME, Context.MODE_PRIVATE);
     }
 
     private void failUntilCapped() throws Exception {
@@ -502,17 +521,54 @@ public class RollbackRedownloadCapTest {
         this.failUntilCapped();
         this.plugin.implementation.markIntegrityBlockedVersion("9.9.9");
         this.stopApp();
-        final SharedPreferences prefs = RuntimeEnvironment.getApplication().getSharedPreferences(
-            WebView.WEBVIEW_PREFS_NAME,
-            Context.MODE_PRIVATE
-        );
-        prefs.edit().putString("LatestNativeBuildVersion", "previous-build").commit();
+        prefs().edit().putString("LatestNativeBuildVersion", "previous-build").commit();
 
         this.openTwice(true, true);
 
         assertEquals(MAX_DOWNLOADS + 1, this.count("zip"));
         assertEquals(BROKEN, this.currentVersion());
         assertTrue("integrity blocks are not a retry budget", this.plugin.implementation.isIntegrityBlockedVersion("9.9.9"));
+    }
+
+    @Test
+    public void pendingChannelCleanupDoesNotRenewTheBudgetOnEveryLaunch() throws Exception {
+        this.offer(BROKEN, false);
+        prefs().edit().putString("LatestNativeBuildVersion", "previous-build").commit();
+        this.channelCleanupPending = true;
+
+        this.failUntilCapped();
+
+        assertEquals("previous-build", prefs().getString("LatestNativeBuildVersion", ""));
+        assertEquals(MAX_DOWNLOADS, this.count("zip"));
+
+        final Context context = RuntimeEnvironment.getApplication();
+        shadowOf(context.getPackageManager()).getInternalMutablePackageInfo(context.getPackageName()).setLongVersionCode(77);
+        this.openTwice(false, true);
+        this.openTwice(false, true);
+
+        assertEquals("a new native build renews it once", MAX_DOWNLOADS + 2, this.count("zip"));
+        assertEquals(1, this.plugin.implementation.incompleteDownloadRetryCount(BROKEN));
+    }
+
+    @Test
+    public void budgetIsRenewedOncePerNativeBuild() throws Exception {
+        this.startApp(true);
+        final CapgoUpdater updater = this.plugin.implementation;
+        updater.incrementIncompleteDownloadRetryCount(BROKEN);
+
+        updater.resetRetryBudgetsForNativeBuild("1", false);
+        assertEquals("first install or unchanged build", 1, updater.incompleteDownloadRetryCount(BROKEN));
+
+        updater.resetRetryBudgetsForNativeBuild("2", true);
+        assertEquals("first native update with this plugin", 0, updater.incompleteDownloadRetryCount(BROKEN));
+
+        updater.incrementIncompleteDownloadRetryCount(BROKEN);
+        updater.resetRetryBudgetsForNativeBuild("2", true);
+        assertEquals("same build, cleanup pending", 1, updater.incompleteDownloadRetryCount(BROKEN));
+
+        // The pending cleanup still stores build 1, so going back to it does not look like a change.
+        updater.resetRetryBudgetsForNativeBuild("1", false);
+        assertEquals("downgrade", 0, updater.incompleteDownloadRetryCount(BROKEN));
     }
 
     @Test

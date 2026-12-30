@@ -631,6 +631,8 @@ public class CapgoUpdater {
     private static final String INTEGRITY_BLOCKED_VERSION_PREFIX = "capgo_integrity_blocked_version_";
     private static final String INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX = "capgo_interrupted_download_bundle_";
     private static final String INCOMPLETE_RETRY_RESERVATION_PREFIX = "capgo_incomplete_retry_reserved_";
+    /** Native build the retry budgets were last reset for. Absent until a first native update. */
+    private static final String RETRY_BUDGET_NATIVE_BUILD_KEY = "capgo_retry_budget_native_build";
 
     /** Preview sessions keep their own retry budget, reservation and integrity block (same scope as the block). */
     private String retryScopedVersion(final String version) {
@@ -667,15 +669,20 @@ public class CapgoUpdater {
     }
 
     /**
-     * A native app update can fix what made a version fail: every version gets a fresh automatic retry budget.
-     * Integrity blocks stay.
+     * A native app update can fix what made a version fail: every version gets a fresh automatic retry budget, once
+     * per native build. {@code nativeBuildVersionChanged} only decides while no build is recorded here: it stays true
+     * on every launch while a default channel cleanup is pending. Integrity blocks stay.
      */
-    void resetAllIncompleteDownloadRetryCounts() {
+    void resetRetryBudgetsForNativeBuild(final String nativeBuild, final boolean nativeBuildVersionChanged) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
-        if (prefsEditor == null || this.prefs == null) {
+        if (prefsEditor == null || this.prefs == null || nativeBuild == null || nativeBuild.isEmpty()) {
             return;
         }
         synchronized (RETRY_ACCOUNTING_LOCK) {
+            final String resetFor = this.prefs.getString(RETRY_BUDGET_NATIVE_BUILD_KEY, null);
+            if (resetFor == null ? !nativeBuildVersionChanged : resetFor.equals(nativeBuild)) {
+                return;
+            }
             for (final String key : this.prefs.getAll().keySet()) {
                 if (
                     key.startsWith(INCOMPLETE_RETRY_COUNT_PREFIX) ||
@@ -685,6 +692,7 @@ public class CapgoUpdater {
                     prefsEditor.remove(key);
                 }
             }
+            prefsEditor.putString(RETRY_BUDGET_NATIVE_BUILD_KEY, nativeBuild);
             prefsEditor.commit();
         }
     }

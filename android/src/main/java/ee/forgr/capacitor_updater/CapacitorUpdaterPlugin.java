@@ -3743,8 +3743,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private void resetStartupBundleAndReportAppLaunchStart(final boolean resetWhenUpdate, final boolean nativeBuildVersionChanged) {
         this.implementation.autoReset(this.currentBuildVersion, resetWhenUpdate);
+        this.implementation.resetRetryBudgetsForNativeBuild(this.currentBuildVersion, nativeBuildVersionChanged);
         if (nativeBuildVersionChanged) {
-            this.implementation.resetAllIncompleteDownloadRetryCounts();
             this.clearPreviewSessionForNativeBuildChange();
         }
         this.leavePreviewSessionForLaunchIntentIfNeeded();

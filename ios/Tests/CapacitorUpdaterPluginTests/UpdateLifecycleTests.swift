@@ -565,6 +565,7 @@ final class UpdateLifecycleTests: XCTestCase {
         for version in ["1.0.0", "2.0.0", "3.0.0"] {
             updater.resetIncompleteDownloadRetryCount(version: version)
         }
+        UserDefaults.standard.removeObject(forKey: CapgoUpdater.retryBudgetNativeBuildKey)
     }
 
     private func pendingBundle() -> BundleInfo {
@@ -2098,6 +2099,58 @@ final class UpdateLifecycleTests: XCTestCase {
         // Integrity blocks are not a retry budget.
         XCTAssertTrue(updater.isIntegrityBlockedVersion(version: "3.0.0"))
         XCTAssertEqual(try launch(offer: latest(version: "2.0.0"), bundleStarts: true, leftover: rolledBackRecord()), 1)
+    }
+
+    /// The startup of a new process on `build`. Cleanup never runs here, so the stored native build stays the previous
+    /// one, as after a default channel cleanup that failed.
+    private func startWithCleanupPending(onNativeBuild build: String) throws {
+        try startApp()
+        plugin.setCurrentBuildVersionForTesting(build)
+        _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(
+            resetWhenUpdate: true,
+            nativeBuildVersionChanged: plugin.hasNativeBuildVersionChanged()
+        )
+    }
+
+    func testPendingChannelCleanupDoesNotRenewTheBudgetOnEveryLaunch() throws {
+        let nativeBuildKey = "LatestNativeBuildVersion"
+        let previousBuild = UserDefaults.standard.string(forKey: nativeBuildKey)
+        UserDefaults.standard.set("1", forKey: nativeBuildKey)
+        defer { UserDefaults.standard.set(previousBuild, forKey: nativeBuildKey) }
+        let offer = latest(version: "2.0.0")
+
+        var downloads = 0
+        for _ in 0..<(maxDownloads + 2) {
+            try startWithCleanupPending(onNativeBuild: "2")
+            downloads += try launch(offer: offer, bundleStarts: false, leftover: downloads == 0 ? nil : rolledBackRecord())
+        }
+        XCTAssertEqual(UserDefaults.standard.string(forKey: nativeBuildKey), "1")
+        XCTAssertEqual(downloads, maxDownloads)
+
+        // A new native build renews it once.
+        for _ in 0..<2 {
+            try startWithCleanupPending(onNativeBuild: "3")
+            XCTAssertEqual(try launch(offer: offer, bundleStarts: false, leftover: rolledBackRecord()), 1)
+        }
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 1)
+    }
+
+    func testBudgetIsRenewedOncePerNativeBuild() {
+        updater.incrementIncompleteDownloadRetryCount(version: "2.0.0")
+
+        updater.resetRetryBudgets(forNativeBuild: "1", nativeBuildVersionChanged: false)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 1, "first install or unchanged build")
+
+        updater.resetRetryBudgets(forNativeBuild: "2", nativeBuildVersionChanged: true)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 0, "first native update with this plugin")
+
+        updater.incrementIncompleteDownloadRetryCount(version: "2.0.0")
+        updater.resetRetryBudgets(forNativeBuild: "2", nativeBuildVersionChanged: true)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 1, "same build, cleanup pending")
+
+        // The pending cleanup still stores build 1, so going back to it does not look like a change.
+        updater.resetRetryBudgets(forNativeBuild: "1", nativeBuildVersionChanged: false)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 0, "downgrade")
     }
 
     func testKeptFailedBundleIsStillDownloadedOnce() throws {
