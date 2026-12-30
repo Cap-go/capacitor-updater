@@ -369,7 +369,7 @@ public class DownloadService extends Worker {
         Dispatcher dispatcher = new Dispatcher();
         dispatcher.setMaxRequests(SHARED_MAX_REQUESTS);
         dispatcher.setMaxRequestsPerHost(MANIFEST_MAX_CONCURRENT_FILES);
-        sharedClient = new OkHttpClient.Builder()
+        sharedClient = Ipv6Fallback.install(new OkHttpClient.Builder())
             .dispatcher(dispatcher)
             .connectionPool(new ConnectionPool(MANIFEST_MAX_CONCURRENT_FILES, 5, TimeUnit.MINUTES))
             .protocols(Arrays.asList(Protocol.HTTP_2, Protocol.HTTP_1_1))
