@@ -13,6 +13,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
@@ -20,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
@@ -46,6 +48,7 @@ public class ManifestRetriesTest {
     private final AtomicLong now = new AtomicLong();
     private final AtomicInteger requests = new AtomicInteger();
     private final AtomicBoolean stopped = new AtomicBoolean();
+    private final Semaphore progress = new Semaphore(0);
     private final LongSupplier realClock = ManifestRetries.clock;
     private final ManifestRetries.Pause realPause = ManifestRetries.pause;
     private Context context;
@@ -200,68 +203,92 @@ public class ManifestRetriesTest {
 
     @Test(timeout = 60_000)
     public void filesThatFinishDuringALongWaitDoNotExtendTheWindow() throws Exception {
-        // Files 0 to 2 fail five times each, one after the other. Another file arrives early in each of their long waits.
-        final int flaky = 3;
-        CountDownLatch[] done = { new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1) };
+        // File 0 always fails, 4.2 s per request. In each of its two long waits another file is saved.
         AtomicInteger flakyRequests = new AtomicInteger();
-        AtomicInteger lastReleased = new AtomicInteger();
-        Semaphore others = new Semaphore(0);
+        AtomicInteger seen = new AtomicInteger();
+        AtomicInteger overlaps = new AtomicInteger();
+        CountDownLatch[] open = { new CountDownLatch(1), new CountDownLatch(1) };
         ManifestRetries.pause = (ms) -> {
             now.addAndGet(ms);
             int request = flakyRequests.get();
-            if (request % 6 >= ManifestRetries.QUICK_ATTEMPTS && lastReleased.getAndSet(request) != request) {
-                others.release();
-                Thread.sleep(100);
-            }
+            int other = request - ManifestRetries.QUICK_ATTEMPTS;
+            if (other < 0 || other >= open.length || seen.getAndSet(request) == request) return;
+            // Drop progress from before this wait.
+            progress.drainPermits();
+            open[other].countDown();
+            // Progress is reported after the worker is done with its file.
+            if (progress.tryAcquire(10, TimeUnit.SECONDS)) overlaps.incrementAndGet();
         };
         serve((path) -> {
-            int file = Integer.parseInt(path.replaceAll(".*file-(\\d+)\\.js", "$1"));
-            if (file >= flaky) {
-                others.tryAcquire(5, TimeUnit.SECONDS);
+            if (!path.endsWith("/file-0.js")) {
+                open[path.endsWith("/file-1.js") ? 0 : 1].await(10, TimeUnit.SECONDS);
                 return 200;
             }
-            if (file > 0) done[file - 1].await(15, TimeUnit.SECONDS);
-            if (flakyRequests.incrementAndGet() % 6 != 0) return 503;
-            done[file].countDown();
-            return 200;
+            flakyRequests.incrementAndGet();
+            now.addAndGet(4_200);
+            return 503;
         });
 
-        assertFails(manifest(flaky + 9), false);
+        assertFails(manifest(1 + open.length), false);
 
-        // The window opens after the two quick waits; the two quick waits of a later file may still follow it.
-        assertTrue("waited " + now.get(), now.get() <= ManifestRetries.LONG_WAIT_WINDOW_MS + 2 * 940);
+        assertEquals("files saved during a long wait", open.length, overlaps.get());
+        // The window opened after request 3 has no room for the 4 s wait after request 5.
+        assertEquals(5, flakyRequests.get());
     }
 
-    @Test(timeout = 60_000)
+    @Test
+    public void clockJumpDuringALongWaitSendsNoMoreRequests() throws Exception {
+        ManifestRetries.pause = (ms) -> now.addAndGet(requests.get() == ManifestRetries.QUICK_ATTEMPTS ? 20_000 : ms);
+        serve((path) -> 503);
+        assertFails(manifest(1), false);
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
+    }
+
+    @Test
+    public void clockJumpKeepsTheQuickWaits() throws Exception {
+        ManifestRetries.pause = (ms) -> now.addAndGet(20_000);
+        ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false);
+        assertTrue(retries.await(1, () -> false));
+        assertFalse(retries.await(ManifestRetries.QUICK_ATTEMPTS, () -> false));
+        assertTrue(retries.await(2, () -> false));
+    }
+
+    @Test
     public void failureOfAnotherFileInTheLastPauseSendsNoMoreRequests() throws Exception {
-        AtomicBoolean failedInLastPause = new AtomicBoolean();
+        AtomicBoolean otherFailed = new AtomicBoolean();
+        ManifestRetries.pause = (ms) -> {
+            now.addAndGet(ms);
+            // Only the last pause of a wait is shorter than a full step.
+            if (requests.get() == ManifestRetries.QUICK_ATTEMPTS && ms < 50) otherFailed.set(true);
+        };
+        serve((path) -> 503);
+        Method downloadFile = Arrays.stream(DownloadService.class.getDeclaredMethods())
+            .filter((method) -> method.getName().equals("downloadAndVerify"))
+            .filter((method) -> Arrays.asList(method.getParameterTypes()).contains(ManifestRetries.class))
+            .findFirst()
+            .get();
+        downloadFile.setAccessible(true);
+        DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
+        doReturn(context).when(worker).getApplicationContext();
+        doReturn(UUID.randomUUID()).when(worker).getId();
+        doReturn(new Data.Builder().putString(DownloadService.VERSION, "2.0.0").putString(DownloadService.ID, "id").build())
+            .when(worker)
+            .getInputData();
+        doReturn(false).when(worker).isStopped();
         // A wait without a shorter last pause (1 in 50) cannot be recognised: try again.
-        for (int run = 0; run < 10 && !failedInLastPause.get(); run++) {
-            AtomicInteger retried = new AtomicInteger();
-            CountDownLatch lastPause = new CountDownLatch(1);
-            ManifestRetries.pause = (ms) -> {
-                now.addAndGet(ms);
-                if (retried.get() == ManifestRetries.QUICK_ATTEMPTS && ms < 50) {
-                    failedInLastPause.set(true);
-                    lastPause.countDown();
-                    // Time for the 404 to arrive.
-                    Thread.sleep(300);
-                } else if (retried.get() > ManifestRetries.QUICK_ATTEMPTS) {
-                    lastPause.countDown();
-                }
-            };
-            serve((path) -> {
-                if (path.endsWith("/file-1.js")) {
-                    lastPause.await(15, TimeUnit.SECONDS);
-                    return 404;
-                }
-                retried.incrementAndGet();
-                return 503;
-            });
-            assertFails(manifest(2), false);
-            if (failedInLastPause.get()) assertEquals(ManifestRetries.QUICK_ATTEMPTS, retried.get());
+        for (int run = 0; run < 10 && !otherFailed.get(); run++) {
+            requests.set(0);
+            ManifestRetries retries = new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, otherFailed::get, () -> false);
+            File target = new File(context.getFilesDir(), "last-pause.js");
+            String url = server.url("/file-0.js").toString();
+            BooleanSupplier running = () -> false;
+            CryptoCipher.DecryptionSession session = new CryptoCipher.DecryptionSession("", "");
+            assertThrows(InvocationTargetException.class, () ->
+                downloadFile.invoke(worker, url, target, null, "hash", null, session, false, "file-0.js", null, running, retries)
+            );
         }
-        assertTrue(failedInLastPause.get());
+        assertTrue(otherFailed.get());
+        assertEquals(ManifestRetries.QUICK_ATTEMPTS, requests.get());
     }
 
     @Test
@@ -373,7 +400,12 @@ public class ManifestRetriesTest {
         doAnswer((call) -> stopped.get())
             .when(worker)
             .isStopped();
-        doReturn(null).when(worker).setProgressAsync(any());
+        doAnswer((call) -> {
+            progress.release();
+            return null;
+        })
+            .when(worker)
+            .setProgressAsync(any());
         // Set by doWork() from getRunAttemptCount(), which a mocked worker does not have.
         Field retry = DownloadService.class.getDeclaredField("workManagerRetry");
         retry.setAccessible(true);

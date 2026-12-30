@@ -3464,7 +3464,9 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertTrue(plugin.hasSplashscreenTimeoutScheduledForTesting())
     }
 
-    private func makeSplashTimeoutPlugin(mode: String = "onLaunch") throws -> (SplashTimeoutCapacitorUpdaterPlugin, SplashTimeoutCapgoUpdater) {
+    private func makeSplashTimeoutPlugin(
+        mode: String = "onLaunch", timeoutMs: Int = 5000
+    ) throws -> (SplashTimeoutCapacitorUpdaterPlugin, SplashTimeoutCapgoUpdater) {
         clearDelayStorage()
         CryptoCipher.setLogger(Logger.quietForTests())
         let implementation = SplashTimeoutCapgoUpdater()
@@ -3481,8 +3483,9 @@ class CapacitorUpdaterTests: XCTestCase {
             try? FileManager.default.removeItem(at: statsDirectory)
         }
         testPlugin.implementation = implementation
+        testPlugin.shareLaunchStateWithDownloads()
         testPlugin.configureDirectUpdateModeForTesting(mode)
-        testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 5000)
+        testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: timeoutMs)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")
         testPlugin.setDelayUpdateUtilsForTesting(try makeDelayUpdateUtils())
         testPlugin.scheduleLaunchSplashscreenTimeoutIfNeededForTesting()
@@ -3556,7 +3559,7 @@ class CapacitorUpdaterTests: XCTestCase {
     private func ridesOutManifestOutage(_ plugin: CapacitorUpdaterPlugin, seconds: TimeInterval) -> Bool {
         var now: TimeInterval = 0
         let retries = ManifestRetries(
-            clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: { plugin.isLaunchWaitingForUpdate() }
+            clock: { now }, pause: { now += $0 }, shouldStop: { false }, launchWaiting: plugin.implementation.isLaunchWaitingForUpdate
         )
         var attempt = 1
         while now < seconds {
@@ -3572,12 +3575,12 @@ class CapacitorUpdaterTests: XCTestCase {
     func testManifestRetriesNeverChangeALaunchThatWaits() throws {
         // `atInstall` clears its own flag as soon as the check starts.
         for (mode, timeoutMs) in [("always", 5000), ("always", 0), ("atInstall", 0)] {
-            let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: mode)
+            let (testPlugin, implementation) = try makeSplashTimeoutPlugin(mode: mode, timeoutMs: timeoutMs)
             defer { implementation.onDownloadStart = nil; clearDelayStorage() }
             testPlugin.setWasRecentlyInstalledOrUpdatedForTesting(true)
-            testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: timeoutMs)
             useManifestResponse(implementation)
             let splashTimer = testPlugin.hasSplashscreenTimeoutScheduledForTesting()
+            XCTAssertEqual(splashTimer, timeoutMs > 0)
             XCTAssertEqual(ridesOutManifestOutage(testPlugin, seconds: 5), !splashTimer, "only a splash can wait before the check")
             implementation.onDownloadStart = {
                 XCTAssertFalse(self.ridesOutManifestOutage(testPlugin, seconds: 1))
@@ -3655,6 +3658,7 @@ class CapacitorUpdaterTests: XCTestCase {
         }
         let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
         testPlugin.implementation = updater
+        testPlugin.shareLaunchStateWithDownloads()
         testPlugin.configureDirectUpdateModeForTesting("always")
         testPlugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 0)
         testPlugin.setUpdateUrlForTesting("https://example.com/channel")

@@ -900,6 +900,7 @@ final class NetworkTransportTests: XCTestCase {
         /// Status of one request from its file name and the virtual time; nil is a lost connection.
         var status: (String, TimeInterval) -> Int? = { _, _ in 200 }
         var onPause: (TimeInterval) -> Void = { _ in /* Nothing to observe by default. */ }
+        var onProgress: () -> Void = { /* Nothing to observe by default. */ }
 
         var now: TimeInterval {
             lock.lock()
@@ -921,6 +922,7 @@ final class NetworkTransportTests: XCTestCase {
 
         func useVirtualTime() {
             manifestRetryClock = { [weak self] in self?.now ?? 0 }
+            notifyDownloadRaw = { [weak self] _, _, _, _ in self?.onProgress() }
             manifestRetryPause = { [weak self] seconds in
                 self?.advance(seconds)
                 self?.onPause(seconds)
@@ -955,7 +957,7 @@ final class NetworkTransportTests: XCTestCase {
         }
     }
 
-    private func withOutageUpdater(files: Int, _ body: (OutageUpdater, () throws -> BundleInfo) throws -> Void) throws {
+    private func withOutageUpdater(files: Int, _ body: (OutageUpdater, @escaping () throws -> BundleInfo) throws -> Void) throws {
         let updater = OutageUpdater()
         updater.useVirtualTime()
         _ = makeUpdater(updater)
@@ -1109,43 +1111,70 @@ final class NetworkTransportTests: XCTestCase {
     }
 
     func testManifestFilesThatFinishDuringALongWaitDoNotExtendTheWindow() throws {
-        // Files 0 to 2 fail five times each, one after the other. Another file arrives early in each of their long waits.
-        let flaky = 3
-        try withOutageUpdater(files: flaky + 9) { updater, download in
-            let done = (0..<flaky).map { _ in DispatchSemaphore(value: 0) }
-            let others = DispatchSemaphore(value: 0)
+        // File 0 always fails, 4.2 s per request. In each of its two long waits another file is saved.
+        let others = 2
+        try withOutageUpdater(files: 1 + others) { updater, download in
+            let open = (0..<others).map { _ in DispatchSemaphore(value: 0) }
+            let saved = DispatchSemaphore(value: 0)
             let lock = NSLock()
             var flakyRequests = 0
-            var lastReleased = 0
+            var seen = 0
+            var overlaps = 0
+            // Progress is reported after the worker is done with its file.
+            updater.onProgress = { saved.signal() }
             updater.onPause = { _ in
                 lock.lock()
-                let release = flakyRequests % 6 >= ManifestRetries.quickAttempts && lastReleased != flakyRequests
-                lastReleased = flakyRequests
+                let other = flakyRequests - ManifestRetries.quickAttempts
+                let isFirstPause = seen != flakyRequests
+                seen = flakyRequests
                 lock.unlock()
-                if release {
-                    others.signal()
-                    Thread.sleep(forTimeInterval: 0.1)
-                }
+                guard isFirstPause, open.indices.contains(other) else { return }
+                while saved.wait(timeout: .now()) == .success { /* Drop progress from before this wait. */ }
+                open[other].signal()
+                if saved.wait(timeout: .now() + 10) == .success { overlaps += 1 }
             }
-            updater.status = { file, _ in
-                let index = Int(file.dropFirst("file-".count).dropLast(".js".count)) ?? 0
-                if index >= flaky {
-                    _ = others.wait(timeout: .now() + 5)
+            updater.status = { [weak updater] file, _ in
+                guard file == "file-0.js" else {
+                    _ = open[file == "file-1.js" ? 0 : 1].wait(timeout: .now() + 10)
                     return 200
                 }
-                if index > 0 { _ = done[index - 1].wait(timeout: .now() + 15) }
                 lock.lock()
                 flakyRequests += 1
-                let fails = flakyRequests % 6 != 0
                 lock.unlock()
-                if fails { return 503 }
-                done[index].signal()
-                return 200
+                updater?.advance(4.2)
+                return 503
             }
-            XCTAssertThrowsError(try download())
-            // The window opens after the two quick waits; the two quick waits of a later file may still follow it.
-            XCTAssertLessThanOrEqual(updater.now, ManifestRetries.longWaitWindow + 2 * 0.94)
+            // Progress arrives on the main queue, so the download runs beside it.
+            let finished = expectation(description: "download failed")
+            DispatchQueue.global(qos: .userInitiated).async {
+                XCTAssertNil(try? download())
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: 30)
+            XCTAssertEqual(overlaps, others, "files saved during a long wait")
+            // The window opened after request 3 has no room for the 4 s wait after request 5.
+            XCTAssertEqual(flakyRequests, 5)
         }
+    }
+
+    func testManifestClockJumpDuringALongWaitSendsNoMoreRequests() throws {
+        try withOutageUpdater(files: 1) { updater, download in
+            updater.onPause = { [weak updater] _ in
+                if updater?.requests == ManifestRetries.quickAttempts { updater?.advance(20) }
+            }
+            updater.status = { _, _ in 503 }
+            XCTAssertThrowsError(try download())
+            XCTAssertEqual(updater.requests, ManifestRetries.quickAttempts)
+        }
+    }
+
+    func testManifestClockJumpKeepsQuickWaitsAndTheCleanGetFallback() {
+        var now: TimeInterval = 0
+        let retries = ManifestRetries(clock: { now }, pause: { _ in now += 20 }, shouldStop: { false }, launchWaiting: { false })
+        XCTAssertTrue(retries.wait(afterAttempt: 1, cleanGetFallback: false))
+        XCTAssertFalse(retries.wait(afterAttempt: ManifestRetries.quickAttempts, cleanGetFallback: false))
+        XCTAssertTrue(retries.wait(afterAttempt: 2, cleanGetFallback: false))
+        XCTAssertTrue(retries.wait(afterAttempt: ManifestRetries.quickAttempts, cleanGetFallback: true))
     }
 
     func testManifestShutdownInTheLastPauseSendsNoMoreRequests() throws {

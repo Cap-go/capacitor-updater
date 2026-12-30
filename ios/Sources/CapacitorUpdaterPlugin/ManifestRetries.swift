@@ -45,14 +45,13 @@ final class ManifestRetries {
         let base = Self.firstDelay * (cleanGetFallback ? 3 : pow(2, Double(attempt - 1)))
         // Jitter only lengthens the wait, so the shortest file still covers the whole window.
         let delay = base + Double.random(in: 0...(base / 4))
-        if attempt >= Self.quickAttempts && !cleanGetFallback {
-            guard attempt < Self.maxAttempts, !launchWaiting(), fitsWindow(delay: delay) else {
-                return false
-            }
-        }
+        let isLongWait = attempt >= Self.quickAttempts && !cleanGetFallback
+        if isLongWait && (attempt >= Self.maxAttempts || launchWaiting()) { return false }
         var left = delay
         while !shouldStop() {
-            // Checked after the last step too, so no request starts once the download stopped or failed.
+            // Checked after the last step too, so no request starts once the download stopped or failed, or when a
+            // stalled process wakes up past the window.
+            if isLongWait && !fitsWindow(left: max(left, 0)) { return false }
             if left <= 0 { return true }
             pause(min(left, Self.step))
             left -= Self.step
@@ -60,13 +59,13 @@ final class ManifestRetries {
         return false
     }
 
-    private func fitsWindow(delay: TimeInterval) -> Bool {
+    private func fitsWindow(left: TimeInterval) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let now = clock()
         let openedAt = windowOpenedAt ?? now
         windowOpenedAt = openedAt
-        return now - openedAt + delay <= Self.longWaitWindow
+        return now - openedAt + left <= Self.longWaitWindow
     }
 
     deinit {

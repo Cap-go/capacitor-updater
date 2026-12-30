@@ -54,21 +54,22 @@ final class ManifestRetries {
         final long base = FIRST_DELAY_MS << (attempt - 1);
         // Jitter only lengthens the wait, so the shortest file still covers the whole window.
         final long delay = base + ThreadLocalRandom.current().nextLong(base / 4 + 1);
-        if (attempt >= QUICK_ATTEMPTS && (attempt >= maxAttempts || launchWaiting.getAsBoolean() || !fitsWindow(delay))) {
-            return false;
-        }
-        // The checks also run after the last step, so no request starts once the download stopped or failed.
+        final boolean longWait = attempt >= QUICK_ATTEMPTS;
+        if (longWait && (attempt >= maxAttempts || launchWaiting.getAsBoolean())) return false;
+        // The checks also run after the last step, so no request starts once the download stopped or failed, or when a
+        // stalled process wakes up past the window.
         for (long left = delay; ; left -= STEP_MS) {
             if (DownloadService.shouldStopTransfer(shouldStop)) throw new IOException(DownloadService.DOWNLOAD_STOPPED_ERROR);
             if (downloadFailed.getAsBoolean()) return false;
+            if (longWait && !fitsWindow(Math.max(left, 0))) return false;
             if (left <= 0) return true;
             pause.sleep(Math.min(left, STEP_MS));
         }
     }
 
-    private synchronized boolean fitsWindow(long delay) {
+    private synchronized boolean fitsWindow(long left) {
         final long now = clock.getAsLong();
         if (windowOpenedAt == null) windowOpenedAt = now;
-        return now - windowOpenedAt + delay <= LONG_WAIT_WINDOW_MS;
+        return now - windowOpenedAt + left <= LONG_WAIT_WINDOW_MS;
     }
 }

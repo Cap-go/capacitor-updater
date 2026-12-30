@@ -867,7 +867,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             nativeBuildVersionChanged: nativeBuildVersionChanged
         )
 
-        self.implementation.isLaunchWaitingForUpdate = { [weak self] in self?.isLaunchWaitingForUpdate() ?? false }
+        self.shareLaunchStateWithDownloads()
         // Downloads (including shake-menu / CapgoUpdater entry points) wait on this gate.
         self.implementation.beforeDownload = { [weak self] in
             try self?.waitForCleanupIfNeeded()
@@ -4915,6 +4915,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if let index = launchCheckGenerations.firstIndex(of: timeoutGeneration) {
             launchCheckGenerations.remove(at: index)
         }
+    }
+
+    func shareLaunchStateWithDownloads() {
+        self.implementation.isLaunchWaitingForUpdate = { [weak self] in self?.isLaunchWaitingForUpdate() ?? false }
     }
 
     /// True while a splash counts down, or a direct update that may still install waits on an update check, including
