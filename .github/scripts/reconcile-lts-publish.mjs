@@ -942,6 +942,7 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
       return {
         action: classification.mode === 'full' ? 'rerun-publish' : 'rerun-failed-publish',
         runId: String(latestPublish.id),
+        runHeadSha: latestPublishSha,
         runAttempt: publishAttempt,
         branch,
         version,
@@ -1133,6 +1134,28 @@ function fetchRemoteTagInfo(repoSlug, tag, ghEnv, secrets) {
     return { exists: false, commitSha: '' };
   }
   throw new Error(`Failed checking remote tag ${tag}: ${output}`);
+}
+
+export function verifyLiveTagForPublishRetry({
+  repoSlug,
+  version,
+  selectedRunHeadSha,
+  ghEnv,
+  secrets,
+  fetchTagInfo = fetchRemoteTagInfo,
+}) {
+  const selectedSha = String(selectedRunHeadSha || '');
+  if (!FULL_SHA_RE.test(selectedSha)) {
+    return { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: '' };
+  }
+  const liveTag = fetchTagInfo(repoSlug, version, ghEnv, secrets);
+  if (!liveTag?.exists || !FULL_SHA_RE.test(String(liveTag.commitSha || ''))) {
+    return { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: '' };
+  }
+  if (liveTag.commitSha !== selectedSha) {
+    return { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: liveTag.commitSha };
+  }
+  return { ok: true, liveTagCommitSha: liveTag.commitSha };
 }
 
 function fetchBackportQueueState(repoSlug, stateBranch, stateFile, ghEnv, secrets) {
@@ -1919,6 +1942,48 @@ export async function reconcileLtsReleases(options = {}) {
         decision.action === 'rerun-failed-publish' ||
         decision.action === 'rerun-publish'
       ) {
+        if (decision.action === 'rerun-failed-publish' || decision.action === 'rerun-publish') {
+          const liveTagCheck = verifyLiveTagForPublishRetry({
+            repoSlug,
+            version,
+            selectedRunHeadSha: decision.runHeadSha,
+            ghEnv,
+            secrets,
+            fetchTagInfo: options.fetchRemoteTagInfo || fetchRemoteTagInfo,
+          });
+          if (!liveTagCheck.ok) {
+            const mismatchDecision = {
+              action: 'open-issue',
+              reason: 'publish-tag-sha-mismatch',
+              branch,
+              version,
+              headSha,
+              tagCommitSha: liveTagCheck.liveTagCommitSha,
+              runId: decision.runId,
+            };
+            results[results.length - 1] = mismatchDecision;
+            const detail = liveTagCheck.liveTagCommitSha
+              ? `Live tag ${version} now points to ${liveTagCheck.liveTagCommitSha.slice(0, 10)}, not selected run SHA ${String(decision.runHeadSha || '').slice(0, 10)}`
+              : `Live tag ${version} is missing or changed before publish retry`;
+            console.warn(`${branch} (${version}): skipping publish rerun of ${decision.runId}: ${detail}.`);
+            reportBranchAttention({
+              repoSlug,
+              branch,
+              version,
+              headSha,
+              npmTag,
+              reason: 'publish-tag-sha-mismatch',
+              runId: decision.runId,
+              distTagValue: npmMeta.distTags?.[npmTag],
+              errorDetail: detail,
+              ghEnv,
+              secrets,
+              dryRun,
+              errors,
+            });
+            continue;
+          }
+        }
         const isFullRerun = decision.action === 'rerun-publish';
         const kind = decision.action === 'rerun-failed-bump' ? 'Bump version' : 'Build and publish';
         if (dryRun) {
@@ -3270,6 +3335,59 @@ async function runSelfTestAsync() {
   );
   assert.equal(matchingNewerRunDecision.action, 'rerun-publish');
   assert.equal(matchingNewerRunDecision.runId, '904');
+  assert.equal(matchingNewerRunDecision.runHeadSha, tagCommit);
+
+  // 10. verifyLiveTagForPublishRetry: live match, moved tag, deleted tag, invalid selected SHA
+  assert.deepEqual(
+    verifyLiveTagForPublishRetry({
+      repoSlug: 'org/repo',
+      version: '8.54.14',
+      selectedRunHeadSha: tagCommit,
+      ghEnv: {},
+      secrets: [],
+      fetchTagInfo: () => ({ exists: true, commitSha: tagCommit }),
+    }),
+    { ok: true, liveTagCommitSha: tagCommit },
+  );
+  assert.deepEqual(
+    verifyLiveTagForPublishRetry({
+      repoSlug: 'org/repo',
+      version: '8.54.14',
+      selectedRunHeadSha: tagCommit,
+      ghEnv: {},
+      secrets: [],
+      fetchTagInfo: () => ({ exists: true, commitSha: staleSha }),
+    }),
+    { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: staleSha },
+  );
+  assert.deepEqual(
+    verifyLiveTagForPublishRetry({
+      repoSlug: 'org/repo',
+      version: '8.54.14',
+      selectedRunHeadSha: tagCommit,
+      ghEnv: {},
+      secrets: [],
+      fetchTagInfo: () => ({ exists: false, commitSha: '' }),
+    }),
+    { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: '' },
+  );
+  let invalidShaLookupCalls = 0;
+  assert.deepEqual(
+    verifyLiveTagForPublishRetry({
+      repoSlug: 'org/repo',
+      version: '8.54.14',
+      selectedRunHeadSha: '',
+      ghEnv: {},
+      secrets: [],
+      fetchTagInfo: () => {
+        invalidShaLookupCalls += 1;
+        return { exists: true, commitSha: tagCommit };
+      },
+    }),
+    { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: '' },
+  );
+  assert.equal(invalidShaLookupCalls, 0);
+
   const crossRunPriorStageDecision = evaluateBranchReleaseState(
     {
       branch: 'v8',

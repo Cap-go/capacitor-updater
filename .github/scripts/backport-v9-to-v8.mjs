@@ -3980,12 +3980,16 @@ export function runBackportV9ToV8(options = {}) {
     return 'closed';
   };
 
-  if (!resolvedExplicitSha && (staleRefreshBranches.size > 0 || retirableObsoleteBranches.size > 0)) {
+  if (!resolvedExplicitSha && (staleRefreshBranches.size > 0 || recoveryBranches.size > 0 || retirableObsoleteBranches.size > 0)) {
     const prioritized = [];
     const remaining = [];
     for (const candidateSha of candidates) {
       const candidateBranch = `${managedBranchPrefix}${candidateSha.slice(0, 8)}`;
-      if (staleRefreshBranches.has(candidateBranch) || retirableObsoleteBranches.has(candidateBranch)) {
+      if (
+        staleRefreshBranches.has(candidateBranch) ||
+        recoveryBranches.has(candidateBranch) ||
+        retirableObsoleteBranches.has(candidateBranch)
+      ) {
         prioritized.push(candidateSha);
       } else {
         remaining.push(candidateSha);
@@ -4153,6 +4157,12 @@ export function runBackportV9ToV8(options = {}) {
         }
         if (resolution.status === 'open') {
           console.log(`Skipping stale PR ${isRecoveryCandidate ? 'recovery' : 'refresh'} for ${sha.slice(0, 8)} because open resolution draft ${branchName}-conflict owns it.`);
+          continue;
+        }
+        if (resolution.status === 'closed-unmerged' && isRecoveryCandidate) {
+          console.log(
+            `Skipping publishedHeads recovery for ${sha.slice(0, 8)} because resolution draft ${branchName}-conflict was closed unmerged.`,
+          );
           continue;
         }
       } catch (error) {
@@ -6003,7 +6013,7 @@ function publishResolutionDraft(context, ref) {
   }
 }
 
-function doesRemoteHeadMatchStagedCommit({
+export function doesRemoteHeadMatchStagedCommit({
   repoRoot,
   remoteHead,
   baseV8Sha,
@@ -6027,18 +6037,22 @@ function doesRemoteHeadMatchStagedCommit({
     .split(/\s+/)
     .filter(Boolean);
   const remoteTree = runGit(['rev-parse', `${remoteHead}^{tree}`], { cwd: repoRoot }).trim();
-  const rawCommitObj = runGit(['cat-file', 'commit', remoteHead], { cwd: repoRoot });
-  const headerSepIdx = rawCommitObj.indexOf('\n\n');
+  const rawCommitObj = runGit(['cat-file', 'commit', remoteHead], { cwd: repoRoot, encoding: null });
+  const headerSepIdx = rawCommitObj.indexOf(Buffer.from('\n\n'));
   if (headerSepIdx === -1) {
     return false;
   }
-  const remoteRawMsg = rawCommitObj.slice(headerSepIdx + 2);
-  const expectedRawMsg = runGit(['stripspace'], { cwd: repoRoot, input: String(commitMsg || '') });
+  const remoteRawMsg = rawCommitObj.subarray(headerSepIdx + 2);
+  const expectedRawMsg = runGit(['stripspace'], {
+    cwd: repoRoot,
+    input: Buffer.from(String(commitMsg || ''), 'utf8'),
+    encoding: null,
+  });
   return (
     parentsParts.length === 2 &&
     parentsParts[1] === baseV8Sha &&
     remoteTree === stagedTreeSha &&
-    remoteRawMsg === expectedRawMsg
+    remoteRawMsg.equals(expectedRawMsg)
   );
 }
 
@@ -10703,6 +10717,135 @@ function selfTest({ fast = false } = {}) {
     assert.equal(
       JSON.parse(fs.readFileSync(path.join(recoverSkipDir, 'art-rec-skip', 'result.json'), 'utf8')).pr.sha,
       recSrc2,
+    );
+
+    // Closed-unmerged conflict draft skips recovery candidate in prepareOnly and continues to next source
+    const prepRecClosedConflict = runBackportV9ToV8({
+      repoRoot: fxRecSkip.workDir,
+      configPath: fxRecSkip.cfgPath,
+      prepareOnly: true,
+      outputDir: path.join(recoverSkipDir, 'art-rec-closed-conflict'),
+      skipPush: true,
+      skipBuildChecks: true,
+      maxOpenPrs: 2,
+      openResolutions: [[recBranch1, () => '8.54.4']],
+      findOpenPrs: () => [
+        { number: '601', headRefName: recBranch1, headRefOid: recHead1, hasConflicts: false, needsRefresh: false, untouchedBotHead: true },
+      ],
+      lookupPrState: (branch) =>
+        branch === `${recBranch1}-conflict`
+          ? { status: 'closed-unmerged', prNumber: '88' }
+          : { status: 'none', prNumber: null },
+    });
+    assert.equal(prepRecClosedConflict.status, 'prepared-pr');
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(recoverSkipDir, 'art-rec-closed-conflict', 'result.json'), 'utf8')).pr.sha,
+      recSrc2,
+    );
+
+    // Full-queue recovery prioritization: pending source 1 without PR must not starve recovery of source 2 at maxOpenPrs=1
+    const recoverPrioDir = path.join(dirJ, 'recover-priority-full-queue');
+    fs.mkdirSync(recoverPrioDir, { recursive: true });
+    const fxRecPrio = createFixtureRepo(recoverPrioDir);
+    runGit(['checkout', 'main'], { cwd: fxRecPrio.workDir });
+    fxRecPrio.write('src/pending1.ts', 'export const pending1 = 1;\n');
+    runGit(['add', 'src/pending1.ts'], { cwd: fxRecPrio.workDir });
+    runGit(['commit', '-m', 'fix(web): pending source one'], { cwd: fxRecPrio.workDir });
+    fxRecPrio.write('src/recover2.ts', 'export const recover2 = 2;\n');
+    runGit(['add', 'src/recover2.ts'], { cwd: fxRecPrio.workDir });
+    runGit(['commit', '-m', 'fix(web): recoverable source two'], { cwd: fxRecPrio.workDir });
+    const recPrioSrc2 = runGit(['rev-parse', 'HEAD'], { cwd: fxRecPrio.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxRecPrio.workDir });
+    const recPrioBranch2 = `backport/v9-to-v8-${recPrioSrc2.slice(0, 8)}`;
+    const prepRecPrioOrig = runBackportV9ToV8({
+      repoRoot: fxRecPrio.workDir,
+      configPath: fxRecPrio.cfgPath,
+      commitSha: recPrioSrc2,
+      prepareOnly: true,
+      outputDir: path.join(recoverPrioDir, 'art-seed'),
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(prepRecPrioOrig.status, 'prepared-pr');
+    const pubRecPrioSeed = publishPreparedBackport({
+      repoRoot: fxRecPrio.workDir,
+      artifactDir: path.join(recoverPrioDir, 'art-seed'),
+      configPath: fxRecPrio.cfgPath,
+      skipPush: false,
+      findOpenPrs: () => [],
+    });
+    assert.equal(pubRecPrioSeed.status, 'created-pr');
+    const recPrioHead2 = runGit(['rev-parse', `origin/${recPrioBranch2}`], { cwd: fxRecPrio.workDir }).trim();
+    // Clear publishedHeads to simulate pre-registry clean bot PR at capacity
+    persistStateToStateBranch({
+      repoRoot: fxRecPrio.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: {
+        lastReviewedMainSha: fxRecPrio.mainUntilSha,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        entries: {},
+      },
+      skipPush: false,
+    });
+    const prepRecPrio = runBackportV9ToV8({
+      repoRoot: fxRecPrio.workDir,
+      configPath: fxRecPrio.cfgPath,
+      prepareOnly: true,
+      outputDir: path.join(recoverPrioDir, 'art-rec-prio'),
+      skipPush: true,
+      skipBuildChecks: true,
+      maxOpenPrs: 1,
+      openResolutions: [[recPrioBranch2, () => '8.54.4']],
+      findOpenPrs: () => [
+        { number: '602', headRefName: recPrioBranch2, headRefOid: recPrioHead2, hasConflicts: false, needsRefresh: false, untouchedBotHead: true },
+      ],
+    });
+    assert.equal(prepRecPrio.status, 'prepared-pr');
+    const recPrioArt = JSON.parse(fs.readFileSync(path.join(recoverPrioDir, 'art-rec-prio', 'result.json'), 'utf8'));
+    assert.equal(recPrioArt.pr.sha, recPrioSrc2);
+    assert.equal(recPrioArt.pr.recoverPublishedHeadOnly, true);
+
+    // Raw non-UTF-8 byte equality rejects 0xff vs UTF-8 U+FFFD (ef bf bd)
+    const rawCommitBase = runGit(['cat-file', 'commit', recPrioHead2], { cwd: fxRecPrio.workDir, encoding: null });
+    const rawHeaderSep = rawCommitBase.indexOf(Buffer.from('\n\n'));
+    assert.notEqual(rawHeaderSep, -1);
+    const rawHeader = rawCommitBase.subarray(0, rawHeaderSep + 2);
+    const rawBody = rawCommitBase.subarray(rawHeaderSep + 2);
+    const badByteCommitSha = runGit(['hash-object', '-t', 'commit', '-w', '--stdin'], {
+      cwd: fxRecPrio.workDir,
+      input: Buffer.concat([rawHeader, Buffer.from([0xff]), rawBody]),
+    }).trim();
+    const recPrioTree = runGit(['rev-parse', `${recPrioHead2}^{tree}`], { cwd: fxRecPrio.workDir }).trim();
+    const recPrioBase = runGit(['rev-parse', `${recPrioHead2}^`], { cwd: fxRecPrio.workDir }).trim();
+    assert.equal(
+      doesRemoteHeadMatchStagedCommit({
+        repoRoot: fxRecPrio.workDir,
+        remoteHead: badByteCommitSha,
+        baseV8Sha: recPrioBase,
+        stagedTreeSha: recPrioTree,
+        commitMsg: `\ufffd${rawBody.toString('utf8')}`,
+        branchName: recPrioBranch2,
+        skipRemoteFetch: true,
+        ghToken: '',
+        secretsToRedact: [],
+      }),
+      false,
+    );
+    assert.equal(
+      doesRemoteHeadMatchStagedCommit({
+        repoRoot: fxRecPrio.workDir,
+        remoteHead: recPrioHead2,
+        baseV8Sha: recPrioBase,
+        stagedTreeSha: recPrioTree,
+        commitMsg: rawBody.toString('utf8'),
+        branchName: recPrioBranch2,
+        skipRemoteFetch: true,
+        ghToken: '',
+        secretsToRedact: [],
+      }),
+      true,
     );
 
     // Reopened conflicting backport is skipped in prepareOnly, direct mode, and mid-run reopen recheck
