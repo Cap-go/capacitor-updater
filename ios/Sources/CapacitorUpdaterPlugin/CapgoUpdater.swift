@@ -36,6 +36,12 @@ import UIKit
     private static let asyncDeleteLock = NSLock()
     private static var inFlightTrashPaths = Set<String>()
     private static var pendingAsyncDeleteCount = 0
+    private static var asyncDeleteActiveEpoch: UInt64 = 0
+    private static let asyncDeleteBgTaskLock = NSLock()
+    private static var asyncDeleteBgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private static var asyncDeleteBgTaskGeneration: UInt64 = 0
+    internal static var asyncDeleteBackgroundTaskBegin: ((String, @escaping () -> Void) -> UIBackgroundTaskIdentifier)?
+    internal static var asyncDeleteBackgroundTaskEnd: ((UIBackgroundTaskIdentifier) -> Void)?
     internal static var asyncDeleteRenameOverrideForTesting: ((URL, URL) -> Int32)?
     internal static var asyncDeleteBeforeUnlinkHookForTesting: ((URL) -> Void)?
     /// 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
@@ -6433,11 +6439,86 @@ import UIKit
         try FileManager.default.removeItem(atPath: source.path)
     }
 
+    private static func isAsyncDeleteEpochActive(_ epoch: UInt64) -> Bool {
+        asyncDeleteLock.lock()
+        defer { asyncDeleteLock.unlock() }
+        return pendingAsyncDeleteCount > 0 && asyncDeleteActiveEpoch == epoch
+    }
+
+    private static func beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch epoch: UInt64) {
+        guard isAsyncDeleteEpochActive(epoch) else {
+            return
+        }
+        asyncDeleteBgTaskLock.lock()
+        guard asyncDeleteBgTaskId == .invalid,
+              let begin = asyncDeleteBackgroundTaskBegin,
+              let end = asyncDeleteBackgroundTaskEnd else {
+            asyncDeleteBgTaskLock.unlock()
+            return
+        }
+        asyncDeleteBgTaskGeneration &+= 1
+        let generation = asyncDeleteBgTaskGeneration
+        asyncDeleteBgTaskLock.unlock()
+
+        let started = begin("CapgoAsyncBundleDelete") {
+            asyncDeleteBgTaskLock.lock()
+            let taskToEnd: UIBackgroundTaskIdentifier
+            if asyncDeleteBgTaskGeneration == generation {
+                asyncDeleteBgTaskGeneration &+= 1
+                taskToEnd = asyncDeleteBgTaskId
+                asyncDeleteBgTaskId = .invalid
+            } else {
+                taskToEnd = .invalid
+            }
+            asyncDeleteBgTaskLock.unlock()
+            if taskToEnd != .invalid {
+                end(taskToEnd)
+            }
+        }
+        guard started != .invalid else {
+            return
+        }
+
+        let stillActive = isAsyncDeleteEpochActive(epoch)
+        var shouldEndImmediately = false
+        asyncDeleteBgTaskLock.lock()
+        if stillActive && asyncDeleteBgTaskGeneration == generation {
+            asyncDeleteBgTaskId = started
+        } else {
+            shouldEndImmediately = true
+        }
+        asyncDeleteBgTaskLock.unlock()
+        if shouldEndImmediately {
+            end(started)
+        }
+    }
+
+    private static func endAsyncDeleteBackgroundTaskIfNeeded() {
+        asyncDeleteBgTaskLock.lock()
+        asyncDeleteBgTaskGeneration &+= 1
+        let taskToEnd = asyncDeleteBgTaskId
+        asyncDeleteBgTaskId = .invalid
+        let end = asyncDeleteBackgroundTaskEnd
+        asyncDeleteBgTaskLock.unlock()
+        if taskToEnd != .invalid, let end {
+            end(taskToEnd)
+        }
+    }
+
     private func scheduleAsyncTrashUnlink(trashURL: URL, trashName: String, trashKey: String) {
         Self.asyncDeleteLock.lock()
+        let becameActive = Self.pendingAsyncDeleteCount == 0
+        if becameActive {
+            Self.asyncDeleteActiveEpoch &+= 1
+        }
+        let activeEpoch = Self.asyncDeleteActiveEpoch
         Self.pendingAsyncDeleteCount += 1
         Self.asyncDeleteGroup.enter()
         Self.asyncDeleteLock.unlock()
+
+        if becameActive {
+            Self.beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: activeEpoch)
+        }
 
         let bgLogger = self.logger
         Self.asyncDeleteQueue.async {
@@ -6445,7 +6526,14 @@ import UIKit
                 Self.asyncDeleteLock.lock()
                 Self.inFlightTrashPaths.remove(trashKey)
                 Self.pendingAsyncDeleteCount -= 1
+                let becameIdle = Self.pendingAsyncDeleteCount == 0
+                if becameIdle {
+                    Self.asyncDeleteActiveEpoch &+= 1
+                }
                 Self.asyncDeleteLock.unlock()
+                if becameIdle {
+                    Self.endAsyncDeleteBackgroundTaskIfNeeded()
+                }
                 Self.asyncDeleteGroup.leave()
             }
             if let hook = Self.asyncDeleteBeforeUnlinkHookForTesting {
@@ -6646,6 +6734,10 @@ import UIKit
                     logger.info(kind == .trash ? "Deleted orphaned async trash folder" : "Deleted orphaned temp unzip folder")
                     logger.debug("Folder: \(url.lastPathComponent)")
                 } catch {
+                    if kind == .trash && Self.isMissingFileError(error) {
+                        logger.debug("Orphaned async trash folder already removed concurrently: \(url.lastPathComponent)")
+                        continue
+                    }
                     logger.error("Failed to delete orphaned temp folder")
                     logger.debug("Folder: \(url.lastPathComponent), Error: \(error.localizedDescription)")
                 }
@@ -6654,6 +6746,20 @@ import UIKit
             logger.error("Failed to enumerate directory for temp folder cleanup")
             logger.debug("Directory: \(directory.path), Error: \(error.localizedDescription)")
         }
+    }
+
+    internal static func isMissingFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isMissingFileError(underlying)
+        }
+        return false
     }
 
     private enum OrphanedFolderKind {

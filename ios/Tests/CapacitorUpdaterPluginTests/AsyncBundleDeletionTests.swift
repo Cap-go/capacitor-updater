@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import XCTest
 @testable import CapacitorUpdaterPlugin
 
@@ -10,6 +11,8 @@ final class AsyncBundleDeletionTests: XCTestCase {
     override func setUpWithError() throws {
         CapgoUpdater.asyncDeleteRenameOverrideForTesting = nil
         CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = nil
+        CapgoUpdater.asyncDeleteBackgroundTaskBegin = nil
+        CapgoUpdater.asyncDeleteBackgroundTaskEnd = nil
         _ = CapgoUpdater.drainPendingBundleDeletions(timeout: 10)
         cachesDir = try XCTUnwrap(fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first)
         tempRoot = fileManager.temporaryDirectory.appendingPathComponent("capgo-async-del-\(UUID().uuidString)")
@@ -19,6 +22,8 @@ final class AsyncBundleDeletionTests: XCTestCase {
     override func tearDownWithError() throws {
         CapgoUpdater.asyncDeleteRenameOverrideForTesting = nil
         CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = nil
+        CapgoUpdater.asyncDeleteBackgroundTaskBegin = nil
+        CapgoUpdater.asyncDeleteBackgroundTaskEnd = nil
         _ = CapgoUpdater.drainPendingBundleDeletions(timeout: 10)
         try? fileManager.removeItem(at: tempRoot)
     }
@@ -30,11 +35,10 @@ final class AsyncBundleDeletionTests: XCTestCase {
     }
 
     private func uniqueBundleId() -> String {
-        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-        return String(hex.prefix(10))
+        String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10))
     }
 
-    private func createBundle(_ updater: CapgoUpdater, id: String, fileCount: Int = 30) throws -> URL {
+    private func createBundle(_ updater: CapgoUpdater, id: String, fileCount: Int = 20) throws -> URL {
         let bundleDir = try updater.getBundleDirectory(id: id)
         let assetsDir = bundleDir.appendingPathComponent("assets", isDirectory: true)
         try fileManager.createDirectory(at: assetsDir, withIntermediateDirectories: true)
@@ -47,6 +51,40 @@ final class AsyncBundleDeletionTests: XCTestCase {
         return bundleDir
     }
 
+    private final class UnlinkGate {
+        let started = DispatchSemaphore(value: 0)
+        let allow = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var captured: URL?
+        private var signaled = false
+
+        var trashURL: URL? {
+            lock.lock()
+            defer { lock.unlock() }
+            return captured
+        }
+
+        func install(onAfterWait: (() -> Void)? = nil) {
+            CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = { [weak self] url in
+                guard let self else { return }
+                self.lock.lock()
+                if self.captured == nil { self.captured = url }
+                let shouldSignal = !self.signaled
+                self.signaled = true
+                self.lock.unlock()
+                if shouldSignal { self.started.signal() }
+                _ = self.allow.wait(timeout: .now() + 10)
+                onAfterWait?()
+            }
+        }
+
+        func release(times: Int = 1) {
+            for _ in 0..<times { allow.signal() }
+        }
+
+        deinit {}
+    }
+
     func testDeleteReturnsImmediatelyAfterRenameWhileBackgroundUnlinks() throws {
         let updater = makeUpdater()
         defer { updater.shutdown() }
@@ -54,22 +92,11 @@ final class AsyncBundleDeletionTests: XCTestCase {
         let bundleDir = try createBundle(updater, id: id, fileCount: 35)
         defer { try? fileManager.removeItem(at: bundleDir) }
 
-        let unlinkStarted = DispatchSemaphore(value: 0)
-        let allowUnlink = DispatchSemaphore(value: 0)
-        let stateLock = NSLock()
-        var capturedTrashURL: URL?
-
-        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = { trashURL in
-            stateLock.lock()
-            capturedTrashURL = trashURL
-            stateLock.unlock()
-            unlinkStarted.signal()
-            _ = allowUnlink.wait(timeout: .now() + 10)
-        }
-        defer { allowUnlink.signal() }
+        let gate = UnlinkGate()
+        gate.install()
+        defer { gate.release() }
 
         XCTAssertTrue(updater.delete(id: id))
-        // Immediately absent from disk and registry while background thread is paused.
         XCTAssertFalse(fileManager.fileExists(atPath: bundleDir.path))
         XCTAssertNil(UserDefaults.standard.object(forKey: "\(id)_info"))
         XCTAssertNil(updater.getBundleInfoByVersionName(version: "1.0.35"))
@@ -77,23 +104,20 @@ final class AsyncBundleDeletionTests: XCTestCase {
         XCTAssertFalse(updater.list(raw: true).contains(where: { $0.getId() == id }))
         XCTAssertTrue(CapgoUpdater.hasPendingBundleDeletions())
 
-        XCTAssertEqual(unlinkStarted.wait(timeout: .now() + 5), .success)
-        stateLock.lock()
-        let trashURL = capturedTrashURL
-        stateLock.unlock()
-        let unwrappedTrash = try XCTUnwrap(trashURL)
-        XCTAssertTrue(unwrappedTrash.lastPathComponent.hasPrefix(CapgoUpdater.trashPrefix))
-        XCTAssertTrue(fileManager.fileExists(atPath: unwrappedTrash.appendingPathComponent("index.html").path))
-        XCTAssertTrue(CapgoUpdater.isTrashPathInFlight(unwrappedTrash))
+        XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
+        let trashURL = try XCTUnwrap(gate.trashURL)
+        XCTAssertTrue(trashURL.lastPathComponent.hasPrefix(CapgoUpdater.trashPrefix))
+        XCTAssertTrue(fileManager.fileExists(atPath: trashURL.appendingPathComponent("index.html").path))
+        XCTAssertTrue(CapgoUpdater.isTrashPathInFlight(trashURL))
         for listed in updater.list(raw: false) {
             XCTAssertFalse(listed.getId().hasPrefix(CapgoUpdater.trashPrefix))
         }
 
-        allowUnlink.signal()
+        gate.release()
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
         XCTAssertFalse(CapgoUpdater.hasPendingBundleDeletions())
-        XCTAssertFalse(fileManager.fileExists(atPath: unwrappedTrash.path))
-        XCTAssertFalse(CapgoUpdater.isTrashPathInFlight(unwrappedTrash))
+        XCTAssertFalse(fileManager.fileExists(atPath: trashURL.path))
+        XCTAssertFalse(CapgoUpdater.isTrashPathInFlight(trashURL))
     }
 
     func testCleanupDeltaCacheRenamesAsideAndAllowsImmediateRecreate() throws {
@@ -105,39 +129,24 @@ final class AsyncBundleDeletionTests: XCTestCase {
             try Data("cached-\(index)".utf8).write(to: deltaCache.appendingPathComponent("hash_\(index)_file.js"))
         }
 
-        let unlinkStarted = DispatchSemaphore(value: 0)
-        let allowUnlink = DispatchSemaphore(value: 0)
-        let stateLock = NSLock()
-        var capturedTrashURL: URL?
-
-        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = { trashURL in
-            stateLock.lock()
-            capturedTrashURL = trashURL
-            stateLock.unlock()
-            unlinkStarted.signal()
-            _ = allowUnlink.wait(timeout: .now() + 10)
-        }
-        defer { allowUnlink.signal() }
+        let gate = UnlinkGate()
+        gate.install()
+        defer { gate.release() }
 
         updater.cleanupDeltaCache()
         XCTAssertFalse(fileManager.fileExists(atPath: deltaCache.path))
-        XCTAssertEqual(unlinkStarted.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
+        let trashURL = try XCTUnwrap(gate.trashURL)
+        XCTAssertTrue(fileManager.fileExists(atPath: trashURL.path))
 
-        stateLock.lock()
-        let trashURL = capturedTrashURL
-        stateLock.unlock()
-        let unwrappedTrash = try XCTUnwrap(trashURL)
-        XCTAssertTrue(fileManager.fileExists(atPath: unwrappedTrash.path))
-
-        // Recreating capgo_downloads immediately must not collide with background unlink.
         try fileManager.createDirectory(at: deltaCache, withIntermediateDirectories: true)
         let freshFile = deltaCache.appendingPathComponent("fresh.js")
         try Data("fresh".utf8).write(to: freshFile)
         defer { try? fileManager.removeItem(at: freshFile) }
 
-        allowUnlink.signal()
+        gate.release()
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
-        XCTAssertFalse(fileManager.fileExists(atPath: unwrappedTrash.path))
+        XCTAssertFalse(fileManager.fileExists(atPath: trashURL.path))
         XCTAssertTrue(fileManager.fileExists(atPath: freshFile.path))
     }
 
@@ -160,36 +169,23 @@ final class AsyncBundleDeletionTests: XCTestCase {
             try? fileManager.removeItem(at: orphanCacheTrash)
         }
 
-        let unlinkStarted = DispatchSemaphore(value: 0)
-        let allowUnlink = DispatchSemaphore(value: 0)
-        let stateLock = NSLock()
-        var inFlightTrash: URL?
-
-        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = { trashURL in
-            stateLock.lock()
-            inFlightTrash = trashURL
-            stateLock.unlock()
-            unlinkStarted.signal()
-            _ = allowUnlink.wait(timeout: .now() + 10)
-        }
-        defer { allowUnlink.signal() }
+        let gate = UnlinkGate()
+        gate.install()
+        defer { gate.release() }
 
         XCTAssertTrue(updater.delete(id: id))
-        XCTAssertEqual(unlinkStarted.wait(timeout: .now() + 5), .success)
-        stateLock.lock()
-        let activeTrash = inFlightTrash
-        stateLock.unlock()
-        let unwrappedActive = try XCTUnwrap(activeTrash)
-        XCTAssertTrue(fileManager.fileExists(atPath: unwrappedActive.path))
+        XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
+        let activeTrash = try XCTUnwrap(gate.trashURL)
+        XCTAssertTrue(fileManager.fileExists(atPath: activeTrash.path))
 
         updater.cleanupOrphanedTempFolders(threadToCheck: nil)
         XCTAssertFalse(fileManager.fileExists(atPath: orphanBundleTrash.path))
         XCTAssertFalse(fileManager.fileExists(atPath: orphanCacheTrash.path))
-        XCTAssertTrue(fileManager.fileExists(atPath: unwrappedActive.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: activeTrash.path))
 
-        allowUnlink.signal()
+        gate.release()
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
-        XCTAssertFalse(fileManager.fileExists(atPath: unwrappedActive.path))
+        XCTAssertFalse(fileManager.fileExists(atPath: activeTrash.path))
     }
 
     func testRenameFailureFallsBackToSynchronousDelete() throws {
@@ -212,7 +208,9 @@ final class AsyncBundleDeletionTests: XCTestCase {
         XCTAssertNil(UserDefaults.standard.object(forKey: "\(id)_info"))
         XCTAssertFalse(CapgoUpdater.hasPendingBundleDeletions())
     }
+}
 
+extension AsyncBundleDeletionTests {
     private final class LowDiskCapgoUpdater: CapgoUpdater {
         let lock = NSLock()
         var freed = false
@@ -232,24 +230,21 @@ final class AsyncBundleDeletionTests: XCTestCase {
         let id = uniqueBundleId()
         _ = try createBundle(updater, id: id, fileCount: 10)
 
-        let unlinkStarted = DispatchSemaphore(value: 0)
-        let allowUnlink = DispatchSemaphore(value: 0)
-        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = { _ in
-            unlinkStarted.signal()
-            _ = allowUnlink.wait(timeout: .now() + 10)
+        let gate = UnlinkGate()
+        gate.install {
             updater.lock.lock()
             updater.freed = true
             updater.lock.unlock()
         }
-        defer { allowUnlink.signal() }
+        defer { gate.release() }
 
         XCTAssertTrue(updater.delete(id: id))
-        XCTAssertEqual(unlinkStarted.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
         XCTAssertTrue(CapgoUpdater.hasPendingBundleDeletions())
         XCTAssertFalse(CapgoUpdater.drainPendingBundleDeletions(timeout: 0.02))
 
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.06) {
-            allowUnlink.signal()
+            gate.release()
         }
 
         XCTAssertNoThrow(try updater.checkDiskSpace(estimatedSize: 50 * 1024 * 1024))
@@ -265,20 +260,121 @@ final class AsyncBundleDeletionTests: XCTestCase {
         let sentinel = outsideDir.appendingPathComponent("sentinel.txt")
         try Data("keep".utf8).write(to: sentinel)
 
-        let invalidIds = ["", ".", "..", "../outside", "a/b", "a\\b", "a\0b", outsideDir.path]
-        for badId in invalidIds {
+        for badId in ["", ".", "..", "../outside", "a/b", "a\\b", "a\0b", outsideDir.path] {
             XCTAssertFalse(updater.delete(id: badId), "Invalid bundle id must be rejected: \(badId)")
         }
         XCTAssertTrue(fileManager.fileExists(atPath: sentinel.path))
 
         let id = uniqueBundleId()
         let bundleDir = try createBundle(updater, id: id, fileCount: 3)
-        let link = bundleDir.appendingPathComponent("escape-link")
-        try fileManager.createSymbolicLink(at: link, withDestinationURL: outsideDir)
+        try fileManager.createSymbolicLink(at: bundleDir.appendingPathComponent("escape-link"), withDestinationURL: outsideDir)
 
         XCTAssertTrue(updater.delete(id: id))
         XCTAssertFalse(fileManager.fileExists(atPath: bundleDir.path))
         XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
         XCTAssertTrue(fileManager.fileExists(atPath: sentinel.path))
+    }
+
+    func testBackgroundTaskAssertionHeldUntilAsyncUnlinksFinish() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+
+        let lock = NSLock()
+        var beginCount = 0
+        var endedTaskIds: [Int] = []
+        CapgoUpdater.asyncDeleteBackgroundTaskBegin = { _, _ in
+            lock.lock()
+            beginCount += 1
+            let assigned = beginCount
+            lock.unlock()
+            return UIBackgroundTaskIdentifier(rawValue: assigned)
+        }
+        CapgoUpdater.asyncDeleteBackgroundTaskEnd = { taskID in
+            lock.lock()
+            endedTaskIds.append(taskID.rawValue)
+            lock.unlock()
+        }
+
+        let id1 = uniqueBundleId()
+        let id2 = uniqueBundleId()
+        _ = try createBundle(updater, id: id1, fileCount: 5)
+        _ = try createBundle(updater, id: id2, fileCount: 5)
+
+        let gate = UnlinkGate()
+        gate.install()
+        defer { gate.release(times: 2) }
+
+        XCTAssertTrue(updater.delete(id: id1))
+        XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(updater.delete(id: id2))
+
+        lock.lock()
+        let beginsDuringBatch = beginCount
+        let endsDuringBatch = endedTaskIds
+        lock.unlock()
+        XCTAssertEqual(beginsDuringBatch, 1)
+        XCTAssertTrue(endsDuringBatch.isEmpty)
+
+        gate.release(times: 2)
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+
+        lock.lock()
+        let endsAfterDrain = endedTaskIds
+        lock.unlock()
+        XCTAssertEqual(endsAfterDrain, [1])
+    }
+
+    func testBackgroundTaskAssertionHandlesExpirationWithoutDoubleEnd() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+
+        let lock = NSLock()
+        var endedTaskIds: [Int] = []
+        var expirationHandler: (() -> Void)?
+        CapgoUpdater.asyncDeleteBackgroundTaskBegin = { _, onExpire in
+            lock.lock()
+            expirationHandler = onExpire
+            lock.unlock()
+            return UIBackgroundTaskIdentifier(rawValue: 7)
+        }
+        CapgoUpdater.asyncDeleteBackgroundTaskEnd = { taskID in
+            lock.lock()
+            endedTaskIds.append(taskID.rawValue)
+            lock.unlock()
+        }
+
+        let id = uniqueBundleId()
+        _ = try createBundle(updater, id: id, fileCount: 5)
+        let gate = UnlinkGate()
+        gate.install()
+        defer { gate.release() }
+
+        XCTAssertTrue(updater.delete(id: id))
+        XCTAssertEqual(gate.started.wait(timeout: .now() + 5), .success)
+
+        lock.lock()
+        let expire = expirationHandler
+        lock.unlock()
+        expire?()
+
+        gate.release()
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+
+        lock.lock()
+        let finalEnds = endedTaskIds
+        lock.unlock()
+        XCTAssertEqual(finalEnds, [7])
+    }
+
+    func testMissingFileErrorClassificationHandlesCocoaAndPosixEnoent() {
+        let cocoaNoSuchFile = NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError, userInfo: nil)
+        let posixEnoent = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT), userInfo: nil)
+        let wrapped = NSError(domain: "Test", code: 1, userInfo: [NSUnderlyingErrorKey: posixEnoent])
+        let permissionDenied = NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES), userInfo: nil)
+
+        XCTAssertTrue(CapgoUpdater.isMissingFileError(cocoaNoSuchFile))
+        XCTAssertTrue(CapgoUpdater.isMissingFileError(posixEnoent))
+        XCTAssertTrue(CapgoUpdater.isMissingFileError(wrapped))
+        XCTAssertFalse(CapgoUpdater.isMissingFileError(permissionDenied))
     }
 }

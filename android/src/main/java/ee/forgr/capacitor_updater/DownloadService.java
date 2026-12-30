@@ -206,6 +206,34 @@ public class DownloadService extends Worker {
 
     /** Minimum free space before a ZIP request: twice the 50MB default size estimate. */
     static final long MIN_ZIP_FREE_BYTES = 2L * 50 * 1024 * 1024;
+    private static final long MANIFEST_FILE_DISK_ESTIMATE_BYTES = 100L * 1024L;
+    private static final long MIN_MANIFEST_DISK_ESTIMATE_BYTES = 50L * 1024L * 1024L;
+
+    /**
+     * Conservative free-space threshold for a manifest update (100 KB per file, 50 MB floor, doubled),
+     * matching iOS {@code manifestDiskEstimate(fileCount:) * 2}.
+     */
+    static long manifestMinFreeBytes(int fileCount) {
+        long clampedCount = Math.max(0L, fileCount);
+        long estimate = Math.max(clampedCount * MANIFEST_FILE_DISK_ESTIMATE_BYTES, MIN_MANIFEST_DISK_ESTIMATE_BYTES);
+        return estimate > Long.MAX_VALUE / 2L ? Long.MAX_VALUE : estimate * 2L;
+    }
+
+    /**
+     * Flushes pending async bundle/cache deletions before manifest file writes when free space on
+     * {@code targetDir} is below the conservative manifest threshold, observing cancellation via {@code stopped}.
+     */
+    static boolean drainPendingDeletionsIfLowSpaceForManifest(File targetDir, int fileCount, java.util.function.BooleanSupplier stopped) {
+        if (targetDir == null || !targetDir.exists() || !CapgoUpdater.hasPendingBundleDeletions()) {
+            return false;
+        }
+        if (targetDir.getUsableSpace() >= manifestMinFreeBytes(fileCount)) {
+            return false;
+        }
+        CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+        return true;
+    }
+
     public static final String ERROR = "error";
     public static final String VERSION = "version";
     public static final String SESSIONKEY = "sessionkey";
@@ -1847,8 +1875,14 @@ public class DownloadService extends Worker {
                 sendStatsAsync("download_manifest_start", version, java.util.Collections.singletonMap("attempt_id", id));
             }
 
+            File documentsRoot = new File(documentsDir);
+            File cacheDir = getApplicationContext().getCacheDir();
+            // Flush pending async bundle/cache deletions on low-storage devices before writing manifest files.
+            drainPendingDeletionsIfLowSpaceForManifest(documentsRoot, manifest.length(), this::isStopped);
+            drainPendingDeletionsIfLowSpaceForManifest(cacheDir, manifest.length(), this::isStopped);
+
             File destFolder = new File(documentsDir, dest);
-            File cacheFolder = new File(getApplicationContext().getCacheDir(), "capgo_downloads");
+            File cacheFolder = new File(cacheDir, "capgo_downloads");
             File builtinFolder = new File(getApplicationContext().getFilesDir(), "public");
             final File currentBundle = currentBundleRoot(getApplicationContext(), new File(documentsDir));
             AssetManager assets = getApplicationContext().getAssets();
@@ -2376,7 +2410,7 @@ public class DownloadService extends Worker {
         // Check available disk space before starting
         long availableSpace = target.getParentFile().getUsableSpace();
         if (availableSpace < MIN_ZIP_FREE_BYTES && CapgoUpdater.hasPendingBundleDeletions()) {
-            CapgoUpdater.drainPendingBundleDeletions();
+            CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, this::isStopped);
             availableSpace = target.getParentFile().getUsableSpace();
         }
         if (availableSpace < MIN_ZIP_FREE_BYTES) {
@@ -2478,7 +2512,7 @@ public class DownloadService extends Worker {
                     // Recheck usable space now so space reclaimed by deleting a stale 416 partial is reflected.
                     availableSpace = new File(documentsDir).getUsableSpace();
                     if (contentLength > 0 && availableSpace < contentLength * 2 && CapgoUpdater.hasPendingBundleDeletions()) {
-                        CapgoUpdater.drainPendingBundleDeletions();
+                        CapgoUpdater.drainPendingBundleDeletions(CapgoUpdater.DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, this::isStopped);
                         availableSpace = new File(documentsDir).getUsableSpace();
                     }
                     // Check if we have enough space for the actual file

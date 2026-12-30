@@ -394,4 +394,137 @@ public class AsyncBundleDeletionTest {
         assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
         assertFalse(trashRef.get().exists());
     }
+
+    @Test
+    public void manifestLowDiskSpaceDrainsPendingDeletionsAndRespectsAmpleSpace() throws Exception {
+        final File docs = temporary.newFolder("docs-manifest-lowdisk");
+        final AtomicBoolean freed = new AtomicBoolean(false);
+        final File spyDocs = spy(docs);
+        final long requiredForSmallManifest = DownloadService.manifestMinFreeBytes(10);
+        assertEquals(2L * 50L * 1024L * 1024L, requiredForSmallManifest);
+        final long requiredForLargeManifest = DownloadService.manifestMinFreeBytes(1_000);
+        assertEquals(2L * 1_000L * 100L * 1024L, requiredForLargeManifest);
+
+        doAnswer((inv) -> freed.get() ? requiredForSmallManifest * 2L : requiredForSmallManifest / 4L)
+            .when(spyDocs)
+            .getUsableSpace();
+
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final String id = "bundleF006";
+        populateBundle(updater, id, 10);
+
+        final CountDownLatch unlinkStarted = new CountDownLatch(1);
+        final CountDownLatch allowUnlink = new CountDownLatch(1);
+        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
+            unlinkStarted.countDown();
+            try {
+                assertTrue(allowUnlink.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            freed.set(true);
+        };
+
+        try {
+            assertTrue(updater.delete(id, true, false));
+            assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
+            assertTrue(CapgoUpdater.hasPendingBundleDeletions());
+
+            final Thread releaser = new Thread(() -> {
+                try {
+                    Thread.sleep(60L);
+                } catch (InterruptedException ignored) {}
+                allowUnlink.countDown();
+            });
+            releaser.start();
+
+            assertTrue(
+                "Manifest preflight must drain pending deletions when free space is below threshold",
+                DownloadService.drainPendingDeletionsIfLowSpaceForManifest(spyDocs, 10, () -> false)
+            );
+            releaser.join(5_000L);
+            assertFalse(CapgoUpdater.hasPendingBundleDeletions());
+            assertTrue(spyDocs.getUsableSpace() >= requiredForSmallManifest);
+
+            // When space is ample, manifest helper returns false without waiting even if deletions are pending.
+            final String id2 = "bundleG007";
+            populateBundle(updater, id2, 5);
+            final CountDownLatch secondStarted = new CountDownLatch(1);
+            final CountDownLatch releaseSecond = new CountDownLatch(1);
+            CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
+                secondStarted.countDown();
+                try {
+                    assertTrue(releaseSecond.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            try {
+                assertTrue(updater.delete(id2, true, false));
+                assertTrue(secondStarted.await(5, TimeUnit.SECONDS));
+                assertFalse(
+                    "Manifest preflight must not wait when free space is already sufficient",
+                    DownloadService.drainPendingDeletionsIfLowSpaceForManifest(spyDocs, 10, () -> false)
+                );
+                assertTrue(CapgoUpdater.hasPendingBundleDeletions());
+            } finally {
+                releaseSecond.countDown();
+            }
+        } finally {
+            allowUnlink.countDown();
+        }
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+    }
+
+    @Test
+    public void unzipDrainStopsPromptlyWhenCancelled() throws Exception {
+        final File docs = temporary.newFolder("docs-unzip-cancel");
+        final File spyDocs = spy(docs);
+        doReturn(DownloadService.MIN_ZIP_FREE_BYTES / 4L)
+            .when(spyDocs)
+            .getUsableSpace();
+
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final String id = "bundleH008";
+        populateBundle(updater, id, 10);
+
+        final CountDownLatch unlinkStarted = new CountDownLatch(1);
+        final CountDownLatch allowUnlink = new CountDownLatch(1);
+        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
+            unlinkStarted.countDown();
+            try {
+                assertTrue(allowUnlink.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+
+        try {
+            assertTrue(updater.delete(id, true, false));
+            assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
+            assertTrue(CapgoUpdater.hasPendingBundleDeletions());
+
+            final AtomicBoolean stopped = new AtomicBoolean(false);
+            final Thread canceller = new Thread(() -> {
+                try {
+                    Thread.sleep(80L);
+                } catch (InterruptedException ignored) {}
+                stopped.set(true);
+            });
+            final File dummyZip = new File(docs, "dummy.zip");
+            Files.write(dummyZip.toPath(), new byte[] { 1, 2, 3, 4 });
+
+            final long startNanos = System.nanoTime();
+            canceller.start();
+            assertThrows(java.util.concurrent.CancellationException.class, () ->
+                updater.unzip("u-cancel", dummyZip, "capgo_unzip_cancel", 4096, stopped::get)
+            );
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            canceller.join(5_000L);
+            assertTrue("Cancelled unzip drain must return well under 2s (took " + elapsedMs + "ms)", elapsedMs < 2_000L);
+        } finally {
+            allowUnlink.countDown();
+        }
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+    }
 }

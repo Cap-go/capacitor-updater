@@ -130,7 +130,8 @@ public class CapgoUpdater {
     private static final String bundleDirectory = "versions";
     private static final String TEMP_UNZIP_PREFIX = "capgo_unzip_";
     static final String TRASH_PREFIX = "capgo_trash_";
-    private static final long DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS = 30_000L;
+    static final long DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS = 30_000L;
+    private static final long ASYNC_DELETE_DRAIN_POLL_SLICE_MS = 100L;
     private static final Set<String> inFlightTrashPaths = ConcurrentHashMap.newKeySet();
     private static final Object asyncDeleteWaitLock = new Object();
     private static int pendingAsyncDeleteCount = 0;
@@ -448,22 +449,31 @@ public class CapgoUpdater {
     }
 
     static boolean drainPendingBundleDeletions() {
-        return drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS);
+        return drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, null);
     }
 
     static boolean drainPendingBundleDeletions(final long timeoutMs) {
+        return drainPendingBundleDeletions(timeoutMs, null);
+    }
+
+    static boolean drainPendingBundleDeletions(final long timeoutMs, final java.util.function.BooleanSupplier stopped) {
         if (Boolean.TRUE.equals(ON_ASYNC_DELETE_THREAD.get())) {
             return true;
         }
         final long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+        final long sliceCapNanos = TimeUnit.MILLISECONDS.toNanos(ASYNC_DELETE_DRAIN_POLL_SLICE_MS);
         synchronized (asyncDeleteWaitLock) {
             while (pendingAsyncDeleteCount > 0) {
+                if ((stopped != null && stopped.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
+                    return false;
+                }
                 final long remainingNanos = deadlineNanos - System.nanoTime();
                 if (remainingNanos <= 0L) {
                     return false;
                 }
-                final long waitMs = remainingNanos / 1_000_000L;
-                final int waitNanos = (int) (remainingNanos % 1_000_000L);
+                final long waitSliceNanos = stopped != null ? Math.min(remainingNanos, sliceCapNanos) : remainingNanos;
+                final long waitMs = waitSliceNanos / 1_000_000L;
+                final int waitNanos = (int) (waitSliceNanos % 1_000_000L);
                 try {
                     asyncDeleteWaitLock.wait(waitMs, waitNanos);
                 } catch (InterruptedException e) {
@@ -2344,13 +2354,19 @@ public class CapgoUpdater {
     }
 
     File unzip(String id, File zipFile, String dest, int bufferSize, java.util.function.BooleanSupplier stopped) throws IOException {
+        if (stopped != null && stopped.getAsBoolean()) {
+            throw new CancellationException();
+        }
         long maxBytes = MAX_UNZIP_BYTES;
         if (this.documentsDir != null && this.documentsDir.exists()) {
             long usableSpace = this.documentsDir.getUsableSpace();
             final long zipLength = zipFile != null && zipFile.exists() ? zipFile.length() : 0L;
             final long lowSpaceThreshold = Math.max(DownloadService.MIN_ZIP_FREE_BYTES, zipLength > 0L ? zipLength * 4L : 0L);
             if (usableSpace > 0 && usableSpace < lowSpaceThreshold && hasPendingBundleDeletions()) {
-                drainPendingBundleDeletions();
+                drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
+                if (stopped != null && stopped.getAsBoolean()) {
+                    throw new CancellationException();
+                }
                 usableSpace = this.documentsDir.getUsableSpace();
             }
             if (usableSpace > 0) {
