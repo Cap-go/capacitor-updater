@@ -388,15 +388,17 @@ public class DownloadService extends Worker {
     }
 
     static File resolveManifestTargetFile(final File destFolder, final String fileName) throws IOException {
-        final boolean isBrotli = fileName.endsWith(".br");
-        final String targetFileName = isBrotli ? fileName.substring(0, fileName.length() - 3) : fileName;
-        return CapgoUpdater.resolvePathInsideDirectory(destFolder, targetFileName);
+        return resolveManifestFile(destFolder.getCanonicalFile(), fileName);
+    }
+
+    /** Path of a manifest entry without its .br suffix, checked against an already canonical root. */
+    private static File resolveManifestFile(final File canonicalRoot, final String fileName) throws IOException {
+        final String targetFileName = fileName.endsWith(".br") ? fileName.substring(0, fileName.length() - 3) : fileName;
+        return CapgoUpdater.resolveInsideCanonicalBase(canonicalRoot, targetFileName);
     }
 
     static File resolveManifestBuiltinFile(final File builtinFolder, final String fileName) throws IOException {
-        final boolean isBrotli = fileName.endsWith(".br");
-        final String resolvedName = isBrotli ? fileName.substring(0, fileName.length() - 3) : fileName;
-        return CapgoUpdater.resolvePathInsideDirectory(builtinFolder, resolvedName);
+        return resolveManifestFile(builtinFolder.getCanonicalFile(), fileName);
     }
 
     /** APK web assets live in assets/public/; strip .br so store files match. */
@@ -492,8 +494,9 @@ public class DownloadService extends Worker {
         return true;
     }
 
-    static boolean rememberManifestTarget(final Set<String> seenTargets, final File targetFile) throws IOException {
-        return seenTargets.add(targetFile.getCanonicalPath());
+    /** targetFile is already canonical: every manifest path comes from resolveManifestFile. */
+    static boolean rememberManifestTarget(final Set<String> seenTargets, final File targetFile) {
+        return seenTargets.add(targetFile.getPath());
     }
 
     private static final class ManifestDownloadTask {
@@ -966,9 +969,9 @@ public class DownloadService extends Worker {
                 File targetFile;
                 File builtinFile;
                 try {
-                    targetFile = CapgoUpdater.resolveInsideCanonicalBase(canonicalDest, targetFileName);
-                    builtinFile = CapgoUpdater.resolveInsideCanonicalBase(canonicalBuiltin, targetFileName);
-                    if (!seenTargets.add(targetFile.getPath())) {
+                    targetFile = resolveManifestFile(canonicalDest, fileName);
+                    builtinFile = resolveManifestFile(canonicalBuiltin, fileName);
+                    if (!rememberManifestTarget(seenTargets, targetFile)) {
                         logger.error("Duplicate manifest target path: " + fileName);
                         sendStatsAsync("manifest_path_fail", version + ":" + fileName);
                         recordManifestFileFailure(
