@@ -61,12 +61,14 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import okhttp3.*;
@@ -295,6 +297,13 @@ public class CapgoUpdater {
     private final AtomicBoolean statsFlushInFlight = new AtomicBoolean(false);
     private final AtomicBoolean statsStopped = new AtomicBoolean(false);
     private static final long STATS_FLUSH_INTERVAL_MS = 1000;
+    // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
+    private static final long STATS_BACKOFF_MAX_MS = 60 * 1000L;
+    private final Object statsBackoffLock = new Object();
+    private int statsFailedAttempts = 0;
+    private long statsRetryAtNanos = 0L;
+    /** Monotonic clock for the retry backoff, so wall clock changes cannot stretch it. Replaced in unit tests only. */
+    LongSupplier statsBackoffClock = System::nanoTime;
     private static volatile Long statsFlushIntervalOverrideMs = null;
     private static volatile boolean statsFlushSchedulingDisabledForTests = false;
     private static volatile boolean statsFailureElapsedRealtimeStubForTests = false;
@@ -302,6 +311,8 @@ public class CapgoUpdater {
     static volatile Runnable statsAdoptionBeforeOwnerCheckForTests = null;
     private static final String PENDING_STATS_FILE = "capgo_pending_stats.json";
     private static final int MAX_PENDING_STATS = 200;
+    // True when the queue may hold events that this instance's last file write did not include.
+    private volatile boolean statsUnsaved = false;
     // The live plugin instance owns the stats file. A headless worker hands its unsent events to it
     // instead of writing the file; events handed over before the plugin claims ownership wait here.
     private static final Object statsOwnerLock = new Object();
@@ -6362,6 +6373,7 @@ public class CapgoUpdater {
                 public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
                     try (ResponseBody responseBody = response.body()) {
                         final int statusCode = response.code();
+                        if (response.isSuccessful()) resetStatsBackoff(); // The network and backend are reachable again.
                         final String responseData = responseBody != null ? responseBody.string() : "";
                         JSONObject jsonResponse = null;
                         if (!responseData.isEmpty()) {
@@ -7072,6 +7084,7 @@ public class CapgoUpdater {
                 statsQueue.remove(0);
             }
             statsQueue.add(new QueuedStatsEvent(json, onSent));
+            statsUnsaved = true;
         }
         ensureStatsTimerStarted();
         return true;
@@ -7322,6 +7335,7 @@ public class CapgoUpdater {
     private void rollbackAdoptedEvents(final List<QueuedStatsEvent> adopted, final List<QueuedStatsEvent> displaced) {
         synchronized (statsQueue) {
             statsQueue.removeAll(adopted);
+            statsUnsaved = true;
             if (!displaced.isEmpty()) {
                 statsQueue.addAll(0, displaced);
             }
@@ -7360,6 +7374,7 @@ public class CapgoUpdater {
             json.put("timestamp", 1);
             synchronized (statsQueue) {
                 statsQueue.add(new QueuedStatsEvent(json, null));
+                statsUnsaved = true;
             }
         } catch (final JSONException e) {
             throw new IllegalStateException(e);
@@ -7455,6 +7470,7 @@ public class CapgoUpdater {
             synchronized (statsQueue) {
                 combined = new ArrayList<>(statsInFlight);
                 combined.addAll(statsQueue);
+                statsUnsaved = false;
             }
             try {
                 JSONArray arr = new JSONArray();
@@ -7479,6 +7495,7 @@ public class CapgoUpdater {
                 writeFileAtomically(file, arr.toString().getBytes(StandardCharsets.UTF_8));
                 return arr;
             } catch (Exception e) {
+                statsUnsaved = true;
                 if (force && handoff == null && !combined.isEmpty()) shutdownStatsWriteFailed = true;
                 if (logger != null) {
                     logger.error("Failed to persist stats queue");
@@ -7568,6 +7585,31 @@ public class CapgoUpdater {
         }
     }
 
+    /** Delays the next stats retry. Retry-After replaces the backoff when the server sent one. */
+    private void backOffStats() {
+        if (isRemoteBlocked()) return;
+        synchronized (statsBackoffLock) {
+            final long ceilingMs = Math.min(STATS_BACKOFF_MAX_MS, STATS_FLUSH_INTERVAL_MS << Math.min(statsFailedAttempts, 20));
+            statsFailedAttempts++;
+            // Jitter keeps devices that failed together from retrying together.
+            final long delayMs = ThreadLocalRandom.current().nextLong(ceilingMs / 2, ceilingMs + 1);
+            statsRetryAtNanos = statsBackoffClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(delayMs);
+        }
+    }
+
+    /** Lets the next periodic flush send right away: a request succeeded, or the app returned to the foreground. */
+    void resetStatsBackoff() {
+        synchronized (statsBackoffLock) {
+            statsFailedAttempts = 0;
+        }
+    }
+
+    private boolean isStatsBackoffActive() {
+        synchronized (statsBackoffLock) {
+            return statsFailedAttempts > 0 && statsBackoffClock.getAsLong() - statsRetryAtNanos < 0L;
+        }
+    }
+
     private void flushStatsQueue() {
         if (statsStopped.get() || restoredStatsGeneration != statsOwnershipGeneration) {
             return;
@@ -7604,6 +7646,12 @@ public class CapgoUpdater {
                 }))
         ) {
             reportRecoveredFailures();
+        }
+        // The backoff only delays the network call: save events queued since the last write, as a send would.
+        if (isStatsBackoffActive()) {
+            if (statsUnsaved) persistStatsQueue();
+            statsFlushInFlight.set(false);
+            return;
         }
         final List<QueuedStatsEvent> eventsToSend;
         synchronized (statsQueue) {
@@ -7683,6 +7731,7 @@ public class CapgoUpdater {
                                     : SystemClock.elapsedRealtime() - requestStartElapsedRealtime;
                                 checkAndHandleRateLimitResponse(response, "");
                                 if (response.isSuccessful()) {
+                                    resetStatsBackoff();
                                     synchronized (statsQueue) {
                                         statsInFlight.clear();
                                     }
@@ -7691,6 +7740,7 @@ public class CapgoUpdater {
                                     return;
                                 }
                                 if (!isTransientStatsFailure(response.code())) {
+                                    resetStatsBackoff();
                                     synchronized (statsQueue) {
                                         statsInFlight.clear();
                                     }
@@ -7739,6 +7789,7 @@ public class CapgoUpdater {
                             }
 
                             if (response.isSuccessful()) {
+                                resetStatsBackoff();
                                 synchronized (statsQueue) {
                                     statsInFlight.clear();
                                 }
@@ -7761,6 +7812,7 @@ public class CapgoUpdater {
                                     );
                                 }
                             } else {
+                                resetStatsBackoff();
                                 synchronized (statsQueue) {
                                     statsInFlight.clear();
                                 }
@@ -7810,6 +7862,7 @@ public class CapgoUpdater {
         if (statsStopped.get() || events == null || events.isEmpty()) {
             return;
         }
+        backOffStats();
         synchronized (statsQueue) {
             statsInFlight.clear();
             statsQueue.addAll(0, events);
@@ -7817,7 +7870,8 @@ public class CapgoUpdater {
                 statsQueue.remove(0);
             }
         }
-        persistStatsQueue();
+        // The write before the POST already saved this batch; write again only for newer events or a failed write.
+        if (statsUnsaved) persistStatsQueue();
         ensureStatsTimerStarted();
     }
 

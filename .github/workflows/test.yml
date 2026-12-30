@@ -424,6 +424,7 @@ jobs:
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/SessionKeyRequiredTests
+              -only-testing:CapacitorUpdaterPluginTests/StatsRetryBackoffTests
               -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
               -only-testing:CapacitorUpdaterPluginTests/ZipArchiveReaderTests
               -only-testing:CapacitorUpdaterPluginTests/ZipBundleExtractionTests

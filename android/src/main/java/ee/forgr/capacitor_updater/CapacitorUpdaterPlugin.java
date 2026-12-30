@@ -4243,6 +4243,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             }
         }
         this.implementation.statsUrl = url;
+        this.implementation.resetStatsBackoff();
         call.resolve();
     }
 
@@ -11098,6 +11099,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         final BundleInfo current = CapacitorUpdaterPlugin.this.implementation.getCurrentBundle();
+        CapacitorUpdaterPlugin.this.implementation.resetStatsBackoff();
         CapacitorUpdaterPlugin.this.implementation.sendStats("app_moved_to_foreground", current.getVersionName());
         this.delayUpdateUtils.checkCancelDelay(DelayUpdateUtils.CancelDelaySource.FOREGROUND);
         this.delayUpdateUtils.unsetBackgroundTimestamp();
