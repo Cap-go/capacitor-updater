@@ -429,6 +429,8 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
               -only-testing:CapacitorUpdaterPluginTests/ZipArchiveReaderTests
               -only-testing:CapacitorUpdaterPluginTests/ZipBundleExtractionTests
+              -only-testing:CapacitorUpdaterPluginTests/ZipResumeTests
+              -only-testing:CapacitorUpdaterPluginTests/ZipResumeFaultTests
     env:
       CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
       CAPGO_IOS_PARALLEL_TESTING: ${{ matrix.parallel_testing }}
