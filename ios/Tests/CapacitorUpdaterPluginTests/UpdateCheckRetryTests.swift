@@ -164,6 +164,35 @@ private final class RetryPlugin: CapacitorUpdaterPlugin {
     }
 }
 
+private func noResponse() -> AppVersion {
+    let response = refused("response_error", status: 0)
+    response.noHttpResponse = true
+    return response
+}
+
+private func refused(_ error: String, status: Int, kind: String = "failed") -> AppVersion {
+    let response = AppVersion()
+    response.error = error
+    response.message = error
+    response.kind = kind
+    response.statusCode = status
+    return response
+}
+
+private func update() -> AppVersion {
+    let response = AppVersion()
+    response.version = "2.0.0"
+    response.url = "https://example.com/update.zip"
+    response.checksum = "abc123"
+    return response
+}
+
+private func builtin() -> AppVersion {
+    let response = AppVersion()
+    response.version = "builtin"
+    return response
+}
+
 /// Silent retries of the automatic foreground update check.
 final class UpdateCheckRetryTests: XCTestCase {
     private var scheduler = FakeScheduler()
@@ -193,35 +222,6 @@ final class UpdateCheckRetryTests: XCTestCase {
         let scheduler = self.scheduler
         plugin.updateCheckRetry = UpdateCheckRetry(scheduler: { scheduler.schedule($0, $1) }, random: { 0 })
         return plugin
-    }
-
-    private func noResponse() -> AppVersion {
-        let response = refused("response_error", status: 0)
-        response.noHttpResponse = true
-        return response
-    }
-
-    private func refused(_ error: String, status: Int, kind: String = "failed") -> AppVersion {
-        let response = AppVersion()
-        response.error = error
-        response.message = error
-        response.kind = kind
-        response.statusCode = status
-        return response
-    }
-
-    private func update() -> AppVersion {
-        let response = AppVersion()
-        response.version = "2.0.0"
-        response.url = "https://example.com/update.zip"
-        response.checksum = "abc123"
-        return response
-    }
-
-    private func builtin() -> AppVersion {
-        let response = AppVersion()
-        response.version = "builtin"
-        return response
     }
 
     private func makeCall(_ options: [String: Any]) -> CAPPluginCall {
@@ -313,15 +313,15 @@ final class UpdateCheckRetryTests: XCTestCase {
         let causes: [(String, () -> Void)] = [
             ("background", { self.plugin.appMovedToBackground() }),
             ("user check", {
-                self.updater.responses = [self.refused("response_error", status: 500)]
+                self.updater.responses = [refused("response_error", status: 500)]
                 _ = self.plugin.triggerBackgroundUpdateCheck()
             }),
             ("periodic check", {
-                self.updater.responses = [self.refused("response_error", status: 500)]
+                self.updater.responses = [refused("response_error", status: 500)]
                 self.plugin.runPeriodicUpdateCheck(url: url)
             }),
             ("getLatest", {
-                self.updater.responses = [self.refused("response_error", status: 500)]
+                self.updater.responses = [refused("response_error", status: 500)]
                 self.plugin.getLatest(self.makeCall([:]))
             }),
             ("download", {
