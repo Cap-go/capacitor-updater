@@ -917,6 +917,8 @@ public class DownloadService extends Worker {
             final AtomicBoolean hasError = new AtomicBoolean(false);
             final List<ManifestDownloadTask> tasks = new ArrayList<>();
             final Set<String> seenTargets = new HashSet<>();
+            final File canonicalDest = destFolder.getCanonicalFile();
+            final File canonicalBuiltin = builtinFolder.getCanonicalFile();
 
             for (int i = 0; i < totalFiles; i++) {
                 JSONObject entry = manifest.getJSONObject(i);
@@ -964,9 +966,9 @@ public class DownloadService extends Worker {
                 File targetFile;
                 File builtinFile;
                 try {
-                    targetFile = resolveManifestTargetFile(destFolder, fileName);
-                    builtinFile = resolveManifestBuiltinFile(builtinFolder, fileName);
-                    if (!rememberManifestTarget(seenTargets, targetFile)) {
+                    targetFile = CapgoUpdater.resolveInsideCanonicalBase(canonicalDest, targetFileName);
+                    builtinFile = CapgoUpdater.resolveInsideCanonicalBase(canonicalBuiltin, targetFileName);
+                    if (!seenTargets.add(targetFile.getPath())) {
                         logger.error("Duplicate manifest target path: " + fileName);
                         sendStatsAsync("manifest_path_fail", version + ":" + fileName);
                         recordManifestFileFailure(
@@ -1011,8 +1013,10 @@ public class DownloadService extends Worker {
                 throw new IOException("Manifest contains invalid or duplicate file paths");
             }
 
+            final Set<File> preparedParents = new HashSet<>();
             for (final ManifestDownloadTask task : tasks) {
-                if (!Objects.requireNonNull(task.targetFile.getParentFile()).exists() && !task.targetFile.getParentFile().mkdirs()) {
+                File parent = Objects.requireNonNull(task.targetFile.getParentFile());
+                if (preparedParents.add(parent) && !parent.isDirectory() && !parent.mkdirs()) {
                     logger.error("Failed to create parent directory for: " + task.targetFile.getAbsolutePath());
                     throw new IOException("Failed to create parent directory for: " + task.targetFile.getAbsolutePath());
                 }
@@ -1485,6 +1489,24 @@ public class DownloadService extends Worker {
     static void linkOrCopyImmutableFile(File source, File dest) throws IOException {
         File parent = dest.getParentFile();
         if (parent != null && !parent.isDirectory() && !parent.mkdirs()) throw new IOException("Cannot create cache directory");
+        // link creates a new name atomically and never overwrites an existing destination.
+        String resolved = source.getCanonicalPath();
+        try {
+            android.system.StructStat before = android.system.Os.lstat(resolved);
+            if (android.system.OsConstants.S_ISREG(before.st_mode)) {
+                android.system.Os.link(resolved, dest.getAbsolutePath());
+                try {
+                    android.system.StructStat after = android.system.Os.lstat(dest.getAbsolutePath());
+                    if (before.st_dev == after.st_dev && before.st_ino == after.st_ino && before.st_size == after.st_size) return;
+                } catch (android.system.ErrnoException changed) {
+                    // The linked file disappeared before validation.
+                }
+                dest.delete();
+                throw new IOException("Immutable source changed during link");
+            }
+        } catch (android.system.ErrnoException | RuntimeException unavailable) {
+            // Existing destinations and unsupported filesystems use the atomic replacement below.
+        }
         File temp = File.createTempFile("capgo-link-", ".tmp", parent);
         try {
             if (!temp.delete()) throw new IOException("Cannot prepare cache link");

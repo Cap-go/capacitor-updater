@@ -2676,6 +2676,19 @@ import UIKit
 
     /// Only updater-owned verified bundle/cache files, which are never rewritten in place.
     func linkOrCopyImmutableFile(from source: URL, to destination: URL) throws {
+        // link creates a new name atomically and never overwrites an existing destination.
+        let resolved = source.resolvingSymlinksInPath()
+        var before = stat()
+        if lstat(resolved.path, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
+           Darwin.link(resolved.path, destination.path) == 0 {
+            var after = stat()
+            guard lstat(destination.path, &after) == 0, before.st_dev == after.st_dev,
+                  before.st_ino == after.st_ino, before.st_size == after.st_size else {
+                Darwin.unlink(destination.path)
+                throw POSIXError(.ESTALE)
+            }
+            return
+        }
         let manager = FileManager.default
         try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         let temp = destination.deletingLastPathComponent().appendingPathComponent("capgo-link-\(UUID().uuidString).tmp")
