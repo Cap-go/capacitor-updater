@@ -164,6 +164,37 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         XCTAssertFalse(updater.builtinFileMatches(otherFile, expectedHash: expectedHashB))
     }
 
+    func testBuiltinFileMatchesHitsHashTableWhenBaseStartsWithPrivatePrefix() throws {
+        // Use a real `/private/tmp/...` base URL (mirrors physical iOS `/private/var/...` app bundle paths).
+        // `standardizedFileURL` strips `/private` when `/tmp/...` exists; both the cached base prefix and
+        // candidate file URLs (whether standardized or still prefixed with `/private`) must hit the hash table.
+        let folderName = "capgo-private-builtin-\(UUID().uuidString)"
+        let privateBase = URL(fileURLWithPath: "/private/tmp/\(folderName)/public")
+        defer { try? FileManager.default.removeItem(atPath: "/private/tmp/\(folderName)") }
+        try FileManager.default.createDirectory(at: privateBase.appendingPathComponent("assets"), withIntermediateDirectories: true)
+
+        let rawFileURL = privateBase.appendingPathComponent("assets/app.js")
+        try Data("actual-file-bytes".utf8).write(to: rawFileURL)
+        let realFileHash = CryptoCipher.calcChecksum(filePath: rawFileURL)
+        let syntheticTableHash = String(repeating: "d", count: 64)
+        XCTAssertNotEqual(realFileHash, syntheticTableHash)
+
+        let table: [String: Any] = ["files": ["assets/app.js": syntheticTableHash]]
+        try JSONSerialization.data(withJSONObject: table).write(to: privateBase.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
+
+        let updater = PreflightTestableCapgoUpdater(builtinFolder: privateBase)
+        updater.setLogger(Logger(withTag: "builtin-private-prefix", options: Logger.Options(level: .silent)))
+
+        // 1. Standardized target URL from `resolveManifestTargetPath` (`/tmp/...`, `/private` stripped)
+        let resolvedTarget = try CapgoUpdater.resolveManifestTargetPath(baseDirectory: privateBase, fileName: "assets/app.js")
+        XCTAssertTrue(updater.builtinFileMatches(resolvedTarget, expectedHash: syntheticTableHash))
+        XCTAssertFalse(updater.builtinFileMatches(resolvedTarget, expectedHash: realFileHash))
+
+        // 2. Raw `/private/tmp/...` file URL also hits the table instead of re-hashing
+        XCTAssertTrue(updater.builtinFileMatches(rawFileURL, expectedHash: syntheticTableHash))
+        XCTAssertFalse(updater.builtinFileMatches(rawFileURL, expectedHash: realFileHash))
+    }
+
     func testValidateAndBuildDownloadDescriptorParity() throws {
         let plugin = CapacitorUpdaterPlugin()
         let entries = [

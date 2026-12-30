@@ -86,7 +86,9 @@ public class ZipAndManifestPreflightFastPathTest {
             "./index.html",
             "assets/./deep//chunk.js",
             "assets/caf\u00e9/Stra\u00dfe.js",
-            "a..b/.hidden/.../file.txt"
+            "a..b/.hidden/.../file.txt",
+            "c:relative.js",
+            "a:b.js"
         };
         for (String input : validInputs) {
             File expected = CapgoUpdater.resolveInsideCanonicalBase(canonicalBase, input);
@@ -106,8 +108,6 @@ public class ZipAndManifestPreflightFastPathTest {
             "foo/..",
             "/etc/passwd",
             "//etc/passwd",
-            "C:/Windows/win.ini",
-            "c:relative.js",
             "a\\..\\b",
             "assets\\index.js",
             "assets\0app.js"
@@ -144,13 +144,17 @@ public class ZipAndManifestPreflightFastPathTest {
             Files.readAllBytes(new File(parallelOut, "assets/nested/caf\u00e9.js").toPath())
         );
 
-        // Serial path (< 32 entries) into fresh root
-        File serialZip = writeZip(new File(tempRoot.toFile(), "serial.zip"), "dir/", "./index.html", "dir//sub.js");
+        // Serial path (< 32 entries) into fresh root (including valid colon filenames)
+        File serialZip = writeZip(new File(tempRoot.toFile(), "serial.zip"), "dir/", "./index.html", "dir//sub.js", "c:relative.js");
         File serialOut = updater.unzip("s1", serialZip, "out-serial");
         assertTrue(new File(serialOut, "dir").isDirectory());
         assertArrayEquals(
             "body:./index.html".getBytes(StandardCharsets.UTF_8),
             Files.readAllBytes(new File(serialOut, "index.html").toPath())
+        );
+        assertArrayEquals(
+            "body:c:relative.js".getBytes(StandardCharsets.UTF_8),
+            Files.readAllBytes(new File(serialOut, "c:relative.js").toPath())
         );
 
         // Pre-existing directory containing a symlink escaping outside MUST still be blocked via canonical containment.

@@ -372,6 +372,7 @@ import UIKit
     private static func isAlreadyStandardizedASCIIAbsolutePath(_ path: String) -> Bool {
         let utf8 = path.utf8
         guard let first = utf8.first, first == 0x2F else { return false }
+        if utf8.starts(with: "/private/".utf8) { return false }
         if utf8.count == 1 { return true }
         var prevSlash = true
         var segLen = 0
@@ -3175,7 +3176,7 @@ import UIKit
         }
         builtinHashesLock.unlock()
 
-        let basePath = Self.standardizedPathFast(baseURL)
+        let basePath = baseURL.standardizedFileURL.path
         let prefix = basePath.hasSuffix("/") ? basePath : "\(basePath)/"
         builtinHashesLock.lock()
         cachedBuiltinBasePrefix = (rawPath: rawPath, prefix: prefix)
