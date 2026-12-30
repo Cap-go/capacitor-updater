@@ -549,14 +549,10 @@ extension RsaContractTests {
                 manifestEntries: [badChecksumAndBadPath]
             )
         ) { error in
-            XCTAssertNotEqual((error as NSError).domain, "ManifestEntryError")
-            XCTAssertNotEqual((error as NSError).domain, "StopBeforeTransfer")
-            XCTAssertTrue(
-                error.localizedDescription.localizedCaseInsensitiveContains("hex")
-                    || error.localizedDescription.localizedCaseInsensitiveContains("checksum")
-                    || error.localizedDescription.localizedCaseInsensitiveContains("decrypt"),
-                "Expected checksum error before path error, got: \(error.localizedDescription)"
-            )
+            guard case CustomError.cannotDecode = error else {
+                XCTFail("Expected CustomError.cannotDecode before path error, got: \(error)")
+                return
+            }
         }
     }
 
