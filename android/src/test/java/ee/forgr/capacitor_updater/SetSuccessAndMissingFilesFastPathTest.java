@@ -1,0 +1,526 @@
+package ee.forgr.capacitor_updater;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.res.AssetManager;
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+/**
+ * Verifies Fix 1 (setSuccess dirty-checking & atomic commit batching) and
+ * Fix 2 (getMissingBundleFiles snapshot/canonicalization/checksum-reuse fast path).
+ */
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34)
+public class SetSuccessAndMissingFilesFastPathTest {
+
+    @Rule
+    public TemporaryFolder temporary = new TemporaryFolder();
+
+    private CountingSharedPreferences countingPrefs;
+    private CapgoUpdater updater;
+
+    private static final class CountingSharedPreferences implements SharedPreferences {
+
+        private final SharedPreferences delegate;
+        final AtomicInteger editCalls = new AtomicInteger();
+        final AtomicInteger commitCalls = new AtomicInteger();
+
+        CountingSharedPreferences(final SharedPreferences delegate) {
+            this.delegate = delegate;
+        }
+
+        void resetCounters() {
+            editCalls.set(0);
+            commitCalls.set(0);
+        }
+
+        @Override
+        public Map<String, ?> getAll() {
+            return delegate.getAll();
+        }
+
+        @Override
+        public String getString(final String key, final String defValue) {
+            return delegate.getString(key, defValue);
+        }
+
+        @Override
+        public Set<String> getStringSet(final String key, final Set<String> defValues) {
+            return delegate.getStringSet(key, defValues);
+        }
+
+        @Override
+        public int getInt(final String key, final int defValue) {
+            return delegate.getInt(key, defValue);
+        }
+
+        @Override
+        public long getLong(final String key, final long defValue) {
+            return delegate.getLong(key, defValue);
+        }
+
+        @Override
+        public float getFloat(final String key, final float defValue) {
+            return delegate.getFloat(key, defValue);
+        }
+
+        @Override
+        public boolean getBoolean(final String key, final boolean defValue) {
+            return delegate.getBoolean(key, defValue);
+        }
+
+        @Override
+        public boolean contains(final String key) {
+            return delegate.contains(key);
+        }
+
+        @Override
+        public Editor edit() {
+            editCalls.incrementAndGet();
+            final Editor inner = delegate.edit();
+            return new Editor() {
+                @Override
+                public Editor putString(final String key, final String value) {
+                    inner.putString(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor putStringSet(final String key, final Set<String> values) {
+                    inner.putStringSet(key, values);
+                    return this;
+                }
+
+                @Override
+                public Editor putInt(final String key, final int value) {
+                    inner.putInt(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor putLong(final String key, final long value) {
+                    inner.putLong(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor putFloat(final String key, final float value) {
+                    inner.putFloat(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor putBoolean(final String key, final boolean value) {
+                    inner.putBoolean(key, value);
+                    return this;
+                }
+
+                @Override
+                public Editor remove(final String key) {
+                    inner.remove(key);
+                    return this;
+                }
+
+                @Override
+                public Editor clear() {
+                    inner.clear();
+                    return this;
+                }
+
+                @Override
+                public boolean commit() {
+                    commitCalls.incrementAndGet();
+                    return inner.commit();
+                }
+
+                @Override
+                public void apply() {
+                    inner.apply();
+                }
+            };
+        }
+
+        @Override
+        public void registerOnSharedPreferenceChangeListener(final OnSharedPreferenceChangeListener listener) {
+            delegate.registerOnSharedPreferenceChangeListener(listener);
+        }
+
+        @Override
+        public void unregisterOnSharedPreferenceChangeListener(final OnSharedPreferenceChangeListener listener) {
+            delegate.unregisterOnSharedPreferenceChangeListener(listener);
+        }
+    }
+
+    @Before
+    public void setUp() {
+        final SharedPreferences raw = RuntimeEnvironment.getApplication().getSharedPreferences(
+            "set-success-fastpath-test",
+            Context.MODE_PRIVATE
+        );
+        raw.edit().clear().commit();
+        countingPrefs = new CountingSharedPreferences(raw);
+        updater = new CapgoUpdater(mock(Logger.class));
+        updater.CAP_SERVER_PATH = "serverBasePath";
+        updater.prefs = countingPrefs;
+        updater.editor = countingPrefs.edit();
+        updater.documentsDir = temporary.getRoot();
+        countingPrefs.resetCounters();
+    }
+
+    @After
+    public void tearDown() {
+        if (updater != null) {
+            updater.shutdown(false);
+        }
+    }
+
+    private static String sha256(final String text) throws Exception {
+        final MessageDigest md = MessageDigest.getInstance("SHA-256");
+        md.update(text.getBytes(StandardCharsets.UTF_8));
+        return CryptoCipher.digestToHex(md);
+    }
+
+    private static JSONObject manifestEntry(final String fileName, final String fileHash) throws Exception {
+        final JSONObject obj = new JSONObject();
+        obj.put("file_name", fileName);
+        obj.put("file_hash", fileHash);
+        return obj;
+    }
+
+    private static Set<String> missingNames(final JSONArray missing) throws Exception {
+        final Set<String> names = new HashSet<>();
+        for (int i = 0; i < missing.length(); i++) {
+            names.add(missing.getJSONObject(i).getString("file_name"));
+        }
+        return names;
+    }
+
+    @Test
+    public void setSuccessSteadyStateTriggersZeroCommits() {
+        final String bundleId = "steady0001";
+        final BundleInfo steady = new BundleInfo(bundleId, "1.2.3", BundleStatus.SUCCESS, new Date(), "abc");
+        countingPrefs
+            .edit()
+            .putString(bundleId + "_info", steady.toString())
+            .putString("pastVersion", bundleId)
+            .commit();
+        countingPrefs.resetCounters();
+
+        updater.setSuccess(steady, false);
+        updater.setSuccess(steady, true);
+
+        assertEquals("Steady-state OTA setSuccess must issue 0 commits", 0, countingPrefs.commitCalls.get());
+        assertEquals("Steady-state OTA setSuccess must not open an editor", 0, countingPrefs.editCalls.get());
+        assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo(bundleId).getStatus());
+        assertEquals(bundleId, updater.getFallbackBundle().getId());
+
+        // Builtin steady-state once pastVersion is already "builtin" must also perform 0 commits.
+        final BundleInfo builtin = new BundleInfo(BundleInfo.ID_BUILTIN, "1.0.0", BundleStatus.SUCCESS, "", "");
+        countingPrefs.edit().putString("pastVersion", BundleInfo.ID_BUILTIN).commit();
+        countingPrefs.resetCounters();
+
+        updater.setSuccess(builtin, false);
+        assertEquals("Steady-state builtin setSuccess must issue 0 commits", 0, countingPrefs.commitCalls.get());
+        assertEquals(0, countingPrefs.editCalls.get());
+    }
+
+    @Test
+    public void setSuccessFirstBootTransitionBatchesIntoOneAtomicCommit() {
+        final String bundleId = "firstBoot1";
+        final String version = "2.0.0";
+        final BundleInfo pending = new BundleInfo(bundleId, version, BundleStatus.PENDING, new Date(), "def");
+        countingPrefs
+            .edit()
+            .putString(bundleId + "_info", pending.toString())
+            .putString(bundleId + "_download_generation", "gen-1")
+            .putInt("capgo_incomplete_retry_count_" + version, 2)
+            .putBoolean("capgo_incomplete_retry_reserved_" + version, true)
+            .putString("capgo_incomplete_retry_charge_attempt_" + version, bundleId)
+            .putBoolean("capgo_integrity_blocked_version_" + version, true)
+            .putBoolean("capgo_interrupted_download_bundle_" + bundleId, true)
+            .putString("pastVersion", BundleInfo.ID_BUILTIN)
+            .commit();
+        countingPrefs.resetCounters();
+
+        updater.setSuccess(pending, false);
+
+        assertEquals("First-boot transition must batch all dirty writes into 1 atomic commit", 1, countingPrefs.commitCalls.get());
+        assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo(bundleId).getStatus());
+        assertEquals(bundleId, updater.getFallbackBundle().getId());
+        assertFalse(countingPrefs.contains(bundleId + "_download_generation"));
+        assertEquals(0, updater.incompleteDownloadRetryCount(version));
+        assertFalse(updater.hasIncompleteDownloadRetryReservation(version));
+        assertFalse(updater.hasPendingRetryCharge(version));
+        assertFalse(updater.isIntegrityBlockedVersion(version));
+        assertFalse(updater.isInterruptedDownloadBundle(bundleId));
+
+        // Next steady-state boot on the same bundle performs 0 commits.
+        countingPrefs.resetCounters();
+        updater.setSuccess(updater.getBundleInfo(bundleId), false);
+        assertEquals(0, countingPrefs.commitCalls.get());
+    }
+
+    @Test
+    public void setSuccessAutoDeletePreviousDeletesOldBundleAndQueuesRetryOnFailure() throws Exception {
+        final File versionsDir = temporary.newFolder("versions");
+        final File oldDir = new File(versionsDir, "oldBundle1");
+        final File newDir = new File(versionsDir, "newBundle2");
+        assertTrue(oldDir.mkdirs());
+        assertTrue(newDir.mkdirs());
+        Files.writeString(new File(oldDir, "index.html").toPath(), "<html>old</html>");
+        Files.writeString(new File(newDir, "index.html").toPath(), "<html>new</html>");
+
+        final BundleInfo oldBundle = new BundleInfo("oldBundle1", "1.0.0", BundleStatus.SUCCESS, new Date(), "111");
+        final BundleInfo newBundle = new BundleInfo("newBundle2", "2.0.0", BundleStatus.PENDING, new Date(), "222");
+        countingPrefs
+            .edit()
+            .putString("oldBundle1_info", oldBundle.toString())
+            .putString("newBundle2_info", newBundle.toString())
+            .putString("pastVersion", "oldBundle1")
+            .putString("serverBasePath", newDir.getCanonicalPath())
+            .commit();
+
+        final CountDownLatch deletedLatch = new CountDownLatch(1);
+        final ExecutorService syncIo = Executors.newSingleThreadExecutor();
+        try {
+            final CapgoUpdater spied = spy(updater);
+            final java.lang.reflect.Field ioField = CapgoUpdater.class.getDeclaredField("io");
+            ioField.setAccessible(true);
+            ioField.set(spied, syncIo);
+
+            spied.setSuccess(newBundle, true);
+            syncIo.submit(deletedLatch::countDown);
+            assertTrue(deletedLatch.await(5, TimeUnit.SECONDS));
+
+            assertEquals(BundleStatus.SUCCESS, spied.getBundleInfo("newBundle2").getStatus());
+            assertEquals("newBundle2", spied.getFallbackBundle().getId());
+            assertFalse("Previous bundle directory must be deleted", oldDir.exists());
+            assertFalse("Previous bundle info must be removed", countingPrefs.contains("oldBundle1_info"));
+
+            // Verify durable retry queue when persisting DELETING fails before fallback switch.
+            final File oldDir2 = new File(versionsDir, "oldBundle3");
+            assertTrue(oldDir2.mkdirs());
+            Files.writeString(new File(oldDir2, "index.html").toPath(), "<html>old3</html>");
+            final BundleInfo old3 = new BundleInfo("oldBundle3", "1.5.0", BundleStatus.SUCCESS, new Date(), "333");
+            final BundleInfo cur4 = new BundleInfo("newBundle4", "2.5.0", BundleStatus.PENDING, new Date(), "444");
+            countingPrefs
+                .edit()
+                .putString("oldBundle3_info", old3.toString())
+                .putString("newBundle4_info", cur4.toString())
+                .putString("pastVersion", "oldBundle3")
+                .commit();
+            final CapgoUpdater failingDeleteSpy = spy(updater);
+            ioField.set(failingDeleteSpy, mock(ExecutorService.class));
+            doReturn(false).when(failingDeleteSpy).saveBundleInfo(eq("oldBundle3"), any(BundleInfo.class));
+
+            failingDeleteSpy.setSuccess(cur4, true);
+
+            assertEquals(BundleStatus.SUCCESS, failingDeleteSpy.getBundleInfo("newBundle4").getStatus());
+            assertEquals("newBundle4", failingDeleteSpy.getFallbackBundle().getId());
+            assertTrue(
+                "Failed DELETING persistence must enqueue durable pending delete",
+                countingPrefs.getString("pendingDeleteIds", "").contains("oldBundle3")
+            );
+        } finally {
+            syncIo.shutdownNow();
+        }
+    }
+
+    @Test
+    public void standaloneHelpersSkipCommitWhenClean() {
+        updater.resetIncompleteDownloadRetryCount("9.0.0");
+        updater.clearInterruptedDownloadBundle("absent001");
+        assertEquals(0, countingPrefs.commitCalls.get());
+
+        updater.incrementIncompleteDownloadRetryCount("9.0.0");
+        updater.markInterruptedDownloadBundle("present01");
+        countingPrefs.resetCounters();
+
+        updater.resetIncompleteDownloadRetryCount("9.0.0");
+        assertEquals(1, countingPrefs.commitCalls.get());
+        updater.resetIncompleteDownloadRetryCount("9.0.0");
+        assertEquals(1, countingPrefs.commitCalls.get());
+
+        updater.clearInterruptedDownloadBundle("present01");
+        assertEquals(2, countingPrefs.commitCalls.get());
+        updater.clearInterruptedDownloadBundle("present01");
+        assertEquals(2, countingPrefs.commitCalls.get());
+
+        final BundleInfo info = new BundleInfo("save000001", "1.0.0", BundleStatus.SUCCESS, new Date(), "hash1");
+        assertTrue(updater.saveBundleInfo("save000001", info));
+        final int afterFirstSave = countingPrefs.commitCalls.get();
+        assertTrue(updater.saveBundleInfo("save000001", info));
+        assertEquals("Idempotent saveBundleInfo must skip redundant commit", afterFirstSave, countingPrefs.commitCalls.get());
+        assertTrue(updater.saveBundleInfo("save000001", info.setStatus(BundleStatus.ERROR)));
+        assertEquals(afterFirstSave + 1, countingPrefs.commitCalls.get());
+    }
+
+    @Test
+    public void getMissingBundleFilesFastPathParityAndTraversalHardening() throws Exception {
+        final File cacheRoot = temporary.newFolder("cache");
+        final File cacheDownloads = new File(cacheRoot, "capgo_downloads");
+        assertTrue(cacheDownloads.mkdirs());
+        final File filesDir = temporary.newFolder("files");
+        final File currentBundle = new File(filesDir, "versions/curBundle1");
+        assertTrue(currentBundle.mkdirs());
+        final File outsideFile = temporary.newFile("outside_secret.txt");
+        final String secretContent = "TOP_SECRET_OUTSIDE";
+        Files.writeString(outsideFile.toPath(), secretContent);
+        final String secretHash = sha256(secretContent);
+
+        // 1. Cache fixtures: plain, .br stripped, .br legacy, empty SHA-256, empty mismatch, directory trap.
+        final String plainHash = sha256("plain-body");
+        Files.writeString(new File(cacheDownloads, plainHash + "_plain.js").toPath(), "plain-body");
+        final String brHash = sha256("br-body");
+        Files.writeString(new File(cacheDownloads, brHash + "_chunk.js").toPath(), "br-body");
+        final String legacyBrHash = sha256("legacy-br");
+        Files.writeString(new File(cacheDownloads, legacyBrHash + "_legacy.js.br").toPath(), "legacy-br");
+        Files.write(new File(cacheDownloads, CapgoUpdater.EMPTY_SHA256 + "_empty.js").toPath(), new byte[0]);
+        final String nonEmptyHash = sha256("not-empty");
+        Files.write(new File(cacheDownloads, nonEmptyHash + "_bad_empty.js").toPath(), new byte[0]);
+        final String dirTrapHash = sha256("dir-trap");
+        assertTrue(new File(cacheDownloads, dirTrapHash + "_dirtrap.js").mkdirs());
+
+        // 2. Current bundle fixtures: root file, nested files sharing parent dir, hash mismatch, symlinks (leaf & parent).
+        final String curRootHash = sha256("cur-root");
+        Files.writeString(new File(currentBundle, "index.html").toPath(), "cur-root");
+        final File curSub = new File(currentBundle, "assets/js");
+        assertTrue(curSub.mkdirs());
+        final String curSub1Hash = sha256("cur-sub-1");
+        final String curSub2Hash = sha256("cur-sub-2");
+        Files.writeString(new File(curSub, "a.js").toPath(), "cur-sub-1");
+        Files.writeString(new File(curSub, "b.js").toPath(), "cur-sub-2");
+        Files.writeString(new File(curSub, "tampered.js").toPath(), "wrong-bytes");
+        // Leaf symlink inside currentBundle (must be rejected even when target stays inside currentBundle!).
+        Files.createSymbolicLink(new File(curSub, "inroot_link.js").toPath(), new File(curSub, "a.js").toPath());
+        // Escaping leaf symlink in currentBundle.
+        Files.createSymbolicLink(new File(currentBundle, "escape_leaf.js").toPath(), outsideFile.toPath());
+        // Escaping parent directory symlink in currentBundle.
+        Files.createSymbolicLink(new File(currentBundle, "escape_dir").toPath(), outsideFile.getParentFile().toPath());
+
+        final AssetManager assets = mock(AssetManager.class);
+        when(assets.open(anyString())).thenThrow(new FileNotFoundException("no asset"));
+        final Activity ctx = mock(Activity.class);
+        when(ctx.getCacheDir()).thenReturn(cacheRoot);
+        when(ctx.getFilesDir()).thenReturn(filesDir);
+        when(ctx.getAssets()).thenReturn(assets);
+
+        updater.activity = ctx;
+        updater.documentsDir = filesDir;
+        countingPrefs.edit().putString("serverBasePath", currentBundle.getCanonicalPath()).commit();
+
+        // Phase A: filesDir/public does NOT exist.
+        final String publicOnlyHash = sha256("public-only");
+        final JSONArray manifest = new JSONArray()
+            .put(manifestEntry("plain.js", plainHash))
+            .put(manifestEntry("sub/chunk.js.br", brHash))
+            .put(manifestEntry("sub/legacy.js.br", legacyBrHash))
+            .put(manifestEntry("empty.js", CapgoUpdater.EMPTY_SHA256))
+            .put(manifestEntry("bad_empty.js", nonEmptyHash))
+            .put(manifestEntry("dirtrap.js", dirTrapHash))
+            .put(manifestEntry("index.html", curRootHash))
+            .put(manifestEntry("assets/js/a.js.br", curSub1Hash))
+            .put(manifestEntry("assets/js/b.js", curSub2Hash))
+            .put(manifestEntry("./assets/js/a.js", curSub1Hash))
+            .put(manifestEntry("assets/js/tampered.js", curSub1Hash))
+            .put(manifestEntry("assets/js/inroot_link.js", curSub1Hash))
+            .put(manifestEntry("escape_leaf.js", secretHash))
+            .put(manifestEntry("escape_dir/outside_secret.txt", secretHash))
+            .put(manifestEntry("pub/only.js", publicOnlyHash))
+            .put(manifestEntry("pub/inroot_pub_link.js", publicOnlyHash))
+            .put(manifestEntry("pub/escape_pub_link.js", secretHash))
+            .put(manifestEntry("pub/escape_pub_dir/outside_secret.txt", secretHash))
+            .put(manifestEntry("../outside_secret.txt", secretHash))
+            .put(manifestEntry("assets/../../outside_secret.txt", secretHash))
+            .put(manifestEntry("/etc/passwd", secretHash))
+            .put(manifestEntry("assets\\a.js", curSub1Hash))
+            .put(manifestEntry("assets/a\0.js", curSub1Hash))
+            .put(manifestEntry(".", curRootHash))
+            .put(manifestEntry(".br", curRootHash));
+
+        final Set<String> missingWithoutPublic = missingNames(updater.getMissingBundleFiles(manifest, ""));
+        // Reused without publicDir: plain, chunk.br, legacy.br, empty, index.html, a.js.br, b.js -> 7 reused, 18 missing.
+        assertFalse(missingWithoutPublic.contains("plain.js"));
+        assertFalse(missingWithoutPublic.contains("sub/chunk.js.br"));
+        assertFalse(missingWithoutPublic.contains("sub/legacy.js.br"));
+        assertFalse(missingWithoutPublic.contains("empty.js"));
+        assertFalse(missingWithoutPublic.contains("index.html"));
+        assertFalse(missingWithoutPublic.contains("assets/js/a.js.br"));
+        assertFalse(missingWithoutPublic.contains("assets/js/b.js"));
+        assertTrue(missingWithoutPublic.contains("bad_empty.js"));
+        assertTrue(missingWithoutPublic.contains("dirtrap.js"));
+        assertTrue(missingWithoutPublic.contains("./assets/js/a.js"));
+        assertTrue(missingWithoutPublic.contains("assets/js/tampered.js"));
+        assertTrue(missingWithoutPublic.contains("assets/js/inroot_link.js"));
+        assertTrue(missingWithoutPublic.contains("escape_leaf.js"));
+        assertTrue(missingWithoutPublic.contains("escape_dir/outside_secret.txt"));
+        assertTrue(missingWithoutPublic.contains("pub/only.js"));
+        assertTrue(missingWithoutPublic.contains("../outside_secret.txt"));
+        assertTrue(missingWithoutPublic.contains("assets/../../outside_secret.txt"));
+        assertTrue(missingWithoutPublic.contains("/etc/passwd"));
+        assertTrue(missingWithoutPublic.contains("assets\\a.js"));
+        assertTrue(missingWithoutPublic.contains("assets/a\0.js"));
+        assertTrue(missingWithoutPublic.contains("."));
+        assertTrue(missingWithoutPublic.contains(".br"));
+        assertEquals(18, missingWithoutPublic.size());
+
+        // Phase B: Create filesDir/public with matching file, in-root symlink, and escaping symlinks.
+        final File publicDir = new File(filesDir, "public");
+        final File pubSub = new File(publicDir, "pub");
+        assertTrue(pubSub.mkdirs());
+        final File pubTarget = new File(pubSub, "only.js");
+        Files.writeString(pubTarget.toPath(), "public-only");
+        Files.createSymbolicLink(new File(pubSub, "inroot_pub_link.js").toPath(), pubTarget.toPath());
+        Files.createSymbolicLink(new File(pubSub, "escape_pub_link.js").toPath(), outsideFile.toPath());
+        Files.createSymbolicLink(new File(pubSub, "escape_pub_dir").toPath(), outsideFile.getParentFile().toPath());
+
+        final Set<String> missingWithPublic = missingNames(updater.getMissingBundleFiles(manifest, ""));
+        assertFalse("Regular file in filesDir/public must be reused", missingWithPublic.contains("pub/only.js"));
+        assertFalse(
+            "In-root symlink in filesDir/public matches base resolveManifestBuiltinFile",
+            missingWithPublic.contains("pub/inroot_pub_link.js")
+        );
+        assertTrue("Escaping leaf symlink in filesDir/public must be rejected", missingWithPublic.contains("pub/escape_pub_link.js"));
+        assertTrue(
+            "Escaping dir symlink in filesDir/public must be rejected",
+            missingWithPublic.contains("pub/escape_pub_dir/outside_secret.txt")
+        );
+        assertEquals(16, missingWithPublic.size());
+    }
+}

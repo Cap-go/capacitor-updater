@@ -6351,14 +6351,29 @@ import UIKit
         UserDefaults.standard.synchronize()
     }
 
-    func resetIncompleteDownloadRetryCount(version: String) {
+    private func clearIncompleteDownloadRetryKeys(version: String) -> Bool {
         guard !version.isEmpty else {
-            return
+            return false
         }
-        UserDefaults.standard.removeObject(forKey: incompleteRetryCountPrefix + self.retryScopedVersion(version))
-        UserDefaults.standard.removeObject(forKey: incompleteRetryReservationPrefix + self.retryScopedVersion(version))
-        UserDefaults.standard.removeObject(forKey: self.integrityBlockedVersionKey(version: version))
-        UserDefaults.standard.synchronize()
+        let defaults = UserDefaults.standard
+        let scoped = self.retryScopedVersion(version)
+        let keys = [
+            incompleteRetryCountPrefix + scoped,
+            incompleteRetryReservationPrefix + scoped,
+            self.integrityBlockedVersionKey(version: version)
+        ]
+        var dirty = false
+        for key in keys where defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
+            dirty = true
+        }
+        return dirty
+    }
+
+    func resetIncompleteDownloadRetryCount(version: String) {
+        if self.clearIncompleteDownloadRetryKeys(version: version) {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     /// Persist that the next download of `version` replaces a failed or interrupted attempt, before the old
@@ -6513,12 +6528,23 @@ import UIKit
         !bundleId.isEmpty && UserDefaults.standard.bool(forKey: interruptedDownloadBundlePrefix + bundleId)
     }
 
-    func clearInterruptedDownloadBundle(bundleId: String) {
+    private func clearInterruptedDownloadBundleKey(bundleId: String) -> Bool {
         guard !bundleId.isEmpty else {
-            return
+            return false
         }
-        UserDefaults.standard.removeObject(forKey: interruptedDownloadBundlePrefix + bundleId)
-        UserDefaults.standard.synchronize()
+        let key = interruptedDownloadBundlePrefix + bundleId
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: key) != nil else {
+            return false
+        }
+        defaults.removeObject(forKey: key)
+        return true
+    }
+
+    func clearInterruptedDownloadBundle(bundleId: String) {
+        if self.clearInterruptedDownloadBundleKey(bundleId: bundleId) {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     static func shouldRetryDownloadForExistingBundle(
@@ -6807,13 +6833,31 @@ import UIKit
     }
 
     public func setSuccess(bundle: BundleInfo, autoDeletePrevious: Bool) {
-        self.setBundleStatus(id: bundle.getId(), status: BundleStatus.SUCCESS)
-        let versionName = bundle.getVersionName()
-        if !versionName.isEmpty {
-            self.resetIncompleteDownloadRetryCount(version: versionName)
-        }
-        self.clearInterruptedDownloadBundle(bundleId: bundle.getId())
+        let bundleId = bundle.getId()
         let fallback: BundleInfo = self.getFallbackBundle()
+        var defaultsDirty = false
+        if bundleId != BundleInfo.ID_BUILTIN && bundleId != BundleInfo.VERSION_UNKNOWN {
+            let hasStoredInfo = UserDefaults.standard.data(forKey: "\(bundleId)\(self.INFO_SUFFIX)") != nil
+            let alreadyPersistedSuccess = hasStoredInfo &&
+                fallback.getId() == bundleId &&
+                fallback.getStatus() == BundleStatus.SUCCESS.storedValue
+            if !alreadyPersistedSuccess {
+                let info = self.getBundleInfo(id: bundleId)
+                if !hasStoredInfo || info.getId() != bundleId || info.getStatus() != BundleStatus.SUCCESS.storedValue {
+                    logger.info("Setting status for bundle [\(bundleId)] to \(BundleStatus.SUCCESS)")
+                    if self.saveBundleInfo(id: bundleId, bundle: info.setStatus(status: BundleStatus.SUCCESS.storedValue)) {
+                        defaultsDirty = true
+                    }
+                }
+            }
+        }
+        let versionName = bundle.getVersionName()
+        if !versionName.isEmpty && self.clearIncompleteDownloadRetryKeys(version: versionName) {
+            defaultsDirty = true
+        }
+        if self.clearInterruptedDownloadBundleKey(bundleId: bundleId) {
+            defaultsDirty = true
+        }
         #if CAPGO_UPDATER_PREVIEW
         let previewFallback = self.getPreviewFallbackBundle()
         let fallbackIsPreviewFallback = previewFallback?.getId() == fallback.getId()
@@ -6830,7 +6874,7 @@ import UIKit
             !(nextBundle?.isDeleting() ?? true)
         let shouldDeletePrevious = autoDeletePrevious &&
             !fallback.isBuiltin() &&
-            previousFallbackId != bundle.getId() &&
+            previousFallbackId != bundleId &&
             !fallbackIsPreviewFallback &&
             !previousIsNext
         if shouldDeletePrevious {
@@ -6842,7 +6886,12 @@ import UIKit
             }
             UserDefaults.standard.synchronize()
         }
-        self.setFallbackBundle(fallback: bundle)
+        if self.updateFallbackBundleKey(fallback: bundle) {
+            defaultsDirty = true
+        }
+        if defaultsDirty {
+            UserDefaults.standard.synchronize()
+        }
         if shouldDeletePrevious {
             DispatchQueue.global(qos: .utility).async {
                 let res = self.delete(id: previousFallbackId)
@@ -7818,9 +7867,20 @@ import UIKit
         return self.getBundleInfo(id: id)
     }
 
+    private func updateFallbackBundleKey(fallback: BundleInfo?) -> Bool {
+        let targetId = fallback == nil ? BundleInfo.ID_BUILTIN : fallback!.getId()
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: self.FALLBACK_VERSION) == targetId {
+            return false
+        }
+        defaults.set(targetId, forKey: self.FALLBACK_VERSION)
+        return true
+    }
+
     private func setFallbackBundle(fallback: BundleInfo?) {
-        UserDefaults.standard.set(fallback == nil ? BundleInfo.ID_BUILTIN : fallback!.getId(), forKey: self.FALLBACK_VERSION)
-        UserDefaults.standard.synchronize()
+        if self.updateFallbackBundleKey(fallback: fallback) {
+            UserDefaults.standard.synchronize()
+        }
     }
 
     public func getNextBundle() -> BundleInfo? {
