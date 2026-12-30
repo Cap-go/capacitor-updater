@@ -359,13 +359,43 @@ export function isPublishedHeadVerified(publishedHeads, { headRefName, headRefOi
   return true;
 }
 
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+export function isUsableNpmMetadata(meta) {
+  return Boolean(
+    isPlainObject(meta) &&
+      isPlainObject(meta.versions) &&
+      Object.keys(meta.versions).length > 0 &&
+      isPlainObject(meta.distTags) &&
+      Object.keys(meta.distTags).length > 0,
+  );
+}
+
+export function normalizeNpmPackageMetadata(data, pkgName = '') {
+  const label = pkgName ? ` for ${pkgName}` : '';
+  if (!isPlainObject(data)) {
+    throw new Error(`Malformed npm registry response${label}: expected JSON object`);
+  }
+  const versions = data.versions;
+  const distTags = data['dist-tags'];
+  if (!isPlainObject(versions) || Object.keys(versions).length === 0) {
+    throw new Error(`Malformed npm registry response${label}: missing or empty versions map`);
+  }
+  if (!isPlainObject(distTags) || Object.keys(distTags).length === 0) {
+    throw new Error(`Malformed npm registry response${label}: missing or empty dist-tags map`);
+  }
+  return { distTags, versions };
+}
+
 export function isCandidateVersionAllowedByNpm({
   headVersion,
   targetMajor,
   npmVersions,
   npmDistTagVersion = '',
 }) {
-  if (!npmVersions || typeof npmVersions !== 'object') {
+  if (!isPlainObject(npmVersions) || Object.keys(npmVersions).length === 0) {
     return { ok: false, reason: 'npm-metadata-unavailable' };
   }
   if (Object.prototype.hasOwnProperty.call(npmVersions, headVersion)) {
@@ -831,6 +861,17 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   const distTagWrongMajor = Boolean(
     distTagVersion && distTagParsed && resolvedMajor != null && distTagParsed[0] !== resolvedMajor,
   );
+  if (!published && distTagWrongMajor) {
+    return {
+      action: 'open-issue',
+      reason: 'dist-tag-wrong-major',
+      branch,
+      version,
+      headSha,
+      npmTag,
+      distTagVersion,
+    };
+  }
   const distTagStrictlyNewer = Boolean(
     !published &&
       !distTagWrongMajor &&
@@ -840,7 +881,17 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
       distTagParsed[0] === resolvedMajor &&
       compareSemver(distTagVersion, version) > 0,
   );
-  if (distTagStrictlyNewer) {
+  const hasNewerPublishedSameMajor = Boolean(
+    !published &&
+      resolvedMajor != null &&
+      npmVersions &&
+      typeof npmVersions === 'object' &&
+      Object.keys(npmVersions).some((ver) => {
+        const parsed = parseVersionTriple(ver);
+        return parsed && parsed[0] === resolvedMajor && compareSemver(ver, version) > 0;
+      }),
+  );
+  if (distTagStrictlyNewer || hasNewerPublishedSameMajor) {
     return {
       action: 'open-issue',
       reason: 'npm-version-behind-dist-tag',
@@ -1433,12 +1484,12 @@ function inspectPublishRunJobs(repoSlug, runId, ghEnv, secrets) {
   return { stageSucceeded, stageSucceededAtMs, failedJobs };
 }
 
-async function fetchNpmPackageMetadata(pkgName) {
+export async function fetchNpmPackageMetadata(pkgName, fetchImpl = fetch) {
   const url = `https://registry.npmjs.org/${encodeURIComponent(pkgName)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEFAULT_FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
+    const response = await fetchImpl(url, {
       headers: { Accept: 'application/vnd.npm.install-v1+json' },
       signal: controller.signal,
     });
@@ -1446,13 +1497,64 @@ async function fetchNpmPackageMetadata(pkgName) {
       throw new Error(`npm registry returned HTTP ${response.status} for ${pkgName}`);
     }
     const data = await response.json();
-    return {
-      distTags: data['dist-tags'] || {},
-      versions: data.versions || {},
-    };
+    return normalizeNpmPackageMetadata(data, pkgName);
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function verifyLiveNpmForBranchMutation({
+  pkgName,
+  version,
+  expectedMajor,
+  npmTag,
+  tagExists,
+  fetchNpmMetadata = fetchNpmPackageMetadata,
+}) {
+  let liveNpmMeta;
+  try {
+    liveNpmMeta = await fetchNpmMetadata(pkgName);
+    if (!isUsableNpmMetadata(liveNpmMeta)) {
+      throw new Error(`Malformed npm registry metadata for ${pkgName}`);
+    }
+  } catch {
+    return { ok: false, action: 'wait', reason: 'npm-metadata-unavailable', liveNpmMeta: null };
+  }
+  const livePublished = Object.prototype.hasOwnProperty.call(liveNpmMeta.versions, version);
+  const liveDistTag = liveNpmMeta.distTags[npmTag] || '';
+  const liveDistTagParsed = parseVersionTriple(liveDistTag);
+  const resolvedMajor = expectedMajor != null && expectedMajor !== '' ? Number(expectedMajor) : null;
+  const liveDistTagWrongMajor = Boolean(
+    liveDistTag && liveDistTagParsed && resolvedMajor != null && liveDistTagParsed[0] !== resolvedMajor,
+  );
+  if (livePublished) {
+    if (!tagExists) {
+      return { ok: false, action: 'open-issue', reason: 'tag-missing-for-published-version', liveNpmMeta };
+    }
+    if (liveDistTagWrongMajor) {
+      return { ok: false, action: 'open-issue', reason: 'dist-tag-wrong-major', liveNpmMeta };
+    }
+    if (isDistTagSatisfyingVersion({ distTagVersion: liveDistTag, version, expectedMajor: resolvedMajor })) {
+      return { ok: false, action: 'ok', reason: 'published', liveNpmMeta };
+    }
+    return { ok: false, action: 'wait', reason: 'npm-published-during-run', liveNpmMeta };
+  }
+  const check = isCandidateVersionAllowedByNpm({
+    headVersion: version,
+    targetMajor: resolvedMajor,
+    npmVersions: liveNpmMeta.versions,
+    npmDistTagVersion: liveDistTag,
+  });
+  if (!check.ok) {
+    if (check.reason === 'npm-metadata-unavailable') {
+      return { ok: false, action: 'wait', reason: 'npm-metadata-unavailable', liveNpmMeta };
+    }
+    if (check.reason === 'npm-dist-tag-wrong-major') {
+      return { ok: false, action: 'open-issue', reason: 'dist-tag-wrong-major', liveNpmMeta };
+    }
+    return { ok: false, action: 'open-issue', reason: 'npm-version-behind-dist-tag', liveNpmMeta };
+  }
+  return { ok: true, liveNpmMeta };
 }
 
 function summarizeRunJobs(repoSlug, runId, ghEnv, secrets) {
@@ -1654,6 +1756,7 @@ async function reconcileOpenBackportPrs({
   const stateFile = v9Cfg.stateFile || '.github/v9-backport-state.json';
   const queueState = fetchBackportQueueState(repoSlug, stateBranch, stateFile, ghEnv, secrets);
   let merged = null;
+  let latestNpmMeta = isUsableNpmMetadata(npmMeta) ? npmMeta : null;
   const rerunIds = [];
   const errors = [];
 
@@ -1762,8 +1865,8 @@ async function reconcileOpenBackportPrs({
           failedJobs,
           failingChecks,
           pendingChecks,
-          npmVersions: npmMeta?.versions ?? null,
-          npmDistTagVersion: npmMeta?.distTags?.[targetNpmTag] || '',
+          npmVersions: isUsableNpmMetadata(latestNpmMeta) ? latestNpmMeta.versions : null,
+          npmDistTagVersion: isUsableNpmMetadata(latestNpmMeta) ? latestNpmMeta.distTags[targetNpmTag] || '' : '',
           requireNpmCheck: true,
         },
       );
@@ -1820,6 +1923,10 @@ async function reconcileOpenBackportPrs({
         let liveNpmMeta;
         try {
           liveNpmMeta = await fetchNpmMetadata(pkgName);
+          if (!isUsableNpmMetadata(liveNpmMeta)) {
+            throw new Error(`Malformed npm registry metadata for ${pkgName}`);
+          }
+          latestNpmMeta = liveNpmMeta;
         } catch (err) {
           const msg = redactSecrets(err?.message || String(err), secrets);
           console.log(`Skipping auto-merge of PR #${prNumber} (${headRefName}): live npm check failed (${msg}).`);
@@ -1828,8 +1935,8 @@ async function reconcileOpenBackportPrs({
         const liveNpmCheck = isCandidateVersionAllowedByNpm({
           headVersion,
           targetMajor,
-          npmVersions: liveNpmMeta?.versions ?? null,
-          npmDistTagVersion: liveNpmMeta?.distTags?.[targetNpmTag] || '',
+          npmVersions: liveNpmMeta.versions,
+          npmDistTagVersion: liveNpmMeta.distTags[targetNpmTag] || '',
         });
         if (!liveNpmCheck.ok) {
           console.log(
@@ -1893,7 +2000,7 @@ async function reconcileOpenBackportPrs({
     }
   }
 
-  return { merged, rerunIds, errors };
+  return { merged, rerunIds, errors, latestNpmMeta };
 }
 
 function formatAttentionIssueBody({ repoSlug, branch, version, headSha, npmTag, reason, runId, distTagValue, errorDetail }) {
@@ -1987,7 +2094,11 @@ export async function reconcileLtsReleases(options = {}) {
   let npmMetaError = null;
   try {
     npmMeta = await fetchNpmMetadataFn(pkgName);
+    if (!isUsableNpmMetadata(npmMeta)) {
+      throw new Error(`Malformed npm registry metadata for ${pkgName}`);
+    }
   } catch (err) {
+    npmMeta = null;
     npmMetaError = err;
     console.warn(`Warning: failed to fetch npm metadata for ${pkgName} before Phase 1: ${redactSecrets(err?.message || String(err), secrets)}`);
   }
@@ -2009,6 +2120,9 @@ export async function reconcileLtsReleases(options = {}) {
         pkgName,
         fetchNpmMetadata: fetchNpmMetadataFn,
       });
+      if (isUsableNpmMetadata(prOutcome?.latestNpmMeta)) {
+        npmMeta = prOutcome.latestNpmMeta;
+      }
       if (Array.isArray(prOutcome?.errors) && prOutcome.errors.length > 0) {
         errors.push(...prOutcome.errors);
       }
@@ -2102,7 +2216,15 @@ export async function reconcileLtsReleases(options = {}) {
             distTagParsed[0] === Number(expectedMajor) &&
             compareSemver(distTagVersion, version) > 0,
         );
-        if (!distTagStrictlyNewer && !(published && !tagExists)) {
+        const hasNewerPublishedSameMajor = Boolean(
+          !published &&
+            expectedMajor != null &&
+            Object.keys(npmMeta.versions).some((ver) => {
+              const parsed = parseVersionTriple(ver);
+              return parsed && parsed[0] === Number(expectedMajor) && compareSemver(ver, version) > 0;
+            }),
+        );
+        if (!distTagWrongMajor && !distTagStrictlyNewer && !hasNewerPublishedSameMajor && !(published && !tagExists)) {
           if (!tagExists) {
             const payload = runGhJson(
               ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
@@ -2195,6 +2317,46 @@ export async function reconcileLtsReleases(options = {}) {
         decision.action === 'rerun-failed-publish' ||
         decision.action === 'rerun-publish'
       ) {
+        const liveNpmCheck = await verifyLiveNpmForBranchMutation({
+          pkgName,
+          version,
+          expectedMajor,
+          npmTag,
+          tagExists,
+          fetchNpmMetadata: fetchNpmMetadataFn,
+        });
+        if (liveNpmCheck.liveNpmMeta) {
+          npmMeta = liveNpmCheck.liveNpmMeta;
+        }
+        if (!liveNpmCheck.ok) {
+          const updatedDecision = {
+            action: liveNpmCheck.action,
+            reason: liveNpmCheck.reason,
+            branch,
+            version,
+            headSha,
+            runId: decision.runId,
+          };
+          results[results.length - 1] = updatedDecision;
+          console.log(`${branch} (${version}): skipping ${decision.action} (${liveNpmCheck.reason}).`);
+          if (liveNpmCheck.action === 'open-issue') {
+            reportBranchAttention({
+              repoSlug,
+              branch,
+              version,
+              headSha,
+              npmTag,
+              reason: liveNpmCheck.reason,
+              runId: decision.runId,
+              distTagValue: npmMeta?.distTags?.[npmTag],
+              ghEnv,
+              secrets,
+              dryRun,
+              errors,
+            });
+          }
+          continue;
+        }
         if (decision.action === 'rerun-failed-publish' || decision.action === 'rerun-publish') {
           const liveTagCheck = verifyLiveTagForPublishRetry({
             repoSlug,
@@ -2300,6 +2462,44 @@ export async function reconcileLtsReleases(options = {}) {
       }
 
       if (decision.action === 'dispatch-bump') {
+        const liveNpmCheck = await verifyLiveNpmForBranchMutation({
+          pkgName,
+          version,
+          expectedMajor,
+          npmTag,
+          tagExists,
+          fetchNpmMetadata: fetchNpmMetadataFn,
+        });
+        if (liveNpmCheck.liveNpmMeta) {
+          npmMeta = liveNpmCheck.liveNpmMeta;
+        }
+        if (!liveNpmCheck.ok) {
+          const updatedDecision = {
+            action: liveNpmCheck.action,
+            reason: liveNpmCheck.reason,
+            branch,
+            version,
+            headSha,
+          };
+          results[results.length - 1] = updatedDecision;
+          console.log(`${branch} (${version}): skipping ${decision.action} (${liveNpmCheck.reason}).`);
+          if (liveNpmCheck.action === 'open-issue') {
+            reportBranchAttention({
+              repoSlug,
+              branch,
+              version,
+              headSha,
+              npmTag,
+              reason: liveNpmCheck.reason,
+              distTagValue: npmMeta?.distTags?.[npmTag],
+              ghEnv,
+              secrets,
+              dryRun,
+              errors,
+            });
+          }
+          continue;
+        }
         const liveBumpCheck = verifyLiveBranchForBumpAction({
           action: decision.action,
           repoSlug,
@@ -3474,7 +3674,7 @@ async function runSelfTestAsync() {
       branchFilter: 'all',
       runV9Backport: false,
       dryRun: true,
-      fetchNpmMetadata: async () => ({ versions: {}, distTags: {} }),
+      fetchNpmMetadata: async () => ({ versions: { '8.54.12': {} }, distTags: { 'lts-v8': '8.54.12' } }),
       reconcilePrs: async () => {
         phase1Calls += 1;
         return { merged: null, rerunIds: [], errors: [] };
@@ -4099,6 +4299,139 @@ async function runSelfTestAsync() {
   assert.throws(() => parseCliArgs(['--branch']), /--branch requires a value/);
   assert.equal(parseCliArgs(['--branch=v8']).branchFilter, 'v8');
   assert.equal(parseCliArgs(['--branch', ' v8 ']).branchFilter, 'v8');
+
+  // 19. Strict npm metadata validation through fetchNpmPackageMetadata
+  await assert.rejects(
+    fetchNpmPackageMetadata('@capgo/capacitor-updater', async () => ({ ok: true, json: async () => ({}) })),
+    /Malformed npm registry response/,
+  );
+  await assert.rejects(
+    fetchNpmPackageMetadata('@capgo/capacitor-updater', async () => ({
+      ok: true,
+      json: async () => ({ versions: {}, 'dist-tags': { latest: '9.0.0' } }),
+    })),
+    /Malformed npm registry response/,
+  );
+  await assert.rejects(
+    fetchNpmPackageMetadata('@capgo/capacitor-updater', async () => ({
+      ok: true,
+      json: async () => ({ versions: { '8.54.12': {} } }),
+    })),
+    /Malformed npm registry response/,
+  );
+  const validMeta = await fetchNpmPackageMetadata('@capgo/capacitor-updater', async () => ({
+    ok: true,
+    json: async () => ({ versions: { '8.54.12': {} }, 'dist-tags': { 'lts-v8': '8.54.12' } }),
+  }));
+  assert.equal(isUsableNpmMetadata(validMeta), true);
+  assert.deepEqual(
+    isCandidateVersionAllowedByNpm({
+      headVersion: '8.54.13',
+      targetMajor: 8,
+      npmVersions: {},
+      npmDistTagVersion: '',
+    }),
+    { ok: false, reason: 'npm-metadata-unavailable' },
+  );
+
+  // 20. Unpublished wrong-major channel and higher published same-major version block retries (tagged & untagged)
+  for (const tagExistsFlag of [false, true]) {
+    assert.equal(
+      evaluateBranchReleaseState(
+        {
+          branch: 'v8',
+          npmTag: 'lts-v8',
+          headSha: tagCommit,
+          headCommittedAtMs: now - 30 * 60_000,
+          version: '8.54.13',
+          tagExists: tagExistsFlag,
+          tagCommitSha: tagExistsFlag ? tagCommit : '',
+          npmVersions: { '8.54.12': {} },
+          npmDistTags: { 'lts-v8': '9.0.0' },
+          bumpRuns: [],
+          publishRuns: [],
+        },
+        branchCtx,
+      ).reason,
+      'dist-tag-wrong-major',
+    );
+    assert.equal(
+      evaluateBranchReleaseState(
+        {
+          branch: 'v8',
+          npmTag: 'lts-v8',
+          headSha: tagCommit,
+          headCommittedAtMs: now - 30 * 60_000,
+          version: '8.54.13',
+          tagExists: tagExistsFlag,
+          tagCommitSha: tagExistsFlag ? tagCommit : '',
+          npmVersions: { '8.54.12': {}, '8.54.15': {} },
+          npmDistTags: { 'lts-v8': '8.54.12' },
+          bumpRuns: [],
+          publishRuns: [],
+        },
+        branchCtx,
+      ).reason,
+      'npm-version-behind-dist-tag',
+    );
+  }
+
+  // 21. Two-read live npm recheck before branch mutations covers untagged, tagged, published, and malformed responses
+  for (const tagExistsFlag of [false, true]) {
+    const advancedCheck = await verifyLiveNpmForBranchMutation({
+      pkgName: '@capgo/capacitor-updater',
+      version: '8.54.13',
+      expectedMajor: 8,
+      npmTag: 'lts-v8',
+      tagExists: tagExistsFlag,
+      fetchNpmMetadata: async () => ({
+        versions: { '8.54.12': {}, '8.54.14': {} },
+        distTags: { 'lts-v8': '8.54.14' },
+      }),
+    });
+    assert.equal(advancedCheck.ok, false);
+    assert.equal(advancedCheck.action, 'open-issue');
+    assert.equal(advancedCheck.reason, 'npm-version-behind-dist-tag');
+  }
+  const publishedUntagged = await verifyLiveNpmForBranchMutation({
+    pkgName: '@capgo/capacitor-updater',
+    version: '8.54.13',
+    expectedMajor: 8,
+    npmTag: 'lts-v8',
+    tagExists: false,
+    fetchNpmMetadata: async () => ({
+      versions: { '8.54.13': {}, '8.54.14': {} },
+      distTags: { 'lts-v8': '8.54.14' },
+    }),
+  });
+  assert.equal(publishedUntagged.ok, false);
+  assert.equal(publishedUntagged.action, 'open-issue');
+  assert.equal(publishedUntagged.reason, 'tag-missing-for-published-version');
+  const publishedTagged = await verifyLiveNpmForBranchMutation({
+    pkgName: '@capgo/capacitor-updater',
+    version: '8.54.13',
+    expectedMajor: 8,
+    npmTag: 'lts-v8',
+    tagExists: true,
+    fetchNpmMetadata: async () => ({
+      versions: { '8.54.13': {}, '8.54.14': {} },
+      distTags: { 'lts-v8': '8.54.14' },
+    }),
+  });
+  assert.equal(publishedTagged.ok, false);
+  assert.equal(publishedTagged.action, 'ok');
+  assert.equal(publishedTagged.reason, 'published');
+  const malformedLive = await verifyLiveNpmForBranchMutation({
+    pkgName: '@capgo/capacitor-updater',
+    version: '8.54.13',
+    expectedMajor: 8,
+    npmTag: 'lts-v8',
+    tagExists: true,
+    fetchNpmMetadata: (pkg) => fetchNpmPackageMetadata(pkg, async () => ({ ok: true, json: async () => ({}) })),
+  });
+  assert.equal(malformedLive.ok, false);
+  assert.equal(malformedLive.action, 'wait');
+  assert.equal(malformedLive.reason, 'npm-metadata-unavailable');
 
   console.log('reconcile-lts-publish self-test passed');
 }
