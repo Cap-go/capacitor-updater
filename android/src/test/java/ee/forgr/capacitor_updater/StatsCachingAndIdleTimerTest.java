@@ -20,6 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -133,6 +134,7 @@ public class StatsCachingAndIdleTimerTest {
         final AtomicInteger statusCode = new AtomicInteger(200);
         final List<List<String>> receivedBatches = new CopyOnWriteArrayList<>();
         final AtomicInteger requestCount = new AtomicInteger();
+        final AtomicReference<CountDownLatch> responseGate = new AtomicReference<>();
 
         server = new MockWebServer();
         server.setDispatcher(
@@ -149,6 +151,14 @@ public class StatsCachingAndIdleTimerTest {
                         receivedBatches.add(actions);
                     } catch (final Exception e) {
                         throw new IllegalStateException(e);
+                    }
+                    final CountDownLatch gate = responseGate.get();
+                    if (gate != null) {
+                        try {
+                            gate.await(5, TimeUnit.SECONDS);
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
                     }
                     return new MockResponse().setResponseCode(statusCode.get()).setBody("{}");
                 }
@@ -170,9 +180,13 @@ public class StatsCachingAndIdleTimerTest {
             assertFalse("Timer must not run before any event is enqueued", updater.isStatsFlushTimerActiveForTests());
 
             // 1. Enqueue event -> timer starts, delivers batch, and stops once drained.
+            final CountDownLatch firstResponseGate = new CountDownLatch(1);
+            responseGate.set(firstResponseGate);
             final CountDownLatch firstSent = new CountDownLatch(1);
             assertTrue(updater.enqueueStats("first_launch", "1.0.0", "", Collections.emptyMap(), firstSent::countDown));
             assertTrue("Timer must start when an event is queued", updater.isStatsFlushTimerActiveForTests());
+            firstResponseGate.countDown();
+            responseGate.compareAndSet(firstResponseGate, null);
             assertTrue("First stat must flush", firstSent.await(5, TimeUnit.SECONDS));
 
             waitUntil("Timer must stop once queue drains", 2000L, () -> !updater.isStatsFlushTimerActiveForTests());
@@ -185,9 +199,13 @@ public class StatsCachingAndIdleTimerTest {
             assertEquals(requestsAfterFirstDrain, requestCount.get());
 
             // 2. Enqueue a new event after idle stop -> timer restarts, delivers, and stops again.
+            final CountDownLatch secondResponseGate = new CountDownLatch(1);
+            responseGate.set(secondResponseGate);
             final CountDownLatch secondSent = new CountDownLatch(1);
             assertTrue(updater.enqueueStats("after_idle", "1.0.0", "", Collections.emptyMap(), secondSent::countDown));
             assertTrue("Timer must restart on new event", updater.isStatsFlushTimerActiveForTests());
+            secondResponseGate.countDown();
+            responseGate.compareAndSet(secondResponseGate, null);
             assertTrue("Second stat must flush", secondSent.await(5, TimeUnit.SECONDS));
             waitUntil("Timer must stop again after second drain", 2000L, () -> !updater.isStatsFlushTimerActiveForTests());
 
@@ -213,6 +231,10 @@ public class StatsCachingAndIdleTimerTest {
             waitUntil("Timer must stop after permanent drop drains queue", 2000L, () -> !updater.isStatsFlushTimerActiveForTests());
             assertEquals(0, updater.pendingStatsCount());
         } finally {
+            final CountDownLatch pendingGate = responseGate.getAndSet(null);
+            if (pendingGate != null) {
+                pendingGate.countDown();
+            }
             updater.shutdown(false);
         }
     }

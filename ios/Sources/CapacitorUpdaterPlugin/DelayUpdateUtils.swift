@@ -302,11 +302,11 @@ public class DelayUpdateUtils {
 
     // MARK: - Helper methods
 
-    static func parseDateCondition(_ value: String) -> Date? {
-        if let parsed = value.utf8.withContiguousStorageIfAvailable({ parseDateConditionBytes($0) }) {
+    static func parseDateCondition(_ value: String, timeZone: TimeZone = .current) -> Date? {
+        if let parsed = value.utf8.withContiguousStorageIfAvailable({ parseDateConditionBytes($0, timeZone: timeZone) }) {
             return parsed
         }
-        return Array(value.utf8).withUnsafeBufferPointer { parseDateConditionBytes($0) }
+        return Array(value.utf8).withUnsafeBufferPointer { parseDateConditionBytes($0, timeZone: timeZone) }
     }
 
     static func isValidDelayCondition(kind: String, value: String?) -> Bool {
@@ -359,7 +359,9 @@ public class DelayUpdateUtils {
 }
 
 private extension DelayUpdateUtils {
-    static func parseDateConditionBytes(_ bytes: UnsafeBufferPointer<UInt8>) -> Date? {
+    static let laterDstProbeSeconds: Int64 = 3 * 3_600
+
+    static func parseDateConditionBytes(_ bytes: UnsafeBufferPointer<UInt8>, timeZone: TimeZone = .current) -> Date? {
         let count = bytes.count
         guard count >= 19,
               bytes[4] == 0x2D, // '-'
@@ -393,7 +395,7 @@ private extension DelayUpdateUtils {
             + Int64(hour * 3_600 + minute * 60 + second)
 
         if idx == count {
-            return dateFromLocalCivil(utcSeconds: utcSeconds, millis: millis)
+            return dateFromLocalCivil(utcSeconds: utcSeconds, millis: millis, timeZone: timeZone)
         }
 
         guard let offsetSeconds = parseTimezoneOffsetSeconds(bytes, from: idx) else {
@@ -505,15 +507,23 @@ private extension DelayUpdateUtils {
         return era * 146_097 + doe - 719_468
     }
 
-    static func dateFromLocalCivil(utcSeconds: Int64, millis: Int) -> Date? {
-        let timeZone = TimeZone.current
+    static func dateFromLocalCivil(utcSeconds: Int64, millis: Int, timeZone: TimeZone = .current) -> Date? {
         let offset1 = Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(utcSeconds))))
         var candidate = utcSeconds - offset1
-        let offset2 = Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate))))
-        if offset2 != offset1 {
-            candidate = utcSeconds - offset2
-            if Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate)))) != offset2 {
+        let resolvedOffset = Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate))))
+        if resolvedOffset != offset1 {
+            candidate = utcSeconds - resolvedOffset
+            if Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate)))) != resolvedOffset {
                 return nil
+            }
+        }
+        let laterOffset = Int64(
+            timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(candidate + laterDstProbeSeconds)))
+        )
+        if laterOffset < resolvedOffset {
+            let laterCandidate = utcSeconds - laterOffset
+            if Int64(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: Double(laterCandidate)))) == laterOffset {
+                candidate = laterCandidate
             }
         }
         return Date(timeIntervalSince1970: Double(candidate) + Double(millis) / 1000.0)

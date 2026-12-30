@@ -485,15 +485,25 @@ public class DelayUpdateUtils {
         return era * 146_097L + doe - 719_468L;
     }
 
+    private static final long LATER_DST_PROBE_MILLIS = 3L * 3_600_000L;
+
     private static Date dateFromLocalCivil(long utcMillis) {
         final TimeZone tz = TimeZone.getDefault();
         final int offset1 = tz.getOffset(utcMillis);
         long candidate = utcMillis - offset1;
-        final int offset2 = tz.getOffset(candidate);
-        if (offset2 != offset1) {
-            candidate = utcMillis - offset2;
-            if (tz.getOffset(candidate) != offset2) {
+        final int resolvedOffset = tz.getOffset(candidate);
+        if (resolvedOffset != offset1) {
+            candidate = utcMillis - resolvedOffset;
+            if (tz.getOffset(candidate) != resolvedOffset) {
                 return null;
+            }
+        }
+        final long probeDelta = Math.max(LATER_DST_PROBE_MILLIS, Math.abs((long) tz.getDSTSavings()));
+        final int laterOffset = tz.getOffset(candidate + probeDelta);
+        if (laterOffset < resolvedOffset) {
+            final long laterCandidate = utcMillis - laterOffset;
+            if (tz.getOffset(laterCandidate) == laterOffset) {
+                candidate = laterCandidate;
             }
         }
         return new Date(candidate);

@@ -287,6 +287,43 @@ public class DelayUpdateUtilsTest {
             Date afterGap = DelayUpdateUtils.parseDateCondition("2026-03-08T03:30:00");
             assertNotNull(afterGap);
             assertEquals(DelayUpdateUtils.parseDateCondition("2026-03-08T03:30:00-04:00").getTime(), afterGap.getTime());
+
+            // Fall-back overlap in America/New_York resolves repeated local times to standard time (later UTC instant)
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2027-11-07T04:30:00Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2027-11-07T00:30:00").getTime()
+            );
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2027-11-07T06:30:00Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2027-11-07T01:30:00").getTime()
+            );
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2027-11-07T06:30:00.456Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2027-11-07T01:30:00.456").getTime()
+            );
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2027-11-07T07:30:00Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2027-11-07T02:30:00").getTime()
+            );
+
+            // Fall-back overlap and spring-forward gap in Europe/Berlin
+            TimeZone.setDefault(TimeZone.getTimeZone("Europe/Berlin"));
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2027-10-30T23:30:00Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2027-10-31T01:30:00").getTime()
+            );
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2027-10-31T01:30:00Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2027-10-31T02:30:00").getTime()
+            );
+            assertEquals(
+                DelayUpdateUtils.parseDateCondition("2027-10-31T02:30:00Z").getTime(),
+                DelayUpdateUtils.parseDateCondition("2027-10-31T03:30:00").getTime()
+            );
+            assertNull(DelayUpdateUtils.parseDateCondition("2027-03-28T02:30:00"));
+            Date berlinAfterGap = DelayUpdateUtils.parseDateCondition("2027-03-28T03:30:00");
+            assertNotNull(berlinAfterGap);
+            assertEquals(DelayUpdateUtils.parseDateCondition("2027-03-28T01:30:00Z").getTime(), berlinAfterGap.getTime());
         } finally {
             TimeZone.setDefault(originalTz);
         }

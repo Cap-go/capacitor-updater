@@ -901,6 +901,51 @@ extension BundleHardeningTests {
         }
     }
 
+    func testDelayUpdateUtilsDstOverlapAndGapResolution() throws {
+        let newYork = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2027-11-07T00:30:00", timeZone: newYork),
+            DelayUpdateUtils.parseDateCondition("2027-11-07T04:30:00Z")
+        )
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2027-11-07T01:30:00", timeZone: newYork),
+            DelayUpdateUtils.parseDateCondition("2027-11-07T06:30:00Z")
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2027-11-07T01:30:00.456", timeZone: newYork)).timeIntervalSince1970,
+            try XCTUnwrap(DelayUpdateUtils.parseDateCondition("2027-11-07T06:30:00.456Z")).timeIntervalSince1970,
+            accuracy: 0.0005
+        )
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2027-11-07T02:30:00", timeZone: newYork),
+            DelayUpdateUtils.parseDateCondition("2027-11-07T07:30:00Z")
+        )
+        XCTAssertNil(DelayUpdateUtils.parseDateCondition("2026-03-08T02:30:00", timeZone: newYork))
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2026-03-08T03:30:00", timeZone: newYork),
+            DelayUpdateUtils.parseDateCondition("2026-03-08T07:30:00Z")
+        )
+
+        let berlin = try XCTUnwrap(TimeZone(identifier: "Europe/Berlin"))
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2027-10-31T01:30:00", timeZone: berlin),
+            DelayUpdateUtils.parseDateCondition("2027-10-30T23:30:00Z")
+        )
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2027-10-31T02:30:00", timeZone: berlin),
+            DelayUpdateUtils.parseDateCondition("2027-10-31T01:30:00Z")
+        )
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2027-10-31T03:30:00", timeZone: berlin),
+            DelayUpdateUtils.parseDateCondition("2027-10-31T02:30:00Z")
+        )
+        XCTAssertNil(DelayUpdateUtils.parseDateCondition("2027-03-28T02:30:00", timeZone: berlin))
+        XCTAssertEqual(
+            DelayUpdateUtils.parseDateCondition("2027-03-28T03:30:00", timeZone: berlin),
+            DelayUpdateUtils.parseDateCondition("2027-03-28T01:30:00Z")
+        )
+    }
+
     func testDelayUpdateUtilsSkipsRedundantWritesWhenUnchangedAndAbsent() throws {
         let utils = DelayUpdateUtils(
             currentVersionNative: try CapgoSemanticVersion("1.0.0"),
