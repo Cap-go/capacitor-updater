@@ -900,6 +900,7 @@ final class NetworkTransportTests: XCTestCase {
         /// Status of one request from its file name and the virtual time; nil is a lost connection.
         var status: (String, TimeInterval) -> Int? = { _, _ in 200 }
         var onPause: (TimeInterval) -> Void = { _ in /* Nothing to observe by default. */ }
+        /// Called after a file was saved.
         var onProgress: () -> Void = { /* Nothing to observe by default. */ }
 
         var now: TimeInterval {
@@ -922,7 +923,10 @@ final class NetworkTransportTests: XCTestCase {
 
         func useVirtualTime() {
             manifestRetryClock = { [weak self] in self?.now ?? 0 }
-            notifyDownloadRaw = { [weak self] _, _, _, _ in self?.onProgress() }
+            notifyDownloadRaw = { [weak self] _, percent, _, _ in
+                // The start (0) and end (100) events are not file progress, and the start event can arrive late.
+                if percent > 0 && percent < 100 { self?.onProgress() }
+            }
             manifestRetryPause = { [weak self] seconds in
                 self?.advance(seconds)
                 self?.onPause(seconds)
