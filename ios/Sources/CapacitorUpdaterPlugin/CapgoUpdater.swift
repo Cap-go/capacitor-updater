@@ -7018,6 +7018,17 @@ import UIKit
         self.hasStoredBundleInfo(id: id) && self.bundleExists(id: id)
     }
 
+    func hasListedBundleEntry(id: String) -> Bool {
+        let entry: URL
+        do {
+            entry = try self.getBundleDirectory(id: id)
+        } catch {
+            return false
+        }
+        var entryStat = stat()
+        return lstat(entry.path, &entryStat) == 0
+    }
+
     func bundleExists(id: String) -> Bool {
         let destPersist: URL
         do {
@@ -7025,14 +7036,13 @@ import UIKit
         } catch {
             return false
         }
-        let fileManager = FileManager.default
-        var destIsDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: destPersist.path, isDirectory: &destIsDir), destIsDir.boolValue else {
+        var destStat = stat()
+        guard lstat(destPersist.path, &destStat) == 0, (destStat.st_mode & S_IFMT) == S_IFDIR else {
             return false
         }
         let indexPersist: URL = destPersist.appendingPathComponent("index.html")
         var indexIsDir: ObjCBool = false
-        guard fileManager.fileExists(atPath: indexPersist.path, isDirectory: &indexIsDir), !indexIsDir.boolValue else {
+        guard FileManager.default.fileExists(atPath: indexPersist.path, isDirectory: &indexIsDir), !indexIsDir.boolValue else {
             return false
         }
         let bundleIndo: BundleInfo = self.getBundleInfo(id: id)

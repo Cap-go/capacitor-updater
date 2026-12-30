@@ -768,13 +768,13 @@ public class CapacitorUpdaterUnitTest {
         }
 
         @Override
-        boolean bundleExists(final String id) {
+        boolean hasListedBundleEntry(final String id) {
             for (final BundleInfo bundle : this.listedBundles) {
-                if (bundle != null && bundle.getId().equals(id) && !bundle.isDeleted() && !bundle.isDeleting()) {
+                if (bundle != null && bundle.getId().equals(id)) {
                     return true;
                 }
             }
-            return this.documentsDir != null && super.bundleExists(id);
+            return this.documentsDir != null && super.hasListedBundleEntry(id);
         }
 
         @Override

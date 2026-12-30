@@ -308,7 +308,7 @@ public class AndroidPluginHardeningTest {
             when(updater.getCurrentBundle()).thenReturn(current);
             when(updater.setPreviewFallbackBundle(BundleInfo.ID_BUILTIN)).thenReturn(true);
             when(updater.getBundleInfo("prev-1")).thenReturn(previewBundle);
-            when(updater.bundleExists("prev-1")).thenReturn(true);
+            when(updater.hasListedBundleEntry("prev-1")).thenReturn(true);
             when(updater.list(false)).thenReturn(List.of(previewBundle));
             when(updater.set("prev-1")).thenReturn(false);
 
@@ -352,7 +352,7 @@ public class AndroidPluginHardeningTest {
             when(updater.getCurrentBundle()).thenReturn(current);
             when(updater.setPreviewFallbackBundle(BundleInfo.ID_BUILTIN)).thenReturn(false);
             when(updater.getBundleInfo("prev-fb")).thenReturn(previewBundle);
-            when(updater.bundleExists("prev-fb")).thenReturn(true);
+            when(updater.hasListedBundleEntry("prev-fb")).thenReturn(true);
             when(updater.list(false)).thenReturn(List.of(previewBundle));
 
             plugin.implementation = updater;
@@ -667,7 +667,7 @@ public class AndroidPluginHardeningTest {
             when(updater.setPreviewFallbackBundle(BundleInfo.ID_BUILTIN)).thenReturn(true);
             when(updater.captureResetState()).thenReturn(previousState);
             when(updater.getBundleInfo("prev-2")).thenReturn(previewBundle);
-            when(updater.bundleExists("prev-2")).thenReturn(true);
+            when(updater.hasListedBundleEntry("prev-2")).thenReturn(true);
             when(updater.list(false)).thenReturn(List.of(previewBundle));
             when(updater.set("prev-2")).thenReturn(true);
 

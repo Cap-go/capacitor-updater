@@ -3,12 +3,11 @@ import XCTest
 @testable import CapacitorUpdaterPlugin
 
 final class PreviewLookupPerformanceTests: XCTestCase {
-    #if CAPGO_UPDATER_PREVIEW
     private final class CountingPreviewCapgoUpdater: CapgoUpdater {
         let isolatedLibraryDir: URL
         var currentBundleIdValue = "current-ok"
         var listCalls = 0
-        var bundleExistsCalls = 0
+        var hasListedBundleEntryCalls = 0
 
         init(isolatedLibraryDir: URL) {
             self.isolatedLibraryDir = isolatedLibraryDir
@@ -28,14 +27,22 @@ final class PreviewLookupPerformanceTests: XCTestCase {
             return super.list(raw: raw)
         }
 
-        override func bundleExists(id: String) -> Bool {
-            bundleExistsCalls += 1
-            return super.bundleExists(id: id)
+        override func hasListedBundleEntry(id: String) -> Bool {
+            hasListedBundleEntryCalls += 1
+            return super.hasListedBundleEntry(id: id)
         }
 
         deinit {
             // SwiftLint required_deinit; no owned resources to release.
         }
+    }
+
+    private struct BundleFixture {
+        let id: String
+        let version: String
+        let status: BundleStatus
+        let createDir: Bool
+        let createIndex: Bool
     }
 
     private let previewSessionsKey = "CapacitorUpdater.previewSessions"
@@ -70,14 +77,6 @@ final class PreviewLookupPerformanceTests: XCTestCase {
         try super.tearDownWithError()
     }
 
-    private struct BundleFixture {
-        let id: String
-        let version: String
-        let status: BundleStatus
-        let createDir: Bool
-        let createIndex: Bool
-    }
-
     private func seedBundle(updater: CountingPreviewCapgoUpdater, fixture: BundleFixture) throws {
         if fixture.createDir {
             let dir = try updater.getBundleDirectory(id: fixture.id)
@@ -97,7 +96,43 @@ final class PreviewLookupPerformanceTests: XCTestCase {
         seededIds.append(fixture.id)
     }
 
-    func testEmptyPreviewSessionsSkipsListAndBundleExists() throws {
+    func testBundleExistsRejectsSymlinkedBundleDirectory() throws {
+        let dir = try XCTUnwrap(tempLibraryDir)
+        let updater = CountingPreviewCapgoUpdater(isolatedLibraryDir: dir)
+        let realId = "\(salt)rl"
+        let symlinkId = "\(salt)sy"
+        try seedBundle(
+            updater: updater,
+            fixture: BundleFixture(id: realId, version: "1.0.0", status: .SUCCESS, createDir: true, createIndex: true)
+        )
+
+        let outsideTarget = dir.appendingPathComponent("outside-target")
+        try FileManager.default.createDirectory(at: outsideTarget, withIntermediateDirectories: true)
+        try Data("<html></html>".utf8).write(to: outsideTarget.appendingPathComponent("index.html"))
+
+        let symlinkDest = try updater.getBundleDirectory(id: symlinkId)
+        try FileManager.default.createDirectory(
+            at: symlinkDest.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createSymbolicLink(at: symlinkDest, withDestinationURL: outsideTarget)
+        try seedBundle(
+            updater: updater,
+            fixture: BundleFixture(
+                id: symlinkId,
+                version: "1.0.1",
+                status: .SUCCESS,
+                createDir: false,
+                createIndex: false
+            )
+        )
+
+        XCTAssertTrue(updater.bundleExists(id: realId))
+        XCTAssertFalse(updater.bundleExists(id: symlinkId))
+    }
+
+    #if CAPGO_UPDATER_PREVIEW
+    func testEmptyPreviewSessionsSkipsListAndEntryChecks() throws {
         let dir = try XCTUnwrap(tempLibraryDir)
         let updater = CountingPreviewCapgoUpdater(isolatedLibraryDir: dir)
         let plugin = CapacitorUpdaterPlugin()
@@ -107,14 +142,15 @@ final class PreviewLookupPerformanceTests: XCTestCase {
 
         XCTAssertTrue(previews.isEmpty)
         XCTAssertEqual(updater.listCalls, 0)
-        XCTAssertEqual(updater.bundleExistsCalls, 0)
+        XCTAssertEqual(updater.hasListedBundleEntryCalls, 0)
     }
 
-    func testPreviewLookupsMatchAvailabilitySemanticsWithoutScanningAllBundles() throws {
+    func testPreviewLookupsMatchListParityWithoutScanningAllBundles() throws {
         let dir = try XCTUnwrap(tempLibraryDir)
         let updater = CountingPreviewCapgoUpdater(isolatedLibraryDir: dir)
         let currentId = "\(salt)cu"
         let pendingId = "\(salt)pe"
+        let deletingId = "\(salt)dg"
         let errorId = "\(salt)er"
         let deletedId = "\(salt)de"
         let missingDirId = "\(salt)mi"
@@ -124,6 +160,7 @@ final class PreviewLookupPerformanceTests: XCTestCase {
         let fixtures = [
             BundleFixture(id: currentId, version: "2.0.0", status: .SUCCESS, createDir: true, createIndex: true),
             BundleFixture(id: pendingId, version: "1.5.0", status: .PENDING, createDir: true, createIndex: true),
+            BundleFixture(id: deletingId, version: "1.6.0", status: .DELETING, createDir: true, createIndex: true),
             BundleFixture(id: errorId, version: "1.1.0", status: .ERROR, createDir: true, createIndex: true),
             BundleFixture(id: deletedId, version: "1.2.0", status: .DELETED, createDir: true, createIndex: true),
             BundleFixture(id: missingDirId, version: "1.3.0", status: .SUCCESS, createDir: false, createIndex: false),
@@ -137,10 +174,11 @@ final class PreviewLookupPerformanceTests: XCTestCase {
             BundleInfo.ID_BUILTIN: ["name": "Builtin", "lastUsedAt": "2026-01-01T00:00:00.000Z"],
             currentId: ["name": "Current", "lastUsedAt": "2026-01-03T00:00:00.000Z"],
             pendingId: ["name": "Pending", "lastUsedAt": "2026-01-02T00:00:00.000Z"],
+            deletingId: ["name": "Deleting", "lastUsedAt": "2026-01-01T12:00:00.000Z"],
             errorId: ["name": "Error"],
             deletedId: ["name": "Deleted"],
             missingDirId: ["name": "MissingDir"],
-            missingIndexId: ["name": "MissingIndex"]
+            missingIndexId: ["name": "MissingIndex", "lastUsedAt": "2026-01-01T06:00:00.000Z"]
         ], forKey: previewSessionsKey)
 
         let plugin = CapacitorUpdaterPlugin()
@@ -149,20 +187,21 @@ final class PreviewLookupPerformanceTests: XCTestCase {
 
         let previews = plugin.listPreviewInfos(cleanup: false)
         let listedIds = Set(previews.compactMap { $0["id"] as? String })
-        XCTAssertEqual(listedIds, Set([BundleInfo.ID_BUILTIN, currentId, pendingId]))
+        XCTAssertEqual(listedIds, Set([BundleInfo.ID_BUILTIN, currentId, pendingId, deletingId, missingIndexId]))
         XCTAssertEqual(previews.first?["id"] as? String, currentId)
         XCTAssertEqual(previews.first?["isActive"] as? Bool, true)
 
         XCTAssertNotNil(plugin.storedPreviewInfo(id: BundleInfo.ID_BUILTIN))
         XCTAssertNotNil(plugin.storedPreviewInfo(id: currentId))
         XCTAssertNotNil(plugin.storedPreviewInfo(id: pendingId))
+        XCTAssertNotNil(plugin.storedPreviewInfo(id: deletingId))
+        XCTAssertNotNil(plugin.storedPreviewInfo(id: missingIndexId))
         XCTAssertNil(plugin.storedPreviewInfo(id: errorId))
         XCTAssertNil(plugin.storedPreviewInfo(id: deletedId))
         XCTAssertNil(plugin.storedPreviewInfo(id: missingDirId))
-        XCTAssertNil(plugin.storedPreviewInfo(id: missingIndexId))
 
         XCTAssertEqual(updater.listCalls, 0)
-        XCTAssertGreaterThan(updater.bundleExistsCalls, 0)
+        XCTAssertGreaterThan(updater.hasListedBundleEntryCalls, 0)
     }
     #endif
 

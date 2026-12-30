@@ -248,6 +248,7 @@ public class ColdStartPreviewAndBundleCacheTest {
         assertEquals(0, result.length());
         verify(updater, never()).list(anyBoolean());
         verify(updater, never()).getCurrentBundle();
+        verify(updater, never()).hasListedBundleEntry(anyString());
         verify(updater, never()).bundleExists(anyString());
     }
 
@@ -262,6 +263,7 @@ public class ColdStartPreviewAndBundleCacheTest {
         seedEditor.putString("serverBasePath", "versions/current-ok");
         seedBundle(versionsDir, seedEditor, "current-ok", "2.0.0", BundleStatus.SUCCESS, true, true);
         seedBundle(versionsDir, seedEditor, "other-pend", "1.5.0", BundleStatus.PENDING, true, true);
+        seedBundle(versionsDir, seedEditor, "deleting-b", "1.6.0", BundleStatus.DELETING, true, true);
         seedBundle(versionsDir, seedEditor, "err-bundle", "1.1.0", BundleStatus.ERROR, true, true);
         seedBundle(versionsDir, seedEditor, "del-bundle", "1.2.0", BundleStatus.DELETED, true, true);
         seedBundle(versionsDir, seedEditor, "missing-dir", "1.3.0", BundleStatus.SUCCESS, false, false);
@@ -285,10 +287,11 @@ public class ColdStartPreviewAndBundleCacheTest {
                     .put("updatedAt", "2026-01-01T00:00:00.000Z")
                     .put("lastUsedAt", "2026-01-02T00:00:00.000Z")
             )
+            .put("deleting-b", new JSONObject().put("name", "Deleting").put("lastUsedAt", "2026-01-01T12:00:00.000Z"))
             .put("err-bundle", new JSONObject().put("name", "Err"))
             .put("del-bundle", new JSONObject().put("name", "Del"))
             .put("missing-dir", new JSONObject().put("name", "Missing"))
-            .put("no-index", new JSONObject().put("name", "NoIndex"))
+            .put("no-index", new JSONObject().put("name", "NoIndex").put("lastUsedAt", "2026-01-01T06:00:00.000Z"))
             .put("../escape", new JSONObject().put("name", "Escape"));
         seedEditor.putString(PREVIEW_SESSIONS_KEY, sessions.toString());
         assertTrue(seedEditor.commit());
@@ -313,7 +316,7 @@ public class ColdStartPreviewAndBundleCacheTest {
         storedPreviewInfo.setAccessible(true);
 
         final JSArray listed = (JSArray) listPreviewInfos.invoke(plugin, false);
-        assertEquals(3, listed.length());
+        assertEquals(5, listed.length());
         final Set<String> listedIds = new HashSet<>();
         for (int i = 0; i < listed.length(); i++) {
             final JSONObject item = listed.getJSONObject(i);
@@ -327,15 +330,16 @@ public class ColdStartPreviewAndBundleCacheTest {
                 assertEquals(item.getString("createdAt"), item.getString("updatedAt"));
             }
         }
-        assertEquals(Set.of(BundleInfo.ID_BUILTIN, "current-ok", "other-pend"), listedIds);
+        assertEquals(Set.of(BundleInfo.ID_BUILTIN, "current-ok", "other-pend", "deleting-b", "no-index"), listedIds);
 
         assertNotNull(storedPreviewInfo.invoke(plugin, BundleInfo.ID_BUILTIN));
         assertNotNull(storedPreviewInfo.invoke(plugin, "current-ok"));
         assertNotNull(storedPreviewInfo.invoke(plugin, "other-pend"));
+        assertNotNull(storedPreviewInfo.invoke(plugin, "deleting-b"));
+        assertNotNull(storedPreviewInfo.invoke(plugin, "no-index"));
         assertNull(storedPreviewInfo.invoke(plugin, "err-bundle"));
         assertNull(storedPreviewInfo.invoke(plugin, "del-bundle"));
         assertNull(storedPreviewInfo.invoke(plugin, "missing-dir"));
-        assertNull(storedPreviewInfo.invoke(plugin, "no-index"));
         assertNull(storedPreviewInfo.invoke(plugin, "../escape"));
 
         verify(updater, never()).list(anyBoolean());

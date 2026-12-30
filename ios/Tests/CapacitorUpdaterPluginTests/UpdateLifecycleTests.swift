@@ -113,6 +113,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
 
     var onList: (() -> Void)?
 
+    override func hasListedBundleEntry(id: String) -> Bool {
+        knownBundle(id: id) != nil
+    }
+
     override func list(raw _: Bool = false) -> [BundleInfo] {
         onList?()
         var bundles = bundlesById

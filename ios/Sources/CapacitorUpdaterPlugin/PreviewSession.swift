@@ -177,7 +177,7 @@ extension CapacitorUpdaterPlugin {
         if bundle.isDeleted() || bundle.isErrorStatus() {
             return false
         }
-        return bundle.isBuiltin() || self.implementation.bundleExists(id: id)
+        return bundle.isBuiltin() || self.implementation.hasListedBundleEntry(id: id)
     }
 
     private func previewInfo(

@@ -6158,6 +6158,32 @@ public class CapgoUpdater {
         }
     }
 
+    boolean hasListedBundleEntry(final String id) {
+        if (id == null || id.isEmpty()) {
+            return false;
+        }
+        if (id.indexOf('/') >= 0 || id.indexOf('\\') >= 0 || ".".equals(id) || "..".equals(id)) {
+            return false;
+        }
+        if (this.documentsDir == null) {
+            return this.bundleExists(id);
+        }
+        final File destHot = new File(this.documentsDir, bundleDirectory);
+        if (!destHot.exists()) {
+            return false;
+        }
+        final File entry = new File(destHot, id);
+        if (!entry.exists()) {
+            return false;
+        }
+        try {
+            resolveBundleDirectory(this.documentsDir, id);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     boolean bundleExists(final String id) {
         if (id != null && this.isBundleBeingDeleted(id)) {
             return false;

@@ -57,9 +57,7 @@ import java.lang.ref.WeakReference;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
@@ -69,6 +67,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CountDownLatch;
@@ -783,13 +782,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private static final DateTimeFormatter ISO_UTC_MILLIS_FORMATTER = DateTimeFormatter.ofPattern(
-        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-        java.util.Locale.US
-    ).withZone(ZoneOffset.UTC);
+    private static final ThreadLocal<SimpleDateFormat> ISO_UTC_MILLIS_FORMATTER = ThreadLocal.withInitial(() -> {
+        final SimpleDateFormat formatter = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US);
+        formatter.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return formatter;
+    });
 
     private String nowIsoString() {
-        return ISO_UTC_MILLIS_FORMATTER.format(Instant.now());
+        return ISO_UTC_MILLIS_FORMATTER.get().format(new Date());
     }
 
     private String normalizedPreviewMetadataValue(final String rawValue) {
@@ -852,7 +852,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (bundle.isDeleted() || bundle.isErrorStatus()) {
             return false;
         }
-        return bundle.isBuiltin() || this.implementation.bundleExists(id);
+        return bundle.isBuiltin() || this.implementation.hasListedBundleEntry(id);
     }
 
     private JSObject previewInfo(final String id, final JSONObject metadata, final String currentBundleId) throws JSONException {
