@@ -2538,6 +2538,55 @@ describe('src/webview-stats-shared.ts bounded array truncation', () => {
     });
     expect(asString(customJoinGetter)).toBe('1:,:1');
     expect(joinReads).toBe(1);
+
+    // Indexed getter at index 0 + reentrant cycle at index 1 must match native join without replaying getter.
+    let index0Reads = 0;
+    const indexedGetterCycle: unknown[] = [];
+    Object.defineProperty(indexedGetterCycle, 0, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        index0Reads += 1;
+        return 'a';
+      },
+    });
+    indexedGetterCycle[1] = { toString: () => indexedGetterCycle.join(',') };
+    expect(asString(indexedGetterCycle)).toBe('a,');
+    expect(index0Reads).toBe(1);
+
+    // Throwing Array.prototype.toString getter must not be invoked when inspecting nested arrays with Symbol.toPrimitive.
+    const origArrayToStringDesc = Object.getOwnPropertyDescriptor(Array.prototype, 'toString')!;
+    try {
+      Object.defineProperty(Array.prototype, 'toString', {
+        configurable: true,
+        get() {
+          throw new Error('Array.prototype.toString should not be read');
+        },
+      });
+      const nestedWithPrimitive: unknown[] = [1, 2];
+      Object.defineProperty(nestedWithPrimitive, Symbol.toPrimitive, { value: () => 'converted' });
+      const bigWithNested = new Array<unknown>(MAX_FIELD_CHARS + 10).fill('x');
+      bigWithNested[0] = nestedWithPrimitive;
+      expect(asString(bigWithNested).startsWith('converted,x,')).toBe(true);
+      expect(asString([nestedWithPrimitive])).toBe('converted');
+    } finally {
+      Object.defineProperty(Array.prototype, 'toString', origArrayToStringDesc);
+    }
+
+    // Large nested array with own join = Array.prototype.join must remain bounded and not read tail getters.
+    let nestedTailReads = 0;
+    const nestedHuge: unknown[] = new Array(100_000);
+    nestedHuge.join = Array.prototype.join;
+    Object.defineProperty(nestedHuge, 99_999, {
+      get() {
+        nestedTailReads += 1;
+        return 'tail';
+      },
+    });
+    const boundedNestedResult = asString([nestedHuge]);
+    expect(boundedNestedResult).toHaveLength(MAX_FIELD_CHARS + 3);
+    expect(boundedNestedResult.endsWith('...')).toBe(true);
+    expect(nestedTailReads).toBe(0);
   });
 
   it('stops iterating large arrays once MAX_FIELD_CHARS is exceeded', () => {

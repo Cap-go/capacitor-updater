@@ -59,16 +59,26 @@ const nativeArrayJoin = Array.prototype.join;
 const nativeArrayToString = Array.prototype.toString;
 const nativeObjectToString = Object.prototype.toString;
 
+function hasOwnDataValue(obj: object, key: PropertyKey, expected: unknown): boolean {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined && desc.get === undefined && desc.value === expected;
+}
+
+function isMissingOrOwnDataValue(obj: object, key: PropertyKey, expected: unknown): boolean {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc === undefined || (desc.get === undefined && desc.value === expected);
+}
+
 function isPlainNativeArray(value: unknown): value is readonly unknown[] {
   return (
     Array.isArray(value) &&
     Object.getPrototypeOf(value) === Array.prototype &&
-    Array.prototype.toString === nativeArrayToString &&
-    Array.prototype.join === nativeArrayJoin &&
+    hasOwnDataValue(Array.prototype, 'toString', nativeArrayToString) &&
+    hasOwnDataValue(Array.prototype, 'join', nativeArrayJoin) &&
     Object.getOwnPropertyDescriptor(value, Symbol.toPrimitive) === undefined &&
-    Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
+    isMissingOrOwnDataValue(value, 'toString', nativeArrayToString) &&
     Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
-    Object.getOwnPropertyDescriptor(value, 'join') === undefined &&
+    isMissingOrOwnDataValue(value, 'join', nativeArrayJoin) &&
     Object.getOwnPropertyDescriptor(Array.prototype, Symbol.toPrimitive) === undefined &&
     Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined
   );
@@ -77,9 +87,9 @@ function isPlainNativeArray(value: unknown): value is readonly unknown[] {
 function isPlainObject(value: object): boolean {
   return (
     Object.getPrototypeOf(value) === Object.prototype &&
-    Object.prototype.toString === nativeObjectToString &&
+    hasOwnDataValue(Object.prototype, 'toString', nativeObjectToString) &&
     Object.getOwnPropertyDescriptor(value, Symbol.toPrimitive) === undefined &&
-    Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
+    isMissingOrOwnDataValue(value, 'toString', nativeObjectToString) &&
     Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
     Object.getOwnPropertyDescriptor(value, Symbol.toStringTag) === undefined &&
     Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined &&
@@ -88,6 +98,9 @@ function isPlainObject(value: object): boolean {
 }
 
 function isSmallArrayTree(root: readonly unknown[], maxElements: number): boolean {
+  if (root.length > maxElements) {
+    return false;
+  }
   let remaining = maxElements;
   const seen = new Set<readonly unknown[]>([root]);
   const stack: (readonly unknown[])[] = [root];
@@ -100,14 +113,11 @@ function isSmallArrayTree(root: readonly unknown[], maxElements: number): boolea
     remaining -= length;
     for (let i = 0; i < length; i++) {
       const desc = Object.getOwnPropertyDescriptor(current, i);
-      if (!desc) {
+      if (!desc || desc.get !== undefined) {
         continue;
       }
-      if (desc.get !== undefined) {
-        return false;
-      }
       const child = desc.value;
-      if (isPlainNativeArray(child) && !seen.has(child)) {
+      if (Array.isArray(child) && !seen.has(child)) {
         seen.add(child);
         stack.push(child);
       }
@@ -116,20 +126,17 @@ function isSmallArrayTree(root: readonly unknown[], maxElements: number): boolea
   return true;
 }
 
-type AppendArrayResult = 'done' | 'exceeded' | 'fallback';
-
 function appendArrayTruncated(
   arr: readonly unknown[],
   limit: number,
-  state: { out: string; allowFallback: boolean },
+  state: { out: string },
   seen: Set<unknown> | null,
-  root: readonly unknown[],
-): AppendArrayResult {
+): boolean {
   const { length } = arr;
   for (let i = 0; i < length; i++) {
     if (i > 0) {
       if (state.out.length >= limit) {
-        return 'exceeded';
+        return true;
       }
       state.out += ',';
     }
@@ -148,21 +155,15 @@ function appendArrayTruncated(
         continue;
       }
       active.add(el);
-      const nestedResult = appendArrayTruncated(el, limit, state, active, root);
+      const exceeded = appendArrayTruncated(el, limit, state, active);
       active.delete(el);
-      if (nestedResult !== 'done') {
-        return nestedResult;
+      if (exceeded) {
+        return true;
       }
       continue;
     } else if (typeof el === 'object' && isPlainObject(el)) {
       rendered = '[object Object]';
     } else {
-      if (state.allowFallback) {
-        if (isSmallArrayTree(root, limit + 1)) {
-          return 'fallback';
-        }
-        state.allowFallback = false;
-      }
       rendered = `${el as string}`;
     }
     if (rendered.length === 0) {
@@ -173,11 +174,11 @@ function appendArrayTruncated(
       if (remaining > 0) {
         state.out += rendered.slice(0, remaining);
       }
-      return 'exceeded';
+      return true;
     }
     state.out += rendered;
   }
-  return 'done';
+  return false;
 }
 
 function formatArrayValue(value: readonly unknown[], maxChars: number): string {
@@ -185,12 +186,12 @@ function formatArrayValue(value: readonly unknown[], maxChars: number): string {
   if (joinFn !== nativeArrayJoin) {
     return truncateText(joinFn.call(value, ','), maxChars);
   }
-  const state = { out: '', allowFallback: true };
-  const result = appendArrayTruncated(value, maxChars, state, null, value);
-  if (result === 'fallback') {
+  if (isSmallArrayTree(value, maxChars + 1)) {
     return truncateText(nativeArrayJoin.call(value, ','), maxChars);
   }
-  return result === 'exceeded' ? `${state.out}...` : state.out;
+  const state = { out: '' };
+  const exceeded = appendArrayTruncated(value, maxChars, state, null);
+  return exceeded ? `${state.out}...` : state.out;
 }
 
 function formatObjectValue(value: object): string {
