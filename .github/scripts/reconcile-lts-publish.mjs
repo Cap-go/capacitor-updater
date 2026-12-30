@@ -558,6 +558,17 @@ export function findPriorStageSuccess(matchingPublishRuns) {
   return latestRunId ? { found: true, atMs: latestAtMs, runId: latestRunId } : { found: false, atMs: 0, runId: '' };
 }
 
+export function isPublishedRecordBlockedByLifecycle(publishedRecord, closeOrReopenAtMs) {
+  const parsedCloseOrReopenAtMs = Number(closeOrReopenAtMs ?? 0);
+  const safeCloseOrReopenAtMs = Number.isFinite(parsedCloseOrReopenAtMs) ? parsedCloseOrReopenAtMs : 0;
+  if (safeCloseOrReopenAtMs <= 0) {
+    return false;
+  }
+  const parsedRecordUpdatedAtMs = Date.parse(publishedRecord?.updatedAt || '');
+  const recordUpdatedAtMs = Number.isFinite(parsedRecordUpdatedAtMs) ? parsedRecordUpdatedAtMs : 0;
+  return recordUpdatedAtMs <= safeCloseOrReopenAtMs;
+}
+
 export function evaluateBackportPrForReconcile(pr, context) {
   const {
     targetBranch = 'v8',
@@ -628,18 +639,21 @@ export function evaluateBackportPrForReconcile(pr, context) {
     return { action: 'skip', reason: 'unverified-published-head' };
   }
   const publishedRecord = publishedHeads[pr.headRefName];
-  const recordUpdatedAtMs = Date.parse(publishedRecord?.updatedAt || '') || 0;
-  const closeOrReopenAtMs = Number(pr.latestCloseOrReopenAtMs || 0);
-  if (closeOrReopenAtMs > 0 && !(recordUpdatedAtMs > closeOrReopenAtMs)) {
+  const parsedRecordUpdatedAtMs = Date.parse(publishedRecord?.updatedAt || '');
+  const recordUpdatedAtMs = Number.isFinite(parsedRecordUpdatedAtMs) ? parsedRecordUpdatedAtMs : 0;
+  const parsedCloseOrReopenAtMs = Number(pr.latestCloseOrReopenAtMs ?? 0);
+  const closeOrReopenAtMs = Number.isFinite(parsedCloseOrReopenAtMs) ? parsedCloseOrReopenAtMs : 0;
+  if (isPublishedRecordBlockedByLifecycle(publishedRecord, closeOrReopenAtMs)) {
     return { action: 'skip', reason: 'pr-was-closed-or-reopened' };
   }
   const queueEntry = queueEntries && typeof queueEntries === 'object' ? queueEntries[sourceSha] : null;
   if (queueEntry?.status === 'rejected') {
-    const rejectedAtMs = Date.parse(queueEntry.updatedAt || '') || 0;
+    const parsedRejectedAtMs = Date.parse(queueEntry.updatedAt || '');
+    const rejectedAtMs = Number.isFinite(parsedRejectedAtMs) ? parsedRejectedAtMs : 0;
     const samePr = Boolean(queueEntry.prNumber && String(queueEntry.prNumber) === String(pr.number));
     if (
-      !(recordUpdatedAtMs > rejectedAtMs) ||
-      (samePr && !(recordUpdatedAtMs > Math.max(rejectedAtMs, closeOrReopenAtMs)))
+      recordUpdatedAtMs <= rejectedAtMs ||
+      (samePr && recordUpdatedAtMs <= Math.max(rejectedAtMs, closeOrReopenAtMs))
     ) {
       return { action: 'skip', reason: 'source-rejected' };
     }
@@ -738,6 +752,7 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     headCommittedAtMs = 0,
     version,
     tagExists = false,
+    tagCommitSha = '',
     tagCreatedAtMs = 0,
     npmVersions = {},
     npmDistTags = {},
@@ -889,6 +904,18 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   }
   const publishConclusion = String(latestPublish.conclusion || '').toLowerCase();
   const publishAttempt = Number(latestPublish.runAttempt ?? latestPublish.run_attempt ?? 1);
+  const latestPublishSha = String(latestPublish.headSha ?? latestPublish.head_sha ?? '');
+  if (tagCommitSha && latestPublishSha !== tagCommitSha) {
+    return {
+      action: 'open-issue',
+      reason: 'publish-tag-sha-mismatch',
+      branch,
+      version,
+      headSha,
+      tagCommitSha,
+      runId: String(latestPublish.id),
+    };
+  }
   if (FAILED_RUN_CONCLUSIONS.has(publishConclusion)) {
     if (priorStage.found) {
       if (priorStage.atMs > 0 && nowMs - priorStage.atMs < publishGraceMs) {
@@ -1043,32 +1070,67 @@ function listExistingTags(repoRoot) {
   );
 }
 
-function fetchLiveRemoteTags(repoSlug, ghEnv, secrets) {
+export function peelRemoteTagObject(repoSlug, refObject, ghEnv, secrets, fetchTagObj) {
+  const loadTagObj =
+    fetchTagObj ||
+    ((sha) => runGhJson(['api', `repos/${repoSlug}/git/tags/${encodeURIComponent(sha)}`], { env: ghEnv, secrets }));
+  let current = refObject;
+  for (let hop = 0; hop < 5; hop += 1) {
+    const type = String(current?.type || '').toLowerCase();
+    const sha = String(current?.sha || '');
+    if (type === 'commit' && FULL_SHA_RE.test(sha)) {
+      return sha;
+    }
+    if (type === 'tag' && FULL_SHA_RE.test(sha)) {
+      const tagObj = loadTagObj(sha);
+      current = tagObj?.object || null;
+      continue;
+    }
+    break;
+  }
+  return '';
+}
+
+function fetchLiveRemoteTagRefs(repoSlug, ghEnv, secrets) {
   const refs = runGhPaginatedArray(`repos/${repoSlug}/git/matching-refs/tags?per_page=100`, {
     env: ghEnv,
     secrets,
   });
   const tags = new Set();
+  const tagObjects = new Map();
   for (const entry of refs) {
     const refName = String(entry?.ref || '');
     if (refName.startsWith('refs/tags/')) {
-      tags.add(refName.slice('refs/tags/'.length));
+      const tagName = refName.slice('refs/tags/'.length);
+      tags.add(tagName);
+      if (entry?.object && typeof entry.object === 'object') {
+        tagObjects.set(tagName, { sha: String(entry.object.sha || ''), type: String(entry.object.type || '') });
+      }
     }
   }
-  return tags;
+  return { tags, tagObjects };
 }
 
-function doesRemoteTagExist(repoSlug, tag, ghEnv, secrets) {
+function fetchLiveRemoteTags(repoSlug, ghEnv, secrets) {
+  return fetchLiveRemoteTagRefs(repoSlug, ghEnv, secrets).tags;
+}
+
+function fetchRemoteTagInfo(repoSlug, tag, ghEnv, secrets) {
   const res = runCmd('gh', ['api', `repos/${repoSlug}/git/ref/tags/${encodeURIComponent(tag)}`], {
     env: ghEnv,
     secrets,
   });
   if (res.ok) {
-    return true;
+    const payload = res.stdout.trim() ? JSON.parse(res.stdout) : null;
+    const commitSha = peelRemoteTagObject(repoSlug, payload?.object, ghEnv, secrets);
+    if (!commitSha) {
+      throw new Error(`Remote tag ${tag} does not peel to a commit SHA`);
+    }
+    return { exists: true, commitSha };
   }
   const output = redactSecrets(formatCommandOutput(res, 300), secrets);
   if (/HTTP 404|\bNot Found\b/i.test(output)) {
-    return false;
+    return { exists: false, commitSha: '' };
   }
   throw new Error(`Failed checking remote tag ${tag}: ${output}`);
 }
@@ -1518,6 +1580,13 @@ function reconcileOpenBackportPrs({
           );
           continue;
         }
+        const liveCloseOrReopenAtMs = fetchPrCloseOrReopenTimestampMs(repoSlug, prNumber, ghEnv, secrets);
+        if (isPublishedRecordBlockedByLifecycle(queueState.publishedHeads?.[headRefName], liveCloseOrReopenAtMs)) {
+          console.log(
+            `Skipping auto-merge of PR #${prNumber} (${headRefName}): PR was closed or reopened during reconciliation.`,
+          );
+          continue;
+        }
         if (dryRun) {
           console.log(
             `[dry-run] Would auto-merge clean backport PR #${prNumber} (${headRefName}, ${headVersion}) at ${headRefOid.slice(0, 8)} onto ${targetBranch}.`,
@@ -1652,7 +1721,15 @@ export async function reconcileLtsReleases(options = {}) {
 
   const rootPkg = options.pkgName ? { name: options.pkgName } : readJsonFromGitRef(repoRoot, 'origin/main', 'package.json');
   const pkgName = rootPkg?.name || '@capgo/capacitor-updater';
-  const existingTags = options.existingTags || fetchLiveRemoteTags(repoSlug, ghEnv, secrets);
+  let existingTags;
+  let tagObjects = new Map();
+  if (options.existingTags) {
+    existingTags = options.existingTags;
+  } else {
+    const liveTagRefs = fetchLiveRemoteTagRefs(repoSlug, ghEnv, secrets);
+    existingTags = liveTagRefs.tags;
+    tagObjects = liveTagRefs.tagObjects;
+  }
   const errors = [];
 
   // Phase 1: Reconcile open automated v9 -> v8 backport PRs
@@ -1739,6 +1816,7 @@ export async function reconcileLtsReleases(options = {}) {
       version = branchPkg?.version || '';
       const validVersion = isVersionMatchingMajor(version, expectedMajor);
       let tagExists = Boolean(validVersion && existingTags.has(version));
+      let tagCommitSha = '';
       const tagCreatedAtMs = tagExists ? getTagCreatedAtMs(repoRoot, version) : 0;
 
       let bumpRuns = [];
@@ -1755,12 +1833,13 @@ export async function reconcileLtsReleases(options = {}) {
               run.failedJobs = summarizeRunJobs(repoSlug, run.id, ghEnv, secrets);
             }
           }
-          if (
-            String(pickLatestRun(bumpRuns)?.conclusion || '').toLowerCase() === 'success' &&
-            doesRemoteTagExist(repoSlug, version, ghEnv, secrets)
-          ) {
-            tagExists = true;
-            existingTags.add(version);
+          if (String(pickLatestRun(bumpRuns)?.conclusion || '').toLowerCase() === 'success') {
+            const remoteTag = fetchRemoteTagInfo(repoSlug, version, ghEnv, secrets);
+            if (remoteTag.exists) {
+              tagExists = true;
+              tagCommitSha = remoteTag.commitSha;
+              existingTags.add(version);
+            }
           }
         }
         if (tagExists) {
@@ -1772,6 +1851,20 @@ export async function reconcileLtsReleases(options = {}) {
           );
           const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor });
           if ((!published || !distTagCurrent) && !(published && distTagWrongMajor)) {
+            if (!tagCommitSha) {
+              if (tagObjects.has(version)) {
+                tagCommitSha = peelRemoteTagObject(repoSlug, tagObjects.get(version), ghEnv, secrets);
+                if (!tagCommitSha) {
+                  throw new Error(`Tag ${version} does not peel to a commit SHA`);
+                }
+              } else {
+                const localTagShaRes = runGit(['rev-parse', `refs/tags/${version}^{commit}`], { cwd: repoRoot });
+                const localTagSha = localTagShaRes.ok ? localTagShaRes.stdout.trim() : '';
+                if (FULL_SHA_RE.test(localTagSha)) {
+                  tagCommitSha = localTagSha;
+                }
+              }
+            }
             const publishRunPages = runGhPaginatedArray(
               `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(version)}&per_page=100`,
               { env: ghEnv, secrets },
@@ -1805,6 +1898,7 @@ export async function reconcileLtsReleases(options = {}) {
           headCommittedAtMs,
           version,
           tagExists,
+          tagCommitSha,
           tagCreatedAtMs,
           npmVersions: npmMeta.versions,
           npmDistTags: npmMeta.distTags,
@@ -1904,6 +1998,10 @@ export async function reconcileLtsReleases(options = {}) {
       }
 
       if (decision.action === 'open-issue') {
+        const errorDetail =
+          decision.reason === 'publish-tag-sha-mismatch' && decision.tagCommitSha
+            ? `Expected publish run head_sha to match peeled tag commit ${decision.tagCommitSha.slice(0, 10)}`
+            : undefined;
         reportBranchAttention({
           repoSlug,
           branch,
@@ -1913,6 +2011,7 @@ export async function reconcileLtsReleases(options = {}) {
           reason: decision.reason,
           runId: decision.runId,
           distTagValue: npmMeta.distTags?.[npmTag],
+          errorDetail,
           ghEnv,
           secrets,
           dryRun,
@@ -3029,6 +3128,186 @@ async function runSelfTestAsync() {
   );
   assert.equal(phase1Calls, 0);
   assert.deepEqual(visitedBranches, ['v8', 'v7', 'v6', 'v5']);
+
+  // 7. isPublishedRecordBlockedByLifecycle boundary checks
+  assert.equal(isPublishedRecordBlockedByLifecycle({ updatedAt: '2026-12-30T10:00:00.000Z' }, 0), false);
+  assert.equal(isPublishedRecordBlockedByLifecycle({ updatedAt: '2026-12-30T10:00:00.000Z' }, NaN), false);
+  assert.equal(
+    isPublishedRecordBlockedByLifecycle(
+      { updatedAt: '2026-12-30T10:00:00.000Z' },
+      Date.parse('2026-12-30T09:59:59.000Z'),
+    ),
+    false,
+  );
+  assert.equal(
+    isPublishedRecordBlockedByLifecycle(
+      { updatedAt: '2026-12-30T10:00:00.000Z' },
+      Date.parse('2026-12-30T10:00:00.000Z'),
+    ),
+    true,
+  );
+  assert.equal(
+    isPublishedRecordBlockedByLifecycle(
+      { updatedAt: '2026-12-30T10:00:00.000Z' },
+      Date.parse('2026-12-30T10:00:01.000Z'),
+    ),
+    true,
+  );
+  assert.equal(isPublishedRecordBlockedByLifecycle({}, Date.parse('2026-12-30T10:00:00.000Z')), true);
+  assert.equal(isPublishedRecordBlockedByLifecycle({ updatedAt: 'not-a-date' }, Date.parse('2026-12-30T10:00:00.000Z')), true);
+
+  // 8. peelRemoteTagObject: lightweight commit, annotated tag, nested annotated tag
+  const tagCommit = 'a'.repeat(40);
+  const tagObj1 = 'b'.repeat(40);
+  const tagObj2 = 'c'.repeat(40);
+  assert.equal(peelRemoteTagObject('org/repo', { type: 'commit', sha: tagCommit }, {}, [], () => null), tagCommit);
+  assert.equal(
+    peelRemoteTagObject('org/repo', { type: 'tag', sha: tagObj1 }, {}, [], (sha) =>
+      sha === tagObj1 ? { object: { type: 'commit', sha: tagCommit } } : null,
+    ),
+    tagCommit,
+  );
+  assert.equal(
+    peelRemoteTagObject('org/repo', { type: 'tag', sha: tagObj1 }, {}, [], (sha) =>
+      sha === tagObj1
+        ? { object: { type: 'tag', sha: tagObj2 } }
+        : sha === tagObj2
+          ? { object: { type: 'commit', sha: tagCommit } }
+          : null,
+    ),
+    tagCommit,
+  );
+
+  // 9. tagCommitSha validation for publish retries and cross-run priorStage preservation
+  const staleSha = 'd'.repeat(40);
+  const mismatchRunDecision = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      version: '8.54.14',
+      tagExists: true,
+      tagCommitSha: tagCommit,
+      npmVersions: {},
+      npmDistTags: { 'lts-v8': '8.54.13' },
+      publishRuns: [
+        {
+          id: 901,
+          head_branch: '8.54.14',
+          head_sha: staleSha,
+          status: 'completed',
+          conclusion: 'cancelled',
+          run_attempt: 1,
+          updated_at: new Date(now - 10 * 60_000).toISOString(),
+          failedJobs: [],
+        },
+      ],
+    },
+    branchCtx,
+  );
+  assert.equal(mismatchRunDecision.action, 'open-issue');
+  assert.equal(mismatchRunDecision.reason, 'publish-tag-sha-mismatch');
+  const missingShaRunDecision = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      version: '8.54.14',
+      tagExists: true,
+      tagCommitSha: tagCommit,
+      npmVersions: {},
+      npmDistTags: { 'lts-v8': '8.54.13' },
+      publishRuns: [
+        {
+          id: 902,
+          head_branch: '8.54.14',
+          status: 'completed',
+          conclusion: 'cancelled',
+          run_attempt: 1,
+          updated_at: new Date(now - 10 * 60_000).toISOString(),
+          failedJobs: [],
+        },
+      ],
+    },
+    branchCtx,
+  );
+  assert.equal(missingShaRunDecision.action, 'open-issue');
+  assert.equal(missingShaRunDecision.reason, 'publish-tag-sha-mismatch');
+  const matchingNewerRunDecision = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      version: '8.54.14',
+      tagExists: true,
+      tagCommitSha: tagCommit,
+      npmVersions: {},
+      npmDistTags: { 'lts-v8': '8.54.13' },
+      publishRuns: [
+        {
+          id: 903,
+          head_branch: '8.54.14',
+          head_sha: staleSha,
+          status: 'completed',
+          conclusion: 'cancelled',
+          run_attempt: 1,
+          updated_at: new Date(now - 20 * 60_000).toISOString(),
+          failedJobs: [],
+        },
+        {
+          id: 904,
+          head_branch: '8.54.14',
+          head_sha: tagCommit,
+          status: 'completed',
+          conclusion: 'cancelled',
+          run_attempt: 1,
+          updated_at: new Date(now - 5 * 60_000).toISOString(),
+          failedJobs: [],
+        },
+      ],
+    },
+    branchCtx,
+  );
+  assert.equal(matchingNewerRunDecision.action, 'rerun-publish');
+  assert.equal(matchingNewerRunDecision.runId, '904');
+  const crossRunPriorStageDecision = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      version: '8.54.14',
+      tagExists: true,
+      tagCommitSha: tagCommit,
+      npmVersions: {},
+      npmDistTags: { 'lts-v8': '8.54.13' },
+      publishRuns: [
+        {
+          id: 905,
+          head_branch: '8.54.14',
+          head_sha: staleSha,
+          status: 'completed',
+          conclusion: 'failure',
+          stageSucceeded: true,
+          stageSucceededAtMs: now - 10 * 60_000,
+          updated_at: new Date(now - 10 * 60_000).toISOString(),
+          failedJobs: [],
+        },
+        {
+          id: 906,
+          head_branch: '8.54.14',
+          head_sha: tagCommit,
+          status: 'completed',
+          conclusion: 'failure',
+          run_attempt: 1,
+          updated_at: new Date(now - 5 * 60_000).toISOString(),
+          failedJobs: [],
+        },
+      ],
+    },
+    branchCtx,
+  );
+  assert.equal(crossRunPriorStageDecision.action, 'wait');
+  assert.equal(crossRunPriorStageDecision.reason, 'awaiting-npm-stage-approval-after-post-stage-failure');
 
   console.log('reconcile-lts-publish self-test passed');
 }
