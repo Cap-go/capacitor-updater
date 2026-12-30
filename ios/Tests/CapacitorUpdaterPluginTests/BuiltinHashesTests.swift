@@ -50,6 +50,46 @@ final class BuiltinHashesTests: XCTestCase {
         try data.write(to: builtinFolder.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
     }
 
+    func testDownloadManifestLoadsBuiltinTableOnlyAfterCacheMiss() throws {
+        implementation.setLogger(Logger.quietForTests())
+        defer { implementation.shutdown() }
+        let server = try LoopbackHTTPServer()
+        defer { server.stop() }
+        server.respond { _ in .init(status: 404, body: Data()) }
+        implementation.httpsOnly = false
+
+        let manager = FileManager.default
+        let cache = manager.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("capgo_downloads")
+        try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+        let prefix = UUID().uuidString
+        let names = ["\(prefix).js", "\(prefix)-legacy.js.br", "\(prefix)-one.js", "\(prefix)-two.js"]
+        let payload = Data(prefix.utf8)
+        let hasher = CryptoCipher.RunningChecksum()
+        hasher.update(payload)
+        let hash = hasher.hex()
+        let cached = names.prefix(2).map { cache.appendingPathComponent("\(hash)_\($0)") }
+        defer {
+            for file in cached { try? manager.removeItem(at: file) }
+        }
+        for file in cached { try payload.write(to: file) }
+        for name in names.suffix(2) { try payload.write(to: builtinFolder.appendingPathComponent(name)) }
+        try writeHashTable(files: [names[2]: hash, names[3]: hash])
+
+        let manifest = names.map { ManifestEntry(file_name: $0, file_hash: hash, download_url: server.baseURL.absoluteString) }
+        for (entries, expectedLoads) in [(Array(manifest.prefix(2)), 0), (manifest, 1)] {
+            let bundle = try implementation.downloadManifest(manifest: entries, version: "1.0.\(expectedLoads)", sessionKey: "")
+            defer { _ = implementation.delete(id: bundle.getId(), removeInfo: true) }
+            XCTAssertEqual(implementation.builtinHashesTableLoadCount, expectedLoads)
+            XCTAssertTrue(server.requests.isEmpty)
+            let directory = try implementation.getBundleDirectory(id: bundle.getId())
+            for entry in entries {
+                let name = try XCTUnwrap(entry.file_name)
+                let target = try CapgoUpdater.resolveManifestTargetPath(baseDirectory: directory, fileName: name)
+                XCTAssertEqual(try Data(contentsOf: target), payload)
+            }
+        }
+    }
+
     func testGetMissingBundleFilesFallsBackToHashingWhenTableSizeStale() throws {
         let content = "stale size row \(UUID().uuidString)"
         let fileURL = builtinFolder.appendingPathComponent("index.html")
