@@ -776,6 +776,32 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   }
 
   const matchingBumpRuns = (bumpRuns || []).filter((run) => !headSha || run.headSha === headSha || run.head_sha === headSha);
+  const published = Boolean(npmVersions && Object.prototype.hasOwnProperty.call(npmVersions, version));
+  const distTagVersion = npmDistTags ? npmDistTags[npmTag] : '';
+  const distTagParsed = parseVersionTriple(distTagVersion);
+  const distTagWrongMajor = Boolean(
+    distTagVersion && distTagParsed && resolvedMajor != null && distTagParsed[0] !== resolvedMajor,
+  );
+  const distTagStrictlyNewer = Boolean(
+    !published &&
+      !distTagWrongMajor &&
+      distTagVersion &&
+      distTagParsed &&
+      resolvedMajor != null &&
+      distTagParsed[0] === resolvedMajor &&
+      compareSemver(distTagVersion, version) > 0,
+  );
+  if (distTagStrictlyNewer) {
+    return {
+      action: 'open-issue',
+      reason: 'npm-version-behind-dist-tag',
+      branch,
+      version,
+      headSha,
+      npmTag,
+      distTagVersion,
+    };
+  }
 
   if (!tagExists) {
     if (matchingBumpRuns.some((run) => ACTIVE_RUN_STATUSES.has(String(run.status || '').toLowerCase()))) {
@@ -820,12 +846,6 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     };
   }
 
-  const published = Boolean(npmVersions && Object.prototype.hasOwnProperty.call(npmVersions, version));
-  const distTagVersion = npmDistTags ? npmDistTags[npmTag] : '';
-  const distTagParsed = parseVersionTriple(distTagVersion);
-  const distTagWrongMajor = Boolean(
-    distTagVersion && distTagParsed && resolvedMajor != null && distTagParsed[0] !== resolvedMajor,
-  );
   const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor: resolvedMajor });
   if (published && distTagCurrent) {
     return { action: 'ok', reason: 'published', branch, version, headSha, npmTag, distTagVersion };
@@ -834,26 +854,6 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     return {
       action: 'open-issue',
       reason: 'dist-tag-wrong-major',
-      branch,
-      version,
-      headSha,
-      npmTag,
-      distTagVersion,
-    };
-  }
-  const distTagStrictlyNewer = Boolean(
-    !published &&
-      !distTagWrongMajor &&
-      distTagVersion &&
-      distTagParsed &&
-      resolvedMajor != null &&
-      distTagParsed[0] === resolvedMajor &&
-      compareSemver(distTagVersion, version) > 0,
-  );
-  if (distTagStrictlyNewer) {
-    return {
-      action: 'open-issue',
-      reason: 'npm-version-behind-dist-tag',
       branch,
       version,
       headSha,
@@ -1979,77 +1979,79 @@ export async function reconcileLtsReleases(options = {}) {
       let bumpRuns = [];
       let publishRuns = [];
       if (validVersion) {
-        if (!tagExists) {
-          const payload = runGhJson(
-            ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
-            { env: ghEnv, secrets },
-          );
-          bumpRuns = (payload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
-          for (const run of bumpRuns) {
-            if (FAILED_RUN_CONCLUSIONS.has(String(run.conclusion || '').toLowerCase())) {
-              run.failedJobs = summarizeRunJobs(repoSlug, run.id, ghEnv, secrets);
-            }
-          }
-          if (String(pickLatestRun(bumpRuns)?.conclusion || '').toLowerCase() === 'success') {
-            const remoteTag = fetchRemoteTagInfo(repoSlug, version, ghEnv, secrets);
-            if (remoteTag.exists) {
-              tagExists = true;
-              tagCommitSha = remoteTag.commitSha;
-              existingTags.add(version);
-            }
-          }
-        }
-        if (tagExists) {
-          const published = Object.prototype.hasOwnProperty.call(npmMeta.versions || {}, version);
-          const distTagVersion = npmMeta.distTags?.[npmTag] || '';
-          const distTagParsed = parseVersionTriple(distTagVersion);
-          const distTagWrongMajor = Boolean(
-            distTagVersion && distTagParsed && expectedMajor != null && distTagParsed[0] !== Number(expectedMajor),
-          );
-          const distTagStrictlyNewer = Boolean(
-            !published &&
-              !distTagWrongMajor &&
-              distTagVersion &&
-              distTagParsed &&
-              expectedMajor != null &&
-              distTagParsed[0] === Number(expectedMajor) &&
-              compareSemver(distTagVersion, version) > 0,
-          );
-          const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor });
-          if ((!published || !distTagCurrent) && !(published && distTagWrongMajor) && !distTagStrictlyNewer) {
-            if (!tagCommitSha) {
-              if (tagObjects.has(version)) {
-                tagCommitSha = peelRemoteTagObject(repoSlug, tagObjects.get(version), ghEnv, secrets);
-                if (!tagCommitSha) {
-                  throw new Error(`Tag ${version} does not peel to a commit SHA`);
-                }
-              } else {
-                const localTagShaRes = runGit(['rev-parse', `refs/tags/${version}^{commit}`], { cwd: repoRoot });
-                const localTagSha = localTagShaRes.ok ? localTagShaRes.stdout.trim() : '';
-                if (FULL_SHA_RE.test(localTagSha)) {
-                  tagCommitSha = localTagSha;
-                }
-              }
-            }
-            const publishRunPages = runGhPaginatedArray(
-              `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(version)}&per_page=100`,
+        const published = Object.prototype.hasOwnProperty.call(npmMeta.versions || {}, version);
+        const distTagVersion = npmMeta.distTags?.[npmTag] || '';
+        const distTagParsed = parseVersionTriple(distTagVersion);
+        const distTagWrongMajor = Boolean(
+          distTagVersion && distTagParsed && expectedMajor != null && distTagParsed[0] !== Number(expectedMajor),
+        );
+        const distTagStrictlyNewer = Boolean(
+          !published &&
+            !distTagWrongMajor &&
+            distTagVersion &&
+            distTagParsed &&
+            expectedMajor != null &&
+            distTagParsed[0] === Number(expectedMajor) &&
+            compareSemver(distTagVersion, version) > 0,
+        );
+        if (!distTagStrictlyNewer) {
+          if (!tagExists) {
+            const payload = runGhJson(
+              ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
               { env: ghEnv, secrets },
             );
-            publishRuns = publishRunPages
-              .flatMap((page) => (Array.isArray(page?.workflow_runs) ? page.workflow_runs : []))
-              .filter((r) => (r.head_branch ?? r.headBranch) === version);
-            for (const run of publishRuns) {
-              const inspected = inspectPublishRunJobs(repoSlug, run.id, ghEnv, secrets);
-              run.stageSucceeded = inspected.stageSucceeded;
-              run.stageSucceededAtMs = inspected.stageSucceededAtMs;
-              run.failedJobs = inspected.failedJobs;
+            bumpRuns = (payload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
+            for (const run of bumpRuns) {
+              if (FAILED_RUN_CONCLUSIONS.has(String(run.conclusion || '').toLowerCase())) {
+                run.failedJobs = summarizeRunJobs(repoSlug, run.id, ghEnv, secrets);
+              }
             }
-            if (publishRuns.length === 0 && bumpRuns.length === 0) {
-              const bumpPayload = runGhJson(
-                ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
+            if (String(pickLatestRun(bumpRuns)?.conclusion || '').toLowerCase() === 'success') {
+              const remoteTag = fetchRemoteTagInfo(repoSlug, version, ghEnv, secrets);
+              if (remoteTag.exists) {
+                tagExists = true;
+                tagCommitSha = remoteTag.commitSha;
+                existingTags.add(version);
+              }
+            }
+          }
+          if (tagExists) {
+            const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor });
+            if ((!published || !distTagCurrent) && !(published && distTagWrongMajor)) {
+              if (!tagCommitSha) {
+                if (tagObjects.has(version)) {
+                  tagCommitSha = peelRemoteTagObject(repoSlug, tagObjects.get(version), ghEnv, secrets);
+                  if (!tagCommitSha) {
+                    throw new Error(`Tag ${version} does not peel to a commit SHA`);
+                  }
+                } else {
+                  const localTagShaRes = runGit(['rev-parse', `refs/tags/${version}^{commit}`], { cwd: repoRoot });
+                  const localTagSha = localTagShaRes.ok ? localTagShaRes.stdout.trim() : '';
+                  if (FULL_SHA_RE.test(localTagSha)) {
+                    tagCommitSha = localTagSha;
+                  }
+                }
+              }
+              const publishRunPages = runGhPaginatedArray(
+                `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(version)}&per_page=100`,
                 { env: ghEnv, secrets },
               );
-              bumpRuns = (bumpPayload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
+              publishRuns = publishRunPages
+                .flatMap((page) => (Array.isArray(page?.workflow_runs) ? page.workflow_runs : []))
+                .filter((r) => (r.head_branch ?? r.headBranch) === version);
+              for (const run of publishRuns) {
+                const inspected = inspectPublishRunJobs(repoSlug, run.id, ghEnv, secrets);
+                run.stageSucceeded = inspected.stageSucceeded;
+                run.stageSucceededAtMs = inspected.stageSucceededAtMs;
+                run.failedJobs = inspected.failedJobs;
+              }
+              if (publishRuns.length === 0 && bumpRuns.length === 0) {
+                const bumpPayload = runGhJson(
+                  ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
+                  { env: ghEnv, secrets },
+                );
+                bumpRuns = (bumpPayload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
+              }
             }
           }
         }
@@ -3661,6 +3663,49 @@ async function runSelfTestAsync() {
   );
   assert.equal(behindDistTagFailed.action, 'open-issue');
   assert.equal(behindDistTagFailed.reason, 'npm-version-behind-dist-tag');
+  // Missing-tag cases must also refuse dispatch-bump and rerun-failed-bump when behind same-major dist-tag
+  const missingTagBehindDispatch = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      headCommittedAtMs: now - 30 * 60_000,
+      version: '8.54.13',
+      tagExists: false,
+      npmVersions: { '8.54.14': {} },
+      npmDistTags: { 'lts-v8': '8.54.14' },
+      bumpRuns: [],
+    },
+    branchCtx,
+  );
+  assert.equal(missingTagBehindDispatch.action, 'open-issue');
+  assert.equal(missingTagBehindDispatch.reason, 'npm-version-behind-dist-tag');
+  const missingTagBehindRerun = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      headCommittedAtMs: now - 30 * 60_000,
+      version: '8.54.13',
+      tagExists: false,
+      npmVersions: { '8.54.14': {} },
+      npmDistTags: { 'lts-v8': '8.54.14' },
+      bumpRuns: [
+        {
+          id: 912,
+          head_sha: tagCommit,
+          status: 'completed',
+          conclusion: 'failure',
+          run_attempt: 1,
+          updated_at: new Date(now - 5 * 60_000).toISOString(),
+          failedJobs: [{ name: 'iOS example app Maestro smoke / manual-zip', conclusion: 'failure', steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }] }],
+        },
+      ],
+    },
+    branchCtx,
+  );
+  assert.equal(missingTagBehindRerun.action, 'open-issue');
+  assert.equal(missingTagBehindRerun.reason, 'npm-version-behind-dist-tag');
 
   // 12. validateLivePrForMerge guards base-only retarget, SHA/ref changes, state, draft, repo, mergeability
   const cleanLiveDetail = {

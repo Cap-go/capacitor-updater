@@ -5084,6 +5084,7 @@ export function runBackportV9ToV8(options = {}) {
     }
 
     if (isRecoveryCandidate) {
+      const scheduledRecordAt = floorTimestampToWholeSecondIso();
       runGit(['add', '-A'], { cwd: repoRoot });
       const stagedTreeSha = runGit(['write-tree'], { cwd: repoRoot }).trim();
       const matchesRemote = doesRemoteHeadMatchStagedCommit({
@@ -5135,6 +5136,7 @@ export function runBackportV9ToV8(options = {}) {
             version: versionInfo?.toVersion || null,
           },
           sourceSha: sha,
+          updatedAt: scheduledRecordAt,
         });
         if (mergedAfterRecover.publishedHeads) {
           state.publishedHeads = structuredClone(mergedAfterRecover.publishedHeads);
@@ -5174,6 +5176,7 @@ export function runBackportV9ToV8(options = {}) {
     // This commit itself is NOT marked done in state until its PR is merged (or rejected).
     flushStateIfNeeded({ strict: true });
 
+    const scheduledRecordAt = resolvedExplicitSha ? null : floorTimestampToWholeSecondIso();
     const createdPr = commitPushAndOpenPr({
       repoRoot,
       baseRef,
@@ -5205,21 +5208,38 @@ export function runBackportV9ToV8(options = {}) {
       newPrsOpenedInRun += 1;
     }
     if (method !== 'conflict' && createdPr?.headSha && !createdPr.dryRun && !dryRun && !skipPush) {
-      const mergedAfterPublish = recordPublishedHeadInState({
-        repoRoot,
-        stateBranch,
-        targetBranch,
-        stateFile,
-        v9Cfg,
-        ghToken,
-        skipPush,
-        secretsToRedact,
-        currentState: null,
-        publishedPr: createdPr,
-        sourceSha: sha,
-      });
-      if (mergedAfterPublish.publishedHeads) {
-        state.publishedHeads = structuredClone(mergedAfterPublish.publishedHeads);
+      let skipPublishedRecord = false;
+      if (!resolvedExplicitSha) {
+        const prForLifecycleCheck = {
+          ...(existingOpenManaged || {}),
+          number: createdPr.prNumber || existingOpenManaged?.number || '',
+          headRefName: branchName,
+        };
+        if (checkPrClosedOrReopened(prForLifecycleCheck, { forceRecheck: true })) {
+          skipPublishedRecord = true;
+          console.log(
+            `Skipping publishedHeads write for PR #${prForLifecycleCheck.number || '?'} (${branchName}) because it was closed/reopened during publication or history could not be verified.`,
+          );
+        }
+      }
+      if (!skipPublishedRecord) {
+        const mergedAfterPublish = recordPublishedHeadInState({
+          repoRoot,
+          stateBranch,
+          targetBranch,
+          stateFile,
+          v9Cfg,
+          ghToken,
+          skipPush,
+          secretsToRedact,
+          currentState: null,
+          publishedPr: createdPr,
+          sourceSha: sha,
+          updatedAt: scheduledRecordAt,
+        });
+        if (mergedAfterPublish.publishedHeads) {
+          state.publishedHeads = structuredClone(mergedAfterPublish.publishedHeads);
+        }
       }
     }
     if (versionInfo?.toVersion) {
@@ -5690,6 +5710,10 @@ function updatePublicationQueue(context) {
   return { incomingState, mergedState, effectiveQueueState: mergedState || existingRemoteState, escalationCheck };
 }
 
+function floorTimestampToWholeSecondIso(ms = Date.now()) {
+  return new Date(Math.floor(ms / 1000) * 1000).toISOString();
+}
+
 function recordPublishedHeadInState({
   repoRoot,
   stateBranch,
@@ -5702,6 +5726,7 @@ function recordPublishedHeadInState({
   currentState,
   publishedPr,
   sourceSha,
+  updatedAt = null,
 }) {
   const baseState =
     currentState ||
@@ -5717,6 +5742,7 @@ function recordPublishedHeadInState({
       entries: {},
     };
   const nowIso = new Date().toISOString();
+  const recordUpdatedAt = updatedAt || nowIso;
   const mergedState = mergeQueueStates(
     baseState,
     {
@@ -5728,7 +5754,7 @@ function recordPublishedHeadInState({
           sourceSha,
           prNumber: publishedPr.prNumber ? String(publishedPr.prNumber) : null,
           version: publishedPr.version || null,
-          updatedAt: nowIso,
+          updatedAt: recordUpdatedAt,
         },
       },
     },
@@ -6359,23 +6385,41 @@ function publishBackportArtifact(options, failedNotices) {
   }
   const blocker = publicationBlocker(context, ref, queue);
   if (blocker) return blocker;
+  const scheduledRecordAt = ref.explicitDispatch ? null : floorTimestampToWholeSecondIso();
   const publishedPr = pr.method === 'conflict'
     ? publishResolutionDraft(context, ref)
     : publishValidatedPatch(context, ref);
   if (pr.method !== 'conflict' && publishedPr?.headSha && !publishedPr.dryRun) {
-    recordPublishedHeadInState({
-      repoRoot: context.repoRoot,
-      stateBranch: context.stateBranch,
-      targetBranch: context.targetBranch,
-      stateFile: context.stateFile,
-      v9Cfg: context.v9Cfg,
-      ghToken: context.ghToken,
-      skipPush: context.skipPush,
-      secretsToRedact: context.secretsToRedact,
-      currentState: queue.mergedState || queue.effectiveQueueState,
-      publishedPr,
-      sourceSha: pr.sha,
-    });
+    let skipPublishedRecord = false;
+    if (!ref.explicitDispatch) {
+      const prForLifecycleCheck = {
+        ...(ref.matchedRefreshPr || {}),
+        number: publishedPr.prNumber || ref.matchedRefreshPr?.number || ref.refreshPrNumber || '',
+        headRefName: publishedPr.branch,
+      };
+      if (isPrClosedOrReopenedForPublish(context, prForLifecycleCheck)) {
+        skipPublishedRecord = true;
+        console.log(
+          `Skipping publishedHeads write for PR #${prForLifecycleCheck.number || '?'} (${publishedPr.branch}) because it was closed/reopened during publication or history could not be verified.`,
+        );
+      }
+    }
+    if (!skipPublishedRecord) {
+      recordPublishedHeadInState({
+        repoRoot: context.repoRoot,
+        stateBranch: context.stateBranch,
+        targetBranch: context.targetBranch,
+        stateFile: context.stateFile,
+        v9Cfg: context.v9Cfg,
+        ghToken: context.ghToken,
+        skipPush: context.skipPush,
+        secretsToRedact: context.secretsToRedact,
+        currentState: queue.mergedState || queue.effectiveQueueState,
+        publishedPr,
+        sourceSha: pr.sha,
+        updatedAt: scheduledRecordAt,
+      });
+    }
   }
   return publicationResult(artifact, queue, publishedPr);
 }
@@ -10644,6 +10688,25 @@ function selfTest({ fast = false } = {}) {
       findOpenPrs: () => [{ number: '501', headRefName: publishedBranchJ, headRefOid: expectedHeadShaJ }],
     });
     assert.equal(pubSchedRecoverReopened.status, 'open-pr-exists');
+    let splitPreWriteChecks = 0;
+    const pubSchedRecoverPreWriteBlocked = publishPreparedBackport({
+      repoRoot: publishCloneJ,
+      artifactDir: artDirSchedRecover,
+      configPath: fxJ.cfgPath,
+      skipPush: false,
+      checkPrReopened: () => {
+        splitPreWriteChecks += 1;
+        return splitPreWriteChecks > 1;
+      },
+      findOpenPrs: () => [{ number: '501', headRefName: publishedBranchJ, headRefOid: expectedHeadShaJ }],
+    });
+    assert.equal(pubSchedRecoverPreWriteBlocked.status, 'created-pr');
+    assert.equal(splitPreWriteChecks, 2);
+    assert.equal(
+      readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json')
+        .publishedHeads?.[publishedBranchJ],
+      undefined,
+    );
     const pubSchedRecover = publishPreparedBackport({
       repoRoot: publishCloneJ,
       artifactDir: artDirSchedRecover,
@@ -10656,11 +10719,13 @@ function selfTest({ fast = false } = {}) {
       runGit(['rev-parse', `origin/${publishedBranchJ}`], { cwd: publishCloneJ }).trim(),
       expectedHeadShaJ,
     );
-    assert.equal(
-      readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json')
-        .publishedHeads?.[publishedBranchJ]?.headSha,
-      expectedHeadShaJ,
-    );
+    const pubSchedRecoverRec = readJsonFromGitRef(
+      publishCloneJ,
+      'origin/backport/v9-to-v8-state',
+      '.github/v9-backport-state.json',
+    ).publishedHeads?.[publishedBranchJ];
+    assert.equal(pubSchedRecoverRec?.headSha, expectedHeadShaJ);
+    assert.match(String(pubSchedRecoverRec?.updatedAt || ''), /\.000Z$/);
     assert.throws(
       () =>
         publishPreparedBackport({
@@ -10674,6 +10739,48 @@ function selfTest({ fast = false } = {}) {
     );
     runGit(['checkout', '--detach', expectedHeadShaJ], { cwd: publishCloneJ });
     tryRunGit(['branch', '-D', 'tamper-tmp'], { cwd: publishCloneJ });
+    // Explicit dispatch override still writes publishedHeads even when checkPrReopened returns true
+    const artDirExplicitOverride = path.join(dirJ, 'art-explicit-override');
+    const prepExplicitOverride = runBackportV9ToV8({
+      repoRoot: publishCloneJ,
+      configPath: fxJ.cfgPath,
+      commitSha: fixShaJ,
+      prepareOnly: true,
+      outputDir: artDirExplicitOverride,
+      skipPush: true,
+      skipBuildChecks: true,
+      openResolutions: [[publishedBranchJ, () => '8.54.4']],
+      findOpenPrs: () => [{ number: '501', headRefName: publishedBranchJ, headRefOid: expectedHeadShaJ }],
+    });
+    assert.equal(prepExplicitOverride.status, 'prepared-pr');
+    persistStateToStateBranch({
+      repoRoot: publishCloneJ,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: stateWithoutHeadsJ,
+      skipPush: false,
+    });
+    const pubExplicitOverride = publishPreparedBackport({
+      repoRoot: publishCloneJ,
+      artifactDir: artDirExplicitOverride,
+      configPath: fxJ.cfgPath,
+      skipPush: false,
+      checkPrReopened: () => true,
+      findOpenPrs: () => [{ number: '501', headRefName: publishedBranchJ, headRefOid: expectedHeadShaJ }],
+    });
+    assert.equal(pubExplicitOverride.status, 'created-pr');
+    const explicitHeadSha = pubExplicitOverride.createdPrs[0]?.headSha;
+    assert.ok(explicitHeadSha);
+    assert.equal(
+      runGit(['rev-parse', `origin/${publishedBranchJ}`], { cwd: publishCloneJ }).trim(),
+      explicitHeadSha,
+    );
+    assert.equal(
+      readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json')
+        .publishedHeads?.[publishedBranchJ]?.headSha,
+      explicitHeadSha,
+    );
 
     // Permanent recovery mismatch skips source 1 in prepareOnly and prepares source 2
     const recoverSkipDir = path.join(dirJ, 'recover-mismatch-continue');
@@ -10991,7 +11098,7 @@ function selfTest({ fast = false } = {}) {
     assert.equal(runGit(['rev-parse', `origin/${reopenBranch1}`], { cwd: fxReopen.workDir }).trim(), reopenHead1);
     assert.equal(
       readJsonFromGitRef(fxReopen.workDir, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json')
-        .publishedHeads?.[reopenBranch1],
+        ?.publishedHeads?.[reopenBranch1],
       undefined,
     );
 
@@ -11098,6 +11205,35 @@ function selfTest({ fast = false } = {}) {
     const stateAfterDirectPr = readJsonFromGitRef(fxPubHeads.workDir, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json');
     assert.equal(stateAfterDirectPr.publishedHeads?.[directBranch]?.headSha, directHeadSha);
     assert.equal(stateAfterDirectPr.publishedHeads?.[directBranch]?.sourceSha, directFixSha);
+    assert.match(String(stateAfterDirectPr.publishedHeads?.[directBranch]?.updatedAt || ''), /\.000Z$/);
+
+    // Direct-mode scheduled publish skips publishedHeads write if PR was closed/reopened during publish
+    const directBlockedDir = path.join(dirJ, 'direct-publish-reopen-blocked');
+    fs.mkdirSync(directBlockedDir, { recursive: true });
+    const fxDirectBlocked = createFixtureRepo(directBlockedDir);
+    runGit(['checkout', 'main'], { cwd: fxDirectBlocked.workDir });
+    fxDirectBlocked.write('src/direct-blocked.ts', 'export const directBlocked = true;\n');
+    runGit(['add', 'src/direct-blocked.ts'], { cwd: fxDirectBlocked.workDir });
+    runGit(['commit', '-m', 'fix(web): direct publish reopen blocked'], { cwd: fxDirectBlocked.workDir });
+    const directBlockedSha = runGit(['rev-parse', 'HEAD'], { cwd: fxDirectBlocked.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxDirectBlocked.workDir });
+    const directBlockedRes = runBackportV9ToV8({
+      repoRoot: fxDirectBlocked.workDir,
+      configPath: fxDirectBlocked.cfgPath,
+      skipPush: false,
+      skipBuildChecks: true,
+      checkPrReopened: () => true,
+      findOpenPrs: () => [],
+      lookupPrState: () => ({ status: 'none', prNumber: null }),
+    });
+    assert.equal(directBlockedRes.status, 'created-pr');
+    const directBlockedBranch = `backport/v9-to-v8-${directBlockedSha.slice(0, 8)}`;
+    const stateAfterDirectBlocked = readJsonFromGitRef(
+      fxDirectBlocked.workDir,
+      'origin/backport/v9-to-v8-state',
+      '.github/v9-backport-state.json',
+    );
+    assert.equal(stateAfterDirectBlocked?.publishedHeads?.[directBlockedBranch], undefined);
 
     // Also verify prepared error writes result.json with fatalError and publish throws it after saving skips
     const artifactErrDirJ = path.join(dirJ, 'artifact-err');
