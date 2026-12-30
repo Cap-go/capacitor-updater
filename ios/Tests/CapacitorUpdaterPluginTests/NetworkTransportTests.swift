@@ -997,7 +997,7 @@ final class NetworkTransportTests: XCTestCase {
     func testManifestPermanentOutageStaysBounded() throws {
         try withOutageUpdater(files: 200) { updater, download in
             // Parallel waits overlap instead of adding up: keep one clock per worker thread.
-            let key = "manifest-outage-thread-time"
+            let key = "manifest-outage-thread-time-\(UUID().uuidString)"
             let lock = NSLock()
             var longest: TimeInterval = 0
             updater.manifestRetryClock = { Thread.current.threadDictionary[key] as? TimeInterval ?? 0 }
