@@ -20,6 +20,7 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
     var getLatestCalls = 0
     var downloadCalls = 0
     var setErrorCalls = 0
+    var resetStatsBackoffCalls = 0
     var storedBundlesByVersion: [String: [BundleInfo]] = [:]
     var onDiskBundleIds: Set<String> = []
     private let statsLock = NSLock()
@@ -351,6 +352,11 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         return downloadedBundleValue
     }
 
+    override func resetStatsBackoff() {
+        resetStatsBackoffCalls += 1
+        super.resetStatsBackoff()
+    }
+
     override func setError(bundle: BundleInfo) {
         setErrorCalls += 1
         let errored = bundle.setStatus(status: BundleStatus.ERROR.storedValue)
@@ -572,6 +578,13 @@ final class UpdateLifecycleTests: XCTestCase {
 
         XCTAssertFalse(updater.clearNextBundleIfCurrent())
         XCTAssertEqual(updater.nextBundleValue?.getId(), "bundle-2")
+    }
+
+    func testReturningToTheForegroundResetsTheStatsBackoff() {
+        plugin.appMovedToBackground()
+        let before = updater.resetStatsBackoffCalls
+        plugin.appMovedToForeground()
+        XCTAssertEqual(updater.resetStatsBackoffCalls, before + 1)
     }
 
     // A suspended app can resume with the rollback timer already expired, before

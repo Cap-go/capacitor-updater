@@ -1613,12 +1613,13 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     if Thread.current.isCancelled {
                         return
                     }
-                    self.logger.info("Deleting obsolete bundle: \(version.getId())")
-                    let deleted = self.implementation.delete(id: version.getId())
-                    if !deleted {
-                        self.logger.error("Delete failed, id \(version.getId()) doesn't exist")
+                    autoreleasepool {
+                        self.logger.info("Deleting obsolete bundle: \(version.getId())")
+                        let deleted = self.implementation.delete(id: version.getId())
+                        if !deleted {
+                            self.logger.error("Delete failed, id \(version.getId()) doesn't exist")
+                        }
                     }
-                    Thread.sleep(forTimeInterval: 0.075)
                 }
                 self.implementation.cleanupDeltaCache(threadToCheck: Thread.current)
             }
@@ -7024,6 +7025,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.appInBackground = false
         appHealthTracker?.markForeground(true)
         let current: BundleInfo = self.implementation.getCurrentBundle()
+        self.implementation.resetStatsBackoff()
         self.implementation.sendStats(action: "app_moved_to_foreground", versionName: current.getVersionName())
         self.delayUpdateUtils.checkCancelDelay(source: .foreground)
         self.delayUpdateUtils.unsetBackgroundTimestamp()
