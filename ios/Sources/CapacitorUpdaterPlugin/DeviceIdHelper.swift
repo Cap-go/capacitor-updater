@@ -9,16 +9,20 @@ import Security
 
 /**
  * Helper class to manage device ID persistence across app installations.
- * Uses iOS Keychain to persist the device ID.
+ * Uses iOS Keychain to persist the device ID, paired with a backup-excluded
+ * local mirror file so subsequent cold starts skip synchronous Keychain XPC IPC
+ * without ever cloning the ID across device backups.
  */
 class DeviceIdHelper {
     private static let keychainService = "app.capgo.updater"
     private static let keychainAccount = "deviceId"
     static let legacyDefaultsKey = "appUUID"
-    static let keychainSyncedDefaultsKey = "appUUIDKeychainSynced"
+    static let mirrorFileName = "CapacitorUpdater.deviceIdMirror"
+    private static let maxMirrorBytes = 256
 
+    // Strictly protects cachedMirroredIdsByPath only — never held across UserDefaults, Keychain, or file I/O.
     private static let cacheLock = NSLock()
-    private static var cachedKeychainSyncedDeviceId: String?
+    private static var cachedMirroredIdsByPath: [String: String] = [:]
 
     enum KeychainReadResult: Equatable {
         case found(String)
@@ -27,9 +31,14 @@ class DeviceIdHelper {
         case error(OSStatus)
     }
 
+    static func defaultMirrorFileURL() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(mirrorFileName)
+    }
+
     static func resetCacheForTesting() {
         cacheLock.lock()
-        cachedKeychainSyncedDeviceId = nil
+        cachedMirroredIdsByPath.removeAll()
         cacheLock.unlock()
     }
 
@@ -37,20 +46,22 @@ class DeviceIdHelper {
      * Gets or creates a device ID that persists across reinstalls.
      *
      * This method:
-     * 1. Returns the UserDefaults mirror immediately when previously confirmed synced with Keychain,
-     *    skipping synchronous SecItemCopyMatching XPC IPC to securityd on cold start
-     * 2. Otherwise checks for an existing ID in Keychain (persists across reinstalls)
+     * 1. Returns the backup-excluded local mirror (or process RAM cache) when previously confirmed
+     *    persisted in Keychain, skipping synchronous SecItemCopyMatching XPC IPC to securityd on cold start
+     * 2. Otherwise checks for an existing ID in Keychain (persists across reinstalls, device-only)
      * 3. On `errSecInteractionNotAllowed` (device locked before sync), falls back to UserDefaults without deleting or overwriting Keychain
      * 4. Falls back to UserDefaults (for migration from older versions)
      * 5. Generates a new UUID if neither exists
-     * 6. Stores the ID in Keychain for future use and mirrors it into UserDefaults on success,
-     *    or persists fallback UUID to UserDefaults without setting the synced marker if Keychain write fails
+     * 6. Stores the ID in Keychain for future use and persists the backup-excluded local mirror on success
+     *    (without writing to UserDefaults so iCloud/Finder backups never clone the ID onto another device),
+     *    or persists fallback UUID to UserDefaults if Keychain write fails
      *
      * @return Device ID as a lowercase UUID string
      */
     static func getOrCreateDeviceId() -> String {
         return getOrCreateDeviceId(
             defaults: UserDefaults.standard,
+            mirrorFile: defaultMirrorFileURL(),
             readKeychain: { readDeviceIdFromKeychain() },
             saveKeychain: { saveDeviceIdToKeychain(deviceId: $0) }
         )
@@ -58,30 +69,36 @@ class DeviceIdHelper {
 
     static func getOrCreateDeviceId(
         defaults: UserDefaults,
+        mirrorFile: URL? = nil,
         readKeychain: () -> KeychainReadResult,
         saveKeychain: (String) -> Bool
     ) -> String {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
+        let mirrorPath = mirrorFile?.standardized.path
 
-        // Fast path: once a device ID is confirmed persisted in Keychain, read the mirror
-        // directly from UserDefaults (already cached in process memory) to avoid synchronous
+        // Fast path: once a device ID is confirmed persisted in Keychain on this device/install,
+        // read the process cache or the backup-excluded local mirror file to avoid synchronous
         // SecItemCopyMatching XPC IPC to securityd on every cold start.
-        if let mirroredId = readKeychainSyncedMirror(from: defaults) {
-            return mirroredId
+        if let mirrorPath, let mirrorFile {
+            if let cached = readCachedMirror(forPath: mirrorPath) {
+                return cached
+            }
+            if let mirroredId = readBackupExcludedMirror(from: mirrorFile) {
+                writeCachedMirror(mirroredId, forPath: mirrorPath)
+                return mirroredId
+            }
         }
 
         let keychainResult = readKeychain()
         switch keychainResult {
         case let .found(keychainDeviceId):
             if let normalizedId = normalizeDeviceId(keychainDeviceId) {
-                saveKeychainSyncedMirror(normalizedId, to: defaults)
+                saveMirrorIfAvailable(normalizedId, to: mirrorFile, path: mirrorPath)
                 return normalizedId
             }
         case .interactionNotAllowed:
             // Device is locked / Keychain unavailable: never delete or overwrite the existing Keychain item,
-            // and never mark as Keychain-synced so the next unlocked launch still reconciles with Keychain.
-            clearStaleKeychainSyncedFlag(in: defaults)
+            // and never write the synced mirror so the next unlocked launch still reconciles with Keychain.
+            clearMirrorIfPresent(at: mirrorFile, path: mirrorPath)
             if let legacyId = normalizeDeviceId(defaults.string(forKey: legacyDefaultsKey)) {
                 return legacyId
             }
@@ -95,16 +112,35 @@ class DeviceIdHelper {
         // Migration: Check UserDefaults for existing device ID
         let normalizedId = normalizeDeviceId(defaults.string(forKey: legacyDefaultsKey)) ?? UUID().uuidString.lowercased()
 
-        // Save to Keychain for persistence across reinstalls; mirror into UserDefaults on success,
-        // or fall back to UserDefaults without setting the synced marker if Keychain write fails.
+        // Save to Keychain for persistence across reinstalls; write backup-excluded local mirror on success,
+        // or fall back to UserDefaults if Keychain write fails.
         if saveKeychain(normalizedId) {
-            saveKeychainSyncedMirror(normalizedId, to: defaults)
+            saveMirrorIfAvailable(normalizedId, to: mirrorFile, path: mirrorPath)
         } else {
-            clearStaleKeychainSyncedFlag(in: defaults)
+            clearMirrorIfPresent(at: mirrorFile, path: mirrorPath)
             defaults.set(normalizedId, forKey: legacyDefaultsKey)
         }
 
         return normalizedId
+    }
+
+    private static func readCachedMirror(forPath path: String) -> String? {
+        cacheLock.lock()
+        let cached = cachedMirroredIdsByPath[path]
+        cacheLock.unlock()
+        return cached
+    }
+
+    private static func writeCachedMirror(_ deviceId: String, forPath path: String) {
+        cacheLock.lock()
+        cachedMirroredIdsByPath[path] = deviceId
+        cacheLock.unlock()
+    }
+
+    private static func removeCachedMirror(forPath path: String) {
+        cacheLock.lock()
+        cachedMirroredIdsByPath.removeValue(forKey: path)
+        cacheLock.unlock()
     }
 
     private static func normalizeDeviceId(_ raw: String?) -> String? {
@@ -115,34 +151,92 @@ class DeviceIdHelper {
         return normalized.isEmpty ? nil : normalized
     }
 
-    private static func readKeychainSyncedMirror(from defaults: UserDefaults) -> String? {
-        guard (defaults.object(forKey: keychainSyncedDefaultsKey) as? Bool) == true,
-              let mirrored = defaults.string(forKey: legacyDefaultsKey) else {
+    private static func readBackupExcludedMirror(from file: URL) -> String? {
+        var mutableFile = file
+        mutableFile.removeAllCachedResourceValues()
+        guard let values = try? mutableFile.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isExcludedFromBackupKey]),
+              values.isRegularFile == true,
+              values.isExcludedFromBackup == true,
+              let fileSize = values.fileSize,
+              fileSize > 0,
+              fileSize <= maxMirrorBytes,
+              let data = try? Data(contentsOf: mutableFile),
+              data.count <= maxMirrorBytes,
+              let raw = String(data: data, encoding: .utf8),
+              let normalized = normalizeDeviceId(raw),
+              raw == normalized else {
             return nil
         }
-        if let cached = cachedKeychainSyncedDeviceId, cached == mirrored {
-            return cached
-        }
-        guard let normalized = normalizeDeviceId(mirrored), mirrored == normalized else {
-            return nil
-        }
-        cachedKeychainSyncedDeviceId = normalized
         return normalized
     }
 
-    private static func saveKeychainSyncedMirror(_ deviceId: String, to defaults: UserDefaults) {
-        if defaults.string(forKey: legacyDefaultsKey) != deviceId {
-            defaults.set(deviceId, forKey: legacyDefaultsKey)
+    private static func saveMirrorIfAvailable(_ deviceId: String, to file: URL?, path: String?) {
+        guard let file, let path else {
+            return
         }
-        if (defaults.object(forKey: keychainSyncedDefaultsKey) as? Bool) != true {
-            defaults.set(true, forKey: keychainSyncedDefaultsKey)
+        if persistBackupExcludedMirror(deviceId, to: file) {
+            writeCachedMirror(deviceId, forPath: path)
         }
-        cachedKeychainSyncedDeviceId = deviceId
     }
 
-    private static func clearStaleKeychainSyncedFlag(in defaults: UserDefaults) {
-        if defaults.object(forKey: keychainSyncedDefaultsKey) != nil {
-            defaults.removeObject(forKey: keychainSyncedDefaultsKey)
+    private static func clearMirrorIfPresent(at file: URL?, path: String?) {
+        if let path {
+            removeCachedMirror(forPath: path)
+        }
+        if let file {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    @discardableResult
+    private static func persistBackupExcludedMirror(_ deviceId: String, to file: URL) -> Bool {
+        guard let data = deviceId.data(using: .utf8) else {
+            return false
+        }
+        let fileManager = FileManager.default
+        let directory = file.deletingLastPathComponent()
+        let tempFile = directory.appendingPathComponent(".\(file.lastPathComponent).\(UUID().uuidString).tmp")
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            var isDirectory: ObjCBool = false
+            if fileManager.fileExists(atPath: file.path, isDirectory: &isDirectory), isDirectory.boolValue {
+                return false
+            }
+            try data.write(to: tempFile, options: .atomic)
+            var resourceValues = URLResourceValues()
+            resourceValues.isExcludedFromBackup = true
+            var mutableTempFile = tempFile
+            try mutableTempFile.setResourceValues(resourceValues)
+            let tempCheck = try mutableTempFile.resourceValues(forKeys: [.isExcludedFromBackupKey])
+            guard tempCheck.isExcludedFromBackup == true else {
+                try? fileManager.removeItem(at: tempFile)
+                return false
+            }
+            do {
+                if fileManager.fileExists(atPath: file.path) {
+                    _ = try fileManager.replaceItemAt(file, withItemAt: tempFile)
+                } else {
+                    try fileManager.moveItem(at: tempFile, to: file)
+                }
+            } catch CocoaError.fileWriteFileExists {
+                _ = try fileManager.replaceItemAt(file, withItemAt: tempFile)
+            }
+            var mutableFinalFile = file
+            mutableFinalFile.removeAllCachedResourceValues()
+            let finalValues = try mutableFinalFile.resourceValues(forKeys: [.isExcludedFromBackupKey])
+            if finalValues.isExcludedFromBackup != true {
+                try mutableFinalFile.setResourceValues(resourceValues)
+                mutableFinalFile.removeAllCachedResourceValues()
+                let recheck = try mutableFinalFile.resourceValues(forKeys: [.isExcludedFromBackupKey])
+                guard recheck.isExcludedFromBackup == true else {
+                    try? fileManager.removeItem(at: file)
+                    return false
+                }
+            }
+            return true
+        } catch {
+            try? fileManager.removeItem(at: tempFile)
+            return false
         }
     }
 

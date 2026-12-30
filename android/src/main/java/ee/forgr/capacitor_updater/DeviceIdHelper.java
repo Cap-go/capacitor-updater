@@ -10,6 +10,9 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
@@ -18,7 +21,9 @@ import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
 import java.security.UnrecoverableEntryException;
 import java.security.cert.CertificateException;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -30,22 +35,26 @@ import javax.crypto.spec.GCMParameterSpec;
  * Uses Android Keystore-backed storage and backup-restorable SharedPreferences.
  *
  * The device ID is a random UUID stored in encrypted preferences and mirrored
- * to appUUID so Android backup/restore can keep it across reinstalls.
+ * to appUUID so Android backup/restore can keep it across reinstalls, while a
+ * device-local no-backup mirror in getNoBackupFilesDir() lets subsequent cold
+ * starts skip second-SharedPreferences XML parsing, Keystore Binder IPC, and
+ * TEE AES-GCM decryption without ever traveling in Android Auto Backup.
  */
 public class DeviceIdHelper {
 
     private static final String KEYSTORE_ALIAS = "capgo_device_id_key";
     private static final String ANDROID_KEYSTORE = "AndroidKeyStore";
     static final String LEGACY_PREFS_KEY = "appUUID";
-    static final String KEYSTORE_SYNCED_PREFS_KEY = "appUUIDKeystoreSynced";
+    static final String MIRROR_FILE_NAME = "capgo_device_id.mirror";
+    private static final int MAX_MIRROR_BYTES = 256;
     private static final String DEVICE_ID_PREFS = "capgo_device_id";
     private static final String DEVICE_ID_KEY = "deviceId";
     private static final String IV_KEY = "iv";
     private static final int GCM_TAG_LENGTH = 128;
     // Tracks an ID whose legacy SharedPreferences.commit() failed so same-process retries do not mistake it for durable.
     private static String unpersistedLegacyDeviceId = null;
-    // Process-local cache of the last validated Keystore-synced mirror value.
-    private static String cachedKeystoreSyncedDeviceId = null;
+    // Process-local cache of validated Keystore-synced mirror values keyed by no-backup mirror file path.
+    private static final Map<String, String> cachedMirroredIdsByPath = new HashMap<>();
 
     interface KeystoreStorage {
         String read(Context context);
@@ -66,26 +75,27 @@ public class DeviceIdHelper {
 
     static synchronized void resetPersistenceStateForTesting() {
         unpersistedLegacyDeviceId = null;
-        cachedKeystoreSyncedDeviceId = null;
+        cachedMirroredIdsByPath.clear();
     }
 
     /**
      * Gets or creates a device ID intended to persist across launches and reinstalls.
      *
      * This method:
-     * 1. Returns the in-RAM Keystore-synced mirror from legacy SharedPreferences when present,
-     *    skipping second-XML file open, Android Keystore Binder IPC, and TEE AES-GCM decryption
+     * 1. Returns the device-local Keystore-synced mirror from getNoBackupFilesDir()
+     *    (or process RAM cache) when present, skipping second-XML file open,
+     *    Android Keystore Binder IPC, and TEE AES-GCM decryption on cold start
      * 2. Otherwise checks for an existing ID in Keystore-encrypted storage
      * 3. Falls back to legacy SharedPreferences restored by Android backup
      * 4. Generates a new UUID if neither exists
-     * 5. Persists to Keystore when available and mirrors into legacy SharedPreferences
-     *    (asynchronously via apply() once durable in Keystore, or synchronously via commit()
-     *    when legacy SharedPreferences is the only durable store).
+     * 5. Persists to Keystore when available, writes the no-backup mirror file, and mirrors
+     *    appUUID into legacy SharedPreferences (via apply() once durable in Keystore, or
+     *    synchronously via commit() when legacy SharedPreferences is the only durable store).
      *    If both Keystore and legacy persistence fail and no durable legacy copy exists,
      *    returns a session-only ID that a later launch may not reproduce.
      *
      * @param context Application context
-     * @param legacyPrefs Legacy SharedPreferences (for migration and cold-start mirror)
+     * @param legacyPrefs Legacy SharedPreferences (for migration and backup/fallback)
      * @return Device ID as a lowercase UUID string
      */
     public static synchronized String getOrCreateDeviceId(Context context, SharedPreferences legacyPrefs) {
@@ -93,12 +103,23 @@ public class DeviceIdHelper {
     }
 
     static synchronized String getOrCreateDeviceId(Context context, SharedPreferences legacyPrefs, KeystoreStorage keystoreStorage) {
-        // Fast path: once a device ID is confirmed persisted in Keystore, read the mirror directly
-        // from legacyPrefs (already loaded in RAM during plugin init) to avoid opening a second
-        // SharedPreferences XML file, Keystore Binder IPC, and TEE AES-GCM decryption on cold start.
-        String mirroredId = readKeystoreSyncedMirror(legacyPrefs);
-        if (mirroredId != null) {
-            return mirroredId;
+        File mirrorFile = resolveMirrorFile(context);
+        String mirrorPath = mirrorFile != null ? mirrorFile.getAbsolutePath() : null;
+
+        // Fast path: once a device ID is confirmed persisted in Keystore on this install, read
+        // the device-local no-backup mirror (excluded from Android Auto Backup and wiped on
+        // reinstall) to avoid opening a second SharedPreferences XML file, Keystore Binder IPC,
+        // and TEE AES-GCM decryption on cold start.
+        if (mirrorPath != null) {
+            String cachedId = cachedMirroredIdsByPath.get(mirrorPath);
+            if (cachedId != null && !cachedId.equals(unpersistedLegacyDeviceId)) {
+                return cachedId;
+            }
+            String mirroredId = readMirrorFile(mirrorFile);
+            if (mirroredId != null && !mirroredId.equals(unpersistedLegacyDeviceId)) {
+                cachedMirroredIdsByPath.put(mirrorPath, mirroredId);
+                return mirroredId;
+            }
         }
 
         // Try to get device ID from Keystore storage first
@@ -106,7 +127,8 @@ public class DeviceIdHelper {
         String normalizedKeystoreId = normalizeDeviceId(deviceId);
 
         if (normalizedKeystoreId != null) {
-            saveKeystoreSyncedMirror(legacyPrefs, normalizedKeystoreId);
+            saveNoBackupMirror(mirrorFile, mirrorPath, normalizedKeystoreId);
+            mirrorLegacyDeviceIdAsync(legacyPrefs, normalizedKeystoreId);
             return normalizedKeystoreId;
         }
 
@@ -130,10 +152,12 @@ public class DeviceIdHelper {
         }
 
         if (savedInKeystore) {
-            saveKeystoreSyncedMirror(legacyPrefs, deviceId);
+            saveNoBackupMirror(mirrorFile, mirrorPath, deviceId);
+            mirrorLegacyDeviceIdAsync(legacyPrefs, deviceId);
             return deviceId;
         }
 
+        clearNoBackupMirror(mirrorFile, mirrorPath);
         boolean savedInLegacy = saveLegacyDeviceId(legacyPrefs, deviceId);
         if (!hadDurableLegacyCopy && !savedInLegacy) {
             try {
@@ -187,7 +211,6 @@ public class DeviceIdHelper {
      * Saves the device ID to Keystore-encrypted storage.
      *
      * The device ID is encrypted using AES/GCM with a key stored in Android Keystore.
-     * The Keystore key persists across reinstalls on Android 6.0+ (API 23+).
      *
      * @param context Application context
      * @param deviceId The device ID to save
@@ -221,7 +244,7 @@ public class DeviceIdHelper {
     /**
      * Gets or creates the encryption key in Android Keystore.
      *
-     * The key is configured to persist across reinstalls and not require user authentication.
+     * The key is configured to not require user authentication.
      *
      * @return SecretKey from Keystore or null if failed
      */
@@ -265,6 +288,21 @@ public class DeviceIdHelper {
         }
     }
 
+    private static File resolveMirrorFile(Context context) {
+        if (context == null) {
+            return null;
+        }
+        try {
+            File noBackupDir = context.getNoBackupFilesDir();
+            if (noBackupDir == null) {
+                return null;
+            }
+            return new File(noBackupDir, MIRROR_FILE_NAME);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private static String normalizeDeviceId(String raw) {
         if (raw == null) {
             return null;
@@ -287,71 +325,99 @@ public class DeviceIdHelper {
         }
     }
 
-    private static boolean isKeystoreSyncedFlagSet(SharedPreferences legacyPrefs) {
-        if (legacyPrefs == null) {
-            return false;
-        }
-        try {
-            return legacyPrefs.getBoolean(KEYSTORE_SYNCED_PREFS_KEY, false);
-        } catch (ClassCastException ignored) {
-            return false;
-        }
-    }
-
-    private static boolean hasKeystoreSyncedKey(SharedPreferences legacyPrefs) {
-        if (legacyPrefs == null) {
-            return false;
-        }
-        try {
-            return legacyPrefs.getBoolean(KEYSTORE_SYNCED_PREFS_KEY, false);
-        } catch (ClassCastException ignored) {
-            return true;
-        }
-    }
-
-    private static String readKeystoreSyncedMirror(SharedPreferences legacyPrefs) {
-        if (!isKeystoreSyncedFlagSet(legacyPrefs)) {
+    private static String readMirrorFile(File mirrorFile) {
+        if (mirrorFile == null || !mirrorFile.isFile()) {
             return null;
         }
-        String mirrored = readLegacyDeviceId(legacyPrefs);
-        if (mirrored == null) {
+        long length = mirrorFile.length();
+        if (length <= 0 || length > MAX_MIRROR_BYTES) {
             return null;
         }
-        if (
-            cachedKeystoreSyncedDeviceId != null &&
-            cachedKeystoreSyncedDeviceId.equals(mirrored) &&
-            !cachedKeystoreSyncedDeviceId.equals(unpersistedLegacyDeviceId)
-        ) {
-            return cachedKeystoreSyncedDeviceId;
-        }
-        String normalized = normalizeDeviceId(mirrored);
-        if (normalized == null || !mirrored.equals(normalized) || normalized.equals(unpersistedLegacyDeviceId)) {
+        byte[] buffer = new byte[(int) length];
+        int offset = 0;
+        try (FileInputStream in = new FileInputStream(mirrorFile)) {
+            while (offset < buffer.length) {
+                int read = in.read(buffer, offset, buffer.length - offset);
+                if (read < 0) {
+                    break;
+                }
+                offset += read;
+            }
+        } catch (IOException ignored) {
             return null;
         }
-        cachedKeystoreSyncedDeviceId = normalized;
+        if (offset <= 0) {
+            return null;
+        }
+        String raw = new String(buffer, 0, offset, StandardCharsets.UTF_8);
+        String normalized = normalizeDeviceId(raw);
+        if (normalized == null || !raw.equals(normalized)) {
+            return null;
+        }
         return normalized;
     }
 
-    private static void saveKeystoreSyncedMirror(SharedPreferences legacyPrefs, String deviceId) {
+    private static void saveNoBackupMirror(File mirrorFile, String mirrorPath, String deviceId) {
+        if (mirrorFile == null || mirrorPath == null || deviceId == null || deviceId.isEmpty()) {
+            return;
+        }
+        if (writeMirrorFile(mirrorFile, deviceId)) {
+            cachedMirroredIdsByPath.put(mirrorPath, deviceId);
+        }
+    }
+
+    private static void clearNoBackupMirror(File mirrorFile, String mirrorPath) {
+        if (mirrorPath != null) {
+            cachedMirroredIdsByPath.remove(mirrorPath);
+        }
+        if (mirrorFile != null && mirrorFile.isFile()) {
+            mirrorFile.delete();
+        }
+    }
+
+    private static boolean writeMirrorFile(File mirrorFile, String deviceId) {
+        File parent = mirrorFile.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+            return false;
+        }
+        if (mirrorFile.isDirectory()) {
+            return false;
+        }
+        File tempFile = new File(parent, "." + mirrorFile.getName() + "." + UUID.randomUUID() + ".tmp");
+        try {
+            try (FileOutputStream out = new FileOutputStream(tempFile)) {
+                out.write(deviceId.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+            if (!tempFile.renameTo(mirrorFile)) {
+                if (mirrorFile.exists() && !mirrorFile.delete()) {
+                    tempFile.delete();
+                    return false;
+                }
+                if (!tempFile.renameTo(mirrorFile)) {
+                    tempFile.delete();
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException ignored) {
+            tempFile.delete();
+            return false;
+        }
+    }
+
+    private static void mirrorLegacyDeviceIdAsync(SharedPreferences legacyPrefs, String deviceId) {
         if (legacyPrefs == null || deviceId == null || deviceId.isEmpty()) {
             return;
         }
-
-        if (
-            isKeystoreSyncedFlagSet(legacyPrefs) &&
-            deviceId.equals(readLegacyDeviceId(legacyPrefs)) &&
-            !deviceId.equals(unpersistedLegacyDeviceId)
-        ) {
-            cachedKeystoreSyncedDeviceId = deviceId;
+        if (deviceId.equals(readLegacyDeviceId(legacyPrefs)) && !deviceId.equals(unpersistedLegacyDeviceId)) {
             return;
         }
-
         // Keystore already holds the durable copy; use apply() to avoid blocking the UI thread on disk fsync.
-        legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).putBoolean(KEYSTORE_SYNCED_PREFS_KEY, true).apply();
+        legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).apply();
         if (deviceId.equals(unpersistedLegacyDeviceId)) {
             unpersistedLegacyDeviceId = null;
         }
-        cachedKeystoreSyncedDeviceId = deviceId;
     }
 
     private static boolean saveLegacyDeviceId(SharedPreferences legacyPrefs, String deviceId) {
@@ -359,16 +425,11 @@ public class DeviceIdHelper {
             return false;
         }
 
-        boolean clearStaleSyncedFlag = hasKeystoreSyncedKey(legacyPrefs);
-        if (!clearStaleSyncedFlag && deviceId.equals(readLegacyDeviceId(legacyPrefs)) && !deviceId.equals(unpersistedLegacyDeviceId)) {
+        if (deviceId.equals(readLegacyDeviceId(legacyPrefs)) && !deviceId.equals(unpersistedLegacyDeviceId)) {
             return true;
         }
 
-        SharedPreferences.Editor editor = legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId);
-        if (clearStaleSyncedFlag) {
-            editor.remove(KEYSTORE_SYNCED_PREFS_KEY);
-        }
-        boolean committed = editor.commit();
+        boolean committed = legacyPrefs.edit().putString(LEGACY_PREFS_KEY, deviceId).commit();
         if (committed) {
             if (deviceId.equals(unpersistedLegacyDeviceId)) {
                 unpersistedLegacyDeviceId = null;

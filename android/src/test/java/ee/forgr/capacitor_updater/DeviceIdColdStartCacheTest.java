@@ -10,12 +10,19 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -33,9 +40,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 public class DeviceIdColdStartCacheTest {
+
+    @Rule
+    public TemporaryFolder tempFolder = new TemporaryFolder();
 
     @Before
     public void setUp() {
@@ -47,13 +59,25 @@ public class DeviceIdColdStartCacheTest {
         DeviceIdHelper.resetPersistenceStateForTesting();
     }
 
-    @Test
-    public void coldStartHitSkipsKeystoreAndSecondPrefsOpen() {
+    private Context mockContextWithNoBackupDir(File noBackupDir) {
         final Context context = mock(Context.class);
+        when(context.getNoBackupFilesDir()).thenReturn(noBackupDir);
+        return context;
+    }
+
+    private void writeText(File file, String text) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    public void coldStartHitReadsNoBackupMirrorAndSkipsKeystoreAndSecondPrefsOpen() throws Exception {
+        final File noBackupDir = tempFolder.newFolder("nobackup-hit");
+        final Context context = mockContextWithNoBackupDir(noBackupDir);
         final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
         final String expected = "abcdef01-2345-6789-abcd-ef0123456789";
-        prefs.putRaw(DeviceIdHelper.LEGACY_PREFS_KEY, expected);
-        prefs.putRaw(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, true);
+        writeText(new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME), expected);
 
         final CountingKeystore keystore = new CountingKeystore(expected);
 
@@ -63,12 +87,13 @@ public class DeviceIdColdStartCacheTest {
         assertEquals(0, keystore.readCalls.get());
         assertEquals(0, keystore.saveCalls.get());
         assertEquals(0, prefs.editCalls.get());
-        verifyNoInteractions(context);
+        verify(context, never()).getSharedPreferences(anyString(), anyInt());
     }
 
     @Test
-    public void freshInstallSavesToKeystoreMirrorsAsyncAndSkipsKeystoreOnNextColdStart() {
-        final Context context = mock(Context.class);
+    public void freshInstallSavesToKeystoreWritesNoBackupMirrorAndSkipsKeystoreOnNextColdStart() throws Exception {
+        final File noBackupDir = tempFolder.newFolder("nobackup-fresh");
+        final Context context = mockContextWithNoBackupDir(noBackupDir);
         final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
         final CountingKeystore keystore = new CountingKeystore(null);
 
@@ -79,12 +104,14 @@ public class DeviceIdColdStartCacheTest {
         assertEquals(1, keystore.readCalls.get());
         assertEquals(1, keystore.saveCalls.get());
         assertEquals(firstId, keystore.storedValue);
+        final File mirrorFile = new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME);
+        assertTrue(mirrorFile.isFile());
         assertEquals(firstId, prefs.getString(DeviceIdHelper.LEGACY_PREFS_KEY, null));
-        assertTrue(prefs.getBoolean(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, false));
+        assertFalse(prefs.contains("appUUIDKeystoreSynced"));
         assertEquals(1, prefs.applyCalls.get());
         assertEquals(0, prefs.commitCalls.get());
 
-        // Simulate a cold start in a fresh process: in-memory cache cleared, legacyPrefs loaded from disk.
+        // Simulate a cold start in a fresh process: in-memory cache cleared, no-backup mirror present on disk.
         DeviceIdHelper.resetPersistenceStateForTesting();
         final int editsBeforeColdStart = prefs.editCalls.get();
 
@@ -94,12 +121,13 @@ public class DeviceIdColdStartCacheTest {
         assertEquals(1, keystore.readCalls.get());
         assertEquals(1, keystore.saveCalls.get());
         assertEquals(editsBeforeColdStart, prefs.editCalls.get());
-        verifyNoInteractions(context);
+        verify(context, never()).getSharedPreferences(anyString(), anyInt());
     }
 
     @Test
-    public void reinstallWithEmptyPrefsRestoresKeystoreIdAndMirrorsForSubsequentColdStarts() {
-        final Context context = mock(Context.class);
+    public void reinstallWithEmptyNoBackupDirRestoresKeystoreIdAndRecreatesMirror() throws Exception {
+        final File noBackupDir = tempFolder.newFolder("nobackup-reinstall");
+        final Context context = mockContextWithNoBackupDir(noBackupDir);
         final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
         final CountingKeystore keystore = new CountingKeystore("ABCDEF01-2345-6789-ABCD-EF0123456789");
 
@@ -108,8 +136,7 @@ public class DeviceIdColdStartCacheTest {
         assertEquals("abcdef01-2345-6789-abcd-ef0123456789", restored);
         assertEquals(1, keystore.readCalls.get());
         assertEquals(0, keystore.saveCalls.get());
-        assertEquals("abcdef01-2345-6789-abcd-ef0123456789", prefs.getString(DeviceIdHelper.LEGACY_PREFS_KEY, null));
-        assertTrue(prefs.getBoolean(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, false));
+        assertTrue(new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME).isFile());
         assertEquals(1, prefs.applyCalls.get());
         assertEquals(0, prefs.commitCalls.get());
 
@@ -120,79 +147,75 @@ public class DeviceIdColdStartCacheTest {
         assertEquals("abcdef01-2345-6789-abcd-ef0123456789", coldStartId);
         assertEquals(1, keystore.readCalls.get());
         assertEquals(0, keystore.saveCalls.get());
-        verifyNoInteractions(context);
+        verify(context, never()).getSharedPreferences(anyString(), anyInt());
     }
 
     @Test
-    public void upgradeFromLegacyPrefsWithoutSyncedFlagMigratesToKeystoreOnce() {
-        final Context context = mock(Context.class);
+    public void autoBackupRestoreWithoutNoBackupDirRePopulatesKeystoreAndCreatesMirror() throws Exception {
+        final File noBackupDir = tempFolder.newFolder("nobackup-restore");
+        final Context context = mockContextWithNoBackupDir(noBackupDir);
         final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
-        prefs.putRaw(DeviceIdHelper.LEGACY_PREFS_KEY, "LEGACY-UUID-1234");
+        // Auto Backup restored legacyPrefs appUUID, while noBackupFilesDir and Keystore were wiped.
+        prefs.putRaw(DeviceIdHelper.LEGACY_PREFS_KEY, "RESTORED-UUID-1234");
         final CountingKeystore keystore = new CountingKeystore(null);
 
         final String migrated = DeviceIdHelper.getOrCreateDeviceId(context, prefs, keystore);
 
-        assertEquals("legacy-uuid-1234", migrated);
+        assertEquals("restored-uuid-1234", migrated);
         assertEquals(1, keystore.readCalls.get());
         assertEquals(1, keystore.saveCalls.get());
-        assertEquals("legacy-uuid-1234", keystore.storedValue);
-        assertTrue(prefs.getBoolean(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, false));
-        assertEquals(1, prefs.applyCalls.get());
-        assertEquals(0, prefs.commitCalls.get());
+        assertEquals("restored-uuid-1234", keystore.storedValue);
+        assertTrue(new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME).isFile());
 
         DeviceIdHelper.resetPersistenceStateForTesting();
-        assertEquals("legacy-uuid-1234", DeviceIdHelper.getOrCreateDeviceId(context, prefs, keystore));
+        assertEquals("restored-uuid-1234", DeviceIdHelper.getOrCreateDeviceId(context, prefs, keystore));
         assertEquals(1, keystore.readCalls.get());
         assertEquals(1, keystore.saveCalls.get());
     }
 
     @Test
-    public void corruptedOrEmptyMirrorFallsBackSafelyToKeystoreAndRepairs() {
-        final Context context = mock(Context.class);
+    public void corruptedEmptyOrOversizedMirrorFileFallsBackSafelyToKeystoreAndRepairs() throws Exception {
         final String realKeystoreId = "11223344-5566-7788-99aa-bbccddeeff00";
-        final Object[] corruptedValues = new Object[] { null, "", "   ", "UPPER-CASE-UUID", "  padded-id  ", 42 };
+        final String oversized = "a".repeat(300);
+        final String[] corruptedPayloads = new String[] { "", "   ", "UPPER-CASE-UUID", "  padded-id  ", oversized };
 
-        for (Object corrupted : corruptedValues) {
+        for (int i = 0; i < corruptedPayloads.length; i++) {
             DeviceIdHelper.resetPersistenceStateForTesting();
+            final File noBackupDir = tempFolder.newFolder("nobackup-corrupt-" + i);
+            final Context context = mockContextWithNoBackupDir(noBackupDir);
             final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
-            prefs.putRaw(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, true);
-            if (corrupted != null) {
-                prefs.putRaw(DeviceIdHelper.LEGACY_PREFS_KEY, corrupted);
-            }
+            writeText(new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME), corruptedPayloads[i]);
             final CountingKeystore keystore = new CountingKeystore(realKeystoreId);
 
             final String repaired = DeviceIdHelper.getOrCreateDeviceId(context, prefs, keystore);
 
             assertEquals(realKeystoreId, repaired);
             assertEquals(1, keystore.readCalls.get());
-            assertEquals(realKeystoreId, prefs.getString(DeviceIdHelper.LEGACY_PREFS_KEY, null));
-            assertTrue(prefs.getBoolean(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, false));
 
-            // Next cold start uses the repaired mirror and skips Keystore.
+            // Next cold start uses the repaired no-backup mirror and skips Keystore.
             DeviceIdHelper.resetPersistenceStateForTesting();
             assertEquals(realKeystoreId, DeviceIdHelper.getOrCreateDeviceId(context, prefs, keystore));
             assertEquals(1, keystore.readCalls.get());
         }
 
-        // Corrupted non-boolean synced flag also falls back cleanly and repairs.
+        // Directory at mirror file path also falls back cleanly without crashing.
         DeviceIdHelper.resetPersistenceStateForTesting();
-        final InMemorySharedPreferences badFlagPrefs = new InMemorySharedPreferences();
-        badFlagPrefs.putRaw(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, "not-a-boolean");
-        badFlagPrefs.putRaw(DeviceIdHelper.LEGACY_PREFS_KEY, realKeystoreId);
-        final CountingKeystore keystore = new CountingKeystore(realKeystoreId);
-
-        assertEquals(realKeystoreId, DeviceIdHelper.getOrCreateDeviceId(context, badFlagPrefs, keystore));
-        assertEquals(1, keystore.readCalls.get());
-        assertTrue(badFlagPrefs.getBoolean(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, false));
+        final File dirNoBackup = tempFolder.newFolder("nobackup-dir-collision");
+        assertTrue(new File(dirNoBackup, DeviceIdHelper.MIRROR_FILE_NAME).mkdir());
+        final Context dirContext = mockContextWithNoBackupDir(dirNoBackup);
+        final CountingKeystore dirKeystore = new CountingKeystore(realKeystoreId);
+        assertEquals(realKeystoreId, DeviceIdHelper.getOrCreateDeviceId(dirContext, new InMemorySharedPreferences(), dirKeystore));
+        assertEquals(1, dirKeystore.readCalls.get());
     }
 
     @Test
-    public void keystoreUnavailableClearsStaleSyncedFlagAndRecoversWhenKeystoreReturns() {
-        final Context context = mock(Context.class);
+    public void keystoreUnavailableClearsStaleNoBackupMirrorAndRecoversWhenKeystoreReturns() throws Exception {
+        final File noBackupDir = tempFolder.newFolder("nobackup-unavailable");
+        final Context context = mockContextWithNoBackupDir(noBackupDir);
         final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
-        // Stale synced flag with empty value must be cleared when Keystore is unavailable.
-        prefs.putRaw(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, true);
-        prefs.putRaw(DeviceIdHelper.LEGACY_PREFS_KEY, "");
+        final File mirrorFile = new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME);
+        // Stale corrupted mirror file must be removed when Keystore is unavailable.
+        writeText(mirrorFile, "   ");
 
         final CountingKeystore keystore = new CountingKeystore(null);
         keystore.failSave = true;
@@ -204,10 +227,10 @@ public class DeviceIdColdStartCacheTest {
         assertEquals(1, keystore.readCalls.get());
         assertEquals(1, keystore.saveCalls.get());
         assertEquals(fallbackId, prefs.getString(DeviceIdHelper.LEGACY_PREFS_KEY, null));
-        assertFalse(prefs.getBoolean(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, false));
+        assertFalse(mirrorFile.exists());
         assertEquals(1, prefs.commitCalls.get());
 
-        // Next launch: Keystore is healthy again -> saves fallback ID and sets synced flag.
+        // Next launch: Keystore is healthy again -> saves fallback ID and writes no-backup mirror.
         DeviceIdHelper.resetPersistenceStateForTesting();
         keystore.failSave = false;
 
@@ -217,7 +240,7 @@ public class DeviceIdColdStartCacheTest {
         assertEquals(2, keystore.readCalls.get());
         assertEquals(2, keystore.saveCalls.get());
         assertEquals(fallbackId, keystore.storedValue);
-        assertTrue(prefs.getBoolean(DeviceIdHelper.KEYSTORE_SYNCED_PREFS_KEY, false));
+        assertTrue(mirrorFile.isFile());
 
         // Subsequent cold start skips Keystore completely.
         DeviceIdHelper.resetPersistenceStateForTesting();
@@ -228,7 +251,8 @@ public class DeviceIdColdStartCacheTest {
 
     @Test
     public void concurrentAccessReturnsSingleConsistentIdAndHitsKeystoreOnce() throws Exception {
-        final Context context = mock(Context.class);
+        final File noBackupDir = tempFolder.newFolder("nobackup-concurrent");
+        final Context context = mockContextWithNoBackupDir(noBackupDir);
         final InMemorySharedPreferences prefs = new InMemorySharedPreferences();
         final CountingKeystore keystore = new CountingKeystore(null);
 
@@ -262,6 +286,7 @@ public class DeviceIdColdStartCacheTest {
             assertEquals(1, observed.size());
             assertEquals(1, keystore.readCalls.get());
             assertEquals(1, keystore.saveCalls.get());
+            assertTrue(new File(noBackupDir, DeviceIdHelper.MIRROR_FILE_NAME).isFile());
         } finally {
             executor.shutdownNow();
         }
