@@ -415,8 +415,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var keepUrlPathAfterReload = false
     private var backgroundWork: DispatchWorkItem?
     var updateCheckRetry = UpdateCheckRetry()
-    /// Attempt that uses a silent retry's response. The failed check before it already reported readiness.
-    private var recoveredDownloadAttemptId: UInt64?
+    /// Running attempts that use a silent retry's response. The failed check before them already reported readiness.
+    private var recoveredDownloadAttemptIds = Set<UInt64>()
     private var taskRunning = false
     private var periodCheckDelay = 0
     private struct ManifestFingerprintEntry: Equatable {
@@ -5749,8 +5749,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     ) {
         // Clear download in progress flag only if a newer download attempt has not already taken over.
         downloadLock.lock()
-        // Read before the release: the next check resets it.
-        let recovered = downloadAttemptId != nil && self.recoveredDownloadAttemptId == downloadAttemptId
+        let recovered = downloadAttemptId.map { self.recoveredDownloadAttemptIds.remove($0) != nil } ?? false
         if downloadAttemptId == nil || self.currentDownloadAttemptId == downloadAttemptId {
             downloadInProgress = false
             downloadActiveVersionName = nil
@@ -5827,6 +5826,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private func clearDownloadInProgressState(downloadAttemptId: UInt64? = nil) {
         downloadLock.lock()
         defer { downloadLock.unlock() }
+        if let downloadAttemptId {
+            recoveredDownloadAttemptIds.remove(downloadAttemptId)
+        }
         if downloadAttemptId == nil || self.currentDownloadAttemptId == downloadAttemptId {
             downloadInProgress = false
             downloadActiveVersionName = nil
@@ -6119,7 +6121,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         downloadStartTime = Date()
         currentDownloadAttemptId &+= 1
         let downloadAttemptId = currentDownloadAttemptId
-        recoveredDownloadAttemptId = recovered != nil ? downloadAttemptId : nil
+        if recovered != nil {
+            recoveredDownloadAttemptIds.insert(downloadAttemptId)
+        }
         downloadLock.unlock()
         if !foregroundCheck && recovered == nil {
             self.updateCheckRetry.close()

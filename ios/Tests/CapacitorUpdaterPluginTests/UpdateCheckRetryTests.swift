@@ -494,6 +494,19 @@ final class UpdateCheckRetryTests: XCTestCase {
         XCTAssertEqual(plugin.readyMessages.count, 2, "One per ordinary check, none for the recovery")
     }
 
+    func testARecoveryReplacedAfterTheDownloadTimeoutDoesNotReportReadiness() {
+        foreground(noResponse(), update())
+        updater.onTransfer = { [plugin, updater] in
+            plugin.setVersionDownloadInProgressForTesting(version: "2.0.0", startedAt: Date(timeIntervalSinceNow: -601))
+            updater.responses = [refused("no_new_version_available", status: 200, kind: "up_to_date")]
+            _ = plugin.triggerBackgroundUpdateCheck()
+        }
+        scheduler.runNext()
+        XCTAssertEqual(updater.checks, 2)
+        XCTAssertEqual(updater.downloads, 1)
+        XCTAssertEqual(plugin.readyMessages.count, 2, "One per ordinary check, none for the late recovery")
+    }
+
     func testBackgroundDuringARunningRetryAbortsItAndIgnoresItsAnswer() {
         foreground(noResponse(), update())
         updater.onRetry = { [plugin] _ in plugin.appMovedToBackground() }
