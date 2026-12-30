@@ -38,6 +38,7 @@ private final class RetryUpdater: CapgoUpdater {
     var downloads = 0
     var beforeTransfer: () -> Void = {}
     var onTransfer: () -> Void = {}
+    var transferError: Error?
     var onRetry: ((RequestCancellation) -> Void)?
 
     override func getLatest(url _: URL, channel _: String?, appIdOverride _: String? = nil) -> AppVersion {
@@ -85,6 +86,7 @@ private final class RetryUpdater: CapgoUpdater {
         try beforeTransfer?()
         downloads += 1
         onTransfer()
+        if let transferError { throw transferError }
         return downloaded
     }
 
@@ -126,6 +128,7 @@ private final class RetryPlugin: CapacitorUpdaterPlugin {
     var reloads = 0
     var onEvent: (String) -> Void = { _ in }
     var holdWork = false
+    var realReady = false
     var heldWork: [() -> Void] = []
 
     override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed _: Bool) {
@@ -155,7 +158,12 @@ private final class RetryPlugin: CapacitorUpdaterPlugin {
         }
     }
 
-    override func sendReadyToJs(current _: BundleInfo, msg: String) { readyMessages.append(msg) }
+    override func sendReadyToJs(current: BundleInfo, msg: String) {
+        readyMessages.append(msg)
+        if realReady {
+            super.sendReadyToJs(current: current, msg: msg)
+        }
+    }
 
     func count(_ event: String) -> Int { events.filter { $0 == event }.count }
 
@@ -193,11 +201,10 @@ private func builtin() -> AppVersion {
     return response
 }
 
-/// Silent retries of the automatic foreground update check.
-final class UpdateCheckRetryTests: XCTestCase {
-    private var scheduler = FakeScheduler()
-    private var updater = RetryUpdater()
-    private var plugin = RetryPlugin()
+class UpdateCheckRetryTestCase: XCTestCase {
+    fileprivate var scheduler = FakeScheduler()
+    fileprivate var updater = RetryUpdater()
+    fileprivate var plugin = RetryPlugin()
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -208,7 +215,7 @@ final class UpdateCheckRetryTests: XCTestCase {
         updater.resetIncompleteDownloadRetryCount(version: "2.0.0")
     }
 
-    private func makePlugin() -> RetryPlugin {
+    fileprivate func makePlugin() -> RetryPlugin {
         let plugin = RetryPlugin()
         plugin.useQuietTestLogger()
         plugin.implementation = updater
@@ -224,15 +231,22 @@ final class UpdateCheckRetryTests: XCTestCase {
         return plugin
     }
 
-    private func makeCall(_ options: [String: Any]) -> CAPPluginCall {
+    fileprivate func makeCall(_ options: [String: Any]) -> CAPPluginCall {
         CAPPluginCall(callbackId: "test", methodName: "test", options: options, success: { _, _ in }, error: { _ in })
     }
 
-    private func foreground(_ responses: AppVersion...) {
+    fileprivate func foreground(_ responses: AppVersion...) {
         updater.responses.append(contentsOf: responses)
         plugin.appMovedToForeground()
     }
 
+    deinit {
+        // SwiftLint required_deinit; no owned resources to release.
+    }
+}
+
+/// Silent retries of the automatic foreground update check.
+final class UpdateCheckRetryTests: UpdateCheckRetryTestCase {
     func testDelaysSpreadOutWithUpToHalfJitter() {
         XCTAssertEqual((0..<3).map { UpdateCheckRetry.delay(attempt: $0, random: 0) }, [2, 8, 30])
         XCTAssertEqual((0..<3).map { UpdateCheckRetry.delay(attempt: $0, random: 1) }, [3, 12, 45])
@@ -588,6 +602,108 @@ final class UpdateCheckRetryTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 6)
         XCTAssertFalse(res.noHttpResponse)
         server.stop()
+    }
+
+    deinit {
+        // SwiftLint required_deinit; no owned resources to release.
+    }
+}
+
+/// A foreground that finds a recovered check running relies on it for its appReady.
+final class UpdateCheckRetryReadinessTests: UpdateCheckRetryTestCase {
+    private func backgroundThenForeground() {
+        plugin.appMovedToBackground()
+        plugin.appMovedToForeground()
+    }
+
+    private func waitUntil(_ condition: () -> Bool) {
+        let limit = Date(timeIntervalSinceNow: 5)
+        while !condition() && Date() < limit {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
+    }
+
+    func testAForegroundDuringARecoveredDownloadGetsOneAppReady() {
+        for mode in ["false", "always", "atInstall", "onLaunch"] {
+            foreground(noResponse(), update())
+            plugin.configureDirectUpdateModeForTesting(mode)
+            updater.queued = nil
+            updater.onTransfer = { self.backgroundThenForeground() }
+            plugin.readyMessages = []
+            scheduler.runNext()
+            XCTAssertEqual(plugin.readyMessages.count, 1, mode)
+            XCTAssertEqual(updater.queued, "downloaded-id", mode)
+            XCTAssertEqual(plugin.reloads, 0, mode)
+            plugin.configureDirectUpdateModeForTesting("false")
+        }
+    }
+
+    func testAForegroundDuringARecoveredDownloadHidesTheSplash() {
+        for failure in [nil, URLError(.networkConnectionLost)] {
+            plugin.realReady = true
+            foreground(noResponse(), update())
+            waitUntil { plugin.count("appReady") == 1 }
+            plugin.configureDirectUpdateModeForTesting("always")
+            plugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: 60_000)
+            updater.transferError = failure
+            updater.onTransfer = {
+                self.backgroundThenForeground()
+                XCTAssertTrue(self.plugin.hasSplashscreenTimeoutScheduledForTesting(), "The splash is up")
+            }
+            scheduler.runNext()
+            waitUntil { !plugin.hasSplashscreenTimeoutScheduledForTesting() }
+            XCTAssertFalse(plugin.hasSplashscreenTimeoutScheduledForTesting(), "The splash was hidden")
+            XCTAssertEqual(plugin.count("appReady"), 2, "The failed check, then the foreground")
+            XCTAssertEqual(plugin.reloads, 0)
+            updater.resetIncompleteDownloadRetryCount(version: "2.0.0")
+            plugin = makePlugin()
+        }
+    }
+
+    func testAForegroundDuringAFailingRecoveredDownloadGetsOneAppReady() {
+        foreground(noResponse(), update())
+        updater.transferError = URLError(.networkConnectionLost)
+        updater.onTransfer = { self.backgroundThenForeground() }
+        plugin.readyMessages = []
+        scheduler.runNext()
+        XCTAssertEqual(updater.downloads, 1)
+        XCTAssertEqual(plugin.readyMessages.count, 1)
+        XCTAssertNil(updater.queued)
+    }
+
+    func testAForegroundBeforeADroppedTransferGetsOneAppReady() {
+        foreground(noResponse(), update())
+        updater.beforeTransfer = { self.backgroundThenForeground() }
+        plugin.readyMessages = []
+        scheduler.runNext()
+        XCTAssertEqual(updater.downloads, 0)
+        XCTAssertEqual(plugin.readyMessages.count, 1)
+    }
+
+    func testARecoveredDownloadStaysSilentWithoutANewForeground() {
+        for failure in [nil, URLError(.networkConnectionLost)] {
+            foreground(noResponse(), update())
+            updater.transferError = failure
+            plugin.readyMessages = []
+            scheduler.runNext()
+            XCTAssertEqual(plugin.readyMessages, [])
+        }
+        XCTAssertEqual(updater.downloads, 2)
+    }
+
+    func testTwoForegroundsDuringOneDownloadBehaveLikeWithANormalCheck() {
+        updater.onTransfer = {
+            self.backgroundThenForeground()
+            self.backgroundThenForeground()
+        }
+        foreground(update())
+        XCTAssertEqual(plugin.readyMessages.count, 1, "normal check")
+
+        foreground(noResponse(), update())
+        plugin.readyMessages = []
+        scheduler.runNext()
+        XCTAssertEqual(plugin.readyMessages.count, 1, "recovered check")
+        XCTAssertEqual(updater.downloads, 2)
     }
 
     deinit {

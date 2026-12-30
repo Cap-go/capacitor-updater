@@ -524,6 +524,8 @@ public class CapgoUpdater {
         /** Set when a silent retry answered: the failed check, which keeps owning this session's appReady and splash. */
         final BackgroundDownloadContext recoveredFrom;
         final UpdateCheckRetry.Recovery recovery;
+        /** A recovered check is silent, unless a foreground or a normal check relied on it to report readiness. */
+        volatile boolean owesReadiness;
 
         BackgroundDownloadContext(final long timeoutGeneration, final boolean directUpdate) {
             this(timeoutGeneration, directUpdate, 0);

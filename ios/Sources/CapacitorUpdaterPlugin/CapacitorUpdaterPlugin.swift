@@ -415,8 +415,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var keepUrlPathAfterReload = false
     private var backgroundWork: DispatchWorkItem?
     var updateCheckRetry = UpdateCheckRetry()
-    /// Running attempts that use a silent retry's response. The failed check before them already reported readiness.
-    private var recoveredDownloadAttemptIds = Set<UInt64>()
+    /// Running attempts that must not report readiness: they use a silent retry's response, and the failed check
+    /// before them already reported it. One that a later foreground relies on leaves the set. Guarded by downloadLock.
+    private var silentDownloadAttemptIds = Set<UInt64>()
     private var taskRunning = false
     private var periodCheckDelay = 0
     private struct ManifestFingerprintEntry: Equatable {
@@ -5749,7 +5750,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     ) {
         // Clear download in progress flag only if a newer download attempt has not already taken over.
         downloadLock.lock()
-        let recovered = downloadAttemptId.map { self.recoveredDownloadAttemptIds.remove($0) != nil } ?? false
+        let silent = downloadAttemptId.map { self.silentDownloadAttemptIds.remove($0) != nil } ?? false
         if downloadAttemptId == nil || self.currentDownloadAttemptId == downloadAttemptId {
             downloadInProgress = false
             downloadActiveVersionName = nil
@@ -5769,14 +5770,16 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             // Retained like updateAvailable/appReady: the check can finish before the JS listener attaches.
             self.notifyListenersOnMain("noNeedUpdate", data: ["bundle": current.toJSON()], retainUntilConsumed: true)
         }
-        if !recovered {
+        if !silent {
             self.sendReadyToJs(current: current, msg: msg)
         }
         logger.info("endBackGroundTaskWithNotif \(msg) current: \(current.getVersionName()) latestVersionName: \(latestVersionName)")
         self.endBackGroundTask(token: taskToken)
     }
 
-    private func isDownloadStuckOrTimedOut() -> Bool {
+    /// - Parameter foregroundRelies: a foreground skips its own check when this returns true, so the running
+    ///   attempt reports readiness when it ends, even if it is a recovered one.
+    private func isDownloadStuckOrTimedOut(foregroundRelies: Bool = false) -> Bool {
         downloadLock.lock()
         defer { downloadLock.unlock() }
 
@@ -5794,6 +5797,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 downloadStartTime = nil
                 return false // Now it's not stuck anymore, caller can proceed
             }
+        }
+        if foregroundRelies {
+            silentDownloadAttemptIds.remove(currentDownloadAttemptId)
         }
 
         return true
@@ -5823,17 +5829,17 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return true
     }
 
-    private func clearDownloadInProgressState(downloadAttemptId: UInt64? = nil) {
+    /// - Returns: true when the attempt was a silent one, which owes no readiness report.
+    @discardableResult
+    private func clearDownloadInProgressState(downloadAttemptId: UInt64? = nil) -> Bool {
         downloadLock.lock()
         defer { downloadLock.unlock() }
-        if let downloadAttemptId {
-            recoveredDownloadAttemptIds.remove(downloadAttemptId)
-        }
         if downloadAttemptId == nil || self.currentDownloadAttemptId == downloadAttemptId {
             downloadInProgress = false
             downloadActiveVersionName = nil
             downloadStartTime = nil
         }
+        return downloadAttemptId.map { silentDownloadAttemptIds.remove($0) != nil } ?? false
     }
 
     func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
@@ -6013,8 +6019,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         self.isUpdateCheckRetryWanted(retryToken) && !self.isDownloadStuckOrTimedOut()
     }
 
-    /// Silently ends a recovered check that was cancelled before its transfer started. A started transfer
-    /// continues, like the one of any other check.
+    /// Ends a recovered check that was cancelled before its transfer started, silently unless a foreground relied
+    /// on it. A started transfer continues, like the one of any other check.
     private func dropCancelledRecovery(
         _ recovery: UpdateCheckRetry.Recovery?,
         downloadAttemptId: UInt64,
@@ -6024,9 +6030,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             return false
         }
         self.logger.info("Recovered update check was cancelled before its download")
-        self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId)
+        self.endRecoveryWithoutDownload(msg: "Update check cancelled", downloadAttemptId: downloadAttemptId)
         self.endBackGroundTask(token: taskToken)
         return true
+    }
+
+    private func endRecoveryWithoutDownload(msg: String, downloadAttemptId: UInt64) {
+        if !self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId) {
+            self.sendReadyToJs(current: self.implementation.getCurrentBundle(), msg: msg)
+        }
     }
 
     private func currentQueueGeneration() -> UInt64 {
@@ -6111,6 +6123,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         if downloadInProgress {
             let timedOut = downloadStartTime.map { Date().timeIntervalSince($0) > downloadTimeout } ?? false
             if !timedOut {
+                if foregroundCheck {
+                    silentDownloadAttemptIds.remove(currentDownloadAttemptId)
+                }
                 downloadLock.unlock()
                 logger.info("Auto-update download already in progress, skipping this check")
                 return .alreadyRunning
@@ -6122,7 +6137,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         currentDownloadAttemptId &+= 1
         let downloadAttemptId = currentDownloadAttemptId
         if recovered != nil {
-            recoveredDownloadAttemptIds.insert(downloadAttemptId)
+            silentDownloadAttemptIds.insert(downloadAttemptId)
         }
         downloadLock.unlock()
         if !foregroundCheck && recovered == nil {
@@ -6196,7 +6211,11 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 try self.waitForCleanupIfNeeded()
             } catch {
                 self.logger.error("Cleanup still running, skipping download")
-                self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId)
+                if recovered != nil {
+                    self.endRecoveryWithoutDownload(msg: "Cleanup still running", downloadAttemptId: downloadAttemptId)
+                } else {
+                    self.clearDownloadInProgressState(downloadAttemptId: downloadAttemptId)
+                }
                 self.endBackGroundTask(token: taskToken)
                 return
             }
@@ -7219,7 +7238,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             self.scheduleLaunchSplashscreenTimeoutIfNeeded()
             // Check if download is already in progress (with timeout protection)
             self.updateCheckRetry.openSession()
-            if !isDownloadStuckOrTimedOut() {
+            if !isDownloadStuckOrTimedOut(foregroundRelies: true) {
                 self.backgroundDownload(foregroundCheck: true, recovered: nil)
             } else {
                 logger.info("Download already in progress, skipping duplicate download request")

@@ -5,13 +5,17 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.SharedPreferences;
@@ -23,6 +27,7 @@ import com.getcapacitor.CapConfig;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginConfig;
+import com.getcapacitor.PluginHandle;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayDeque;
@@ -74,6 +79,8 @@ public class UpdateCheckRetryTest {
         final List<String> stats = new ArrayList<>();
         BundleInfo stored;
         Runnable beforeTransfer = () -> {};
+        Runnable duringTransfer = () -> {};
+        boolean refuseTransfer;
         int checks;
         int retries;
         int cancelledRetries;
@@ -193,6 +200,10 @@ public class UpdateCheckRetryTest {
             final BackgroundDownloadContext downloadContext
         ) {
             this.download = downloadContext;
+            this.duringTransfer.run();
+            if (this.refuseTransfer) {
+                return BackgroundDownloadResult.NOT_STARTED;
+            }
             return BackgroundDownloadResult.started("downloaded-id");
         }
     }
@@ -720,6 +731,147 @@ public class UpdateCheckRetryTest {
         this.plugin.scheduleDirectUpdateFinish(downloaded, this.updater.download);
         assertEquals("downloaded-id", this.updater.queued());
         assertFalse(this.plugin.hasConsumedOnLaunchDirectUpdateForTesting());
+    }
+
+    // A foreground that finds a recovered check running relies on it for its appReady.
+
+    private void backgroundThenForeground() {
+        this.plugin.appMovedToBackground();
+        this.plugin.appMovedToForeground();
+    }
+
+    private void finishDownload(final CapgoUpdater.BackgroundDownloadContext download) {
+        this.plugin.scheduleDirectUpdateFinish(
+            new BundleInfo("downloaded-id", "2.0.0", BundleStatus.PENDING, new Date(), "abc123"),
+            download
+        );
+    }
+
+    @Test
+    public void aForegroundDuringARecoveredDownloadGetsOneAppReadyAndHidesTheSplash() throws Exception {
+        final Looper main = mock(Looper.class);
+        this.looperMock.when(Looper::getMainLooper).thenReturn(main);
+        this.looperMock.when(Looper::myLooper).thenReturn(main);
+        final PluginHandle splash = mock(PluginHandle.class);
+        when(this.plugin.getBridge().getPlugin("SplashScreen")).thenReturn(splash);
+        this.setField("autoSplashscreen", true);
+        for (final String mode : new String[] { "atBackground", "always", "onLaunch" }) {
+            for (final boolean success : new boolean[] { true, false }) {
+                final String name = mode + " " + success;
+                this.plugin.setAutoUpdateModeForTesting(mode);
+                this.updater.setNextBundle(null);
+                foregroundWith(noResponse(), update());
+                this.setField("onLaunchDirectUpdateUsed", false);
+                this.scheduler.runNext();
+                this.plugin.events.clear();
+                backgroundThenForeground();
+                clearInvocations(splash);
+                assertEquals(name, 0, this.plugin.count("appReady"));
+                if (success) {
+                    finishDownload(this.updater.download);
+                } else {
+                    this.plugin.emitLaunchDownloadReady(null, "Error downloading file", this.updater.download);
+                }
+                assertEquals(name, 1, this.plugin.count("appReady"));
+                verify(splash).invoke(eq("hide"), any());
+                assertEquals(name, success ? "downloaded-id" : null, this.updater.queued());
+                assertEquals(name, 0, this.plugin.reloads);
+            }
+        }
+    }
+
+    @Test
+    public void aForegroundDuringARefusedRecoveredTransferGetsOneAppReady() {
+        foregroundWith(noResponse(), update());
+        this.updater.refuseTransfer = true;
+        this.updater.duringTransfer = this::backgroundThenForeground;
+        this.plugin.events.clear();
+        this.scheduler.runNext();
+        assertEquals(1, this.plugin.count("downloadFailed"));
+        assertEquals(1, this.plugin.count("appReady"));
+    }
+
+    @Test
+    public void aForegroundBeforeADroppedTransferGetsOneAppReady() {
+        foregroundWith(noResponse(), update());
+        this.updater.beforeTransfer = this::backgroundThenForeground;
+        this.plugin.events.clear();
+        this.scheduler.runNext();
+        assertNull(this.updater.download);
+        assertEquals(1, this.plugin.count("appReady"));
+    }
+
+    @Test
+    public void aForegroundBeforeACoalescedRecoveryGetsOneAppReady() {
+        for (final boolean foreground : new boolean[] { true, false }) {
+            foregroundWith(noResponse(), update());
+            this.scheduler.runNext();
+            this.plugin.events.clear();
+            if (foreground) {
+                backgroundThenForeground();
+            }
+            this.plugin.reuseBackgroundDownload(new CapgoUpdater.BackgroundDownloadContext(0, false), this.updater.download);
+            assertEquals(foreground ? 1 : 0, this.plugin.count("appReady"));
+        }
+    }
+
+    @Test
+    public void aRecoveredDownloadStaysSilentWithoutANewForeground() {
+        for (final boolean success : new boolean[] { true, false }) {
+            foregroundWith(noResponse(), update());
+            this.scheduler.runNext();
+            this.plugin.events.clear();
+            if (success) {
+                finishDownload(this.updater.download);
+            } else {
+                this.plugin.emitLaunchDownloadReady(null, "Error downloading file", this.updater.download);
+            }
+            assertEquals(0, this.plugin.count("appReady"));
+        }
+    }
+
+    @Test
+    public void twoForegroundsDuringOneDownloadBehaveLikeWithANormalCheck() {
+        for (final boolean recovered : new boolean[] { false, true }) {
+            if (recovered) {
+                foregroundWith(noResponse(), update());
+                this.scheduler.runNext();
+            } else {
+                foregroundWith(update());
+            }
+            this.plugin.events.clear();
+            backgroundThenForeground();
+            backgroundThenForeground();
+            finishDownload(this.updater.download);
+            assertEquals("recovered: " + recovered, 1, this.plugin.count("appReady"));
+        }
+    }
+
+    @Test
+    public void aNormalCheckThatAdoptsARecoveredDownloadGetsOneAppReady() throws Exception {
+        for (final boolean foregroundFirst : new boolean[] { false, true }) {
+            foregroundWith(noResponse(), update());
+            this.scheduler.runNext();
+            final CapgoUpdater.BackgroundDownloadContext original = this.updater.download;
+            if (foregroundFirst) {
+                backgroundThenForeground();
+            }
+            this.plugin.events.clear();
+            this.setField("downloadStartTimeMs", 1L); // Past the download timeout: the next check may start.
+            this.plugin.holdThreads = true;
+            this.plugin.appMovedToForeground();
+            this.plugin.holdThreads = false;
+            this.plugin.heldThreads.clear();
+            this.plugin.reuseBackgroundDownload(
+                original,
+                (CapgoUpdater.BackgroundDownloadContext) this.getField("backgroundDownloadContext")
+            );
+            assertEquals(0, this.plugin.count("appReady"));
+            finishDownload(original);
+            assertEquals(1, this.plugin.count("appReady"));
+            assertEquals("downloaded-id", this.updater.queued());
+            assertEquals(0, this.plugin.reloads);
+        }
     }
 
     // Classification of real transport failures.

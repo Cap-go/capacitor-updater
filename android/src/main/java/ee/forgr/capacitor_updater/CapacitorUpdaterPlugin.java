@@ -2040,7 +2040,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         final boolean isDirectUpdate,
         final CapgoUpdater.BackgroundDownloadContext downloadContext
     ) {
-        if (downloadContext != null && downloadContext.recoveredFrom != null) {
+        if (downloadContext != null && downloadContext.recoveredFrom != null && !downloadContext.owesReadiness) {
             // The failed check already reported this session's readiness: a silent retry must not touch the splash.
             return;
         }
@@ -3819,6 +3819,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
         );
     }
 
+    /** A foreground skipped its own check: a recovered one, silent until now, reports readiness once in its place. */
+    private synchronized void relyOnRunningCheckForReadiness() {
+        final CapgoUpdater.BackgroundDownloadContext running = this.backgroundDownloadContext;
+        if (running == null || running.recoveredFrom == null || running.owesReadiness) {
+            return;
+        }
+        running.owesReadiness = true;
+        // The failed check used the previous state for its own report.
+        this.backgroundReadyState = new BackgroundReadyState(this.backgroundReadyState.waitPhase);
+    }
+
     void reuseBackgroundDownload(
         final CapgoUpdater.BackgroundDownloadContext original,
         final CapgoUpdater.BackgroundDownloadContext replacement
@@ -3833,8 +3844,11 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 // ownership its bundle is only queued.
                 this.implementation.directUpdate = false;
                 this.clearBackgroundDownloadState();
+                this.sendReadyToJs(this.implementation.getCurrentBundle(), "Update already downloading", false, replacement);
                 return;
             }
+            // The original reports the readiness of the normal check that adopts it.
+            original.owesReadiness = true;
             this.backgroundDownloadContext = original;
             this.backgroundUpdateContext = original;
             this.acceptedBackgroundCheckSequence = replacement.checkSequence;
@@ -10326,8 +10340,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
-     * Silently ends a recovered check that was cancelled before its transfer started. A started transfer continues,
-     * like the one of any other check.
+     * Ends a recovered check that was cancelled before its transfer started, silently unless a foreground relied on
+     * it. A started transfer continues, like the one of any other check.
      */
     private synchronized boolean dropCancelledRecovery(final CapgoUpdater.BackgroundDownloadContext downloadContext) {
         if (downloadContext.recovery == null || this.isUpdateCheckRetryWanted(downloadContext.recovery.token)) {
@@ -10335,6 +10349,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
         logger.info("Recovered update check was cancelled before its download");
         this.clearBackgroundDownloadState(downloadContext);
+        this.sendReadyToJs(this.implementation.getCurrentBundle(), "Update check cancelled", false, downloadContext);
         return true;
     }
 
@@ -11443,11 +11458,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
         if (CapacitorUpdaterPlugin.this._isAutoUpdateEnabled()) {
             this.scheduleLaunchSplashscreenTimeoutIfNeeded();
             this.updateCheckRetry.openSession();
-            if (!this.isDownloadStuckOrTimedOut()) {
-                this.backgroundDownload(true, null);
-            } else {
-                // The running cycle sends appReady when it ends.
-                logger.info("Download already in progress, skipping duplicate download request");
+            synchronized (this) {
+                if (!this.isDownloadStuckOrTimedOut()) {
+                    this.backgroundDownload(true, null);
+                } else {
+                    // The running cycle sends appReady when it ends.
+                    this.relyOnRunningCheckForReadiness();
+                    logger.info("Download already in progress, skipping duplicate download request");
+                }
             }
         } else {
             final CapConfig config = this.resolveCapConfig();
