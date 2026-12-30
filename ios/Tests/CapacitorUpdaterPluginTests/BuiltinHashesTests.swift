@@ -110,6 +110,29 @@ final class BuiltinHashesTests: XCTestCase {
         XCTAssertTrue(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").isEmpty)
     }
 
+    func testBuiltinTableAcceptsOnly64ASCIIHexDigits() throws {
+        let mixed = String(repeating: "09aAfFbC", count: 8)
+        let prefix = String(repeating: "a", count: 63)
+        let invalid = [
+            prefix, mixed + "0", prefix + "g", prefix + ":", prefix + "Ａ",
+            prefix + "a\u{301}", prefix + "👩‍💻", String(repeating: "é", count: 32)
+        ]
+        var files: [String: Any] = ["mixed.js": mixed]
+        try Data("different content".utf8).write(to: builtinFolder.appendingPathComponent("mixed.js"))
+        var manifest = [ManifestEntry(file_name: "mixed.js", file_hash: mixed.lowercased(), download_url: nil)]
+        for (index, hash) in invalid.enumerated() {
+            let name = "invalid-\(index).js"
+            let url = builtinFolder.appendingPathComponent(name)
+            try Data(UUID().uuidString.utf8).write(to: url)
+            files[name] = ["sha256": hash]
+            // Invalid rows must fall back to the file checksum.
+            manifest.append(ManifestEntry(file_name: name, file_hash: CryptoCipher.calcChecksum(filePath: url), download_url: nil))
+        }
+        let data = try JSONSerialization.data(withJSONObject: ["files": files])
+        try data.write(to: builtinFolder.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
+        XCTAssertTrue(implementation.getMissingBundleFiles(manifest: manifest, sessionKey: "").isEmpty)
+    }
+
     func testGetMissingBundleFilesFallsBackWhenTableEntryIsMalformed() throws {
         let content = "malformed table \(UUID().uuidString)"
         let fileURL = builtinFolder.appendingPathComponent("index.html")
