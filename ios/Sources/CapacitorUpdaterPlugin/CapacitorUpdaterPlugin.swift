@@ -425,12 +425,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var backgroundWork: DispatchWorkItem?
     private var taskRunning = false
     private var periodCheckDelay = 0
-    private struct ManifestFingerprintEntry: Equatable {
+    struct ManifestFingerprintEntry: Equatable {
         let targetPath: String
         let fileHash: String
     }
 
-    private enum VersionDownloadDescriptor: Equatable {
+    enum VersionDownloadDescriptor: Equatable {
         case zip(expectedChecksum: String, sessionKey: String)
         case manifest(entries: [ManifestFingerprintEntry], sessionKey: String)
     }
@@ -2031,15 +2031,14 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     private struct ValidatedManifestStructure {
-        let resolvedTargets: [URL]
+        let resolvedTargets: [String]
         let rawHashes: [String]
         let firstStructuralError: Error?
     }
 
     private func validateManifestEntryStructure(_ manifestEntries: [ManifestEntry]) -> ValidatedManifestStructure {
-        let syntheticRoot = URL(fileURLWithPath: "/capgo-manifest-root")
         var seenTargets = Set<String>()
-        var resolvedTargets: [URL] = []
+        var resolvedTargets: [String] = []
         resolvedTargets.reserveCapacity(manifestEntries.count)
         var rawHashes: [String] = []
         rawHashes.reserveCapacity(manifestEntries.count)
@@ -2072,13 +2071,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             // Append hash before path/duplicate checks so checksum validation preserves exact serial error order.
             rawHashes.append(entryFileHash)
-            let targetFile: URL
+            let targetFileName = fileName.hasSuffix(".br") ? String(fileName.dropLast(3)) : fileName
+            let normalizedRelativePath: String
+            let isASCII: Bool
             do {
-                targetFile = try CapgoUpdater.resolveManifestTargetPath(baseDirectory: syntheticRoot, fileName: fileName)
+                (normalizedRelativePath, isASCII) = try CapgoUpdater.normalizeLexicalRelativePath(targetFileName)
             } catch {
                 return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
             }
-            guard CapgoUpdater.rememberManifestTarget(&seenTargets, targetFile: targetFile) else {
+            guard seenTargets.insert(CapgoUpdater.fastLowercased(normalizedRelativePath, knownASCII: isASCII)).inserted else {
                 let error = NSError(
                     domain: "ManifestEntryError",
                     code: 3,
@@ -2086,12 +2087,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 )
                 return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
             }
-            resolvedTargets.append(targetFile)
+            resolvedTargets.append("/capgo-manifest-root/\(normalizedRelativePath)")
         }
         return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: nil)
     }
 
-    private func validateAndBuildDownloadDescriptor(
+    func validateAndBuildDownloadDescriptor(
         url: URL?,
         version: String,
         sessionKey: String,
@@ -2155,7 +2156,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 let signed = decryptedChecksums[index]
                 entries.append(
                     ManifestFingerprintEntry(
-                        targetPath: structure.resolvedTargets[index].standardizedFileURL.path,
+                        targetPath: structure.resolvedTargets[index],
                         fileHash: signed.plain
                     )
                 )

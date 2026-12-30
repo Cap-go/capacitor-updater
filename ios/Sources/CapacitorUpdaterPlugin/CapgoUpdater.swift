@@ -251,6 +251,160 @@ import UIKit
         }
     }
 
+    private struct LexicalScanResult {
+        let needsNormalize: Bool
+        let isASCII: Bool
+    }
+
+    private static func scanLexicalRelativePath(_ utf8: String.UTF8View) throws -> LexicalScanResult {
+        guard let firstByte = utf8.first else {
+            throw SecurePathError.emptyPath
+        }
+        let isLeadingAbsolute = firstByte == 0x2F || firstByte == 0x7E
+        var hasDotDot = false
+        var needsNormalize = false
+        var isASCII = true
+        var segmentCount = 0
+        var segLen = 0
+        var dotCount = 0
+
+        func finishSegment() {
+            if segLen == 0 || (segLen == 1 && dotCount == 1) {
+                needsNormalize = true
+            } else if segLen == 2 && dotCount == 2 {
+                hasDotDot = true
+            } else {
+                segmentCount += 1
+            }
+            segLen = 0
+            dotCount = 0
+        }
+
+        for byte in utf8 {
+            if byte >= 0x80 { isASCII = false }
+            if byte == 0x5C || byte == 0x00 { throw SecurePathError.windowsPath }
+            if byte == 0x2F {
+                finishSegment()
+            } else {
+                segLen += 1
+                if byte == 0x2E { dotCount += 1 }
+            }
+        }
+        finishSegment()
+        if hasDotDot { throw SecurePathError.pathTraversal }
+        if isLeadingAbsolute { throw SecurePathError.absolutePath }
+        guard segmentCount > 0 else { throw SecurePathError.pathTraversal }
+        return LexicalScanResult(needsNormalize: needsNormalize, isASCII: isASCII)
+    }
+
+    private static func rebuildNormalizedRelativePath(_ utf8: String.UTF8View) -> String {
+        var outBytes: [UInt8] = []
+        outBytes.reserveCapacity(utf8.count)
+        var segStart = utf8.startIndex
+        var idx = utf8.startIndex
+        while true {
+            let atEnd = idx == utf8.endIndex
+            if atEnd || utf8[idx] == 0x2F {
+                let len = utf8.distance(from: segStart, to: idx)
+                if len > 0 && !(len == 1 && utf8[segStart] == 0x2E) {
+                    if !outBytes.isEmpty { outBytes.append(0x2F) }
+                    outBytes.append(contentsOf: utf8[segStart..<idx])
+                }
+                if atEnd { break }
+                idx = utf8.index(after: idx)
+                segStart = idx
+            } else {
+                idx = utf8.index(after: idx)
+            }
+        }
+        return String(bytes: outBytes, encoding: .utf8) ?? ""
+    }
+
+    /// Validates and lexically normalizes a relative path using raw UTF-8 bytes so
+    /// combining marks following `/` (e.g. `/\u{0301}`) cannot bypass `/` splitting.
+    static func normalizeLexicalRelativePath(_ relativePath: String) throws -> (path: String, isASCII: Bool) {
+        let utf8 = relativePath.utf8
+        let scan = try scanLexicalRelativePath(utf8)
+        let normalized = scan.needsNormalize ? rebuildNormalizedRelativePath(utf8) : relativePath
+        return (normalized, scan.isASCII)
+    }
+
+    private static func asciiLowercasedIfAllASCII(_ value: String, assumeASCII: Bool) -> String? {
+        let utf8 = value.utf8
+        var hasUpper = false
+        for byte in utf8 {
+            if !assumeASCII && byte >= 0x80 {
+                return nil
+            }
+            if byte >= 0x41 && byte <= 0x5A {
+                hasUpper = true
+            }
+        }
+        if !hasUpper {
+            return value
+        }
+        return String(unsafeUninitializedCapacity: utf8.count) { buffer in
+            var writeIndex = 0
+            for byte in utf8 {
+                buffer[writeIndex] = (byte >= 0x41 && byte <= 0x5A) ? (byte | 0x20) : byte
+                writeIndex += 1
+            }
+            return writeIndex
+        }
+    }
+
+    /// ASCII fast-path equivalent of `String.lowercased()`, falling back to ICU for non-ASCII.
+    static func fastLowercased(_ value: String, knownASCII: Bool = false) -> String {
+        if let ascii = asciiLowercasedIfAllASCII(value, assumeASCII: knownASCII) {
+            return ascii
+        }
+        return value.lowercased()
+    }
+
+    /// ASCII fast-path equivalent of `folding(options: .caseInsensitive, locale: nil)`, falling back to ICU for non-ASCII.
+    static func fastCaseFolded(_ value: String, knownASCII: Bool = false) -> String {
+        if let ascii = asciiLowercasedIfAllASCII(value, assumeASCII: knownASCII) {
+            return ascii
+        }
+        return value.folding(options: .caseInsensitive, locale: nil)
+    }
+
+    private static func isAlreadyStandardizedASCIIAbsolutePath(_ path: String) -> Bool {
+        let utf8 = path.utf8
+        guard let first = utf8.first, first == 0x2F else { return false }
+        if utf8.count == 1 { return true }
+        var prevSlash = true
+        var segLen = 0
+        var dotCount = 0
+        for byte in utf8.dropFirst() {
+            if byte >= 0x80 { return false }
+            if byte == 0x2F {
+                if prevSlash || (segLen == 1 && dotCount == 1) || (segLen == 2 && dotCount == 2) {
+                    return false
+                }
+                prevSlash = true
+                segLen = 0
+                dotCount = 0
+            } else {
+                prevSlash = false
+                segLen += 1
+                if byte == 0x2E { dotCount += 1 }
+            }
+        }
+        if prevSlash || (segLen == 1 && dotCount == 1) || (segLen == 2 && dotCount == 2) {
+            return false
+        }
+        return true
+    }
+
+    static func standardizedPathFast(_ url: URL) -> String {
+        let path = url.path
+        if isAlreadyStandardizedASCIIAbsolutePath(path) {
+            return path
+        }
+        return url.standardizedFileURL.path
+    }
+
     static func resolvePathInsideDirectory(baseDirectory: URL, relativePath: String) throws -> URL {
         try resolvePathInsideDirectory(root: PathRoot(baseDirectory), relativePath: relativePath)
     }
@@ -2052,6 +2206,20 @@ import UIKit
         }
     }
 
+    private func resolveZipEntryNormalized(path: String) throws -> (path: String, isASCII: Bool) {
+        do {
+            return try Self.normalizeLexicalRelativePath(path)
+        } catch SecurePathError.windowsPath {
+            logger.error("Unzip failed: Windows path not supported")
+            logger.debug("Invalid path: \(path)")
+            self.sendStats(action: "windows_path_fail")
+            throw CustomError.cannotUnzip
+        } catch {
+            self.sendStats(action: "canonical_path_fail")
+            throw CustomError.cannotUnzip
+        }
+    }
+
     private func resolveZipEntry(path: String, root: PathRoot) throws -> URL {
         do {
             return try Self.resolvePathInsideDirectory(root: root, relativePath: path)
@@ -2253,14 +2421,17 @@ import UIKit
     }
 
     // Explicit directory entries and implicit ancestors can both be replaced by a later file.
-    private static func hasDirectoryCollision(_ directories: Set<URL>, targets: Set<String>, root: URL) -> Bool {
+    private static func hasDirectoryCollision(_ directories: Set<String>, targets: Set<String>) -> Bool {
         var checked = Set<String>()
-        let rootPath = root.standardizedFileURL.path
         for directory in directories {
-            var path = directory.path
-            while path != rootPath && !path.isEmpty && checked.insert(path).inserted {
-                if targets.contains(path.folding(options: .caseInsensitive, locale: nil)) { return true }
-                path = (path as NSString).deletingLastPathComponent
+            var path = directory
+            while !path.isEmpty && checked.insert(path).inserted {
+                if targets.contains(fastCaseFolded(path)) { return true }
+                if let lastSlash = path.utf8.lastIndex(of: 0x2F) {
+                    path = String(path[..<lastSlash])
+                } else {
+                    break
+                }
             }
         }
         return false
@@ -2367,22 +2538,36 @@ import UIKit
 
     private func prepareParallelZipEntries(_ archive: ZipArchiveReader, root: URL) throws -> [(ZipEntry, URL)]? {
         let pathRoot = PathRoot(root)
+        let canonicalRoot = pathRoot.canonicalBase
+        let rootPrefix = pathRoot.normalizedBasePath
         var targets = Set<String>()
-        var directories = Set<URL>()
+        targets.reserveCapacity(archive.entries.count)
+        var directories = Set<String>()
         var files: [(ZipEntry, URL)] = []
+        files.reserveCapacity(archive.entries.count)
         for entry in archive.entries {
-            let target = try resolveZipEntry(path: entry.path, root: pathRoot)
-            let parent = entry.type == .directory ? target : target.deletingLastPathComponent()
-            directories.insert(parent)
+            let (normalizedRel, isASCII) = try resolveZipEntryNormalized(path: entry.path)
+            let parentRel: String
+            if entry.type == .directory {
+                parentRel = normalizedRel
+            } else if let lastSlash = normalizedRel.utf8.lastIndex(of: 0x2F) {
+                parentRel = String(normalizedRel[..<lastSlash])
+            } else {
+                parentRel = ""
+            }
+            if !parentRel.isEmpty {
+                directories.insert(parentRel)
+            }
             if entry.type == .file {
-                guard targets.insert(target.path.folding(options: .caseInsensitive, locale: nil)).inserted else { return nil }
-                files.append((entry, target))
+                guard targets.insert(Self.fastCaseFolded(normalizedRel, knownASCII: isASCII)).inserted else { return nil }
+                files.append((entry, URL(fileURLWithPath: rootPrefix + normalizedRel)))
             }
         }
-        if Self.hasDirectoryCollision(directories, targets: targets, root: root) { return nil }
-        for parent in directories {
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            try Self.assertPhysicallyInsideDirectory(parent, root: root)
+        if Self.hasDirectoryCollision(directories, targets: targets) { return nil }
+        for parentRel in directories {
+            let parentURL = URL(fileURLWithPath: rootPrefix + parentRel, isDirectory: true)
+            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            try Self.assertPhysicallyInsideDirectory(parentURL, root: canonicalRoot)
         }
         return files
     }
@@ -2910,6 +3095,7 @@ import UIKit
     }
 
     private var cachedBuiltinHashes: [String: BuiltinHashEntry]?
+    private var cachedBuiltinBasePrefix: (rawPath: String, prefix: String)?
     private let builtinHashesLock = NSLock()
     /// Disk reads of `ota-builtin-hashes.json` (lazy once per updater instance / process).
     private(set) var builtinHashesTableLoadCount = 0
@@ -2976,15 +3162,39 @@ import UIKit
                 return nil
             }
         }
-        return entry.hash.lowercased() == expectedHash.lowercased()
+        return Self.fastLowercased(entry.hash) == Self.fastLowercased(expectedHash)
     }
 
-    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String) -> Bool {
-        let basePath = builtinFolderURL().standardizedFileURL.path
-        let filePath = builtinFilePath.standardizedFileURL.path
-        if filePath.hasPrefix(basePath + "/") {
-            let relativePath = String(filePath.dropFirst(basePath.count + 1))
-            if let verdict = builtinTableVerdict(relativePath: relativePath, fileURL: builtinFilePath, expectedHash: expectedHash, hashes: builtinHashes()) {
+    private func normalizedBuiltinBasePrefix() -> String {
+        let baseURL = builtinFolderURL()
+        let rawPath = baseURL.path
+        builtinHashesLock.lock()
+        if let cached = cachedBuiltinBasePrefix, cached.rawPath == rawPath {
+            builtinHashesLock.unlock()
+            return cached.prefix
+        }
+        builtinHashesLock.unlock()
+
+        let basePath = Self.standardizedPathFast(baseURL)
+        let prefix = basePath.hasSuffix("/") ? basePath : "\(basePath)/"
+        builtinHashesLock.lock()
+        cachedBuiltinBasePrefix = (rawPath: rawPath, prefix: prefix)
+        builtinHashesLock.unlock()
+        return prefix
+    }
+
+    func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]? = nil) -> Bool {
+        let basePrefix = normalizedBuiltinBasePrefix()
+        let filePath = Self.standardizedPathFast(builtinFilePath)
+        if filePath.utf8.starts(with: basePrefix.utf8) {
+            let relStart = filePath.utf8.index(filePath.utf8.startIndex, offsetBy: basePrefix.utf8.count)
+            let relativePath = String(filePath[relStart...])
+            if let verdict = builtinTableVerdict(
+                relativePath: relativePath,
+                fileURL: builtinFilePath,
+                expectedHash: expectedHash,
+                hashes: hashes ?? builtinHashes()
+            ) {
                 return verdict
             }
         }

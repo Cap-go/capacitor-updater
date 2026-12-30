@@ -1,0 +1,203 @@
+import Foundation
+import XCTest
+@testable import CapacitorUpdaterPlugin
+
+private final class PreflightTestableCapgoUpdater: CapgoUpdater {
+    var builtinFolderOverride: URL
+
+    init(builtinFolder: URL) {
+        self.builtinFolderOverride = builtinFolder
+        super.init()
+    }
+
+    override func builtinFolderURL() -> URL {
+        builtinFolderOverride
+    }
+
+    deinit {
+        // SwiftLint required_deinit
+    }
+}
+
+final class ZipAndManifestPreflightFastPathTests: XCTestCase {
+    private var root = URL(fileURLWithPath: NSTemporaryDirectory())
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-preflight-fastpath-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func testLexicalNormalizationMatchesStandardizedFileURLParity() throws {
+        let base = URL(fileURLWithPath: "/capgo-manifest-root").standardizedFileURL
+        let validInputs: [(String, Bool)] = [
+            ("index.html", true),
+            ("assets/app.js", true),
+            ("assets/", true),
+            ("./assets//nested/./chunk.js", true),
+            ("assets/Stra\u{df}e.js", false),
+            ("assets/STRASSE.js", true),
+            ("caf\u{e9}.js", false),
+            ("cafe\u{301}.js", false),
+            ("a/\u{0301}b", false),
+            ("a/..\u{0301}", false)
+        ]
+        for (input, expectedASCII) in validInputs {
+            let expectedURL = try CapgoUpdater.resolvePathInsideDirectory(baseDirectory: base, relativePath: input)
+            let (normalized, isASCII) = try CapgoUpdater.normalizeLexicalRelativePath(input)
+            XCTAssertEqual(isASCII, expectedASCII, "ASCII flag mismatch for \(input)")
+            XCTAssertEqual("/capgo-manifest-root/\(normalized)", expectedURL.path, "Path parity mismatch for \(input)")
+        }
+
+        let rejectedInputs = [
+            "",
+            ".",
+            "./",
+            "./.",
+            "..",
+            "../etc/passwd",
+            "foo/../bar",
+            "../\u{0301}foo",
+            "a/../\u{0301}b",
+            "/etc/passwd",
+            "~/secret",
+            "assets\\index.js",
+            "assets\0app.js"
+        ]
+        for bad in rejectedInputs {
+            XCTAssertThrowsError(try CapgoUpdater.normalizeLexicalRelativePath(bad), "Expected rejection for \(bad)")
+        }
+    }
+
+    func testAsciiFastPathCaseFoldingAndLowercasingMatchICUParity() {
+        let samples = [
+            "assets/index.html",
+            "Assets/Chunks/App.JS",
+            "Stra\u{df}e.js",
+            "STRASSE.js",
+            "caf\u{e9}.js",
+            "CAF\u{c9}.js",
+            "cafe\u{301}.js",
+            "a/\u{0301}B"
+        ]
+        for sample in samples {
+            XCTAssertEqual(CapgoUpdater.fastLowercased(sample), sample.lowercased(), "fastLowercased parity for \(sample)")
+            XCTAssertEqual(
+                CapgoUpdater.fastCaseFolded(sample),
+                sample.folding(options: .caseInsensitive, locale: nil),
+                "fastCaseFolded parity for \(sample)"
+            )
+        }
+        XCTAssertEqual(CapgoUpdater.fastCaseFolded("Stra\u{df}e.js"), CapgoUpdater.fastCaseFolded("STRASSE.js"))
+        XCTAssertEqual(CapgoUpdater.fastLowercased("CAF\u{c9}.js"), CapgoUpdater.fastLowercased("caf\u{e9}.js"))
+    }
+
+    func testExtractRegularFilesHandlesCaseCollisionsUnicodeAndCombiningMarkTraversal() throws {
+        let base = root.appendingPathComponent("bundles")
+        let updater = CapgoUpdater()
+        updater.setLogger(Logger(withTag: "preflight-tests", options: Logger.Options(level: .silent)))
+
+        // Case-insensitive collision with Straße / STRASSE falls back to ordered extraction (last wins)
+        var writer = TestZipWriter()
+        writer.addFile("Stra\u{df}e.js", Data("first".utf8))
+        for index in 0..<32 {
+            writer.addFile("assets/\(index).js", Data([UInt8(index)]))
+        }
+        writer.addFile("STRASSE.js", Data("second".utf8))
+        let unicodeZip = root.appendingPathComponent("strasse.zip")
+        try writer.write(to: unicodeZip)
+        try updater.saveDownloaded(sourceZip: unicodeZip, id: "strasse", base: base, notify: false)
+        XCTAssertEqual(try Data(contentsOf: base.appendingPathComponent("strasse/STRASSE.js")), Data("second".utf8))
+
+        // Combining-mark traversal right after `/` MUST be rejected even in >= 32-entry archives
+        var evilWriter = TestZipWriter()
+        for index in 0..<32 {
+            evilWriter.addFile("assets/\(index).js", Data([1]))
+        }
+        evilWriter.addFile("../\u{0301}escape.js", Data("bad".utf8))
+        let evilZip = root.appendingPathComponent("evil-combining.zip")
+        try evilWriter.write(to: evilZip)
+        XCTAssertThrowsError(try updater.saveDownloaded(sourceZip: evilZip, id: "evil", base: base, notify: false))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("evil").path))
+    }
+
+    func testBuiltinFileMatchesFastPathParityAndPrefixCacheInvalidation() throws {
+        let builtinA = root.appendingPathComponent("publicA")
+        let builtinB = root.appendingPathComponent("publicB")
+        try FileManager.default.createDirectory(at: builtinA.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: builtinB, withIntermediateDirectories: true)
+
+        let asciiFile = builtinA.appendingPathComponent("assets/app.js")
+        let unicodeFile = builtinA.appendingPathComponent("caf\u{e9}.js")
+        let otherFile = builtinB.appendingPathComponent("index.html")
+        try Data("console.log(1)".utf8).write(to: asciiFile)
+        try Data("console.log(2)".utf8).write(to: unicodeFile)
+        try Data("<html></html>".utf8).write(to: otherFile)
+
+        let expectedHashA = String(repeating: "a", count: 64)
+        let expectedHashU = String(repeating: "b", count: 64)
+        let expectedHashB = String(repeating: "c", count: 64)
+
+        let tableA: [String: Any] = ["files": [
+            "assets/app.js": expectedHashA,
+            "caf\u{e9}.js": expectedHashU
+        ]]
+        try JSONSerialization.data(withJSONObject: tableA).write(to: builtinA.appendingPathComponent(CapgoUpdater.builtinHashesFileName))
+
+        let updater = PreflightTestableCapgoUpdater(builtinFolder: builtinA)
+        updater.setLogger(Logger(withTag: "builtin-fastpath", options: Logger.Options(level: .silent)))
+
+        // Pre-standardized ASCII path, non-standardized ASCII path, and non-ASCII path all match
+        XCTAssertTrue(updater.builtinFileMatches(asciiFile.standardizedFileURL, expectedHash: expectedHashA.uppercased()))
+        let unnormalized = URL(fileURLWithPath: builtinA.path + "/./assets//app.js")
+        XCTAssertTrue(updater.builtinFileMatches(unnormalized, expectedHash: expectedHashA))
+        XCTAssertTrue(updater.builtinFileMatches(unicodeFile, expectedHash: expectedHashU))
+        XCTAssertFalse(updater.builtinFileMatches(asciiFile, expectedHash: String(repeating: "f", count: 64)))
+
+        // Changing builtinFolderURL invalidates the cached base prefix cleanly
+        updater.builtinFolderOverride = builtinB
+        let actualHashB = CryptoCipher.calcChecksum(filePath: otherFile)
+        XCTAssertTrue(updater.builtinFileMatches(otherFile, expectedHash: actualHashB))
+        XCTAssertFalse(updater.builtinFileMatches(otherFile, expectedHash: expectedHashB))
+    }
+
+    func testValidateAndBuildDownloadDescriptorParity() throws {
+        let plugin = CapacitorUpdaterPlugin()
+        let entries = [
+            ManifestEntry(file_name: "./assets//app.js.br", file_hash: "h1", download_url: "https://example.com/app.js.br"),
+            ManifestEntry(file_name: "caf\u{e9}.js", file_hash: "h2", download_url: "https://example.com/cafe.js"),
+            ManifestEntry(file_name: "Stra\u{df}e.js", file_hash: "h3", download_url: "https://example.com/strasse.js")
+        ]
+        let descriptor = try plugin.validateAndBuildDownloadDescriptor(
+            url: nil,
+            version: "99.0.0",
+            sessionKey: "",
+            expectedZipChecksum: "",
+            manifestEntries: entries
+        )
+        guard case let .manifest(builtEntries, _) = descriptor else {
+            return XCTFail("Expected manifest descriptor")
+        }
+        XCTAssertEqual(builtEntries.map(\.targetPath), [
+            "/capgo-manifest-root/Stra\u{df}e.js",
+            "/capgo-manifest-root/assets/app.js",
+            "/capgo-manifest-root/caf\u{e9}.js"
+        ])
+
+        // Case-insensitive & .br collision rejected
+        let dupEntries = [
+            ManifestEntry(file_name: "assets/App.js", file_hash: "h1", download_url: "https://example.com/1"),
+            ManifestEntry(file_name: "assets/app.js.br", file_hash: "h2", download_url: "https://example.com/2")
+        ]
+        XCTAssertThrowsError(try plugin.validateAndBuildDownloadDescriptor(
+            url: nil,
+            version: "99.0.0",
+            sessionKey: "",
+            expectedZipChecksum: "",
+            manifestEntries: dupEntries
+        ))
+    }
+}
