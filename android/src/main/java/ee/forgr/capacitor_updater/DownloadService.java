@@ -3930,7 +3930,8 @@ public class DownloadService extends Worker {
     }
 
     /**
-     * Atomically write a stream to a file using the 256 KiB IO buffer.
+     * Atomically write a stream starting with an 8 KiB buffer. Grow to 256 KiB after a full read
+     * brings the total written to at least 16 KiB.
      * When expectedChecksum is set, SHA-256 is hashed during the write.
      */
     static void writeFileAtomic(File targetFile, InputStream inputStream, String expectedChecksum) throws IOException {
