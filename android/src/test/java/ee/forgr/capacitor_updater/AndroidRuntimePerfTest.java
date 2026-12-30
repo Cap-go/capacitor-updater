@@ -277,6 +277,43 @@ public class AndroidRuntimePerfTest {
         }
     }
 
+    private static void configureUpdaterForStats(
+        final CapgoUpdater updater,
+        final Context context,
+        final SharedPreferences prefs,
+        final boolean disableFlushScheduling
+    ) throws Exception {
+        updater.statsUrl = "https://stats.example.invalid";
+        updater.appId = "com.example.perf";
+        updater.versionBuild = "1.0.0";
+        updater.versionCode = "100";
+        updater.pluginVersion = "9.1.9";
+        updater.prefs = prefs;
+        updater.editor = prefs.edit();
+        updater.appContext = context;
+        if (disableFlushScheduling) {
+            setField(updater, "statsFlushSchedulingDisabledForTests", true);
+        }
+    }
+
+    private static CapacitorUpdaterPlugin createExitReporterPlugin(
+        final Context context,
+        final SharedPreferences prefs,
+        final CapgoUpdater updater,
+        final Logger logger
+    ) throws Exception {
+        final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            public Context getContext() {
+                return context;
+            }
+        };
+        plugin.implementation = updater;
+        setField(plugin, "prefs", prefs);
+        setField(plugin, "logger", logger);
+        return plugin;
+    }
+
     @Test
     public void teardownDuringExitReporterIpcDoesNotAdvanceTimestamp() throws Exception {
         final CountDownLatch ipcEntered = new CountDownLatch(1);
@@ -294,25 +331,8 @@ public class AndroidRuntimePerfTest {
 
         final Logger logger = new Logger("perf-test");
         final CapgoUpdater updater = new CapgoUpdater(logger);
-        updater.statsUrl = "https://stats.example.invalid";
-        updater.appId = "com.example.perf";
-        updater.versionBuild = "1.0.0";
-        updater.versionCode = "100";
-        updater.pluginVersion = "9.1.9";
-        updater.prefs = prefs;
-        updater.editor = prefs.edit();
-        updater.appContext = wrappedContext;
-        setField(updater, "statsFlushSchedulingDisabledForTests", true);
-
-        final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
-            @Override
-            public Context getContext() {
-                return wrappedContext;
-            }
-        };
-        plugin.implementation = updater;
-        setField(plugin, "prefs", prefs);
-        setField(plugin, "logger", logger);
+        configureUpdaterForStats(updater, wrappedContext, prefs, true);
+        final CapacitorUpdaterPlugin plugin = createExitReporterPlugin(wrappedContext, prefs, updater, logger);
 
         try {
             final Method reportMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("reportPreviousAppExitReasons");
@@ -376,19 +396,8 @@ public class AndroidRuntimePerfTest {
                 return true;
             }
         };
-        updater.statsUrl = "https://stats.example.invalid";
-        updater.prefs = prefs;
-        updater.appContext = wrappedContext;
-
-        final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
-            @Override
-            public Context getContext() {
-                return wrappedContext;
-            }
-        };
-        plugin.implementation = updater;
-        setField(plugin, "prefs", prefs);
-        setField(plugin, "logger", logger);
+        configureUpdaterForStats(updater, wrappedContext, prefs, false);
+        final CapacitorUpdaterPlugin plugin = createExitReporterPlugin(wrappedContext, prefs, updater, logger);
 
         try {
             final Method reportMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("reportPreviousAppExitReasons");
@@ -405,6 +414,46 @@ public class AndroidRuntimePerfTest {
             assertEquals(777_000L, prefs.getLong("CapacitorUpdater.lastReportedAppExitTimestamp", 0L));
         } finally {
             allowIpcFinish.countDown();
+            updater.shutdown();
+        }
+    }
+
+    @Test
+    public void previewSessionAdvancesExitTimestampWithoutEnqueueingSoNextNormalLaunchSkipsPreviewCrash() throws Exception {
+        final ApplicationExitInfo exitInfo = mockCrashExitInfo(888_000L);
+        final ActivityManager activityManager = mock(ActivityManager.class);
+        when(activityManager.getHistoricalProcessExitReasons(anyString(), anyInt(), anyInt())).thenReturn(
+            Collections.singletonList(exitInfo)
+        );
+        final Context baseContext = RuntimeEnvironment.getApplication();
+        final Context wrappedContext = wrapActivityManagerContext(baseContext, activityManager);
+        final SharedPreferences prefs = baseContext.getSharedPreferences("perf_exit_reporter_preview", Context.MODE_PRIVATE);
+        prefs.edit().clear().commit();
+
+        final Logger logger = new Logger("perf-test");
+        final CapgoUpdater updater = new CapgoUpdater(logger);
+        configureUpdaterForStats(updater, wrappedContext, prefs, true);
+        final CapacitorUpdaterPlugin plugin = createExitReporterPlugin(wrappedContext, prefs, updater, logger);
+
+        try {
+            final Method reportMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("reportPreviousAppExitReasons");
+            reportMethod.setAccessible(true);
+
+            // Launch 1: preview session suppresses stats but advances watermark past the preview crash.
+            updater.previewSession = true;
+            reportMethod.invoke(plugin);
+            drainIo(updater);
+
+            assertTrue("Preview session must not enqueue stats", getStatsQueue(updater).isEmpty());
+            assertEquals(888_000L, prefs.getLong("CapacitorUpdater.lastReportedAppExitTimestamp", 0L));
+
+            // Launch 2: subsequent normal launch must not report the preview-period crash against the live bundle.
+            updater.previewSession = false;
+            reportMethod.invoke(plugin);
+            drainIo(updater);
+
+            assertTrue("Normal launch must not report preview-session crash", getStatsQueue(updater).isEmpty());
+        } finally {
             updater.shutdown();
         }
     }

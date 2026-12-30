@@ -29,7 +29,8 @@ final class AndroidAppExitReporter {
         final CapgoUpdater implementation,
         final Logger logger,
         final String lastReportedAppExitTimestampPrefKey,
-        final String versionName
+        final String versionName,
+        final boolean previewSession
     ) {
         if (context == null || prefs == null || implementation == null) {
             return;
@@ -66,7 +67,10 @@ final class AndroidAppExitReporter {
                     continue;
                 }
 
-                if (!implementation.enqueueStats(action, resolvedVersionName, "", buildApplicationExitMetadata(exitInfo), null)) {
+                if (
+                    !previewSession &&
+                    !implementation.enqueueStats(action, resolvedVersionName, "", buildApplicationExitMetadata(exitInfo), null)
+                ) {
                     break;
                 }
                 newestReportedTimestamp = Math.max(newestReportedTimestamp, exitInfo.getTimestamp());
