@@ -1,0 +1,610 @@
+package ee.forgr.capacitor_updater;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.attribute.FileTime;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Random;
+import java.util.zip.CRC32;
+import java.util.zip.Deflater;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+import org.junit.After;
+import org.junit.Test;
+
+public class ParallelZipTest {
+
+    private File testRoot;
+
+    @After
+    public void tearDown() throws Exception {
+        if (testRoot != null) {
+            deleteRecursively(testRoot);
+            testRoot = null;
+        }
+    }
+
+    private CapgoUpdater createUpdater(File docsDir, List<String> statsEvents) {
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            public void sendStats(String action) {
+                if (statsEvents != null) statsEvents.add(action);
+            }
+
+            @Override
+            void notifyDownload(String id, int percent) {}
+        };
+        updater.documentsDir = docsDir;
+        return updater;
+    }
+
+    @Test
+    public void extractsArchiveLargerThan48MiBWithParallelZip() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-over48m").toFile();
+        File zip = new File(testRoot, "over48m.zip");
+        // 50 x 1 MiB STORED = 50 MiB (>48 MiB previous hard cap), fast to build and verify.
+        final int fileCount = 50;
+        final int fileBytes = 1024 * 1024;
+        byte[] template = new byte[fileBytes];
+        new Random(42).nextBytes(template);
+        long[] expectedCrcs = new long[fileCount];
+
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zip))) {
+            zos.setMethod(ZipOutputStream.STORED);
+            for (int i = 0; i < fileCount; i++) {
+                template[0] = (byte) i;
+                template[1] = (byte) (i >> 8);
+                template[fileBytes - 1] = (byte) (i ^ 0x5a);
+                CRC32 crc = new CRC32();
+                crc.update(template);
+                expectedCrcs[i] = crc.getValue();
+
+                ZipEntry entry = new ZipEntry("assets/chunk-" + i + ".bin");
+                entry.setMethod(ZipEntry.STORED);
+                entry.setSize(fileBytes);
+                entry.setCompressedSize(fileBytes);
+                entry.setCrc(expectedCrcs[i]);
+                zos.putNextEntry(entry);
+                zos.write(template);
+                zos.closeEntry();
+            }
+        }
+
+        assertTrue("Fixture must exceed 48 MiB, got " + zip.length(), zip.length() > 48L * 1024 * 1024);
+
+        CapgoUpdater updater = createUpdater(testRoot, null);
+        File target = new File(testRoot, "out").getCanonicalFile();
+        assertTrue(
+            ParallelZip.extract(
+                updater,
+                zip,
+                target,
+                CryptoCipher.ioBufferBytes(),
+                64L * 1024 * 1024,
+                fileCount,
+                () -> false,
+                (ignored) -> {}
+            )
+        );
+        for (int i = 0; i < fileCount; i++) {
+            File extracted = new File(target, "assets/chunk-" + i + ".bin");
+            assertEquals(fileBytes, extracted.length());
+            assertEquals(expectedCrcs[i], fileCrc(extracted));
+        }
+    }
+
+    @Test
+    public void extractsLargeFewerThan32EntryArchivesAndSkipsTinyOnes() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-few-entries").toFile();
+        CapgoUpdater updater = createUpdater(testRoot, null);
+
+        // 1) 16 x 128 KiB? Needs >= 1 MiB archive: use 16 x 256 KiB STORED = 4 MiB (<32 entries, >=1 MiB).
+        File zip16 = new File(testRoot, "sixteen-large.zip");
+        final int count16 = 16;
+        final int size16 = 256 * 1024;
+        byte[] payload = new byte[size16];
+        new Random(17).nextBytes(payload);
+        long[] crcs16 = new long[count16];
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zip16))) {
+            zos.setMethod(ZipOutputStream.STORED);
+            for (int i = 0; i < count16; i++) {
+                payload[0] = (byte) i;
+                CRC32 crc = new CRC32();
+                crc.update(payload);
+                crcs16[i] = crc.getValue();
+                ZipEntry entry = new ZipEntry("assets/big-" + i + ".bin");
+                entry.setMethod(ZipEntry.STORED);
+                entry.setSize(size16);
+                entry.setCompressedSize(size16);
+                entry.setCrc(crcs16[i]);
+                zos.putNextEntry(entry);
+                zos.write(payload);
+                zos.closeEntry();
+            }
+        }
+        assertTrue(zip16.length() >= 1024 * 1024);
+        File target16 = new File(testRoot, "out16").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, zip16, target16, 65536, 16L * 1024 * 1024, 32, () -> false, (ignored) -> {}));
+        for (int i = 0; i < count16; i++) {
+            File f = new File(target16, "assets/big-" + i + ".bin");
+            assertEquals(size16, f.length());
+            assertEquals(crcs16[i], fileCrc(f));
+        }
+
+        // 2) Single-entry large archive (1 x 1.5 MiB) exercises the inline single-worker path.
+        File zip1 = new File(testRoot, "single-large.zip");
+        byte[] singleData = new byte[1536 * 1024];
+        new Random(99).nextBytes(singleData);
+        CRC32 singleCrc = new CRC32();
+        singleCrc.update(singleData);
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zip1))) {
+            ZipEntry entry = new ZipEntry("bundle.wasm");
+            entry.setMethod(ZipEntry.STORED);
+            entry.setSize(singleData.length);
+            entry.setCompressedSize(singleData.length);
+            entry.setCrc(singleCrc.getValue());
+            zos.putNextEntry(entry);
+            zos.write(singleData);
+            zos.closeEntry();
+        }
+        File target1 = new File(testRoot, "out1").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, zip1, target1, 65536, 4L * 1024 * 1024, 10, () -> false, (ignored) -> {}));
+        assertArrayEquals(singleData, Files.readAllBytes(new File(target1, "bundle.wasm").toPath()));
+
+        // 3) Small <32-entry archive (<1 MiB) stays on the lightweight ZipInputStream path.
+        File tiny = new File(testRoot, "tiny.zip");
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tiny))) {
+            for (int i = 0; i < 4; i++) {
+                zos.putNextEntry(new ZipEntry("f" + i + ".txt"));
+                zos.write(("hello-" + i).getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+        }
+        File tinyTarget = new File(testRoot, "tiny-out").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, tiny, tinyTarget, 4096, 1024 * 1024, 32, () -> false, (ignored) -> {}));
+        assertFalse(tinyTarget.exists());
+    }
+
+    @Test
+    public void extractsInfoZipExtraFieldsStoredDeflatedDataDescriptorAndLargeExtra() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-extras").toFile();
+        CapgoUpdater updater = createUpdater(testRoot, null);
+
+        // 1) Info-ZIP style 0x5455 (UT, 9 bytes) + 0x7875 (ux, 11 bytes) = 28-byte local extra,
+        //    mixing directory, STORED, DEFLATED (no descriptor), and DEFLATED (bit-3 descriptor).
+        byte[] infoZipLocalExtra = buildInfoZipExtra(9, 11);
+        byte[] infoZipCentralExtra = buildInfoZipExtra(5, 11);
+        byte[] largeLocalExtra = buildLargeValidExtra(200); // > EXTRA_PREFETCH_BYTES (64)
+
+        List<SyntheticEntry> entries = new ArrayList<>();
+        entries.add(SyntheticEntry.directory("www/", infoZipLocalExtra, infoZipCentralExtra));
+        entries.add(SyntheticEntry.directory("www/assets/", infoZipLocalExtra, infoZipCentralExtra));
+        for (int i = 0; i < 32; i++) {
+            byte[] content = ("module-" + i + "-" + "payload".repeat(40 + i)).getBytes(StandardCharsets.UTF_8);
+            byte[] localExtra = i == 5 ? largeLocalExtra : infoZipLocalExtra;
+            if (i % 3 == 0) {
+                entries.add(SyntheticEntry.stored("www/assets/s" + i + ".js", content, localExtra, infoZipCentralExtra));
+            } else if (i % 3 == 1) {
+                entries.add(SyntheticEntry.deflated("www/assets/d" + i + ".js", content, false, true, localExtra, infoZipCentralExtra));
+            } else {
+                entries.add(
+                    SyntheticEntry.deflated("www/assets/dd" + i + ".js", content, true, i % 2 == 0, localExtra, infoZipCentralExtra)
+                );
+            }
+        }
+
+        File synthZip = new File(testRoot, "infozip-synth.zip");
+        writeSyntheticZip(synthZip, entries, "capgo-zip-comment");
+
+        File target = new File(testRoot, "synth-out").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, synthZip, target, 4096, 16L * 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertTrue(new File(target, "www/assets").isDirectory());
+        for (SyntheticEntry e : entries) {
+            if (!e.directory) {
+                assertArrayEquals(e.data, Files.readAllBytes(new File(target, e.name).toPath()));
+            }
+        }
+
+        // 2) Java ZipOutputStream with FileTime (emits 0x5455 local extra + bit-3 data descriptor).
+        File tsZip = new File(testRoot, "timestamped.zip");
+        FileTime fixedTime = FileTime.fromMillis(1700000000000L);
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(tsZip))) {
+            for (int i = 0; i < 36; i++) {
+                ZipEntry entry = new ZipEntry("www/t" + i + ".js");
+                entry.setLastModifiedTime(fixedTime);
+                zos.putNextEntry(entry);
+                zos.write(("ts-file-" + i).getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+            }
+        }
+        File tsTarget = new File(testRoot, "ts-out").getCanonicalFile();
+        assertTrue(ParallelZip.extract(updater, tsZip, tsTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        for (int i = 0; i < 36; i++) {
+            assertEquals("ts-file-" + i, Files.readString(new File(tsTarget, "www/t" + i + ".js").toPath()));
+        }
+
+        // 3) Real Info-ZIP `zip -r` CLI archive if available on this host.
+        if (new File("/usr/bin/zip").canExecute()) {
+            File stage = new File(testRoot, "cli-stage");
+            File www = new File(stage, "www/js");
+            assertTrue(www.mkdirs());
+            for (int i = 0; i < 34; i++) {
+                Files.writeString(new File(www, "app-" + i + ".js").toPath(), "console.log(" + i + ");\n".repeat(20));
+            }
+            File cliZip = new File(testRoot, "cli-infozip.zip");
+            Process proc = new ProcessBuilder("/usr/bin/zip", "-q", "-r", cliZip.getAbsolutePath(), "www").directory(stage).start();
+            assertEquals(0, proc.waitFor());
+            File cliTarget = new File(testRoot, "cli-out").getCanonicalFile();
+            assertTrue(ParallelZip.extract(updater, cliZip, cliTarget, 4096, 4L * 1024 * 1024, 64, () -> false, (ignored) -> {}));
+            for (int i = 0; i < 34; i++) {
+                assertEquals(
+                    "console.log(" + i + ");\n".repeat(20),
+                    Files.readString(new File(cliTarget, "www/js/app-" + i + ".js").toPath())
+                );
+            }
+        }
+    }
+
+    @Test
+    public void validatesExtraFieldTlvHelper() {
+        assertTrue(ParallelZip.hasValidNonZip64ExtraFields(new byte[0], 0, 0));
+        assertTrue(ParallelZip.hasValidNonZip64ExtraFields(buildInfoZipExtra(9, 11), 0, 28));
+        assertTrue(ParallelZip.hasValidNonZip64ExtraFields(buildInfoZipExtra(5, 0), 0, 13));
+        assertFalse(ParallelZip.hasValidNonZip64ExtraFields(null, 0, 0));
+        // Truncated header (<4 bytes)
+        assertFalse(ParallelZip.hasValidNonZip64ExtraFields(new byte[] { 0x55, 0x54, 0x01 }, 0, 3));
+        // Subfield length exceeds remaining bytes
+        assertFalse(ParallelZip.hasValidNonZip64ExtraFields(new byte[] { 0x55, 0x54, 0x09, 0x00, 0x01, 0x02 }, 0, 6));
+        // Unsigned uint16 subfield length (0x8000 must not sign-extend to negative)
+        assertFalse(ParallelZip.hasValidNonZip64ExtraFields(new byte[] { 0x55, 0x54, 0x00, (byte) 0x80, 0x01, 0x02 }, 0, 6));
+        // ZIP64 tag 0x0001 rejected alone or after valid field
+        assertFalse(ParallelZip.hasValidNonZip64ExtraFields(new byte[] { 0x01, 0x00, 0x00, 0x00 }, 0, 4));
+        byte[] validThenZip64 = concat(buildTlv(0x5455, new byte[5]), buildTlv(0x0001, new byte[16]));
+        assertFalse(ParallelZip.hasValidNonZip64ExtraFields(validThenZip64, 0, validThenZip64.length));
+    }
+
+    @Test
+    public void rejectsMalformedExtraFieldsAndZip64HeadersBeforeWriting() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-adv-extra").toFile();
+        CapgoUpdater updater = createUpdater(testRoot, null);
+
+        // 1) Truncated local extra field (3 bytes)
+        assertExtraDeclined(updater, "trunc-local", new byte[] { 0x55, 0x54, 0x01 }, new byte[0]);
+
+        // 2) Local extra subfield declaring more bytes than extraLength
+        assertExtraDeclined(updater, "overflow-sub", new byte[] { 0x55, 0x54, 0x20, 0x00, 1, 2, 3, 4 }, new byte[0]);
+
+        // 3) ZIP64 0x0001 in local extra field (after a valid 0x5455 block)
+        byte[] localZip64 = concat(buildTlv(0x5455, new byte[5]), buildTlv(0x0001, new byte[16]));
+        assertExtraDeclined(updater, "zip64-local", localZip64, new byte[0]);
+
+        // 4) ZIP64 0x0001 in central directory extra field
+        assertExtraDeclined(updater, "zip64-central", buildInfoZipExtra(9, 11), buildTlv(0x0001, new byte[16]));
+
+        // 5) Local header extraLength overflowing file size
+        File overflowFile = new File(testRoot, "extra-eof-overflow.zip");
+        writeSyntheticZip(overflowFile, make32StoredEntries(buildInfoZipExtra(9, 11), new byte[0]), "");
+        byte[] raw = Files.readAllBytes(overflowFile.toPath());
+        ByteBuffer buf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort(28, (short) 0xffff);
+        Files.write(overflowFile.toPath(), raw);
+        File targetOverflow = new File(testRoot, "out-overflow").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, overflowFile, targetOverflow, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertFalse(targetOverflow.exists());
+
+        // 6) ZIP64 EOCD locator signature 0x07064b50 placed immediately before EOCD
+        File zip64Locator = new File(testRoot, "zip64-locator.zip");
+        writeSyntheticZip(zip64Locator, make32StoredEntries(buildInfoZipExtra(9, 11), new byte[0]), "");
+        byte[] orig = Files.readAllBytes(zip64Locator.toPath());
+        int eocdPos = orig.length - 22;
+        byte[] withLocator = new byte[orig.length + 20];
+        System.arraycopy(orig, 0, withLocator, 0, eocdPos);
+        ByteBuffer loc = ByteBuffer.wrap(withLocator).order(ByteOrder.LITTLE_ENDIAN);
+        loc.putInt(eocdPos, 0x07064b50);
+        System.arraycopy(orig, eocdPos, withLocator, eocdPos + 20, 22);
+        Files.write(zip64Locator.toPath(), withLocator);
+        File targetLoc = new File(testRoot, "out-loc").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, zip64Locator, targetLoc, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertFalse(targetLoc.exists());
+    }
+
+    @Test
+    public void enforcesSecurityInvariantsWithExtraFields() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-security-extra").toFile();
+        List<String> stats = new ArrayList<>();
+        CapgoUpdater updater = createUpdater(testRoot, stats);
+        byte[] infoExtra = buildInfoZipExtra(9, 11);
+
+        // 1) Path traversal with extra fields
+        List<SyntheticEntry> traversalEntries = make32StoredEntries(infoExtra, new byte[0]);
+        traversalEntries.set(0, SyntheticEntry.stored("../escape.js", "evil".getBytes(StandardCharsets.UTF_8), infoExtra, new byte[0]));
+        File traversalZip = new File(testRoot, "traversal.zip");
+        writeSyntheticZip(traversalZip, traversalEntries, "");
+        stats.clear();
+        assertThrows(IOException.class, () -> updater.unzip("sec", traversalZip, "out-trav", 4096, 1024 * 1024, 64));
+        assertTrue(stats.contains("canonical_path_fail"));
+        assertFalse(new File(testRoot, "out-trav").exists());
+        assertFalse(new File(testRoot, "escape.js").exists());
+
+        // 2) Corrupt CRC with extra fields (both payload corruption & local header mismatch)
+        List<SyntheticEntry> crcEntries = make32StoredEntries(infoExtra, new byte[0]);
+        File corruptPayloadZip = new File(testRoot, "corrupt-payload.zip");
+        writeSyntheticZip(corruptPayloadZip, crcEntries, "");
+        byte[] bytes = Files.readAllBytes(corruptPayloadZip.toPath());
+        int firstDataOffset = 30 + crcEntries.get(0).name.length() + infoExtra.length;
+        bytes[firstDataOffset] ^= 0x7f;
+        Files.write(corruptPayloadZip.toPath(), bytes);
+        assertThrows(IOException.class, () -> updater.unzip("sec", corruptPayloadZip, "out-crc", 4096, 1024 * 1024, 64));
+        assertFalse(new File(testRoot, "out-crc").exists());
+
+        // 3) Mismatched local header name with extra fields declines ParallelZip cleanly
+        File mismatchNameZip = new File(testRoot, "mismatch-name.zip");
+        writeSyntheticZip(mismatchNameZip, make32StoredEntries(infoExtra, new byte[0]), "");
+        byte[] mBytes = Files.readAllBytes(mismatchNameZip.toPath());
+        mBytes[30] = 'x';
+        Files.write(mismatchNameZip.toPath(), mBytes);
+        File targetMismatch = new File(testRoot, "out-mismatch").getCanonicalFile();
+        assertFalse(ParallelZip.extract(updater, mismatchNameZip, targetMismatch, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
+        assertFalse(targetMismatch.exists());
+
+        // 4) Uncompressed size limit (zip bomb gate) with extra fields
+        File limitZip = new File(testRoot, "limit.zip");
+        writeSyntheticZip(limitZip, make32StoredEntries(infoExtra, new byte[0]), "");
+        assertThrows(IOException.class, () -> updater.unzip("sec", limitZip, "out-limit", 4096, 10L, 64));
+        assertFalse(new File(testRoot, "out-limit").exists());
+        assertThrows(IOException.class, () -> updater.unzip("sec", limitZip, "out-maxentries", 4096, 1024 * 1024, 10));
+        assertFalse(new File(testRoot, "out-maxentries").exists());
+    }
+
+    private void assertExtraDeclined(CapgoUpdater updater, String label, byte[] badLocalExtra, byte[] badCentralExtra) throws Exception {
+        List<SyntheticEntry> entries = make32StoredEntries(buildInfoZipExtra(9, 11), new byte[0]);
+        entries.set(
+            3,
+            SyntheticEntry.stored("www/bad.js", "bad-extra-entry".getBytes(StandardCharsets.UTF_8), badLocalExtra, badCentralExtra)
+        );
+        File zip = new File(testRoot, label + ".zip");
+        writeSyntheticZip(zip, entries, "");
+        File target = new File(testRoot, "out-" + label).getCanonicalFile();
+        assertFalse(
+            "Expected ParallelZip to decline " + label,
+            ParallelZip.extract(updater, zip, target, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
+        assertFalse(target.exists());
+    }
+
+    private static List<SyntheticEntry> make32StoredEntries(byte[] localExtra, byte[] centralExtra) {
+        List<SyntheticEntry> list = new ArrayList<>();
+        for (int i = 0; i < 32; i++) {
+            byte[] content = ("entry-content-" + i).getBytes(StandardCharsets.UTF_8);
+            list.add(SyntheticEntry.stored("www/f" + i + ".js", content, localExtra, centralExtra));
+        }
+        return list;
+    }
+
+    private static byte[] buildInfoZipExtra(int utLen, int uxLen) {
+        byte[] ut = new byte[utLen];
+        if (utLen > 0) ut[0] = 0x03;
+        byte[] ux = new byte[uxLen];
+        if (uxLen > 0) ux[0] = 0x01;
+        return concat(buildTlv(0x5455, ut), buildTlv(0x7875, ux));
+    }
+
+    private static byte[] buildLargeValidExtra(int targetMinBytes) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] block = new byte[32];
+        Arrays.fill(block, (byte) 0x42);
+        while (out.size() < targetMinBytes) {
+            byte[] tlv = buildTlv(0x5455, block);
+            out.write(tlv, 0, tlv.length);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] buildTlv(int headerId, byte[] payload) {
+        ByteBuffer buf = ByteBuffer.allocate(4 + payload.length).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putShort((short) headerId);
+        buf.putShort((short) payload.length);
+        buf.put(payload);
+        return buf.array();
+    }
+
+    private static byte[] concat(byte[] a, byte[] b) {
+        byte[] res = new byte[a.length + b.length];
+        System.arraycopy(a, 0, res, 0, a.length);
+        System.arraycopy(b, 0, res, a.length, b.length);
+        return res;
+    }
+
+    private static long fileCrc(File file) throws IOException {
+        CRC32 crc = new CRC32();
+        crc.update(Files.readAllBytes(file.toPath()));
+        return crc.getValue();
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) return;
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                deleteRecursively(child);
+            }
+        }
+        file.delete();
+    }
+
+    private static final class SyntheticEntry {
+
+        final String name;
+        final boolean directory;
+        final int method;
+        final boolean dataDescriptor;
+        final boolean signedDescriptor;
+        final byte[] data;
+        final byte[] compressed;
+        final long crc;
+        final byte[] localExtra;
+        final byte[] centralExtra;
+
+        private SyntheticEntry(
+            String name,
+            boolean directory,
+            int method,
+            boolean dataDescriptor,
+            boolean signedDescriptor,
+            byte[] data,
+            byte[] compressed,
+            long crc,
+            byte[] localExtra,
+            byte[] centralExtra
+        ) {
+            this.name = name;
+            this.directory = directory;
+            this.method = method;
+            this.dataDescriptor = dataDescriptor;
+            this.signedDescriptor = signedDescriptor;
+            this.data = data;
+            this.compressed = compressed;
+            this.crc = crc;
+            this.localExtra = localExtra;
+            this.centralExtra = centralExtra;
+        }
+
+        static SyntheticEntry directory(String name, byte[] localExtra, byte[] centralExtra) {
+            return new SyntheticEntry(name, true, ZipEntry.STORED, false, false, new byte[0], new byte[0], 0L, localExtra, centralExtra);
+        }
+
+        static SyntheticEntry stored(String name, byte[] data, byte[] localExtra, byte[] centralExtra) {
+            CRC32 crc = new CRC32();
+            crc.update(data);
+            return new SyntheticEntry(name, false, ZipEntry.STORED, false, false, data, data, crc.getValue(), localExtra, centralExtra);
+        }
+
+        static SyntheticEntry deflated(
+            String name,
+            byte[] data,
+            boolean dataDescriptor,
+            boolean signedDescriptor,
+            byte[] localExtra,
+            byte[] centralExtra
+        ) {
+            CRC32 crc = new CRC32();
+            crc.update(data);
+            Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
+            try {
+                deflater.setInput(data);
+                deflater.finish();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                while (!deflater.finished()) {
+                    int n = deflater.deflate(buf);
+                    out.write(buf, 0, n);
+                }
+                return new SyntheticEntry(
+                    name,
+                    false,
+                    ZipEntry.DEFLATED,
+                    dataDescriptor,
+                    signedDescriptor,
+                    data,
+                    out.toByteArray(),
+                    crc.getValue(),
+                    localExtra,
+                    centralExtra
+                );
+            } finally {
+                deflater.end();
+            }
+        }
+    }
+
+    private static void writeSyntheticZip(File dest, List<SyntheticEntry> entries, String comment) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int[] localOffsets = new int[entries.size()];
+        for (int i = 0; i < entries.size(); i++) {
+            SyntheticEntry e = entries.get(i);
+            localOffsets[i] = out.size();
+            byte[] nameBytes = e.name.getBytes(StandardCharsets.UTF_8);
+            int flags = 0x0800 | (e.dataDescriptor ? 0x0008 : 0);
+            ByteBuffer lfh = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+            lfh.putInt(0x04034b50);
+            lfh.putShort((short) 20);
+            lfh.putShort((short) flags);
+            lfh.putShort((short) e.method);
+            lfh.putShort((short) 0);
+            lfh.putShort((short) 0);
+            lfh.putInt(e.dataDescriptor ? 0 : (int) e.crc);
+            lfh.putInt(e.dataDescriptor ? 0 : e.compressed.length);
+            lfh.putInt(e.dataDescriptor ? 0 : e.data.length);
+            lfh.putShort((short) nameBytes.length);
+            lfh.putShort((short) e.localExtra.length);
+            out.write(lfh.array());
+            out.write(nameBytes);
+            out.write(e.localExtra);
+            out.write(e.compressed);
+            if (e.dataDescriptor) {
+                ByteBuffer dd = ByteBuffer.allocate(e.signedDescriptor ? 16 : 12).order(ByteOrder.LITTLE_ENDIAN);
+                if (e.signedDescriptor) dd.putInt(0x08074b50);
+                dd.putInt((int) e.crc);
+                dd.putInt(e.compressed.length);
+                dd.putInt(e.data.length);
+                out.write(dd.array());
+            }
+        }
+        int cenStart = out.size();
+        for (int i = 0; i < entries.size(); i++) {
+            SyntheticEntry e = entries.get(i);
+            byte[] nameBytes = e.name.getBytes(StandardCharsets.UTF_8);
+            int flags = 0x0800 | (e.dataDescriptor ? 0x0008 : 0);
+            ByteBuffer cdh = ByteBuffer.allocate(46).order(ByteOrder.LITTLE_ENDIAN);
+            cdh.putInt(0x02014b50);
+            cdh.putShort((short) 20);
+            cdh.putShort((short) 20);
+            cdh.putShort((short) flags);
+            cdh.putShort((short) e.method);
+            cdh.putShort((short) 0);
+            cdh.putShort((short) 0);
+            cdh.putInt((int) e.crc);
+            cdh.putInt(e.compressed.length);
+            cdh.putInt(e.data.length);
+            cdh.putShort((short) nameBytes.length);
+            cdh.putShort((short) e.centralExtra.length);
+            cdh.putShort((short) 0);
+            cdh.putShort((short) 0);
+            cdh.putShort((short) 0);
+            cdh.putInt(0);
+            cdh.putInt(localOffsets[i]);
+            out.write(cdh.array());
+            out.write(nameBytes);
+            out.write(e.centralExtra);
+        }
+        int cenSize = out.size() - cenStart;
+        byte[] commentBytes = comment.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer eocd = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN);
+        eocd.putInt(0x06054b50);
+        eocd.putShort((short) 0);
+        eocd.putShort((short) 0);
+        eocd.putShort((short) entries.size());
+        eocd.putShort((short) entries.size());
+        eocd.putInt(cenSize);
+        eocd.putInt(cenStart);
+        eocd.putShort((short) commentBytes.length);
+        out.write(eocd.array());
+        out.write(commentBytes);
+        Files.write(dest.toPath(), out.toByteArray());
+    }
+}
