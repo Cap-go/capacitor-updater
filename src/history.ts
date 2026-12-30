@@ -1395,7 +1395,7 @@ if (isBrowser) {
       const stored = readStored();
       if (stored.stack.length <= MAX_STACK_ENTRIES) {
         const idx = stored.stack.lastIndexOf(normalized);
-        if (idx >= 0) {
+        if (idx >= 0 && stored.stack.indexOf(normalized) === idx) {
           if (idx === stored.index) {
             return;
           }

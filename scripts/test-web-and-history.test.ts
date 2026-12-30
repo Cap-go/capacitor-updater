@@ -2599,6 +2599,15 @@ describe('src/history.ts caching and fast paths', () => {
     expect(afterBranch.stack).toHaveLength(92);
     expect(afterBranch.stack[91]).toBe('/branched');
     expect(spy.parseCalls()).toBe(0);
+
+    // Popstate on a URL that appears more than once must bypass the unique-URL no-op shortcut.
+    env.history.pushState({ dup: 1 }, '', '/dup-pop');
+    env.history.pushState({ mid: 1 }, '', '/between-dup');
+    env.history.pushState({ dup: 2 }, '', '/dup-pop');
+    const writesBeforeDupPop = spy.setCalls();
+    env.dispatchWindowEvent(new MockEvent('popstate'));
+    expect(spy.setCalls()).toBe(writesBeforeDupPop + 1);
+    expect(spy.parseCalls()).toBe(0);
   });
 
   it('does not resurrect cleared or externally replaced sessionStorage while enabled', async () => {
