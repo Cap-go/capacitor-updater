@@ -2904,12 +2904,13 @@ public class CapgoUpdater {
                         if ("low_mem_fail".equals(error)) {
                             sendStats("low_mem_fail", failedVersion);
                         }
-                        if ("insufficient_disk_space".equals(error)) {
-                            sendStats("insufficient_disk_space", failedVersion);
-                        }
                         ret.put("error", error != null ? error : "download_fail");
                         if (finalization.claimFailureReport()) {
-                            sendStats("download_fail", failedVersion);
+                            if ("insufficient_disk_space".equals(error)) {
+                                sendStats("insufficient_disk_space", failedVersion);
+                            } else {
+                                sendStats("download_fail", failedVersion);
+                            }
                             notifyListeners("downloadFailed", ret);
                             failureReported.set(true);
                         }
