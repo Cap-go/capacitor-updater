@@ -216,7 +216,7 @@ final class ZipAndManifestPreflightFastPathTests: XCTestCase {
         XCTAssertEqual(builtEntries.map(\.targetPath), [
             "/capgo-manifest-root/Stra\u{df}e.js",
             "/capgo-manifest-root/assets/app.js",
-            "/capgo-manifest-root/caf\u{e9}.js"
+            URL(fileURLWithPath: "/capgo-manifest-root/caf\u{e9}.js").standardizedFileURL.path
         ])
 
         // Case-insensitive & .br collision rejected
