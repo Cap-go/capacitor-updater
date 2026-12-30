@@ -6169,6 +6169,57 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertEqual(updater.lastSetNextBundleId, "manifest-b-pending")
     }
 
+    func testFailedManifestSharesReorderedSourcesAndRetriesChangedSources() throws {
+        let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
+        CryptoCipher.setLogger(testLogger)
+        let index = ManifestEntry(file_name: "index.html", file_hash: "index", download_url: "https://cdn.example.com/index")
+        let app = ManifestEntry(file_name: "app.js", file_hash: "app", download_url: "https://cdn.example.com/app?sig=1")
+        let refreshed = ManifestEntry(file_name: "app.js", file_hash: "app", download_url: "https://cdn.example.com/app?sig=2")
+        let changed = ManifestEntry(file_name: "app.js", file_hash: "new", download_url: app.download_url)
+
+        for (entry, waiterCount, expectedCalls) in [(app, 4, 1), (refreshed, 1, 2), (changed, 1, 2)] {
+            let entered = OnceSignal()
+            let release = OnceSignal()
+            let joined = expectation(description: "manifest waiters joined")
+            joined.expectedFulfillmentCount = waiterCount
+            let done = expectation(description: "manifest callers failed")
+            done.expectedFulfillmentCount = waiterCount + 1
+            let updater = CoalescingDownloadCapgoUpdater()
+            updater.setLogger(testLogger)
+            updater.onManifestDownloadStart = {
+                if entered.signal() {
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+            let testPlugin = ConcurrentDownloadCapacitorUpdaterPlugin()
+            testPlugin.implementation = updater
+            testPlugin.onCoalesceWaiterJoinedForTesting = { _ in joined.fulfill() }
+
+            func start(_ manifest: [ManifestEntry]) {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { done.fulfill() }
+                    XCTAssertNil(try? testPlugin.downloadBundleForTesting(
+                        urlString: "https://example.com/m",
+                        version: "6.0.0",
+                        sessionKey: "",
+                        checksum: "",
+                        manifestEntries: manifest
+                    ))
+                }
+            }
+
+            start([index, app])
+            XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+            for _ in 0..<waiterCount {
+                start([entry, index])
+            }
+            wait(for: [joined], timeout: 5)
+            release.signal()
+            wait(for: [done], timeout: 5)
+            XCTAssertEqual(updater.manifestDownloadCalls, expectedCalls)
+        }
+    }
+
     func testCoalescedDownloadRetriesDifferentSourceUrlAfterLeaderFailure() throws {
         let testLogger = Logger(withTag: "TestLogger", options: Logger.Options(level: .silent))
         CryptoCipher.setLogger(testLogger)
