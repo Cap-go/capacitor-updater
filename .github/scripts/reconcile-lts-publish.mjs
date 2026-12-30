@@ -102,6 +102,8 @@ const ATTENTION_STATE_MARKER_RE = /<!-- lts-reconcile-state:([^\n]+) -->/;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
+const STAGE_PUBLISH_STEP_RE = /^Stage publish to npm$/;
+
 const DETERMINISTIC_PUBLISH_STEP_PATTERNS = [
   /^Pick npm dist-tag$/,
   /^Require release tag to match package version$/,
@@ -117,7 +119,6 @@ const TRANSIENT_PUBLISH_STEP_PATTERNS = [
   /^Install dependencies$/,
   /^Setup Node\.js for npm publish$/,
   /^Install npm CLI for staged publishing$/,
-  /^Stage publish to npm$/,
   /^Create GitHub release$/,
   /^Complete job$/,
 ];
@@ -622,8 +623,37 @@ export function classifyPublishRunFailure(failedJobs, runConclusion) {
     for (const step of steps) {
       const stepName = String(step?.name || '').trim();
       const stepConclusion = String(step?.conclusion || '').toLowerCase();
-      if (/^Stage publish to npm$/.test(stepName) && stepConclusion === 'success') {
-        return { retryable: false, mode: null, stageSucceeded: true, reason: 'post-stage-publish-failure' };
+      if (STAGE_PUBLISH_STEP_RE.test(stepName) && stepConclusion === 'success') {
+        return {
+          retryable: false,
+          mode: null,
+          stageSucceeded: true,
+          stageOutcomeUnknown: false,
+          reason: 'post-stage-publish-failure',
+        };
+      }
+    }
+  }
+  for (const job of jobs) {
+    const steps = Array.isArray(job?.steps) ? job.steps : [];
+    for (const step of steps) {
+      const stepName = String(step?.name || '').trim();
+      const stepConclusion = String(step?.conclusion || '').toLowerCase();
+      if (!STAGE_PUBLISH_STEP_RE.test(stepName) || !FAILED_RUN_CONCLUSIONS.has(stepConclusion)) {
+        continue;
+      }
+      const hasStartedAt = isPlainObject(step) && Object.hasOwn(step, 'started_at');
+      const startedUnknown = hasStartedAt
+        ? Boolean(step.started_at)
+        : stepConclusion === 'failure' || stepConclusion === 'timed_out';
+      if (startedUnknown) {
+        return {
+          retryable: false,
+          mode: null,
+          stageSucceeded: false,
+          stageOutcomeUnknown: true,
+          reason: 'stage-publish-outcome-unknown',
+        };
       }
     }
   }
@@ -643,20 +673,50 @@ export function classifyPublishRunFailure(failedJobs, runConclusion) {
       const stepName = String(step?.name || '').trim();
       sawFailureOrTimeout = true;
       if (DETERMINISTIC_PUBLISH_STEP_PATTERNS.some((re) => re.test(stepName))) {
-        return { retryable: false, mode: null, stageSucceeded: false, reason: 'publish-deterministic-failure' };
+        return {
+          retryable: false,
+          mode: null,
+          stageSucceeded: false,
+          stageOutcomeUnknown: false,
+          reason: 'publish-deterministic-failure',
+        };
       }
       if (!TRANSIENT_PUBLISH_STEP_PATTERNS.some((re) => re.test(stepName))) {
-        return { retryable: false, mode: null, stageSucceeded: false, reason: 'publish-failed' };
+        return {
+          retryable: false,
+          mode: null,
+          stageSucceeded: false,
+          stageOutcomeUnknown: false,
+          reason: 'publish-failed',
+        };
       }
     }
   }
   if (sawFailureOrTimeout) {
-    return { retryable: true, mode: 'failed', stageSucceeded: false, reason: 'transient-publish-failure' };
+    return {
+      retryable: true,
+      mode: 'failed',
+      stageSucceeded: false,
+      stageOutcomeUnknown: false,
+      reason: 'transient-publish-failure',
+    };
   }
   if (conclusion === 'cancelled') {
-    return { retryable: true, mode: 'full', stageSucceeded: false, reason: 'publish-cancelled' };
+    return {
+      retryable: true,
+      mode: 'full',
+      stageSucceeded: false,
+      stageOutcomeUnknown: false,
+      reason: 'publish-cancelled',
+    };
   }
-  return { retryable: false, mode: null, stageSucceeded: false, reason: 'publish-failed' };
+  return {
+    retryable: false,
+    mode: null,
+    stageSucceeded: false,
+    stageOutcomeUnknown: false,
+    reason: 'publish-failed',
+  };
 }
 
 export function compareSemver(a, b) {
@@ -778,6 +838,27 @@ export function findPriorStageSuccess(matchingPublishRuns) {
     }
   }
   return latestRunId ? { found: true, atMs: latestAtMs, runId: latestRunId } : { found: false, atMs: 0, runId: '' };
+}
+
+export function findPriorUnknownStageOutcome(matchingPublishRuns) {
+  let latestAtMs = 0;
+  let latestRunId = '';
+  for (const run of matchingPublishRuns || []) {
+    if (!run) {
+      continue;
+    }
+    const classified = classifyPublishRunFailure(run.failedJobs || [], run.conclusion);
+    const unknown = run.stageOutcomeUnknown === true || classified.stageOutcomeUnknown === true;
+    if (!unknown) {
+      continue;
+    }
+    const runAtMs = Date.parse(run.updatedAt || run.updated_at || run.createdAt || run.created_at || '') || 0;
+    if (!latestRunId || runAtMs >= latestAtMs) {
+      latestAtMs = runAtMs;
+      latestRunId = String(run.id || '');
+    }
+  }
+  return latestRunId ? { found: true, runId: latestRunId } : { found: false, runId: '' };
 }
 
 export function isPublishedRecordBlockedByLifecycle(publishedRecord, closeOrReopenAtMs) {
@@ -1158,6 +1239,7 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
       : [];
   const latestPublish = pickLatestRun(liveTagRuns.length > 0 ? liveTagRuns : matchingPublishRuns);
   const priorStage = findPriorStageSuccess(matchingPublishRuns);
+  const priorUnknownStage = findPriorUnknownStageOutcome(matchingPublishRuns);
 
   if (published && !distTagCurrent) {
     const latestPublishAtMs =
@@ -1238,6 +1320,16 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
       version,
       headSha,
       runId: priorStage.runId || String(latestPublish.id),
+    };
+  }
+  if (FAILED_RUN_CONCLUSIONS.has(publishConclusion) && priorUnknownStage.found) {
+    return {
+      action: 'open-issue',
+      reason: 'stage-publish-outcome-unknown',
+      branch,
+      version,
+      headSha,
+      runId: priorUnknownStage.runId || String(latestPublish.id),
     };
   }
   if (existingTagSet.size > 0 && !existingTagSet.has(selectedTagName)) {
@@ -1760,6 +1852,7 @@ function inspectPublishRunJobs(repoSlug, runId, ghEnv, secrets) {
   const jobs = pages.flatMap((page) => (Array.isArray(page?.jobs) ? page.jobs : []));
   let stageSucceeded = false;
   let stageSucceededAtMs = 0;
+  let stageOutcomeUnknown = false;
   let maxAttempt = 1;
   for (const job of jobs) {
     const attempt = Number(job?.run_attempt || 1);
@@ -1769,14 +1862,21 @@ function inspectPublishRunJobs(repoSlug, runId, ghEnv, secrets) {
     for (const step of Array.isArray(job?.steps) ? job.steps : []) {
       const stepName = String(step?.name || '').trim();
       const stepConclusion = String(step?.conclusion || '').toLowerCase();
-      if (/^Stage publish to npm$/.test(stepName) && stepConclusion === 'success') {
-        stageSucceeded = true;
-        const ms = Date.parse(step.completed_at || job.completed_at || job.started_at || '') || 0;
-        if (ms > stageSucceededAtMs) {
-          stageSucceededAtMs = ms;
+      if (STAGE_PUBLISH_STEP_RE.test(stepName)) {
+        if (stepConclusion === 'success') {
+          stageSucceeded = true;
+          const ms = Date.parse(step.completed_at || job.completed_at || job.started_at || '') || 0;
+          if (ms > stageSucceededAtMs) {
+            stageSucceededAtMs = ms;
+          }
+        } else if (Boolean(step?.started_at) && FAILED_RUN_CONCLUSIONS.has(stepConclusion)) {
+          stageOutcomeUnknown = true;
         }
       }
     }
+  }
+  if (stageSucceeded) {
+    stageOutcomeUnknown = false;
   }
   const failedJobs = jobs
     .filter(
@@ -1789,10 +1889,14 @@ function inspectPublishRunJobs(repoSlug, runId, ghEnv, secrets) {
       name: job.name,
       conclusion: job.conclusion,
       steps: Array.isArray(job.steps)
-        ? job.steps.map((step) => ({ name: step.name, conclusion: step.conclusion }))
+        ? job.steps.map((step) => ({
+            name: step.name,
+            conclusion: step.conclusion,
+            started_at: step.started_at ?? null,
+          }))
         : [],
     }));
-  return { stageSucceeded, stageSucceededAtMs, failedJobs };
+  return { stageSucceeded, stageSucceededAtMs, stageOutcomeUnknown, failedJobs };
 }
 
 export async function fetchNpmPackageMetadata(pkgName, fetchImpl = fetch) {
@@ -2393,9 +2497,14 @@ function formatAttentionIssueBody({
   runId,
   distTagValue,
   errorDetail,
+  pkgName = '',
 }) {
   const marker = buildAttentionIssueMarker(branch, version);
   const stateMarker = buildAttentionStateMarker({ branch, version, headSha, reason, runId, distTagValue });
+  const unknownStageGuidance =
+    reason === 'stage-publish-outcome-unknown'
+      ? `- Action required: \`Stage publish to npm\` started before failing or being cancelled, so npm may already hold an unapproved staged release. Run \`npm stage list ${pkgName || '<package>'}\` and approve or reject the staged version before retrying.`
+      : '';
   return [
     marker,
     stateMarker,
@@ -2405,6 +2514,7 @@ function formatAttentionIssueBody({
     `- Reason: \`${reason}\``,
     runId ? `- Related workflow run: https://github.com/${repoSlug}/actions/runs/${runId}` : '',
     `- Current npm \`${npmTag}\`: \`${distTagValue || 'missing'}\``,
+    unknownStageGuidance,
     errorDetail ? `- Error detail: \`${errorDetail.replaceAll('`', "'")}\`` : '',
     '',
     'Reconciliation stopped automatically retrying to avoid masking a non-transient failure.',
@@ -2423,6 +2533,7 @@ function reportBranchAttention({
   runId,
   distTagValue,
   errorDetail,
+  pkgName = '',
   ghEnv,
   secrets,
   dryRun,
@@ -2440,6 +2551,7 @@ function reportBranchAttention({
     runId,
     distTagValue,
     errorDetail,
+    pkgName,
   });
   const issueRes = createOrUpdateAttentionIssue({
     repoSlug,
@@ -2764,6 +2876,7 @@ export async function reconcileLtsReleases(options = {}) {
                 const inspected = inspectPublishRunJobs(repoSlug, run.id, ghEnv, secrets);
                 run.stageSucceeded = inspected.stageSucceeded;
                 run.stageSucceededAtMs = inspected.stageSucceededAtMs;
+                run.stageOutcomeUnknown = inspected.stageOutcomeUnknown;
                 run.failedJobs = inspected.failedJobs;
               }
               if (publishRuns.length === 0 && bumpRuns.length === 0) {
@@ -3088,6 +3201,7 @@ export async function reconcileLtsReleases(options = {}) {
           runId: decision.runId,
           distTagValue: npmMeta.distTags?.[npmTag],
           errorDetail,
+          pkgName,
           ghEnv,
           secrets,
           dryRun,
@@ -3363,20 +3477,89 @@ async function runSelfTestAsync() {
         [{ conclusion: 'failure', steps: [{ name: stepName, conclusion: 'failure' }] }],
         'failure',
       ),
-      { retryable: false, mode: null, stageSucceeded: false, reason: 'publish-deterministic-failure' },
+      {
+        retryable: false,
+        mode: null,
+        stageSucceeded: false,
+        stageOutcomeUnknown: false,
+        reason: 'publish-deterministic-failure',
+      },
     );
   }
   assert.deepEqual(
     classifyPublishRunFailure(
-      [{ conclusion: 'failure', steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }] }],
+      [
+        {
+          conclusion: 'failure',
+          steps: [
+            {
+              name: 'Install npm CLI for staged publishing',
+              conclusion: 'failure',
+              started_at: '2026-12-30T10:00:00Z',
+            },
+            { name: 'Stage publish to npm', conclusion: 'skipped', started_at: null },
+          ],
+        },
+      ],
       'failure',
     ),
-    { retryable: true, mode: 'failed', stageSucceeded: false, reason: 'transient-publish-failure' },
+    {
+      retryable: true,
+      mode: 'failed',
+      stageSucceeded: false,
+      stageOutcomeUnknown: false,
+      reason: 'transient-publish-failure',
+    },
+  );
+  for (const stepConclusion of ['cancelled', 'failure', 'timed_out']) {
+    assert.deepEqual(
+      classifyPublishRunFailure(
+        [
+          {
+            conclusion: stepConclusion,
+            steps: [
+              {
+                name: 'Stage publish to npm',
+                conclusion: stepConclusion,
+                started_at: '2026-12-30T10:00:00Z',
+              },
+            ],
+          },
+        ],
+        stepConclusion,
+      ),
+      {
+        retryable: false,
+        mode: null,
+        stageSucceeded: false,
+        stageOutcomeUnknown: true,
+        reason: 'stage-publish-outcome-unknown',
+      },
+    );
+  }
+  assert.deepEqual(
+    classifyPublishRunFailure(
+      [
+        {
+          conclusion: 'cancelled',
+          steps: [{ name: 'Stage publish to npm', conclusion: 'cancelled', started_at: null }],
+        },
+      ],
+      'cancelled',
+    ),
+    {
+      retryable: true,
+      mode: 'full',
+      stageSucceeded: false,
+      stageOutcomeUnknown: false,
+      reason: 'publish-cancelled',
+    },
   );
   assert.deepEqual(classifyPublishRunFailure([], 'cancelled'), {
     retryable: true,
     mode: 'full',
     stageSucceeded: false,
+    stageOutcomeUnknown: false,
     reason: 'publish-cancelled',
   });
 
@@ -3909,7 +4092,19 @@ async function runSelfTestAsync() {
             status: 'completed',
             conclusion: 'failure',
             run_attempt: 1,
-            failedJobs: [{ conclusion: 'failure', steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }] }],
+            failedJobs: [
+              {
+                conclusion: 'failure',
+                steps: [
+                  {
+                    name: 'Install npm CLI for staged publishing',
+                    conclusion: 'failure',
+                    started_at: '2026-12-30T10:00:00Z',
+                  },
+                  { name: 'Stage publish to npm', conclusion: 'skipped', started_at: null },
+                ],
+              },
+            ],
           },
         ],
       },
@@ -4291,7 +4486,19 @@ async function runSelfTestAsync() {
             status: 'completed',
             conclusion: 'failure',
             updated_at: new Date(now - 5 * 60_000).toISOString(),
-            failedJobs: [{ conclusion: 'failure', steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }] }],
+            failedJobs: [
+              {
+                conclusion: 'failure',
+                steps: [
+                  {
+                    name: 'Install npm CLI for staged publishing',
+                    conclusion: 'failure',
+                    started_at: '2026-12-30T10:00:00Z',
+                  },
+                  { name: 'Stage publish to npm', conclusion: 'skipped', started_at: null },
+                ],
+              },
+            ],
           },
         ],
       },
@@ -4316,7 +4523,19 @@ async function runSelfTestAsync() {
             status: 'completed',
             conclusion: 'failure',
             updated_at: new Date(now - 45 * 60_000).toISOString(),
-            failedJobs: [{ conclusion: 'failure', steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }] }],
+            failedJobs: [
+              {
+                conclusion: 'failure',
+                steps: [
+                  {
+                    name: 'Install npm CLI for staged publishing',
+                    conclusion: 'failure',
+                    started_at: '2026-12-30T10:00:00Z',
+                  },
+                  { name: 'Stage publish to npm', conclusion: 'skipped', started_at: null },
+                ],
+              },
+            ],
           },
         ],
       },
@@ -5626,7 +5845,14 @@ async function runSelfTestAsync() {
                 name: 'Build code and npm release',
                 conclusion: 'failure',
                 run_attempt: 1,
-                steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }],
+                steps: [
+                  {
+                    name: 'Install npm CLI for staged publishing',
+                    conclusion: 'failure',
+                    started_at: '2026-12-30T10:00:00Z',
+                  },
+                  { name: 'Stage publish to npm', conclusion: 'skipped', started_at: null },
+                ],
               },
             ],
           },
@@ -6003,6 +6229,186 @@ async function runSelfTestAsync() {
     assert.equal(
       readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
       false,
+    );
+
+    // 23. Unknown npm stage outcome (started_at non-null + cancelled/failure/timed_out) must NEVER rerun
+    for (const stageConclusion of ['cancelled', 'failure', 'timed_out']) {
+      setGhState({
+        heads: { v8: v8Sha },
+        tags: { '8.54.13': v8Sha },
+        publishRunsByBranch: {
+          '8.54.13': [
+            {
+              id: 810,
+              head_branch: '8.54.13',
+              head_sha: v8Sha,
+              status: 'completed',
+              conclusion: stageConclusion,
+              run_attempt: 1,
+              updated_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+            },
+          ],
+        },
+        jobsByRunId: {
+          810: [
+            {
+              id: 8101,
+              name: 'Build code and npm release',
+              conclusion: stageConclusion,
+              run_attempt: 1,
+              steps: [
+                {
+                  name: 'Stage publish to npm',
+                  conclusion: stageConclusion,
+                  started_at: '2026-12-30T10:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      });
+      const unknownStageRes = await reconcileLtsReleases({
+        repoRoot: repoDir,
+        repoSlug: 'Cap-go/capacitor-updater',
+        pkgName: '@capgo/capacitor-updater',
+        config: baseCfg,
+        env,
+        existingTags: new Set(['8.54.13']),
+        branchFilter: 'v8',
+        runV9Backport: false,
+        dryRun: false,
+        nowMs: Date.now(),
+        fetchNpmMetadata: unpub85412,
+      });
+      assert.equal(unknownStageRes[0].action, 'open-issue', stageConclusion);
+      assert.equal(unknownStageRes[0].reason, 'stage-publish-outcome-unknown', stageConclusion);
+      assert.equal(
+        readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+        false,
+        stageConclusion,
+      );
+      const issueCall = readGhCalls().find((c) => c[0] === 'issue' && c[1] === 'create');
+      assert.ok(issueCall, `expected attention issue for ${stageConclusion}`);
+      const bodyIdx = issueCall.indexOf('--body');
+      assert.ok(bodyIdx !== -1 && issueCall[bodyIdx + 1].includes('npm stage list @capgo/capacitor-updater'));
+    }
+
+    // Prior run had unknown stage outcome; newer run cancelled before stage started -> still open-issue, NEVER rerun
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { '8.54.13': v8Sha },
+      publishRunsByBranch: {
+        '8.54.13': [
+          {
+            id: 811,
+            head_branch: '8.54.13',
+            head_sha: v8Sha,
+            status: 'completed',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            created_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+            updated_at: new Date(Date.now() - 9 * 60_000).toISOString(),
+          },
+          {
+            id: 812,
+            head_branch: '8.54.13',
+            head_sha: v8Sha,
+            status: 'completed',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+            updated_at: new Date(Date.now() - 4 * 60_000).toISOString(),
+          },
+        ],
+      },
+      jobsByRunId: {
+        811: [
+          {
+            id: 8111,
+            name: 'Build code and npm release',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            steps: [{ name: 'Stage publish to npm', conclusion: 'cancelled', started_at: '2026-12-30T10:00:00Z' }],
+          },
+        ],
+        812: [
+          {
+            id: 8121,
+            name: 'Build code and npm release',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            steps: [{ name: 'Stage publish to npm', conclusion: 'skipped', started_at: null }],
+          },
+        ],
+      },
+    });
+    const crossRunUnknown = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: unpub85412,
+    });
+    assert.equal(crossRunUnknown[0].action, 'open-issue');
+    assert.equal(crossRunUnknown[0].reason, 'stage-publish-outcome-unknown');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+      false,
+    );
+
+    // Run cancelled BEFORE Stage publish to npm started (started_at: null) -> STILL reruns
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { '8.54.13': v8Sha },
+      publishRunsByBranch: {
+        '8.54.13': [
+          {
+            id: 813,
+            head_branch: '8.54.13',
+            head_sha: v8Sha,
+            status: 'completed',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            updated_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+          },
+        ],
+      },
+      jobsByRunId: {
+        813: [
+          {
+            id: 8131,
+            name: 'Build code and npm release',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            steps: [{ name: 'Stage publish to npm', conclusion: 'cancelled', started_at: null }],
+          },
+        ],
+      },
+    });
+    const preStageCancel = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: unpub85412,
+    });
+    assert.equal(preStageCancel[0].action, 'rerun-publish');
+    assert.equal(preStageCancel[0].runId, '813');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun' && c[2] === '813'),
+      true,
     );
   });
 
