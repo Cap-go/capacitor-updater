@@ -475,6 +475,37 @@ public class ParallelZipTest {
     }
 
     @Test
+    public void rejectsCorruptCentralDirectorySignatureAndCleansUpDestination() throws Exception {
+        testRoot = Files.createTempDirectory("capgo-pzip-corrupt-cen-sig").toFile();
+        List<String> stats = new ArrayList<>();
+        CapgoUpdater updater = createUpdater(testRoot, stats);
+
+        File zip = new File(testRoot, "corrupt-cen-sig.zip");
+        writeSyntheticZip(zip, make32StoredEntries(new byte[0], new byte[0]), "");
+        byte[] bytes = Files.readAllBytes(zip.toPath());
+        int eocdPos = bytes.length - 22;
+        int cenOffset = ByteBuffer.wrap(bytes)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .getInt(eocdPos + 16);
+        assertEquals(0x02014b50, ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt(cenOffset));
+
+        // Corrupt the first central directory header signature while keeping EOCD intact.
+        bytes[cenOffset] ^= 0x7f;
+        Files.write(zip.toPath(), bytes);
+
+        File parallelTarget = new File(testRoot, "parallel-corrupt-cen-out").getCanonicalFile();
+        assertThrows(ZipException.class, () ->
+            ParallelZip.extract(updater, zip, parallelTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {})
+        );
+        assertFalse(parallelTarget.exists());
+
+        stats.clear();
+        assertThrows(IOException.class, () -> updater.unzip("corrupt-cen", zip, "unzip-corrupt-cen-out", 4096, 1024 * 1024, 64));
+        assertTrue(stats.contains("unzip_fail"));
+        assertFalse(new File(testRoot, "unzip-corrupt-cen-out").exists());
+    }
+
+    @Test
     public void rejectsUnlocatableOrMalformedEocdLayoutsBeforeZipFile() throws Exception {
         testRoot = Files.createTempDirectory("capgo-pzip-bad-eocd").toFile();
         CapgoUpdater updater = createUpdater(testRoot, null);

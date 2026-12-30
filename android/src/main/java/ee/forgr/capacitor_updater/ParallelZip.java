@@ -337,7 +337,9 @@ final class ParallelZip {
         input.seek(0);
         if (Integer.reverseBytes(input.readInt()) != 0x04034b50) return null;
         input.seek(cenOffset);
-        if (Integer.reverseBytes(input.readInt()) != 0x02014b50) return null;
+        if (Integer.reverseBytes(input.readInt()) != 0x02014b50) {
+            throw new ZipException("Invalid ZIP central directory signature");
+        }
         return new Zip32Directory(fileLength, cenOffset, totalEntries);
     }
 
