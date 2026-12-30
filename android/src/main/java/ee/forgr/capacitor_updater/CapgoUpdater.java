@@ -427,6 +427,9 @@ public class CapgoUpdater {
     }
 
     private boolean commitPrefs(final SharedPreferences.Editor prefsEditor) {
+        if (prefsEditor == null) {
+            return false;
+        }
         final long observedFailures = this.failedPrefsCommitCount.get();
         final boolean committed = prefsEditor.commit();
         if (!committed) {
@@ -1206,7 +1209,7 @@ public class CapgoUpdater {
             cleanup.remove(id + FAILURE_SETTLEMENT_SUFFIX);
             cleanup.remove(id + FAILURE_COUNT_SUFFIX);
             cleanup.remove(id + FAILURE_DETAIL_SUFFIX);
-            cleanup.commit();
+            this.commitPrefs(cleanup);
         } finally {
             deleteLock.unlock();
         }
@@ -1276,7 +1279,7 @@ public class CapgoUpdater {
                     final SharedPreferences.Editor prefsEditor = this.editPrefs();
                     if (prefsEditor != null) {
                         prefsEditor.putBoolean(reportedKey, true);
-                        prefsEditor.commit();
+                        this.commitPrefs(prefsEditor);
                     }
                 }
             } finally {
@@ -1352,7 +1355,7 @@ public class CapgoUpdater {
             // SharedPreferences can update memory before commit reports a disk
             // failure. Restore the dispatch gate before a flush can see that gap.
             synchronized (statsQueue) {
-                if (!acknowledged.commit()) {
+                if (!this.commitPrefs(acknowledged)) {
                     SharedPreferences.Editor restore = prefs.edit();
                     reports.forEach((id, version) -> {
                         String key = RECOVERED_FAILURE_PREFIX + id;
@@ -1491,7 +1494,7 @@ public class CapgoUpdater {
         if (this.removeAbandonedZip(bundleId) && !this.isBundleWorkUnfinished(bundleId)) {
             prefsEditor.remove(bundleId + ZIP_DEST_SUFFIX);
         }
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     void saveDownloadDestination(final String bundleId, final String dest, boolean manifest, long generation) {
@@ -1501,7 +1504,7 @@ public class CapgoUpdater {
         }
         prefsEditor.putString(bundleId + (manifest ? MANIFEST_DEST_SUFFIX : ZIP_DEST_SUFFIX), dest);
         prefsEditor.putLong(bundleId + DOWNLOAD_GENERATION_SUFFIX, generation);
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     /**
@@ -1561,10 +1564,7 @@ public class CapgoUpdater {
                     markDownloadErrorUnlessDeleted(id, version);
                 }
             }
-            prefs
-                .edit()
-                .remove(id + MANIFEST_DEST_SUFFIX)
-                .commit();
+            this.commitPrefs(prefs.edit().remove(id + MANIFEST_DEST_SUFFIX));
             // Settle before releasing the destination guard to a replacement.
             retireChargedRetryAttempt(version, id, preRequestRefusal);
         } finally {
@@ -1612,7 +1612,7 @@ public class CapgoUpdater {
                         final SharedPreferences.Editor prefsEditor = this.editPrefs();
                         if (prefsEditor != null) {
                             prefsEditor.remove(key);
-                            prefsEditor.commit();
+                            this.commitPrefs(prefsEditor);
                         }
                     }
                 } finally {
@@ -3606,10 +3606,7 @@ public class CapgoUpdater {
                     if (!manifest) retireChargedRetryAttempt(observedVersion, id, false);
                     if (isBundleBeingDeleted(id) || !hasStoredBundleInfo(id) || getBundleInfo(id).isDeleting()) {
                         if (manifest && attemptDest.equals(prefs.getString(id + MANIFEST_DEST_SUFFIX, null))) {
-                            prefs
-                                .edit()
-                                .remove(id + MANIFEST_DEST_SUFFIX)
-                                .commit();
+                            this.commitPrefs(prefs.edit().remove(id + MANIFEST_DEST_SUFFIX));
                             retireChargedRetryAttempt(observedVersion, id, false);
                             deleteManifestStagingFolder(attemptDest);
                         }
@@ -3632,7 +3629,7 @@ public class CapgoUpdater {
                     SharedPreferences.Editor edit = prefs.edit();
                     if (reportFailure) edit.putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
                     if (manifest || removeAbandonedZip(id)) edit.remove(key);
-                    edit.commit();
+                    this.commitPrefs(edit);
                     if (manifest) retireChargedRetryAttempt(observedVersion, id, false);
                 } finally {
                     deleteLock.unlock();
@@ -4235,19 +4232,17 @@ public class CapgoUpdater {
             }
             if (!committed) {
                 failedSettlements++;
-                if (recoveryRequestId != null) prefs
-                    .edit()
-                    .putString(id + FAILURE_SETTLEMENT_SUFFIX, recoveryRequestId + ":" + dest)
-                    .putInt(id + FAILURE_COUNT_SUFFIX, failedSettlements)
-                    .putString(id + FAILURE_DETAIL_SUFFIX, recoveryFailureDetail)
-                    .commit();
+                if (recoveryRequestId != null) this.commitPrefs(
+                    prefs
+                        .edit()
+                        .putString(id + FAILURE_SETTLEMENT_SUFFIX, recoveryRequestId + ":" + dest)
+                        .putInt(id + FAILURE_COUNT_SUFFIX, failedSettlements)
+                        .putString(id + FAILURE_DETAIL_SUFFIX, recoveryFailureDetail)
+                );
                 logger.error("Could not persist recovered manifest failure; retaining recovery inputs");
                 return false;
             }
-            if (!incompleteDrain) prefs
-                .edit()
-                .remove(id + MANIFEST_DEST_SUFFIX)
-                .commit();
+            if (!incompleteDrain) this.commitPrefs(prefs.edit().remove(id + MANIFEST_DEST_SUFFIX));
         } finally {
             deleteLock.unlock();
         }
@@ -4282,10 +4277,7 @@ public class CapgoUpdater {
                 !bundleExists(id) ||
                 !hasRecoveredEntryPoint(id)
             ) return false;
-            if (prefs.contains(id + MANIFEST_DEST_SUFFIX)) prefs
-                .edit()
-                .remove(id + MANIFEST_DEST_SUFFIX)
-                .commit();
+            if (prefs.contains(id + MANIFEST_DEST_SUFFIX)) this.commitPrefs(prefs.edit().remove(id + MANIFEST_DEST_SUFFIX));
         } finally {
             deleteLock.unlock();
         }
@@ -4350,10 +4342,7 @@ public class CapgoUpdater {
             if (stopped.getAsBoolean() || owner.cancelled || !finishDownload(id, dest, version, sessionKey, "", false, true, null, owner)) {
                 throw new IOException("Cannot publish recovered manifest");
             }
-            prefs
-                .edit()
-                .remove(id + MANIFEST_DEST_SUFFIX)
-                .commit();
+            this.commitPrefs(prefs.edit().remove(id + MANIFEST_DEST_SUFFIX));
             retireChargedRetryAttempt(version, id, false);
             cleanupRecoveredManifest(id);
         } finally {
@@ -4931,14 +4920,14 @@ public class CapgoUpdater {
                         rollback.putString(CAP_SERVER_PATH, previousPath);
                         rollback.putString(RESET_STAGING_PROCESS, previousStaging);
                         rollback.putLong(RESET_GENERATION, previousGeneration);
-                        if (!rollback.commit()) logger.warn("Could not persist reset staging rollback");
+                        if (!this.commitPrefs(rollback)) logger.warn("Could not persist reset staging rollback");
                         return false;
                     }
                 } finally {
                     deleteLock.unlock();
                 }
             } else {
-                prefsEditor.commit();
+                this.commitPrefs(prefsEditor);
             }
         }
         // Keep the old runner if staging rolls back. The new script must still be ready before reload.
@@ -6080,7 +6069,7 @@ public class CapgoUpdater {
             // Recovery retains the recorded policy; a new request replaces it before disk work.
             this.writePendingDeleteIds(pendingEditor, PENDING_DELETE_IDS, ids);
             this.writePendingDeleteIds(pendingEditor, PENDING_DELETE_NO_CANCEL_IDS, noCancelIds);
-            return pendingEditor.commit();
+            return this.commitPrefs(pendingEditor);
         }
     }
 
@@ -6096,7 +6085,7 @@ public class CapgoUpdater {
             noCancelIds.remove(id);
             this.writePendingDeleteIds(pendingEditor, PENDING_DELETE_IDS, ids);
             this.writePendingDeleteIds(pendingEditor, PENDING_DELETE_NO_CANCEL_IDS, noCancelIds);
-            return pendingEditor.commit();
+            return this.commitPrefs(pendingEditor);
         }
     }
 
@@ -6189,7 +6178,7 @@ public class CapgoUpdater {
                     prefsEditor.remove(RESET_STAGING_PROCESS);
                     if (!commitResetMarker(prefsEditor)) logger.warn("Could not persist reset rollback and manifest cutoff");
                 } else {
-                    prefsEditor.commit();
+                    this.commitPrefs(prefsEditor);
                 }
             }
         } finally {
@@ -6305,7 +6294,7 @@ public class CapgoUpdater {
             } else {
                 prefsEditor.putString(NEXT_VERSION, targetNext);
             }
-            prefsEditor.commit();
+            this.commitPrefs(prefsEditor);
         }
     }
 
@@ -6315,7 +6304,7 @@ public class CapgoUpdater {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor != null) {
             prefsEditor.putString(FALLBACK_VERSION, fallbackBundleId);
-            prefsEditor.commit();
+            this.commitPrefs(prefsEditor);
         }
     }
 
@@ -6346,7 +6335,7 @@ public class CapgoUpdater {
     // Reusing a generation could authorize an older request on a later reset.
     private boolean commitResetMarker(SharedPreferences.Editor reset) {
         reset.putLong(RESET_GENERATION, prefs.getLong(RESET_GENERATION, 0) + 1);
-        return reset.commit();
+        return this.commitPrefs(reset);
     }
 
     boolean finalizeResetTransition(final String previousBundleName, final boolean internal) {
@@ -8623,7 +8612,7 @@ public class CapgoUpdater {
                         if (prefsEditor != null) {
                             prefsEditor.remove(trueId + INFO_SUFFIX);
                             prefsEditor.remove(trueId + RECOVERY_RECEIPT_SUFFIX);
-                            prefsEditor.commit();
+                            this.commitPrefs(prefsEditor);
                         }
                     }
                 }
@@ -9114,7 +9103,7 @@ public class CapgoUpdater {
             }
             prefsEditor.putString(PREVIEW_FALLBACK_VERSION, fallback);
         }
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
         return true;
     }
 
@@ -9191,7 +9180,7 @@ public class CapgoUpdater {
                     prefsEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
                     prefsEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
                 }
-                if (!prefsEditor.commit()) {
+                if (!this.commitPrefs(prefsEditor)) {
                     logger.error("Failed to commit next bundle preference");
                     final SharedPreferences.Editor rollbackEditor = this.editPrefs();
                     if (rollbackEditor != null) {
@@ -9208,7 +9197,7 @@ public class CapgoUpdater {
                                 rollbackEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
                             }
                         }
-                        rollbackEditor.commit();
+                        this.commitPrefs(rollbackEditor);
                     }
                     return false;
                 }
@@ -9263,7 +9252,7 @@ public class CapgoUpdater {
                     } else {
                         bundleToNotify = newBundle;
                     }
-                    if (!prefsEditor.commit()) {
+                    if (!this.commitPrefs(prefsEditor)) {
                         logger.error("Failed to commit next bundle preference");
                         // Android SharedPreferences updates in-memory reads before commit() reports failure:
                         // restore previous queue under nextBundleLock and only restore bundle metadata when no
@@ -9296,7 +9285,7 @@ public class CapgoUpdater {
                                     }
                                 }
                             }
-                            rollbackEditor.commit();
+                            this.commitPrefs(rollbackEditor);
                         }
                         return false;
                     }

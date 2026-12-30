@@ -566,6 +566,32 @@ public class SetSuccessAndMissingFilesFastPathTest {
     }
 
     @Test
+    public void failedWatchdogFallbackCommitTriggersRepairOnNextSetSuccess() {
+        final String bundleId = "watchdog01";
+        final BundleInfo steady = new BundleInfo(bundleId, "3.1.0", BundleStatus.SUCCESS, new Date(), "bbb");
+        countingPrefs
+            .edit()
+            .putString(bundleId + "_info", steady.toString())
+            .putString("pastVersion", BundleInfo.ID_BUILTIN)
+            .commit();
+        countingPrefs.resetCounters();
+
+        // preserveFallbackForWatchdog writes FALLBACK_VERSION to memory but its disk commit returns false.
+        countingPrefs.failNextCommit.set(true);
+        updater.preserveFallbackForWatchdog(new CapgoUpdater.ResetState("public", bundleId, null));
+        assertEquals(1, countingPrefs.commitCalls.get());
+        assertEquals(bundleId, updater.getFallbackBundle().getId());
+
+        // Next setSuccess on the already-SUCCESS bundle must still commit to flush the failed watchdog write.
+        updater.setSuccess(steady, false);
+        assertEquals("setSuccess must repair disk after failed preserveFallbackForWatchdog commit", 2, countingPrefs.commitCalls.get());
+
+        // Once repaired, subsequent steady-state setSuccess skips commit again.
+        updater.setSuccess(steady, false);
+        assertEquals(2, countingPrefs.commitCalls.get());
+    }
+
+    @Test
     public void getMissingBundleFilesStopsHashingWhenThreadIsInterrupted() throws Exception {
         final File cacheRoot = temporary.newFolder("interrupt_cache");
         final File filesDir = temporary.newFolder("interrupt_files");
