@@ -4482,7 +4482,7 @@ export function runBackportV9ToV8(options = {}) {
           });
           break;
         }
-        if (isRefreshCandidate) {
+        if (isExistingPrAction) {
           if (!isRetirableOpenPr(existingOpenManaged)) {
             const restoreRes = restoreStartingHead(repoRoot, startingHeadState);
             if (!restoreRes.ok) {
@@ -11121,6 +11121,109 @@ function selfTest({ fast = false } = {}) {
       }),
       true,
     );
+
+    // Empty recovery candidate retires its obsolete PR before recording a skip
+    const emptyRecDir = path.join(dirJ, 'recover-empty-retire');
+    fs.mkdirSync(emptyRecDir, { recursive: true });
+    const fxEmptyRec = createFixtureRepo(emptyRecDir);
+    runGit(['checkout', 'main'], { cwd: fxEmptyRec.workDir });
+    fxEmptyRec.write('src/manual.ts', 'export const manual = 1;\n');
+    runGit(['add', 'src/manual.ts'], { cwd: fxEmptyRec.workDir });
+    runGit(['commit', '-m', 'fix(web): manually applied on v8'], { cwd: fxEmptyRec.workDir });
+    const emptyRecSrc = runGit(['rev-parse', 'HEAD'], { cwd: fxEmptyRec.workDir }).trim();
+    runGit(['push', 'origin', 'main'], { cwd: fxEmptyRec.workDir });
+    const emptyRecBranch = `backport/v9-to-v8-${emptyRecSrc.slice(0, 8)}`;
+    const prepEmptySeed = runBackportV9ToV8({
+      repoRoot: fxEmptyRec.workDir,
+      configPath: fxEmptyRec.cfgPath,
+      commitSha: emptyRecSrc,
+      prepareOnly: true,
+      outputDir: path.join(emptyRecDir, 'art-seed'),
+      skipPush: true,
+      skipBuildChecks: true,
+    });
+    assert.equal(prepEmptySeed.status, 'prepared-pr');
+    assert.equal(
+      publishPreparedBackport({
+        repoRoot: fxEmptyRec.workDir,
+        artifactDir: path.join(emptyRecDir, 'art-seed'),
+        configPath: fxEmptyRec.cfgPath,
+        skipPush: false,
+        findOpenPrs: () => [],
+      }).status,
+      'created-pr',
+    );
+    const emptyRecHead = runGit(['rev-parse', `origin/${emptyRecBranch}`], { cwd: fxEmptyRec.workDir }).trim();
+    runGit(['checkout', 'v8'], { cwd: fxEmptyRec.workDir });
+    fxEmptyRec.write('src/manual.ts', 'export const manual = 1;\n');
+    runGit(['add', 'src/manual.ts'], { cwd: fxEmptyRec.workDir });
+    runGit(['commit', '-m', 'fix(web): apply manual change directly'], { cwd: fxEmptyRec.workDir });
+    runGit(['push', 'origin', 'v8'], { cwd: fxEmptyRec.workDir });
+    persistStateToStateBranch({
+      repoRoot: fxEmptyRec.workDir,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: { lastReviewedMainSha: fxEmptyRec.mainUntilSha, updatedAt: '2026-01-01T00:00:00.000Z', entries: {} },
+      skipPush: false,
+    });
+    const emptyRecArtDir = path.join(emptyRecDir, 'art-empty-retire');
+    const prepEmptyRec = runBackportV9ToV8({
+      repoRoot: fxEmptyRec.workDir,
+      configPath: fxEmptyRec.cfgPath,
+      prepareOnly: true,
+      outputDir: emptyRecArtDir,
+      skipPush: true,
+      skipBuildChecks: true,
+      maxOpenPrs: 1,
+      openResolutions: [[emptyRecBranch, () => '8.54.4']],
+      findOpenPrs: () => [
+        { number: '603', headRefName: emptyRecBranch, headRefOid: emptyRecHead, hasConflicts: false, needsRefresh: false, untouchedBotHead: true },
+      ],
+    });
+    assert.equal(prepEmptyRec.status, 'prepared-close-pr');
+    const emptyRecArt = JSON.parse(fs.readFileSync(path.join(emptyRecArtDir, 'result.json'), 'utf8'));
+    assert.equal(emptyRecArt.stateChanged, false);
+    assert.equal(emptyRecArt.closePr.sha, emptyRecSrc);
+    assert.equal(emptyRecArt.closePr.branchName, emptyRecBranch);
+    assert.equal(emptyRecArt.closePr.prNumber, '603');
+    assert.equal(emptyRecArt.closePr.reason, 'no-effective-changes');
+    assert.equal(emptyRecArt.closePr.recordStatus, 'skipped');
+    assert.throws(
+      () =>
+        publishPreparedBackport({
+          repoRoot: fxEmptyRec.workDir,
+          artifactDir: emptyRecArtDir,
+          configPath: fxEmptyRec.cfgPath,
+          skipPush: false,
+          findOpenPrs: () => [{ number: '603', headRefName: emptyRecBranch, headRefOid: emptyRecHead }],
+          closePr: () => {
+            throw new Error('close failed');
+          },
+        }),
+      /close failed/,
+    );
+    assert.equal(
+      readJsonFromGitRef(fxEmptyRec.workDir, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json')
+        ?.entries?.[emptyRecSrc],
+      undefined,
+    );
+    const pubEmptyRec = publishPreparedBackport({
+      repoRoot: fxEmptyRec.workDir,
+      artifactDir: emptyRecArtDir,
+      configPath: fxEmptyRec.cfgPath,
+      skipPush: false,
+      findOpenPrs: () => [{ number: '603', headRefName: emptyRecBranch, headRefOid: emptyRecHead }],
+      closePr: ({ closePr }) => ({ prNumber: closePr.prNumber, branch: closePr.branchName, sha: closePr.sha, reason: closePr.reason }),
+    });
+    assert.equal(pubEmptyRec.status, 'closed-pr');
+    const emptyRecEntry = readJsonFromGitRef(
+      fxEmptyRec.workDir,
+      'origin/backport/v9-to-v8-state',
+      '.github/v9-backport-state.json',
+    )?.entries?.[emptyRecSrc];
+    assert.equal(emptyRecEntry?.status, 'skipped');
+    assert.equal(emptyRecEntry?.reason, 'no-effective-changes');
 
     // Reopened conflicting backport is skipped in prepareOnly, direct mode, and mid-run reopen recheck
     const reopenedConflictDir = path.join(dirJ, 'reopened-conflict');
