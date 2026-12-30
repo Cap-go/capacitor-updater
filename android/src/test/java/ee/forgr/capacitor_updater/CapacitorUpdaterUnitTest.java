@@ -3427,6 +3427,38 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testPreviewMenuSkipsBundleReadsWithoutSessions() throws Exception {
+        try (
+            MockedStatic<Looper> looperMock = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+
+            final TestableCapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            final SharedPreferences prefs = mock(SharedPreferences.class);
+            final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+            final String key = "CapacitorUpdater.previewSessions";
+            plugin.implementation = updater;
+            plugin.setLoggerForTesting(mock(Logger.class));
+            setPrivateField(plugin, "prefs", prefs);
+            when(prefs.getString(key, null)).thenReturn(null, "  ", "{}", "{");
+            when(prefs.edit()).thenReturn(editor);
+            when(editor.remove(key)).thenReturn(editor);
+
+            assertEquals("Missing sessions", 0, plugin.previewMenuPreviews().length());
+            assertEquals("Blank sessions", 0, plugin.previewMenuPreviews().length());
+            assertEquals("Empty sessions", 0, plugin.previewMenuPreviews().length());
+            verifyNoInteractions(editor);
+
+            assertEquals("Malformed sessions", 0, plugin.previewMenuPreviews().length());
+            verify(editor).remove(key);
+            verify(editor).apply();
+            verifyNoInteractions(updater);
+        }
+    }
+
+    @Test
     public void testPreviewMenuListsStoredPreviewsAndCleansMissingBundles() throws Exception {
         try (
             MockedStatic<Looper> looperMock = mockStatic(Looper.class);

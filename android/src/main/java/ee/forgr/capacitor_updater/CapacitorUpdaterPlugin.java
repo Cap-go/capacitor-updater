@@ -872,16 +872,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private JSArray listPreviewInfos(final boolean cleanup) {
         synchronized (this.previewSessionsLock) {
             final JSONObject sessions = this.previewSessionsJson();
-            final Set<String> availableBundleIds = this.availableBundleIds();
-            final String currentBundleId = this.implementation.getCurrentBundle().getId();
             final JSArray previews = new JSArray();
-            final List<String> staleIds = new ArrayList<>();
-
             final JSONArray names = sessions.names();
             if (names == null) {
                 return previews;
             }
 
+            final Set<String> availableBundleIds = this.availableBundleIds();
+            final String currentBundleId = this.implementation.getCurrentBundle().getId();
+            final List<String> staleIds = new ArrayList<>();
             final List<JSObject> sortedPreviews = new ArrayList<>();
             for (int i = 0; i < names.length(); i++) {
                 final String id = names.optString(i, "");
