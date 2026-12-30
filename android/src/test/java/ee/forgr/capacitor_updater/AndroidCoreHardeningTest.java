@@ -526,6 +526,77 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void terminalManifestFailureCancelsBlockedPeerWithoutReportingAnotherFailure() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        Logger logger = mock(Logger.class);
+        DownloadService.setLogger(logger);
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
+        when(params.getInputData()).thenReturn(Data.EMPTY);
+        DownloadService worker = new DownloadService(context, params);
+        File cache = new File(context.getCacheDir(), "capgo_downloads");
+        assertTrue(cache.isDirectory() || cache.mkdirs());
+        String hash = "a".repeat(64);
+        File partial = DownloadService.manifestPartialFile(cache, worker.getId().toString(), hash, "slow.js");
+        Files.writeString(partial.toPath(), "saved");
+
+        CountDownLatch requested = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<String> range = new AtomicReference<>();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (
+            TestHttpServer slow = new TestHttpServer((line, headers, out) -> {
+                range.set(headers.get("range"));
+                requested.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            TestHttpServer missing = new TestHttpServer((line, headers, out) -> {
+                try {
+                    requested.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            })
+        ) {
+            JSONArray manifest = new JSONArray()
+                .put(new JSONObject().put("file_name", "slow.js").put("file_hash", hash).put("download_url", slow.url()))
+                .put(new JSONObject().put("file_name", "missing.js").put("file_hash", hash).put("download_url", missing.url()));
+            Method method = DownloadService.class.getDeclaredMethod(
+                "handleManifestDownload",
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                JSONArray.class
+            );
+            method.setAccessible(true);
+            // The first future cannot finish until the second task cancels its call.
+            Future<InvocationTargetException> failure = executor.submit(() ->
+                assertThrows(InvocationTargetException.class, () ->
+                    method.invoke(worker, "id12345678", temporary.getRoot().getAbsolutePath(), "dest", "1.0.0", "", "", manifest)
+                )
+            );
+            assertTrue(requested.await(5, TimeUnit.SECONDS));
+            assertTrue(failure.get(5, TimeUnit.SECONDS).getCause().getMessage().contains("One or more files failed"));
+            assertEquals("bytes=5-", range.get());
+            assertEquals("saved", Files.readString(partial.toPath()));
+            verify(logger).error(org.mockito.ArgumentMatchers.startsWith("Error processing file: missing.js "));
+            verify(logger, times(1)).error(org.mockito.ArgumentMatchers.startsWith("Error processing file: "));
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     public void handleManifestDownloadRejectsEmptyManifest() throws Exception {
         DownloadService.setLogger(new Logger("test"));
         DownloadService worker = createDownloadServiceMock();
