@@ -315,28 +315,16 @@ final class ParallelZip {
                 }
             }
         }
-        int diskNumber = Short.toUnsignedInt(buf.getShort(eocdPos + 4));
-        int cenStartDisk = Short.toUnsignedInt(buf.getShort(eocdPos + 6));
         int diskEntries = Short.toUnsignedInt(buf.getShort(eocdPos + 8));
         int totalEntries = Short.toUnsignedInt(buf.getShort(eocdPos + 10));
         long cenSize = Integer.toUnsignedLong(buf.getInt(eocdPos + 12));
         long cenOffset = Integer.toUnsignedLong(buf.getInt(eocdPos + 16));
-        if (
-            diskNumber == 0 &&
-            cenStartDisk == 0 &&
-            diskEntries == 0 &&
-            totalEntries == 0 &&
-            cenSize == 0 &&
-            cenOffset == 0 &&
-            eocdFileOffset == 0
-        ) {
+        if (diskEntries == 0 && totalEntries == 0 && cenSize == 0 && cenOffset == 0 && eocdFileOffset == 0) {
             return true;
         }
+        int cenEntries = diskEntries > 0 ? diskEntries : totalEntries;
         if (
-            diskNumber != 0 ||
-            cenStartDisk != 0 ||
-            diskEntries != totalEntries ||
-            totalEntries == 0 ||
+            cenEntries == 0 ||
             cenSize < 46L ||
             cenSize > eocdFileOffset ||
             cenOffset != eocdFileOffset - cenSize ||
@@ -355,7 +343,6 @@ final class ParallelZip {
         int commentLen = Short.toUnsignedInt(cenBuf.getShort(32));
         long firstCenEntryLen = 46L + nameLen + extraLen + commentLen;
         if (firstCenEntryLen > cenSize) return false;
-        if (totalEntries == 1 && firstCenEntryLen != cenSize) return false;
         long localHeaderOffset = Integer.toUnsignedLong(cenBuf.getInt(42));
         if (localHeaderOffset > cenOffset - 30L) return false;
         byte[] lfhHeader = new byte[30];
@@ -364,7 +351,8 @@ final class ParallelZip {
         ByteBuffer lfhBuf = ByteBuffer.wrap(lfhHeader).order(ByteOrder.LITTLE_ENDIAN);
         if (lfhBuf.getInt(0) != 0x04034b50) return false;
         if (Short.toUnsignedInt(lfhBuf.getShort(8)) != Short.toUnsignedInt(cenBuf.getShort(10))) return false;
-        if (totalEntries == 1) {
+        if (firstCenEntryLen == cenSize) {
+            if (cenEntries != 1 && totalEntries != 1) return false;
             long lfhHeaderTotal = 30L + Short.toUnsignedInt(lfhBuf.getShort(26)) + Short.toUnsignedInt(lfhBuf.getShort(28));
             long cenCompressed = Integer.toUnsignedLong(cenBuf.getInt(20));
             long minEnd = localHeaderOffset + lfhHeaderTotal + cenCompressed;
@@ -376,6 +364,7 @@ final class ParallelZip {
             }
             return true;
         }
+        if (cenEntries <= 1 && totalEntries <= 1) return false;
         long secondCenOffset = cenOffset + firstCenEntryLen;
         if (46L > eocdFileOffset - secondCenOffset) return false;
         input.seek(secondCenOffset);

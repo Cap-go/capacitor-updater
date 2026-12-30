@@ -667,7 +667,7 @@ public class ParallelZipTest {
         );
         assertFalse(zip64TrailingTarget.exists());
 
-        // 4) Multi-disk EOCD (diskNumber = 1) and mismatched diskEntries != totalEntries
+        // 4) Multi-disk EOCD (diskNumber = 1) — both clean and with trailing byte(s) — and mismatched diskEntries != totalEntries
         byte[] multiDisk = baseBytes.clone();
         ByteBuffer.wrap(multiDisk)
             .order(ByteOrder.LITTLE_ENDIAN)
@@ -677,6 +677,47 @@ public class ParallelZipTest {
         File multiDiskTarget = new File(testRoot, "multidisk-out").getCanonicalFile();
         assertFalse(ParallelZip.extract(updater, multiDiskZip, multiDiskTarget, 4096, 1024 * 1024, 64, () -> false, (ignored) -> {}));
         assertFalse(multiDiskTarget.exists());
+
+        // Trailing-byte variant with a complete 1-entry STORED archive + diskNumber = 1 + 1 trailing byte
+        File singleEntryZip = new File(testRoot, "single-multidisk-base.zip");
+        writeSyntheticZip(
+            singleEntryZip,
+            List.of(
+                SyntheticEntry.stored("index.html", "<html>multidisk</html>".getBytes(StandardCharsets.UTF_8), new byte[0], new byte[0])
+            ),
+            ""
+        );
+        byte[] singleBase = Files.readAllBytes(singleEntryZip.toPath());
+        byte[] singleMultiDiskTrailing = Arrays.copyOf(singleBase, singleBase.length + 1);
+        ByteBuffer.wrap(singleMultiDiskTrailing)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(singleBase.length - 22 + 4, (short) 1);
+        singleMultiDiskTrailing[singleBase.length] = 0x2a;
+        File singleMultiDiskTrailingZip = new File(testRoot, "single-multidisk-trailing.zip");
+        Files.write(singleMultiDiskTrailingZip.toPath(), singleMultiDiskTrailing);
+        File singleMultiDiskTarget = new File(testRoot, "single-multidisk-out").getCanonicalFile();
+        assertFalse(
+            ParallelZip.extract(
+                updater,
+                singleMultiDiskTrailingZip,
+                singleMultiDiskTarget,
+                4096,
+                1024 * 1024,
+                64,
+                () -> false,
+                (ignored) -> {}
+            )
+        );
+        assertFalse(singleMultiDiskTarget.exists());
+        File singleMultiDiskUnzipOut = updater.unzip(
+            "multidisk-trailing",
+            singleMultiDiskTrailingZip,
+            "single-multidisk-unzip-out",
+            4096,
+            1024 * 1024,
+            64
+        );
+        assertEquals("<html>multidisk</html>", Files.readString(new File(singleMultiDiskUnzipOut, "index.html").toPath()));
 
         byte[] mismatchCount = baseBytes.clone();
         ByteBuffer.wrap(mismatchCount)
