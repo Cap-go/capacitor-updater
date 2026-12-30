@@ -795,7 +795,7 @@ final class NetworkTransportTests: XCTestCase {
         _ = makeUpdater(updater)
         defer { releaseUpdater(updater) }
         updater.initialConnectionLosses = ManifestRetries.maxAttempts
-        updater.manifestRetryPause = { _ in }
+        updater.manifestRetryPause = { _ in /* No real waiting in tests. */ }
         let version = UUID().uuidString
         defer {
             for bundle in updater.list(raw: true) where bundle.getVersionName() == version {
@@ -831,7 +831,7 @@ final class NetworkTransportTests: XCTestCase {
         for status in [404, 429, 503, 200] {
             let updater = CountingDownloadUpdater()
             updater.initialConnectionLosses = initialConnectionLosses
-            updater.manifestRetryPause = { _ in }
+            updater.manifestRetryPause = { _ in /* No real waiting in tests. */ }
             _ = makeUpdater(updater)
             defer { releaseUpdater(updater) }
             CryptoCipher.setLogger(Logger(withTag: "manifest-failure-test", options: Logger.Options(level: .silent)))
@@ -899,7 +899,7 @@ final class NetworkTransportTests: XCTestCase {
         private var requestCount = 0
         /// Status of one request from its file name and the virtual time; nil is a lost connection.
         var status: (String, TimeInterval) -> Int? = { _, _ in 200 }
-        var onPause: (TimeInterval) -> Void = { _ in }
+        var onPause: (TimeInterval) -> Void = { _ in /* Nothing to observe by default. */ }
 
         var now: TimeInterval {
             lock.lock()

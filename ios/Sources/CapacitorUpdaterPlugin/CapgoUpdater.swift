@@ -1535,12 +1535,6 @@ import UIKit
         persistStatsQueueLocked()
     }
 
-    private func isShutDown() -> Bool {
-        statsQueueLock.lock()
-        defer { statsQueueLock.unlock() }
-        return statsStopped
-    }
-
     private func calcTotalPercent(percent: Int, min: Int, max: Int) -> Int {
         return (percent * (max - min)) / 100 + min
     }
@@ -3408,7 +3402,7 @@ import UIKit
         let retries = ManifestRetries(
             clock: manifestRetryClock,
             pause: manifestRetryPause,
-            shouldStop: { [weak self] in hasError.value || (self?.isShutDown() ?? true) },
+            shouldStop: { [weak self] in hasError.value || (self?.isStatsStopped() ?? true) },
             releaseLaunch: releaseLaunchForManifestRetry ?? { true }
         )
 
