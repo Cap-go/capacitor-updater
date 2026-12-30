@@ -343,6 +343,11 @@ final class StatsRetryBackoffTests: XCTestCase {
             updater.sendStats(action: "delete", versionName: "obsolete-\(index)")
         }
         let firstBatch: [String?] = ["download_fail"] + Array(repeating: "delete", count: 198)
+        let versions: [String?] = ["previous"] + (0..<198).map { "obsolete-\($0)" }
+        let expectedVersions = versions + ["last-slot"]
+        func eventVersions(_ data: Data) throws -> [String?] {
+            try JSONDecoder().decode([StatsEvent].self, from: data).map(\.version_name)
+        }
 
         server.respond { [weak updater] _ in
             updater?.sendStats(action: "delete", versionName: "last-slot")
@@ -351,12 +356,15 @@ final class StatsRetryBackoffTests: XCTestCase {
         }
         tick(updater)
         XCTAssertEqual(batches(), [firstBatch])
+        XCTAssertEqual(try eventVersions(XCTUnwrap(server.requests.first).body), versions)
+        XCTAssertEqual(try eventVersions(Data(contentsOf: statsFile)), expectedVersions)
         let expected = firstBatch + ["delete"]
         XCTAssertEqual(try persistedActions(), expected)
 
         respond(200)
         tick(updater, 61)
         XCTAssertEqual(batches(), [firstBatch, expected])
+        XCTAssertEqual(try eventVersions(XCTUnwrap(server.requests.last).body), expectedVersions)
         XCTAssertEqual(try persistedActions(), [])
     }
 

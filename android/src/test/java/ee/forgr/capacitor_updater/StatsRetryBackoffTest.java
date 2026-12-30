@@ -3,6 +3,7 @@ package ee.forgr.capacitor_updater;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 
@@ -80,8 +81,8 @@ public class StatsRetryBackoffTest {
                 public MockResponse dispatch(final RecordedRequest request) {
                     if (!"/stats".equals(request.getPath())) return new MockResponse().setResponseCode(updateStatus).setBody("{}");
                     try {
-                        final JSONArray events = new JSONArray(request.getBody().readUtf8());
-                        received.add(actions(events));
+                        final JSONArray events = new JSONArray(request.getBody().clone().readUtf8());
+                        received.add(eventField(events, "action"));
                     } catch (final Exception e) {
                         throw new IllegalStateException(e);
                     }
@@ -297,8 +298,11 @@ public class StatsRetryBackoffTest {
     @Test
     public void deleteBurstPreservesInFlightFailureAcrossRetry() throws Exception {
         final CapgoUpdater updater = newUpdater();
+        final List<String> versions = new ArrayList<>();
+        versions.add("previous");
         updater.sendStats("download_fail", "previous");
         for (int i = 0; i < 198; i++) {
+            versions.add("obsolete-" + i);
             updater.sendStats("delete", "obsolete-" + i);
         }
         final List<String> firstBatch = new ArrayList<>();
@@ -312,6 +316,9 @@ public class StatsRetryBackoffTest {
         };
         tick(updater);
         assertEquals(List.of(firstBatch), received);
+        assertEquals(versions, requestVersions());
+        versions.add("last-slot");
+        assertEquals(versions, eventField(new JSONArray(Files.readString(pendingFile().toPath())), "version_name"));
         final List<String> expected = new ArrayList<>(firstBatch);
         expected.add("delete");
         assertEquals(expected, persistedActions());
@@ -321,6 +328,7 @@ public class StatsRetryBackoffTest {
         response = new MockResponse().setResponseCode(200);
         ticks(updater, MAX_BACKOFF_SECONDS + 1);
         assertEquals(List.of(firstBatch, expected), received);
+        assertEquals(versions, requestVersions());
         assertEquals(List.of(), persistedActions());
     }
 
@@ -485,13 +493,19 @@ public class StatsRetryBackoffTest {
     }
 
     private List<String> persistedActions() throws Exception {
-        return actions(new JSONArray(Files.readString(pendingFile().toPath())));
+        return eventField(new JSONArray(Files.readString(pendingFile().toPath())), "action");
     }
 
-    private static List<String> actions(final JSONArray events) throws Exception {
-        final List<String> actions = new ArrayList<>();
-        for (int i = 0; i < events.length(); i++) actions.add(events.getJSONObject(i).getString("action"));
-        return actions;
+    private List<String> requestVersions() throws Exception {
+        final RecordedRequest request = server.takeRequest(1, TimeUnit.SECONDS);
+        assertNotNull("expected stats request", request);
+        return eventField(new JSONArray(request.getBody().readUtf8()), "version_name");
+    }
+
+    private static List<String> eventField(final JSONArray events, final String field) throws Exception {
+        final List<String> values = new ArrayList<>();
+        for (int i = 0; i < events.length(); i++) values.add(events.getJSONObject(i).getString(field));
+        return values;
     }
 
     private static void setStatic(final String name, final Object value) throws Exception {
