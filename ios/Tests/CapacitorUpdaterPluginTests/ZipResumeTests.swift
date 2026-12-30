@@ -317,7 +317,7 @@ final class ZipResumeTests: XCTestCase {
     }
 
     func testHttpErrorsKeepThePartialOnlyWhenTheyAreTemporary() throws {
-        for (status, kept) in [(404, false), (410, false), (403, true), (429, true), (503, true)] {
+        for (status, kept) in [(404, false), (410, false), (403, false), (429, true), (503, true)] {
             try plantPartial(files.body.prefix(1_500_000))
             server.respond { _ in .init(status: status, body: Data("error".utf8)) }
             XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, status) }

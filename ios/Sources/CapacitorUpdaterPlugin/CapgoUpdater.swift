@@ -812,8 +812,11 @@ import UIKit
         var wroteDirectFile = false
         var streamedSha256: String?
         var startedWritingFile = false
-        /// Keeps the response's strong ETag next to the file, so a later resume can send `If-Range`.
-        var recordsEntityTag = false
+        /// Set only for zip partials: `206` ranges are checked, the strong ETag is stored with the file for `If-Range`,
+        /// and a timeout still writes the bytes received so far.
+        var isZipPartial = false
+        /// Caps the whole transfer when it shares its time with an earlier request.
+        var overallTimeout: TimeInterval?
         /// True once a `206` body was appended to bytes from an earlier response.
         var resumedFile = false
         /// True when a `206` did not continue the bytes on disk. Nothing was written.
@@ -870,8 +873,8 @@ import UIKit
             }
             cleanupLock.lock()
             fileAccessRevoked = true
-            // Keep the received bytes for a resume: they directly follow the blocks already on disk.
-            blockWriter?.abort(flushPending: failedIO == nil)
+            // The pending bytes directly follow the blocks already on disk.
+            blockWriter?.abort(flushPending: plan.isZipPartial && failedIO == nil)
             blockWriter = nil
             cleanupLock.unlock()
         }
@@ -897,7 +900,7 @@ import UIKit
             self.httpResponse = http
             if !(200..<300).contains(status) {
                 ignoreBody = true
-            } else if plan.recordsEntityTag, status == 206, resumedBytes > 0, !CapgoUpdater.isContinuation(http, of: resumedBytes) {
+            } else if plan.isZipPartial, status == 206, resumedBytes > 0, !CapgoUpdater.isContinuation(http, of: resumedBytes) {
                 plan.resumeRejected = true
                 ignoreBody = true
                 disposition = .cancel
@@ -925,7 +928,7 @@ import UIKit
                         )
                         plan.startedWritingFile = true
                         plan.resumedFile = append
-                        if plan.recordsEntityTag && !append {
+                        if plan.isZipPartial && !append {
                             CapgoUpdater.storeEntityTag(http?.value(forHTTPHeaderField: "ETag"), at: plan.directFileURL)
                         }
                     } catch {
@@ -2182,6 +2185,10 @@ import UIKit
         return false
     }
 
+    private var streamOverallTimeout: TimeInterval {
+        min(Self.maxDownloadResourceTimeout, downloadOverallTimeoutOverride ?? Self.maxDownloadResourceTimeout)
+    }
+
     private func performStreamingDataRequest(
         _ request: URLRequest,
         plan: StreamingTransferPlan,
@@ -2189,7 +2196,7 @@ import UIKit
         onProgress: ((Int64, Int64) -> Void)?
     ) -> DownloadRequestResult {
         let inactivityTimeout = downloadInactivityTimeoutOverride ?? max(self.timeout + 5, 10)
-        let overallTimeout = min(Self.maxDownloadResourceTimeout, downloadOverallTimeoutOverride ?? Self.maxDownloadResourceTimeout)
+        let overallTimeout = plan.overallTimeout ?? self.streamOverallTimeout
         let outcome = BlockingResult<DownloadRequestResult>()
         let resumedBytes = Self.rangeRequestStartBytes(request)
         let monitor = DownloadActivityMonitor(activityClock: downloadActivityClockOverride)
@@ -4619,11 +4626,14 @@ import UIKit
     ) -> ZipTransfer {
         guard let wireSha256, !wireSha256.isEmpty, let url = request.url,
               let partial = claimZipPartial(url: url, version: version, wireSha256: wireSha256) else {
-            return transferZip(request, version: version, to: privatePath, onProgress: onProgress)
+            return transferZip(request, version: version, to: privatePath, plan: makeZipPlan(privatePath), onProgress: onProgress)
         }
         defer { releaseZipPartial(partial) }
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        let plan = makeZipPlan(partial)
+        plan.isZipPartial = true
 
-        var transfer = transferZip(request, version: version, to: partial, onProgress: onProgress)
+        var transfer = transferZip(request, version: version, to: partial, plan: plan, onProgress: onProgress)
         if transfer.error == nil && transfer.resumed {
             transfer.sha256 = CryptoCipher.calcChecksum(filePath: partial)
             transfer.resumeRejected = transfer.sha256?.lowercased() != wireSha256.lowercased()
@@ -4631,7 +4641,11 @@ import UIKit
         if transfer.resumeRejected {
             logger.warn("Could not resume the bundle download, restarting it from zero")
             removeFileIfPresent(at: partial)
-            transfer = transferZip(request, version: version, to: partial, onProgress: onProgress)
+            let cleanPlan = makeZipPlan(partial)
+            cleanPlan.isZipPartial = true
+            // Both requests share one attempt's time limit. If it runs out, the next attempt continues the clean bytes.
+            cleanPlan.overallTimeout = max(0, streamOverallTimeout - (ProcessInfo.processInfo.systemUptime - startUptime))
+            transfer = transferZip(request, version: version, to: partial, plan: cleanPlan, onProgress: onProgress)
         }
 
         if transfer.error == nil {
@@ -4646,11 +4660,16 @@ import UIKit
         return transfer
     }
 
+    private func makeZipPlan(_ path: URL) -> StreamingTransferPlan {
+        StreamingTransferPlan(directFileURL: path, inlineMaxBytes: 0, hashWireBytes: true)
+    }
+
     /// Runs one request, appending to the bytes already in `path` when the server allows it.
     private func transferZip(
         _ baseRequest: URLRequest,
         version: String,
         to path: URL,
+        plan: StreamingTransferPlan,
         onProgress: @escaping (Int64, Int64) -> Void
     ) -> ZipTransfer {
         var request = baseRequest
@@ -4665,8 +4684,6 @@ import UIKit
             }
         }
 
-        let plan = StreamingTransferPlan(directFileURL: path, inlineMaxBytes: 0, hashWireBytes: true)
-        plan.recordsEntityTag = true
         Thread.current.threadDictionary[Self.streamingTransferPlanKey] = plan
         let result = performDownloadRequest(request, label: "download \(version)", onProgress: onProgress)
         Thread.current.threadDictionary.removeObject(forKey: Self.streamingTransferPlanKey)
@@ -4725,18 +4742,17 @@ import UIKit
         return transfer
     }
 
-    /// Statuses a later attempt may get past. 401/403 are what storage answers for an expired signed URL, and the
-    /// next update check brings a new one for the same file.
+    /// The server is overloaded or broken, which says nothing about the file.
     static func isTemporaryHTTPFailure(_ statusCode: Int) -> Bool {
-        statusCode >= 500 || [401, 403, 408, 425, 429].contains(statusCode)
+        statusCode >= 500 || statusCode == 408 || statusCode == 429
     }
 
     // MARK: - Resumable zip partials
 
     private static let zipPartialPrefix = "partial_zip_"
-    /// Partials left on disk at any time, and how long one may wait for its next attempt.
-    static let maxZipPartials = 2
-    static let zipPartialMaxAge: TimeInterval = 3 * 24 * 60 * 60
+    /// Only the newest idle partial is kept. Two days let an app that is opened once a day continue its download.
+    static let maxZipPartials = 1
+    static let zipPartialMaxAge: TimeInterval = 2 * 24 * 60 * 60
     private static let zipPartialsLock = NSLock()
     /// Names of the partials a running download writes to. Static: every updater instance shares the folder.
     private static var activeZipPartials = Set<String>()
