@@ -519,12 +519,24 @@ public class CapgoUpdater {
         final long checkSequence;
         final boolean directUpdate;
         volatile boolean deferredForRetry;
+        /** Set when a silent retry answered: the failed check, which keeps owning this session's appReady and splash. */
+        final BackgroundDownloadContext recoveredFrom;
 
         BackgroundDownloadContext(final long timeoutGeneration, final boolean directUpdate) {
             this(timeoutGeneration, directUpdate, 0);
         }
 
         BackgroundDownloadContext(final long timeoutGeneration, final boolean directUpdate, final long checkSequence) {
+            this(timeoutGeneration, directUpdate, checkSequence, null);
+        }
+
+        BackgroundDownloadContext(
+            final long timeoutGeneration,
+            final boolean directUpdate,
+            final long checkSequence,
+            final BackgroundDownloadContext recoveredFrom
+        ) {
+            this.recoveredFrom = recoveredFrom;
             this.checkSequence = checkSequence;
             this.timeoutGeneration = timeoutGeneration;
             this.directUpdate = directUpdate;
@@ -6366,7 +6378,34 @@ public class CapgoUpdater {
         }
     }
 
-    private void makeJsonRequest(String url, JSONObject jsonBody, Callback callback) {
+    /** Error result of a request that failed before any HTTP response, for a cause that can go away by itself. */
+    static final class NoResponseResult extends HashMap<String, Object> {}
+
+    /** Connection, DNS, offline and timeout failures. Certificate, cleartext and protocol errors would only repeat. */
+    static boolean isTransientNetworkFailure(final IOException error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (
+                cause instanceof java.net.UnknownServiceException ||
+                cause instanceof java.net.ProtocolException ||
+                cause instanceof javax.net.ssl.SSLPeerUnverifiedException ||
+                cause instanceof java.security.cert.CertificateException ||
+                cause instanceof java.security.cert.CertPathValidatorException
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Map<String, Object> networkErrorResult(final Map<String, Object> retError, final IOException e) {
+        retError.put("message", "Request failed: " + e.getMessage());
+        retError.put("error", "network_error");
+        retError.put("kind", "failed");
+        return retError;
+    }
+
+    /** Returns the running call, or null when the request was refused before it started. */
+    private Call makeJsonRequest(String url, JSONObject jsonBody, Callback callback) {
         final HttpUrl parsedUrl = url == null ? null : HttpUrl.parse(url);
         if (parsedUrl == null) {
             logger.error("Invalid request URL");
@@ -6375,22 +6414,19 @@ public class CapgoUpdater {
             retError.put("error", "invalid_url");
             retError.put("kind", "failed");
             callback.callback(retError);
-            return;
+            return null;
         }
         MediaType JSON = MediaType.get("application/json; charset=utf-8");
         RequestBody body = RequestBody.create(jsonBody.toString(), JSON);
 
         Request request = new Request.Builder().url(parsedUrl).post(body).build();
 
-        DownloadService.sharedClient.newCall(request).enqueue(
+        final Call requestCall = DownloadService.sharedClient.newCall(request);
+        requestCall.enqueue(
             new okhttp3.Callback() {
                 @Override
                 public void onFailure(@NonNull Call call, @NonNull IOException e) {
-                    Map<String, Object> retError = new HashMap<>();
-                    retError.put("message", "Request failed: " + e.getMessage());
-                    retError.put("error", "network_error");
-                    retError.put("kind", "failed");
-                    callback.callback(retError);
+                    callback.callback(networkErrorResult(isTransientNetworkFailure(e) ? new NoResponseResult() : new HashMap<>(), e));
                 }
 
                 @Override
@@ -6495,7 +6531,8 @@ public class CapgoUpdater {
                         callback.callback(ret);
                     } catch (IOException e) {
                         if (response.isSuccessful()) {
-                            onFailure(call, e);
+                            // The server did answer, so this is not a NoResponseResult.
+                            callback.callback(networkErrorResult(new HashMap<>(), e));
                             return;
                         }
                         final RemoteBlockResult rateLimit = checkAndHandleRateLimitResponse(response, "");
@@ -6515,6 +6552,7 @@ public class CapgoUpdater {
                 }
             }
         );
+        return requestCall;
     }
 
     public void getLatest(final String updateUrl, final String channel, final Callback callback) {
@@ -6522,6 +6560,16 @@ public class CapgoUpdater {
     }
 
     public void getLatest(final String updateUrl, final String channel, final String appIdOverride, final Callback callback) {
+        this.requestLatest(updateUrl, channel, appIdOverride, callback);
+    }
+
+    /** getLatest for a silent retry. Returns what aborts the request; the callback then still runs with an error. */
+    Runnable getLatestCancellable(final String updateUrl, final Callback callback) {
+        final Call call = this.requestLatest(updateUrl, null, null, callback);
+        return call != null ? call::cancel : () -> {};
+    }
+
+    private Call requestLatest(final String updateUrl, final String channel, final String appIdOverride, final Callback callback) {
         if (isRemoteBlocked()) {
             final RemoteBlockResult blocked = remoteBlockedClientError();
             logger.debug("Skipping getLatest due to remote block (" + blocked.error + ").");
@@ -6530,7 +6578,7 @@ public class CapgoUpdater {
             retError.put("error", blocked.error);
             retError.put("kind", "failed");
             callback.callback(retError);
-            return;
+            return null;
         }
         JSONObject json;
         try {
@@ -6545,14 +6593,14 @@ public class CapgoUpdater {
             retError.put("message", "Cannot get info: " + e);
             retError.put("error", "json_error");
             callback.callback(retError);
-            return;
+            return null;
         }
 
         if (logger != null) {
             logger.info("Auto-update parameters: " + json);
         }
 
-        makeJsonRequest(updateUrl, json, callback);
+        return makeJsonRequest(updateUrl, json, callback);
     }
 
     public void unsetChannel(

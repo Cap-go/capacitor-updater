@@ -463,6 +463,7 @@ extension CapacitorUpdaterPlugin {
                 UserDefaults.standard.removeObject(forKey: self.previewPreviousNextBundleDefaultsKey)
             }
         }
+        self.updateCheckRetry.close()
         self.previewSessionEnabled = true
         self.previewSessionAlertPending = true
         self.implementation.previewSession = true

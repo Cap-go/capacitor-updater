@@ -279,6 +279,8 @@ public class AppVersion: NSObject {
     var link: String?
     var comment: String?
     var statusCode: Int = 0
+    /// The request failed before any HTTP response, for a cause that can go away by itself. Native only.
+    var noHttpResponse = false
 }
 
 extension AppVersion {

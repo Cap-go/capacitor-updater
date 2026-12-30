@@ -194,6 +194,7 @@ import UIKit
         let response: HTTPURLResponse?
         let error: Error?
         let timedOut: Bool
+        var noHttpResponse = false
     }
 
     struct DownloadRequestResult {
@@ -339,6 +340,28 @@ import UIKit
         }
 
         return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut
+    }
+
+    /// Connection, DNS, offline and timeout failures. Certificate, scheme and protocol errors would only repeat.
+    static func isTransientNetworkFailure(_ error: Error?) -> Bool {
+        if case let .sessionTaskFailed(underlying)? = error as? NetworkError {
+            return isTransientNetworkFailure(underlying)
+        }
+        guard let nsError = error as NSError?, nsError.domain == NSURLErrorDomain else {
+            return false
+        }
+        return [
+            NSURLErrorTimedOut,
+            NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorDNSLookupFailed,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorNotConnectedToInternet,
+            NSURLErrorSecureConnectionFailed,
+            NSURLErrorInternationalRoamingOff,
+            NSURLErrorCallIsActive,
+            NSURLErrorDataNotAllowed
+        ].contains(nsError.code)
     }
 
     /// Errors produced by the URLSession transport. Descriptions intentionally match the messages the
@@ -643,16 +666,22 @@ import UIKit
     }
 
     func performRequest(_ request: URLRequest, label: String) -> RequestResult {
+        self.performRequest(request, label: label, cancellation: nil)
+    }
+
+    private func performRequest(_ request: URLRequest, label: String, cancellation: RequestCancellation?) -> RequestResult {
         let waitTimeout = max(self.timeout + 5, 10)
         let outcome = BlockingResult<(data: Data?, response: HTTPURLResponse?, error: Error?)>()
         let dataTask = self.startDataTask(request, completionQueue: nil) { data, response, error in
             outcome.complete((data, response, error))
         }
+        cancellation?.attach(dataTask)
 
         guard let (responseData, httpResponse, requestError) = outcome.wait(timeout: waitTimeout) else {
+            let noHttpResponse = dataTask.response == nil
             dataTask.cancel()
             logger.error("\(label) timed out after \(Int(waitTimeout))s")
-            return RequestResult(data: nil, response: nil, error: nil, timedOut: true)
+            return RequestResult(data: nil, response: nil, error: nil, timedOut: true, noHttpResponse: noHttpResponse)
         }
 
         // The network and backend are reachable again.
@@ -662,7 +691,14 @@ import UIKit
         if timedOut {
             logger.error("\(label) timed out after \(Int(request.timeoutInterval))s")
         }
-        return RequestResult(data: responseData, response: httpResponse, error: requestError, timedOut: timedOut)
+        return RequestResult(
+            data: responseData,
+            response: httpResponse,
+            error: requestError,
+            timedOut: timedOut,
+            // The completion handler gets no response when the body is cut; the task still knows about it.
+            noHttpResponse: dataTask.response == nil && Self.isTransientNetworkFailure(requestError)
+        )
     }
 
     static func isHTTPS(_ url: URL?) -> Bool {
@@ -2600,6 +2636,20 @@ import UIKit
     }
 
     public func getLatest(url: URL, channel: String?, appIdOverride: String? = nil) -> AppVersion {
+        self.requestLatest(url: url, channel: channel, appIdOverride: appIdOverride, cancellation: nil)
+    }
+
+    /// getLatest for a silent retry, which `cancellation` can abort.
+    func getLatestCancellable(url: URL, cancellation: RequestCancellation) -> AppVersion {
+        self.requestLatest(url: url, channel: nil, appIdOverride: nil, cancellation: cancellation)
+    }
+
+    private func requestLatest(
+        url: URL,
+        channel: String?,
+        appIdOverride: String?,
+        cancellation: RequestCancellation?
+    ) -> AppVersion {
         let latest: AppVersion = AppVersion()
         if isRemoteBlocked() {
             let blocked = remoteBlockedClientError()
@@ -2662,8 +2712,11 @@ import UIKit
             return latest
         }
 
-        let result = performRequest(request, label: "getLatest")
+        let result = cancellation == nil
+            ? performRequest(request, label: "getLatest")
+            : performRequest(request, label: "getLatest", cancellation: cancellation)
         latest.statusCode = result.response?.statusCode ?? 0
+        latest.noHttpResponse = result.noHttpResponse
 
         if result.timedOut {
             latest.message = "Error getting Latest"
