@@ -70,4 +70,55 @@ extension StatsRetryBackoffTests {
         restored.persistPendingStats()
         XCTAssertEqual(try persistedActions(), ["retried"], "external file deletion must invalidate clean-skip")
     }
+
+    func testCachedEmptyOverwrittenExternallyIsCleared() throws {
+        respond(200)
+        let updater = makeUpdater()
+        updater.restorePendingStats()
+        updater.persistPendingStats()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: statsFile.path))
+
+        // External write after clean-absent empty state must be overwritten with [].
+        let stalePayload = Data("[{\"action\":\"stale_absent\",\"timestamp\":1}]".utf8)
+        try stalePayload.write(to: statsFile)
+        updater.persistPendingStats()
+        XCTAssertEqual(try persistedActions(), [])
+
+        // External overwrite after flush-to-empty must invalidate cached empty stamp and rewrite [].
+        updater.sendStats(action: "live", versionName: "1.0.0")
+        tick(updater)
+        XCTAssertEqual(try persistedActions(), [])
+        try Data("[{\"action\":\"already_sent\",\"timestamp\":2}]".utf8).write(to: statsFile)
+        updater.persistPendingStats()
+        XCTAssertEqual(try persistedActions(), [])
+    }
+
+    func testMultiInstancePersistDoesNotCacheOtherInstanceStamp() throws {
+        respond(500)
+        let first = makeUpdater()
+        let second = makeUpdater()
+        first.sendStats(action: "from_first", versionName: "1.0.0")
+        second.sendStats(action: "from_second", versionName: "1.0.0")
+
+        let group = DispatchGroup()
+        for _ in 0..<20 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                first.persistPendingStats()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                second.persistPendingStats()
+                group.leave()
+            }
+        }
+        group.wait()
+
+        // Regardless of interleaving, each instance must rewrite the shared file when it persists last.
+        first.persistPendingStats()
+        XCTAssertEqual(try persistedActions(), ["from_first"])
+        second.persistPendingStats()
+        XCTAssertEqual(try persistedActions(), ["from_second"])
+    }
 }

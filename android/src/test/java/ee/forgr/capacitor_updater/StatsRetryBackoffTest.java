@@ -445,6 +445,34 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
+    public void cachedEmptyOverwrittenExternallyIsCleared() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.restorePendingStats();
+        updater.persistPendingStats();
+        assertFalse(pendingFile().exists());
+
+        // External write after clean-absent empty state must be cleared to [].
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"stale_absent\",\"timestamp\":1}]");
+        updater.persistPendingStats();
+        assertEquals(List.of(), persistedActions());
+
+        // External write after flush-to-empty must also be invalidated and cleared to [].
+        updater.enqueuePendingStatsEventForTests("live");
+        tick(updater);
+        assertEquals(List.of(), persistedActions());
+        Files.writeString(pendingFile().toPath(), "[{\"action\":\"already_sent\",\"timestamp\":2}]");
+        updater.persistPendingStats();
+        assertEquals(List.of(), persistedActions());
+
+        // Out-of-band backup file appearing while cached empty must also be cleared.
+        final File backup = new File(pendingFile().getAbsolutePath() + ".bak");
+        Files.writeString(backup.toPath(), "[{\"action\":\"stale_bak\",\"timestamp\":3}]");
+        updater.persistPendingStats();
+        assertFalse(backup.exists());
+        assertEquals(List.of(), persistedActions());
+    }
+
+    @Test
     public void adoptPendingStatsOverflowPreservesOrderCapAndRollback() throws Exception {
         final Method adopt = CapgoUpdater.class.getDeclaredMethod("adoptPendingStats", List.class);
         adopt.setAccessible(true);

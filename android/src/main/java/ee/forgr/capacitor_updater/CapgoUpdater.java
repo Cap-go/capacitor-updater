@@ -321,8 +321,7 @@ public class CapgoUpdater {
     // Guarded by pendingStatsPersistLock. Incremented on every stats file write by any instance.
     private static long pendingStatsWriteGeneration = 0L;
     private PendingStatsFileStamp lastPersistedStatsStamp = null;
-    private File lastPersistedEmptyDir = null;
-    private long lastPersistedEmptyGeneration = -1L;
+    private PendingStatsFileStamp lastPersistedEmptyStamp = null;
 
     private static final class PendingStatsFileStamp {
 
@@ -7173,7 +7172,7 @@ public class CapgoUpdater {
             if (!file.exists()) {
                 synchronized (statsQueue) {
                     if (statsInFlight.isEmpty() && statsQueue.isEmpty() && !statsUnsaved) {
-                        markPendingStatsCleanEmptyLocked(dir, pendingStatsWriteGeneration);
+                        clearPendingStatsDiskStateLocked();
                     }
                 }
                 return;
@@ -7188,8 +7187,9 @@ public class CapgoUpdater {
                         logger.error("Failed to delete stats backup");
                     }
                 }
-                final PendingStatsFileStamp stamp =
-                    arr.length() > 0 && backupDeletedOrAbsent ? readPendingStatsFileStamp(file, pendingStatsWriteGeneration) : null;
+                final PendingStatsFileStamp stamp = backupDeletedOrAbsent
+                    ? readPendingStatsFileStamp(file, pendingStatsWriteGeneration)
+                    : null;
                 boolean hadMalformed = false;
                 final int restoredCount;
                 synchronized (statsQueue) {
@@ -7211,7 +7211,7 @@ public class CapgoUpdater {
                     restoredCount = statsQueue.size();
                     if (wasEmpty && !statsUnsaved && !hadMalformed && backupDeletedOrAbsent) {
                         if (arr.length() == 0) {
-                            markPendingStatsCleanEmptyLocked(dir, pendingStatsWriteGeneration);
+                            markPendingStatsCleanEmptyLocked(stamp);
                         } else if (arr.length() <= MAX_PENDING_STATS && stamp != null) {
                             markPendingStatsCleanNonEmptyLocked(stamp);
                         } else {
@@ -7532,20 +7532,17 @@ public class CapgoUpdater {
 
     private void clearPendingStatsDiskStateLocked() {
         this.lastPersistedStatsStamp = null;
-        this.lastPersistedEmptyDir = null;
-        this.lastPersistedEmptyGeneration = -1L;
+        this.lastPersistedEmptyStamp = null;
     }
 
-    private void markPendingStatsCleanEmptyLocked(final File dir, final long generation) {
+    private void markPendingStatsCleanEmptyLocked(final PendingStatsFileStamp stamp) {
         this.lastPersistedStatsStamp = null;
-        this.lastPersistedEmptyDir = dir;
-        this.lastPersistedEmptyGeneration = generation;
+        this.lastPersistedEmptyStamp = stamp;
     }
 
     private void markPendingStatsCleanNonEmptyLocked(final PendingStatsFileStamp stamp) {
         this.lastPersistedStatsStamp = stamp;
-        this.lastPersistedEmptyDir = null;
-        this.lastPersistedEmptyGeneration = -1L;
+        this.lastPersistedEmptyStamp = null;
     }
 
     private static JSONArray buildPendingStatsArray(final List<QueuedStatsEvent> combined) {
@@ -7606,13 +7603,24 @@ public class CapgoUpdater {
         return persistStatsQueue(force, handoff, handoff != null);
     }
 
-    private boolean isCleanEmptyOnDiskLocked(final File dir, final File file) {
+    private boolean isCleanEmptyOnDiskLocked(final File file) {
         final File backup = new File(file.getAbsolutePath() + ".bak");
-        if (!file.exists() && !backup.exists()) {
-            markPendingStatsCleanEmptyLocked(dir, pendingStatsWriteGeneration);
+        if (backup.exists()) {
+            return false;
+        }
+        if (!file.exists()) {
+            markPendingStatsCleanEmptyLocked(null);
             return true;
         }
-        return false;
+        final PendingStatsFileStamp emptyStamp = this.lastPersistedEmptyStamp;
+        if (
+            emptyStamp == null ||
+            emptyStamp.writeGeneration != pendingStatsWriteGeneration ||
+            !emptyStamp.path.equals(file.getAbsolutePath())
+        ) {
+            return false;
+        }
+        return emptyStamp.matches(readPendingStatsFileStamp(file, emptyStamp.writeGeneration));
     }
 
     private boolean matchesPersistedStatsStampLocked(final File file) {
@@ -7637,7 +7645,7 @@ public class CapgoUpdater {
             if (statsStopped.get() && !force) {
                 return null;
             }
-            File file = null;
+            final File file = new File(dir, PENDING_STATS_FILE);
             if (!force && handoff == null) {
                 final boolean checkEmpty;
                 final boolean checkNonEmpty;
@@ -7645,12 +7653,6 @@ public class CapgoUpdater {
                     final boolean empty = statsInFlight.isEmpty() && statsQueue.isEmpty();
                     final boolean unsaved = statsUnsaved;
                     if (!unsaved && empty) {
-                        if (
-                            this.lastPersistedEmptyGeneration == pendingStatsWriteGeneration &&
-                            (dir == this.lastPersistedEmptyDir || dir.equals(this.lastPersistedEmptyDir))
-                        ) {
-                            return null;
-                        }
                         checkEmpty = true;
                         checkNonEmpty = false;
                     } else if (
@@ -7667,34 +7669,25 @@ public class CapgoUpdater {
                         checkNonEmpty = false;
                     }
                 }
-                if (checkEmpty) {
-                    file = new File(dir, PENDING_STATS_FILE);
-                    if (isCleanEmptyOnDiskLocked(dir, file)) {
-                        synchronized (statsQueue) {
-                            if (statsInFlight.isEmpty() && statsQueue.isEmpty() && !statsUnsaved) {
-                                return null;
-                            }
+                if (checkEmpty && isCleanEmptyOnDiskLocked(file)) {
+                    synchronized (statsQueue) {
+                        if (statsInFlight.isEmpty() && statsQueue.isEmpty() && !statsUnsaved) {
+                            return null;
                         }
                     }
-                } else if (checkNonEmpty) {
-                    file = new File(dir, PENDING_STATS_FILE);
-                    if (matchesPersistedStatsStampLocked(file)) {
-                        synchronized (statsQueue) {
-                            if (!statsUnsaved && !(statsInFlight.isEmpty() && statsQueue.isEmpty())) {
-                                if (!needResult) {
-                                    return null;
-                                }
-                                final List<QueuedStatsEvent> snapshot = new ArrayList<>(statsInFlight.size() + statsQueue.size());
-                                snapshot.addAll(statsInFlight);
-                                snapshot.addAll(statsQueue);
-                                return buildPendingStatsArray(snapshot);
+                } else if (checkNonEmpty && matchesPersistedStatsStampLocked(file)) {
+                    synchronized (statsQueue) {
+                        if (!statsUnsaved && !(statsInFlight.isEmpty() && statsQueue.isEmpty())) {
+                            if (!needResult) {
+                                return null;
                             }
+                            final List<QueuedStatsEvent> snapshot = new ArrayList<>(statsInFlight.size() + statsQueue.size());
+                            snapshot.addAll(statsInFlight);
+                            snapshot.addAll(statsQueue);
+                            return buildPendingStatsArray(snapshot);
                         }
                     }
                 }
-            }
-            if (file == null) {
-                file = new File(dir, PENDING_STATS_FILE);
             }
             clearPendingStatsDiskStateLocked();
             boolean writeSucceeded = false;
@@ -7728,7 +7721,7 @@ public class CapgoUpdater {
                         }
                         clearPendingStatsDiskStateLocked();
                     } else {
-                        markPendingStatsCleanEmptyLocked(dir, generation);
+                        markPendingStatsCleanEmptyLocked(readPendingStatsFileStamp(file, generation));
                     }
                     return null;
                 }
