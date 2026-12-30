@@ -5,6 +5,7 @@
  */
 
 import Foundation
+import Darwin
 import Compression
 import UIKit
 
@@ -1362,22 +1363,27 @@ import UIKit
             fileName.hasPrefix("work_")
     }
 
-    private func cleanupOldManifestPartials() {
-        let cutoff = Date().addingTimeInterval(-3600)
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: cacheFolder,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+    static func cleanupOldManifestPartials(in cacheFolder: URL, cutoff: Date = Date().addingTimeInterval(-3600)) {
+        // Stream names so the common case (thousands of cached assets) needs no URLs or metadata.
+        guard let directory = opendir(cacheFolder.path) else {
             return
         }
-        for url in files {
-            let name = url.lastPathComponent
-            guard Self.isStaleUpdaterTempFileName(name) else {
+        defer { closedir(directory) }
+
+        while let entry = readdir(directory) {
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(bytes: $0.prefix(length), encoding: .utf8)
+            }
+            guard let name, isStaleUpdaterTempFileName(name) else {
                 continue
             }
-            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            if modified < cutoff {
+            autoreleasepool {
+                let url = cacheFolder.appendingPathComponent(name, isDirectory: false)
+                guard let values = try? url.resourceValues(forKeys: [.isHiddenKey, .contentModificationDateKey]),
+                      values.isHidden == false, let modified = values.contentModificationDate, modified < cutoff else {
+                    return
+                }
                 try? FileManager.default.removeItem(at: url)
             }
         }
@@ -3086,7 +3092,7 @@ import UIKit
             try checkDiskSpace(estimatedSize: Self.manifestDiskEstimate(fileCount: manifest.count))
 
             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
-            cleanupOldManifestPartials()
+            Self.cleanupOldManifestPartials(in: cacheFolder)
             try FileManager.default.createDirectory(at: destFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
             reportFailure(error)
