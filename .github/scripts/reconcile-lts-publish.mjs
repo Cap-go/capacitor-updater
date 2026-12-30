@@ -22,6 +22,8 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -98,6 +100,7 @@ const TRANSIENT_STEP_PATTERNS = [
 const ATTENTION_COMMENT_MARKER = '<!-- lts-reconcile-comment -->';
 const ATTENTION_STATE_MARKER_RE = /<!-- lts-reconcile-state:([^\n]+) -->/;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
 const DETERMINISTIC_PUBLISH_STEP_PATTERNS = [
   /^Pick npm dist-tag$/,
@@ -143,7 +146,9 @@ export function shouldReconcileV9BackportPrs(branchFilter, runV9Backport = true)
 }
 
 export function parseMajorFromBranch(branch) {
-  const match = String(branch || '').trim().match(/^v(\d+)$/);
+  const match = String(branch || '')
+    .trim()
+    .match(/^v(\d+)$/);
   return match ? Number(match[1]) : null;
 }
 
@@ -214,9 +219,7 @@ export function selectPrCiRun(workflowRuns, { prNumber, headSha, headRefName, ba
       Array.isArray(run.pull_requests) &&
       run.pull_requests.some(
         (pr) =>
-          Number(pr?.number) === expectedPrNumber &&
-          pr?.head?.ref === headRefName &&
-          pr?.base?.ref === baseRefName,
+          Number(pr?.number) === expectedPrNumber && pr?.head?.ref === headRefName && pr?.base?.ref === baseRefName,
       )
     );
   });
@@ -262,7 +265,13 @@ export function tallyCommitStatuses(statusPages) {
     }
     const existingId = Number(existing.id || 0);
     const candidateId = Number(st.id || 0);
-    if (Number.isFinite(existingId) && Number.isFinite(candidateId) && existingId > 0 && candidateId > 0 && existingId !== candidateId) {
+    if (
+      Number.isFinite(existingId) &&
+      Number.isFinite(candidateId) &&
+      existingId > 0 &&
+      candidateId > 0 &&
+      existingId !== candidateId
+    ) {
       if (candidateId > existingId) {
         latestByContext.set(key, st);
       }
@@ -297,7 +306,7 @@ export function buildAttentionStateMarker({ branch, version, headSha, reason, ru
     reason: String(reason || ''),
     runId: String(runId || ''),
     distTag: String(distTagValue || ''),
-  }).replace(/--/g, '\\u002d\\u002d');
+  }).replaceAll('--', String.raw`\u002d\u002d`);
   return `<!-- lts-reconcile-state:${payload} -->`;
 }
 
@@ -307,7 +316,9 @@ function extractAttentionStateMarker(text) {
 }
 
 function normalizeBodyForCompare(text) {
-  return String(text || '').replace(/\r\n/g, '\n').trim();
+  return String(text || '')
+    .replaceAll('\r\n', '\n')
+    .trim();
 }
 
 export function shouldSkipAttentionComment({ issueBody = '', comments = [], nextBody = '' }) {
@@ -344,11 +355,19 @@ export function isPublishedHeadVerified(publishedHeads, { headRefName, headRefOi
     return false;
   }
   const recHeadSha = String(record.headSha || '').trim();
-  const recSourceSha = String(record.sourceSha || '').trim().toLowerCase();
+  const recSourceSha = String(record.sourceSha || '')
+    .trim()
+    .toLowerCase();
   if (!FULL_SHA_RE.test(recHeadSha) || recHeadSha !== headRefOid) {
     return false;
   }
-  if (!FULL_SHA_RE.test(recSourceSha) || recSourceSha !== String(sourceSha || '').trim().toLowerCase()) {
+  if (
+    !FULL_SHA_RE.test(recSourceSha) ||
+    recSourceSha !==
+      String(sourceSha || '')
+        .trim()
+        .toLowerCase()
+  ) {
     return false;
   }
   const recPrNumber = String(record.prNumber ?? '').trim();
@@ -363,13 +382,144 @@ function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
+export function parseSemverInfo(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match = SEMVER_RE.exec(value);
+  if (!match) {
+    return null;
+  }
+  return {
+    version: value,
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] || '',
+    stable: Boolean(parseVersionTriple(value)),
+  };
+}
+
+export function getVersionTagNames(version) {
+  const normalized = String(version || '')
+    .trim()
+    .replace(/^v/, '');
+  if (!normalized) {
+    return [];
+  }
+  return [normalized, `v${normalized}`];
+}
+
+function hasUsableNpmVersionsMap(versions) {
+  if (!isPlainObject(versions)) {
+    return false;
+  }
+  const entries = Object.entries(versions);
+  if (entries.length === 0) {
+    return false;
+  }
+  return entries.every(([ver, info]) => Boolean(parseSemverInfo(ver)) && isPlainObject(info));
+}
+
+function hasUsableNpmDistTagsMap(distTags) {
+  if (!isPlainObject(distTags)) {
+    return false;
+  }
+  const entries = Object.entries(distTags);
+  if (entries.length === 0) {
+    return false;
+  }
+  return entries.every(([tag, ver]) => Boolean(tag) && typeof ver === 'string' && Boolean(parseSemverInfo(ver)));
+}
+
+export function inspectTargetNpmChannel({
+  distTags = null,
+  distTagVersion = undefined,
+  hasChannel = undefined,
+  npmTag = '',
+  expectedMajor = null,
+} = {}) {
+  let present;
+  let rawValue;
+  if (isPlainObject(distTags) && npmTag) {
+    present = Object.hasOwn(distTags, npmTag);
+    rawValue = present ? distTags[npmTag] : undefined;
+  } else {
+    present = hasChannel === true || (distTagVersion !== undefined && distTagVersion !== null && distTagVersion !== '');
+    rawValue = distTagVersion;
+  }
+  if (!present) {
+    return {
+      present: false,
+      valid: true,
+      malformed: false,
+      wrongMajor: false,
+      notStable: false,
+      version: '',
+      reason: '',
+    };
+  }
+  if (typeof rawValue !== 'string') {
+    return {
+      present: true,
+      valid: false,
+      malformed: true,
+      wrongMajor: false,
+      notStable: false,
+      version: '',
+      reason: 'npm-metadata-unavailable',
+    };
+  }
+  const info = parseSemverInfo(rawValue);
+  if (!info) {
+    return {
+      present: true,
+      valid: false,
+      malformed: true,
+      wrongMajor: false,
+      notStable: false,
+      version: '',
+      reason: 'npm-metadata-unavailable',
+    };
+  }
+  const resolvedMajor =
+    expectedMajor !== undefined && expectedMajor !== null && expectedMajor !== '' ? Number(expectedMajor) : null;
+  if (resolvedMajor != null && Number.isInteger(resolvedMajor) && info.major !== resolvedMajor) {
+    return {
+      present: true,
+      valid: false,
+      malformed: false,
+      wrongMajor: true,
+      notStable: false,
+      version: info.version,
+      reason: 'dist-tag-wrong-major',
+    };
+  }
+  if (!info.stable) {
+    return {
+      present: true,
+      valid: false,
+      malformed: false,
+      wrongMajor: false,
+      notStable: true,
+      version: info.version,
+      reason: 'dist-tag-not-stable',
+    };
+  }
+  return {
+    present: true,
+    valid: true,
+    malformed: false,
+    wrongMajor: false,
+    notStable: false,
+    version: info.version,
+    reason: 'ok',
+  };
+}
+
 export function isUsableNpmMetadata(meta) {
   return Boolean(
-    isPlainObject(meta) &&
-      isPlainObject(meta.versions) &&
-      Object.keys(meta.versions).length > 0 &&
-      isPlainObject(meta.distTags) &&
-      Object.keys(meta.distTags).length > 0,
+    isPlainObject(meta) && hasUsableNpmVersionsMap(meta.versions) && hasUsableNpmDistTagsMap(meta.distTags),
   );
 }
 
@@ -380,11 +530,11 @@ export function normalizeNpmPackageMetadata(data, pkgName = '') {
   }
   const versions = data.versions;
   const distTags = data['dist-tags'];
-  if (!isPlainObject(versions) || Object.keys(versions).length === 0) {
-    throw new Error(`Malformed npm registry response${label}: missing or empty versions map`);
+  if (!hasUsableNpmVersionsMap(versions)) {
+    throw new Error(`Malformed npm registry response${label}: missing, empty, or invalid versions map`);
   }
-  if (!isPlainObject(distTags) || Object.keys(distTags).length === 0) {
-    throw new Error(`Malformed npm registry response${label}: missing or empty dist-tags map`);
+  if (!hasUsableNpmDistTagsMap(distTags)) {
+    throw new Error(`Malformed npm registry response${label}: missing, empty, or invalid dist-tags map`);
   }
   return { distTags, versions };
 }
@@ -394,25 +544,33 @@ export function isCandidateVersionAllowedByNpm({
   targetMajor,
   npmVersions,
   npmDistTagVersion = '',
+  hasNpmDistTag = false,
 }) {
-  if (!isPlainObject(npmVersions) || Object.keys(npmVersions).length === 0) {
+  if (!hasUsableNpmVersionsMap(npmVersions)) {
     return { ok: false, reason: 'npm-metadata-unavailable' };
   }
-  if (Object.prototype.hasOwnProperty.call(npmVersions, headVersion)) {
+  const channel = inspectTargetNpmChannel({
+    distTagVersion: npmDistTagVersion,
+    hasChannel:
+      hasNpmDistTag || (npmDistTagVersion !== undefined && npmDistTagVersion !== null && npmDistTagVersion !== ''),
+    expectedMajor: targetMajor,
+  });
+  if (channel.present && !channel.valid) {
+    if (channel.malformed) {
+      return { ok: false, reason: 'npm-metadata-unavailable' };
+    }
+    if (channel.wrongMajor) {
+      return { ok: false, reason: 'npm-dist-tag-wrong-major' };
+    }
+    return { ok: false, reason: 'npm-dist-tag-not-stable' };
+  }
+  if (channel.present && channel.valid && compareSemver(headVersion, channel.version) <= 0) {
+    return { ok: false, reason: 'version-not-above-npm-dist-tag' };
+  }
+  if (Object.hasOwn(npmVersions, headVersion)) {
     return { ok: false, reason: 'version-already-on-npm' };
   }
   const majorNum = Number(targetMajor);
-  if (npmDistTagVersion) {
-    const distTagParsed = parseVersionTriple(npmDistTagVersion);
-    if (distTagParsed && Number.isInteger(majorNum)) {
-      if (distTagParsed[0] !== majorNum) {
-        return { ok: false, reason: 'npm-dist-tag-wrong-major' };
-      }
-      if (compareSemver(headVersion, npmDistTagVersion) <= 0) {
-        return { ok: false, reason: 'version-not-above-npm-dist-tag' };
-      }
-    }
-  }
   if (Number.isInteger(majorNum)) {
     for (const publishedVer of Object.keys(npmVersions)) {
       const parsed = parseVersionTriple(publishedVer);
@@ -432,7 +590,9 @@ export function findHighestTagForMajor(existingTags, targetMajor) {
   let bestTag = null;
   let bestParsed = null;
   for (const rawTag of existingTags) {
-    const normalized = String(rawTag || '').trim().replace(/^v/, '');
+    const normalized = String(rawTag || '')
+      .trim()
+      .replace(/^v/, '');
     const parsed = parseVersionTriple(normalized);
     if (!parsed || parsed[0] !== majorNum) {
       continue;
@@ -604,8 +764,7 @@ export function findPriorStageSuccess(matchingPublishRuns) {
     if (!run) {
       continue;
     }
-    const runAtMs =
-      Date.parse(run.updatedAt || run.updated_at || run.createdAt || run.created_at || '') || 0;
+    const runAtMs = Date.parse(run.updatedAt || run.updated_at || run.createdAt || run.created_at || '') || 0;
     const classified = classifyPublishRunFailure(run.failedJobs || [], run.conclusion);
     const succeeded =
       run.stageSucceeded === true ||
@@ -654,6 +813,7 @@ export function evaluateBackportPrForReconcile(pr, context) {
     pendingChecks = 0,
     npmVersions = null,
     npmDistTagVersion = '',
+    hasNpmDistTag = false,
     requireNpmCheck = false,
   } = context || {};
 
@@ -726,17 +886,13 @@ export function evaluateBackportPrForReconcile(pr, context) {
       return { action: 'skip', reason: 'source-rejected' };
     }
   }
-  if (
-    pr.changedFilesCount != null &&
-    pr.fetchedFilesCount != null &&
-    pr.fetchedFilesCount !== pr.changedFilesCount
-  ) {
+  if (pr.changedFilesCount != null && pr.fetchedFilesCount != null && pr.fetchedFilesCount !== pr.changedFilesCount) {
     return { action: 'skip', reason: 'changed-files-count-mismatch' };
   }
   if (!Array.isArray(pr.changedFiles) || pr.changedFiles.length === 0) {
     return { action: 'skip', reason: 'no-changed-files' };
   }
-  if (pr.changedFiles.some((file) => String(file).replace(/\\/g, '/') === 'BACKPORT_CONFLICT.md')) {
+  if (pr.changedFiles.some((file) => String(file).replaceAll('\\', '/') === 'BACKPORT_CONFLICT.md')) {
     return { action: 'skip', reason: 'conflict-marker-present' };
   }
   const touchedProtected = pr.changedFiles.find((file) => isProtectedFile(file, protectedPaths));
@@ -751,18 +907,19 @@ export function evaluateBackportPrForReconcile(pr, context) {
   if (!headParsed || headParsed[0] !== Number(targetMajor)) {
     return { action: 'skip', reason: 'invalid-head-version' };
   }
-  if (existingTags.has(pr.headVersion)) {
+  if (existingTags.has(pr.headVersion) || existingTags.has(`v${pr.headVersion}`)) {
     return { action: 'skip', reason: 'version-already-tagged' };
   }
   if (compareVersionTriples(headParsed, parseVersionTriple(versionFloor)) <= 0) {
     return { action: 'skip', reason: 'stale-head-version' };
   }
-  if (requireNpmCheck || npmVersions !== null || npmDistTagVersion) {
+  if (requireNpmCheck || npmVersions !== null || hasNpmDistTag || npmDistTagVersion) {
     const npmCheck = isCandidateVersionAllowedByNpm({
       headVersion: pr.headVersion,
       targetMajor,
       npmVersions,
       npmDistTagVersion,
+      hasNpmDistTag,
     });
     if (!npmCheck.ok) {
       return { action: 'skip', reason: npmCheck.reason };
@@ -831,7 +988,10 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     headCommittedAtMs = 0,
     version,
     tagExists = false,
+    tagNames = [],
+    tagCommitByName = null,
     tagCommitSha = '',
+    tagConflict = false,
     tagCreatedAtMs = 0,
     npmVersions = {},
     npmDistTags = {},
@@ -854,17 +1014,26 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     return { action: 'open-issue', reason: 'invalid-package-version', branch, version, headSha };
   }
 
-  const matchingBumpRuns = (bumpRuns || []).filter((run) => !headSha || run.headSha === headSha || run.head_sha === headSha);
-  const published = Boolean(npmVersions && Object.prototype.hasOwnProperty.call(npmVersions, version));
-  const distTagVersion = npmDistTags ? npmDistTags[npmTag] : '';
-  const distTagParsed = parseVersionTriple(distTagVersion);
-  const distTagWrongMajor = Boolean(
-    distTagVersion && distTagParsed && resolvedMajor != null && distTagParsed[0] !== resolvedMajor,
+  if (
+    !isPlainObject(npmVersions) ||
+    Object.entries(npmVersions).some(([ver, info]) => !parseSemverInfo(ver) || !isPlainObject(info))
+  ) {
+    return { action: 'wait', reason: 'npm-metadata-unavailable', branch, version, headSha, npmTag };
+  }
+  const channel = inspectTargetNpmChannel({ distTags: npmDistTags, npmTag, expectedMajor: resolvedMajor });
+  if (channel.present && channel.malformed) {
+    return { action: 'wait', reason: 'npm-metadata-unavailable', branch, version, headSha, npmTag };
+  }
+
+  const matchingBumpRuns = (bumpRuns || []).filter(
+    (run) => !headSha || run.headSha === headSha || run.head_sha === headSha,
   );
-  if (!published && distTagWrongMajor) {
+  const published = Object.hasOwn(npmVersions, version);
+  const distTagVersion = channel.version;
+  if (!published && channel.present && !channel.valid) {
     return {
       action: 'open-issue',
-      reason: 'dist-tag-wrong-major',
+      reason: channel.reason,
       branch,
       version,
       headSha,
@@ -873,23 +1042,15 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     };
   }
   const distTagStrictlyNewer = Boolean(
-    !published &&
-      !distTagWrongMajor &&
-      distTagVersion &&
-      distTagParsed &&
-      resolvedMajor != null &&
-      distTagParsed[0] === resolvedMajor &&
-      compareSemver(distTagVersion, version) > 0,
+    !published && channel.present && channel.valid && compareSemver(distTagVersion, version) > 0,
   );
   const hasNewerPublishedSameMajor = Boolean(
     !published &&
-      resolvedMajor != null &&
-      npmVersions &&
-      typeof npmVersions === 'object' &&
-      Object.keys(npmVersions).some((ver) => {
-        const parsed = parseVersionTriple(ver);
-        return parsed && parsed[0] === resolvedMajor && compareSemver(ver, version) > 0;
-      }),
+    resolvedMajor != null &&
+    Object.keys(npmVersions).some((ver) => {
+      const parsed = parseVersionTriple(ver);
+      return parsed && parsed[0] === resolvedMajor && compareSemver(ver, version) > 0;
+    }),
   );
   if (distTagStrictlyNewer || hasNewerPublishedSameMajor) {
     return {
@@ -957,14 +1118,18 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     };
   }
 
-  const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor: resolvedMajor });
+  const distTagCurrent = isDistTagSatisfyingVersion({
+    distTagVersion: channel.valid ? distTagVersion : '',
+    version,
+    expectedMajor: resolvedMajor,
+  });
   if (published && distTagCurrent) {
     return { action: 'ok', reason: 'published', branch, version, headSha, npmTag, distTagVersion };
   }
-  if (published && distTagWrongMajor) {
+  if (published && channel.present && !channel.valid) {
     return {
       action: 'open-issue',
-      reason: 'dist-tag-wrong-major',
+      reason: channel.reason,
       branch,
       version,
       headSha,
@@ -973,21 +1138,40 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     };
   }
 
-  const matchingPublishRuns = (publishRuns || []).filter((run) => {
-    const runBranch = run.headBranch ?? run.head_branch;
-    return runBranch === version;
-  });
+  const tagCommitValues = isPlainObject(tagCommitByName)
+    ? [...new Set(Object.values(tagCommitByName).filter((sha) => FULL_SHA_RE.test(String(sha || ''))))]
+    : [];
+  const hasTagConflict = Boolean(tagConflict) || tagCommitValues.length > 1;
+  if (hasTagConflict) {
+    return { action: 'open-issue', reason: 'conflicting-release-tags', branch, version, headSha };
+  }
+
+  const allowedPublishBranches = new Set(getVersionTagNames(version));
+  const matchingPublishRuns = (publishRuns || []).filter((run) =>
+    allowedPublishBranches.has(String(run.headBranch ?? run.head_branch ?? '')),
+  );
   if (matchingPublishRuns.some((run) => ACTIVE_RUN_STATUSES.has(String(run.status || '').toLowerCase()))) {
     return { action: 'wait', reason: 'publish-in-progress', branch, version, headSha };
   }
-  const latestPublish = pickLatestRun(matchingPublishRuns);
+  const existingTagSet = new Set(Array.isArray(tagNames) ? tagNames : []);
+  const liveTagRuns =
+    existingTagSet.size > 0
+      ? matchingPublishRuns.filter((run) => existingTagSet.has(String(run.headBranch ?? run.head_branch ?? '')))
+      : [];
+  const latestPublish = pickLatestRun(liveTagRuns.length > 0 ? liveTagRuns : matchingPublishRuns);
   const priorStage = findPriorStageSuccess(matchingPublishRuns);
 
   if (published && !distTagCurrent) {
     const latestPublishAtMs =
       priorStage.atMs ||
       (latestPublish
-        ? Date.parse(latestPublish.updatedAt || latestPublish.updated_at || latestPublish.createdAt || latestPublish.created_at || '') || 0
+        ? Date.parse(
+            latestPublish.updatedAt ||
+              latestPublish.updated_at ||
+              latestPublish.createdAt ||
+              latestPublish.created_at ||
+              '',
+          ) || 0
         : 0);
     if (latestPublishAtMs > 0 && nowMs - latestPublishAtMs < publishGraceMs) {
       return {
@@ -1036,43 +1220,57 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   const publishConclusion = String(latestPublish.conclusion || '').toLowerCase();
   const publishAttempt = Number(latestPublish.runAttempt ?? latestPublish.run_attempt ?? 1);
   const latestPublishSha = String(latestPublish.headSha ?? latestPublish.head_sha ?? '');
-  if (tagCommitSha && latestPublishSha !== tagCommitSha) {
-    return {
-      action: 'open-issue',
-      reason: 'publish-tag-sha-mismatch',
-      branch,
-      version,
-      headSha,
-      tagCommitSha,
-      runId: String(latestPublish.id),
-    };
-  }
-  if (FAILED_RUN_CONCLUSIONS.has(publishConclusion)) {
-    if (priorStage.found) {
-      if (priorStage.atMs > 0 && nowMs - priorStage.atMs < publishGraceMs) {
-        return {
-          action: 'wait',
-          reason: 'awaiting-npm-stage-approval-after-post-stage-failure',
-          branch,
-          version,
-          headSha,
-          runId: priorStage.runId || String(latestPublish.id),
-        };
-      }
+  const selectedTagName = String(latestPublish.headBranch ?? latestPublish.head_branch ?? version);
+  const expectedTagSha = (isPlainObject(tagCommitByName) && tagCommitByName[selectedTagName]) || tagCommitSha;
+  if (FAILED_RUN_CONCLUSIONS.has(publishConclusion) && priorStage.found) {
+    if (priorStage.atMs > 0 && nowMs - priorStage.atMs < publishGraceMs) {
       return {
-        action: 'open-issue',
-        reason: 'post-stage-publish-failure',
+        action: 'wait',
+        reason: 'awaiting-npm-stage-approval-after-post-stage-failure',
         branch,
         version,
         headSha,
         runId: priorStage.runId || String(latestPublish.id),
       };
     }
+    return {
+      action: 'open-issue',
+      reason: 'post-stage-publish-failure',
+      branch,
+      version,
+      headSha,
+      runId: priorStage.runId || String(latestPublish.id),
+    };
+  }
+  if (existingTagSet.size > 0 && !existingTagSet.has(selectedTagName)) {
+    return {
+      action: 'open-issue',
+      reason: 'publish-tag-sha-mismatch',
+      branch,
+      version,
+      headSha,
+      tagCommitSha: expectedTagSha,
+      runId: String(latestPublish.id),
+    };
+  }
+  if (expectedTagSha && latestPublishSha !== expectedTagSha) {
+    return {
+      action: 'open-issue',
+      reason: 'publish-tag-sha-mismatch',
+      branch,
+      version,
+      headSha,
+      tagCommitSha: expectedTagSha,
+      runId: String(latestPublish.id),
+    };
+  }
+  if (FAILED_RUN_CONCLUSIONS.has(publishConclusion)) {
     const classification = classifyPublishRunFailure(latestPublish.failedJobs || [], publishConclusion);
     if (publishAttempt < maxRerunAttempts && classification.retryable) {
       return {
         action: classification.mode === 'full' ? 'rerun-publish' : 'rerun-failed-publish',
         runId: String(latestPublish.id),
+        runTagName: selectedTagName,
         runHeadSha: latestPublishSha,
         runAttempt: publishAttempt,
         branch,
@@ -1093,9 +1291,23 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     };
   }
   if (publishConclusion === 'success') {
-    const completedAtMs = Date.parse(latestPublish.updatedAt || latestPublish.updated_at || latestPublish.createdAt || latestPublish.created_at || '') || 0;
+    const completedAtMs =
+      Date.parse(
+        latestPublish.updatedAt ||
+          latestPublish.updated_at ||
+          latestPublish.createdAt ||
+          latestPublish.created_at ||
+          '',
+      ) || 0;
     if (completedAtMs > 0 && nowMs - completedAtMs < publishGraceMs) {
-      return { action: 'wait', reason: 'awaiting-npm-stage-approval', branch, version, headSha, runId: String(latestPublish.id) };
+      return {
+        action: 'wait',
+        reason: 'awaiting-npm-stage-approval',
+        branch,
+        version,
+        headSha,
+        runId: String(latestPublish.id),
+      };
     }
   }
   return {
@@ -1108,7 +1320,11 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
   };
 }
 
-function runCmd(cmd, args, { cwd = REPO_ROOT, env = process.env, timeout = DEFAULT_CMD_TIMEOUT_MS, secrets = [] } = {}) {
+function runCmd(
+  cmd,
+  args,
+  { cwd = REPO_ROOT, env = process.env, timeout = DEFAULT_CMD_TIMEOUT_MS, secrets = [] } = {},
+) {
   const res = spawnSync(cmd, args, {
     cwd,
     env,
@@ -1133,7 +1349,9 @@ function runGit(args, opts = {}) {
 function runGhJson(args, opts = {}) {
   const res = runCmd('gh', args, opts);
   if (!res.ok) {
-    throw new Error(`gh ${args.slice(0, 3).join(' ')} failed: ${redactSecrets(formatCommandOutput(res, 500), opts.secrets || [])}`);
+    throw new Error(
+      `gh ${args.slice(0, 3).join(' ')} failed: ${redactSecrets(formatCommandOutput(res, 500), opts.secrets || [])}`,
+    );
   }
   const text = res.stdout.trim();
   return text ? JSON.parse(text) : null;
@@ -1267,9 +1485,71 @@ function fetchRemoteTagInfo(repoSlug, tag, ghEnv, secrets) {
   throw new Error(`Failed checking remote tag ${tag}: ${output}`);
 }
 
+function fetchLiveReleaseTags({ repoSlug, version, ghEnv, secrets, fetchTagInfo = fetchRemoteTagInfo }) {
+  const tagNames = [];
+  const tagCommitByName = {};
+  for (const tagName of getVersionTagNames(version)) {
+    const info = fetchTagInfo(repoSlug, tagName, ghEnv, secrets);
+    if (info?.exists) {
+      tagNames.push(tagName);
+      if (FULL_SHA_RE.test(String(info.commitSha || ''))) {
+        tagCommitByName[tagName] = String(info.commitSha);
+      }
+    }
+  }
+  const uniqueShas = [...new Set(Object.values(tagCommitByName))];
+  const tagConflict = tagNames.length > 1 && uniqueShas.length > 1;
+  const tagCommitSha = !tagConflict && uniqueShas.length === 1 ? uniqueShas[0] : '';
+  return { tagExists: tagNames.length > 0, tagNames, tagCommitByName, tagCommitSha, tagConflict };
+}
+
+function resolveTagCommitsForMatchingNames({
+  repoSlug,
+  repoRoot,
+  tagNames,
+  tagObjects,
+  initialTagCommitByName = {},
+  ghEnv,
+  secrets,
+  fetchTagInfo = null,
+}) {
+  const tagCommitByName = {};
+  for (const tagName of tagNames) {
+    if (FULL_SHA_RE.test(String(initialTagCommitByName[tagName] || ''))) {
+      tagCommitByName[tagName] = String(initialTagCommitByName[tagName]);
+      continue;
+    }
+    if (tagObjects?.has(tagName)) {
+      const peeledSha = peelRemoteTagObject(repoSlug, tagObjects.get(tagName), ghEnv, secrets);
+      if (!peeledSha) {
+        throw new Error(`Tag ${tagName} does not peel to a commit SHA`);
+      }
+      tagCommitByName[tagName] = peeledSha;
+      continue;
+    }
+    if (typeof fetchTagInfo === 'function') {
+      const info = fetchTagInfo(repoSlug, tagName, ghEnv, secrets);
+      if (info?.exists && FULL_SHA_RE.test(String(info.commitSha || ''))) {
+        tagCommitByName[tagName] = String(info.commitSha);
+        continue;
+      }
+    }
+    const localTagShaRes = runGit(['rev-parse', `refs/tags/${tagName}^{commit}`], { cwd: repoRoot });
+    const localTagSha = localTagShaRes.ok ? localTagShaRes.stdout.trim() : '';
+    if (FULL_SHA_RE.test(localTagSha)) {
+      tagCommitByName[tagName] = localTagSha;
+    }
+  }
+  const uniqueShas = [...new Set(Object.values(tagCommitByName))];
+  const tagConflict = tagNames.length > 1 && uniqueShas.length > 1;
+  const tagCommitSha = !tagConflict && uniqueShas.length === 1 ? uniqueShas[0] : '';
+  return { tagCommitByName, tagCommitSha, tagConflict };
+}
+
 export function verifyLiveTagForPublishRetry({
   repoSlug,
   version,
+  selectedRunTagName = '',
   selectedRunHeadSha,
   ghEnv,
   secrets,
@@ -1279,12 +1559,26 @@ export function verifyLiveTagForPublishRetry({
   if (!FULL_SHA_RE.test(selectedSha)) {
     return { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: '' };
   }
-  const liveTag = fetchTagInfo(repoSlug, version, ghEnv, secrets);
+  const targetTagName = String(selectedRunTagName || version || '').trim();
+  const liveTag = fetchTagInfo(repoSlug, targetTagName, ghEnv, secrets);
   if (!liveTag?.exists || !FULL_SHA_RE.test(String(liveTag.commitSha || ''))) {
     return { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: '' };
   }
   if (liveTag.commitSha !== selectedSha) {
     return { ok: false, reason: 'publish-tag-sha-mismatch', liveTagCommitSha: liveTag.commitSha };
+  }
+  const siblingTagName = targetTagName.startsWith('v') ? targetTagName.slice(1) : `v${targetTagName}`;
+  const siblingTag = fetchTagInfo(repoSlug, siblingTagName, ghEnv, secrets);
+  if (
+    siblingTag?.exists &&
+    (!FULL_SHA_RE.test(String(siblingTag.commitSha || '')) || siblingTag.commitSha !== liveTag.commitSha)
+  ) {
+    return {
+      ok: false,
+      reason: 'conflicting-release-tags',
+      liveTagCommitSha: liveTag.commitSha,
+      siblingTagCommitSha: siblingTag.commitSha || '',
+    };
   }
   return { ok: true, liveTagCommitSha: liveTag.commitSha };
 }
@@ -1364,16 +1658,21 @@ export function verifyLiveBranchForBumpAction({
   if (!FULL_SHA_RE.test(liveBranchSha) || liveBranchSha !== expectedHeadSha) {
     return { ok: false, reason: 'branch-head-moved', liveBranchSha };
   }
-  const liveTag = fetchTagInfo(repoSlug, version, ghEnv, secrets);
-  if (liveTag?.exists) {
-    return { ok: false, reason: 'tag-appeared', liveBranchSha };
+  for (const tagName of getVersionTagNames(version)) {
+    const liveTag = fetchTagInfo(repoSlug, tagName, ghEnv, secrets);
+    if (liveTag?.exists) {
+      return { ok: false, reason: 'tag-appeared', liveBranchSha };
+    }
   }
   if (action === 'dispatch-bump') {
     const loadRuns =
       fetchBumpRuns ||
       (() => {
         const payload = runGhJson(
-          ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
+          [
+            'api',
+            `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`,
+          ],
           { env: ghEnv, secrets },
         );
         return Array.isArray(payload?.workflow_runs) ? payload.workflow_runs : [];
@@ -1400,10 +1699,14 @@ function fetchBackportQueueState(repoSlug, stateBranch, stateFile, ghEnv, secret
     .split('/')
     .map((segment) => encodeURIComponent(segment))
     .join('/');
-  const res = runCmd('gh', ['api', `repos/${repoSlug}/contents/${encodedPath}?ref=${encodeURIComponent(stateBranch)}`], {
-    env: ghEnv,
-    secrets,
-  });
+  const res = runCmd(
+    'gh',
+    ['api', `repos/${repoSlug}/contents/${encodedPath}?ref=${encodeURIComponent(stateBranch)}`],
+    {
+      env: ghEnv,
+      secrets,
+    },
+  );
   if (!res.ok) {
     const output = redactSecrets(formatCommandOutput(res, 300), secrets);
     if (/HTTP 404|\bNot Found\b|No commit found for the ref/i.test(output)) {
@@ -1442,10 +1745,10 @@ function fetchPrCloseOrReopenTimestampMs(repoSlug, prNumber, ghEnv, secrets) {
 }
 
 function inspectPublishRunJobs(repoSlug, runId, ghEnv, secrets) {
-  const pages = runGhPaginatedArray(
-    `repos/${repoSlug}/actions/runs/${runId}/jobs?filter=all&per_page=100`,
-    { env: ghEnv, secrets },
-  );
+  const pages = runGhPaginatedArray(`repos/${repoSlug}/actions/runs/${runId}/jobs?filter=all&per_page=100`, {
+    env: ghEnv,
+    secrets,
+  });
   const jobs = pages.flatMap((page) => (Array.isArray(page?.jobs) ? page.jobs : []));
   let stageSucceeded = false;
   let stageSucceededAtMs = 0;
@@ -1509,6 +1812,7 @@ export async function verifyLiveNpmForBranchMutation({
   expectedMajor,
   npmTag,
   tagExists,
+  checkLiveTagExists = null,
   fetchNpmMetadata = fetchNpmPackageMetadata,
 }) {
   let liveNpmMeta;
@@ -1520,21 +1824,28 @@ export async function verifyLiveNpmForBranchMutation({
   } catch {
     return { ok: false, action: 'wait', reason: 'npm-metadata-unavailable', liveNpmMeta: null };
   }
-  const livePublished = Object.prototype.hasOwnProperty.call(liveNpmMeta.versions, version);
-  const liveDistTag = liveNpmMeta.distTags[npmTag] || '';
-  const liveDistTagParsed = parseVersionTriple(liveDistTag);
   const resolvedMajor = expectedMajor != null && expectedMajor !== '' ? Number(expectedMajor) : null;
-  const liveDistTagWrongMajor = Boolean(
-    liveDistTag && liveDistTagParsed && resolvedMajor != null && liveDistTagParsed[0] !== resolvedMajor,
-  );
+  const channel = inspectTargetNpmChannel({
+    distTags: liveNpmMeta.distTags,
+    npmTag,
+    expectedMajor: resolvedMajor,
+  });
+  if (channel.present && channel.malformed) {
+    return { ok: false, action: 'wait', reason: 'npm-metadata-unavailable', liveNpmMeta: null };
+  }
+  const livePublished = Object.hasOwn(liveNpmMeta.versions, version);
   if (livePublished) {
-    if (!tagExists) {
+    let effectiveTagExists = Boolean(tagExists);
+    if (!effectiveTagExists && typeof checkLiveTagExists === 'function') {
+      effectiveTagExists = Boolean(checkLiveTagExists());
+    }
+    if (!effectiveTagExists) {
       return { ok: false, action: 'open-issue', reason: 'tag-missing-for-published-version', liveNpmMeta };
     }
-    if (liveDistTagWrongMajor) {
-      return { ok: false, action: 'open-issue', reason: 'dist-tag-wrong-major', liveNpmMeta };
+    if (channel.present && !channel.valid) {
+      return { ok: false, action: 'open-issue', reason: channel.reason, liveNpmMeta };
     }
-    if (isDistTagSatisfyingVersion({ distTagVersion: liveDistTag, version, expectedMajor: resolvedMajor })) {
+    if (isDistTagSatisfyingVersion({ distTagVersion: channel.version, version, expectedMajor: resolvedMajor })) {
       return { ok: false, action: 'ok', reason: 'published', liveNpmMeta };
     }
     return { ok: false, action: 'wait', reason: 'npm-published-during-run', liveNpmMeta };
@@ -1543,7 +1854,8 @@ export async function verifyLiveNpmForBranchMutation({
     headVersion: version,
     targetMajor: resolvedMajor,
     npmVersions: liveNpmMeta.versions,
-    npmDistTagVersion: liveDistTag,
+    npmDistTagVersion: channel.present ? liveNpmMeta.distTags[npmTag] : '',
+    hasNpmDistTag: channel.present,
   });
   if (!check.ok) {
     if (check.reason === 'npm-metadata-unavailable') {
@@ -1552,16 +1864,19 @@ export async function verifyLiveNpmForBranchMutation({
     if (check.reason === 'npm-dist-tag-wrong-major') {
       return { ok: false, action: 'open-issue', reason: 'dist-tag-wrong-major', liveNpmMeta };
     }
+    if (check.reason === 'npm-dist-tag-not-stable') {
+      return { ok: false, action: 'open-issue', reason: 'dist-tag-not-stable', liveNpmMeta };
+    }
     return { ok: false, action: 'open-issue', reason: 'npm-version-behind-dist-tag', liveNpmMeta };
   }
   return { ok: true, liveNpmMeta };
 }
 
 function summarizeRunJobs(repoSlug, runId, ghEnv, secrets) {
-  const pages = runGhPaginatedArray(
-    `repos/${repoSlug}/actions/runs/${runId}/jobs?filter=latest&per_page=100`,
-    { env: ghEnv, secrets },
-  );
+  const pages = runGhPaginatedArray(`repos/${repoSlug}/actions/runs/${runId}/jobs?filter=latest&per_page=100`, {
+    env: ghEnv,
+    secrets,
+  });
   const jobs = pages.flatMap((page) => (Array.isArray(page?.jobs) ? page.jobs : []));
   return jobs
     .filter((job) => FAILED_RUN_CONCLUSIONS.has(String(job?.conclusion || '').toLowerCase()))
@@ -1578,10 +1893,10 @@ function summarizeRunJobs(repoSlug, runId, ghEnv, secrets) {
 function countChecksOnCommit(repoSlug, headSha, ghEnv, secrets) {
   let failingChecks = 0;
   let pendingChecks = 0;
-  const checkPages = runGhPaginatedArray(
-    `repos/${repoSlug}/commits/${headSha}/check-runs?filter=latest&per_page=100`,
-    { env: ghEnv, secrets },
-  );
+  const checkPages = runGhPaginatedArray(`repos/${repoSlug}/commits/${headSha}/check-runs?filter=latest&per_page=100`, {
+    env: ghEnv,
+    secrets,
+  });
   const checkRuns = checkPages.flatMap((page) => (Array.isArray(page?.check_runs) ? page.check_runs : []));
   for (const run of checkRuns) {
     if (String(run.status || '').toLowerCase() !== 'completed') {
@@ -1595,10 +1910,10 @@ function countChecksOnCommit(repoSlug, headSha, ghEnv, secrets) {
       failingChecks += 1;
     }
   }
-  const statusPages = runGhPaginatedArray(
-    `repos/${repoSlug}/commits/${headSha}/status?per_page=100`,
-    { env: ghEnv, secrets },
-  );
+  const statusPages = runGhPaginatedArray(`repos/${repoSlug}/commits/${headSha}/status?per_page=100`, {
+    env: ghEnv,
+    secrets,
+  });
   const statusTallies = tallyCommitStatuses(statusPages);
   failingChecks += statusTallies.failingChecks;
   pendingChecks += statusTallies.pendingChecks;
@@ -1662,7 +1977,20 @@ function createOrUpdateAttentionIssue({ repoSlug, title, body, marker, titlePref
   }
   ensureAttentionLabels(repoSlug, ghEnv, secrets);
   const existingIssues = runGhJson(
-    ['issue', 'list', '--repo', repoSlug, '--state', 'open', '--label', 'lts-backport', '--limit', '100', '--json', 'number,title,body'],
+    [
+      'issue',
+      'list',
+      '--repo',
+      repoSlug,
+      '--state',
+      'open',
+      '--label',
+      'lts-backport',
+      '--limit',
+      '100',
+      '--json',
+      'number,title,body',
+    ],
     { env: ghEnv, secrets },
   );
   const matched = Array.isArray(existingIssues)
@@ -1696,7 +2024,20 @@ function createOrUpdateAttentionIssue({ repoSlug, title, body, marker, titlePref
   }
   const createRes = runCmd(
     'gh',
-    ['issue', 'create', '--repo', repoSlug, '--title', title, '--body', body, '--label', 'lts-backport', '--label', 'needs-attention'],
+    [
+      'issue',
+      'create',
+      '--repo',
+      repoSlug,
+      '--title',
+      title,
+      '--body',
+      body,
+      '--label',
+      'lts-backport',
+      '--label',
+      'needs-attention',
+    ],
     { env: ghEnv, secrets },
   );
   if (!createRes.ok) {
@@ -1779,10 +2120,10 @@ async function reconcileOpenBackportPrs({
       let headVersion = '';
       if (singleCommit) {
         try {
-          const pkgRes = runGhJson(
-            ['api', `repos/${repoSlug}/contents/package.json?ref=${headRefOid}`],
-            { env: ghEnv, secrets },
-          );
+          const pkgRes = runGhJson(['api', `repos/${repoSlug}/contents/package.json?ref=${headRefOid}`], {
+            env: ghEnv,
+            secrets,
+          });
           if (pkgRes?.content) {
             headVersion = JSON.parse(Buffer.from(pkgRes.content, 'base64').toString('utf8')).version || '';
           }
@@ -1816,6 +2157,8 @@ async function reconcileOpenBackportPrs({
       }
       const { failingChecks, pendingChecks } = countChecksOnCommit(repoSlug, headRefOid, ghEnv, secrets);
 
+      const usableNpmMeta = isUsableNpmMetadata(latestNpmMeta) ? latestNpmMeta : null;
+      const hasTargetNpmDistTag = usableNpmMeta != null && Object.hasOwn(usableNpmMeta.distTags, targetNpmTag);
       const decision = evaluateBackportPrForReconcile(
         {
           number: prNumber,
@@ -1865,15 +2208,18 @@ async function reconcileOpenBackportPrs({
           failedJobs,
           failingChecks,
           pendingChecks,
-          npmVersions: isUsableNpmMetadata(latestNpmMeta) ? latestNpmMeta.versions : null,
-          npmDistTagVersion: isUsableNpmMetadata(latestNpmMeta) ? latestNpmMeta.distTags[targetNpmTag] || '' : '',
+          npmVersions: usableNpmMeta?.versions ?? null,
+          npmDistTagVersion: hasTargetNpmDistTag ? usableNpmMeta.distTags[targetNpmTag] : '',
+          hasNpmDistTag: hasTargetNpmDistTag,
           requireNpmCheck: true,
         },
       );
 
       if (decision.action === 'merge') {
         if (merged) {
-          console.log(`Skipping auto-merge of PR #${prNumber} (${headRefName}): already merged PR #${merged} in this run.`);
+          console.log(
+            `Skipping auto-merge of PR #${prNumber} (${headRefName}): already merged PR #${merged} in this run.`,
+          );
           continue;
         }
         const liveTargetRes = runGhJson(['api', `repos/${repoSlug}/git/ref/heads/${targetBranch}`], {
@@ -1932,11 +2278,13 @@ async function reconcileOpenBackportPrs({
           console.log(`Skipping auto-merge of PR #${prNumber} (${headRefName}): live npm check failed (${msg}).`);
           continue;
         }
+        const liveHasTargetDistTag = Object.hasOwn(liveNpmMeta.distTags, targetNpmTag);
         const liveNpmCheck = isCandidateVersionAllowedByNpm({
           headVersion,
           targetMajor,
           npmVersions: liveNpmMeta.versions,
-          npmDistTagVersion: liveNpmMeta.distTags[targetNpmTag] || '',
+          npmDistTagVersion: liveHasTargetDistTag ? liveNpmMeta.distTags[targetNpmTag] : '',
+          hasNpmDistTag: liveHasTargetDistTag,
         });
         if (!liveNpmCheck.ok) {
           console.log(
@@ -1953,7 +2301,17 @@ async function reconcileOpenBackportPrs({
         }
         const mergeRes = runCmd(
           'gh',
-          ['pr', 'merge', String(prNumber), '--repo', repoSlug, '--merge', '--match-head-commit', headRefOid, '--delete-branch'],
+          [
+            'pr',
+            'merge',
+            String(prNumber),
+            '--repo',
+            repoSlug,
+            '--merge',
+            '--match-head-commit',
+            headRefOid,
+            '--delete-branch',
+          ],
           { env: ghEnv, secrets },
         );
         if (!mergeRes.ok) {
@@ -1963,7 +2321,9 @@ async function reconcileOpenBackportPrs({
           errors.push(errorMsg);
           continue;
         }
-        console.log(`Auto-merged clean backport PR #${prNumber} (${headRefName}, ${headVersion}) onto ${targetBranch}.`);
+        console.log(
+          `Auto-merged clean backport PR #${prNumber} (${headRefName}, ${headVersion}) onto ${targetBranch}.`,
+        );
         merged = String(prNumber);
         continue;
       }
@@ -2003,7 +2363,17 @@ async function reconcileOpenBackportPrs({
   return { merged, rerunIds, errors, latestNpmMeta };
 }
 
-function formatAttentionIssueBody({ repoSlug, branch, version, headSha, npmTag, reason, runId, distTagValue, errorDetail }) {
+function formatAttentionIssueBody({
+  repoSlug,
+  branch,
+  version,
+  headSha,
+  npmTag,
+  reason,
+  runId,
+  distTagValue,
+  errorDetail,
+}) {
   const marker = buildAttentionIssueMarker(branch, version);
   const stateMarker = buildAttentionStateMarker({ branch, version, headSha, reason, runId, distTagValue });
   return [
@@ -2015,7 +2385,7 @@ function formatAttentionIssueBody({ repoSlug, branch, version, headSha, npmTag, 
     `- Reason: \`${reason}\``,
     runId ? `- Related workflow run: https://github.com/${repoSlug}/actions/runs/${runId}` : '',
     `- Current npm \`${npmTag}\`: \`${distTagValue || 'missing'}\``,
-    errorDetail ? `- Error detail: \`${errorDetail.replace(/`/g, "'")}\`` : '',
+    errorDetail ? `- Error detail: \`${errorDetail.replaceAll('`', "'")}\`` : '',
     '',
     'Reconciliation stopped automatically retrying to avoid masking a non-transient failure.',
   ]
@@ -2023,7 +2393,21 @@ function formatAttentionIssueBody({ repoSlug, branch, version, headSha, npmTag, 
     .join('\n');
 }
 
-function reportBranchAttention({ repoSlug, branch, version, headSha, npmTag, reason, runId, distTagValue, errorDetail, ghEnv, secrets, dryRun, errors }) {
+function reportBranchAttention({
+  repoSlug,
+  branch,
+  version,
+  headSha,
+  npmTag,
+  reason,
+  runId,
+  distTagValue,
+  errorDetail,
+  ghEnv,
+  secrets,
+  dryRun,
+  errors,
+}) {
   const titlePrefix = `LTS release ${branch} (${version}) needs attention`;
   const title = `⚠️ ${titlePrefix}: ${reason}`;
   const body = formatAttentionIssueBody({
@@ -2076,7 +2460,9 @@ export async function reconcileLtsReleases(options = {}) {
   const recentCommitGraceMs = Number(reconcileCfg.recentCommitGraceSeconds ?? 120) * 1000;
   const nowMs = options.nowMs ?? Date.now();
 
-  const rootPkg = options.pkgName ? { name: options.pkgName } : readJsonFromGitRef(repoRoot, 'origin/main', 'package.json');
+  const rootPkg = options.pkgName
+    ? { name: options.pkgName }
+    : readJsonFromGitRef(repoRoot, 'origin/main', 'package.json');
   const pkgName = rootPkg?.name || '@capgo/capacitor-updater';
   let existingTags;
   let tagObjects = new Map();
@@ -2100,12 +2486,16 @@ export async function reconcileLtsReleases(options = {}) {
   } catch (err) {
     npmMeta = null;
     npmMetaError = err;
-    console.warn(`Warning: failed to fetch npm metadata for ${pkgName} before Phase 1: ${redactSecrets(err?.message || String(err), secrets)}`);
+    console.warn(
+      `Warning: failed to fetch npm metadata for ${pkgName} before Phase 1: ${redactSecrets(err?.message || String(err), secrets)}`,
+    );
   }
 
   // Phase 1: Reconcile open automated v9 -> v8 backport PRs
   let mergedPrOntoV8 = null;
+  let phase1Ran = false;
   if (shouldReconcileV9BackportPrs(branchFilter, runV9Backport)) {
+    phase1Ran = true;
     try {
       const prOutcome = await (options.reconcilePrs || reconcileOpenBackportPrs)({
         repoRoot,
@@ -2140,12 +2530,33 @@ export async function reconcileLtsReleases(options = {}) {
   }
 
   // Phase 2: Reconcile LTS branch tags and npm dist-tags
-  if (npmMetaError) {
-    throw npmMetaError;
-  }
   const orderedBranches = ['v8', 'v7', 'v6', 'v5'].filter(
     (b) => config.targets?.[b] && (branchFilter === 'all' || branchFilter === b),
   );
+  const remainingBranches = orderedBranches.filter((branch) => !(mergedPrOntoV8 && branch === 'v8'));
+  if (phase1Ran && remainingBranches.length > 0) {
+    try {
+      const refreshedNpmMeta = await fetchNpmMetadataFn(pkgName);
+      if (!isUsableNpmMetadata(refreshedNpmMeta)) {
+        throw new Error(`Malformed npm registry metadata for ${pkgName}`);
+      }
+      npmMeta = refreshedNpmMeta;
+      npmMetaError = null;
+    } catch (err) {
+      npmMeta = null;
+      npmMetaError = err;
+      console.warn(
+        `Warning: failed to refresh npm metadata for ${pkgName} before Phase 2: ${redactSecrets(err?.message || String(err), secrets)}`,
+      );
+    }
+  }
+  if (remainingBranches.length > 0 && npmMetaError) {
+    throw npmMetaError;
+  }
+  if (remainingBranches.length > 0 && (!npmMeta || !isUsableNpmMetadata(npmMeta))) {
+    throw new Error(`Malformed npm registry metadata for ${pkgName}`);
+  }
+  const fetchRemoteTagInfoFn = options.fetchRemoteTagInfo || fetchRemoteTagInfo;
 
   const results = [];
   for (const branch of orderedBranches) {
@@ -2194,40 +2605,64 @@ export async function reconcileLtsReleases(options = {}) {
       const branchPkg = readJsonFromGitRef(repoRoot, `origin/${branch}`, 'package.json');
       version = branchPkg?.version || '';
       const validVersion = isVersionMatchingMajor(version, expectedMajor);
-      let tagExists = Boolean(validVersion && existingTags.has(version));
+      let matchingTagNames = validVersion
+        ? getVersionTagNames(version).filter((tagName) => existingTags.has(tagName))
+        : [];
+      let tagExists = matchingTagNames.length > 0;
+      let tagCommitByName = {};
       let tagCommitSha = '';
-      const tagCreatedAtMs = tagExists ? getTagCreatedAtMs(repoRoot, version) : 0;
+      let tagConflict = false;
+      let tagCreatedAtMs = tagExists ? Math.max(0, ...matchingTagNames.map((t) => getTagCreatedAtMs(repoRoot, t))) : 0;
 
       let bumpRuns = [];
       let publishRuns = [];
       if (validVersion) {
-        const published = Object.prototype.hasOwnProperty.call(npmMeta.versions || {}, version);
-        const distTagVersion = npmMeta.distTags?.[npmTag] || '';
-        const distTagParsed = parseVersionTriple(distTagVersion);
-        const distTagWrongMajor = Boolean(
-          distTagVersion && distTagParsed && expectedMajor != null && distTagParsed[0] !== Number(expectedMajor),
-        );
+        const published = Object.hasOwn(npmMeta.versions, version);
+        const channel = inspectTargetNpmChannel({
+          distTags: npmMeta.distTags,
+          npmTag,
+          expectedMajor,
+        });
+        const distTagVersion = channel.version;
+        const channelInvalid = channel.present && !channel.valid;
         const distTagStrictlyNewer = Boolean(
-          !published &&
-            !distTagWrongMajor &&
-            distTagVersion &&
-            distTagParsed &&
-            expectedMajor != null &&
-            distTagParsed[0] === Number(expectedMajor) &&
-            compareSemver(distTagVersion, version) > 0,
+          !published && channel.present && channel.valid && compareSemver(distTagVersion, version) > 0,
         );
         const hasNewerPublishedSameMajor = Boolean(
           !published &&
-            expectedMajor != null &&
-            Object.keys(npmMeta.versions).some((ver) => {
-              const parsed = parseVersionTriple(ver);
-              return parsed && parsed[0] === Number(expectedMajor) && compareSemver(ver, version) > 0;
-            }),
+          expectedMajor != null &&
+          Object.keys(npmMeta.versions).some((ver) => {
+            const parsed = parseVersionTriple(ver);
+            return parsed && parsed[0] === Number(expectedMajor) && compareSemver(ver, version) > 0;
+          }),
         );
-        if (!distTagWrongMajor && !distTagStrictlyNewer && !hasNewerPublishedSameMajor && !(published && !tagExists)) {
+        if (published && !tagExists && !channel.malformed) {
+          const liveTags = fetchLiveReleaseTags({
+            repoSlug,
+            version,
+            ghEnv,
+            secrets,
+            fetchTagInfo: fetchRemoteTagInfoFn,
+          });
+          if (liveTags.tagExists) {
+            matchingTagNames = liveTags.tagNames;
+            tagExists = true;
+            tagCommitByName = liveTags.tagCommitByName;
+            tagCommitSha = liveTags.tagCommitSha;
+            tagConflict = liveTags.tagConflict;
+            for (const tagName of liveTags.tagNames) {
+              existingTags.add(tagName);
+            }
+            tagCreatedAtMs = Math.max(0, ...matchingTagNames.map((t) => getTagCreatedAtMs(repoRoot, t)));
+          }
+        }
+        if (!channelInvalid && !distTagStrictlyNewer && !hasNewerPublishedSameMajor && !(published && !tagExists)) {
           if (!tagExists) {
             const payload = runGhJson(
-              ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
+              [
+                'api',
+                `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`,
+              ],
               { env: ghEnv, secrets },
             );
             bumpRuns = (payload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
@@ -2237,50 +2672,87 @@ export async function reconcileLtsReleases(options = {}) {
               }
             }
             if (String(pickLatestRun(bumpRuns)?.conclusion || '').toLowerCase() === 'success') {
-              const remoteTag = fetchRemoteTagInfo(repoSlug, version, ghEnv, secrets);
-              if (remoteTag.exists) {
+              const liveTags = fetchLiveReleaseTags({
+                repoSlug,
+                version,
+                ghEnv,
+                secrets,
+                fetchTagInfo: fetchRemoteTagInfoFn,
+              });
+              if (liveTags.tagExists) {
+                matchingTagNames = liveTags.tagNames;
                 tagExists = true;
-                tagCommitSha = remoteTag.commitSha;
-                existingTags.add(version);
+                tagCommitByName = liveTags.tagCommitByName;
+                tagCommitSha = liveTags.tagCommitSha;
+                tagConflict = liveTags.tagConflict;
+                for (const tagName of liveTags.tagNames) {
+                  existingTags.add(tagName);
+                }
+                tagCreatedAtMs = Math.max(0, ...matchingTagNames.map((t) => getTagCreatedAtMs(repoRoot, t)));
               }
             }
           }
           if (tagExists) {
-            const distTagCurrent = isDistTagSatisfyingVersion({ distTagVersion, version, expectedMajor });
-            if ((!published || !distTagCurrent) && !(published && distTagWrongMajor)) {
-              if (!tagCommitSha) {
-                if (tagObjects.has(version)) {
-                  tagCommitSha = peelRemoteTagObject(repoSlug, tagObjects.get(version), ghEnv, secrets);
-                  if (!tagCommitSha) {
-                    throw new Error(`Tag ${version} does not peel to a commit SHA`);
-                  }
-                } else {
-                  const localTagShaRes = runGit(['rev-parse', `refs/tags/${version}^{commit}`], { cwd: repoRoot });
-                  const localTagSha = localTagShaRes.ok ? localTagShaRes.stdout.trim() : '';
-                  if (FULL_SHA_RE.test(localTagSha)) {
-                    tagCommitSha = localTagSha;
+            const distTagCurrent = isDistTagSatisfyingVersion({
+              distTagVersion: channel.valid ? distTagVersion : '',
+              version,
+              expectedMajor,
+            });
+            if ((!published || !distTagCurrent) && !(published && channelInvalid)) {
+              const resolved = resolveTagCommitsForMatchingNames({
+                repoSlug,
+                repoRoot,
+                tagNames: matchingTagNames,
+                tagObjects,
+                initialTagCommitByName: tagCommitByName,
+                ghEnv,
+                secrets,
+                fetchTagInfo: options.fetchRemoteTagInfo || null,
+              });
+              tagCommitByName = resolved.tagCommitByName;
+              tagCommitSha = resolved.tagCommitSha;
+              tagConflict = resolved.tagConflict;
+              if (!tagConflict) {
+                const seenRunIds = new Set();
+                for (const tagName of getVersionTagNames(version)) {
+                  const publishRunPages = runGhPaginatedArray(
+                    `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(tagName)}&per_page=100`,
+                    { env: ghEnv, secrets },
+                  );
+                  const branchRuns = publishRunPages.flatMap((page) =>
+                    Array.isArray(page?.workflow_runs) ? page.workflow_runs : [],
+                  );
+                  for (const run of branchRuns) {
+                    const runBranch = String(run?.head_branch ?? run?.headBranch ?? '');
+                    if (runBranch !== tagName) {
+                      continue;
+                    }
+                    const runId = String(run?.id ?? '');
+                    if (runId && seenRunIds.has(runId)) {
+                      continue;
+                    }
+                    if (runId) {
+                      seenRunIds.add(runId);
+                    }
+                    publishRuns.push(run);
                   }
                 }
-              }
-              const publishRunPages = runGhPaginatedArray(
-                `repos/${repoSlug}/actions/workflows/build.yml/runs?branch=${encodeURIComponent(version)}&per_page=100`,
-                { env: ghEnv, secrets },
-              );
-              publishRuns = publishRunPages
-                .flatMap((page) => (Array.isArray(page?.workflow_runs) ? page.workflow_runs : []))
-                .filter((r) => (r.head_branch ?? r.headBranch) === version);
-              for (const run of publishRuns) {
-                const inspected = inspectPublishRunJobs(repoSlug, run.id, ghEnv, secrets);
-                run.stageSucceeded = inspected.stageSucceeded;
-                run.stageSucceededAtMs = inspected.stageSucceededAtMs;
-                run.failedJobs = inspected.failedJobs;
-              }
-              if (publishRuns.length === 0 && bumpRuns.length === 0) {
-                const bumpPayload = runGhJson(
-                  ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
-                  { env: ghEnv, secrets },
-                );
-                bumpRuns = (bumpPayload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
+                for (const run of publishRuns) {
+                  const inspected = inspectPublishRunJobs(repoSlug, run.id, ghEnv, secrets);
+                  run.stageSucceeded = inspected.stageSucceeded;
+                  run.stageSucceededAtMs = inspected.stageSucceededAtMs;
+                  run.failedJobs = inspected.failedJobs;
+                }
+                if (publishRuns.length === 0 && bumpRuns.length === 0) {
+                  const bumpPayload = runGhJson(
+                    [
+                      'api',
+                      `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`,
+                    ],
+                    { env: ghEnv, secrets },
+                  );
+                  bumpRuns = (bumpPayload?.workflow_runs || []).filter((r) => r.head_sha === headSha);
+                }
               }
             }
           }
@@ -2296,7 +2768,10 @@ export async function reconcileLtsReleases(options = {}) {
           headCommittedAtMs,
           version,
           tagExists,
+          tagNames: matchingTagNames,
+          tagCommitByName,
           tagCommitSha,
+          tagConflict,
           tagCreatedAtMs,
           npmVersions: npmMeta.versions,
           npmDistTags: npmMeta.distTags,
@@ -2323,6 +2798,14 @@ export async function reconcileLtsReleases(options = {}) {
           expectedMajor,
           npmTag,
           tagExists,
+          checkLiveTagExists: () =>
+            fetchLiveReleaseTags({
+              repoSlug,
+              version,
+              ghEnv,
+              secrets,
+              fetchTagInfo: fetchRemoteTagInfoFn,
+            }).tagExists,
           fetchNpmMetadata: fetchNpmMetadataFn,
         });
         if (liveNpmCheck.liveNpmMeta) {
@@ -2358,18 +2841,21 @@ export async function reconcileLtsReleases(options = {}) {
           continue;
         }
         if (decision.action === 'rerun-failed-publish' || decision.action === 'rerun-publish') {
+          const selectedTagName = decision.runTagName || version;
           const liveTagCheck = verifyLiveTagForPublishRetry({
             repoSlug,
             version,
+            selectedRunTagName: selectedTagName,
             selectedRunHeadSha: decision.runHeadSha,
             ghEnv,
             secrets,
-            fetchTagInfo: options.fetchRemoteTagInfo || fetchRemoteTagInfo,
+            fetchTagInfo: fetchRemoteTagInfoFn,
           });
           if (!liveTagCheck.ok) {
+            const failReason = liveTagCheck.reason || 'publish-tag-sha-mismatch';
             const mismatchDecision = {
               action: 'open-issue',
-              reason: 'publish-tag-sha-mismatch',
+              reason: failReason,
               branch,
               version,
               headSha,
@@ -2377,9 +2863,14 @@ export async function reconcileLtsReleases(options = {}) {
               runId: decision.runId,
             };
             results[results.length - 1] = mismatchDecision;
-            const detail = liveTagCheck.liveTagCommitSha
-              ? `Live tag ${version} now points to ${liveTagCheck.liveTagCommitSha.slice(0, 10)}, not selected run SHA ${String(decision.runHeadSha || '').slice(0, 10)}`
-              : `Live tag ${version} is missing or changed before publish retry`;
+            let detail;
+            if (failReason === 'conflicting-release-tags') {
+              detail = `Release tags for ${version} point to conflicting commits (${String(liveTagCheck.liveTagCommitSha || '').slice(0, 10)} vs ${String(liveTagCheck.siblingTagCommitSha || 'unknown').slice(0, 10)})`;
+            } else if (liveTagCheck.liveTagCommitSha) {
+              detail = `Live tag ${selectedTagName} now points to ${liveTagCheck.liveTagCommitSha.slice(0, 10)}, not selected run SHA ${String(decision.runHeadSha || '').slice(0, 10)}`;
+            } else {
+              detail = `Live tag ${selectedTagName} is missing or changed before publish retry`;
+            }
             console.warn(`${branch} (${version}): skipping publish rerun of ${decision.runId}: ${detail}.`);
             reportBranchAttention({
               repoSlug,
@@ -2387,7 +2878,7 @@ export async function reconcileLtsReleases(options = {}) {
               version,
               headSha,
               npmTag,
-              reason: 'publish-tag-sha-mismatch',
+              reason: failReason,
               runId: decision.runId,
               distTagValue: npmMeta.distTags?.[npmTag],
               errorDetail: detail,
@@ -2468,6 +2959,14 @@ export async function reconcileLtsReleases(options = {}) {
           expectedMajor,
           npmTag,
           tagExists,
+          checkLiveTagExists: () =>
+            fetchLiveReleaseTags({
+              repoSlug,
+              version,
+              ghEnv,
+              secrets,
+              fetchTagInfo: fetchRemoteTagInfoFn,
+            }).tagExists,
           fetchNpmMetadata: fetchNpmMetadataFn,
         });
         if (liveNpmCheck.liveNpmMeta) {
@@ -2521,11 +3020,10 @@ export async function reconcileLtsReleases(options = {}) {
           console.log(`[dry-run] Would dispatch bump_version.yml on ${branch} (${version}, ${headSha.slice(0, 8)}).`);
           continue;
         }
-        const dispatchRes = runCmd(
-          'gh',
-          ['workflow', 'run', 'bump_version.yml', '--repo', repoSlug, '--ref', branch],
-          { env: ghEnv, secrets },
-        );
+        const dispatchRes = runCmd('gh', ['workflow', 'run', 'bump_version.yml', '--repo', repoSlug, '--ref', branch], {
+          env: ghEnv,
+          secrets,
+        });
         if (!dispatchRes.ok) {
           const detail = redactSecrets(formatCommandOutput(dispatchRes, 500), secrets);
           const errorMsg = `${branch}: failed to dispatch bump_version.yml: ${detail}`;
@@ -2669,8 +3167,16 @@ async function runSelfTestAsync() {
     selectPrCiRun(
       [
         { ...matchingRun, id: 200, event: 'workflow_dispatch' },
-        { ...matchingRun, id: 201, pull_requests: [{ number: 1200, head: { ref: 'backport/v9-to-v8-12345678' }, base: { ref: 'main' } }] },
-        { ...matchingRun, id: 203, pull_requests: [{ number: 9999, head: { ref: 'backport/v9-to-v8-12345678' }, base: { ref: 'v8' } }] },
+        {
+          ...matchingRun,
+          id: 201,
+          pull_requests: [{ number: 1200, head: { ref: 'backport/v9-to-v8-12345678' }, base: { ref: 'main' } }],
+        },
+        {
+          ...matchingRun,
+          id: 203,
+          pull_requests: [{ number: 9999, head: { ref: 'backport/v9-to-v8-12345678' }, base: { ref: 'v8' } }],
+        },
         { ...matchingRun, id: 204, pull_requests: [] },
         matchingRun,
       ],
@@ -2691,7 +3197,12 @@ async function runSelfTestAsync() {
   assert.deepEqual(
     tallyCommitStatuses([
       { statuses: [{ context: 'ci/a', state: 'success', updated_at: '2026-12-30T01:00:00Z' }] },
-      { statuses: [{ context: 'ci/b', state: 'failure', updated_at: '2026-12-30T02:00:00Z' }, { context: 'ci/c', state: 'pending', updated_at: '2026-12-30T02:00:00Z' }] },
+      {
+        statuses: [
+          { context: 'ci/b', state: 'failure', updated_at: '2026-12-30T02:00:00Z' },
+          { context: 'ci/c', state: 'pending', updated_at: '2026-12-30T02:00:00Z' },
+        ],
+      },
     ]),
     { failingChecks: 1, pendingChecks: 1 },
   );
@@ -2730,21 +3241,31 @@ async function runSelfTestAsync() {
   assert.equal(isTransientFlakeFailure([]), false);
   assert.equal(
     isTransientFlakeFailure([
-      { name: 'test / iOS example app Maestro edge case / edge-network-drop', steps: [{ name: 'Run edge case Maestro flows', conclusion: 'failure' }, { name: 'Upload edge case Maestro artifacts', conclusion: 'failure' }] },
-      { name: 'test / iOS example app Maestro smoke / manual-zip', steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }] },
+      {
+        name: 'test / iOS example app Maestro edge case / edge-network-drop',
+        steps: [
+          { name: 'Run edge case Maestro flows', conclusion: 'failure' },
+          { name: 'Upload edge case Maestro artifacts', conclusion: 'failure' },
+        ],
+      },
+      {
+        name: 'test / iOS example app Maestro smoke / manual-zip',
+        steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }],
+      },
     ]),
     true,
   );
   assert.equal(
     isTransientFlakeFailure([
-      { name: 'iOS example app Maestro smoke / manual-zip-config-guards', steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }] },
+      {
+        name: 'iOS example app Maestro smoke / manual-zip-config-guards',
+        steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }],
+      },
     ]),
     true,
   );
   assert.equal(
-    isTransientFlakeFailure([
-      { name: 'test / iOS example app Maestro live update / always', steps: [] },
-    ]),
+    isTransientFlakeFailure([{ name: 'test / iOS example app Maestro live update / always', steps: [] }]),
     true,
   );
   assert.equal(
@@ -2755,7 +3276,10 @@ async function runSelfTestAsync() {
   );
   assert.equal(
     isTransientFlakeFailure([
-      { name: 'Bump version and create tag', steps: [{ name: 'Tag existing version on LTS branches', conclusion: 'failure' }] },
+      {
+        name: 'Bump version and create tag',
+        steps: [{ name: 'Tag existing version on LTS branches', conclusion: 'failure' }],
+      },
     ]),
     false,
   );
@@ -2779,7 +3303,10 @@ async function runSelfTestAsync() {
   );
   assert.equal(
     isTransientFlakeFailure([
-      { name: 'test / iOS example app Maestro smoke / manual-zip', steps: [{ name: 'Install dependencies', conclusion: 'failure' }] },
+      {
+        name: 'test / iOS example app Maestro smoke / manual-zip',
+        steps: [{ name: 'Install dependencies', conclusion: 'failure' }],
+      },
     ]),
     false,
   );
@@ -2791,7 +3318,10 @@ async function runSelfTestAsync() {
   );
   assert.equal(
     isTransientFlakeFailure([
-      { name: 'test / iOS example app Maestro smoke / manual-zip', steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }] },
+      {
+        name: 'test / iOS example app Maestro smoke / manual-zip',
+        steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }],
+      },
       { name: 'test / check:wiring / ubuntu-latest', steps: [{ name: 'Check wiring', conclusion: 'failure' }] },
     ]),
     false,
@@ -2900,7 +3430,11 @@ async function runSelfTestAsync() {
     evaluateBackportPrForReconcile(basePr, {
       ...baseCtx,
       publishedHeads: {
-        [basePr.headRefName]: { headSha: basePr.headRefOid, sourceSha: 'e'.repeat(40), prNumber: String(basePr.number) },
+        [basePr.headRefName]: {
+          headSha: basePr.headRefOid,
+          sourceSha: 'e'.repeat(40),
+          prNumber: String(basePr.number),
+        },
       },
     }).reason,
     'unverified-published-head',
@@ -2915,17 +3449,13 @@ async function runSelfTestAsync() {
     'unverified-published-head',
   );
   assert.equal(
-    evaluateBackportPrForReconcile(
-      { ...basePr, latestCloseOrReopenAtMs: Date.parse('2026-12-30T11:00:00Z') },
-      baseCtx,
-    ).reason,
+    evaluateBackportPrForReconcile({ ...basePr, latestCloseOrReopenAtMs: Date.parse('2026-12-30T11:00:00Z') }, baseCtx)
+      .reason,
     'pr-was-closed-or-reopened',
   );
   assert.equal(
-    evaluateBackportPrForReconcile(
-      { ...basePr, latestCloseOrReopenAtMs: Date.parse('2026-12-30T09:00:00Z') },
-      baseCtx,
-    ).action,
+    evaluateBackportPrForReconcile({ ...basePr, latestCloseOrReopenAtMs: Date.parse('2026-12-30T09:00:00Z') }, baseCtx)
+      .action,
     'merge',
   );
   assert.equal(
@@ -2949,21 +3479,18 @@ async function runSelfTestAsync() {
     ).reason,
     'stale-head-version',
   );
-  assert.equal(evaluateBackportPrForReconcile({ ...basePr, authorLogin: 'random-writer' }, baseCtx).reason, 'untrusted-pr-author');
+  assert.equal(
+    evaluateBackportPrForReconcile({ ...basePr, authorLogin: 'random-writer' }, baseCtx).reason,
+    'untrusted-pr-author',
+  );
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, isDraft: true }, baseCtx).reason, 'draft-pr');
   assert.equal(evaluateBackportPrForReconcile({ ...basePr, commitCount: 2 }, baseCtx).reason, 'not-single-commit');
   assert.equal(
-    evaluateBackportPrForReconcile(
-      { ...basePr, commit: { ...basePr.commit, parentCount: 2 } },
-      baseCtx,
-    ).reason,
+    evaluateBackportPrForReconcile({ ...basePr, commit: { ...basePr.commit, parentCount: 2 } }, baseCtx).reason,
     'not-single-parent',
   );
   assert.equal(
-    evaluateBackportPrForReconcile(
-      { ...basePr, commit: { ...basePr.commit, sha: 'c'.repeat(40) } },
-      baseCtx,
-    ).reason,
+    evaluateBackportPrForReconcile({ ...basePr, commit: { ...basePr.commit, sha: 'c'.repeat(40) } }, baseCtx).reason,
     'commit-sha-mismatch',
   );
   assert.equal(
@@ -2982,30 +3509,24 @@ async function runSelfTestAsync() {
   );
   assert.equal(
     evaluateBackportPrForReconcile(
-      { ...basePr, changedFiles: collectTouchedPaths([{ filename: 'notes.txt', previous_filename: '.github/workflows/test.yml' }]) },
+      {
+        ...basePr,
+        changedFiles: collectTouchedPaths([{ filename: 'notes.txt', previous_filename: '.github/workflows/test.yml' }]),
+      },
       baseCtx,
     ).reason,
     'protected-path:.github/workflows/test.yml',
   );
   assert.equal(
-    evaluateBackportPrForReconcile(
-      { ...basePr, fetchedFilesCount: 1, changedFilesCount: 2 },
-      baseCtx,
-    ).reason,
+    evaluateBackportPrForReconcile({ ...basePr, fetchedFilesCount: 1, changedFilesCount: 2 }, baseCtx).reason,
     'changed-files-count-mismatch',
   );
   assert.equal(
-    evaluateBackportPrForReconcile(
-      { ...basePr, changedFiles: ['.github/workflows/test.yml'] },
-      baseCtx,
-    ).action,
+    evaluateBackportPrForReconcile({ ...basePr, changedFiles: ['.github/workflows/test.yml'] }, baseCtx).action,
     'skip',
   );
   assert.equal(
-    evaluateBackportPrForReconcile(
-      { ...basePr, changedFiles: ['BACKPORT_CONFLICT.md'] },
-      baseCtx,
-    ).reason,
+    evaluateBackportPrForReconcile({ ...basePr, changedFiles: ['BACKPORT_CONFLICT.md'] }, baseCtx).reason,
     'conflict-marker-present',
   );
   assert.equal(
@@ -3013,7 +3534,10 @@ async function runSelfTestAsync() {
     'stale-head-version',
   );
   assert.equal(
-    evaluateBackportPrForReconcile({ ...basePr, headVersion: '8.54.13' }, { ...baseCtx, existingTags: new Set(['8.54.13']) }).reason,
+    evaluateBackportPrForReconcile(
+      { ...basePr, headVersion: '8.54.13' },
+      { ...baseCtx, existingTags: new Set(['8.54.13']) },
+    ).reason,
     'version-already-tagged',
   );
   assert.equal(
@@ -3021,20 +3545,11 @@ async function runSelfTestAsync() {
     'changes-requested',
   );
   assert.equal(
-    evaluateBackportPrForReconcile(
-      { ...basePr, headRefName: 'backport/v9-to-v8-12345678-conflict' },
-      baseCtx,
-    ).reason,
+    evaluateBackportPrForReconcile({ ...basePr, headRefName: 'backport/v9-to-v8-12345678-conflict' }, baseCtx).reason,
     'unmanaged-head-branch',
   );
-  assert.equal(
-    evaluateBackportPrForReconcile(basePr, { ...baseCtx, failingChecks: 1 }).reason,
-    'checks-failing',
-  );
-  assert.equal(
-    evaluateBackportPrForReconcile(basePr, { ...baseCtx, pendingChecks: 1 }).action,
-    'wait',
-  );
+  assert.equal(evaluateBackportPrForReconcile(basePr, { ...baseCtx, failingChecks: 1 }).reason, 'checks-failing');
+  assert.equal(evaluateBackportPrForReconcile(basePr, { ...baseCtx, pendingChecks: 1 }).action, 'wait');
   assert.equal(
     evaluateBackportPrForReconcile(basePr, { ...baseCtx, autoMergeCleanPrs: false }).reason,
     'auto-merge-disabled',
@@ -3043,7 +3558,12 @@ async function runSelfTestAsync() {
     evaluateBackportPrForReconcile(basePr, {
       ...baseCtx,
       latestCiRun: { id: 777, status: 'completed', conclusion: 'failure', run_attempt: 2 },
-      failedJobs: [{ name: 'iOS example app Maestro smoke / manual-zip', steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }] }],
+      failedJobs: [
+        {
+          name: 'iOS example app Maestro smoke / manual-zip',
+          steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }],
+        },
+      ],
     }).action,
     'rerun-failed',
   );
@@ -3051,7 +3571,12 @@ async function runSelfTestAsync() {
     evaluateBackportPrForReconcile(basePr, {
       ...baseCtx,
       latestCiRun: { id: 777, status: 'completed', conclusion: 'failure', run_attempt: 4 },
-      failedJobs: [{ name: 'iOS example app Maestro smoke / manual-zip', steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }] }],
+      failedJobs: [
+        {
+          name: 'iOS example app Maestro smoke / manual-zip',
+          steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }],
+        },
+      ],
     }).reason,
     'ci-rerun-limit-reached',
   );
@@ -3059,7 +3584,9 @@ async function runSelfTestAsync() {
     evaluateBackportPrForReconcile(basePr, {
       ...baseCtx,
       latestCiRun: { id: 777, status: 'completed', conclusion: 'failure', run_attempt: 1 },
-      failedJobs: [{ name: 'build_android', steps: [{ name: 'Build and test Android plugin', conclusion: 'failure' }] }],
+      failedJobs: [
+        { name: 'build_android', steps: [{ name: 'Build and test Android plugin', conclusion: 'failure' }] },
+      ],
     }).reason,
     'ci-non-transient-failure',
   );
@@ -3072,14 +3599,32 @@ async function runSelfTestAsync() {
   // Wrong major version on branch or dist-tag -> open-issue (never ok or dispatch-bump)
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v8', expectedMajor: 8, npmTag: 'lts-v8', headSha, headCommittedAtMs: now - 300_000, version: '9.1.0', tagExists: false, bumpRuns: [] },
+      {
+        branch: 'v8',
+        expectedMajor: 8,
+        npmTag: 'lts-v8',
+        headSha,
+        headCommittedAtMs: now - 300_000,
+        version: '9.1.0',
+        tagExists: false,
+        bumpRuns: [],
+      },
       branchCtx,
     ).reason,
     'invalid-package-version',
   );
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v8', expectedMajor: 8, npmTag: 'lts-v8', headSha, version: '8.54.12', tagExists: true, npmVersions: { '8.54.12': {} }, npmDistTags: { 'lts-v8': '9.1.0' } },
+      {
+        branch: 'v8',
+        expectedMajor: 8,
+        npmTag: 'lts-v8',
+        headSha,
+        version: '8.54.12',
+        tagExists: true,
+        npmVersions: { '8.54.12': {} },
+        npmDistTags: { 'lts-v8': '9.1.0' },
+      },
       branchCtx,
     ).reason,
     'dist-tag-wrong-major',
@@ -3087,7 +3632,15 @@ async function runSelfTestAsync() {
   // Missing tag: in progress -> wait
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v8', npmTag: 'lts-v8', headSha, headCommittedAtMs: now - 300_000, version: '8.54.12', tagExists: false, bumpRuns: [{ id: 1, headSha, status: 'in_progress', conclusion: '' }] },
+      {
+        branch: 'v8',
+        npmTag: 'lts-v8',
+        headSha,
+        headCommittedAtMs: now - 300_000,
+        version: '8.54.12',
+        tagExists: false,
+        bumpRuns: [{ id: 1, headSha, status: 'in_progress', conclusion: '' }],
+      },
       branchCtx,
     ).action,
     'wait',
@@ -3109,7 +3662,12 @@ async function runSelfTestAsync() {
             status: 'completed',
             conclusion: 'failure',
             run_attempt: 1,
-            failedJobs: [{ name: 'test / iOS example app Maestro smoke / manual-zip', steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }] }],
+            failedJobs: [
+              {
+                name: 'test / iOS example app Maestro smoke / manual-zip',
+                steps: [{ name: 'Wait for the iOS simulator to boot', conclusion: 'failure' }],
+              },
+            ],
           },
         ],
       },
@@ -3134,7 +3692,9 @@ async function runSelfTestAsync() {
             status: 'completed',
             conclusion: 'cancelled',
             run_attempt: 1,
-            failedJobs: [{ name: 'test / iOS example app Maestro smoke / manual-zip', conclusion: 'cancelled', steps: [] }],
+            failedJobs: [
+              { name: 'test / iOS example app Maestro smoke / manual-zip', conclusion: 'cancelled', steps: [] },
+            ],
           },
         ],
       },
@@ -3159,7 +3719,12 @@ async function runSelfTestAsync() {
             status: 'completed',
             conclusion: 'failure',
             run_attempt: 1,
-            failedJobs: [{ name: 'Bump version and create tag', steps: [{ name: 'Tag existing version on LTS branches', conclusion: 'failure' }] }],
+            failedJobs: [
+              {
+                name: 'Bump version and create tag',
+                steps: [{ name: 'Tag existing version on LTS branches', conclusion: 'failure' }],
+              },
+            ],
           },
         ],
       },
@@ -3170,7 +3735,15 @@ async function runSelfTestAsync() {
   // Missing tag: no run, inside recent-commit grace -> wait
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v7', npmTag: 'lts-v7', headSha, headCommittedAtMs: now - 30_000, version: '7.54.19', tagExists: false, bumpRuns: [] },
+      {
+        branch: 'v7',
+        npmTag: 'lts-v7',
+        headSha,
+        headCommittedAtMs: now - 30_000,
+        version: '7.54.19',
+        tagExists: false,
+        bumpRuns: [],
+      },
       branchCtx,
     ).reason,
     'recent-commit-grace',
@@ -3178,7 +3751,15 @@ async function runSelfTestAsync() {
   // Missing tag: no run, past grace -> dispatch-bump
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v7', npmTag: 'lts-v7', headSha, headCommittedAtMs: now - 300_000, version: '7.54.19', tagExists: false, bumpRuns: [] },
+      {
+        branch: 'v7',
+        npmTag: 'lts-v7',
+        headSha,
+        headCommittedAtMs: now - 300_000,
+        version: '7.54.19',
+        tagExists: false,
+        bumpRuns: [],
+      },
       branchCtx,
     ).action,
     'dispatch-bump',
@@ -3186,7 +3767,15 @@ async function runSelfTestAsync() {
   // Missing tag: bump succeeded yet tag still missing -> open-issue
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v7', npmTag: 'lts-v7', headSha, headCommittedAtMs: now - 300_000, version: '7.54.19', tagExists: false, bumpRuns: [{ id: 4, headSha, status: 'completed', conclusion: 'success' }] },
+      {
+        branch: 'v7',
+        npmTag: 'lts-v7',
+        headSha,
+        headCommittedAtMs: now - 300_000,
+        version: '7.54.19',
+        tagExists: false,
+        bumpRuns: [{ id: 4, headSha, status: 'completed', conclusion: 'success' }],
+      },
       branchCtx,
     ).reason,
     'tag-missing-after-bump',
@@ -3194,7 +3783,15 @@ async function runSelfTestAsync() {
   // Tag exists & published & dist-tag current -> ok
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v5', npmTag: 'lts-v5', headSha, version: '5.54.19', tagExists: true, npmVersions: { '5.54.19': {} }, npmDistTags: { 'lts-v5': '5.54.19' } },
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        npmVersions: { '5.54.19': {} },
+        npmDistTags: { 'lts-v5': '5.54.19' },
+      },
       branchCtx,
     ).action,
     'ok',
@@ -3211,7 +3808,15 @@ async function runSelfTestAsync() {
         tagCreatedAtMs: now - 6 * 3600_000,
         npmVersions: {},
         npmDistTags: { 'lts-v5': '5.54.18' },
-        bumpRuns: [{ id: 9, headSha, status: 'completed', conclusion: 'success', updated_at: new Date(now - 30_000).toISOString() }],
+        bumpRuns: [
+          {
+            id: 9,
+            headSha,
+            status: 'completed',
+            conclusion: 'success',
+            updated_at: new Date(now - 30_000).toISOString(),
+          },
+        ],
         publishRuns: [],
       },
       branchCtx,
@@ -3230,7 +3835,15 @@ async function runSelfTestAsync() {
         tagCreatedAtMs: now - 6 * 3600_000,
         npmVersions: {},
         npmDistTags: { 'lts-v5': '5.54.18' },
-        bumpRuns: [{ id: 9, headSha, status: 'completed', conclusion: 'success', updated_at: new Date(now - 5 * 60_000).toISOString() }],
+        bumpRuns: [
+          {
+            id: 9,
+            headSha,
+            status: 'completed',
+            conclusion: 'success',
+            updated_at: new Date(now - 5 * 60_000).toISOString(),
+          },
+        ],
         publishRuns: [],
       },
       branchCtx,
@@ -3240,7 +3853,16 @@ async function runSelfTestAsync() {
   // Tag exists, unpublished, publish run in progress -> wait
   assert.equal(
     evaluateBranchReleaseState(
-      { branch: 'v5', npmTag: 'lts-v5', headSha, version: '5.54.19', tagExists: true, npmVersions: {}, npmDistTags: { 'lts-v5': '5.54.18' }, publishRuns: [{ id: 10, head_branch: '5.54.19', status: 'in_progress' }] },
+      {
+        branch: 'v5',
+        npmTag: 'lts-v5',
+        headSha,
+        version: '5.54.19',
+        tagExists: true,
+        npmVersions: {},
+        npmDistTags: { 'lts-v5': '5.54.18' },
+        publishRuns: [{ id: 10, head_branch: '5.54.19', status: 'in_progress' }],
+      },
       branchCtx,
     ).reason,
     'publish-in-progress',
@@ -3308,7 +3930,16 @@ async function runSelfTestAsync() {
         tagExists: true,
         npmVersions: {},
         npmDistTags: { 'lts-v5': '5.54.18' },
-        publishRuns: [{ id: 15, head_branch: '5.54.19', status: 'completed', conclusion: 'cancelled', run_attempt: 1, failedJobs: [] }],
+        publishRuns: [
+          {
+            id: 15,
+            head_branch: '5.54.19',
+            status: 'completed',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            failedJobs: [],
+          },
+        ],
       },
       branchCtx,
     ).action,
@@ -3325,7 +3956,15 @@ async function runSelfTestAsync() {
         tagExists: true,
         npmVersions: {},
         npmDistTags: { 'lts-v5': '5.54.18' },
-        publishRuns: [{ id: 12, head_branch: '5.54.19', status: 'completed', conclusion: 'success', updated_at: new Date(now - 5 * 60_000).toISOString() }],
+        publishRuns: [
+          {
+            id: 12,
+            head_branch: '5.54.19',
+            status: 'completed',
+            conclusion: 'success',
+            updated_at: new Date(now - 5 * 60_000).toISOString(),
+          },
+        ],
       },
       branchCtx,
     ).reason,
@@ -3342,7 +3981,15 @@ async function runSelfTestAsync() {
         tagExists: true,
         npmVersions: {},
         npmDistTags: { 'lts-v5': '5.54.18' },
-        publishRuns: [{ id: 13, head_branch: '5.54.19', status: 'completed', conclusion: 'success', updated_at: new Date(now - 45 * 60_000).toISOString() }],
+        publishRuns: [
+          {
+            id: 13,
+            head_branch: '5.54.19',
+            status: 'completed',
+            conclusion: 'success',
+            updated_at: new Date(now - 45 * 60_000).toISOString(),
+          },
+        ],
       },
       branchCtx,
     ).reason,
@@ -3694,7 +4341,7 @@ async function runSelfTestAsync() {
 
   // 7. isPublishedRecordBlockedByLifecycle boundary checks
   assert.equal(isPublishedRecordBlockedByLifecycle({ updatedAt: '2026-12-30T10:00:00.000Z' }, 0), false);
-  assert.equal(isPublishedRecordBlockedByLifecycle({ updatedAt: '2026-12-30T10:00:00.000Z' }, NaN), false);
+  assert.equal(isPublishedRecordBlockedByLifecycle({ updatedAt: '2026-12-30T10:00:00.000Z' }, Number.NaN), false);
   assert.equal(
     isPublishedRecordBlockedByLifecycle(
       { updatedAt: '2026-12-30T10:00:00.000Z' },
@@ -3717,13 +4364,19 @@ async function runSelfTestAsync() {
     true,
   );
   assert.equal(isPublishedRecordBlockedByLifecycle({}, Date.parse('2026-12-30T10:00:00.000Z')), true);
-  assert.equal(isPublishedRecordBlockedByLifecycle({ updatedAt: 'not-a-date' }, Date.parse('2026-12-30T10:00:00.000Z')), true);
+  assert.equal(
+    isPublishedRecordBlockedByLifecycle({ updatedAt: 'not-a-date' }, Date.parse('2026-12-30T10:00:00.000Z')),
+    true,
+  );
 
   // 8. peelRemoteTagObject: lightweight commit, annotated tag, nested annotated tag
   const tagCommit = 'a'.repeat(40);
   const tagObj1 = 'b'.repeat(40);
   const tagObj2 = 'c'.repeat(40);
-  assert.equal(peelRemoteTagObject('org/repo', { type: 'commit', sha: tagCommit }, {}, [], () => null), tagCommit);
+  assert.equal(
+    peelRemoteTagObject('org/repo', { type: 'commit', sha: tagCommit }, {}, [], () => null),
+    tagCommit,
+  );
   assert.equal(
     peelRemoteTagObject('org/repo', { type: 'tag', sha: tagObj1 }, {}, [], (sha) =>
       sha === tagObj1 ? { object: { type: 'commit', sha: tagCommit } } : null,
@@ -4015,7 +4668,13 @@ async function runSelfTestAsync() {
           conclusion: 'failure',
           run_attempt: 1,
           updated_at: new Date(now - 5 * 60_000).toISOString(),
-          failedJobs: [{ name: 'iOS example app Maestro smoke / manual-zip', conclusion: 'failure', steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }] }],
+          failedJobs: [
+            {
+              name: 'iOS example app Maestro smoke / manual-zip',
+              conclusion: 'failure',
+              steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }],
+            },
+          ],
         },
       ],
     },
@@ -4041,14 +4700,14 @@ async function runSelfTestAsync() {
     headRefOid: tagCommit,
   };
   assert.deepEqual(validateLivePrForMerge(cleanLiveDetail, mergeExpect), { ok: true, reason: 'ok' });
-  assert.deepEqual(
-    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'main', sha: staleSha } }, mergeExpect),
-    { ok: false, reason: 'base-ref-changed:main' },
-  );
-  assert.deepEqual(
-    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj1 } }, mergeExpect),
-    { ok: false, reason: 'base-sha-changed' },
-  );
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'main', sha: staleSha } }, mergeExpect), {
+    ok: false,
+    reason: 'base-ref-changed:main',
+  });
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj1 } }, mergeExpect), {
+    ok: false,
+    reason: 'base-sha-changed',
+  });
   assert.deepEqual(
     validateLivePrForMerge({ ...cleanLiveDetail, head: { ...cleanLiveDetail.head, sha: tagObj2 } }, mergeExpect),
     { ok: false, reason: 'head-sha-changed' },
@@ -4214,10 +4873,10 @@ async function runSelfTestAsync() {
     expectedBaseSha: undefined,
     allowedBaseShas: [tagObj1, staleSha],
   };
-  assert.deepEqual(
-    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj1 } }, olderBaseExpect),
-    { ok: true, reason: 'ok' },
-  );
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj1 } }, olderBaseExpect), {
+    ok: true,
+    reason: 'ok',
+  });
   assert.deepEqual(
     validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: staleSha } }, olderBaseExpect),
     { ok: true, reason: 'ok' },
@@ -4226,10 +4885,10 @@ async function runSelfTestAsync() {
     validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'main', sha: tagObj1 } }, olderBaseExpect),
     { ok: false, reason: 'base-ref-changed:main' },
   );
-  assert.deepEqual(
-    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj2 } }, olderBaseExpect),
-    { ok: false, reason: 'base-sha-changed' },
-  );
+  assert.deepEqual(validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj2 } }, olderBaseExpect), {
+    ok: false,
+    reason: 'base-sha-changed',
+  });
 
   // 17. Missing Git tag for an already-published version must not dispatch or rerun bump_version.yml
   const missingTagPublishedDispatch = evaluateBranchReleaseState(
@@ -4266,7 +4925,13 @@ async function runSelfTestAsync() {
           conclusion: 'failure',
           run_attempt: 1,
           updated_at: new Date(now - 5 * 60_000).toISOString(),
-          failedJobs: [{ name: 'iOS example app Maestro smoke / manual-zip', conclusion: 'failure', steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }] }],
+          failedJobs: [
+            {
+              name: 'iOS example app Maestro smoke / manual-zip',
+              conclusion: 'failure',
+              steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }],
+            },
+          ],
         },
       ],
     },
@@ -4319,9 +4984,26 @@ async function runSelfTestAsync() {
     })),
     /Malformed npm registry response/,
   );
+  await assert.rejects(
+    fetchNpmPackageMetadata('@capgo/capacitor-updater', async () => ({
+      ok: true,
+      json: async () => ({ versions: { error: null }, 'dist-tags': { 'lts-v8': { value: '8.54.14' } } }),
+    })),
+    /Malformed npm registry response/,
+  );
+  await assert.rejects(
+    fetchNpmPackageMetadata('@capgo/capacitor-updater', async () => ({
+      ok: true,
+      json: async () => ({ versions: { '8.54.12': null }, 'dist-tags': { 'lts-v8': '8.54.12' } }),
+    })),
+    /Malformed npm registry response/,
+  );
   const validMeta = await fetchNpmPackageMetadata('@capgo/capacitor-updater', async () => ({
     ok: true,
-    json: async () => ({ versions: { '8.54.12': {} }, 'dist-tags': { 'lts-v8': '8.54.12' } }),
+    json: async () => ({
+      versions: { '8.54.12': {}, '9.0.0-beta.1': {} },
+      'dist-tags': { 'lts-v8': '8.54.12', beta: '9.0.0-beta.1' },
+    }),
   }));
   assert.equal(isUsableNpmMetadata(validMeta), true);
   assert.deepEqual(
@@ -4333,8 +5015,18 @@ async function runSelfTestAsync() {
     }),
     { ok: false, reason: 'npm-metadata-unavailable' },
   );
+  assert.deepEqual(
+    isCandidateVersionAllowedByNpm({
+      headVersion: '8.54.13',
+      targetMajor: 8,
+      npmVersions: validMeta.versions,
+      npmDistTagVersion: validMeta.distTags['lts-v8'],
+      hasNpmDistTag: true,
+    }),
+    { ok: true, reason: 'ok' },
+  );
 
-  // 20. Unpublished wrong-major channel and higher published same-major version block retries (tagged & untagged)
+  // 20. Unpublished wrong-major/prerelease target channel and higher published same-major version block retries
   for (const tagExistsFlag of [false, true]) {
     assert.equal(
       evaluateBranchReleaseState(
@@ -4365,6 +5057,44 @@ async function runSelfTestAsync() {
           version: '8.54.13',
           tagExists: tagExistsFlag,
           tagCommitSha: tagExistsFlag ? tagCommit : '',
+          npmVersions: { '8.54.12': {}, '9.0.0-beta.1': {} },
+          npmDistTags: { 'lts-v8': '9.0.0-beta.1' },
+          bumpRuns: [],
+          publishRuns: [],
+        },
+        branchCtx,
+      ).reason,
+      'dist-tag-wrong-major',
+    );
+    assert.equal(
+      evaluateBranchReleaseState(
+        {
+          branch: 'v8',
+          npmTag: 'lts-v8',
+          headSha: tagCommit,
+          headCommittedAtMs: now - 30 * 60_000,
+          version: '8.54.13',
+          tagExists: tagExistsFlag,
+          tagCommitSha: tagExistsFlag ? tagCommit : '',
+          npmVersions: { '8.54.12': {}, '8.54.14-beta.1': {} },
+          npmDistTags: { 'lts-v8': '8.54.14-beta.1' },
+          bumpRuns: [],
+          publishRuns: [],
+        },
+        branchCtx,
+      ).reason,
+      'dist-tag-not-stable',
+    );
+    assert.equal(
+      evaluateBranchReleaseState(
+        {
+          branch: 'v8',
+          npmTag: 'lts-v8',
+          headSha: tagCommit,
+          headCommittedAtMs: now - 30 * 60_000,
+          version: '8.54.13',
+          tagExists: tagExistsFlag,
+          tagCommitSha: tagExistsFlag ? tagCommit : '',
           npmVersions: { '8.54.12': {}, '8.54.15': {} },
           npmDistTags: { 'lts-v8': '8.54.12' },
           bumpRuns: [],
@@ -4375,69 +5105,788 @@ async function runSelfTestAsync() {
       'npm-version-behind-dist-tag',
     );
   }
+  assert.deepEqual(
+    isCandidateVersionAllowedByNpm({
+      headVersion: '8.54.13',
+      targetMajor: 8,
+      npmVersions: { '8.54.12': {}, '9.0.0-beta.1': {} },
+      npmDistTagVersion: '9.0.0-beta.1',
+      hasNpmDistTag: true,
+    }),
+    { ok: false, reason: 'npm-dist-tag-wrong-major' },
+  );
+  assert.deepEqual(
+    isCandidateVersionAllowedByNpm({
+      headVersion: '8.54.13',
+      targetMajor: 8,
+      npmVersions: { '8.54.12': {}, '8.54.14-beta.1': {} },
+      npmDistTagVersion: '8.54.14-beta.1',
+      hasNpmDistTag: true,
+    }),
+    { ok: false, reason: 'npm-dist-tag-not-stable' },
+  );
+  assert.equal(
+    (
+      await verifyLiveNpmForBranchMutation({
+        pkgName: '@capgo/capacitor-updater',
+        version: '8.54.13',
+        expectedMajor: 8,
+        npmTag: 'lts-v8',
+        tagExists: false,
+        fetchNpmMetadata: async () => ({
+          versions: { '8.54.12': {}, '9.0.0-beta.1': {} },
+          distTags: { 'lts-v8': '9.0.0-beta.1' },
+        }),
+      })
+    ).reason,
+    'dist-tag-wrong-major',
+  );
+  assert.equal(
+    (
+      await verifyLiveNpmForBranchMutation({
+        pkgName: '@capgo/capacitor-updater',
+        version: '8.54.13',
+        expectedMajor: 8,
+        npmTag: 'lts-v8',
+        tagExists: true,
+        fetchNpmMetadata: async () => ({
+          versions: { '8.54.12': {}, '8.54.14-beta.1': {} },
+          distTags: { 'lts-v8': '8.54.14-beta.1' },
+        }),
+      })
+    ).reason,
+    'dist-tag-not-stable',
+  );
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v8',
+        npmTag: 'lts-v8',
+        headSha: tagCommit,
+        version: '8.54.13',
+        tagExists: true,
+        npmVersions: { error: null },
+        npmDistTags: { 'lts-v8': '8.54.12' },
+      },
+      branchCtx,
+    ).reason,
+    'npm-metadata-unavailable',
+  );
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v8',
+        npmTag: 'lts-v8',
+        headSha: tagCommit,
+        version: '8.54.13',
+        tagExists: true,
+        npmVersions: { '8.54.12': {} },
+        npmDistTags: { 'lts-v8': { value: '8.54.14' } },
+      },
+      branchCtx,
+    ).reason,
+    'npm-metadata-unavailable',
+  );
 
-  // 21. Two-read live npm recheck before branch mutations covers untagged, tagged, published, and malformed responses
-  for (const tagExistsFlag of [false, true]) {
-    const advancedCheck = await verifyLiveNpmForBranchMutation({
-      pkgName: '@capgo/capacitor-updater',
-      version: '8.54.13',
-      expectedMajor: 8,
-      npmTag: 'lts-v8',
-      tagExists: tagExistsFlag,
-      fetchNpmMetadata: async () => ({
-        versions: { '8.54.12': {}, '8.54.14': {} },
-        distTags: { 'lts-v8': '8.54.14' },
-      }),
-    });
-    assert.equal(advancedCheck.ok, false);
-    assert.equal(advancedCheck.action, 'open-issue');
-    assert.equal(advancedCheck.reason, 'npm-version-behind-dist-tag');
+  // Isolated fixture helper for end-to-end reconcileLtsReleases tests with a stub gh binary.
+  async function withReconcileFixture(fn) {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'reconcile-lts-selftest-'));
+    try {
+      const repoDir = path.join(tmpDir, 'repo');
+      const binDir = path.join(tmpDir, 'bin');
+      const logFile = path.join(tmpDir, 'gh-calls.jsonl');
+      const stateFile = path.join(tmpDir, 'gh-state.json');
+      mkdirSync(repoDir, { recursive: true });
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(logFile, '');
+      const ghBinPath = path.join(binDir, 'gh');
+      writeFileSync(
+        ghBinPath,
+        [
+          '#!/usr/bin/env node',
+          "import { appendFileSync, readFileSync } from 'node:fs';",
+          'const args = process.argv.slice(2);',
+          "if (process.env.MOCK_GH_LOG) appendFileSync(process.env.MOCK_GH_LOG, JSON.stringify(args) + '\\n');",
+          "const state = JSON.parse(readFileSync(process.env.MOCK_GH_STATE, 'utf8'));",
+          'function respond(status, body) {',
+          "  if (status >= 400) { process.stderr.write(typeof body === 'string' ? body : JSON.stringify(body)); process.exit(1); }",
+          "  process.stdout.write(typeof body === 'string' ? body : JSON.stringify(body));",
+          '  process.exit(0);',
+          '}',
+          "if (args[0] === 'api') {",
+          "  let i = 1; while (i < args.length && args[i].startsWith('--')) i += 1;",
+          "  const endpoint = args[i] || '';",
+          "  const slurp = args.includes('--slurp');",
+          "  if (endpoint === 'user') respond(200, 'github-actions[bot]\\n');",
+          "  if (endpoint.startsWith('repos/') && endpoint.includes('/git/ref/heads/')) {",
+          "    const br = decodeURIComponent(endpoint.split('/git/ref/heads/')[1]);",
+          '    const sha = state.heads?.[br];',
+          "    if (!sha) respond(404, 'HTTP 404: Not Found');",
+          "    respond(200, { object: { type: 'commit', sha } });",
+          '  }',
+          "  if (endpoint.startsWith('repos/') && endpoint.includes('/git/ref/tags/')) {",
+          "    const tag = decodeURIComponent(endpoint.split('/git/ref/tags/')[1]);",
+          '    const sha = state.tags?.[tag];',
+          "    if (!sha) respond(404, 'HTTP 404: Not Found');",
+          "    respond(200, { object: { type: 'commit', sha } });",
+          '  }',
+          "  if (endpoint.includes('/git/matching-refs/tags')) {",
+          "    const refs = Object.entries(state.tags || {}).map(([tag, sha]) => ({ ref: 'refs/tags/' + tag, object: { type: 'commit', sha } }));",
+          '    respond(200, slurp ? [refs] : refs);',
+          '  }',
+          "  if (endpoint.includes('/contents/.github/v9-backport-state.json')) {",
+          "    const content = Buffer.from(JSON.stringify(state.queueState || { entries: {}, publishedHeads: {} })).toString('base64');",
+          '    respond(200, { content });',
+          '  }',
+          "  if (endpoint.includes('/contents/package.json?ref=')) {",
+          "    const content = Buffer.from(JSON.stringify({ version: state.prHeadVersion || '8.54.14' })).toString('base64');",
+          '    respond(200, { content });',
+          '  }',
+          "  if (endpoint.includes('/pulls?state=open')) {",
+          '    const prs = state.openPrs || [];',
+          '    respond(200, slurp ? [prs] : prs);',
+          '  }',
+          '  const prMatch = endpoint.match(/\\/pulls\\/(\\d+)$/);',
+          '  if (prMatch) {',
+          '    const detail = state.prDetails?.[prMatch[1]];',
+          "    if (!detail) respond(404, 'HTTP 404: Not Found');",
+          '    respond(200, detail);',
+          '  }',
+          "  if (endpoint.includes('/pulls/') && endpoint.includes('/commits')) {",
+          '    const list = state.prCommits || [];',
+          '    respond(200, slurp ? [list] : list);',
+          '  }',
+          "  if (endpoint.includes('/pulls/') && endpoint.includes('/files')) {",
+          '    const list = state.prFiles || [];',
+          '    respond(200, slurp ? [list] : list);',
+          '  }',
+          "  if (endpoint.includes('/pulls/') && endpoint.includes('/reviews')) {",
+          '    respond(200, slurp ? [[]] : []);',
+          '  }',
+          "  if (endpoint.includes('/issues/') && endpoint.includes('/events')) {",
+          '    respond(200, slurp ? [[]] : []);',
+          '  }',
+          "  if (endpoint.includes('/issues/') && endpoint.includes('/comments')) {",
+          '    respond(200, slurp ? [[]] : []);',
+          '  }',
+          "  if (endpoint.includes('/workflows/test.yml/runs')) {",
+          '    const runs = state.testRuns || [];',
+          '    respond(200, slurp ? [{ workflow_runs: runs }] : { workflow_runs: runs });',
+          '  }',
+          "  if (endpoint.includes('/workflows/bump_version.yml/runs')) {",
+          '    const runs = state.bumpRuns || [];',
+          '    respond(200, { workflow_runs: runs });',
+          '  }',
+          "  if (endpoint.includes('/workflows/build.yml/runs')) {",
+          '    const match = endpoint.match(/branch=([^&]+)/);',
+          "    const br = match ? decodeURIComponent(match[1]) : '';",
+          '    const runs = (state.publishRunsByBranch && state.publishRunsByBranch[br]) || [];',
+          '    respond(200, slurp ? [{ workflow_runs: runs }] : { workflow_runs: runs });',
+          '  }',
+          '  const jobsMatch = endpoint.match(/\\/actions\\/runs\\/(\\d+)\\/jobs/);',
+          '  if (jobsMatch) {',
+          '    const jobs = (state.jobsByRunId && state.jobsByRunId[jobsMatch[1]]) || [];',
+          '    respond(200, slurp ? [{ jobs }] : { jobs });',
+          '  }',
+          "  if (endpoint.includes('/check-runs')) {",
+          '    respond(200, slurp ? [{ check_runs: [] }] : { check_runs: [] });',
+          '  }',
+          "  if (endpoint.includes('/status?')) {",
+          '    respond(200, slurp ? [{ statuses: [] }] : { statuses: [] });',
+          '  }',
+          "  respond(404, 'HTTP 404: unhandled endpoint ' + endpoint);",
+          '}',
+          "if (args[0] === 'issue' && args[1] === 'list') respond(200, []);",
+          "if (args[0] === 'label' && args[1] === 'create') respond(200, '');",
+          "if (args[0] === 'issue' && args[1] === 'create') respond(200, 'https://github.com/Cap-go/capacitor-updater/issues/999\\n');",
+          "if (args[0] === 'pr' && args[1] === 'merge') respond(200, '');",
+          "if (args[0] === 'workflow' && args[1] === 'run') respond(200, '');",
+          "if (args[0] === 'run' && args[1] === 'rerun') respond(200, '');",
+          "respond(404, 'HTTP 404: unhandled gh command ' + args.join(' '));",
+          '',
+        ].join('\n'),
+      );
+      chmodSync(ghBinPath, 0o755);
+
+      const gitRun = (...gitArgs) => {
+        const res = runGit(gitArgs, { cwd: repoDir });
+        assert.equal(res.ok, true, `git ${gitArgs.join(' ')} failed: ${res.stderr}`);
+        return res.stdout.trim();
+      };
+      gitRun('init', '-b', 'main');
+      gitRun('config', 'user.name', 'Test User');
+      gitRun('config', 'user.email', 'test@example.invalid');
+      writeFileSync(
+        path.join(repoDir, 'package.json'),
+        JSON.stringify({ name: '@capgo/capacitor-updater', version: '9.1.0' }),
+      );
+      gitRun('add', 'package.json');
+      gitRun('commit', '-m', 'feat: main commit');
+      const mainSha = gitRun('rev-parse', 'HEAD');
+      gitRun('update-ref', 'refs/remotes/origin/main', mainSha);
+
+      gitRun('checkout', '-b', 'v8');
+      writeFileSync(
+        path.join(repoDir, 'package.json'),
+        JSON.stringify({ name: '@capgo/capacitor-updater', version: '8.54.13' }),
+      );
+      gitRun('add', 'package.json');
+      gitRun('commit', '-m', 'chore(release): 8.54.13');
+      const v8Sha = gitRun('rev-parse', 'HEAD');
+      gitRun('update-ref', 'refs/remotes/origin/v8', v8Sha);
+
+      const env = {
+        ...process.env,
+        PATH: `${binDir}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH || ''}`,
+        MOCK_GH_LOG: logFile,
+        MOCK_GH_STATE: stateFile,
+        GH_TOKEN: '',
+        GITHUB_TOKEN: '',
+      };
+      const setGhState = (nextState) => {
+        writeFileSync(stateFile, JSON.stringify(nextState));
+        writeFileSync(logFile, '');
+      };
+      const readGhCalls = () =>
+        readFileSync(logFile, 'utf8')
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line));
+      const baseCfg = {
+        targets: { v8: { npmTag: 'lts-v8', major: 8 } },
+        v9Backport: {
+          targetBranch: 'v8',
+          stateBranch: 'backport/v9-to-v8-state',
+          stateFile: '.github/v9-backport-state.json',
+          autoMergeCleanPrs: true,
+          skipCommits: [],
+        },
+        reconcile: { maxRerunAttempts: 4, publishGraceMinutes: 30, recentCommitGraceSeconds: 120 },
+      };
+      await fn({ repoDir, mainSha, v8Sha, env, setGhState, readGhCalls, baseCfg, gitRun });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
-  const publishedUntagged = await verifyLiveNpmForBranchMutation({
-    pkgName: '@capgo/capacitor-updater',
-    version: '8.54.13',
-    expectedMajor: 8,
-    npmTag: 'lts-v8',
-    tagExists: false,
-    fetchNpmMetadata: async () => ({
-      versions: { '8.54.13': {}, '8.54.14': {} },
-      distTags: { 'lts-v8': '8.54.14' },
-    }),
+
+  // 21. End-to-end sequential npm reads through reconcileLtsReleases (Phase 1 merge, all 4 Phase 2 actions, Phase 2 refresh)
+  await withReconcileFixture(async ({ repoDir, mainSha, v8Sha, env, setGhState, readGhCalls, baseCfg }) => {
+    const seqFetch = (responses) => {
+      let idx = 0;
+      return (pkg) =>
+        fetchNpmPackageMetadata(pkg, async () => {
+          const payload = responses[Math.min(idx, responses.length - 1)];
+          idx += 1;
+          return { ok: true, json: async () => payload };
+        });
+    };
+    const prHeadRef = `backport/v9-to-v8-${mainSha.slice(0, 8)}`;
+    const prHeadSha = 'e'.repeat(40);
+    const prDetail = {
+      number: 1200,
+      state: 'open',
+      draft: false,
+      user: { login: BOT_NAME },
+      base: { ref: 'v8', sha: v8Sha },
+      head: { ref: prHeadRef, sha: prHeadSha, repo: { full_name: 'Cap-go/capacitor-updater' } },
+      mergeable: true,
+      mergeable_state: 'clean',
+      changed_files: 1,
+    };
+    const makePrState = () => ({
+      heads: { v8: v8Sha },
+      tags: { '8.54.12': v8Sha },
+      queueState: {
+        entries: {},
+        publishedHeads: {
+          [prHeadRef]: {
+            headSha: prHeadSha,
+            sourceSha: mainSha,
+            prNumber: '1200',
+            updatedAt: '2026-12-30T10:00:00.000Z',
+          },
+        },
+      },
+      prHeadVersion: '8.54.14',
+      openPrs: [prDetail],
+      prDetails: { 1200: prDetail },
+      prCommits: [
+        {
+          sha: prHeadSha,
+          parents: [{ sha: v8Sha }],
+          commit: {
+            message: `fix: backport\n\nBackported-from: ${mainSha}\n`,
+            author: { name: BOT_NAME, email: BOT_EMAIL },
+            committer: { name: BOT_NAME, email: BOT_EMAIL },
+          },
+          author: { login: BOT_NAME },
+          committer: { login: BOT_NAME },
+        },
+      ],
+      prFiles: [{ filename: 'package.json' }],
+      testRuns: [
+        {
+          id: 501,
+          event: 'pull_request',
+          head_sha: prHeadSha,
+          head_branch: prHeadRef,
+          head_repository: { full_name: 'Cap-go/capacitor-updater' },
+          status: 'completed',
+          conclusion: 'success',
+          run_attempt: 1,
+          created_at: '2026-12-30T10:05:00.000Z',
+          pull_requests: [{ number: 1200, head: { ref: prHeadRef }, base: { ref: 'v8' } }],
+        },
+      ],
+    });
+    const valid85412 = { versions: { '8.54.12': {} }, 'dist-tags': { 'lts-v8': '8.54.12' } };
+    const malformedSecond = { versions: { error: null }, 'dist-tags': { 'lts-v8': { value: '8.54.14' } } };
+    const prereleaseTarget = {
+      versions: { '8.54.12': {}, '9.0.0-beta.1': {} },
+      'dist-tags': { 'lts-v8': '9.0.0-beta.1' },
+    };
+    const validWithBeta = {
+      versions: { '8.54.12': {}, '9.0.0-beta.1': {} },
+      'dist-tags': { 'lts-v8': '8.54.12', beta: '9.0.0-beta.1' },
+    };
+
+    // Phase 1: malformed second read blocks merge and fails closed before Phase 2
+    setGhState(makePrState());
+    await assert.rejects(
+      reconcileLtsReleases({
+        repoRoot: repoDir,
+        repoSlug: 'Cap-go/capacitor-updater',
+        pkgName: '@capgo/capacitor-updater',
+        config: baseCfg,
+        env,
+        existingTags: new Set(['8.54.12', '8.54.13']),
+        branchFilter: 'v8',
+        runV9Backport: true,
+        dryRun: false,
+        nowMs: Date.now(),
+        fetchNpmMetadata: seqFetch([valid85412, malformedSecond]),
+      }),
+      /Malformed npm registry response/,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'pr' && c[1] === 'merge'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+      false,
+    );
+
+    // Phase 1: prerelease target channel on second read blocks merge
+    setGhState(makePrState());
+    await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['8.54.12', '8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: true,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: seqFetch([valid85412, prereleaseTarget]),
+    });
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'pr' && c[1] === 'merge'),
+      false,
+    );
+
+    // Phase 1: unrelated prerelease beta channel still permits merge
+    setGhState(makePrState());
+    await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['8.54.12', '8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: true,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: seqFetch([valid85412, validWithBeta]),
+    });
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'pr' && c[1] === 'merge'),
+      true,
+    );
+
+    // Phase 2: all 4 branch actions refuse malformed or prerelease-channel second reads
+    const phase2Cases = [
+      {
+        name: 'dispatch-bump',
+        tags: new Set(['8.54.12']),
+        state: {
+          heads: { v8: v8Sha },
+          tags: { '8.54.12': v8Sha },
+          bumpRuns: [],
+          publishRunsByBranch: {},
+          jobsByRunId: {},
+        },
+      },
+      {
+        name: 'rerun-failed-bump',
+        tags: new Set(['8.54.12']),
+        state: {
+          heads: { v8: v8Sha },
+          tags: { '8.54.12': v8Sha },
+          bumpRuns: [
+            {
+              id: 701,
+              head_sha: v8Sha,
+              status: 'completed',
+              conclusion: 'failure',
+              run_attempt: 1,
+              updated_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+            },
+          ],
+          publishRunsByBranch: {},
+          jobsByRunId: {
+            701: [
+              {
+                id: 7011,
+                name: 'iOS example app Maestro smoke / manual-zip',
+                conclusion: 'failure',
+                run_attempt: 1,
+                steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }],
+              },
+            ],
+          },
+        },
+      },
+      {
+        name: 'rerun-publish',
+        tags: new Set(['8.54.13']),
+        state: {
+          heads: { v8: v8Sha },
+          tags: { '8.54.13': v8Sha },
+          bumpRuns: [],
+          publishRunsByBranch: {
+            '8.54.13': [
+              {
+                id: 702,
+                head_branch: '8.54.13',
+                head_sha: v8Sha,
+                status: 'completed',
+                conclusion: 'cancelled',
+                run_attempt: 1,
+                updated_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+              },
+            ],
+          },
+          jobsByRunId: { 702: [] },
+        },
+      },
+      {
+        name: 'rerun-failed-publish',
+        tags: new Set(['8.54.13']),
+        state: {
+          heads: { v8: v8Sha },
+          tags: { '8.54.13': v8Sha },
+          bumpRuns: [],
+          publishRunsByBranch: {
+            '8.54.13': [
+              {
+                id: 703,
+                head_branch: '8.54.13',
+                head_sha: v8Sha,
+                status: 'completed',
+                conclusion: 'failure',
+                run_attempt: 1,
+                updated_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+              },
+            ],
+          },
+          jobsByRunId: {
+            703: [
+              {
+                id: 7031,
+                name: 'Build code and npm release',
+                conclusion: 'failure',
+                run_attempt: 1,
+                steps: [{ name: 'Stage publish to npm', conclusion: 'failure' }],
+              },
+            ],
+          },
+        },
+      },
+    ];
+    for (const badSecond of [malformedSecond, prereleaseTarget]) {
+      for (const tc of phase2Cases) {
+        setGhState(tc.state);
+        const res = await reconcileLtsReleases({
+          repoRoot: repoDir,
+          repoSlug: 'Cap-go/capacitor-updater',
+          pkgName: '@capgo/capacitor-updater',
+          config: baseCfg,
+          env,
+          existingTags: new Set(tc.tags),
+          branchFilter: 'v8',
+          runV9Backport: false,
+          dryRun: false,
+          nowMs: Date.now() + 10 * 60_000,
+          fetchNpmMetadata: seqFetch([valid85412, badSecond]),
+        });
+        const calls = readGhCalls();
+        assert.equal(
+          calls.some((c) => c[0] === 'workflow' && c[1] === 'run'),
+          false,
+          tc.name,
+        );
+        assert.equal(
+          calls.some((c) => c[0] === 'run' && c[1] === 'rerun'),
+          false,
+          tc.name,
+        );
+        assert.equal(res[0].action, badSecond === malformedSecond ? 'wait' : 'open-issue', tc.name);
+      }
+    }
+
+    // Phase 1 -> Phase 2 npm refresh: version published between Phase 1 start and Phase 2 returns ok without querying publish runs
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { '8.54.13': v8Sha },
+      openPrs: [],
+      publishRunsByBranch: {},
+      jobsByRunId: {},
+    });
+    const refreshRes = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: true,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: seqFetch([
+        valid85412,
+        { versions: { '8.54.12': {}, '8.54.13': {} }, 'dist-tags': { 'lts-v8': '8.54.13' } },
+      ]),
+    });
+    assert.equal(refreshRes[0].action, 'ok');
+    assert.equal(refreshRes[0].reason, 'published');
+    assert.equal(
+      readGhCalls().some((c) => String(c[1] || '').includes('/workflows/build.yml/runs')),
+      false,
+    );
   });
-  assert.equal(publishedUntagged.ok, false);
-  assert.equal(publishedUntagged.action, 'open-issue');
-  assert.equal(publishedUntagged.reason, 'tag-missing-for-published-version');
-  const publishedTagged = await verifyLiveNpmForBranchMutation({
-    pkgName: '@capgo/capacitor-updater',
-    version: '8.54.13',
-    expectedMajor: 8,
-    npmTag: 'lts-v8',
-    tagExists: true,
-    fetchNpmMetadata: async () => ({
-      versions: { '8.54.13': {}, '8.54.14': {} },
-      distTags: { 'lts-v8': '8.54.14' },
-    }),
+
+  // 22. End-to-end prefixed/bare release tags and live-tag recheck for published versions
+  await withReconcileFixture(async ({ repoDir, v8Sha, env, setGhState, readGhCalls, baseCfg }) => {
+    const otherSha = 'f'.repeat(40);
+    const pub85413 = async () => ({
+      versions: { '8.54.12': {}, '8.54.13': {} },
+      distTags: { 'lts-v8': '8.54.13' },
+    });
+    const unpub85412 = async () => ({
+      versions: { '8.54.12': {} },
+      distTags: { 'lts-v8': '8.54.12' },
+    });
+
+    // Published 8.54.13 with missing initial snapshot tag, live bare tag appeared -> ok (no issue, no bump)
+    setGhState({ heads: { v8: v8Sha }, tags: { '8.54.13': v8Sha }, publishRunsByBranch: {}, jobsByRunId: {} });
+    const liveTagOk = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: pub85413,
+    });
+    assert.equal(liveTagOk[0].action, 'ok');
+    assert.equal(liveTagOk[0].reason, 'published');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'issue' && c[1] === 'create'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
+      false,
+    );
+
+    // Published 8.54.13 with neither live tag present -> open-issue tag-missing-for-published-version (no bump)
+    setGhState({ heads: { v8: v8Sha }, tags: {}, publishRunsByBranch: {}, jobsByRunId: {} });
+    const liveTagMissing = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: pub85413,
+    });
+    assert.equal(liveTagMissing[0].action, 'open-issue');
+    assert.equal(liveTagMissing[0].reason, 'tag-missing-for-published-version');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+      false,
+    );
+
+    // Only prefixed v8.54.13 tag exists (unpublished 8.54.12) -> never dispatch bump; retries cancelled v8.54.13 run
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { 'v8.54.13': v8Sha },
+      bumpRuns: [],
+      publishRunsByBranch: {
+        'v8.54.13': [
+          {
+            id: 801,
+            head_branch: 'v8.54.13',
+            head_sha: v8Sha,
+            status: 'completed',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            updated_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+          },
+        ],
+      },
+      jobsByRunId: { 801: [] },
+    });
+    const prefixedRetry = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['v8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: unpub85412,
+      fetchRemoteTagInfo: (_repo, tag) =>
+        tag === 'v8.54.13' ? { exists: true, commitSha: v8Sha } : { exists: false, commitSha: '' },
+    });
+    assert.equal(prefixedRetry[0].action, 'rerun-publish');
+    assert.equal(prefixedRetry[0].runId, '801');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun' && c[2] === '801'),
+      true,
+    );
+
+    // Both bare and prefixed tags point to same commit; prefixed run succeeded, bare run cancelled -> no retry
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { '8.54.13': v8Sha, 'v8.54.13': v8Sha },
+      publishRunsByBranch: {
+        'v8.54.13': [
+          {
+            id: 802,
+            head_branch: 'v8.54.13',
+            head_sha: v8Sha,
+            status: 'completed',
+            conclusion: 'success',
+            run_attempt: 1,
+            updated_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+          },
+        ],
+        '8.54.13': [
+          {
+            id: 803,
+            head_branch: '8.54.13',
+            head_sha: v8Sha,
+            status: 'completed',
+            conclusion: 'cancelled',
+            run_attempt: 1,
+            updated_at: new Date(Date.now() - 60_000).toISOString(),
+          },
+        ],
+      },
+      jobsByRunId: { 802: [], 803: [] },
+    });
+    const combinedStage = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['8.54.13', 'v8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: unpub85412,
+      fetchRemoteTagInfo: () => ({ exists: true, commitSha: v8Sha }),
+    });
+    assert.equal(combinedStage[0].action, 'wait');
+    assert.equal(combinedStage[0].reason, 'awaiting-npm-stage-approval-after-post-stage-failure');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+      false,
+    );
+
+    // Both bare and prefixed tags point to DIFFERENT commits -> conflicting-release-tags, zero mutations
+    setGhState({
+      heads: { v8: v8Sha },
+      tags: { '8.54.13': v8Sha, 'v8.54.13': otherSha },
+      publishRunsByBranch: {},
+      jobsByRunId: {},
+    });
+    const conflictRes = await reconcileLtsReleases({
+      repoRoot: repoDir,
+      repoSlug: 'Cap-go/capacitor-updater',
+      pkgName: '@capgo/capacitor-updater',
+      config: baseCfg,
+      env,
+      existingTags: new Set(['8.54.13', 'v8.54.13']),
+      branchFilter: 'v8',
+      runV9Backport: false,
+      dryRun: false,
+      nowMs: Date.now(),
+      fetchNpmMetadata: unpub85412,
+      fetchRemoteTagInfo: (_repo, tag) =>
+        tag === 'v8.54.13'
+          ? { exists: true, commitSha: otherSha }
+          : tag === '8.54.13'
+            ? { exists: true, commitSha: v8Sha }
+            : { exists: false, commitSha: '' },
+    });
+    assert.equal(conflictRes[0].action, 'open-issue');
+    assert.equal(conflictRes[0].reason, 'conflicting-release-tags');
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'workflow' && c[1] === 'run'),
+      false,
+    );
+    assert.equal(
+      readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+      false,
+    );
   });
-  assert.equal(publishedTagged.ok, false);
-  assert.equal(publishedTagged.action, 'ok');
-  assert.equal(publishedTagged.reason, 'published');
-  const malformedLive = await verifyLiveNpmForBranchMutation({
-    pkgName: '@capgo/capacitor-updater',
-    version: '8.54.13',
-    expectedMajor: 8,
-    npmTag: 'lts-v8',
-    tagExists: true,
-    fetchNpmMetadata: (pkg) => fetchNpmPackageMetadata(pkg, async () => ({ ok: true, json: async () => ({}) })),
-  });
-  assert.equal(malformedLive.ok, false);
-  assert.equal(malformedLive.action, 'wait');
-  assert.equal(malformedLive.reason, 'npm-metadata-unavailable');
 
   console.log('reconcile-lts-publish self-test passed');
 }
 
-const isDirectRun =
-  process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+const isDirectRun = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
 if (isDirectRun) {
   const args = parseCliArgs(process.argv.slice(2));
