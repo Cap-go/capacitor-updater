@@ -183,7 +183,7 @@ public class DownloadProgressTest {
             DownloadService worker = slowProgressWorker();
             File root = Files.createTempDirectory("capgo-progress-exit").toFile();
             DownloadService.setHttpsOnly(false);
-            try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getLoopbackAddress())) {
+            try (ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
                 Thread responder = new Thread(() -> {
                     while (!server.isClosed()) {
                         try (Socket socket = server.accept()) {
@@ -266,7 +266,7 @@ public class DownloadProgressTest {
         byte[] payload = new byte[100 * stepBytes];
         Semaphore progressAck = new Semaphore(0);
         AtomicBoolean ackTimedOut = new AtomicBoolean(false);
-        ServerSocket server = new ServerSocket(0, 4, InetAddress.getLoopbackAddress());
+        ServerSocket server = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
         Thread responder = new Thread(() -> {
             try (Socket socket = server.accept()) {
                 BufferedReader input = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
