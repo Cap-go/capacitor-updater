@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import { CapacitorUpdaterWeb } from '../src/web';
 
@@ -379,7 +379,27 @@ async function withWebViewStatsHarness(
   }
 }
 
+// A native subscription retry from a previous browser can otherwise run during
+// withQueuedTimeouts and enter the next test's retry or rewind queue.
+const realSetTimeout = globalThis.setTimeout;
+const browserTimers = new Set<ReturnType<typeof setTimeout>>();
+
+beforeEach(() => {
+  globalThis.setTimeout = new Proxy(realSetTimeout, {
+    apply(target, thisArg, args) {
+      const timer = Reflect.apply(target, thisArg, args);
+      browserTimers.add(timer);
+      return timer;
+    },
+  });
+});
+
 afterEach(() => {
+  globalThis.setTimeout = realSetTimeout;
+  for (const timer of browserTimers) {
+    clearTimeout(timer);
+  }
+  browserTimers.clear();
   restoreGlobals();
 });
 
