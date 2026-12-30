@@ -277,6 +277,8 @@ extension BuiltinHashesTests {
         let initial = "same-size-initial-payload"
         try initial.write(to: fileURL, atomically: true, encoding: .utf8)
         let hashV1 = CryptoCipher.calcChecksum(filePath: fileURL)
+        var beforeStat = Darwin.stat()
+        XCTAssertEqual(stat(fileURL.path, &beforeStat), 0)
         XCTAssertTrue(
             implementation.getMissingBundleFiles(
                 manifest: [ManifestEntry(file_name: "same-size.js", file_hash: hashV1, download_url: nil)],
@@ -285,16 +287,25 @@ extension BuiltinHashesTests {
         )
         XCTAssertEqual(implementation.builtinFileHashComputeCount, 1)
 
-        // In-place same-size overwrite restoring mtime must still invalidate via ctime.
-        let originalMtime = try FileManager.default.attributesOfItem(atPath: fileURL.path)[.modificationDate] as? Date
+        // In-place same-size overwrite restoring exact nanosecond mtime must still invalidate via ctime.
         let replacement = String(repeating: "z", count: initial.utf8.count)
         let handle = try FileHandle(forWritingTo: fileURL)
         try handle.seek(toOffset: 0)
         try handle.write(contentsOf: Data(replacement.utf8))
         try handle.close()
-        if let originalMtime {
-            try FileManager.default.setAttributes([.modificationDate: originalMtime], ofItemAtPath: fileURL.path)
-        }
+        var restoredTimes = [beforeStat.st_atimespec, beforeStat.st_mtimespec]
+        XCTAssertEqual(utimensat(AT_FDCWD, fileURL.path, &restoredTimes, 0), 0)
+        var afterStat = Darwin.stat()
+        XCTAssertEqual(stat(fileURL.path, &afterStat), 0)
+        XCTAssertEqual(afterStat.st_ino, beforeStat.st_ino)
+        XCTAssertEqual(afterStat.st_size, beforeStat.st_size)
+        XCTAssertEqual(afterStat.st_mtimespec.tv_sec, beforeStat.st_mtimespec.tv_sec)
+        XCTAssertEqual(afterStat.st_mtimespec.tv_nsec, beforeStat.st_mtimespec.tv_nsec)
+        XCTAssertTrue(
+            afterStat.st_ctimespec.tv_sec != beforeStat.st_ctimespec.tv_sec ||
+                afterStat.st_ctimespec.tv_nsec != beforeStat.st_ctimespec.tv_nsec
+        )
+
         let hashV2 = CryptoCipher.calcChecksum(filePath: fileURL)
         XCTAssertNotEqual(hashV1, hashV2)
         XCTAssertEqual(
