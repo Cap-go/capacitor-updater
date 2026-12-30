@@ -3043,7 +3043,9 @@ function openBackportPr({
     version: versionInfo?.toVersion || null,
     headSha: publishedHeadSha || expectedHeadOid || null,
   };
-  if (!ghToken || !repoSlug) return result;
+  if (!ghToken || !repoSlug) {
+    return expectedPrNumber ? { ...result, prNumber: String(expectedPrNumber) } : result;
+  }
 
   ensureLabels(repoSlug, ghEnv);
   const options = { cwd: repoRoot, env: ghEnv, timeout: 30_000 };
@@ -3120,14 +3122,30 @@ function hasPrBeenReopened(repoSlug, prNumber, ghEnv, secretsToRedact, runComman
   }
 }
 
-function isPrClosedOrReopenedForPublish(context, pr) {
+function hasBoundPublishedHead(publishedHeads, branchName, headSha, prNumber = null) {
+  const rec = publishedHeads?.[branchName];
+  if (!rec || typeof rec !== 'object') return false;
+  if (!VALID_SHA_RE.test(String(rec.headSha || '')) || rec.headSha !== headSha) return false;
+  const recPrNumber = String(rec.prNumber ?? '').trim();
+  if (!/^\d+$/.test(recPrNumber)) return false;
+  if (prNumber !== null && prNumber !== undefined && String(prNumber).trim() !== '') {
+    return recPrNumber === String(prNumber).trim();
+  }
+  return true;
+}
+
+export function isPrClosedOrReopenedForPublish(context, pr) {
   if (typeof context.options.checkPrReopened === 'function') {
     return Boolean(context.options.checkPrReopened(pr));
   }
-  if (!context.skipPush && context.ghToken && context.repoSlug && pr?.number) {
+  if (!context.skipPush && context.ghToken && context.repoSlug) {
+    const prNum = String(pr?.number || '').trim();
+    if (!/^\d+$/.test(prNum)) {
+      return true;
+    }
     const reopenCheck = hasPrBeenReopened(
       context.repoSlug,
-      pr.number,
+      prNum,
       context.ghEnv,
       context.secretsToRedact,
     );
@@ -3619,9 +3637,14 @@ export function runBackportV9ToV8(options = {}) {
     }
     if (typeof options.checkPrReopened === 'function') {
       pr.wasReopened = Boolean(options.checkPrReopened(pr));
-    } else if (!skipPush && ghToken && repoSlug && pr?.number) {
-      const reopenCheck = hasPrBeenReopened(repoSlug, pr.number, ghEnv, secretsToRedact);
-      pr.wasReopened = !reopenCheck.ok || reopenCheck.reopened;
+    } else if (!skipPush && ghToken && repoSlug) {
+      const prNum = String(pr?.number || '').trim();
+      if (!/^\d+$/.test(prNum)) {
+        pr.wasReopened = true;
+      } else {
+        const reopenCheck = hasPrBeenReopened(repoSlug, prNum, ghEnv, secretsToRedact);
+        pr.wasReopened = !reopenCheck.ok || reopenCheck.reopened;
+      }
     } else {
       pr.wasReopened = false;
     }
@@ -3679,7 +3702,7 @@ export function runBackportV9ToV8(options = {}) {
         !pr.needsRefresh &&
         pr.hasConflicts === false &&
         VALID_SHA_RE.test(String(pr.headRefOid || '')) &&
-        state.publishedHeads?.[pr.headRefName]?.headSha !== pr.headRefOid &&
+        !hasBoundPublishedHead(state.publishedHeads, pr.headRefName, pr.headRefOid, pr.number) &&
         !isShaInSet(sourcePrefix, backportedShas) &&
         !isShaInSet(sourcePrefix, skipCommitSet) &&
         !Object.entries(state.entries || {}).some(
@@ -5931,8 +5954,11 @@ function publicationBlocker(context, ref, queue) {
     } else {
       const sameBranchPr = openManagedPrs.find((p) => p.headRefName === pr.branchName) || null;
       if (sameBranchPr && !explicitDispatch) {
-        const recordedHead = queue?.effectiveQueueState?.publishedHeads?.[pr.branchName]?.headSha || '';
-        if (pr.method !== 'conflict' && sameBranchPr.headRefOid && recordedHead !== sameBranchPr.headRefOid) {
+        if (
+          pr.method !== 'conflict' &&
+          sameBranchPr.headRefOid &&
+          !hasBoundPublishedHead(queue?.effectiveQueueState?.publishedHeads, pr.branchName, sameBranchPr.headRefOid, sameBranchPr.number)
+        ) {
           if (!isPrClosedOrReopenedForPublish(context, sameBranchPr)) {
             ref.recoverPublishedHead = true;
             ref.matchedRefreshPr = sameBranchPr;
@@ -10780,6 +10806,73 @@ function selfTest({ fast = false } = {}) {
       readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json')
         .publishedHeads?.[publishedBranchJ]?.headSha,
       explicitHeadSha,
+    );
+    // Missing/non-numeric PR number fails closed in live lifecycle checks
+    assert.equal(
+      isPrClosedOrReopenedForPublish(
+        { options: {}, skipPush: false, ghToken: 'tok', repoSlug: 'Cap-go/capacitor-updater', ghEnv: {}, secretsToRedact: [] },
+        { number: null },
+      ),
+      true,
+    );
+    assert.equal(
+      isPrClosedOrReopenedForPublish(
+        { options: {}, skipPush: false, ghToken: 'tok', repoSlug: 'Cap-go/capacitor-updater', ghEnv: {}, secretsToRedact: [] },
+        { number: '' },
+      ),
+      true,
+    );
+    // Unbound publishedHeads record (prNumber: null) triggers checked recovery and binds numeric prNumber
+    const stateWithUnboundPr = {
+      ...stateWithoutHeadsJ,
+      publishedHeads: {
+        [publishedBranchJ]: {
+          headSha: expectedHeadShaJ,
+          sourceSha: fixShaJ,
+          prNumber: null,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    };
+    runGit(['push', '--force', 'origin', `${expectedHeadShaJ}:refs/heads/${publishedBranchJ}`], { cwd: publishCloneJ });
+    persistStateToStateBranch({
+      repoRoot: publishCloneJ,
+      stateBranch: 'backport/v9-to-v8-state',
+      targetBranch: 'v8',
+      stateFile: '.github/v9-backport-state.json',
+      state: stateWithUnboundPr,
+      skipPush: false,
+    });
+    const prepUnboundRecover = runBackportV9ToV8({
+      repoRoot: publishCloneJ,
+      configPath: fxJ.cfgPath,
+      prepareOnly: true,
+      outputDir: path.join(dirJ, 'art-unbound-recover'),
+      skipPush: true,
+      skipBuildChecks: true,
+      maxOpenPrs: 2,
+      openResolutions: [[publishedBranchJ, () => '8.54.4']],
+      findOpenPrs: () => [
+        { number: '501', headRefName: publishedBranchJ, headRefOid: expectedHeadShaJ, hasConflicts: false, needsRefresh: false, untouchedBotHead: true },
+      ],
+    });
+    assert.equal(prepUnboundRecover.status, 'prepared-pr');
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(dirJ, 'art-unbound-recover', 'result.json'), 'utf8')).pr.recoverPublishedHeadOnly,
+      true,
+    );
+    const pubUnboundRecover = publishPreparedBackport({
+      repoRoot: publishCloneJ,
+      artifactDir: path.join(dirJ, 'art-unbound-recover'),
+      configPath: fxJ.cfgPath,
+      skipPush: false,
+      findOpenPrs: () => [{ number: '501', headRefName: publishedBranchJ, headRefOid: expectedHeadShaJ }],
+    });
+    assert.equal(pubUnboundRecover.status, 'created-pr');
+    assert.equal(
+      readJsonFromGitRef(publishCloneJ, 'origin/backport/v9-to-v8-state', '.github/v9-backport-state.json')
+        .publishedHeads?.[publishedBranchJ]?.prNumber,
+      '501',
     );
 
     // Permanent recovery mismatch skips source 1 in prepareOnly and prepares source 2

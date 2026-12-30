@@ -351,12 +351,47 @@ export function isPublishedHeadVerified(publishedHeads, { headRefName, headRefOi
   if (!FULL_SHA_RE.test(recSourceSha) || recSourceSha !== String(sourceSha || '').trim().toLowerCase()) {
     return false;
   }
-  if (record.prNumber !== null && record.prNumber !== undefined && String(record.prNumber).trim() !== '') {
-    if (String(record.prNumber).trim() !== String(prNumber).trim()) {
-      return false;
-    }
+  const recPrNumber = String(record.prNumber ?? '').trim();
+  const expectedPrNumber = String(prNumber ?? '').trim();
+  if (!/^\d+$/.test(recPrNumber) || !/^\d+$/.test(expectedPrNumber) || recPrNumber !== expectedPrNumber) {
+    return false;
   }
   return true;
+}
+
+export function isCandidateVersionAllowedByNpm({
+  headVersion,
+  targetMajor,
+  npmVersions,
+  npmDistTagVersion = '',
+}) {
+  if (!npmVersions || typeof npmVersions !== 'object') {
+    return { ok: false, reason: 'npm-metadata-unavailable' };
+  }
+  if (Object.prototype.hasOwnProperty.call(npmVersions, headVersion)) {
+    return { ok: false, reason: 'version-already-on-npm' };
+  }
+  const majorNum = Number(targetMajor);
+  if (npmDistTagVersion) {
+    const distTagParsed = parseVersionTriple(npmDistTagVersion);
+    if (distTagParsed && Number.isInteger(majorNum)) {
+      if (distTagParsed[0] !== majorNum) {
+        return { ok: false, reason: 'npm-dist-tag-wrong-major' };
+      }
+      if (compareSemver(headVersion, npmDistTagVersion) <= 0) {
+        return { ok: false, reason: 'version-not-above-npm-dist-tag' };
+      }
+    }
+  }
+  if (Number.isInteger(majorNum)) {
+    for (const publishedVer of Object.keys(npmVersions)) {
+      const parsed = parseVersionTriple(publishedVer);
+      if (parsed && parsed[0] === majorNum && compareSemver(headVersion, publishedVer) <= 0) {
+        return { ok: false, reason: 'version-not-above-npm-dist-tag' };
+      }
+    }
+  }
+  return { ok: true, reason: 'ok' };
 }
 
 export function findHighestTagForMajor(existingTags, targetMajor) {
@@ -587,6 +622,9 @@ export function evaluateBackportPrForReconcile(pr, context) {
     failedJobs = [],
     failingChecks = 0,
     pendingChecks = 0,
+    npmVersions = null,
+    npmDistTagVersion = '',
+    requireNpmCheck = false,
   } = context || {};
 
   if (!pr || pr.baseRefName !== targetBranch) {
@@ -688,6 +726,17 @@ export function evaluateBackportPrForReconcile(pr, context) {
   }
   if (compareVersionTriples(headParsed, parseVersionTriple(versionFloor)) <= 0) {
     return { action: 'skip', reason: 'stale-head-version' };
+  }
+  if (requireNpmCheck || npmVersions !== null || npmDistTagVersion) {
+    const npmCheck = isCandidateVersionAllowedByNpm({
+      headVersion: pr.headVersion,
+      targetMajor,
+      npmVersions,
+      npmDistTagVersion,
+    });
+    if (!npmCheck.ok) {
+      return { action: 'skip', reason: npmCheck.reason };
+    }
   }
   if (pr.hasChangesRequested === true) {
     return { action: 'skip', reason: 'changes-requested' };
@@ -795,6 +844,17 @@ export function evaluateBranchReleaseState(branchInfo, context = {}) {
     return {
       action: 'open-issue',
       reason: 'npm-version-behind-dist-tag',
+      branch,
+      version,
+      headSha,
+      npmTag,
+      distTagVersion,
+    };
+  }
+  if (!tagExists && published) {
+    return {
+      action: 'open-issue',
+      reason: 'tag-missing-for-published-version',
       branch,
       version,
       headSha,
@@ -1180,7 +1240,7 @@ export function verifyLiveTagForPublishRetry({
 
 export function validateLivePrForMerge(
   liveDetail,
-  { repoSlug, targetBranch, expectedBaseSha = '', headRefName, headRefOid },
+  { repoSlug, targetBranch, expectedBaseSha = '', allowedBaseShas = null, headRefName, headRefOid },
 ) {
   if (!liveDetail || typeof liveDetail !== 'object') {
     return { ok: false, reason: 'missing-pr-detail' };
@@ -1197,7 +1257,13 @@ export function validateLivePrForMerge(
     return { ok: false, reason: `base-ref-changed:${baseRef || 'unknown'}` };
   }
   const baseSha = String(liveDetail.base?.sha || '');
-  if (expectedBaseSha && baseSha !== expectedBaseSha) {
+  const allowed =
+    Array.isArray(allowedBaseShas) && allowedBaseShas.length > 0
+      ? allowedBaseShas.filter(Boolean)
+      : expectedBaseSha
+        ? [expectedBaseSha]
+        : [];
+  if (allowed.length > 0 && !allowed.includes(baseSha)) {
     return { ok: false, reason: 'base-sha-changed' };
   }
   const liveHeadRef = String(liveDetail.head?.ref || '');
@@ -1540,7 +1606,7 @@ function createOrUpdateAttentionIssue({ repoSlug, title, body, marker, titlePref
   return { ok: true, action: 'created' };
 }
 
-function reconcileOpenBackportPrs({
+async function reconcileOpenBackportPrs({
   repoRoot,
   repoSlug,
   config,
@@ -1549,10 +1615,14 @@ function reconcileOpenBackportPrs({
   secrets,
   dryRun,
   maxRerunAttempts,
+  npmMeta = null,
+  pkgName = '@capgo/capacitor-updater',
+  fetchNpmMetadata = fetchNpmPackageMetadata,
 }) {
   const v9Cfg = config.v9Backport || {};
   const targetBranch = v9Cfg.targetBranch || 'v8';
   const targetMajor = Number(config.targets?.[targetBranch]?.major ?? 8);
+  const targetNpmTag = config.targets?.[targetBranch]?.npmTag || `lts-${targetBranch}`;
   const autoMergeCleanPrs = v9Cfg.autoMergeCleanPrs === true;
   const skipCommits = new Set((v9Cfg.skipCommits || []).map((sha) => String(sha).toLowerCase()));
 
@@ -1692,6 +1762,9 @@ function reconcileOpenBackportPrs({
           failedJobs,
           failingChecks,
           pendingChecks,
+          npmVersions: npmMeta?.versions ?? null,
+          npmDistTagVersion: npmMeta?.distTags?.[targetNpmTag] || '',
+          requireNpmCheck: true,
         },
       );
 
@@ -1734,13 +1807,33 @@ function reconcileOpenBackportPrs({
         const livePrCheck = validateLivePrForMerge(liveDetail, {
           repoSlug,
           targetBranch,
-          expectedBaseSha: initialTargetSha,
+          allowedBaseShas: [detail.base?.sha, initialTargetSha].filter(Boolean),
           headRefName,
           headRefOid,
         });
         if (!livePrCheck.ok) {
           console.log(
             `Skipping auto-merge of PR #${prNumber} (${headRefName}): live PR state changed before merge (${livePrCheck.reason}).`,
+          );
+          continue;
+        }
+        let liveNpmMeta;
+        try {
+          liveNpmMeta = await fetchNpmMetadata(pkgName);
+        } catch (err) {
+          const msg = redactSecrets(err?.message || String(err), secrets);
+          console.log(`Skipping auto-merge of PR #${prNumber} (${headRefName}): live npm check failed (${msg}).`);
+          continue;
+        }
+        const liveNpmCheck = isCandidateVersionAllowedByNpm({
+          headVersion,
+          targetMajor,
+          npmVersions: liveNpmMeta?.versions ?? null,
+          npmDistTagVersion: liveNpmMeta?.distTags?.[targetNpmTag] || '',
+        });
+        if (!liveNpmCheck.ok) {
+          console.log(
+            `Skipping auto-merge of PR #${prNumber} (${headRefName}): live npm check rejected ${headVersion} (${liveNpmCheck.reason}).`,
           );
           continue;
         }
@@ -1889,6 +1982,16 @@ export async function reconcileLtsReleases(options = {}) {
   }
   const errors = [];
 
+  const fetchNpmMetadataFn = options.fetchNpmMetadata || fetchNpmPackageMetadata;
+  let npmMeta = null;
+  let npmMetaError = null;
+  try {
+    npmMeta = await fetchNpmMetadataFn(pkgName);
+  } catch (err) {
+    npmMetaError = err;
+    console.warn(`Warning: failed to fetch npm metadata for ${pkgName} before Phase 1: ${redactSecrets(err?.message || String(err), secrets)}`);
+  }
+
   // Phase 1: Reconcile open automated v9 -> v8 backport PRs
   let mergedPrOntoV8 = null;
   if (shouldReconcileV9BackportPrs(branchFilter, runV9Backport)) {
@@ -1902,6 +2005,9 @@ export async function reconcileLtsReleases(options = {}) {
         secrets,
         dryRun,
         maxRerunAttempts,
+        npmMeta,
+        pkgName,
+        fetchNpmMetadata: fetchNpmMetadataFn,
       });
       if (Array.isArray(prOutcome?.errors) && prOutcome.errors.length > 0) {
         errors.push(...prOutcome.errors);
@@ -1920,7 +2026,9 @@ export async function reconcileLtsReleases(options = {}) {
   }
 
   // Phase 2: Reconcile LTS branch tags and npm dist-tags
-  const npmMeta = await (options.fetchNpmMetadata || fetchNpmPackageMetadata)(pkgName);
+  if (npmMetaError) {
+    throw npmMetaError;
+  }
   const orderedBranches = ['v8', 'v7', 'v6', 'v5'].filter(
     (b) => config.targets?.[b] && (branchFilter === 'all' || branchFilter === b),
   );
@@ -1994,7 +2102,7 @@ export async function reconcileLtsReleases(options = {}) {
             distTagParsed[0] === Number(expectedMajor) &&
             compareSemver(distTagVersion, version) > 0,
         );
-        if (!distTagStrictlyNewer) {
+        if (!distTagStrictlyNewer && !(published && !tagExists)) {
           if (!tagExists) {
             const payload = runGhJson(
               ['api', `repos/${repoSlug}/actions/workflows/bump_version.yml/runs?branch=${encodeURIComponent(branch)}&per_page=20`],
@@ -2290,13 +2398,22 @@ function parseCliArgs(argv) {
       dryRun = true;
     } else if (arg === '--branch') {
       const val = argv[i + 1];
-      if (!val) {
+      if (val === undefined) {
         throw new Error('--branch requires a value (all|v5|v6|v7|v8)');
       }
-      branchFilter = val;
+      const normalized = String(val).trim();
+      if (!normalized || !SAFE_BRANCH_FILTER_VALUES.has(normalized)) {
+        throw new Error(`Invalid --branch value "${val}" (expected all|v5|v6|v7|v8)`);
+      }
+      branchFilter = normalized;
       i += 1;
     } else if (arg.startsWith('--branch=')) {
-      branchFilter = arg.slice('--branch='.length);
+      const val = arg.slice('--branch='.length);
+      const normalized = val.trim();
+      if (!normalized || !SAFE_BRANCH_FILTER_VALUES.has(normalized)) {
+        throw new Error(`Invalid --branch value "${val}" (expected all|v5|v6|v7|v8)`);
+      }
+      branchFilter = normalized;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -3809,6 +3926,179 @@ async function runSelfTestAsync() {
     }),
     { ok: false, reason: 'bump-run-appeared', liveBranchSha: tagCommit },
   );
+
+  // 14. isPublishedHeadVerified requires a matching numeric prNumber (null/empty fail closed)
+  assert.equal(
+    isPublishedHeadVerified(
+      { [basePr.headRefName]: { headSha: basePr.headRefOid, sourceSha: srcSha, prNumber: null } },
+      { headRefName: basePr.headRefName, headRefOid: basePr.headRefOid, sourceSha: srcSha, prNumber: basePr.number },
+    ),
+    false,
+  );
+  assert.equal(
+    isPublishedHeadVerified(
+      { [basePr.headRefName]: { headSha: basePr.headRefOid, sourceSha: srcSha, prNumber: '' } },
+      { headRefName: basePr.headRefName, headRefOid: basePr.headRefOid, sourceSha: srcSha, prNumber: basePr.number },
+    ),
+    false,
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(basePr, {
+      ...baseCtx,
+      publishedHeads: { [basePr.headRefName]: { headSha: basePr.headRefOid, sourceSha: srcSha, prNumber: null } },
+    }).reason,
+    'unverified-published-head',
+  );
+
+  // 15. isCandidateVersionAllowedByNpm + evaluateBackportPrForReconcile block merges behind npm
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, headVersion: '8.54.13' },
+      {
+        ...baseCtx,
+        targetVersion: '8.54.12',
+        existingTags: new Set(['8.54.12']),
+        npmVersions: { '8.54.12': {} },
+        npmDistTagVersion: '8.54.14',
+        requireNpmCheck: true,
+      },
+    ).reason,
+    'version-not-above-npm-dist-tag',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, headVersion: '8.54.13' },
+      {
+        ...baseCtx,
+        targetVersion: '8.54.12',
+        existingTags: new Set(['8.54.12']),
+        npmVersions: { '8.54.13': {} },
+        npmDistTagVersion: '8.54.12',
+        requireNpmCheck: true,
+      },
+    ).reason,
+    'version-already-on-npm',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, headVersion: '8.54.13' },
+      {
+        ...baseCtx,
+        targetVersion: '8.54.12',
+        existingTags: new Set(['8.54.12']),
+        npmVersions: null,
+        npmDistTagVersion: '',
+        requireNpmCheck: true,
+      },
+    ).reason,
+    'npm-metadata-unavailable',
+  );
+  assert.equal(
+    evaluateBackportPrForReconcile(
+      { ...basePr, headVersion: '8.54.15' },
+      {
+        ...baseCtx,
+        targetVersion: '8.54.12',
+        existingTags: new Set(['8.54.12']),
+        npmVersions: { '8.54.14': {} },
+        npmDistTagVersion: '8.54.14',
+        requireNpmCheck: true,
+      },
+    ).action,
+    'merge',
+  );
+
+  // 16. validateLivePrForMerge with allowedBaseShas permits older recorded v8 base while blocking retargets
+  const olderBaseExpect = {
+    ...mergeExpect,
+    expectedBaseSha: undefined,
+    allowedBaseShas: [tagObj1, staleSha],
+  };
+  assert.deepEqual(
+    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj1 } }, olderBaseExpect),
+    { ok: true, reason: 'ok' },
+  );
+  assert.deepEqual(
+    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: staleSha } }, olderBaseExpect),
+    { ok: true, reason: 'ok' },
+  );
+  assert.deepEqual(
+    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'main', sha: tagObj1 } }, olderBaseExpect),
+    { ok: false, reason: 'base-ref-changed:main' },
+  );
+  assert.deepEqual(
+    validateLivePrForMerge({ ...cleanLiveDetail, base: { ref: 'v8', sha: tagObj2 } }, olderBaseExpect),
+    { ok: false, reason: 'base-sha-changed' },
+  );
+
+  // 17. Missing Git tag for an already-published version must not dispatch or rerun bump_version.yml
+  const missingTagPublishedDispatch = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      headCommittedAtMs: now - 30 * 60_000,
+      version: '8.54.13',
+      tagExists: false,
+      npmVersions: { '8.54.13': {}, '8.54.14': {} },
+      npmDistTags: { 'lts-v8': '8.54.14' },
+      bumpRuns: [],
+    },
+    branchCtx,
+  );
+  assert.equal(missingTagPublishedDispatch.action, 'open-issue');
+  assert.equal(missingTagPublishedDispatch.reason, 'tag-missing-for-published-version');
+  const missingTagPublishedRerun = evaluateBranchReleaseState(
+    {
+      branch: 'v8',
+      npmTag: 'lts-v8',
+      headSha: tagCommit,
+      headCommittedAtMs: now - 30 * 60_000,
+      version: '8.54.13',
+      tagExists: false,
+      npmVersions: { '8.54.13': {}, '8.54.14': {} },
+      npmDistTags: { 'lts-v8': '8.54.14' },
+      bumpRuns: [
+        {
+          id: 913,
+          head_sha: tagCommit,
+          status: 'completed',
+          conclusion: 'failure',
+          run_attempt: 1,
+          updated_at: new Date(now - 5 * 60_000).toISOString(),
+          failedJobs: [{ name: 'iOS example app Maestro smoke / manual-zip', conclusion: 'failure', steps: [{ name: 'Run Maestro smoke tests', conclusion: 'failure' }] }],
+        },
+      ],
+    },
+    branchCtx,
+  );
+  assert.equal(missingTagPublishedRerun.action, 'open-issue');
+  assert.equal(missingTagPublishedRerun.reason, 'tag-missing-for-published-version');
+  assert.equal(
+    evaluateBranchReleaseState(
+      {
+        branch: 'v8',
+        npmTag: 'lts-v8',
+        headSha: tagCommit,
+        version: '8.54.13',
+        tagExists: true,
+        npmVersions: { '8.54.13': {}, '8.54.14': {} },
+        npmDistTags: { 'lts-v8': '8.54.14' },
+      },
+      branchCtx,
+    ).action,
+    'ok',
+  );
+
+  // 18. parseCliArgs rejects empty, whitespace-only, missing, or unknown --branch values
+  assert.throws(() => parseCliArgs(['--branch=']), /Invalid --branch value/);
+  assert.throws(() => parseCliArgs(['--branch=   ']), /Invalid --branch value/);
+  assert.throws(() => parseCliArgs(['--branch', '']), /Invalid --branch value/);
+  assert.throws(() => parseCliArgs(['--branch', '   ']), /Invalid --branch value/);
+  assert.throws(() => parseCliArgs(['--branch=main']), /Invalid --branch value/);
+  assert.throws(() => parseCliArgs(['--branch']), /--branch requires a value/);
+  assert.equal(parseCliArgs(['--branch=v8']).branchFilter, 'v8');
+  assert.equal(parseCliArgs(['--branch', ' v8 ']).branchFilter, 'v8');
 
   console.log('reconcile-lts-publish self-test passed');
 }
