@@ -149,6 +149,14 @@ final class SessionKeyRequiredTests: XCTestCase {
         XCTAssertTrue(implementation.sentStatsActions.contains("session_key_required"))
     }
 
+    func testSessionKeyFormatMatchesFoundation() {
+        for key in ["abc:def:", "abc::def", " : ", "é:🔑", "iv:\u{301}", "iv:\u{301}:key", "iv:key\u{301}"] {
+            let parts = key.components(separatedBy: ":")
+            let expected = parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty
+            XCTAssertEqual(CryptoCipher.isValidSessionKey(key), expected, key)
+        }
+    }
+
     func testIsValidSessionKeyRejectsEmptyComponents() {
         XCTAssertFalse(CryptoCipher.isValidSessionKey(""))
         XCTAssertFalse(CryptoCipher.isValidSessionKey(":"))

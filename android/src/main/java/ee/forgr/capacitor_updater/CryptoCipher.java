@@ -191,8 +191,8 @@ public class CryptoCipher {
         if (sessionKey == null || sessionKey.isEmpty()) {
             return false;
         }
-        String[] sessionKeyParts = sessionKey.split(":", -1);
-        return sessionKeyParts.length == 2 && !sessionKeyParts[0].isEmpty() && !sessionKeyParts[1].isEmpty();
+        final int separator = sessionKey.indexOf(':');
+        return separator > 0 && separator < sessionKey.length() - 1 && sessionKey.indexOf(':', separator + 1) == -1;
     }
 
     /**
