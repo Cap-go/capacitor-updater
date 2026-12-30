@@ -3,7 +3,7 @@ import XCTest
 @testable import CapacitorUpdaterPlugin
 
 final class ZipArchiveReaderTests: XCTestCase {
-    private var root = URL(fileURLWithPath: NSTemporaryDirectory())
+    var root = URL(fileURLWithPath: NSTemporaryDirectory())
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-zip-reader-\(UUID().uuidString)")
@@ -16,13 +16,13 @@ final class ZipArchiveReaderTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func writeZip(_ writer: TestZipWriter, name: String = "test.zip", zip64: Bool = false) throws -> URL {
+    func writeZip(_ writer: TestZipWriter, name: String = "test.zip", zip64: Bool = false) throws -> URL {
         let url = root.appendingPathComponent(name)
         try writer.write(to: url, zip64: zip64)
         return url
     }
 
-    private func readAll(_ reader: ZipArchiveReader, _ entry: ZipEntry, bufferSize: Int = 4096) throws -> Data {
+    func readAll(_ reader: ZipArchiveReader, _ entry: ZipEntry, bufferSize: Int = 4096) throws -> Data {
         var data = Data()
         try reader.extract(entry, bufferSize: bufferSize) { chunk in
             XCTAssertLessThanOrEqual(chunk.count, bufferSize)
@@ -31,12 +31,12 @@ final class ZipArchiveReaderTests: XCTestCase {
         return data
     }
 
-    private func randomData(count: Int) -> Data {
+    func randomData(count: Int) -> Data {
         var generator = SystemRandomNumberGenerator()
         return Data((0..<count).map { _ in UInt8.random(in: 0...255, using: &generator) })
     }
 
-    private func compressibleData(count: Int) -> Data {
+    func compressibleData(count: Int) -> Data {
         let pattern = Data("capgo-live-update-".utf8)
         var data = Data(capacity: count)
         while data.count < count {

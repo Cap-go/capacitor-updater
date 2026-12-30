@@ -5,7 +5,7 @@ import XCTest
 
 /// End-to-end extraction through `CapgoUpdater.saveDownloaded`, including the path traversal guards.
 final class ZipBundleExtractionTests: XCTestCase {
-    private var root = URL(fileURLWithPath: NSTemporaryDirectory())
+    var root = URL(fileURLWithPath: NSTemporaryDirectory())
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-zip-extract-\(UUID().uuidString)")
@@ -16,19 +16,19 @@ final class ZipBundleExtractionTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func writeZip(_ writer: TestZipWriter, name: String = "test.zip") throws -> URL {
+    func writeZip(_ writer: TestZipWriter, name: String = "test.zip") throws -> URL {
         let url = root.appendingPathComponent(name)
         try writer.write(to: url)
         return url
     }
 
-    private func makeUpdater() -> CapgoUpdater {
+    func makeUpdater() -> CapgoUpdater {
         let updater = CapgoUpdater()
         updater.setLogger(Logger(withTag: "zip-extract-tests", options: Logger.Options(level: .silent)))
         return updater
     }
 
-    private func compressibleData(count: Int) -> Data {
+    func compressibleData(count: Int) -> Data {
         let pattern = Data("capgo-live-update-".utf8)
         var data = Data(capacity: count)
         while data.count < count {
