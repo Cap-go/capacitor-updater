@@ -362,7 +362,7 @@ Do all of the following:
 
   > **Live updates**
   >
-  > {App} uses Capgo live updates to deliver bug fixes and small improvements between App Store and Google Play releases. Live updates only change the app's web content. New features and permissions always come through a store update.
+  > {App} uses Capgo live updates to deliver bug fixes and small improvements between store releases. Live updates only change the app's web content. New features and permissions always come through a store update.
 
   If the screen does not already show it, also show the running versions, for example `Version {native}` and, when a live update is installed, `· update {bundle}`. Read them from `CapacitorUpdater.current()` and `CapacitorUpdater.getBuiltinVersion()`.
 
@@ -3113,7 +3113,9 @@ Payload emitted by {@link CapacitorUpdaterPlugin.addListener} with `breakingAvai
 
 Construct a type with a set of properties K of type T
 
-<code>{ [P in K]: T; }</code>
+<code>{
+ [P in K]: T;
+ }</code>
 
 
 ##### ShakeMenuGesture
