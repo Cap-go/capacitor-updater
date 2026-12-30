@@ -615,6 +615,18 @@ export function computeTargetVersionFloor({ targetVersion, targetMajor, existing
   return compareSemver(highestTag, targetVersion) > 0 ? highestTag : String(targetVersion).trim();
 }
 
+function isUnknownStagePublishStep(step) {
+  const stepName = String(step?.name || '').trim();
+  const stepConclusion = String(step?.conclusion || '').toLowerCase();
+  if (!STAGE_PUBLISH_STEP_RE.test(stepName) || !FAILED_RUN_CONCLUSIONS.has(stepConclusion)) {
+    return false;
+  }
+  if (stepConclusion === 'failure' || stepConclusion === 'timed_out') {
+    return true;
+  }
+  return Boolean(step?.started_at);
+}
+
 export function classifyPublishRunFailure(failedJobs, runConclusion) {
   const jobs = Array.isArray(failedJobs) ? failedJobs : [];
   const conclusion = String(runConclusion || '').toLowerCase();
@@ -637,16 +649,7 @@ export function classifyPublishRunFailure(failedJobs, runConclusion) {
   for (const job of jobs) {
     const steps = Array.isArray(job?.steps) ? job.steps : [];
     for (const step of steps) {
-      const stepName = String(step?.name || '').trim();
-      const stepConclusion = String(step?.conclusion || '').toLowerCase();
-      if (!STAGE_PUBLISH_STEP_RE.test(stepName) || !FAILED_RUN_CONCLUSIONS.has(stepConclusion)) {
-        continue;
-      }
-      const hasStartedAt = isPlainObject(step) && Object.hasOwn(step, 'started_at');
-      const startedUnknown = hasStartedAt
-        ? Boolean(step.started_at)
-        : stepConclusion === 'failure' || stepConclusion === 'timed_out';
-      if (startedUnknown) {
+      if (isUnknownStagePublishStep(step)) {
         return {
           retryable: false,
           mode: null,
@@ -1869,7 +1872,7 @@ function inspectPublishRunJobs(repoSlug, runId, ghEnv, secrets) {
           if (ms > stageSucceededAtMs) {
             stageSucceededAtMs = ms;
           }
-        } else if (Boolean(step?.started_at) && FAILED_RUN_CONCLUSIONS.has(stepConclusion)) {
+        } else if (isUnknownStagePublishStep(step)) {
           stageOutcomeUnknown = true;
         }
       }
@@ -1892,7 +1895,7 @@ function inspectPublishRunJobs(repoSlug, runId, ghEnv, secrets) {
         ? job.steps.map((step) => ({
             name: step.name,
             conclusion: step.conclusion,
-            started_at: step.started_at ?? null,
+            ...(isPlainObject(step) && Object.hasOwn(step, 'started_at') ? { started_at: step.started_at } : {}),
           }))
         : [],
     }));
@@ -6410,6 +6413,133 @@ async function runSelfTestAsync() {
       readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun' && c[2] === '813'),
       true,
     );
+
+    // Omitted started_at with failure or timed_out on Stage publish to npm (lone and cross-run) -> open-issue, NEVER rerun
+    for (const omittedConclusion of ['failure', 'timed_out']) {
+      setGhState({
+        heads: { v8: v8Sha },
+        tags: { '8.54.13': v8Sha },
+        publishRunsByBranch: {
+          '8.54.13': [
+            {
+              id: 814,
+              head_branch: '8.54.13',
+              head_sha: v8Sha,
+              status: 'completed',
+              conclusion: omittedConclusion,
+              run_attempt: 1,
+              updated_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+            },
+          ],
+        },
+        jobsByRunId: {
+          814: [
+            {
+              id: 8141,
+              name: 'Build code and npm release',
+              conclusion: omittedConclusion,
+              run_attempt: 1,
+              steps: [{ name: 'Stage publish to npm', conclusion: omittedConclusion }],
+            },
+          ],
+        },
+      });
+      const loneOmitted = await reconcileLtsReleases({
+        repoRoot: repoDir,
+        repoSlug: 'Cap-go/capacitor-updater',
+        pkgName: '@capgo/capacitor-updater',
+        config: baseCfg,
+        env,
+        existingTags: new Set(['8.54.13']),
+        branchFilter: 'v8',
+        runV9Backport: false,
+        dryRun: false,
+        nowMs: Date.now(),
+        fetchNpmMetadata: unpub85412,
+      });
+      assert.equal(loneOmitted[0].action, 'open-issue', `lone ${omittedConclusion}`);
+      assert.equal(loneOmitted[0].reason, 'stage-publish-outcome-unknown', `lone ${omittedConclusion}`);
+      assert.equal(
+        readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+        false,
+        `lone ${omittedConclusion}`,
+      );
+      const loneIssueCall = readGhCalls().find((c) => c[0] === 'issue' && c[1] === 'create');
+      assert.ok(loneIssueCall, `expected issue for lone ${omittedConclusion}`);
+      const loneBodyIdx = loneIssueCall.indexOf('--body');
+      assert.ok(
+        loneBodyIdx !== -1 && loneIssueCall[loneBodyIdx + 1].includes('npm stage list @capgo/capacitor-updater'),
+      );
+
+      setGhState({
+        heads: { v8: v8Sha },
+        tags: { '8.54.13': v8Sha },
+        publishRunsByBranch: {
+          '8.54.13': [
+            {
+              id: 811,
+              head_branch: '8.54.13',
+              head_sha: v8Sha,
+              status: 'completed',
+              conclusion: omittedConclusion,
+              run_attempt: 1,
+              created_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+              updated_at: new Date(Date.now() - 9 * 60_000).toISOString(),
+            },
+            {
+              id: 812,
+              head_branch: '8.54.13',
+              head_sha: v8Sha,
+              status: 'completed',
+              conclusion: 'cancelled',
+              run_attempt: 1,
+              created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+              updated_at: new Date(Date.now() - 4 * 60_000).toISOString(),
+            },
+          ],
+        },
+        jobsByRunId: {
+          811: [
+            {
+              id: 8111,
+              name: 'Build code and npm release',
+              conclusion: omittedConclusion,
+              run_attempt: 1,
+              steps: [{ name: 'Stage publish to npm', conclusion: omittedConclusion }],
+            },
+          ],
+          812: [
+            {
+              id: 8121,
+              name: 'Build code and npm release',
+              conclusion: 'cancelled',
+              run_attempt: 1,
+              steps: [{ name: 'Stage publish to npm', conclusion: 'skipped', started_at: null }],
+            },
+          ],
+        },
+      });
+      const crossRunOmitted = await reconcileLtsReleases({
+        repoRoot: repoDir,
+        repoSlug: 'Cap-go/capacitor-updater',
+        pkgName: '@capgo/capacitor-updater',
+        config: baseCfg,
+        env,
+        existingTags: new Set(['8.54.13']),
+        branchFilter: 'v8',
+        runV9Backport: false,
+        dryRun: false,
+        nowMs: Date.now(),
+        fetchNpmMetadata: unpub85412,
+      });
+      assert.equal(crossRunOmitted[0].action, 'open-issue', `cross-run ${omittedConclusion}`);
+      assert.equal(crossRunOmitted[0].reason, 'stage-publish-outcome-unknown', `cross-run ${omittedConclusion}`);
+      assert.equal(
+        readGhCalls().some((c) => c[0] === 'run' && c[1] === 'rerun'),
+        false,
+        `cross-run ${omittedConclusion}`,
+      );
+    }
   });
 
   console.log('reconcile-lts-publish self-test passed');
