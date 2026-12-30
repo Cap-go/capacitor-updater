@@ -8,16 +8,50 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class DataManager {
 
     private static DataManager instance;
 
+    private static final class CachedManifest {
+
+        private final byte[] bytes;
+        private JSONArray parsed;
+
+        CachedManifest(byte[] bytes, JSONArray parsed) {
+            this.bytes = bytes;
+            this.parsed = parsed;
+        }
+
+        void cacheIfAbsent(JSONArray snapshot) {
+            if (parsed == null && snapshot != null) parsed = snapshot;
+        }
+
+        JSONArray getOrParse() throws IOException {
+            if (parsed == null) parsed = parseManifest(bytes);
+            return parsed;
+        }
+    }
+
     // A claim preserves binding identity. A new submission always creates a new binding.
-    private record LegacyBinding(byte[] bytes) {}
+    private static final class LegacyBinding {
+
+        private final CachedManifest manifest;
+
+        LegacyBinding(CachedManifest manifest) {
+            this.manifest = manifest;
+        }
+
+        CachedManifest manifest() {
+            return manifest;
+        }
+    }
 
     private record Stage(JSONArray value, UUID owner, String legacyVersion, UUID replacement, LegacyBinding binding) {
         Stage(JSONArray value, UUID owner) {
@@ -29,9 +63,14 @@ public class DataManager {
     private final Map<String, Map<String, Stage>> legacyReaders = new HashMap<>();
     private final Map<String, Stage> manifestsById = new HashMap<>();
 
+    // Weak identity map keyed by the exact byte[] returned by captureManifest(id).
+    // Holds a frozen defensive copy so same-process workers skip redundant JSON re-parsing
+    // while remaining isolated from post-capture caller mutations of the staged JSONArray.
+    private final Map<byte[], JSONArray> capturedSnapshots = new WeakHashMap<>();
+
     // KEEP may discard a later request after its payload was saved. Only the original
     // WorkRequest can use the live observer, even when a retry has identical bytes.
-    private record QueuedManifest(String digest, byte[] bytes, File createdFile) {}
+    private record QueuedManifest(String digest, CachedManifest manifest, File createdFile) {}
 
     private record QueuedRequest(String version, QueuedManifest payload, boolean submitted, boolean completed, boolean liveOnly) {}
 
@@ -158,7 +197,10 @@ public class DataManager {
     synchronized byte[] captureManifest(String id) {
         JSONArray manifest = getManifest(id);
         if (manifest == null) throw new IllegalStateException("Manifest is null");
-        return manifest.toString().getBytes(StandardCharsets.UTF_8);
+        byte[] bytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
+        JSONArray snapshot = copyJsonArray(manifest);
+        if (snapshot != null) capturedSnapshots.put(bytes, snapshot);
+        return bytes;
     }
 
     String persistManifest(Context context, String id) {
@@ -222,10 +264,12 @@ public class DataManager {
             }
             if (requestId != null) {
                 Map<UUID, QueuedRequest> requests = queued.computeIfAbsent(id, (key) -> new HashMap<>());
-                QueuedManifest payload = new QueuedManifest(digest, bytes, createdFile);
+                JSONArray snapshot = capturedSnapshots.get(bytes);
+                QueuedManifest payload = new QueuedManifest(digest, new CachedManifest(bytes, snapshot), createdFile);
                 for (QueuedRequest request : requests.values()) {
                     QueuedManifest other = request.payload();
                     if (other.digest().equals(digest) && request.liveOnly() == liveOnly && createdFile == null) {
+                        other.manifest().cacheIfAbsent(snapshot);
                         payload = other;
                         break;
                     }
@@ -247,12 +291,13 @@ public class DataManager {
         Stage previous = readers.get(version);
         Stage current = manifestsById.get(id);
         boolean replaceStage = current == previous || (current != null && current.value() == staged);
+        CachedManifest cached = new CachedManifest(frozen, capturedSnapshots.get(frozen));
         if (previous != null && (owner == null || owner.equals(previous.owner()))) {
             owner = previous.owner();
             staged = previous.value();
-            frozen = previous.binding().bytes();
+            cached = previous.binding().manifest();
         }
-        Stage reader = new Stage(staged, owner, version, replacement, new LegacyBinding(frozen));
+        Stage reader = new Stage(staged, owner, version, replacement, new LegacyBinding(cached));
         readers.put(version, reader);
         if (replaceStage) manifestsById.put(id, reader);
     }
@@ -297,14 +342,14 @@ public class DataManager {
                 if (reader != null) readers.put(version, claimed);
                 if (manifestsById.get(id) == stage) manifestsById.put(id, claimed);
             }
-            return stage.binding() == null ? stage.value() : parseManifest(stage.binding().bytes());
+            return stage.binding() == null ? stage.value() : stage.binding().manifest().getOrParse();
         }
         // A surviving digest-backed worker uses its own disk snapshot.
         if (reader != null && requestId.equals(reader.owner())) removeLegacyReader(id, reader);
         Map<UUID, QueuedRequest> requests = queued.get(id);
         QueuedRequest request = requests == null ? null : requests.get(requestId);
         QueuedManifest payload = request == null ? null : request.payload();
-        return payload == null || !payload.digest().equals(digest) ? null : parseManifest(payload.bytes());
+        return payload == null || !payload.digest().equals(digest) ? null : payload.manifest().getOrParse();
     }
 
     // A worker returning success still needs its observer until WorkManager delivers
@@ -373,7 +418,7 @@ public class DataManager {
             } else if (shared.createdFile() != null) {
                 // A detached worker is now a disk-only owner, just like work from a
                 // previous process. Siblings may no longer unlink its file on rollback.
-                QueuedManifest durable = new QueuedManifest(shared.digest(), shared.bytes(), null);
+                QueuedManifest durable = new QueuedManifest(shared.digest(), shared.manifest(), null);
                 requests.replaceAll((key, other) ->
                     other.payload() == shared
                         ? new QueuedRequest(other.version(), durable, other.submitted(), other.completed(), other.liveOnly())
@@ -518,6 +563,58 @@ public class DataManager {
         return parseManifest(bytes);
     }
 
+    private static final Object UNCOPYABLE_JSON_VALUE = new Object();
+
+    private static JSONArray copyJsonArray(JSONArray source) {
+        JSONArray copy = new JSONArray();
+        for (int i = 0; i < source.length(); i++) {
+            Object copied = copyJsonValue(source.opt(i));
+            if (copied == UNCOPYABLE_JSON_VALUE) return null;
+            copy.put(copied == null ? JSONObject.NULL : copied);
+        }
+        return copy;
+    }
+
+    private static JSONObject copyJsonObject(JSONObject source) {
+        JSONObject copy = new JSONObject();
+        Iterator<String> keys = source.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Object copied = copyJsonValue(source.opt(key));
+            if (copied == UNCOPYABLE_JSON_VALUE) return null;
+            if (copied == null) continue;
+            try {
+                copy.put(key, copied);
+            } catch (org.json.JSONException e) {
+                return null;
+            }
+        }
+        return copy;
+    }
+
+    private static Object copyJsonValue(Object value) {
+        if (value == null || value == JSONObject.NULL) return value;
+        if (
+            value instanceof String ||
+            value instanceof Boolean ||
+            value instanceof Integer ||
+            value instanceof Long ||
+            value instanceof Double ||
+            value instanceof Float ||
+            value instanceof Short ||
+            value instanceof Byte
+        ) return value;
+        if (value instanceof JSONObject obj) {
+            JSONObject copied = copyJsonObject(obj);
+            return copied == null ? UNCOPYABLE_JSON_VALUE : copied;
+        }
+        if (value instanceof JSONArray arr) {
+            JSONArray copied = copyJsonArray(arr);
+            return copied == null ? UNCOPYABLE_JSON_VALUE : copied;
+        }
+        return UNCOPYABLE_JSON_VALUE;
+    }
+
     private static JSONArray parseManifest(byte[] bytes) throws IOException {
         try {
             return new JSONArray(new String(bytes, StandardCharsets.UTF_8));
@@ -600,6 +697,7 @@ public class DataManager {
     public synchronized void clearAllManifests() {
         legacyReaders.clear();
         queued.clear();
+        capturedSnapshots.clear();
         this.manifestsById.clear();
     }
 }
