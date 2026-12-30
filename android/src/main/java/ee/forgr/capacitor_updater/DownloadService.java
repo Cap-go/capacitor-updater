@@ -880,8 +880,40 @@ public class DownloadService extends Worker {
         return CapgoUpdater.resolvePathInsideDirectory(builtinFolder, resolvedName);
     }
 
+    // APK keys only. Leave unusual names and filesystem length limits to the legacy resolver.
+    static boolean isSimpleAssetKey(final String name) {
+        // Keep the synthetic absolute path below 1024 bytes including the root and separator.
+        if (name.length() > 1000) {
+            return false;
+        }
+        int componentLength = 0;
+        for (int i = 0; i < name.length(); i++) {
+            final char c = name.charAt(i);
+            if (c == '/') {
+                if (componentLength == 0) {
+                    return false;
+                }
+                componentLength = 0;
+                continue;
+            }
+            final boolean alphanumeric = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+            if (!alphanumeric && c != '_' && c != '-' && !(c == '.' && componentLength > 0)) {
+                return false;
+            }
+            if (++componentLength > 255) {
+                return false;
+            }
+        }
+        return componentLength > 0;
+    }
+
     /** APK web assets live in assets/public/; strip .br so store files match. */
     static String resolveBuiltinAssetPath(final String fileName) throws IOException {
+        final String name = fileName.endsWith(".br") ? fileName.substring(0, fileName.length() - 3) : fileName;
+        if (isSimpleAssetKey(name)) {
+            return "public/" + name;
+        }
+
         final File base = new File("/capgo-builtin-assets");
         final File resolved = resolveManifestBuiltinFile(base, fileName);
         final String basePath = base.getCanonicalPath();
