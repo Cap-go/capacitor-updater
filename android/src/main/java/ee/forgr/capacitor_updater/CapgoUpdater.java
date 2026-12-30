@@ -76,6 +76,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
@@ -415,6 +416,28 @@ public class CapgoUpdater {
     }
 
     /**
+     * Tracks failed {@link SharedPreferences.Editor#commit()} calls (AOSP updates in-memory prefs before a disk write
+     * fails and returns {@code false}). Clean-state shortcuts stay bypassed until a subsequent commit succeeds.
+     */
+    private final AtomicLong failedPrefsCommitCount = new AtomicLong(0);
+    private final AtomicLong repairedPrefsCommitCount = new AtomicLong(0);
+
+    private boolean needsPrefsCommitRepair() {
+        return this.failedPrefsCommitCount.get() > this.repairedPrefsCommitCount.get();
+    }
+
+    private boolean commitPrefs(final SharedPreferences.Editor prefsEditor) {
+        final long observedFailures = this.failedPrefsCommitCount.get();
+        final boolean committed = prefsEditor.commit();
+        if (!committed) {
+            this.failedPrefsCommitCount.incrementAndGet();
+        } else if (observedFailures > 0) {
+            this.repairedPrefsCommitCount.accumulateAndGet(observedFailures, Math::max);
+        }
+        return committed;
+    }
+
+    /**
      * Returns a fresh {@link SharedPreferences.Editor} per transaction so concurrent threads never share or tear
      * each other's commits. Falls back to {@link #editor} when tests mock {@link #prefs} without stubbing {@code edit()}.
      */
@@ -664,7 +687,7 @@ public class CapgoUpdater {
         }
         final int next = this.incompleteDownloadRetryCount(version) + 1;
         prefsEditor.putInt(INCOMPLETE_RETRY_COUNT_PREFIX + this.retryScopedVersion(version), next);
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     private boolean hasIncompleteDownloadRetryState(final String version) {
@@ -705,15 +728,16 @@ public class CapgoUpdater {
     }
 
     void resetIncompleteDownloadRetryCount(final String version) {
-        if (!this.hasIncompleteDownloadRetryState(version)) {
+        final boolean repairDisk = this.needsPrefsCommitRepair();
+        if (!repairDisk && !this.hasIncompleteDownloadRetryState(version)) {
             return;
         }
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor == null) {
             return;
         }
-        if (this.stageResetIncompleteDownloadRetryCount(prefsEditor, version)) {
-            prefsEditor.commit();
+        if (this.stageResetIncompleteDownloadRetryCount(prefsEditor, version) || repairDisk) {
+            this.commitPrefs(prefsEditor);
         }
     }
 
@@ -727,7 +751,7 @@ public class CapgoUpdater {
             return;
         }
         prefsEditor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     boolean hasIncompleteDownloadRetryReservation(final String version) {
@@ -788,7 +812,7 @@ public class CapgoUpdater {
             if (prefsEditor != null) {
                 prefsEditor.remove(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version));
                 prefsEditor.putString(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), "");
-                prefsEditor.commit();
+                this.commitPrefs(prefsEditor);
             }
             CHARGE_AWAITING_ATTEMPT.set(this.retryScopedVersion(version));
             return RETRY_CHARGED;
@@ -821,7 +845,7 @@ public class CapgoUpdater {
                 }
                 prefsEditor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
             }
-            prefsEditor.commit();
+            this.commitPrefs(prefsEditor);
         }
     }
 
@@ -855,7 +879,7 @@ public class CapgoUpdater {
         synchronized (RETRY_ACCOUNTING_LOCK) {
             if (this.pendingRetryChargeAttempt(version) != null) {
                 prefsEditor.putString(RETRY_CHARGE_PENDING_PREFIX + this.retryScopedVersion(version), attemptId);
-                prefsEditor.commit();
+                this.commitPrefs(prefsEditor);
             }
         }
     }
@@ -898,7 +922,7 @@ public class CapgoUpdater {
                 prefsEditor.putBoolean(INCOMPLETE_RETRY_RESERVATION_PREFIX + this.retryScopedVersion(version), true);
             }
         }
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     private String integrityBlockedVersionKey(final String version) {
@@ -914,7 +938,7 @@ public class CapgoUpdater {
             return;
         }
         prefsEditor.putBoolean(this.integrityBlockedVersionKey(version), true);
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     boolean isIntegrityBlockedVersion(final String version) {
@@ -986,7 +1010,7 @@ public class CapgoUpdater {
             return;
         }
         prefsEditor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + bundleId, true);
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     boolean isInterruptedDownloadBundle(final String bundleId) {
@@ -1014,15 +1038,16 @@ public class CapgoUpdater {
     }
 
     void clearInterruptedDownloadBundle(final String bundleId) {
-        if (!this.hasInterruptedDownloadBundleKey(bundleId)) {
+        final boolean repairDisk = this.needsPrefsCommitRepair();
+        if (!repairDisk && !this.hasInterruptedDownloadBundleKey(bundleId)) {
             return;
         }
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor == null) {
             return;
         }
-        if (this.stageClearInterruptedDownloadBundle(prefsEditor, bundleId)) {
-            prefsEditor.commit();
+        if (this.stageClearInterruptedDownloadBundle(prefsEditor, bundleId) || repairDisk) {
+            this.commitPrefs(prefsEditor);
         }
     }
 
@@ -2629,7 +2654,7 @@ public class CapgoUpdater {
         }
 
         boolean verifyStreamChecksum(final InputStream input, final String expectedHash) {
-            if (!CryptoCipher.isSha256Hex(expectedHash)) {
+            if (!CryptoCipher.isSha256Hex(expectedHash) || Thread.currentThread().isInterrupted()) {
                 return false;
             }
             try {
@@ -2642,7 +2667,13 @@ public class CapgoUpdater {
                 this.sha256.reset();
                 int read;
                 while ((read = input.read(this.hashBuffer)) != -1) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        return false;
+                    }
                     this.sha256.update(this.hashBuffer, 0, read);
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    return false;
                 }
                 return expectedHash.equalsIgnoreCase(CryptoCipher.digestToHex(this.sha256));
             } catch (IOException | NoSuchAlgorithmException ignored) {
@@ -2651,7 +2682,7 @@ public class CapgoUpdater {
         }
 
         boolean verifyFileChecksum(final File file, final String expectedHash) {
-            if (file == null || !CryptoCipher.isSha256Hex(expectedHash)) {
+            if (file == null || !CryptoCipher.isSha256Hex(expectedHash) || Thread.currentThread().isInterrupted()) {
                 return false;
             }
             try (FileInputStream fis = new FileInputStream(file)) {
@@ -6608,10 +6639,10 @@ public class CapgoUpdater {
         }
         if (persistBundleInfo) {
             synchronized (bundleInfoLockFor(bundleId)) {
-                this.commitSuccessStateLocked(bundle, bundleId, versionName, true);
+                this.commitSuccessStateLocked(bundleId, versionName, true);
             }
         } else {
-            this.commitSuccessStateLocked(bundle, bundleId, versionName, false);
+            this.commitSuccessStateLocked(bundleId, versionName, false);
         }
         if (shouldDeletePrevious) {
             final String asyncPreviousFallbackId = previousFallbackId;
@@ -6643,12 +6674,8 @@ public class CapgoUpdater {
         }
     }
 
-    private void commitSuccessStateLocked(
-        final BundleInfo bundle,
-        final String bundleId,
-        final String versionName,
-        final boolean persistBundleInfo
-    ) {
+    private void commitSuccessStateLocked(final String bundleId, final String versionName, final boolean persistBundleInfo) {
+        final boolean repairDisk = this.needsPrefsCommitRepair();
         BundleInfo updatedBundleInfo = null;
         boolean clearDownloadGeneration = false;
         if (persistBundleInfo) {
@@ -6664,7 +6691,12 @@ public class CapgoUpdater {
                     // Fall through to getBundleInfo() which logs and clears corrupted JSON.
                 }
             }
-            if (parsedExisting == null || parsedExisting.getStatus() != BundleStatus.SUCCESS || !bundleId.equals(parsedExisting.getId())) {
+            if (
+                repairDisk ||
+                parsedExisting == null ||
+                parsedExisting.getStatus() != BundleStatus.SUCCESS ||
+                !bundleId.equals(parsedExisting.getId())
+            ) {
                 final BundleInfo currentInfo = parsedExisting != null ? parsedExisting : this.getBundleInfo(bundleId);
                 updatedBundleInfo = currentInfo.setStatus(BundleStatus.SUCCESS).setId(bundleId);
             }
@@ -6672,10 +6704,9 @@ public class CapgoUpdater {
 
         final boolean retryDirty = versionName != null && !versionName.isEmpty() && this.hasIncompleteDownloadRetryState(versionName);
         final boolean interruptedDirty = this.hasInterruptedDownloadBundleKey(bundleId);
-        final String targetFallbackId = bundle == null ? BundleInfo.ID_BUILTIN : bundle.getId();
-        final boolean fallbackDirty = this.isFallbackBundleDirty(targetFallbackId);
+        final boolean fallbackDirty = repairDisk || this.isFallbackBundleDirty(bundleId);
 
-        if (updatedBundleInfo == null && !clearDownloadGeneration && !retryDirty && !interruptedDirty && !fallbackDirty) {
+        if (!repairDisk && updatedBundleInfo == null && !clearDownloadGeneration && !retryDirty && !interruptedDirty && !fallbackDirty) {
             return;
         }
 
@@ -6698,9 +6729,9 @@ public class CapgoUpdater {
             this.stageClearInterruptedDownloadBundle(prefsEditor, bundleId);
         }
         if (fallbackDirty) {
-            prefsEditor.putString(FALLBACK_VERSION, targetFallbackId);
+            prefsEditor.putString(FALLBACK_VERSION, bundleId);
         }
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     public void setError(final BundleInfo bundle) {
@@ -8708,7 +8739,7 @@ public class CapgoUpdater {
             final boolean removeReceipt =
                 receipt == null &&
                 (info == null || info.getStatus() == BundleStatus.DOWNLOADING || info.isDeleted() || info.isErrorStatus());
-            if (info != null && receipt == null && !recoveredFailure && this.prefs != null) {
+            if (!this.needsPrefsCommitRepair() && info != null && receipt == null && !recoveredFailure && this.prefs != null) {
                 final BundleInfo update = info.setId(id);
                 final boolean genPresent = removeDownloadGen && this.prefs.contains(id + DOWNLOAD_GENERATION_SUFFIX);
                 final boolean failurePresent =
@@ -8764,7 +8795,7 @@ public class CapgoUpdater {
                 logger.debug("Storing info for bundle [" + id + "] " + update.getClass().getName() + " -> " + jsonString);
                 prefsEditor.putString(id + INFO_SUFFIX, jsonString);
             }
-            return prefsEditor.commit();
+            return this.commitPrefs(prefsEditor);
         }
     }
 
@@ -8812,13 +8843,13 @@ public class CapgoUpdater {
 
     private void setFallbackBundle(final BundleInfo fallback) {
         final String targetId = fallback == null ? BundleInfo.ID_BUILTIN : fallback.getId();
-        if (!this.isFallbackBundleDirty(targetId)) {
+        if (!this.needsPrefsCommitRepair() && !this.isFallbackBundleDirty(targetId)) {
             return;
         }
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor != null) {
             prefsEditor.putString(FALLBACK_VERSION, targetId);
-            prefsEditor.commit();
+            this.commitPrefs(prefsEditor);
         }
     }
 

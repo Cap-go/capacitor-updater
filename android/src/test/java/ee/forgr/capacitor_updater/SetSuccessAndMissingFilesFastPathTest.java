@@ -28,6 +28,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -60,6 +61,7 @@ public class SetSuccessAndMissingFilesFastPathTest {
         private final SharedPreferences delegate;
         final AtomicInteger editCalls = new AtomicInteger();
         final AtomicInteger commitCalls = new AtomicInteger();
+        final AtomicBoolean failNextCommit = new AtomicBoolean();
 
         CountingSharedPreferences(final SharedPreferences delegate) {
             this.delegate = delegate;
@@ -166,7 +168,9 @@ public class SetSuccessAndMissingFilesFastPathTest {
                 @Override
                 public boolean commit() {
                     commitCalls.incrementAndGet();
-                    return inner.commit();
+                    // Mirror AOSP SharedPreferencesImpl: apply writes to memory before reporting disk commit result.
+                    final boolean committed = inner.commit();
+                    return !failNextCommit.getAndSet(false) && committed;
                 }
 
                 @Override
@@ -522,5 +526,77 @@ public class SetSuccessAndMissingFilesFastPathTest {
             missingWithPublic.contains("pub/escape_pub_dir/outside_secret.txt")
         );
         assertEquals(16, missingWithPublic.size());
+    }
+
+    @Test
+    public void failedCommitRepairsDiskOnSubsequentSetSuccessAndSaveBundleInfo() {
+        final String bundleId = "repair0001";
+        final BundleInfo pending = new BundleInfo(bundleId, "3.0.0", BundleStatus.PENDING, new Date(), "aaa");
+        countingPrefs
+            .edit()
+            .putString(bundleId + "_info", pending.toString())
+            .putString("pastVersion", BundleInfo.ID_BUILTIN)
+            .commit();
+        countingPrefs.resetCounters();
+
+        // First setSuccess updates in-memory prefs (AOSP behavior) but its disk commit returns false.
+        countingPrefs.failNextCommit.set(true);
+        updater.setSuccess(pending, false);
+        assertEquals(1, countingPrefs.commitCalls.get());
+        assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo(bundleId).getStatus());
+        assertEquals(bundleId, updater.getFallbackBundle().getId());
+
+        // Second setSuccess in the same process must NOT skip commit while disk repair is pending.
+        updater.setSuccess(updater.getBundleInfo(bundleId), false);
+        assertEquals("Second setSuccess must retry commit to repair failed disk write", 2, countingPrefs.commitCalls.get());
+
+        // Third setSuccess sees clean state after repair succeeded -> back to 0 commits.
+        updater.setSuccess(updater.getBundleInfo(bundleId), false);
+        assertEquals("Steady-state setSuccess after repair must return to 0 commits", 2, countingPrefs.commitCalls.get());
+
+        // Same repair guarantee for standalone saveBundleInfo when an earlier commit failed.
+        final BundleInfo updated = updater.getBundleInfo(bundleId).setStatus(BundleStatus.ERROR);
+        countingPrefs.failNextCommit.set(true);
+        assertFalse(updater.saveBundleInfo(bundleId, updated));
+        assertEquals(3, countingPrefs.commitCalls.get());
+        assertTrue("Second saveBundleInfo with identical state must retry failed commit", updater.saveBundleInfo(bundleId, updated));
+        assertEquals(4, countingPrefs.commitCalls.get());
+        assertTrue(updater.saveBundleInfo(bundleId, updated));
+        assertEquals("Third saveBundleInfo after repair must skip redundant commit", 4, countingPrefs.commitCalls.get());
+    }
+
+    @Test
+    public void getMissingBundleFilesStopsHashingWhenThreadIsInterrupted() throws Exception {
+        final File cacheRoot = temporary.newFolder("interrupt_cache");
+        final File filesDir = temporary.newFolder("interrupt_files");
+        final File currentBundle = new File(filesDir, "versions/intBundle1");
+        assertTrue(currentBundle.mkdirs());
+        final String content = "interrupt-check-payload";
+        final String hash = sha256(content);
+        Files.writeString(new File(currentBundle, "app.js").toPath(), content);
+
+        final AssetManager assets = mock(AssetManager.class);
+        when(assets.open(anyString())).thenThrow(new FileNotFoundException("no asset"));
+        final Activity ctx = mock(Activity.class);
+        when(ctx.getCacheDir()).thenReturn(cacheRoot);
+        when(ctx.getFilesDir()).thenReturn(filesDir);
+        when(ctx.getAssets()).thenReturn(assets);
+
+        updater.activity = ctx;
+        updater.documentsDir = filesDir;
+        countingPrefs.edit().putString("serverBasePath", currentBundle.getCanonicalPath()).commit();
+
+        final JSONArray manifest = new JSONArray().put(manifestEntry("app.js", hash));
+        Thread.currentThread().interrupt();
+        try {
+            final JSONArray missingWhileInterrupted = updater.getMissingBundleFiles(manifest, "");
+            assertTrue("Interrupt flag must be preserved", Thread.currentThread().isInterrupted());
+            assertEquals("Interrupted lookup must abort hashing and report entry missing", 1, missingWhileInterrupted.length());
+        } finally {
+            Thread.interrupted();
+        }
+
+        final JSONArray missingAfterClear = updater.getMissingBundleFiles(manifest, "");
+        assertEquals("Cleared thread must reuse currentBundle file normally", 0, missingAfterClear.length());
     }
 }
