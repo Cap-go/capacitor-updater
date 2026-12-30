@@ -329,11 +329,13 @@ public class MissingFilesAndDeviceIdCacheTest {
         }
         assertEquals("Cached calls must not touch Keystore", 1, KEYSTORE_ENTRY_LOOKUPS.get());
 
-        // 2. Simulate cold process boot: clear in-memory cache while encrypted prefs stay on disk.
+        // 2. Simulate cold process boot: clear in-memory cache and legacy appUUID so firstId can only come from decryption.
         DeviceIdHelper.resetPersistenceStateForTesting();
+        assertTrue(legacyPrefs.edit().remove("appUUID").commit());
         KEYSTORE_ENTRY_LOOKUPS.set(0);
         assertEquals(firstId, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
         assertEquals("Cold boot must decrypt via Keystore exactly once", 1, KEYSTORE_ENTRY_LOOKUPS.get());
+        assertEquals("Cold boot decrypt must restore legacy appUUID mirror", firstId, legacyPrefs.getString("appUUID", null));
 
         for (int i = 0; i < 50; i++) {
             assertEquals(firstId, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
