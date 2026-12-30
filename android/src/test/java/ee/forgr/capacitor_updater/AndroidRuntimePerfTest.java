@@ -100,18 +100,9 @@ public class AndroidRuntimePerfTest {
         return context;
     }
 
-    @Test
-    public void startConfiguredUpdaterOffloadsAppExitReasonsOffCallerThreadAndDeliversStats() throws Exception {
-        final CountDownLatch ipcEntered = new CountDownLatch(1);
-        final CountDownLatch allowIpcFinish = new CountDownLatch(1);
-        final CountDownLatch statsDelivered = new CountDownLatch(1);
-        final AtomicReference<Thread> ipcThread = new AtomicReference<>();
-        final AtomicReference<String> deliveredAction = new AtomicReference<>();
-        final AtomicReference<String> deliveredVersion = new AtomicReference<>();
-        final AtomicReference<Map<String, String>> deliveredMetadata = new AtomicReference<>();
-
+    private static ApplicationExitInfo mockCrashExitInfo(final long timestamp) {
         final ApplicationExitInfo exitInfo = mock(ApplicationExitInfo.class);
-        when(exitInfo.getTimestamp()).thenReturn(987_654_321L);
+        when(exitInfo.getTimestamp()).thenReturn(timestamp);
         when(exitInfo.getReason()).thenReturn(ApplicationExitInfo.REASON_CRASH);
         when(exitInfo.getStatus()).thenReturn(11);
         when(exitInfo.getImportance()).thenReturn(100);
@@ -120,19 +111,11 @@ public class AndroidRuntimePerfTest {
         when(exitInfo.getRss()).thenReturn(1024L);
         when(exitInfo.getProcessName()).thenReturn("com.example.perf");
         when(exitInfo.getDescription()).thenReturn("NullPointerException");
+        return exitInfo;
+    }
 
-        final ActivityManager activityManager = mock(ActivityManager.class);
-        when(activityManager.getHistoricalProcessExitReasons(anyString(), anyInt(), anyInt())).thenAnswer((inv) -> {
-            ipcThread.set(Thread.currentThread());
-            ipcEntered.countDown();
-            if (!allowIpcFinish.await(5, TimeUnit.SECONDS)) {
-                throw new AssertionError("Timed out waiting for test to release ActivityManager IPC");
-            }
-            return Collections.singletonList(exitInfo);
-        });
-
-        final Context baseContext = RuntimeEnvironment.getApplication();
-        final Context wrappedContext = new ContextWrapper(baseContext) {
+    private static Context wrapActivityManagerContext(final Context baseContext, final ActivityManager activityManager) {
+        return new ContextWrapper(baseContext) {
             @Override
             public Context getApplicationContext() {
                 return this;
@@ -146,7 +129,57 @@ public class AndroidRuntimePerfTest {
                 return super.getSystemService(name);
             }
         };
+    }
 
+    private static ActivityManager blockingExitManager(
+        final List<ApplicationExitInfo> exitReasons,
+        final CountDownLatch ipcEntered,
+        final CountDownLatch allowIpcFinish,
+        final AtomicReference<Thread> ipcThread
+    ) {
+        final ActivityManager activityManager = mock(ActivityManager.class);
+        when(activityManager.getHistoricalProcessExitReasons(anyString(), anyInt(), anyInt())).thenAnswer((inv) -> {
+            if (ipcThread != null) {
+                ipcThread.set(Thread.currentThread());
+            }
+            ipcEntered.countDown();
+            if (!allowIpcFinish.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Timed out waiting for test to release ActivityManager IPC");
+            }
+            return exitReasons;
+        });
+        return activityManager;
+    }
+
+    private static void drainIo(final CapgoUpdater updater) throws Exception {
+        final CountDownLatch drained = new CountDownLatch(1);
+        updater.executeIo(drained::countDown);
+        assertTrue("Timed out draining CapgoUpdater io executor", drained.await(5, TimeUnit.SECONDS));
+    }
+
+    private static List<?> getStatsQueue(final CapgoUpdater updater) throws Exception {
+        final Field queueField = CapgoUpdater.class.getDeclaredField("statsQueue");
+        queueField.setAccessible(true);
+        return (List<?>) queueField.get(updater);
+    }
+
+    @Test
+    public void startConfiguredUpdaterOffloadsAppExitReasonsOffCallerThreadAndDeliversStats() throws Exception {
+        final CountDownLatch ipcEntered = new CountDownLatch(1);
+        final CountDownLatch allowIpcFinish = new CountDownLatch(1);
+        final AtomicReference<Thread> ipcThread = new AtomicReference<>();
+        final AtomicReference<String> deliveredAction = new AtomicReference<>();
+        final AtomicReference<String> deliveredVersion = new AtomicReference<>();
+        final AtomicReference<Map<String, String>> deliveredMetadata = new AtomicReference<>();
+
+        final ActivityManager activityManager = blockingExitManager(
+            Collections.singletonList(mockCrashExitInfo(987_654_321L)),
+            ipcEntered,
+            allowIpcFinish,
+            ipcThread
+        );
+        final Context baseContext = RuntimeEnvironment.getApplication();
+        final Context wrappedContext = wrapActivityManagerContext(baseContext, activityManager);
         final SharedPreferences prefs = baseContext.getSharedPreferences("perf_exit_reporter_async", Context.MODE_PRIVATE);
         prefs.edit().clear().commit();
 
@@ -163,18 +196,19 @@ public class AndroidRuntimePerfTest {
             }
 
             @Override
-            public void sendStats(
+            boolean enqueueStats(
                 final String action,
                 final String versionName,
                 final String oldVersionName,
-                final Map<String, String> metadata
+                final Map<String, String> metadata,
+                final Runnable onSent
             ) {
                 if ("app_crash".equals(action)) {
                     deliveredAction.set(action);
                     deliveredVersion.set(versionName);
                     deliveredMetadata.set(metadata);
-                    statsDelivered.countDown();
                 }
+                return true;
             }
         };
         updater.statsUrl = "https://stats.example.invalid";
@@ -229,19 +263,146 @@ public class AndroidRuntimePerfTest {
             assertNotEquals("Exit reporter must not run on caller thread", Thread.currentThread(), ipcThread.get());
 
             allowIpcFinish.countDown();
-            assertTrue("Exit stats should be delivered asynchronously", statsDelivered.await(5, TimeUnit.SECONDS));
+            drainIo(updater);
+
             assertEquals("app_crash", deliveredAction.get());
             assertEquals("1.2.3", deliveredVersion.get());
             assertEquals("crash", deliveredMetadata.get().get("exit_reason"));
             assertEquals("4242", deliveredMetadata.get().get("pid"));
             assertEquals("987654321", deliveredMetadata.get().get("exit_timestamp"));
-
-            // Poll briefly for prefs.edit().apply() right after sendStats on the same background thread.
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (prefs.getLong("CapacitorUpdater.lastReportedAppExitTimestamp", 0L) != 987_654_321L && System.nanoTime() < deadline) {
-                Thread.sleep(5);
-            }
             assertEquals(987_654_321L, prefs.getLong("CapacitorUpdater.lastReportedAppExitTimestamp", 0L));
+        } finally {
+            allowIpcFinish.countDown();
+            updater.shutdown();
+        }
+    }
+
+    @Test
+    public void teardownDuringExitReporterIpcDoesNotAdvanceTimestamp() throws Exception {
+        final CountDownLatch ipcEntered = new CountDownLatch(1);
+        final CountDownLatch allowIpcFinish = new CountDownLatch(1);
+        final ActivityManager activityManager = blockingExitManager(
+            Collections.singletonList(mockCrashExitInfo(555_000L)),
+            ipcEntered,
+            allowIpcFinish,
+            null
+        );
+        final Context baseContext = RuntimeEnvironment.getApplication();
+        final Context wrappedContext = wrapActivityManagerContext(baseContext, activityManager);
+        final SharedPreferences prefs = baseContext.getSharedPreferences("perf_exit_reporter_teardown", Context.MODE_PRIVATE);
+        prefs.edit().clear().commit();
+
+        final Logger logger = new Logger("perf-test");
+        final CapgoUpdater updater = new CapgoUpdater(logger);
+        updater.statsUrl = "https://stats.example.invalid";
+        updater.appId = "com.example.perf";
+        updater.versionBuild = "1.0.0";
+        updater.versionCode = "100";
+        updater.pluginVersion = "9.1.9";
+        updater.prefs = prefs;
+        updater.editor = prefs.edit();
+        updater.appContext = wrappedContext;
+        setField(updater, "statsFlushSchedulingDisabledForTests", true);
+
+        final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            public Context getContext() {
+                return wrappedContext;
+            }
+        };
+        plugin.implementation = updater;
+        setField(plugin, "prefs", prefs);
+        setField(plugin, "logger", logger);
+
+        try {
+            final Method reportMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("reportPreviousAppExitReasons");
+            reportMethod.setAccessible(true);
+            reportMethod.invoke(plugin);
+
+            assertTrue("ActivityManager IPC should be in flight", ipcEntered.await(5, TimeUnit.SECONDS));
+            // Simulate plugin teardown while getHistoricalProcessExitReasons() is blocked in flight.
+            updater.shutdown();
+            allowIpcFinish.countDown();
+            drainIo(updater);
+
+            assertTrue("Shutdown must drop queued stats events", getStatsQueue(updater).isEmpty());
+            assertEquals(
+                "Persisted exit timestamp must not advance when enqueueStats rejects the event",
+                0L,
+                prefs.getLong("CapacitorUpdater.lastReportedAppExitTimestamp", 0L)
+            );
+        } finally {
+            allowIpcFinish.countDown();
+            updater.shutdown();
+        }
+    }
+
+    @Test
+    public void exitReporterAttributesCrashToStartupBundleVersionEvenAfterBundleChange() throws Exception {
+        final CountDownLatch ipcEntered = new CountDownLatch(1);
+        final CountDownLatch allowIpcFinish = new CountDownLatch(1);
+        final AtomicReference<String> activeVersion = new AtomicReference<>("1.2.3");
+        final AtomicReference<String> reportedVersion = new AtomicReference<>();
+
+        final ActivityManager activityManager = blockingExitManager(
+            Collections.singletonList(mockCrashExitInfo(777_000L)),
+            ipcEntered,
+            allowIpcFinish,
+            null
+        );
+        final Context baseContext = RuntimeEnvironment.getApplication();
+        final Context wrappedContext = wrapActivityManagerContext(baseContext, activityManager);
+        final SharedPreferences prefs = baseContext.getSharedPreferences("perf_exit_reporter_bundle_version", Context.MODE_PRIVATE);
+        prefs.edit().clear().commit();
+
+        final Logger logger = new Logger("perf-test");
+        final CapgoUpdater updater = new CapgoUpdater(logger) {
+            @Override
+            public BundleInfo getCurrentBundle() {
+                return new BundleInfo("bundle-active", activeVersion.get(), BundleStatus.SUCCESS, "", "");
+            }
+
+            @Override
+            boolean enqueueStats(
+                final String action,
+                final String versionName,
+                final String oldVersionName,
+                final Map<String, String> metadata,
+                final Runnable onSent
+            ) {
+                if ("app_crash".equals(action)) {
+                    reportedVersion.set(versionName);
+                }
+                return true;
+            }
+        };
+        updater.statsUrl = "https://stats.example.invalid";
+        updater.prefs = prefs;
+        updater.appContext = wrappedContext;
+
+        final CapacitorUpdaterPlugin plugin = new CapacitorUpdaterPlugin() {
+            @Override
+            public Context getContext() {
+                return wrappedContext;
+            }
+        };
+        plugin.implementation = updater;
+        setField(plugin, "prefs", prefs);
+        setField(plugin, "logger", logger);
+
+        try {
+            final Method reportMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("reportPreviousAppExitReasons");
+            reportMethod.setAccessible(true);
+            reportMethod.invoke(plugin);
+
+            assertTrue("ActivityManager IPC should be in flight", ipcEntered.await(5, TimeUnit.SECONDS));
+            // Simulate concurrent bundle switch (set/reset/pending install) before the background task enqueues stats.
+            activeVersion.set("2.0.0");
+            allowIpcFinish.countDown();
+            drainIo(updater);
+
+            assertEquals("Prior crash must be attributed to startup bundle version", "1.2.3", reportedVersion.get());
+            assertEquals(777_000L, prefs.getLong("CapacitorUpdater.lastReportedAppExitTimestamp", 0L));
         } finally {
             allowIpcFinish.countDown();
             updater.shutdown();

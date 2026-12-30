@@ -12,6 +12,8 @@ import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +28,8 @@ final class AndroidAppExitReporter {
         final SharedPreferences prefs,
         final CapgoUpdater implementation,
         final Logger logger,
-        final String lastReportedAppExitTimestampPrefKey
+        final String lastReportedAppExitTimestampPrefKey,
+        final String versionName
     ) {
         if (context == null || prefs == null || implementation == null) {
             return;
@@ -43,21 +46,29 @@ final class AndroidAppExitReporter {
             }
 
             final long lastReportedTimestamp = prefs.getLong(lastReportedAppExitTimestampPrefKey, 0L);
-            long newestReportedTimestamp = lastReportedTimestamp;
-            final BundleInfo current = implementation.getCurrentBundle();
-            final String versionName = current == null ? "" : current.getVersionName();
-
+            final List<ApplicationExitInfo> pendingExits = new ArrayList<>();
             for (final ApplicationExitInfo exitInfo : exitReasons) {
-                if (exitInfo == null || exitInfo.getTimestamp() <= lastReportedTimestamp) {
-                    continue;
+                if (exitInfo != null && exitInfo.getTimestamp() > lastReportedTimestamp) {
+                    pendingExits.add(exitInfo);
                 }
+            }
+            if (pendingExits.isEmpty()) {
+                return;
+            }
+            pendingExits.sort(Comparator.comparingLong(ApplicationExitInfo::getTimestamp));
 
+            long newestReportedTimestamp = lastReportedTimestamp;
+            final String resolvedVersionName = versionName == null ? "" : versionName;
+
+            for (final ApplicationExitInfo exitInfo : pendingExits) {
                 final String action = CapacitorUpdaterPlugin.statsActionForApplicationExitReason(exitInfo.getReason());
                 if (action == null) {
                     continue;
                 }
 
-                implementation.sendStats(action, versionName, "", buildApplicationExitMetadata(exitInfo));
+                if (!implementation.enqueueStats(action, resolvedVersionName, "", buildApplicationExitMetadata(exitInfo), null)) {
+                    break;
+                }
                 newestReportedTimestamp = Math.max(newestReportedTimestamp, exitInfo.getTimestamp());
             }
 
