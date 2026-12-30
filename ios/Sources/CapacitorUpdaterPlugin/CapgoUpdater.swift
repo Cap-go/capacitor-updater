@@ -46,6 +46,13 @@ import UIKit
     internal var maxBrotliDecompressedBytesOverride: UInt64?
     private static let manifestTaskTrackerKey = "com.capgo.activeManifestTaskTracker"
     private static let streamingTransferPlanKey = "com.capgo.streamingTransferPlan"
+    private static let currentBundleHashBufferKey = "com.capgo.currentBundleHashBuffer"
+    private static let currentBundleHashBufferBytes = 64 * 1024
+    private static let reuseTempPrefix = String(UUID().uuidString.prefix(8))
+    private static let reuseTempSeqLock = NSLock()
+    private static var reuseTempSeq: UInt64 = 0
+    internal var currentBundleLinkOverrideForTesting: ((String, String) -> Int32)?
+    internal var currentBundleAfterHashHookForTesting: (() -> Void)?
     static let manifestInlineMaxBytes = 512 * 1024
     static let streamBlockBytes = 256 * 1024
     private static let emptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -2922,22 +2929,353 @@ import UIKit
         return String(cString: realFile).hasPrefix(String(cString: realRoot) + "/") ? file : nil
     }
 
-    /// Reuses a file of the installed bundle when the delta cache lost it. The bundle may be edited or deleted
-    /// meanwhile, so the file is linked under a temporary name and that exact file is hashed before it reaches `destination`.
-    /// A mismatch must never leave a link at `destination`: the download writes there in place.
-    private func tryReuseCurrentBundleFile(bundleRoot: URL?, fileName: String, to destination: URL, expectedHash: String) -> Bool {
-        guard let source = Self.resolveCurrentBundleFile(bundleRoot: bundleRoot, fileName: fileName) else {
+    private final class ReusableHashBuffer {
+        let pointer: UnsafeMutableRawPointer
+        let capacity: Int
+
+        init(capacity: Int) {
+            self.capacity = capacity
+            self.pointer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 16)
+        }
+
+        deinit {
+            pointer.deallocate()
+        }
+    }
+
+    private static func acquireReusableHashBuffer() -> ReusableHashBuffer {
+        let dict = Thread.current.threadDictionary
+        if let existing = dict[currentBundleHashBufferKey] as? ReusableHashBuffer {
+            return existing
+        }
+        let created = ReusableHashBuffer(capacity: currentBundleHashBufferBytes)
+        dict[currentBundleHashBufferKey] = created
+        return created
+    }
+
+    static func resolveCanonicalDirectoryPath(_ directory: URL) -> String? {
+        guard let real = Darwin.realpath(directory.path, nil) else {
+            return nil
+        }
+        defer { free(real) }
+        var path = String(cString: real)
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    private struct OpenedBundleFile {
+        let descriptor: Int32
+        let path: String
+        let stat: Darwin.stat
+    }
+
+    private static func nextReuseTempName(prefix: String) -> String {
+        reuseTempSeqLock.lock()
+        reuseTempSeq &+= 1
+        let seq = reuseTempSeq
+        reuseTempSeqLock.unlock()
+        return "\(prefix)-\(reuseTempPrefix)-\(seq).tmp"
+    }
+
+    private static func normalizedRelativeManifestComponents(_ fileName: String) -> [Substring]? {
+        let target = fileName.hasSuffix(".br") ? fileName.dropLast(3) : Substring(fileName)
+        guard !target.isEmpty,
+              !target.hasPrefix("/"),
+              !target.contains("\\"),
+              !target.contains("\0") else {
+            return nil
+        }
+        var components: [Substring] = []
+        for segment in target.split(separator: "/", omittingEmptySubsequences: true) {
+            if segment == ".." {
+                return nil
+            }
+            if segment == "." {
+                continue
+            }
+            components.append(segment)
+        }
+        return components.isEmpty ? nil : components
+    }
+
+    private static func openCurrentBundleFileForReuse(
+        bundleRoot: URL?,
+        bundleRealPath: String?,
+        fileName: String,
+        maxBytes: UInt64
+    ) -> OpenedBundleFile? {
+        guard let bundleRoot,
+              let realRoot = bundleRealPath ?? resolveCanonicalDirectoryPath(bundleRoot),
+              let components = normalizedRelativeManifestComponents(fileName) else {
+            return nil
+        }
+        let prefix = realRoot == "/" ? "" : realRoot
+        var resolvedPath = prefix
+        if components.count > 1 {
+            var dirStat = Darwin.stat()
+            for index in 0..<(components.count - 1) {
+                resolvedPath += "/\(components[index])"
+                guard Darwin.lstat(resolvedPath, &dirStat) == 0,
+                      (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+                    return nil
+                }
+            }
+        }
+        resolvedPath += "/\(components[components.count - 1])"
+        let descriptor = Darwin.open(resolvedPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            return nil
+        }
+        var fileStat = Darwin.stat()
+        guard Darwin.fstat(descriptor, &fileStat) == 0,
+              (fileStat.st_mode & S_IFMT) == S_IFREG,
+              fileStat.st_size >= 0,
+              UInt64(fileStat.st_size) <= maxBytes else {
+            Darwin.close(descriptor)
+            return nil
+        }
+        return OpenedBundleFile(descriptor: descriptor, path: resolvedPath, stat: fileStat)
+    }
+
+    private static func readOpenDescriptor(
+        _ descriptor: Int32,
+        into buffer: UnsafeMutableRawPointer,
+        count: Int
+    ) -> Int {
+        while true {
+            let bytesRead = Darwin.read(descriptor, buffer, count)
+            if bytesRead < 0 && errno == EINTR {
+                continue
+            }
+            return bytesRead
+        }
+    }
+
+    private static func writeAllBytes(
+        _ buffer: UnsafeMutableRawPointer,
+        count: Int,
+        to outDescriptor: Int32
+    ) -> Bool {
+        var offset = 0
+        while offset < count {
+            let written = Darwin.write(outDescriptor, buffer.advanced(by: offset), count - offset)
+            if written < 0 && errno == EINTR {
+                continue
+            }
+            guard written > 0 else {
+                return false
+            }
+            offset += written
+        }
+        return true
+    }
+
+    private static func hashOpenDescriptorIfMatches(
+        descriptor: Int32,
+        expectedHash: String,
+        maxBytes: UInt64,
+        buffer: ReusableHashBuffer
+    ) -> Int64? {
+        let hasher = CryptoCipher.RunningChecksum()
+        var totalRead: UInt64 = 0
+        while true {
+            let bytesRead = readOpenDescriptor(descriptor, into: buffer.pointer, count: buffer.capacity)
+            if bytesRead < 0 {
+                return nil
+            }
+            if bytesRead == 0 {
+                break
+            }
+            totalRead += UInt64(bytesRead)
+            if totalRead > maxBytes {
+                return nil
+            }
+            hasher.update(UnsafeRawBufferPointer(start: buffer.pointer, count: bytesRead))
+        }
+        return hasher.matchesHex(expectedHash) ? Int64(totalRead) : nil
+    }
+
+    private static func sameVerifiedFile(_ lhs: Darwin.stat, _ rhs: Darwin.stat, expectedSize: Int64) -> Bool {
+        return (rhs.st_mode & S_IFMT) == S_IFREG
+            && lhs.st_dev == rhs.st_dev
+            && lhs.st_ino == rhs.st_ino
+            && lhs.st_size == expectedSize
+            && rhs.st_size == expectedSize
+            && lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec
+            && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec
+    }
+
+    private static func openTempOutputFile(_ temp: URL) -> Int32 {
+        var outDescriptor = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        if outDescriptor < 0 && errno == ENOENT {
+            try? FileManager.default.createDirectory(at: temp.deletingLastPathComponent(), withIntermediateDirectories: true)
+            outDescriptor = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        }
+        return outDescriptor
+    }
+
+    private static func copyVerifiedFromOpenDescriptor(
+        descriptor: Int32,
+        to temp: URL,
+        expectedHash: String,
+        maxBytes: UInt64,
+        buffer: ReusableHashBuffer
+    ) -> Bool {
+        guard Darwin.lseek(descriptor, 0, SEEK_SET) == 0 else {
             return false
         }
-        let temp = destination.deletingLastPathComponent().appendingPathComponent("capgo-reuse-\(UUID().uuidString).tmp")
-        defer { try? FileManager.default.removeItem(at: temp) }
-        do {
-            try linkOrCopyImmutableFile(from: source, to: temp)
-        } catch {
-            logger.debug("Current bundle file unavailable: \(error.localizedDescription)")
+        let outDescriptor = openTempOutputFile(temp)
+        guard outDescriptor >= 0 else {
             return false
         }
-        return verifyChecksum(file: temp, expectedHash: expectedHash) && Darwin.rename(temp.path, destination.path) == 0
+        var outClosed = false
+        defer {
+            if !outClosed {
+                Darwin.close(outDescriptor)
+            }
+        }
+        let hasher = CryptoCipher.RunningChecksum()
+        var totalCopied: UInt64 = 0
+        while true {
+            let bytesRead = readOpenDescriptor(descriptor, into: buffer.pointer, count: buffer.capacity)
+            if bytesRead < 0 {
+                return false
+            }
+            if bytesRead == 0 {
+                break
+            }
+            totalCopied += UInt64(bytesRead)
+            if totalCopied > maxBytes {
+                return false
+            }
+            hasher.update(UnsafeRawBufferPointer(start: buffer.pointer, count: bytesRead))
+            guard writeAllBytes(buffer.pointer, count: bytesRead, to: outDescriptor) else {
+                return false
+            }
+        }
+        outClosed = true
+        return Darwin.close(outDescriptor) == 0 && hasher.matchesHex(expectedHash)
+    }
+
+    private static func repopulateDeltaCacheBestEffort(from verifiedFile: URL, to cacheFilePath: URL, expectedHash: String) {
+        if Darwin.link(verifiedFile.path, cacheFilePath.path) == 0 {
+            return
+        }
+        if errno == ENOENT {
+            let cacheParent = cacheFilePath.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: cacheParent, withIntermediateDirectories: true)
+            if Darwin.link(verifiedFile.path, cacheFilePath.path) == 0 {
+                return
+            }
+        }
+        if errno == EEXIST {
+            var existing = Darwin.stat()
+            if Darwin.lstat(cacheFilePath.path, &existing) == 0 && (existing.st_mode & S_IFMT) == S_IFREG {
+                if existing.st_size > 0 || (existing.st_size == 0 && expectedHash.lowercased() == emptySha256) {
+                    return
+                }
+            }
+            let cacheParent = cacheFilePath.deletingLastPathComponent()
+            let cacheTemp = cacheParent.appendingPathComponent(nextReuseTempName(prefix: "capgo-cache"))
+            guard Darwin.link(verifiedFile.path, cacheTemp.path) == 0 else {
+                return
+            }
+            defer { Darwin.unlink(cacheTemp.path) }
+            _ = Darwin.rename(cacheTemp.path, cacheFilePath.path)
+        }
+    }
+
+    private func installVerifiedOpenedBundleFile(
+        opened: OpenedBundleFile,
+        totalRead: Int64,
+        destination: URL,
+        expectedHash: String,
+        buffer: ReusableHashBuffer
+    ) -> Bool {
+        let maxBytes = maxBrotliDecompressedBytesOverride ?? Self.maxBrotliDecompressedBytes
+        let parent = destination.deletingLastPathComponent()
+        let temp = parent.appendingPathComponent(Self.nextReuseTempName(prefix: "capgo-reuse"))
+        defer { Darwin.unlink(temp.path) }
+
+        let linkFn = currentBundleLinkOverrideForTesting ?? { Darwin.link($0, $1) }
+        var linkResult = linkFn(opened.path, temp.path)
+        if linkResult != 0 && errno == ENOENT && !FileManager.default.fileExists(atPath: parent.path) {
+            try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            linkResult = linkFn(opened.path, temp.path)
+        }
+
+        if linkResult == 0 {
+            var tempStat = Darwin.stat()
+            guard Darwin.lstat(temp.path, &tempStat) == 0,
+                  Self.sameVerifiedFile(opened.stat, tempStat, expectedSize: totalRead) else {
+                return false
+            }
+            return Darwin.rename(temp.path, destination.path) == 0
+        }
+
+        guard Self.copyVerifiedFromOpenDescriptor(
+            descriptor: opened.descriptor,
+            to: temp,
+            expectedHash: expectedHash,
+            maxBytes: maxBytes,
+            buffer: buffer
+        ) else {
+            return false
+        }
+        return Darwin.rename(temp.path, destination.path) == 0
+    }
+
+    /// Reuses a file of the installed bundle when the delta cache lost it. Hashes the open read-only descriptor first
+    /// so modified files return immediately with zero filesystem mutations (`link`/`unlink`). On checksum match,
+    /// hardlinks with `(st_dev, st_ino)` verification (falling back to a verified copy from the open fd) and
+    /// best-effort repopulates the delta cache.
+    internal func tryReuseCurrentBundleFile(
+        bundleRoot: URL?,
+        fileName: String,
+        to destination: URL,
+        expectedHash: String,
+        bundleRealPath: String? = nil,
+        cacheFilePath: URL? = nil
+    ) -> Bool {
+        guard Self.isSha256Hex(expectedHash) else {
+            return false
+        }
+        let maxBytes = maxBrotliDecompressedBytesOverride ?? Self.maxBrotliDecompressedBytes
+        guard let opened = Self.openCurrentBundleFileForReuse(
+            bundleRoot: bundleRoot,
+            bundleRealPath: bundleRealPath,
+            fileName: fileName,
+            maxBytes: maxBytes
+        ) else {
+            return false
+        }
+        defer { Darwin.close(opened.descriptor) }
+
+        let reusableBuffer = Self.acquireReusableHashBuffer()
+        guard let totalRead = Self.hashOpenDescriptorIfMatches(
+            descriptor: opened.descriptor,
+            expectedHash: expectedHash,
+            maxBytes: maxBytes,
+            buffer: reusableBuffer
+        ), totalRead == opened.stat.st_size else {
+            return false
+        }
+
+        currentBundleAfterHashHookForTesting?()
+
+        let installed = installVerifiedOpenedBundleFile(
+            opened: opened,
+            totalRead: totalRead,
+            destination: destination,
+            expectedHash: expectedHash,
+            buffer: reusableBuffer
+        )
+        if installed, let cacheFilePath {
+            Self.repopulateDeltaCacheBestEffort(from: destination, to: cacheFilePath, expectedHash: expectedHash)
+        }
+        return installed
     }
 
     private func isManifestEntryAvailableLocally(entry: ManifestEntry, sessionKey: String, currentBundle: URL?) -> Bool {
@@ -3393,6 +3731,7 @@ import UIKit
         var operations: [Operation] = []
         let builtinIndex = builtinHashes()
         let currentBundle = currentBundleRoot()
+        let currentBundleRealPath = currentBundle.flatMap(Self.resolveCanonicalDirectoryPath)
         let taskTracker = ActiveDownloadTaskTracker()
 
         for task in tasks {
@@ -3421,7 +3760,12 @@ import UIKit
                     }
                     // Try the installed bundle
                     else if self.tryReuseCurrentBundleFile(
-                        bundleRoot: currentBundle, fileName: task.fileName, to: task.destFilePath, expectedHash: task.finalFileHash
+                        bundleRoot: currentBundle,
+                        fileName: task.fileName,
+                        to: task.destFilePath,
+                        expectedHash: task.finalFileHash,
+                        bundleRealPath: currentBundleRealPath,
+                        cacheFilePath: task.cacheFilePath
                     ) {
                         self.logger.debug("downloadManifest \(task.fileName) using current bundle file \(id)")
                     }

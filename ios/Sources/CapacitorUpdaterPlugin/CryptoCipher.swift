@@ -283,6 +283,28 @@ public struct CryptoCipher {
         func hex() -> String {
             CryptoCipher.hexString(from: sha256)
         }
+
+        func matchesHex(_ expectedHex: String) -> Bool {
+            CryptoCipher.digestMatchesHex(sha256.finalize(), expectedHex: expectedHex)
+        }
+    }
+
+    static func digestMatchesHex(_ digest: SHA256.Digest, expectedHex: String) -> Bool {
+        let utf8 = expectedHex.utf8
+        guard utf8.count == SHA256.byteCount * 2 else {
+            return false
+        }
+        var iterator = utf8.makeIterator()
+        for byte in digest {
+            guard let hiChar = iterator.next(),
+                  let loChar = iterator.next(),
+                  let highNibble = hexNibble(hiChar),
+                  let lowNibble = hexNibble(loChar),
+                  ((highNibble << 4) | lowNibble) == byte else {
+                return false
+            }
+        }
+        return true
     }
 
     static func hexString(from sha256: SHA256) -> String {

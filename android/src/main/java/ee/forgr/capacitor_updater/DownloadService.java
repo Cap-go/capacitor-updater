@@ -1762,7 +1762,14 @@ public class DownloadService extends Worker {
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else if (
-                                tryCopyCurrentBundleFile(currentBundle, task.fileName, task.targetFile, task.finalFileHash, shouldStop)
+                                tryCopyCurrentBundleFile(
+                                    currentBundle,
+                                    task.fileName,
+                                    task.targetFile,
+                                    task.cacheFile,
+                                    task.finalFileHash,
+                                    shouldStop
+                                )
                             ) {
                                 if (logger != null) logger.debug("using current bundle file " + task.fileName);
                             } else if (shouldStopTransfer(shouldStop)) {
@@ -3845,9 +3852,266 @@ public class DownloadService extends Worker {
         }
     }
 
+    private static final int CURRENT_BUNDLE_HASH_BUFFER_BYTES = 64 * 1024;
+    private static final String REUSE_TEMP_INSTANCE = UUID.randomUUID().toString().substring(0, 8);
+    private static final AtomicLong REUSE_TEMP_SEQ = new AtomicLong();
+    private static final ThreadLocal<java.lang.ref.SoftReference<byte[]>> CURRENT_BUNDLE_HASH_BUFFER = new ThreadLocal<>();
+    static volatile Runnable currentBundleAfterHashHookForTesting;
+
+    private static String nextReuseTempName(final String prefix) {
+        return prefix + "-" + REUSE_TEMP_INSTANCE + "-" + Long.toHexString(REUSE_TEMP_SEQ.incrementAndGet()) + ".tmp";
+    }
+
+    private static final class FileIdentity {
+
+        final long dev;
+        final long ino;
+        final long size;
+        final long mtimeSec;
+        final long mtimeNsec;
+
+        FileIdentity(final long dev, final long ino, final long size, final long mtimeSec, final long mtimeNsec) {
+            this.dev = dev;
+            this.ino = ino;
+            this.size = size;
+            this.mtimeSec = mtimeSec;
+            this.mtimeNsec = mtimeNsec;
+        }
+
+        boolean matches(final FileIdentity other) {
+            return (
+                other != null &&
+                dev == other.dev &&
+                ino == other.ino &&
+                size == other.size &&
+                mtimeSec == other.mtimeSec &&
+                mtimeNsec == other.mtimeNsec
+            );
+        }
+    }
+
+    private static byte[] acquireCurrentBundleHashBuffer() {
+        final java.lang.ref.SoftReference<byte[]> ref = CURRENT_BUNDLE_HASH_BUFFER.get();
+        byte[] buffer = ref != null ? ref.get() : null;
+        if (buffer == null) {
+            buffer = new byte[CURRENT_BUNDLE_HASH_BUFFER_BYTES];
+            CURRENT_BUNDLE_HASH_BUFFER.set(new java.lang.ref.SoftReference<>(buffer));
+        }
+        return buffer;
+    }
+
+    private static boolean digestMatchesHex(final byte[] digest, final String expectedHex) {
+        if (digest == null || expectedHex == null || expectedHex.length() != digest.length * 2) {
+            return false;
+        }
+        for (int i = 0; i < digest.length; i++) {
+            final int hi = Character.digit(expectedHex.charAt(i * 2), 16);
+            final int lo = Character.digit(expectedHex.charAt(i * 2 + 1), 16);
+            if (hi < 0 || lo < 0 || ((hi << 4) | lo) != (digest[i] & 0xff)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static FileIdentity fileIdentityFromStat(final android.system.StructStat stat) {
+        if (stat == null || !android.system.OsConstants.S_ISREG(stat.st_mode) || stat.st_size < 0) {
+            return null;
+        }
+        final long mtimeNsec =
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1 && stat.st_mtim != null ? stat.st_mtim.tv_nsec : 0L;
+        return new FileIdentity(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, mtimeNsec);
+    }
+
+    private static FileIdentity readUnixFileIdentity(final java.nio.file.Path path) {
+        try {
+            final Map<String, Object> attrs = java.nio.file.Files.readAttributes(
+                path,
+                "unix:dev,ino,size,lastModifiedTime,isRegularFile",
+                java.nio.file.LinkOption.NOFOLLOW_LINKS
+            );
+            if (!Boolean.TRUE.equals(attrs.get("isRegularFile"))) {
+                return null;
+            }
+            final Object devObj = attrs.get("dev");
+            final Object inoObj = attrs.get("ino");
+            final Object sizeObj = attrs.get("size");
+            final Object mtimeObj = attrs.get("lastModifiedTime");
+            if (!(devObj instanceof Number) || !(inoObj instanceof Number) || !(sizeObj instanceof Number)) {
+                return null;
+            }
+            final long size = ((Number) sizeObj).longValue();
+            if (size < 0) {
+                return null;
+            }
+            long mtimeSec = 0L;
+            long mtimeNsec = 0L;
+            if (mtimeObj instanceof java.nio.file.attribute.FileTime) {
+                final java.time.Instant instant = ((java.nio.file.attribute.FileTime) mtimeObj).toInstant();
+                mtimeSec = instant.getEpochSecond();
+                mtimeNsec = instant.getNano();
+            }
+            return new FileIdentity(((Number) devObj).longValue(), ((Number) inoObj).longValue(), size, mtimeSec, mtimeNsec);
+        } catch (Throwable unavailable) {
+            return null;
+        }
+    }
+
+    private static FileIdentity readPathIdentity(final File file) {
+        try {
+            final android.system.StructStat stat = android.system.Os.lstat(file.getPath());
+            if (stat != null && stat.st_ino != 0L) {
+                return fileIdentityFromStat(stat);
+            }
+        } catch (android.system.ErrnoException missing) {
+            return null;
+        } catch (Throwable unavailable) {
+            // Fall through to POSIX NIO attributes when Os.lstat is stubbed in JVM tests.
+        }
+        return readUnixFileIdentity(file.toPath());
+    }
+
+    private static FileIdentity readFdIdentity(final FileDescriptor fd, final File fallbackFile) {
+        if (fd != null) {
+            try {
+                final android.system.StructStat stat = android.system.Os.fstat(fd);
+                if (stat != null && stat.st_ino != 0L) {
+                    return fileIdentityFromStat(stat);
+                }
+            } catch (android.system.ErrnoException invalid) {
+                return null;
+            } catch (Throwable unavailable) {
+                // Fall through to POSIX NIO attributes when Os.fstat is stubbed in JVM tests.
+            }
+        }
+        return readUnixFileIdentity(fallbackFile.toPath());
+    }
+
+    private static long hashOpenSource(
+        final FileInputStream fis,
+        final byte[] buffer,
+        final String expectedHash,
+        final BooleanSupplier shouldStop
+    ) throws IOException {
+        final MessageDigest digest = CryptoCipher.acquireSha256();
+        long totalRead = 0L;
+        int read;
+        while ((read = fis.read(buffer)) != -1) {
+            if (shouldStopTransfer(shouldStop)) {
+                return -1L;
+            }
+            totalRead += read;
+            if (totalRead > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+                return -1L;
+            }
+            digest.update(buffer, 0, read);
+        }
+        if (shouldStopTransfer(shouldStop)) {
+            return -1L;
+        }
+        return digestMatchesHex(digest.digest(), expectedHash) ? totalRead : -1L;
+    }
+
+    private static boolean copyVerifiedFromOpenSource(
+        final FileInputStream fis,
+        final byte[] buffer,
+        final File tempFile,
+        final File dest,
+        final String expectedHash,
+        final BooleanSupplier shouldStop
+    ) throws IOException {
+        fis.getChannel().position(0L);
+        final MessageDigest digest = CryptoCipher.acquireSha256();
+        long copied = 0L;
+        try (FileOutputStream out = new FileOutputStream(tempFile)) {
+            int read;
+            while ((read = fis.read(buffer)) != -1) {
+                if (shouldStopTransfer(shouldStop)) {
+                    return false;
+                }
+                copied += read;
+                if (copied > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+                    return false;
+                }
+                digest.update(buffer, 0, read);
+                out.write(buffer, 0, read);
+            }
+        }
+        if (shouldStopTransfer(shouldStop) || !digestMatchesHex(digest.digest(), expectedHash)) {
+            return false;
+        }
+        return replaceFile(tempFile, dest);
+    }
+
+    private static boolean tryDirectHardlink(final File source, final File dest) throws android.system.ErrnoException {
+        android.system.Os.link(source.getPath(), dest.getPath());
+        return dest.exists();
+    }
+
+    private static void repopulateDeltaCacheBestEffort(final File verifiedDest, final File cacheFile, final String expectedHash) {
+        if (cacheFile == null) {
+            return;
+        }
+        try {
+            if (tryDirectHardlink(verifiedDest, cacheFile)) {
+                return;
+            }
+        } catch (android.system.ErrnoException e) {
+            if (e.errno == android.system.OsConstants.ENOENT) {
+                final File cacheParent = cacheFile.getParentFile();
+                if (cacheParent == null || (!cacheParent.isDirectory() && !cacheParent.mkdirs())) {
+                    return;
+                }
+                try {
+                    if (tryDirectHardlink(verifiedDest, cacheFile)) {
+                        return;
+                    }
+                } catch (Throwable ignored) {
+                    // Fall through to EEXIST / best-effort handling below.
+                }
+            }
+            if (CapgoUpdater.isReusableCacheFile(cacheFile, expectedHash)) {
+                return;
+            }
+        } catch (Throwable ignored) {
+            return;
+        }
+        if (CapgoUpdater.isReusableCacheFile(cacheFile, expectedHash)) {
+            return;
+        }
+        final File cacheParent = cacheFile.getParentFile();
+        if (cacheParent == null || (!cacheParent.isDirectory() && !cacheParent.mkdirs())) {
+            return;
+        }
+        final File cacheTemp = new File(cacheParent, nextReuseTempName("capgo-cache"));
+        try {
+            if (tryDirectHardlink(verifiedDest, cacheTemp)) {
+                replaceFile(cacheTemp, cacheFile);
+            }
+        } catch (Throwable ignored) {
+            // Best-effort cache repopulation: never fail bundle installation.
+        } finally {
+            deleteQuietly(cacheTemp);
+        }
+    }
+
+    private static FileIdentity readKernelLstatIdentity(final File file) {
+        try {
+            final android.system.StructStat stat = android.system.Os.lstat(file.getPath());
+            if (stat != null && stat.st_ino != 0L) {
+                return fileIdentityFromStat(stat);
+            }
+        } catch (Throwable unavailable) {
+            // Stubbed in JVM tests; rely on resolveCurrentBundleFile + fd identity below.
+        }
+        return null;
+    }
+
     /**
-     * Reuses a file of the installed bundle when the delta cache lost it. The bundle may be edited or deleted
-     * meanwhile, so the bytes are hashed while they are copied: only verified bytes reach {@code dest}.
+     * Reuses a file of the installed bundle when the delta cache lost it. Hashes the open read-only source first so
+     * modified files return immediately without creating temp files or writing to flash. On checksum match, hardlinks
+     * with inode verification (falling back to a verified copy from the open descriptor) and best-effort repopulates
+     * the delta cache.
      */
     static boolean tryCopyCurrentBundleFile(
         final File bundleRoot,
@@ -3856,15 +4120,94 @@ public class DownloadService extends Worker {
         final String expectedHash,
         final BooleanSupplier shouldStop
     ) {
-        if (!CryptoCipher.isSha256Hex(expectedHash) || shouldStopTransfer(shouldStop)) {
+        return tryCopyCurrentBundleFile(bundleRoot, fileName, dest, null, expectedHash, shouldStop);
+    }
+
+    static boolean tryCopyCurrentBundleFile(
+        final File bundleRoot,
+        final String fileName,
+        final File dest,
+        final File cacheFile,
+        final String expectedHash,
+        final BooleanSupplier shouldStop
+    ) {
+        if (!CryptoCipher.isSha256Hex(expectedHash) || dest == null || shouldStopTransfer(shouldStop)) {
             return false;
         }
         final File source = resolveCurrentBundleFile(bundleRoot, fileName);
-        if (source == null || source.length() > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+        if (source == null) {
             return false;
         }
-        try (InputStream input = new FileInputStream(source)) {
-            return copyStreamIfChecksumMatches(input, dest, expectedHash, shouldStop);
+        final FileIdentity preOpenIdentity = readKernelLstatIdentity(source);
+        if (preOpenIdentity != null && preOpenIdentity.size > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+            return false;
+        }
+        if (preOpenIdentity == null && source.length() > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+            return false;
+        }
+
+        try (FileInputStream fis = new FileInputStream(source)) {
+            final byte[] buffer = acquireCurrentBundleHashBuffer();
+            final long totalRead = hashOpenSource(fis, buffer, expectedHash, shouldStop);
+            if (totalRead < 0L) {
+                return false;
+            }
+
+            final FileIdentity fdIdentity = readFdIdentity(fis.getFD(), source);
+            if (fdIdentity != null) {
+                if (fdIdentity.size != totalRead || fdIdentity.size > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+                    return false;
+                }
+                if (preOpenIdentity != null && !fdIdentity.matches(preOpenIdentity)) {
+                    return false;
+                }
+            }
+
+            final Runnable afterHashHook = currentBundleAfterHashHookForTesting;
+            if (afterHashHook != null) {
+                afterHashHook.run();
+            }
+
+            final File parent = dest.getParentFile();
+            if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) {
+                return false;
+            }
+            final File temp = new File(parent, nextReuseTempName("capgo-reuse"));
+            boolean installed = false;
+            try {
+                boolean linked = false;
+                try {
+                    android.system.Os.link(source.getPath(), temp.getPath());
+                    linked = temp.exists();
+                } catch (Throwable unsupported) {
+                    linked = false;
+                }
+
+                if (linked) {
+                    final FileIdentity tempIdentity = readPathIdentity(temp);
+                    if (fdIdentity != null && tempIdentity != null) {
+                        if (!tempIdentity.matches(fdIdentity)) {
+                            return false;
+                        }
+                        if (shouldStopTransfer(shouldStop)) {
+                            return false;
+                        }
+                        installed = replaceFile(temp, dest);
+                    } else {
+                        deleteQuietly(temp);
+                        installed = copyVerifiedFromOpenSource(fis, buffer, temp, dest, expectedHash, shouldStop);
+                    }
+                } else {
+                    installed = copyVerifiedFromOpenSource(fis, buffer, temp, dest, expectedHash, shouldStop);
+                }
+            } finally {
+                deleteQuietly(temp);
+            }
+
+            if (installed) {
+                repopulateDeltaCacheBestEffort(dest, cacheFile, expectedHash);
+            }
+            return installed;
         } catch (IOException e) {
             return false;
         }

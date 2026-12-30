@@ -54,6 +54,8 @@ final class CurrentBundleReuseTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        updater.currentBundleLinkOverrideForTesting = nil
+        updater.currentBundleAfterHashHookForTesting = nil
         UserDefaults.standard.set(savedPath, forKey: updater.CAP_SERVER_PATH)
         for id in installed { _ = updater.delete(id: id, removeInfo: true) }
         updater.shutdown()
@@ -138,6 +140,160 @@ final class CurrentBundleReuseTests: XCTestCase {
         let target = try install(manifest) { try? FileManager.default.removeItem(at: directory) }
 
         for index in 0..<200 { XCTAssertEqual(try read("\(index).js", in: target), salted("same \(index)")) }
+    }
+
+    private func trackLinkCalls() -> () -> Int {
+        var linkCalls = 0
+        updater.currentBundleLinkOverrideForTesting = { src, dst in
+            linkCalls += 1
+            return Darwin.link(src, dst)
+        }
+        return { linkCalls }
+    }
+
+    func testModifiedFilePerformsZeroLinkOrDestinationMutations() throws {
+        try write("old", to: current.appendingPathComponent("assets/app.js"))
+        let destParent = manager.temporaryDirectory.appendingPathComponent("capgo-zero-mut-\(salt)/assets")
+        defer { try? manager.removeItem(at: destParent.deletingLastPathComponent()) }
+        let cacheFile = cache.appendingPathComponent("\(hash("new"))_app.js")
+        let linkCount = trackLinkCalls()
+
+        let reused = updater.tryReuseCurrentBundleFile(
+            bundleRoot: current,
+            fileName: "assets/app.js",
+            to: destParent.appendingPathComponent("app.js"),
+            expectedHash: hash("new"),
+            bundleRealPath: CapgoUpdater.resolveCanonicalDirectoryPath(current),
+            cacheFilePath: cacheFile
+        )
+
+        XCTAssertFalse(reused)
+        XCTAssertEqual(linkCount(), 0, "modified file must perform zero link mutations")
+        XCTAssertFalse(manager.fileExists(atPath: destParent.path))
+        XCTAssertFalse(manager.fileExists(atPath: cacheFile.path))
+    }
+
+    func testUnchangedFileHardlinksAndRepopulatesDeltaCache() throws {
+        let source = current.appendingPathComponent("assets/chunk.js")
+        try write("unchanged", to: source)
+        let expectedHash = hash("unchanged")
+        let destParent = manager.temporaryDirectory.appendingPathComponent("capgo-hardlink-\(salt)/assets")
+        defer { try? manager.removeItem(at: destParent.deletingLastPathComponent()) }
+        let dest = destParent.appendingPathComponent("chunk.js")
+        let cacheFile = cache.appendingPathComponent("\(expectedHash)_chunk.js")
+        XCTAssertFalse(manager.fileExists(atPath: cacheFile.path))
+
+        let reused = updater.tryReuseCurrentBundleFile(
+            bundleRoot: current,
+            fileName: "assets/chunk.js",
+            to: dest,
+            expectedHash: expectedHash,
+            bundleRealPath: CapgoUpdater.resolveCanonicalDirectoryPath(current),
+            cacheFilePath: cacheFile
+        )
+
+        XCTAssertTrue(reused)
+        XCTAssertEqual(try String(contentsOf: dest, encoding: .utf8), salted("unchanged"))
+        XCTAssertTrue(manager.fileExists(atPath: cacheFile.path))
+        var srcStat = Darwin.stat()
+        var destStat = Darwin.stat()
+        var cacheStat = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(source.path, &srcStat), 0)
+        XCTAssertEqual(Darwin.lstat(dest.path, &destStat), 0)
+        XCTAssertEqual(Darwin.lstat(cacheFile.path, &cacheStat), 0)
+        XCTAssertEqual(srcStat.st_ino, destStat.st_ino)
+        XCTAssertEqual(srcStat.st_ino, cacheStat.st_ino)
+    }
+
+    func testCopyFallbackVerifiesOpenDescriptorWhenHardlinkFails() throws {
+        let source = current.appendingPathComponent("fallback.js")
+        try write("fallback-body", to: source)
+        let destParent = manager.temporaryDirectory.appendingPathComponent("capgo-fallback-\(salt)")
+        defer { try? manager.removeItem(at: destParent) }
+        let dest = destParent.appendingPathComponent("fallback.js")
+        updater.currentBundleLinkOverrideForTesting = { _, _ in
+            errno = EXDEV
+            return -1
+        }
+
+        let reused = updater.tryReuseCurrentBundleFile(
+            bundleRoot: current,
+            fileName: "fallback.js",
+            to: dest,
+            expectedHash: hash("fallback-body"),
+            bundleRealPath: CapgoUpdater.resolveCanonicalDirectoryPath(current)
+        )
+
+        XCTAssertTrue(reused)
+        XCTAssertEqual(try String(contentsOf: dest, encoding: .utf8), salted("fallback-body"))
+        var srcStat = Darwin.stat()
+        var destStat = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(source.path, &srcStat), 0)
+        XCTAssertEqual(Darwin.lstat(dest.path, &destStat), 0)
+        XCTAssertNotEqual(srcStat.st_ino, destStat.st_ino)
+    }
+
+    func testDirectSymlinkAndTraversalRejectionPerformsZeroLinks() throws {
+        let outside = manager.temporaryDirectory.appendingPathComponent("capgo-outside-\(salt)")
+        let destDir = manager.temporaryDirectory.appendingPathComponent("capgo-reject-\(salt)")
+        defer {
+            try? manager.removeItem(at: outside)
+            try? manager.removeItem(at: destDir)
+        }
+        try write("secret", to: outside.appendingPathComponent("escape.js"))
+        try manager.createSymbolicLink(
+            at: current.appendingPathComponent("sym.js"),
+            withDestinationURL: outside.appendingPathComponent("escape.js")
+        )
+        try manager.createSymbolicLink(at: current.appendingPathComponent("symdir"), withDestinationURL: outside)
+        let expectedHash = hash("secret")
+        let realRoot = CapgoUpdater.resolveCanonicalDirectoryPath(current)
+        let linkCount = trackLinkCalls()
+
+        for (candidate, outName) in [
+            ("sym.js", "sym.js"),
+            ("symdir/escape.js", "escape.js"),
+            ("../\(current.lastPathComponent)/sym.js", "trav.js")
+        ] {
+            XCTAssertFalse(
+                updater.tryReuseCurrentBundleFile(
+                    bundleRoot: current,
+                    fileName: candidate,
+                    to: destDir.appendingPathComponent(outName),
+                    expectedHash: expectedHash,
+                    bundleRealPath: realRoot
+                ),
+                candidate
+            )
+        }
+        XCTAssertEqual(linkCount(), 0)
+        XCTAssertFalse(manager.fileExists(atPath: destDir.path))
+    }
+
+    func testConcurrentToctouReplacementIsRejected() throws {
+        let source = current.appendingPathComponent("race.js")
+        let replacement = current.appendingPathComponent("tampered.tmp")
+        try write("good", to: source)
+        try write("evil", to: replacement)
+        let destDir = manager.temporaryDirectory.appendingPathComponent("capgo-toctou-\(salt)")
+        defer { try? manager.removeItem(at: destDir) }
+        let dest = destDir.appendingPathComponent("race.js")
+        updater.currentBundleAfterHashHookForTesting = {
+            _ = Darwin.rename(replacement.path, source.path)
+        }
+
+        let reused = updater.tryReuseCurrentBundleFile(
+            bundleRoot: current,
+            fileName: "race.js",
+            to: dest,
+            expectedHash: hash("good"),
+            bundleRealPath: CapgoUpdater.resolveCanonicalDirectoryPath(current)
+        )
+
+        XCTAssertFalse(reused, "swapped inode must be rejected")
+        XCTAssertFalse(manager.fileExists(atPath: dest.path))
+        let leftovers = (try? manager.contentsOfDirectory(atPath: destDir.path)) ?? []
+        XCTAssertTrue(leftovers.isEmpty, "no temp files should remain: \(leftovers)")
     }
 
     private func install(_ manifest: [ManifestEntry], onRequest: @escaping () -> Void = {}) throws -> URL {
