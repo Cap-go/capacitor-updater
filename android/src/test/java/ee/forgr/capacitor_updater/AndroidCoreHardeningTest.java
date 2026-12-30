@@ -396,6 +396,44 @@ public class AndroidCoreHardeningTest {
     }
 
     @Test
+    public void orphanScansRespectCancellationAndEntryTypes() throws Exception {
+        Path root = temporary.newFolder("mixed-root").toPath();
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
+        updater.documentsDir = root.toFile();
+        Path unzip = Files.createDirectory(root.resolve("capgo_unzip_old"));
+        Path target = Files.createDirectory(root.resolve("app-data"));
+        Path keep = Files.createFile(target.resolve("index.html"));
+        Path staging = Files.createSymbolicLink(root.resolve("capgo_manifest_1234567890"), target);
+        Path legacy = Files.createSymbolicLink(root.resolve("abcdefghij"), target);
+        Path manifestFile = Files.createFile(root.resolve("capgo_manifest_abcdefghij"));
+        Path unzipFile = Files.createFile(root.resolve("capgo_unzip_file"));
+        Path zipDirectory = Files.createDirectory(root.resolve("temp_1234567890.tmp"));
+        Path invalid = Files.createDirectory(root.resolve("12345-7890"));
+        Files.createFile(invalid.resolve("index.html"));
+        assertTrue(invalid.toFile().setLastModified(1L));
+
+        Thread cancelled = mock(Thread.class);
+        when(cancelled.isInterrupted()).thenReturn(true);
+        updater.cleanupOrphanedManifestStagingFolders(cancelled);
+        updater.cleanupOrphanedTempFolders(cancelled);
+        assertTrue(Files.isSymbolicLink(staging));
+        assertTrue(Files.isDirectory(unzip));
+
+        updater.sweepAbandonedZips();
+        updater.cleanupOrphanedManifestStagingFolders(null);
+        updater.cleanupOrphanedTempFolders(null);
+        assertFalse(Files.isSymbolicLink(staging));
+        assertFalse(Files.exists(unzip));
+        assertTrue(Files.isSymbolicLink(legacy));
+        assertTrue(Files.exists(keep));
+        assertTrue(Files.isRegularFile(manifestFile));
+        assertTrue(Files.isRegularFile(unzipFile));
+        assertTrue(Files.isDirectory(zipDirectory));
+        assertTrue(Files.isDirectory(invalid));
+        updater.shutdown(false);
+    }
+
+    @Test
     public void sweepAbandonedZipsRemovesOrphanedTempAndInfoFilesWhileProtectingActive() throws Exception {
         File docs = temporary.newFolder("docs-sweep");
         CapgoUpdater updater = new CapgoUpdater(new Logger("test"));
