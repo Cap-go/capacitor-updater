@@ -4780,16 +4780,15 @@ import UIKit
     func pruneZipPartials(keeping limit: Int) -> Int {
         Self.zipPartialsLock.lock()
         defer { Self.zipPartialsLock.unlock() }
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: cacheFolder,
-            includingPropertiesForKeys: [.contentModificationDateKey]
-        ) else {
+        // The delta cache shares this folder and can hold thousands of files: only read the dates of partials.
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: cacheFolder.path) else {
             return 0
         }
         let cutoff = Date().addingTimeInterval(-Self.zipPartialMaxAge)
-        let idle = files
-            .filter { Self.isZipPartialFileName($0.lastPathComponent) && !Self.activeZipPartials.contains($0.lastPathComponent) }
-            .map { url in
+        let idle = names
+            .filter { Self.isZipPartialFileName($0) && !Self.activeZipPartials.contains($0) }
+            .map { name in
+                let url = cacheFolder.appendingPathComponent(name)
                 let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
                 return (url: url, modified: values?.contentModificationDate ?? .distantPast)
             }
