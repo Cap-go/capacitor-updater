@@ -1,6 +1,49 @@
 import Capacitor
 import Foundation
-import os.log
+import os
+#if canImport(Synchronization)
+import Synchronization
+#endif
+
+private protocol LogLevelStorage: AnyObject {
+    func load() -> Int
+    func store(_ value: Int)
+}
+
+#if canImport(Synchronization)
+@available(iOS 18.0, macOS 15.0, *)
+private final class AtomicLogLevelStorage: LogLevelStorage, @unchecked Sendable {
+    private let rawLevel: Atomic<Int>
+
+    init(_ initial: Int) {
+        self.rawLevel = Atomic(initial)
+    }
+
+    func load() -> Int {
+        rawLevel.load(ordering: .relaxed)
+    }
+
+    func store(_ value: Int) {
+        rawLevel.store(value, ordering: .relaxed)
+    }
+}
+#endif
+
+private final class LockedLogLevelStorage: LogLevelStorage {
+    private let lock: OSAllocatedUnfairLock<Int>
+
+    init(_ initial: Int) {
+        self.lock = OSAllocatedUnfairLock(initialState: initial)
+    }
+
+    func load() -> Int {
+        lock.withLock { $0 }
+    }
+
+    func store(_ value: Int) {
+        lock.withLock { $0 = value }
+    }
+}
 
 public class Logger {
     static let maxWebViewLogPayloadChars = 4096
@@ -70,6 +113,7 @@ public class Logger {
     }
 
     private let stateLock = NSLock()
+    private let fastLevelStorage: LogLevelStorage
 
     private var _labels: [LogLevel: String] = [
         LogLevel.silent: "",
@@ -109,13 +153,12 @@ public class Logger {
 
     public var level: LogLevel {
         get {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return storedLevel
+            LogLevel(rawValue: fastLevelStorage.load()) ?? .info
         }
         set {
             stateLock.lock()
             storedLevel = newValue
+            fastLevelStorage.store(newValue.rawValue)
             stateLock.unlock()
         }
     }
@@ -203,6 +246,15 @@ public class Logger {
         config: InstanceConfiguration? = nil,
         options: Options? = nil
     ) {
+        #if canImport(Synchronization)
+        if #available(iOS 18.0, macOS 15.0, *) {
+            self.fastLevelStorage = AtomicLogLevelStorage(LogLevel.info.rawValue)
+        } else {
+            self.fastLevelStorage = LockedLogLevelStorage(LogLevel.info.rawValue)
+        }
+        #else
+        self.fastLevelStorage = LockedLogLevelStorage(LogLevel.info.rawValue)
+        #endif
         self.tag = tag
         if let config = config {
             // The logger plugin's name is LoggerBridge, we want to look at the config
@@ -236,24 +288,24 @@ public class Logger {
         return nil
     }
 
-    public func error(_ message: String) {
-        log(atLevel: LogLevel.error, message: message)
+    public func error(_ message: @autoclosure () -> String) {
+        log(atLevel: LogLevel.error, message: message())
     }
 
-    public func warn(_ message: String) {
-        log(atLevel: LogLevel.warn, message: message)
+    public func warn(_ message: @autoclosure () -> String) {
+        log(atLevel: LogLevel.warn, message: message())
     }
 
-    public func info(_ message: String) {
-        log(atLevel: LogLevel.info, message: message)
+    public func info(_ message: @autoclosure () -> String) {
+        log(atLevel: LogLevel.info, message: message())
     }
 
-    public func log(_ message: String) {
-        log(atLevel: LogLevel.info, message: message)
+    public func log(_ message: @autoclosure () -> String) {
+        log(atLevel: LogLevel.info, message: message())
     }
 
-    public func debug(_ message: String) {
-        log(atLevel: LogLevel.debug, message: message)
+    public func debug(_ message: @autoclosure () -> String) {
+        log(atLevel: LogLevel.debug, message: message())
     }
 
     public func dir(_ value: Any?) {
@@ -263,7 +315,11 @@ public class Logger {
         }
     }
 
-    public func log(atLevel level: LogLevel, message: String) {
+    public func log(atLevel level: LogLevel, message: @autoclosure () -> String) {
+        guard canLog(atLevel: level) else {
+            return
+        }
+
         stateLock.lock()
         let allowed = storedLevel.rawValue >= level.rawValue
         let label = _labels[level]
@@ -276,9 +332,10 @@ public class Logger {
             return
         }
 
-        print(atLevel: level, label: label, tag: currentTag, message: message, useSyslog: currentUseSyslog)
+        let resolvedMessage = message()
+        print(atLevel: level, label: label, tag: currentTag, message: resolvedMessage, useSyslog: currentUseSyslog)
         guard hasJSLogHandler,
-              let entry = buildWebViewLogEntry(level: level, label: label, tag: currentTag, message: message) else {
+              let entry = buildWebViewLogEntry(level: level, label: label, tag: currentTag, message: resolvedMessage) else {
             return
         }
         var handlerToInvoke: ((_ level: String, _ message: String) -> Void)?
@@ -297,7 +354,11 @@ public class Logger {
         handlerToInvoke?(entry.level, entry.message)
     }
 
-    public func log(atLevel level: LogLevel, label: String?, tag: String, message: String) {
+    public func log(atLevel level: LogLevel, label: String?, tag: String, message: @autoclosure () -> String) {
+        guard canLog(atLevel: level) else {
+            return
+        }
+
         stateLock.lock()
         let allowed = storedLevel.rawValue >= level.rawValue
         let resolvedLabel = label ?? _labels[level]
@@ -307,11 +368,11 @@ public class Logger {
         guard allowed, let resolvedLabel else {
             return
         }
-        print(atLevel: level, label: resolvedLabel, tag: tag, message: message, useSyslog: currentUseSyslog)
+        print(atLevel: level, label: resolvedLabel, tag: tag, message: message(), useSyslog: currentUseSyslog)
     }
 
     private func canLog(atLevel level: LogLevel) -> Bool {
-        self.level.rawValue >= level.rawValue
+        fastLevelStorage.load() >= level.rawValue
     }
 
     private func print(atLevel level: LogLevel, label: String, tag: String, message: String, useSyslog: Bool) {
@@ -398,13 +459,13 @@ extension Logger {
     }
 
     func capWebViewLogPayload(_ payload: String) -> String {
-        let suffix = "..."
         let maxPayloadBytes = Logger.maxWebViewLogPayloadChars
-        let payloadBytes = Array(payload.utf8.prefix(maxPayloadBytes + 1))
-        if payloadBytes.count <= maxPayloadBytes {
+        if payload.utf8.count <= maxPayloadBytes {
             return payload
         }
 
+        let suffix = "..."
+        let payloadBytes = Array(payload.utf8.prefix(maxPayloadBytes))
         var end = maxPayloadBytes
         while end > 0 && (payloadBytes[end - 1] & 0xC0) == 0x80 {
             end -= 1

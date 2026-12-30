@@ -24,6 +24,7 @@ public class ShakeDetector implements SensorEventListener {
     private Listener listener;
     private SensorManager sensorManager;
     private Sensor accelerometer;
+    private boolean registered;
     private long lastShakeTime = Long.MIN_VALUE;
 
     public ShakeDetector(Listener listener) {
@@ -31,18 +32,46 @@ public class ShakeDetector implements SensorEventListener {
     }
 
     public void start(SensorManager sensorManager) {
+        if (sensorManager == null) {
+            return;
+        }
+        if (this.registered && this.sensorManager == sensorManager) {
+            return;
+        }
+        if (this.registered) {
+            stop();
+        }
         this.sensorManager = sensorManager;
         this.accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
 
         if (accelerometer != null) {
             sensorManager.registerListener(this, accelerometer, SensorManager.SENSOR_DELAY_UI);
+            this.registered = true;
+        }
+    }
+
+    public void resume() {
+        if (this.registered || this.sensorManager == null) {
+            return;
+        }
+        if (this.accelerometer == null) {
+            this.accelerometer = this.sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        }
+        if (this.accelerometer != null) {
+            this.sensorManager.registerListener(this, this.accelerometer, SensorManager.SENSOR_DELAY_UI);
+            this.registered = true;
         }
     }
 
     public void stop() {
-        if (sensorManager != null) {
-            sensorManager.unregisterListener(this);
+        if (this.registered && this.sensorManager != null) {
+            this.sensorManager.unregisterListener(this);
         }
+        this.registered = false;
+    }
+
+    boolean isRegisteredForTesting() {
+        return this.registered;
     }
 
     @Override

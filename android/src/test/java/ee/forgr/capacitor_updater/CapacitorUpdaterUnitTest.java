@@ -1821,6 +1821,188 @@ public class CapacitorUpdaterUnitTest {
         assertTrue(script.contains("webview_unclean_restart"));
         assertTrue(script.contains("webview_dom_content_loaded"));
         assertTrue(script.contains("reportWebViewError"));
+        assertTrue(script.contains("function c(value,limit){return value.length>limit?value.slice(0,limit):value;}"));
+        assertTrue(script.contains("c(value,2048)"));
+        assertTrue(script.contains("c(String(value.stack),4096)"));
+        assertTrue(script.contains("addEventListener('error',function(event){if(sentReports>=maxReports){return;}"));
+        assertTrue(script.contains("addEventListener('unhandledrejection',function(event){if(sentReports>=maxReports){return;}"));
+        assertTrue(script.contains("addEventListener('securitypolicyviolation',function(event){if(sentReports>=maxReports){return;}"));
+    }
+
+    @Test
+    public void sensitiveUrlPathSegmentMatchesExactParityAndReusesUnchangedPaths() {
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment(null));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment(""));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("users"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("12345"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("123456"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("000000"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("123456789012345"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("12345a"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("abcdef012345678"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("abcdef0123456789"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("ABCDEF0123456789"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("abcdef01234567890abcdef"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("abcdef012345678g"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("550e8400-e29b-41d4-a716-446655440000"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("550E8400-E29B-41D4-A716-446655440000"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("550e8400-e29b-41d4-a716-44665544000g"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("550e840-0e29b-41d4-a716-446655440000"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("550e8400-e29b-41d4-a716-44665544000"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("550e8400-e29b-41d4-a716-4466554400000"));
+        assertTrue(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("0123456789abcdef0123456789abcdef0123"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("\u0660\u0661\u0662\u0663\u0664\u0665"));
+        assertFalse(CapacitorUpdaterPlugin.isSensitiveUrlPathSegment("app.bundle.js"));
+
+        assertEquals("", CapacitorUpdaterPlugin.sanitizeStatsMetadataUrlPath(null));
+        assertEquals("", CapacitorUpdaterPlugin.sanitizeStatsMetadataUrlPath(""));
+        final String unchangedPath = "/assets/chunks/main.js";
+        assertSame(unchangedPath, CapacitorUpdaterPlugin.sanitizeStatsMetadataUrlPath(unchangedPath));
+        assertEquals("/redacted/", CapacitorUpdaterPlugin.sanitizeStatsMetadataUrlPath("/123456/"));
+        assertEquals("redacted", CapacitorUpdaterPlugin.sanitizeStatsMetadataUrlPath("123456"));
+        assertEquals(
+            "/users/redacted/orders/redacted/tokens/redacted/view",
+            CapacitorUpdaterPlugin.sanitizeStatsMetadataUrlPath(
+                "/users/123456/orders/550e8400-e29b-41d4-a716-446655440000/tokens/ABCDEF0123456789/view"
+            )
+        );
+    }
+
+    @Test
+    public void webViewStatsListenerSkipsRedundantEvaluateJavascriptWhenDocumentStartActive() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            final Handler immediateHandler = mock(Handler.class);
+            when(immediateHandler.post(any(Runnable.class))).thenAnswer((invocation) -> {
+                invocation.getArgument(0, Runnable.class).run();
+                return true;
+            });
+            final Field mainHandlerField = CapacitorUpdaterPlugin.class.getDeclaredField("mainHandler");
+            mainHandlerField.setAccessible(true);
+            mainHandlerField.set(plugin, immediateHandler);
+
+            final Bridge bridge = mock(Bridge.class);
+            final WebView webView = mock(WebView.class);
+            when(bridge.getWebView()).thenReturn(webView);
+            final List<com.getcapacitor.WebViewListener> listeners = new ArrayList<>();
+            doAnswer((invocation) -> {
+                listeners.add(invocation.getArgument(0, com.getcapacitor.WebViewListener.class));
+                return null;
+            })
+                .when(bridge)
+                .addWebViewListener(any(com.getcapacitor.WebViewListener.class));
+            plugin.setBridge(bridge);
+
+            final Method installMethod = CapacitorUpdaterPlugin.class.getDeclaredMethod("installWebViewStatsReporter");
+            installMethod.setAccessible(true);
+            installMethod.invoke(plugin);
+
+            assertFalse(listeners.isEmpty());
+            final com.getcapacitor.WebViewListener statsListener = listeners.get(0);
+            // Initial install evaluates once.
+            verify(webView, times(1)).evaluateJavascript(anyString(), isNull());
+
+            // When DOCUMENT_START_SCRIPT handler is active, onPageStarted and onPageLoaded skip redundant evaluateJavascript.
+            final Field handlerField = CapacitorUpdaterPlugin.class.getDeclaredField("webViewStatsScriptHandler");
+            handlerField.setAccessible(true);
+            handlerField.set(plugin, new Object());
+
+            statsListener.onPageStarted(webView);
+            statsListener.onPageLoaded(webView);
+            verify(webView, times(1)).evaluateJavascript(anyString(), isNull());
+
+            // When DOCUMENT_START_SCRIPT handler is absent, fallback evaluation still runs on navigation callbacks.
+            handlerField.set(plugin, null);
+            statsListener.onPageStarted(webView);
+            statsListener.onPageLoaded(webView);
+            verify(webView, times(3)).evaluateJavascript(anyString(), isNull());
+        }
+    }
+
+    @Test
+    public void cachedDocumentStartScriptReflectionCachesHandlesOnceAndFailsGracefullyWithoutWebViewGlue() throws Exception {
+        final Class<?> holder = Class.forName("ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$DocumentStartScriptReflection");
+        final Field availableField = holder.getDeclaredField("AVAILABLE");
+        final Field featureField = holder.getDeclaredField("DOCUMENT_START_SCRIPT_FEATURE");
+        final Field isSupportedField = holder.getDeclaredField("IS_FEATURE_SUPPORTED");
+        final Field addScriptField = holder.getDeclaredField("ADD_DOCUMENT_START_JAVASCRIPT");
+        final Field removeField = holder.getDeclaredField("SCRIPT_HANDLER_REMOVE");
+        availableField.setAccessible(true);
+        featureField.setAccessible(true);
+        isSupportedField.setAccessible(true);
+        addScriptField.setAccessible(true);
+        removeField.setAccessible(true);
+
+        assertEquals(Boolean.TRUE, availableField.get(null));
+        assertEquals("DOCUMENT_START_SCRIPT", featureField.get(null));
+        final Object firstIsSupported = isSupportedField.get(null);
+        final Object firstAddScript = addScriptField.get(null);
+        assertNotNull(firstIsSupported);
+        assertNotNull(firstAddScript);
+        assertNotNull(removeField.get(null));
+        assertSame(firstIsSupported, isSupportedField.get(null));
+        assertSame(firstAddScript, addScriptField.get(null));
+
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            plugin.setLoggerForTesting(mock(Logger.class));
+            final Method installReady = CapacitorUpdaterPlugin.class.getDeclaredMethod(
+                "installReadyGenerationScript",
+                WebView.class,
+                int.class
+            );
+            installReady.setAccessible(true);
+            assertEquals(Boolean.FALSE, installReady.invoke(plugin, mock(WebView.class), 1));
+        }
+    }
+
+    @Test
+    public void shakeMenuPausesOnPauseAndBackgroundAndResumesOnForegroundAndResume() throws Exception {
+        try (MockedStatic<Looper> looperMock = mockStatic(Looper.class)) {
+            looperMock.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final CapacitorUpdaterPlugin plugin = new TestableCapacitorUpdaterPlugin();
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            plugin.setBridge(mock(Bridge.class));
+
+            final ShakeMenuController controller = mock(ShakeMenuController.class);
+            when(controller.usesGesture(anyString())).thenReturn(true);
+            plugin.shakeMenuEnabled = true;
+
+            final Field shakeMenuField = CapacitorUpdaterPlugin.class.getDeclaredField("shakeMenu");
+            shakeMenuField.setAccessible(true);
+            shakeMenuField.set(plugin, controller);
+
+            // Pause unregisters sensor via pause()
+            plugin.handleOnPause();
+            verify(controller, times(1)).pause();
+            verify(controller, never()).resume();
+
+            // Resume re-registers sensor via resume()
+            plugin.handleOnResume();
+            verify(controller, times(1)).resume();
+
+            // Background pauses sensor via pause()
+            final Field implField = CapacitorUpdaterPlugin.class.getDeclaredField("implementation");
+            implField.setAccessible(true);
+            final CapgoUpdater updater = mock(CapgoUpdater.class);
+            when(updater.getCurrentBundle()).thenReturn(new BundleInfo("builtin", "1.0.0", BundleStatus.SUCCESS, "", ""));
+            implField.set(plugin, updater);
+            final Field delayField = CapacitorUpdaterPlugin.class.getDeclaredField("delayUpdateUtils");
+            delayField.setAccessible(true);
+            delayField.set(plugin, mock(DelayUpdateUtils.class));
+
+            plugin.appMovedToBackground();
+            verify(controller, times(2)).pause();
+
+            // Foreground resumes sensor via resume()
+            plugin.appMovedToForeground();
+            verify(controller, times(2)).resume();
+        }
     }
 
     // BundleInfo Tests

@@ -107,24 +107,93 @@ final class WebViewStatsReporter {
         return stripUrlQueryAndFragment(value)
     }
 
-    private static func sanitizeUrlPath(_ path: String) -> String {
+    static func sanitizeUrlPath(_ path: String) -> String {
         guard !path.isEmpty else {
             return path
         }
 
-        return path
-            .split(separator: "/", omittingEmptySubsequences: false)
-            .map { isSensitiveUrlPathSegment(String($0)) ? "redacted" : String($0) }
-            .joined(separator: "/")
+        let utf8 = path.utf8
+        var result: String?
+        var lastCopied = utf8.startIndex
+        var segmentStart = utf8.startIndex
+        var index = utf8.startIndex
+
+        while true {
+            let atEnd = index == utf8.endIndex
+            if atEnd || utf8[index] == 0x2F {
+                if isSensitiveUrlPathSegment(utf8[segmentStart..<index]) {
+                    if result == nil {
+                        var buffer = String()
+                        buffer.reserveCapacity(utf8.count + 8)
+                        result = buffer
+                    }
+                    result?.append(contentsOf: path[lastCopied..<segmentStart])
+                    result?.append("redacted")
+                    lastCopied = index
+                }
+                if atEnd {
+                    break
+                }
+                utf8.formIndex(after: &index)
+                segmentStart = index
+            } else {
+                utf8.formIndex(after: &index)
+            }
+        }
+
+        guard var sanitized = result else {
+            return path
+        }
+        sanitized.append(contentsOf: path[lastCopied..<utf8.endIndex])
+        return sanitized
     }
 
-    private static func isSensitiveUrlPathSegment(_ segment: String) -> Bool {
-        segment.range(of: #"^[0-9]{6,}$"#, options: .regularExpression) != nil ||
-            segment.range(of: #"^[0-9a-fA-F]{16,}$"#, options: .regularExpression) != nil ||
-            segment.range(
-                of: #"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"#,
-                options: .regularExpression
-            ) != nil
+    static func isSensitiveUrlPathSegment(_ segment: String) -> Bool {
+        isSensitiveUrlPathSegment(segment.utf8[...])
+    }
+
+    private static func isSensitiveUrlPathSegment(_ bytes: String.UTF8View.SubSequence) -> Bool {
+        let count = bytes.count
+        guard count >= 6 else {
+            return false
+        }
+        if count == 36, isUuidSegment(bytes) {
+            return true
+        }
+        var allDigits = true
+        for byte in bytes {
+            if byte >= 0x30 && byte <= 0x39 {
+                continue
+            }
+            allDigits = false
+            if count < 16 || !isAsciiHexLetter(byte) {
+                return false
+            }
+        }
+        return allDigits || count >= 16
+    }
+
+    private static func isAsciiHexLetter(_ byte: UInt8) -> Bool {
+        (byte >= 0x61 && byte <= 0x66) || (byte >= 0x41 && byte <= 0x46)
+    }
+
+    private static func isAsciiHexDigit(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39) || isAsciiHexLetter(byte)
+    }
+
+    private static func isUuidSegment(_ bytes: String.UTF8View.SubSequence) -> Bool {
+        var offset = 0
+        for byte in bytes {
+            if offset == 8 || offset == 13 || offset == 18 || offset == 23 {
+                if byte != 0x2D {
+                    return false
+                }
+            } else if !isAsciiHexDigit(byte) {
+                return false
+            }
+            offset += 1
+        }
+        return offset == 36
     }
 
     private static func stripUrlQueryAndFragment(_ value: String) -> String {

@@ -158,6 +158,20 @@ public class ShakeMenu implements ShakeMenuController, ShakeDetector.Listener, T
         return this.gesture != null && this.gesture.equals(gesture);
     }
 
+    @Override
+    public void pause() {
+        if (shakeDetector != null) {
+            shakeDetector.stop();
+        }
+    }
+
+    @Override
+    public void resume() {
+        if (shakeDetector != null) {
+            shakeDetector.resume();
+        }
+    }
+
     public void stop() {
         if (shakeDetector != null) {
             shakeDetector.stop();

@@ -366,6 +366,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     // Between appMovedToBackground and appMovedToForeground. Android freezes backgrounded apps, so the
     // page cannot call notifyAppReady until the next foreground, which arms a fresh rollback check.
     private volatile boolean appInBackground = false;
+    private volatile boolean activityPaused;
     private final Object automaticInstallLock = new Object();
     private boolean automaticInstallInProgress = false;
     private int automaticInstallPageGeneration = -1;
@@ -559,7 +560,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private WebViewListener webViewRenderProcessGoneListener;
     private WebViewListener pageTransitionListener;
     private Object readyGenerationScriptHandler;
-    private Object webViewStatsScriptHandler;
+    private volatile Object webViewStatsScriptHandler;
     private Timer periodicCheckTimer;
     private final PageTransitionEventGate<HeldPluginEvent> pageTransitionEvents = new PageTransitionEventGate<>();
     // Matches the reload dispatch wait. Only reached when the next page never starts.
@@ -682,12 +683,90 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return context != null ? CapConfig.loadDefault(context) : null;
     }
 
+    private static final class DocumentStartScriptReflection {
+
+        static final String DOCUMENT_START_SCRIPT_FEATURE;
+        static final java.lang.reflect.Method IS_FEATURE_SUPPORTED;
+        static final java.lang.reflect.Method ADD_DOCUMENT_START_JAVASCRIPT;
+        static final java.lang.reflect.Method SCRIPT_HANDLER_REMOVE;
+        static final boolean AVAILABLE;
+
+        static {
+            String feature = null;
+            java.lang.reflect.Method isFeatureSupported = null;
+            java.lang.reflect.Method addDocumentStartJavaScript = null;
+            java.lang.reflect.Method scriptHandlerRemove = null;
+            boolean available = false;
+            try {
+                final ClassLoader classLoader = CapacitorUpdaterPlugin.class.getClassLoader();
+                final Class<?> webViewFeature = Class.forName("androidx.webkit.WebViewFeature", false, classLoader);
+                feature = (String) webViewFeature.getField("DOCUMENT_START_SCRIPT").get(null);
+                isFeatureSupported = webViewFeature.getMethod("isFeatureSupported", String.class);
+                final Class<?> webViewCompat = Class.forName("androidx.webkit.WebViewCompat", false, classLoader);
+                addDocumentStartJavaScript = webViewCompat.getMethod(
+                    "addDocumentStartJavaScript",
+                    android.webkit.WebView.class,
+                    String.class,
+                    Set.class
+                );
+                scriptHandlerRemove = resolveScriptHandlerRemove(classLoader);
+                available = feature != null && isFeatureSupported != null && addDocumentStartJavaScript != null;
+            } catch (final Exception | LinkageError ignored) {
+                // androidx.webkit document-start APIs are optional at runtime.
+            }
+            DOCUMENT_START_SCRIPT_FEATURE = feature;
+            IS_FEATURE_SUPPORTED = isFeatureSupported;
+            ADD_DOCUMENT_START_JAVASCRIPT = addDocumentStartJavaScript;
+            SCRIPT_HANDLER_REMOVE = scriptHandlerRemove;
+            AVAILABLE = available;
+        }
+
+        private static java.lang.reflect.Method resolveScriptHandlerRemove(final ClassLoader classLoader) {
+            try {
+                final Class<?> scriptHandler = Class.forName("androidx.webkit.ScriptHandler", false, classLoader);
+                return scriptHandler.getMethod("remove");
+            } catch (final Exception | LinkageError ignored) {
+                // Fall back to per-handler reflection if ScriptHandler is unavailable.
+                return null;
+            }
+        }
+    }
+
+    static boolean isDocumentStartScriptSupported() throws Exception {
+        if (!DocumentStartScriptReflection.AVAILABLE) {
+            return false;
+        }
+        final Boolean supported = (Boolean) DocumentStartScriptReflection.IS_FEATURE_SUPPORTED.invoke(
+            null,
+            DocumentStartScriptReflection.DOCUMENT_START_SCRIPT_FEATURE
+        );
+        return Boolean.TRUE.equals(supported);
+    }
+
+    private Object addDocumentStartJavaScript(
+        final android.webkit.WebView webView,
+        final String script,
+        final String allowedOrigin
+    ) throws Exception {
+        return DocumentStartScriptReflection.ADD_DOCUMENT_START_JAVASCRIPT.invoke(
+            null,
+            webView,
+            script,
+            java.util.Collections.singleton(allowedOrigin)
+        );
+    }
+
     private void removeScriptHandler(final Object handler) {
         if (handler == null) {
             return;
         }
         try {
-            handler.getClass().getMethod("remove").invoke(handler);
+            final java.lang.reflect.Method removeMethod = DocumentStartScriptReflection.SCRIPT_HANDLER_REMOVE;
+            if (removeMethod != null && removeMethod.getDeclaringClass().isInstance(handler)) {
+                removeMethod.invoke(handler);
+            } else {
+                handler.getClass().getMethod("remove").invoke(handler);
+            }
         } catch (final Exception e) {
             if (logger != null) {
                 logger.debug("Unable to remove document-start script handler: " + e.getMessage());
@@ -2927,13 +3006,17 @@ public class CapacitorUpdaterPlugin extends Plugin {
             @Override
             public void onPageStarted(final android.webkit.WebView view) {
                 CapacitorUpdaterPlugin.this.handleWebViewPageStarted(view);
-                CapacitorUpdaterPlugin.this.evaluateWebViewStatsReporterScript(view, script);
+                if (CapacitorUpdaterPlugin.this.webViewStatsScriptHandler == null) {
+                    CapacitorUpdaterPlugin.this.evaluateWebViewStatsReporterScript(view, script);
+                }
             }
 
             @Override
             public void onPageLoaded(final android.webkit.WebView view) {
                 CapacitorUpdaterPlugin.this.reportWebViewPageLoaded(view);
-                CapacitorUpdaterPlugin.this.evaluateWebViewStatsReporterScript(view, script);
+                if (CapacitorUpdaterPlugin.this.webViewStatsScriptHandler == null) {
+                    CapacitorUpdaterPlugin.this.evaluateWebViewStatsReporterScript(view, script);
+                }
             }
         };
 
@@ -2959,10 +3042,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private void installDocumentStartWebViewStatsReporter(final android.webkit.WebView webView, final String script) {
         try {
-            final Class<?> webViewFeature = Class.forName("androidx.webkit.WebViewFeature");
-            final String feature = (String) webViewFeature.getField("DOCUMENT_START_SCRIPT").get(null);
-            final Boolean supported = (Boolean) webViewFeature.getMethod("isFeatureSupported", String.class).invoke(null, feature);
-            if (!Boolean.TRUE.equals(supported)) {
+            if (!isDocumentStartScriptSupported() || this.bridge == null || this.bridge.getAppUrl() == null) {
                 return;
             }
 
@@ -2976,10 +3056,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final Object previousHandler = this.webViewStatsScriptHandler;
             this.webViewStatsScriptHandler = null;
             this.removeScriptHandler(previousHandler);
-            final Class<?> webViewCompat = Class.forName("androidx.webkit.WebViewCompat");
-            this.webViewStatsScriptHandler = webViewCompat
-                .getMethod("addDocumentStartJavaScript", android.webkit.WebView.class, String.class, Set.class)
-                .invoke(null, webView, script, java.util.Collections.singleton(allowedOrigin));
+            this.webViewStatsScriptHandler = this.addDocumentStartJavaScript(webView, script, allowedOrigin);
         } catch (final Exception e) {
             logger.debug("Unable to install document-start WebView stats reporter: " + e.getMessage());
         }
@@ -3270,18 +3347,38 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return stripUrlQueryAndFragment(value);
     }
 
-    private static String sanitizeStatsMetadataUrlPath(final String path) {
+    static String sanitizeStatsMetadataUrlPath(final String path) {
         if (path == null || path.isEmpty()) {
             return "";
         }
 
-        final String[] segments = path.split("/", -1);
-        for (int index = 0; index < segments.length; index++) {
-            if (isSensitiveUrlPathSegment(segments[index])) {
-                segments[index] = "redacted";
+        final int length = path.length();
+        StringBuilder result = null;
+        int lastCopied = 0;
+        int start = 0;
+
+        while (start < length) {
+            final int slash = path.indexOf('/', start);
+            final int end = slash >= 0 ? slash : length;
+            if (isSensitiveUrlPathSegment(path, start, end)) {
+                if (result == null) {
+                    result = new StringBuilder(length + 8);
+                }
+                result.append(path, lastCopied, start);
+                result.append("redacted");
+                lastCopied = end;
             }
+            if (slash < 0) {
+                break;
+            }
+            start = slash + 1;
         }
-        return String.join("/", segments);
+
+        if (result == null) {
+            return path;
+        }
+        result.append(path, lastCopied, length);
+        return result.toString();
     }
 
     private static String stripUrlUserInfo(final String host) {
@@ -3296,12 +3393,61 @@ public class CapacitorUpdaterPlugin extends Plugin {
         return host.substring(userInfoIndex + 1);
     }
 
-    private static boolean isSensitiveUrlPathSegment(final String segment) {
-        return (
-            segment.matches("[0-9]{6,}") ||
-            segment.matches("[0-9a-fA-F]{16,}") ||
-            segment.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-        );
+    static boolean isSensitiveUrlPathSegment(final String segment) {
+        if (segment == null) {
+            return false;
+        }
+        return isSensitiveUrlPathSegment(segment, 0, segment.length());
+    }
+
+    private static boolean isSensitiveUrlPathSegment(final CharSequence segment, final int start, final int end) {
+        final int length = end - start;
+        if (length < 6) {
+            return false;
+        }
+        if (length == 36 && isUuidSegment(segment, start)) {
+            return true;
+        }
+        boolean allDigits = true;
+        for (int index = start; index < end; index++) {
+            final char c = segment.charAt(index);
+            if (c >= '0' && c <= '9') {
+                continue;
+            }
+            allDigits = false;
+            if (length < 16 || !isAsciiHexLetter(c)) {
+                return false;
+            }
+        }
+        return allDigits || length >= 16;
+    }
+
+    private static boolean isAsciiHexLetter(final char c) {
+        return (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+
+    private static boolean isAsciiHexDigit(final char c) {
+        return (c >= '0' && c <= '9') || isAsciiHexLetter(c);
+    }
+
+    private static boolean isUuidSegment(final CharSequence segment, final int start) {
+        if (
+            segment.charAt(start + 8) != '-' ||
+            segment.charAt(start + 13) != '-' ||
+            segment.charAt(start + 18) != '-' ||
+            segment.charAt(start + 23) != '-'
+        ) {
+            return false;
+        }
+        for (int offset = 0; offset < 36; offset++) {
+            if (offset == 8 || offset == 13 || offset == 18 || offset == 23) {
+                continue;
+            }
+            if (!isAsciiHexDigit(segment.charAt(start + offset))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static String stripUrlQueryAndFragment(final String value) {
@@ -3325,8 +3471,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             "var maxReports=20,sentReports=0,queue=[],seen={};" +
             "var sessionKey='CapacitorUpdater.webViewSession';" +
             "var sessionId=String(Date.now())+'-'+Math.random().toString(36).slice(2);" +
-            "function s(value){try{if(value===undefined){return '';}if(value===null){return 'null';}if(typeof value==='string'){return value;}if(value&&typeof value.message==='string'){return value.message;}return String(value);}catch(_){return '';}}" +
-            "function stack(value){try{return value&&value.stack?String(value.stack):'';}catch(_){return '';}}" +
+            "function c(value,limit){return value.length>limit?value.slice(0,limit):value;}" +
+            "function s(value){try{if(value===undefined){return '';}if(value===null){return 'null';}if(typeof value==='string'){return c(value,2048);}if(value&&typeof value.message==='string'){return c(value.message,2048);}return c(String(value),2048);}catch(_){return '';}}" +
+            "function stack(value){try{return value&&value.stack?c(String(value.stack),4096):'';}catch(_){return '';}}" +
             "function updater(){var cap=window.Capacitor;if(!cap||!cap.Plugins){return null;}return cap.Plugins.CapacitorUpdater||null;}" +
             "function flush(){var plugin=updater();if(!plugin||typeof plugin.reportWebViewError!=='function'){return false;}while(queue.length){var payload=queue.shift();try{var result=plugin.reportWebViewError(payload);if(result&&typeof result.catch==='function'){result.catch(function(){});}}catch(_){}}return true;}" +
             "var retries=0;function scheduleFlush(){if(flush()){return;}if(retries++<40){setTimeout(scheduleFlush,250);}}" +
@@ -3342,9 +3489,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             "function markClean(){writeSession(false);}" +
             "window.addEventListener('pagehide',markClean,true);" +
             "window.addEventListener('beforeunload',markClean,true);" +
-            "window.addEventListener('error',function(event){var target=event&&event.target;if(target&&target!==window&&(target.src||target.href)){send({type:'resource_error',message:'Resource failed to load',source:s(target.src||target.href),tag_name:s(target.tagName)});return;}send({type:'javascript_error',message:s((event&&event.message)||(event&&event.error)),source:s(event&&event.filename),line:s(event&&event.lineno),column:s(event&&event.colno),stack:stack(event&&event.error)});},true);" +
-            "window.addEventListener('unhandledrejection',function(event){var reason=event&&event.reason;send({type:'unhandled_rejection',message:s(reason),stack:stack(reason)});},true);" +
-            "document.addEventListener('securitypolicyviolation',function(event){send({type:'security_policy_violation',message:s(event&&event.violatedDirective),source:s(event&&event.blockedURI)});},true);" +
+            "window.addEventListener('error',function(event){if(sentReports>=maxReports){return;}var target=event&&event.target;if(target&&target!==window&&(target.src||target.href)){send({type:'resource_error',message:'Resource failed to load',source:s(target.src||target.href),tag_name:s(target.tagName)});return;}send({type:'javascript_error',message:s((event&&event.message)||(event&&event.error)),source:s(event&&event.filename),line:s(event&&event.lineno),column:s(event&&event.colno),stack:stack(event&&event.error)});},true);" +
+            "window.addEventListener('unhandledrejection',function(event){if(sentReports>=maxReports){return;}var reason=event&&event.reason;send({type:'unhandled_rejection',message:s(reason),stack:stack(reason)});},true);" +
+            "document.addEventListener('securitypolicyviolation',function(event){if(sentReports>=maxReports){return;}send({type:'security_policy_violation',message:s(event&&event.violatedDirective),source:s(event&&event.blockedURI)});},true);" +
             "document.addEventListener('DOMContentLoaded',function(){send({type:'webview_dom_content_loaded',message:'WebView DOM content loaded',duration_ms:pageDuration(),page_started_at:String(window.__capgoWebViewSessionStartedAt)});},true);" +
             "document.addEventListener('deviceready',scheduleFlush,false);" +
             "setTimeout(scheduleFlush,0);" +
@@ -7336,16 +7483,39 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
     }
 
-    private void syncShakeMenuLifecycle() {
-        if (this.shouldListenForShake()) {
-            this.ensureShakeMenuStarted();
-        } else if (shakeMenu != null) {
+    private void pauseShakeMenu() {
+        if (shakeMenu != null) {
             try {
-                shakeMenu.stop();
-                shakeMenu = null;
-                logger.info("Shake menu stopped");
+                shakeMenu.pause();
             } catch (Exception e) {
-                logger.error("Failed to stop shake menu: " + e.getMessage());
+                logger.error("Failed to pause shake menu: " + e.getMessage());
+            }
+        }
+    }
+
+    private void syncShakeMenuLifecycle() {
+        if (!this.shouldListenForShake()) {
+            if (shakeMenu != null) {
+                try {
+                    shakeMenu.stop();
+                    shakeMenu = null;
+                    logger.info("Shake menu stopped");
+                } catch (Exception e) {
+                    logger.error("Failed to stop shake menu: " + e.getMessage());
+                }
+            }
+            return;
+        }
+        if (this.activityPaused || this.appInBackground) {
+            this.pauseShakeMenu();
+            return;
+        }
+        this.ensureShakeMenuStarted();
+        if (shakeMenu != null) {
+            try {
+                shakeMenu.resume();
+            } catch (Exception e) {
+                logger.error("Failed to resume shake menu: " + e.getMessage());
             }
         }
     }
@@ -9136,10 +9306,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     private boolean installReadyGenerationScript(final android.webkit.WebView webView, final int generation) {
         try {
-            final Class<?> webViewFeature = Class.forName("androidx.webkit.WebViewFeature");
-            final String feature = (String) webViewFeature.getField("DOCUMENT_START_SCRIPT").get(null);
-            final Boolean supported = (Boolean) webViewFeature.getMethod("isFeatureSupported", String.class).invoke(null, feature);
-            if (!Boolean.TRUE.equals(supported)) {
+            if (!isDocumentStartScriptSupported()) {
                 return false;
             }
             if (this.bridge == null || this.bridge.getAppUrl() == null) {
@@ -9155,10 +9322,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
             final Object previousHandler = this.readyGenerationScriptHandler;
             this.readyGenerationScriptHandler = null;
             this.removeScriptHandler(previousHandler);
-            final Class<?> webViewCompat = Class.forName("androidx.webkit.WebViewCompat");
-            this.readyGenerationScriptHandler = webViewCompat
-                .getMethod("addDocumentStartJavaScript", android.webkit.WebView.class, String.class, Set.class)
-                .invoke(null, webView, readyGenerationScript(generation), java.util.Collections.singleton(allowedOrigin));
+            this.readyGenerationScriptHandler = this.addDocumentStartJavaScript(webView, readyGenerationScript(generation), allowedOrigin);
             return true;
         } catch (final Exception e) {
             logger.warn("Unable to stamp notifyAppReady generation: " + e.getMessage());
@@ -11100,6 +11264,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
         } catch (Exception e) {
             logger.error("appMovedToForeground: Failed to update activity reference: " + e.getMessage());
         }
+        this.syncShakeMenuLifecycle();
 
         final BundleInfo current = CapacitorUpdaterPlugin.this.implementation.getCurrentBundle();
         CapacitorUpdaterPlugin.this.implementation.resetStatsBackoff();
@@ -11129,6 +11294,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     public void appMovedToBackground() {
         this.appInBackground = true;
+        this.pauseShakeMenu();
         // Pause any foreground splash timer while backgrounded, preserving an active launch attempt deadline
         // when a download or direct install is already in flight across a brief background transition.
         synchronized (this.splashscreenTimeoutLock) {
@@ -11314,11 +11480,14 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @Override
     public void handleOnResume() {
+        this.activityPaused = false;
         try {
             if (backgroundTask != null && taskRunning) {
                 backgroundTask.interrupt();
             }
-            this.implementation.activity = getActivity();
+            if (this.implementation != null) {
+                this.implementation.activity = getActivity();
+            }
             this.syncShakeMenuLifecycle();
         } catch (Exception e) {
             logger.error("Failed to run handleOnResume: " + e.getMessage());
@@ -11327,8 +11496,12 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
     @Override
     public void handleOnPause() {
+        this.activityPaused = true;
+        this.pauseShakeMenu();
         try {
-            this.implementation.activity = getActivity();
+            if (this.implementation != null) {
+                this.implementation.activity = getActivity();
+            }
         } catch (Exception e) {
             logger.error("Failed to run handleOnPause: " + e.getMessage());
         }

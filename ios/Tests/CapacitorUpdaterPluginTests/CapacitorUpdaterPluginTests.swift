@@ -1055,6 +1055,51 @@ class CapacitorUpdaterTests: XCTestCase {
         XCTAssertFalse(metadata["href"]?.contains(hrefQuery) ?? true)
     }
 
+    func testSensitiveUrlPathSegmentParityAndUnchangedPathReuse() {
+        let cases: [(segment: String, expected: Bool)] = [
+            ("", false),
+            ("users", false),
+            ("12345", false),
+            ("123456", true),
+            ("000000", true),
+            ("123456789012345", true),
+            ("12345a", false),
+            ("abcdef012345678", false),
+            ("abcdef0123456789", true),
+            ("ABCDEF0123456789", true),
+            ("abcdef01234567890abcdef", true),
+            ("abcdef012345678g", false),
+            ("550e8400-e29b-41d4-a716-446655440000", true),
+            ("550E8400-E29B-41D4-A716-446655440000", true),
+            ("550e8400-e29b-41d4-a716-44665544000g", false),
+            ("550e840-0e29b-41d4-a716-446655440000", false),
+            ("550e8400-e29b-41d4-a716-44665544000", false),
+            ("550e8400-e29b-41d4-a716-4466554400000", false),
+            ("0123456789abcdef0123456789abcdef0123", true),
+            ("٠١٢٣٤٥", false),
+            ("app.bundle.js", false)
+        ]
+
+        for testCase in cases {
+            XCTAssertEqual(
+                WebViewStatsReporter.isSensitiveUrlPathSegment(testCase.segment),
+                testCase.expected,
+                "Unexpected sensitivity classification for '\(testCase.segment)'"
+            )
+        }
+
+        XCTAssertEqual(WebViewStatsReporter.sanitizeUrlPath(""), "")
+        XCTAssertEqual(WebViewStatsReporter.sanitizeUrlPath("/assets/app.js"), "/assets/app.js")
+        XCTAssertEqual(WebViewStatsReporter.sanitizeUrlPath("/123456/"), "/redacted/")
+        XCTAssertEqual(WebViewStatsReporter.sanitizeUrlPath("123456"), "redacted")
+        XCTAssertEqual(
+            WebViewStatsReporter.sanitizeUrlPath(
+                "/users/123456/orders/550e8400-e29b-41d4-a716-446655440000/tokens/ABCDEF0123456789/view"
+            ),
+            "/users/redacted/orders/redacted/tokens/redacted/view"
+        )
+    }
+
     private func makeDelayConditionsJSON() throws -> String {
         let conditions = [
             ["kind": "kill", "value": ""],

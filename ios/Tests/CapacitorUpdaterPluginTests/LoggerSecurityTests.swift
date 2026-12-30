@@ -101,6 +101,55 @@ final class LoggerSecurityTests: XCTestCase {
         XCTAssertEqual(prefix + "é...", capped)
     }
 
+    func testCapWebViewLogPayloadFastPathForShortAndExactBoundaryPayloads() {
+        let logger = Logger(withTag: "LoggerSecurityTests")
+        XCTAssertEqual("", logger.capWebViewLogPayload(""))
+        XCTAssertEqual("short message", logger.capWebViewLogPayload("short message"))
+
+        let exactAscii = String(repeating: "a", count: Logger.maxWebViewLogPayloadChars)
+        XCTAssertEqual(exactAscii, logger.capWebViewLogPayload(exactAscii))
+
+        let exactMultibyte = String(repeating: "x", count: Logger.maxWebViewLogPayloadChars - 4) + "💡"
+        XCTAssertEqual(Logger.maxWebViewLogPayloadChars, exactMultibyte.utf8.count)
+        XCTAssertEqual(exactMultibyte, logger.capWebViewLogPayload(exactMultibyte))
+
+        let overByOne = exactAscii + "z"
+        XCTAssertEqual(exactAscii + "...", logger.capWebViewLogPayload(overByOne))
+    }
+
+    func testAutoclosureDoesNotEvaluateMessageWhenBelowLogLevel() {
+        let logger = Logger(withTag: "AutoclosureTests", options: Logger.Options(level: .info))
+        var evaluations = 0
+        func buildMessage(_ label: String) -> String {
+            evaluations += 1
+            return label
+        }
+
+        logger.debug(buildMessage("debug-skipped"))
+        logger.log(atLevel: .debug, message: buildMessage("log-debug-skipped"))
+        logger.log(atLevel: .debug, label: "D", tag: "Tag", message: buildMessage("custom-debug-skipped"))
+        XCTAssertEqual(0, evaluations, "Disabled debug logs must never evaluate their autoclosure")
+
+        logger.level = .silent
+        logger.error(buildMessage("error-skipped"))
+        logger.warn(buildMessage("warn-skipped"))
+        logger.info(buildMessage("info-skipped"))
+        logger.log(buildMessage("log-skipped"))
+        XCTAssertEqual(0, evaluations, "Silent logger must never evaluate any log autoclosure")
+
+        logger.level = .warn
+        logger.info(buildMessage("info-still-skipped"))
+        XCTAssertEqual(0, evaluations)
+
+        logger.warn(buildMessage("warn-evaluated"))
+        logger.error(buildMessage("error-evaluated"))
+        XCTAssertEqual(2, evaluations)
+
+        logger.level = .debug
+        logger.debug(buildMessage("debug-evaluated"))
+        XCTAssertEqual(3, evaluations)
+    }
+
     func testSetJSLogHandlerCanBeCleared() {
         let logger = Logger(withTag: "LoggerSecurityTests")
         var callCount = 0
