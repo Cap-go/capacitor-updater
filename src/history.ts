@@ -382,7 +382,6 @@ if (isBrowser) {
     let physicalIndex = 0;
     let physicalBaseOffset = 0;
     let physicalOffsetAmbiguous = false;
-    let lastPreNavigationUrl: string | null = null;
     let nextEntryId = 0;
     let logicalEntryIds: number[] = [];
     let startupStates: StartupStateSnapshot[] = [];
@@ -781,11 +780,11 @@ if (isBrowser) {
       }
     };
 
-    const record = (replace: boolean, preNormalized?: string | null) => {
+    const record = (replace: boolean) => {
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return;
       }
-      const normalized = preNormalized ?? currentRelativeUrl();
+      const normalized = currentRelativeUrl();
       if (!normalized) {
         return;
       }
@@ -1218,7 +1217,6 @@ if (isBrowser) {
     };
 
     const reconcileBeforeWrappedNavigation = (replace: boolean): boolean => {
-      lastPreNavigationUrl = null;
       if (isRestoring || (!featureActive && !pendingNativeFlag)) {
         return false;
       }
@@ -1268,7 +1266,6 @@ if (isBrowser) {
       if (!preUrl) {
         return false;
       }
-      lastPreNavigationUrl = preUrl;
       if (hasRestored) {
         const stored = readStored();
         const currentTracked = stored.index >= 0 ? stored.stack[stored.index] : undefined;
@@ -1426,13 +1423,8 @@ if (isBrowser) {
         url?: string | URL | null,
       ) {
         let shouldCancelRewind = false;
-        let reusedUrl: string | null = null;
         if (generation === patchGeneration) {
           shouldCancelRewind = reconcileBeforeWrappedNavigation(false);
-          if (url === undefined || url === null) {
-            reusedUrl = lastPreNavigationUrl;
-          }
-          lastPreNavigationUrl = null;
         }
         const result = nativePushState.call(history, state, title, url as any);
         if (generation === patchGeneration) {
@@ -1443,7 +1435,7 @@ if (isBrowser) {
             hasRestored = true;
             restoredEntryCount = 0;
           }
-          record(false, reusedUrl);
+          record(false);
           if (!shouldCancelRewind) {
             if (isRewinding) {
               compensateRewindPush?.();
@@ -1460,17 +1452,12 @@ if (isBrowser) {
         title: string,
         url?: string | URL | null,
       ) {
-        let reusedUrl: string | null = null;
         if (generation === patchGeneration) {
           reconcileBeforeWrappedNavigation(true);
-          if (url === undefined || url === null) {
-            reusedUrl = lastPreNavigationUrl;
-          }
-          lastPreNavigationUrl = null;
         }
         const result = nativeReplaceState.call(history, state, title, url as any);
         if (generation === patchGeneration) {
-          record(true, reusedUrl);
+          record(true);
         }
         return result;
       };

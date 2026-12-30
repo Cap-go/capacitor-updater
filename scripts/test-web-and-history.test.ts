@@ -2793,6 +2793,32 @@ describe('src/history.ts caching and fast paths', () => {
       stack: ['/app/home', '/app/dir/other?k=1#s', '/app/', '/app/'],
       index: 3,
     });
+
+    // A preinstalled wrapper supplying url ?? '/new' on omitted/null URLs must record the updated location.
+    restoreGlobals();
+    const envDefaultUrl = installMockBrowser({
+      initialPath: '/start',
+      readyState: 'complete',
+      keepFlag: true,
+      stored: { stack: ['/start'], index: 0 },
+    });
+    const basePush = envDefaultUrl.history.pushState.bind(envDefaultUrl.history);
+    const baseReplace = envDefaultUrl.history.replaceState.bind(envDefaultUrl.history);
+    envDefaultUrl.history.pushState = (state: unknown, title: string, url?: string | URL | null) =>
+      basePush(state, title, url ?? '/new');
+    envDefaultUrl.history.replaceState = (state: unknown, title: string, url?: string | URL | null) =>
+      baseReplace(state, title, url ?? '/replaced');
+    await loadHistoryFresh();
+    envDefaultUrl.history.pushState(null, '', null);
+    expect(JSON.parse(envDefaultUrl.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/new'],
+      index: 1,
+    });
+    envDefaultUrl.history.replaceState(null, '');
+    expect(JSON.parse(envDefaultUrl.sessionStorage.getItem('__capgo_history_stack__') ?? '{}')).toEqual({
+      stack: ['/start', '/replaced'],
+      index: 1,
+    });
   });
 
   it('persists cached navigations across simulated reload when a fresh history instance restores', async () => {
