@@ -2055,6 +2055,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 )
                 return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
             }
+            // Append hash before path/duplicate checks so checksum validation preserves exact serial error order.
+            rawHashes.append(entryFileHash)
             let targetFile: URL
             do {
                 targetFile = try CapgoUpdater.resolveManifestTargetPath(baseDirectory: syntheticRoot, fileName: fileName)
@@ -2070,7 +2072,6 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: error)
             }
             resolvedTargets.append(targetFile)
-            rawHashes.append(entryFileHash)
         }
         return ValidatedManifestStructure(resolvedTargets: resolvedTargets, rawHashes: rawHashes, firstStructuralError: nil)
     }
@@ -2114,8 +2115,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             let publicKey = self.implementation.publicKey
             let decryptedChecksums: [CryptoCipher.BundleChecksum]
             if !publicKey.isEmpty {
-                // Decrypt all entries before any structural failure first so earlier checksum errors
-                // still take precedence over later structural errors (matching serial order).
+                // Decrypt all collected hashes (including the entry that hit a path/duplicate error) first
+                // so earlier or same-entry checksum errors take precedence over path/duplicate errors,
+                // matching serial validation order.
                 decryptedChecksums = try CryptoCipher.decryptBundleChecksums(
                     checksums: structure.rawHashes,
                     publicKey: publicKey
@@ -6299,9 +6301,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                        !existing.isErrorStatus(),
                        !Self.shouldRetryDownloadForExistingBundle(existing),
                        !self.shouldRetryDownloadForExistingBundle(
-                           existing,
-                           latestVersionName: latestVersionName,
-                           current: current
+                        existing,
+                        latestVersionName: latestVersionName,
+                        current: current
                        ),
                        let requestedManifestEntries {
                         let recorded = self.recordedDownloadFingerprint(bundleId: existing.getId())

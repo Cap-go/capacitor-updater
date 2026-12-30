@@ -160,27 +160,26 @@ public class CryptoCipher {
             BadPaddingException
     {
         CachedRsaCipher entry = RSA_CIPHER_CACHE.get();
-        if (entry == null) {
-            Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
-            cipher.init(Cipher.DECRYPT_MODE, publicKey);
-            entry = new CachedRsaCipher(cipher, publicKey);
-            RSA_CIPHER_CACHE.set(entry);
-        } else if (entry.key != publicKey) {
-            entry.key = null;
-            try {
+        boolean completed = false;
+        try {
+            if (entry == null) {
+                Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+                cipher.init(Cipher.DECRYPT_MODE, publicKey);
+                entry = new CachedRsaCipher(cipher, publicKey);
+                RSA_CIPHER_CACHE.set(entry);
+            } else if (entry.key != publicKey) {
+                entry.key = null;
                 entry.cipher.init(Cipher.DECRYPT_MODE, publicKey);
                 entry.key = publicKey;
-            } catch (InvalidKeyException | RuntimeException e) {
-                RSA_CIPHER_CACHE.remove();
-                throw e;
             }
-        }
-        try {
-            return entry.cipher.doFinal(source);
-        } catch (IllegalBlockSizeException | BadPaddingException | RuntimeException e) {
-            // Discard cached cipher on error so provider state cannot leak across calls.
-            RSA_CIPHER_CACHE.remove();
-            throw e;
+            byte[] result = entry.cipher.doFinal(source);
+            completed = true;
+            return result;
+        } finally {
+            if (!completed) {
+                // Discard cached cipher on any failure (including Error) so provider state cannot leak across calls.
+                RSA_CIPHER_CACHE.remove();
+            }
         }
     }
 
@@ -356,7 +355,7 @@ public class CryptoCipher {
         return true;
     }
 
-    // A manifest shares key setup, while each file still creates its own CBC cipher.
+    // A manifest shares key setup; streaming file decryption creates a fresh CBC cipher per file, while decryptBytes reuses a ThreadLocal CBC cipher.
     static final class DecryptionSession {
 
         private final String publicKey;
@@ -494,28 +493,27 @@ public class CryptoCipher {
             }
             PreparedKey key = key();
             try {
-                CachedAesCipher entry = AES_CBC_CIPHER_CACHE.get();
-                if (entry == null) {
-                    Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
-                    cipher.init(Cipher.DECRYPT_MODE, key.keySpec, key.ivSpec);
-                    entry = new CachedAesCipher(cipher, key);
-                    AES_CBC_CIPHER_CACHE.set(entry);
-                } else if (entry.preparedKey != key) {
-                    entry.preparedKey = null;
-                    try {
+                final byte[] plain;
+                boolean completed = false;
+                try {
+                    CachedAesCipher entry = AES_CBC_CIPHER_CACHE.get();
+                    if (entry == null) {
+                        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+                        cipher.init(Cipher.DECRYPT_MODE, key.keySpec, key.ivSpec);
+                        entry = new CachedAesCipher(cipher, key);
+                        AES_CBC_CIPHER_CACHE.set(entry);
+                    } else if (entry.preparedKey != key) {
+                        entry.preparedKey = null;
                         entry.cipher.init(Cipher.DECRYPT_MODE, key.keySpec, key.ivSpec);
                         entry.preparedKey = key;
-                    } catch (GeneralSecurityException | RuntimeException initError) {
-                        AES_CBC_CIPHER_CACHE.remove();
-                        throw initError;
                     }
-                }
-                final byte[] plain;
-                try {
                     plain = entry.cipher.doFinal(cipherBytes, 0, length);
-                } catch (GeneralSecurityException | RuntimeException decryptError) {
-                    AES_CBC_CIPHER_CACHE.remove();
-                    throw decryptError;
+                    completed = true;
+                } finally {
+                    if (!completed) {
+                        // Discard cached cipher on any failure (including Error) so provider state cannot leak across calls.
+                        AES_CBC_CIPHER_CACHE.remove();
+                    }
                 }
                 if (!allowEmptyOutput && plain.length == 0) {
                     throw new IOException("Empty decrypted data");
@@ -917,119 +915,6 @@ public class CryptoCipher {
     }
 
     /**
-     * Decrypts a batch of bundle checksums, parallelizing across a bounded worker pool for manifests with at least
-     * {@link #PARALLEL_CHECKSUM_THRESHOLD} entries and running inline for smaller manifests. Throws the first
-     * failing index's {@link IOException} deterministically.
-     */
-    public static BundleChecksum[] decryptBundleChecksums(final String[] checksums, final String publicKey) throws IOException {
-        if (checksums == null || checksums.length == 0) {
-            return new BundleChecksum[0];
-        }
-        if (publicKey == null || publicKey.isEmpty()) {
-            final BundleChecksum[] results = new BundleChecksum[checksums.length];
-            for (int i = 0; i < checksums.length; i++) {
-                results[i] = new BundleChecksum(checksums[i], null);
-            }
-            return results;
-        }
-        final PublicKey parsedKey;
-        try {
-            parsedKey = stringToPublicKey(publicKey);
-        } catch (GeneralSecurityException | IllegalArgumentException e) {
-            throw new IOException("Decryption failed: " + e.getMessage(), e);
-        }
-        return decryptBundleChecksums(checksums, parsedKey);
-    }
-
-    static BundleChecksum[] decryptBundleChecksums(final String[] checksums, final PublicKey parsedPublicKey) throws IOException {
-        if (checksums == null || checksums.length == 0) {
-            return new BundleChecksum[0];
-        }
-        final int count = checksums.length;
-        final BundleChecksum[] results = new BundleChecksum[count];
-        if (parsedPublicKey == null) {
-            for (int i = 0; i < count; i++) {
-                results[i] = new BundleChecksum(checksums[i], null);
-            }
-            return results;
-        }
-        final int workers = checksumWorkerCount(count);
-        if (workers <= 1) {
-            for (int i = 0; i < count; i++) {
-                results[i] = decryptBundleChecksumInternal(checksums[i], null, parsedPublicKey);
-            }
-            return results;
-        }
-        final AtomicInteger firstErrorIndex = new AtomicInteger(Integer.MAX_VALUE);
-        final IOException[] errors = new IOException[count];
-        final int chunkSize = (count + workers - 1) / workers;
-        final ThreadPoolExecutor pool = getChecksumPool();
-        @SuppressWarnings("unchecked")
-        final Future<?>[] futures = new Future<?>[workers - 1];
-        for (int w = 1; w < workers; w++) {
-            final int start = w * chunkSize;
-            final int end = Math.min(count, start + chunkSize);
-            if (start >= end) {
-                continue;
-            }
-            futures[w - 1] = pool.submit(() -> {
-                for (int i = start; i < end; i++) {
-                    if (i >= firstErrorIndex.get()) {
-                        break;
-                    }
-                    try {
-                        results[i] = decryptBundleChecksumInternal(checksums[i], null, parsedPublicKey);
-                    } catch (IOException e) {
-                        errors[i] = e;
-                        firstErrorIndex.accumulateAndGet(i, Math::min);
-                        break;
-                    }
-                }
-            });
-        }
-        final int localEnd = Math.min(count, chunkSize);
-        for (int i = 0; i < localEnd; i++) {
-            if (i >= firstErrorIndex.get()) {
-                break;
-            }
-            try {
-                results[i] = decryptBundleChecksumInternal(checksums[i], null, parsedPublicKey);
-            } catch (IOException e) {
-                errors[i] = e;
-                firstErrorIndex.accumulateAndGet(i, Math::min);
-                break;
-            }
-        }
-        IOException waitFailure = null;
-        for (Future<?> future : futures) {
-            if (future == null) {
-                continue;
-            }
-            try {
-                future.get();
-            } catch (InterruptedException ie) {
-                for (Future<?> f : futures) {
-                    if (f != null) f.cancel(true);
-                }
-                Thread.currentThread().interrupt();
-                throw new IOException(DOWNLOAD_STOPPED_ERROR, ie);
-            } catch (java.util.concurrent.ExecutionException ee) {
-                if (waitFailure == null) {
-                    waitFailure = new IOException("Decryption failed: " + ee.getCause().getMessage(), ee.getCause());
-                }
-            }
-        }
-        final int errIdx = firstErrorIndex.get();
-        if (errIdx < count && errors[errIdx] != null) {
-            throw errors[errIdx];
-        }
-        if (waitFailure != null) {
-            throw waitFailure;
-        }
-        return results;
-    }
-
-    /**
      * Decrypts a batch of optional checksums in parallel (inline below {@link #PARALLEL_CHECKSUM_THRESHOLD}),
      * capturing per-entry results and errors without aborting sibling entries. Null or empty entries leave
      * their result slot {@code null}.
@@ -1112,8 +997,13 @@ public class CryptoCipher {
                 }
                 Thread.currentThread().interrupt();
                 break;
-            } catch (java.util.concurrent.ExecutionException ignored) {
-                // Individual entries record their own IOException; unexpected errors leave slot null for fallback.
+            } catch (java.util.concurrent.ExecutionException ee) {
+                // Individual entries record their own IOException; unexpected worker errors leave unfinished slots null for fail-safe fallback.
+                final Logger log = logger;
+                if (log != null) {
+                    final Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                    log.error("Unexpected checksum batch worker failure: " + cause);
+                }
             }
         }
         return results;

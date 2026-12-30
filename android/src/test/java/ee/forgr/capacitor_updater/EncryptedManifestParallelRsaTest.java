@@ -8,13 +8,17 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import android.content.Context;
 import android.content.res.AssetManager;
 import java.io.File;
 import java.io.IOException;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.InvalidKeyException;
@@ -24,6 +28,7 @@ import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
+import java.security.interfaces.RSAPublicKey;
 import java.util.Arrays;
 import java.util.Base64;
 import javax.crypto.BadPaddingException;
@@ -176,10 +181,40 @@ public class EncryptedManifestParallelRsaTest {
         // Null key throws InvalidKeyException and does NOT poison subsequent valid decrypt
         assertThrows(InvalidKeyException.class, () -> CryptoCipher.decryptRSA(c1, null));
         assertArrayEquals(p1, CryptoCipher.decryptRSA(c1, k1));
+
+        // Error (not just Exception/RuntimeException) during init evicts cached cipher without poisoning subsequent calls
+        RSAPublicKey throwingErrorKey = new RSAPublicKey() {
+            @Override
+            public BigInteger getPublicExponent() {
+                throw new AssertionError("simulated-key-error");
+            }
+
+            @Override
+            public BigInteger getModulus() {
+                throw new AssertionError("simulated-key-error");
+            }
+
+            @Override
+            public String getAlgorithm() {
+                return "RSA";
+            }
+
+            @Override
+            public String getFormat() {
+                return "X.509";
+            }
+
+            @Override
+            public byte[] getEncoded() {
+                throw new AssertionError("simulated-key-error");
+            }
+        };
+        assertThrows(AssertionError.class, () -> CryptoCipher.decryptRSA(c1, throwingErrorKey));
+        assertArrayEquals(p1, CryptoCipher.decryptRSA(c1, k1));
     }
 
     @Test
-    public void decryptBundleChecksumsParitySmallAndLargeManifests() throws Exception {
+    public void decryptBundleChecksumsBatchParitySmallAndLargeManifests() throws Exception {
         for (int count : new int[] { 0, 1, 20, 31, 32, 128 }) {
             String[] raw = new String[count];
             String[] expectedPlain = new String[count];
@@ -192,36 +227,34 @@ public class EncryptedManifestParallelRsaTest {
                 expectedCipher[i] = bytesToHex(c);
             }
 
-            // Encrypted batch via PublicKey and PEM
-            CryptoCipher.BundleChecksum[] batch = CryptoCipher.decryptBundleChecksums(raw, primaryKeyPair.getPublic());
+            // Encrypted batch via parsed PublicKey
+            CryptoCipher.BatchChecksumResult[] batch = CryptoCipher.decryptBundleChecksumsBatch(raw, primaryKeyPair.getPublic());
             assertEquals(count, batch.length);
             for (int i = 0; i < count; i++) {
+                assertNotNull("Expected result at index " + i, batch[i]);
+                assertNull("Unexpected error at index " + i, batch[i].error);
+                assertNotNull("Expected checksum at index " + i, batch[i].checksum);
                 CryptoCipher.BundleChecksum serial = CryptoCipher.decryptBundleChecksum(raw[i], primaryKeyPair.getPublic());
-                assertEquals(serial.plain, batch[i].plain);
-                assertEquals(serial.ciphertext, batch[i].ciphertext);
-                assertEquals(expectedPlain[i], batch[i].plain);
-                assertEquals(expectedCipher[i], batch[i].ciphertext);
+                assertEquals(serial.plain, batch[i].checksum.plain);
+                assertEquals(serial.ciphertext, batch[i].checksum.ciphertext);
+                assertEquals(expectedPlain[i], batch[i].checksum.plain);
+                assertEquals(expectedCipher[i], batch[i].checksum.ciphertext);
             }
 
-            CryptoCipher.BundleChecksum[] fromPem = CryptoCipher.decryptBundleChecksums(raw, primaryPublicKeyPem);
-            assertEquals(count, fromPem.length);
-            for (int i = 0; i < count; i++) {
-                assertEquals(expectedPlain[i], fromPem[i].plain);
-                assertEquals(expectedCipher[i], fromPem[i].ciphertext);
-            }
-
-            // Plaintext passthrough when publicKey is empty
-            CryptoCipher.BundleChecksum[] plain = CryptoCipher.decryptBundleChecksums(expectedPlain, "");
+            // Plaintext passthrough when parsedPublicKey is null
+            CryptoCipher.BatchChecksumResult[] plain = CryptoCipher.decryptBundleChecksumsBatch(expectedPlain, null);
             assertEquals(count, plain.length);
             for (int i = 0; i < count; i++) {
-                assertEquals(expectedPlain[i], plain[i].plain);
-                assertNull(plain[i].ciphertext);
+                assertNotNull("Expected plain result at index " + i, plain[i]);
+                assertNull("Unexpected plain error at index " + i, plain[i].error);
+                assertEquals(expectedPlain[i], plain[i].checksum.plain);
+                assertNull(plain[i].checksum.ciphertext);
             }
         }
     }
 
     @Test
-    public void decryptBundleChecksumsRejectsInvalidEntryAtStartMiddleEndDeterministically() throws Exception {
+    public void decryptBundleChecksumsBatchCapturesInvalidEntriesAtStartMiddleEnd() throws Exception {
         final int count = 96;
         String[] valid = new String[count];
         for (int i = 0; i < count; i++) {
@@ -243,21 +276,34 @@ public class EncryptedManifestParallelRsaTest {
                 char first = copy[badIdx].charAt(0);
                 copy[badIdx] = (first == '0' ? '1' : '0') + copy[badIdx].substring(1);
             }
-            assertThrows("Invalid entry at " + badIdx + " must throw", IOException.class, () ->
-                CryptoCipher.decryptBundleChecksums(copy, primaryKeyPair.getPublic())
-            );
+            CryptoCipher.BatchChecksumResult[] results = CryptoCipher.decryptBundleChecksumsBatch(copy, primaryKeyPair.getPublic());
+            assertEquals(count, results.length);
+            for (int i = 0; i < count; i++) {
+                assertNotNull("Slot " + i + " must be populated", results[i]);
+                if (i == badIdx) {
+                    assertNull("Invalid entry at " + badIdx + " must not produce checksum", results[i].checksum);
+                    assertNotNull("Invalid entry at " + badIdx + " must record IOException", results[i].error);
+                } else {
+                    assertNotNull("Valid sibling slot " + i + " must succeed", results[i].checksum);
+                    assertNull("Valid sibling slot " + i + " must have no error", results[i].error);
+                }
+            }
         }
 
-        // Deterministic first failing index: index 5 is non-hex ("not hex encoded"), index 70 is wrong length ("not encrypted")
+        // Multiple invalid entries each report their specific IOException without hiding earlier failures
         String[] multiBad = valid.clone();
         multiBad[5] = "zzzz";
         multiBad[70] = "aa".repeat(32);
-        IOException deterministic = assertThrows(IOException.class, () ->
-            CryptoCipher.decryptBundleChecksums(multiBad, primaryKeyPair.getPublic())
-        );
+        CryptoCipher.BatchChecksumResult[] multiResults = CryptoCipher.decryptBundleChecksumsBatch(multiBad, primaryKeyPair.getPublic());
+        assertNotNull(multiResults[5].error);
         assertTrue(
-            "Expected index 5 hex error to win over index 70 length error, got: " + deterministic.getMessage(),
-            deterministic.getMessage().contains("not hex encoded")
+            "Expected index 5 hex error, got: " + multiResults[5].error.getMessage(),
+            multiResults[5].error.getMessage().contains("not hex encoded")
+        );
+        assertNotNull(multiResults[70].error);
+        assertTrue(
+            "Expected index 70 length error, got: " + multiResults[70].error.getMessage(),
+            multiResults[70].error.getMessage().contains("not encrypted")
         );
     }
 
@@ -412,5 +458,70 @@ public class EncryptedManifestParallelRsaTest {
         // Missing/invalid session key -> all 64 entries reported missing (fail closed)
         JSONArray missingNoSession = updater.getMissingBundleFiles(manifest, "");
         assertEquals(total, missingNoSession.length());
+    }
+
+    @Test
+    public void decryptBundleChecksumsBatchLogsUnexpectedWorkerExceptions() throws Exception {
+        final int count = 64;
+        String[] raw = new String[count];
+        byte[] p = sha256("worker-log-plain".getBytes(StandardCharsets.UTF_8));
+        byte[] c = sha256("worker-log-cipher".getBytes(StandardCharsets.UTF_8));
+        String signed = signV4Checksum(primaryKeyPair.getPrivate(), p, c);
+        Arrays.fill(raw, signed);
+
+        RSAPublicKey realKey = (RSAPublicKey) primaryKeyPair.getPublic();
+        RSAPublicKey workerThrowingKey = new RSAPublicKey() {
+            private void failOnWorker() {
+                if (Thread.currentThread().getName().startsWith("capgo-rsa-checksum-")) {
+                    throw new AssertionError("simulated-worker-crash");
+                }
+            }
+
+            @Override
+            public BigInteger getPublicExponent() {
+                failOnWorker();
+                return realKey.getPublicExponent();
+            }
+
+            @Override
+            public BigInteger getModulus() {
+                failOnWorker();
+                return realKey.getModulus();
+            }
+
+            @Override
+            public String getAlgorithm() {
+                return realKey.getAlgorithm();
+            }
+
+            @Override
+            public String getFormat() {
+                return realKey.getFormat();
+            }
+
+            @Override
+            public byte[] getEncoded() {
+                failOnWorker();
+                return realKey.getEncoded();
+            }
+        };
+
+        Logger previousLogger = CryptoCipher.getLogger();
+        Logger spyLogger = mock(Logger.class);
+        CryptoCipher.setLogger(spyLogger);
+        try {
+            CryptoCipher.BatchChecksumResult[] results = CryptoCipher.decryptBundleChecksumsBatch(raw, workerThrowingKey);
+            assertEquals(count, results.length);
+            // Local chunk (index 0) succeeded while worker slots failed safely and logged their exception.
+            assertNotNull(results[0]);
+            assertNull(results[0].error);
+            if (Runtime.getRuntime().availableProcessors() > 1) {
+                verify(spyLogger, atLeastOnce()).error(
+                    argThat((msg) -> msg != null && msg.contains("Unexpected checksum batch worker failure"))
+                );
+            }
+        } finally {
+            CryptoCipher.setLogger(previousLogger);
+        }
     }
 }

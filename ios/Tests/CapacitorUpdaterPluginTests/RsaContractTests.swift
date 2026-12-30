@@ -498,8 +498,8 @@ extension RsaContractTests {
         XCTAssertEqual(updater.receivedManifest.count, count)
         XCTAssertEqual(rsaDecryptCalls, count, "Expected 1x RSA decryption per entry (no duplicate pass)")
 
-        // Predecrypted checksums bound to a different publicKey or missing ciphertext must NOT be trusted.
-        let spoofed = ManifestEntry(
+        // Predecrypted checksums missing a ciphertext digest must NOT be trusted.
+        let missingCiphertextSpoofed = ManifestEntry(
             file_name: "assets/spoofed.js",
             file_hash: "not-encrypted",
             download_url: "https://example.com/assets/spoofed.js",
@@ -507,8 +507,57 @@ extension RsaContractTests {
             predecryptedForPublicKey: publicKey
         )
         XCTAssertThrowsError(
-            try updater.downloadManifest(manifest: [spoofed], version: "9.9.9-spoofed", sessionKey: sessionKey)
+            try updater.downloadManifest(manifest: [missingCiphertextSpoofed], version: "9.9.9-spoofed", sessionKey: sessionKey)
+        ) { error in
+            XCTAssertNotEqual(
+                (error as NSError).domain,
+                "StopBeforeTransfer",
+                "Missing ciphertext predecrypted checksum must fail validation before transfer"
+            )
+        }
+
+        // Predecrypted checksums bound to a different publicKey must NOT be trusted, even with a non-nil ciphertext digest.
+        let wrongKeySpoofed = ManifestEntry(
+            file_name: "assets/wrong-key-spoofed.js",
+            file_hash: "not-encrypted",
+            download_url: "https://example.com/assets/wrong-key-spoofed.js",
+            predecryptedChecksum: CryptoCipher.BundleChecksum(plain: vector.plain, ciphertext: vector.ciphertext),
+            predecryptedForPublicKey: publicKey + "\n"
         )
+        XCTAssertThrowsError(
+            try updater.downloadManifest(manifest: [wrongKeySpoofed], version: "9.9.9-wrong-key", sessionKey: sessionKey)
+        ) { error in
+            XCTAssertNotEqual(
+                (error as NSError).domain,
+                "StopBeforeTransfer",
+                "Wrong-key predecrypted checksum must fail validation before transfer"
+            )
+        }
+
+        // Entry with both a bad checksum and a bad path must report the checksum error (matching serial order).
+        let badChecksumAndBadPath = ManifestEntry(
+            file_name: "../escape.js",
+            file_hash: "not-valid-hex!",
+            download_url: "https://example.com/escape.js"
+        )
+        XCTAssertThrowsError(
+            try plugin.downloadBundleForTesting(
+                urlString: "",
+                version: "9.9.9-order-test",
+                sessionKey: sessionKey,
+                checksum: "",
+                manifestEntries: [badChecksumAndBadPath]
+            )
+        ) { error in
+            XCTAssertNotEqual((error as NSError).domain, "ManifestEntryError")
+            XCTAssertNotEqual((error as NSError).domain, "StopBeforeTransfer")
+            XCTAssertTrue(
+                error.localizedDescription.localizedCaseInsensitiveContains("hex")
+                    || error.localizedDescription.localizedCaseInsensitiveContains("checksum")
+                    || error.localizedDescription.localizedCaseInsensitiveContains("decrypt"),
+                "Expected checksum error before path error, got: \(error.localizedDescription)"
+            )
+        }
     }
 
     func testGetMissingBundleFilesEncryptedManifestParallel() throws {
