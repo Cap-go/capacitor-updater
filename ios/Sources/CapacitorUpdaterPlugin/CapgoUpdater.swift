@@ -6375,6 +6375,9 @@ import UIKit
     /// so a crash never leaves an unmarked root; stale staging is swept. A pre-existing directory without the
     /// marker is never adopted, even when empty, because an app may populate it later.
     internal static func ownedTrashRoot(in parent: URL, createIfNeeded: Bool) -> URL? {
+        // Serialized with `removeStaleTrashStaging` so a sweep never deletes a live publisher's staging marker.
+        trashRootPublicationLock.lock()
+        defer { trashRootPublicationLock.unlock() }
         let root = parent.appendingPathComponent(trashDirectoryName, isDirectory: true)
         let marker = root.appendingPathComponent(trashOwnerMarkerName, isDirectory: false)
         var info = stat()
@@ -6416,9 +6419,14 @@ import UIKit
     /// Staging name used while publishing a new trash root; only ever holds the owner marker.
     internal static let trashStagingPrefix = "capgo_trash.staging-"
 
+    /// Serializes trash-root publication with stale-staging cleanup (both only run in this process).
+    private static let trashRootPublicationLock = NSLock()
+
     /// Removes staging roots left by a crash during publication. Only `trashStagingPrefix<UUID>` directories whose
     /// sole entry is the owner marker are removed, so nothing else in `parent` is ever touched.
     internal static func removeStaleTrashStaging(in parent: URL) {
+        trashRootPublicationLock.lock()
+        defer { trashRootPublicationLock.unlock() }
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else {
             return
         }

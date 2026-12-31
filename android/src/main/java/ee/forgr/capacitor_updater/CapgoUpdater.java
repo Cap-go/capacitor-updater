@@ -148,6 +148,16 @@ public class CapgoUpdater {
         if (parent == null) {
             return null;
         }
+        // Serialized with removeStaleTrashStaging so a sweep never deletes a live publisher's staging marker.
+        synchronized (TRASH_ROOT_PUBLICATION_LOCK) {
+            return ownedTrashRootLocked(parent, createIfNeeded);
+        }
+    }
+
+    /** Serializes trash-root publication with stale-staging cleanup (both only run in this process). */
+    private static final Object TRASH_ROOT_PUBLICATION_LOCK = new Object();
+
+    private static File ownedTrashRootLocked(final File parent, final boolean createIfNeeded) {
         final File root = new File(parent, TRASH_DIRECTORY_NAME);
         final File marker = new File(root, TRASH_OWNER_MARKER_NAME);
         if (!root.exists() && !isSymbolicLinkEntry(root)) {
@@ -201,6 +211,12 @@ public class CapgoUpdater {
      * whose sole entry is the owner marker are removed, so nothing else in {@code parent} is ever touched.
      */
     static void removeStaleTrashStaging(final File parent) {
+        synchronized (TRASH_ROOT_PUBLICATION_LOCK) {
+            removeStaleTrashStagingLocked(parent);
+        }
+    }
+
+    private static void removeStaleTrashStagingLocked(final File parent) {
         final String[] names = parent == null ? null : parent.list();
         if (names == null) {
             return;

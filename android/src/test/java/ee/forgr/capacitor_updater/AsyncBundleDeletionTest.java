@@ -730,6 +730,8 @@ public class AsyncBundleDeletionTest {
             assertTrue(CapgoUpdater.isZipSizeLimitFailure(expected));
         }
         assertEquals("Jitter must not cause a second extraction pass", 2, reads.get());
+        // Each extraction attempt reports 75% once: exactly one call proves a single attempt ran.
+        verify(updater, times(1)).notifyDownload("u-jitter", 75);
         verify(updater, times(1)).sendStats("unzip_fail");
     }
 
