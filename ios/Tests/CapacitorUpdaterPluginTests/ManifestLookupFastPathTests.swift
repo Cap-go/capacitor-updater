@@ -416,6 +416,23 @@ extension ManifestLookupFastPathTests {
         let fresh = try XCTUnwrap(CapgoUpdater.CurrentBundleFileResolver(bundleRoot: bundle))
         XCTAssertNotNil(fresh.resolve(fileName: "assets/app.js"))
     }
+
+    func testCurrentBundleFileResolverRejectsRelocatedParentReplacedBySymlink() throws {
+        let bundle = tempRoot.appendingPathComponent("reloc-bundle")
+        let dir = bundle.appendingPathComponent("assets")
+        try fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: dir.appendingPathComponent("a.js"))
+        try Data("b".utf8).write(to: dir.appendingPathComponent("b.js"))
+
+        let resolver = try XCTUnwrap(CapgoUpdater.CurrentBundleFileResolver(bundleRoot: bundle))
+        XCTAssertNotNil(resolver.resolve(fileName: "assets/a.js"))
+
+        // Relocate the verified directory, keeping its inode, then point the original path at it.
+        let relocated = tempRoot.appendingPathComponent("relocated-assets")
+        try fileManager.moveItem(at: dir, to: relocated)
+        try fileManager.createSymbolicLink(at: dir, withDestinationURL: relocated)
+        XCTAssertNil(resolver.resolve(fileName: "assets/b.js"))
+    }
 }
 
 extension ManifestLookupFastPathTests {

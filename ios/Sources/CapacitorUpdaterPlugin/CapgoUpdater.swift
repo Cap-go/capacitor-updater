@@ -3650,14 +3650,6 @@ import UIKit
             return resolveNormalizedIdentity(relativePath: relativePath)?.url
         }
 
-        /// Validated leaf plus its device/inode, so callers can bind later reuse to this exact file.
-        func resolveIdentity(fileName: String) -> (url: URL, device: dev_t, inode: ino_t)? {
-            guard let normalizedRelative = try? CapgoUpdater.normalizeManifestRelativePath(fileName) else {
-                return nil
-            }
-            return resolveNormalizedIdentity(relativePath: normalizedRelative)
-        }
-
         private func resolveNormalizedIdentity(relativePath: String) -> (url: URL, device: dev_t, inode: ino_t)? {
             let relativeParent: String
             let leafName: Substring
@@ -3675,10 +3667,28 @@ import UIKit
 
             // The returned pathname is reopened later (hash/copy). Re-check that it still resolves to the
             // directory generation whose containment was verified, so a swapped parent cannot be reused.
-            var parentInfo = Darwin.stat()
-            guard fstatat(AT_FDCWD, standardizedRootPath + relativeParent, &parentInfo, 0) == 0,
-                  parentInfo.st_dev == parentDevice, parentInfo.st_ino == parentInode else {
+            // Following a symlink here would accept a relocated directory that kept the same inode.
+            let parentPath = standardizedRootPath + relativeParent
+            var parentLinkInfo = Darwin.stat()
+            guard fstatat(AT_FDCWD, parentPath, &parentLinkInfo, AT_SYMLINK_NOFOLLOW) == 0 else {
                 return nil
+            }
+            if (parentLinkInfo.st_mode & S_IFMT) == S_IFDIR {
+                guard parentLinkInfo.st_dev == parentDevice, parentLinkInfo.st_ino == parentInode else {
+                    return nil
+                }
+            } else {
+                guard let realParentPtr = Darwin.realpath(parentPath, nil) else {
+                    return nil
+                }
+                defer { free(realParentPtr) }
+                let realParentPath = String(cString: realParentPtr)
+                var parentInfo = Darwin.stat()
+                guard (realParentPath == realRootPath || realParentPath.hasPrefix(realRootPrefix)),
+                      fstatat(AT_FDCWD, realParentPath, &parentInfo, 0) == 0,
+                      parentInfo.st_dev == parentDevice, parentInfo.st_ino == parentInode else {
+                    return nil
+                }
             }
 
             let filePath = standardizedRootPath + relativePath
