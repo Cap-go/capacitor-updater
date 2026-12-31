@@ -24,7 +24,9 @@ final class DownloadDirectoryCleanupTests: XCTestCase {
             XCTAssertFalse(allowed(missing))
             XCTAssertFalse(allowed(missing.union(["builtin"])))
         }
-        let cancelled = Thread {}
+        let cancelled = Thread {
+            // The test only reads the cancellation flag and never starts this thread.
+        }
         cancelled.cancel()
         XCTAssertFalse(allowed(names, thread: cancelled))
         XCTAssertEqual(Set(try manager.contentsOfDirectory(atPath: root.path)), names)
