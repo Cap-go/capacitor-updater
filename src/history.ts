@@ -585,8 +585,8 @@ if (isBrowser) {
       if (!normalized) {
         return;
       }
-      const acceptedState = cloneHistoryState(history.state);
       if (!featureActive && pendingNativeFlag) {
+        const acceptedState = cloneHistoryState(history.state);
         pendingTouched = true;
         const result = applyNavigationWithMeta(pendingHistory, normalized, replace, acceptedState);
         pendingHistory = result.history;
@@ -595,6 +595,7 @@ if (isBrowser) {
       }
       restoredEntryCount = 0;
       if (!hasRestored) {
+        const acceptedState = cloneHistoryState(history.state);
         const result = applyNavigationWithMeta(readStored(), normalized, replace, acceptedState);
         writeStored(result.history.stack, result.history.index);
         if (trackPhysicalUntilRestore) {

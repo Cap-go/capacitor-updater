@@ -405,6 +405,7 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
+              -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
           - shard: rest-b
             parallel_testing: '0'
             select: >-
@@ -412,6 +413,8 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/HttpsOnlyBuiltinMinimumTests
               -only-testing:CapacitorUpdaterPluginTests/ListChannelsTests
               -only-testing:CapacitorUpdaterPluginTests/LoggerSecurityTests
+              -only-testing:CapacitorUpdaterPluginTests/ManifestCacheCleanupTests
+              -only-testing:CapacitorUpdaterPluginTests/PendingDeleteStoreTests
               -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
           - shard: rest-c
             parallel_testing: '0'
@@ -424,9 +427,12 @@ jobs:
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/SessionKeyRequiredTests
+              -only-testing:CapacitorUpdaterPluginTests/StatsRetryBackoffTests
               -only-testing:CapacitorUpdaterPluginTests/UpdateLifecycleTests
               -only-testing:CapacitorUpdaterPluginTests/ZipArchiveReaderTests
               -only-testing:CapacitorUpdaterPluginTests/ZipBundleExtractionTests
+              -only-testing:CapacitorUpdaterPluginTests/ZipResumeTests
+              -only-testing:CapacitorUpdaterPluginTests/ZipResumeFaultTests
     env:
       CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
       CAPGO_IOS_PARALLEL_TESTING: ${{ matrix.parallel_testing }}

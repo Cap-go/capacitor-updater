@@ -49,6 +49,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -210,6 +211,50 @@ public class AndroidManifestReliabilityTest {
             assertTrue(exhausted instanceof ListenableWorker.Result.Failure);
             assertFalse("Staging must be deleted after exhausted retries", new File(docsDir, dest2).exists());
             assertEquals(1, countStat("download_manifest_file_fail"));
+        }
+    }
+
+    @Test
+    public void transient503CancelsSlowPeerAndRetriesWithoutPermanentFailure() throws Exception {
+        byte[] slowBody = "slow-file-content".getBytes(StandardCharsets.UTF_8);
+        String slowHash = sha256(slowBody);
+        String failHash = sha256("unused".getBytes(StandardCharsets.UTF_8));
+        CountDownLatch slowStarted = new CountDownLatch(1);
+        CountDownLatch releaseSlow = new CountDownLatch(1);
+
+        try (
+            LoopbackServer slow = new LoopbackServer((path, headers, out) -> {
+                slowStarted.countDown();
+                try {
+                    releaseSlow.await(8, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            LoopbackServer fail = new LoopbackServer((path, headers, out) -> {
+                try {
+                    slowStarted.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                writeResponse(out, 503, null, 0, new byte[0]);
+            })
+        ) {
+            String id = "mretry503s";
+            String dest = "capgo_manifest_" + id;
+            UUID workId = UUID.randomUUID();
+            DataManager.getInstance().setManifest(
+                id,
+                new JSONArray().put(entry("slow.js", slowHash, slow.url("/slow.js"))).put(entry("fail.js", failHash, fail.url("/fail.js")))
+            );
+            installStatsCapturePlugin(STATS_URL, false);
+
+            ListenableWorker.Result result = createWorker(workId, id, dest, "1.0.0", 0, false).doWork();
+            assertTrue("Transient 503 with a slow peer must retry", result instanceof ListenableWorker.Result.Retry);
+            assertEquals(0, countStat("download_manifest_file_fail"));
+            assertTrue(new File(docsDir, dest).isDirectory());
+        } finally {
+            releaseSlow.countDown();
         }
     }
 
@@ -617,6 +662,91 @@ public class AndroidManifestReliabilityTest {
         assertEquals(1, engineCalls.get());
         assertEquals(1, okhttpCalls.get());
         assertEquals(List.of(false), okhttpHadDownloadTag);
+    }
+
+    @Test
+    public void httpEnginePlainIoExceptionFallsBackToOkHttpOnRetry() throws Exception {
+        byte[] body = "engine-plain-io-fallback".getBytes(StandardCharsets.UTF_8);
+        String hash = sha256(body);
+        AtomicInteger engineCalls = new AtomicInteger();
+        AtomicInteger okhttpCalls = new AtomicInteger();
+
+        Http3.Transport failingEngine = (request, connectTimeoutMs, readTimeoutMs, call) -> {
+            engineCalls.incrementAndGet();
+            InputStream broken = new InputStream() {
+                int sent;
+
+                @Override
+                public int read(byte[] b, int off, int len) throws IOException {
+                    if (sent == 0) {
+                        int n = Math.min(8, len);
+                        System.arraycopy(body, 0, b, off, n);
+                        sent += n;
+                        return n;
+                    }
+                    throw new IOException("HttpEngine read failed");
+                }
+
+                @Override
+                public int read() throws IOException {
+                    throw new IOException("HttpEngine read failed");
+                }
+            };
+            Request tagged = request.newBuilder().tag(Http3.ServedByEngine.class, Http3.ServedByEngine.TAG).build();
+            return new Response.Builder()
+                .request(tagged)
+                .protocol(Protocol.QUIC)
+                .code(200)
+                .message("OK")
+                .body(ResponseBody.create(Okio.buffer(Okio.source(broken)), MediaType.get("application/octet-stream"), body.length))
+                .build();
+        };
+
+        Http3.resetForTest();
+        Http3.init(appContext, mock(Logger.class), 34, 7, (ctx, log) -> failingEngine);
+        DownloadService.setHttpsOnly(true);
+        DownloadService.sharedClient = originalClient
+            .newBuilder()
+            .addInterceptor((chain) -> {
+                okhttpCalls.incrementAndGet();
+                Request req = chain.request();
+                String range = req.header("Range");
+                if (range != null && range.startsWith("bytes=")) {
+                    int start = Integer.parseInt(range.substring(6, range.length() - 1));
+                    byte[] tail = Arrays.copyOfRange(body, start, body.length);
+                    return new Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_2)
+                        .code(206)
+                        .message("Partial Content")
+                        .header("Content-Range", "bytes " + start + "-" + (body.length - 1) + "/" + body.length)
+                        .body(ResponseBody.create(tail, MediaType.get("application/octet-stream")))
+                        .build();
+                }
+                return new Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(ResponseBody.create(body, MediaType.get("application/octet-stream")))
+                    .build();
+            })
+            .build();
+
+        File target = new File(tempRoot, "engine-plain.js");
+        invokeDownloadAndVerify(
+            createWorker(UUID.randomUUID(), "meng02", "capgo_manifest_meng02", "1.0.0", 0, false),
+            "https://cdn.example.test/engine-plain.js",
+            target,
+            hash,
+            false,
+            "engine-plain.js"
+        );
+        assertArrayEquals(body, Files.readAllBytes(target.toPath()));
+        assertEquals(1, engineCalls.get());
+        assertEquals(1, okhttpCalls.get());
+        assertTrue(DownloadService.canRetryAfterEngineBodyFailure(new IOException("HttpEngine read failed")));
+        assertFalse(DownloadService.canRetryAfterEngineBodyFailure(new IOException("download_stopped")));
     }
 
     @Test

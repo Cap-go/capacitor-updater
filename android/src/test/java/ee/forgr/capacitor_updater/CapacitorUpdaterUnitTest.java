@@ -15457,6 +15457,16 @@ public class CapacitorUpdaterUnitTest {
         });
         when(editor.commit()).thenReturn(true);
 
+        Thread.currentThread().interrupt();
+        try {
+            updater.drainPendingDeletes();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue("Interrupted cleanup must leave the folder for retry", Files.exists(tempDir.resolve("versions").resolve(id)));
+        assertTrue("Interrupted cleanup must preserve the delete marker", store.containsKey(id + "_info"));
+
         updater.drainPendingDeletes();
 
         assertFalse("Folder must be gone after drain", Files.exists(tempDir.resolve("versions").resolve(id)));
@@ -15911,6 +15921,29 @@ public class CapacitorUpdaterUnitTest {
             live.shutdown(false);
             headlessA.shutdown(false);
             headlessB.shutdown(false);
+        }
+    }
+
+    @Test
+    public void deleteBurstPreservesEarlierStatsAtCapacity() {
+        final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+        updater.statsUrl = "https://example.com/stats";
+        updater.prefs = mock(SharedPreferences.class);
+        updater.CAP_SERVER_PATH = "server-path";
+        when(updater.prefs.getString("server-path", "public")).thenReturn("public");
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            updater.sendStats("download_fail", "previous");
+            for (int i = 0; i < 250; i++) {
+                updater.sendStats("delete", "obsolete-" + i);
+            }
+            final List<String> actions = updater.pendingStatsActionsForTests();
+            assertEquals(200, actions.size());
+            assertEquals("download_fail", actions.get(0));
+            assertEquals(199, java.util.Collections.frequency(actions, "delete"));
+        } finally {
+            updater.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
         }
     }
 

@@ -573,6 +573,23 @@ final class NetworkTransportTests: XCTestCase {
         activeUpdaters.removeAll()
     }
 
+    func testDeleteBurstPreservesEarlierStatsAtCapacity() throws {
+        let updater = makeUpdater()
+        updater.statsUrl = server.baseURL.absoluteString
+        let statsDir = try XCTUnwrap(updater.pendingStatsDirectoryOverride)
+        updater.sendStats(action: "download_fail", versionName: "previous")
+        for index in 0..<250 {
+            updater.sendStats(action: "delete", versionName: "obsolete-\(index)")
+        }
+
+        releaseUpdater(updater)
+        let data = try Data(contentsOf: statsDir.appendingPathComponent("capgo_pending_stats.json"))
+        let events = try JSONDecoder().decode([StatsEvent].self, from: data)
+        XCTAssertEqual(events.count, 200)
+        XCTAssertEqual(events.first?.action, "download_fail")
+        XCTAssertEqual(events.filter { $0.action == "delete" }.count, 199)
+    }
+
     func testReleasedUpdaterDoesNotRecreatePendingStatsDirectory() throws {
         var updater: CapgoUpdater? = makeUpdater()
         weak var releasedUpdater = updater
