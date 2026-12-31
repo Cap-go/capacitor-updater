@@ -209,13 +209,16 @@ extension CapacitorUpdaterPlugin {
     }
 
     func listPreviewInfos(cleanup: Bool = true) -> [[String: Any]] {
-        var sessions = self.previewSessions()
+        self.listPreviewInfos(sessions: self.previewSessions(), cleanup: cleanup, refresh: true)
+    }
+
+    private func listPreviewInfos(sessions: [String: [String: Any]], cleanup: Bool, refresh: Bool) -> [[String: Any]] {
         guard !sessions.isEmpty else {
             return []
         }
         let currentBundleId = self.implementation.getCurrentBundleId()
         var previews: [[String: Any]] = []
-        var staleIds: [String] = []
+        var staleIds = Set<String>()
 
         for (id, metadata) in sessions {
             if let info = self.previewInfo(
@@ -225,15 +228,24 @@ extension CapacitorUpdaterPlugin {
             ) {
                 previews.append(info)
             } else {
-                staleIds.append(id)
+                staleIds.insert(id)
             }
         }
 
         if cleanup && !staleIds.isEmpty {
-            for id in staleIds {
-                sessions.removeValue(forKey: id)
+            // A session may have changed during the targeted bundle lookups. Compare and prune atomically with
+            // every other session mutation; bundle lookups stay outside the lock. Refresh once if it changed.
+            self.previewSessionsLock.lock()
+            let latest = self.previewSessions()
+            let unchanged = NSDictionary(dictionary: sessions).isEqual(to: latest)
+            if unchanged {
+                self.savePreviewSessions(sessions.filter { !staleIds.contains($0.key) })
             }
-            self.savePreviewSessions(sessions)
+            self.previewSessionsLock.unlock()
+            if !unchanged && refresh {
+                return self.listPreviewInfos(sessions: latest, cleanup: true, refresh: false)
+            }
+            // Otherwise leave cleanup for the next call if sessions keep changing.
         }
 
         return previews.sorted { first, second in
@@ -258,6 +270,7 @@ extension CapacitorUpdaterPlugin {
     @discardableResult
     func recordPreviewBundle(_ bundle: BundleInfo, replacing oldId: String? = nil) -> [String: Any] {
         let now = Date().iso8601withFractionalSeconds
+        self.previewSessionsLock.lock()
         var sessions = self.previewSessions()
         let id = bundle.getId()
         let replacingPreview = oldId.map { $0 != id } ?? false
@@ -308,6 +321,7 @@ extension CapacitorUpdaterPlugin {
         }
         sessions[id] = metadata
         self.savePreviewSessions(sessions)
+        self.previewSessionsLock.unlock()
 
         return self.storedPreviewInfo(id: id) ?? [
             "id": id,
@@ -730,9 +744,11 @@ extension CapacitorUpdaterPlugin {
             return
         }
 
+        self.previewSessionsLock.lock()
         var sessions = self.previewSessions()
         let removed = sessions.removeValue(forKey: id) != nil
         self.savePreviewSessions(sessions)
+        self.previewSessionsLock.unlock()
 
         var deleted = false
         let fallbackId = self.implementation.getPreviewFallbackBundle()?.getId()
@@ -1434,8 +1450,10 @@ extension CapacitorUpdaterPlugin {
         _ = self.implementation.setPreviewFallbackBundle(fallback: nil)
         _ = self.implementation.setNextBundle(next: Optional<String>.none)
         self.clearPreviewSessionPreferences()
+        self.previewSessionsLock.lock()
         UserDefaults.standard.removeObject(forKey: self.previewSessionsDefaultsKey)
         UserDefaults.standard.synchronize()
+        self.previewSessionsLock.unlock()
     }
 
     private func restorePreviewPreviousNextBundle() {

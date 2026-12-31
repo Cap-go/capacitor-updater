@@ -527,6 +527,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     #endif
     #if CAPGO_UPDATER_PREVIEW
     let previewStateLock = NSLock()
+    /// Serializes read-modify-write updates of the stored preview sessions dictionary.
+    let previewSessionsLock = NSLock()
     var backingPreviewSessionEnabled = false
     public var previewSessionEnabled: Bool {
         get {
