@@ -188,6 +188,11 @@ public class HeadlessUpdateWorker extends Worker {
             }
             final BundleInfo current = updater.getCurrentBundle();
             final LatestUpdateTarget target = parseLatestUpdateTarget(latest, current.getVersionName());
+            final Object offeredVersion = latest.get("version");
+            if (BundleInfo.ID_BUILTIN.equals(offeredVersion) || current.getVersionName().equals(offeredVersion)) {
+                // The server moved away from the failed bundle: a later re-promotion may download it again.
+                updater.clearFailedActivation();
+            }
             if (target == null) {
                 return "no_update";
             }

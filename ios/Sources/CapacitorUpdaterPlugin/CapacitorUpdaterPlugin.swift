@@ -6067,6 +6067,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             current = self.implementation.getCurrentBundle()
+            if res.version == "builtin" || (!res.version.isEmpty && res.version == current.getVersionName()) {
+                // The server moved away from the failed bundle: a later re-promotion may download it again.
+                self.implementation.clearFailedActivation()
+            }
             if res.version == "builtin" {
                 self.logger.info("Latest version is builtin")
                 let directUpdateAllowed = plannedDirectUpdate && self.isDirectUpdateAllowedAfterDownload(timeoutGeneration: timeoutGeneration)

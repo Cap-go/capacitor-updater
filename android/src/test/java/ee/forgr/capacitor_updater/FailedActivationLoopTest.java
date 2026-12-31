@@ -480,6 +480,23 @@ public class FailedActivationLoopTest {
     }
 
     @Test
+    public void serverMovingToBuiltinThenRepromotingTheBundleDownloadsAgain() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        rollBackOnce(plugin, updater, "2.0.0", "brokenchecksum");
+
+        final Map<String, Object> builtin = new HashMap<>();
+        builtin.put("version", BundleInfo.ID_BUILTIN);
+        updater.latestResponse.set(builtin);
+        invokeBackgroundDownload(plugin);
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        updater.latestResponse.set(offer("2.0.0", "brokenchecksum"));
+        assertEquals(1, cycle(plugin, updater, false));
+        assertEquals(2, updater.downloads.get());
+    }
+
+    @Test
     public void recordMatchingRules() {
         final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
         assertFalse(updater.isFailedActivationOffer("2.0.0", "abc"));

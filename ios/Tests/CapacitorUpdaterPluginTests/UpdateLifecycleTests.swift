@@ -2083,6 +2083,22 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
     }
 
+    func testServerMovingToBuiltinClearsFailedActivation() {
+        prepareAutoUpdateRollback()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000001"))
+
+        let builtin = AppVersion()
+        builtin.version = "builtin"
+        updater.latestResponse = builtin
+        plugin.backgroundDownload()
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000002"))
+        XCTAssertEqual(updater.downloadCalls, 2)
+    }
+
     func testFailedActivationMatchingRules() {
         XCTAssertFalse(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
         updater.markFailedActivation(bundle: BundleInfo(id: "bundle-1", version: "2.0.0", status: .ERROR, downloaded: Date(), checksum: "ABC"))

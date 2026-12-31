@@ -10367,6 +10367,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         }
                         final BundleInfo current = CapacitorUpdaterPlugin.this.implementation.getCurrentBundle();
                         final String latestVersionName = jsRes.getString("version");
+                        if ("builtin".equals(latestVersionName) || current.getVersionName().equals(latestVersionName)) {
+                            // The server moved away from the failed bundle: a later re-promotion may download it again.
+                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
+                        }
 
                         if ("builtin".equals(latestVersionName)) {
                             logger.info("Latest version is builtin");
