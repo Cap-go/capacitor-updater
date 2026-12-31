@@ -297,7 +297,14 @@ if (isBrowser) {
 
     const writeStored = (stack: string[], index: number, replacedIndex?: number): void => {
       pushJsonCache = null;
-      const payload = serializeStored(stack, index, replacedIndex);
+      let payload: string;
+      try {
+        payload = serializeStored(stack, index, replacedIndex);
+      } catch {
+        // Persistence is best-effort (as on main): an unserializable stack must never throw out of navigation.
+        invalidateStoredCache();
+        return;
+      }
       writeStoredPayload(stack, index, payload);
     };
 
@@ -830,47 +837,52 @@ if (isBrowser) {
         stored.stack.length <= MAX_STACK_ENTRIES &&
         (stored.stack.length === 0 || stored.index >= stored.stack.length - 1)
       ) {
-        if (pushJsonCache === null || pushJsonCache.stack !== stored.stack) {
-          if (stored.stack.length === 0) {
-            pushJsonCache = { stack: stored.stack, itemsJson: '', itemLengths: [], trims: 0 };
-          } else {
-            const encoded = stored.stack.map((entry) => JSON.stringify(entry));
-            pushJsonCache = {
-              stack: stored.stack,
-              itemsJson: encoded.join(','),
-              itemLengths: encoded.map((entry) => entry.length),
-              trims: 0,
-            };
+        try {
+          if (pushJsonCache === null || pushJsonCache.stack !== stored.stack) {
+            if (stored.stack.length === 0) {
+              pushJsonCache = { stack: stored.stack, itemsJson: '', itemLengths: [], trims: 0 };
+            } else {
+              const encoded = stored.stack.map((entry) => JSON.stringify(entry));
+              pushJsonCache = {
+                stack: stored.stack,
+                itemsJson: encoded.join(','),
+                itemLengths: encoded.map((entry) => entry.length),
+                trims: 0,
+              };
+            }
           }
-        }
-        const encodedNext = JSON.stringify(normalized);
-        stored.stack.push(normalized);
-        let itemsJson = pushJsonCache.itemsJson;
-        if (stored.stack.length > MAX_STACK_ENTRIES) {
-          stored.stack.shift();
-          pushJsonCache.trims += 1;
-          if (pushJsonCache.trims >= MAX_STACK_ENTRIES) {
-            const rebuilt = stored.stack.map((entry) => JSON.stringify(entry));
-            itemsJson = rebuilt.join(',');
-            pushJsonCache.itemLengths = rebuilt.map((entry) => entry.length);
-            pushJsonCache.trims = 0;
+          const encodedNext = JSON.stringify(normalized);
+          stored.stack.push(normalized);
+          let itemsJson = pushJsonCache.itemsJson;
+          if (stored.stack.length > MAX_STACK_ENTRIES) {
+            stored.stack.shift();
+            pushJsonCache.trims += 1;
+            if (pushJsonCache.trims >= MAX_STACK_ENTRIES) {
+              const rebuilt = stored.stack.map((entry) => JSON.stringify(entry));
+              itemsJson = rebuilt.join(',');
+              pushJsonCache.itemLengths = rebuilt.map((entry) => entry.length);
+              pushJsonCache.trims = 0;
+            } else {
+              const droppedLen = pushJsonCache.itemLengths.shift();
+              itemsJson =
+                droppedLen !== undefined && pushJsonCache.itemLengths.length > 0
+                  ? `${itemsJson.slice(droppedLen + 1)},${encodedNext}`
+                  : encodedNext;
+              pushJsonCache.itemLengths.push(encodedNext.length);
+            }
           } else {
-            const droppedLen = pushJsonCache.itemLengths.shift();
-            itemsJson =
-              droppedLen !== undefined && pushJsonCache.itemLengths.length > 0
-                ? `${itemsJson.slice(droppedLen + 1)},${encodedNext}`
-                : encodedNext;
+            itemsJson = itemsJson.length > 0 ? `${itemsJson},${encodedNext}` : encodedNext;
             pushJsonCache.itemLengths.push(encodedNext.length);
           }
-        } else {
-          itemsJson = itemsJson.length > 0 ? `${itemsJson},${encodedNext}` : encodedNext;
-          pushJsonCache.itemLengths.push(encodedNext.length);
+          pushJsonCache.itemsJson = itemsJson;
+          const nextIndex = stored.stack.length - 1;
+          stored.index = nextIndex;
+          replaceJsonCache = null;
+          writeStoredPayload(stored.stack, nextIndex, `{"stack":[${itemsJson}],"index":${nextIndex}}`);
+        } catch {
+          // Best-effort persistence: drop the (possibly mutated) cache instead of throwing after native navigation.
+          invalidateStoredCache();
         }
-        pushJsonCache.itemsJson = itemsJson;
-        const nextIndex = stored.stack.length - 1;
-        stored.index = nextIndex;
-        replaceJsonCache = null;
-        writeStoredPayload(stored.stack, nextIndex, `{"stack":[${itemsJson}],"index":${nextIndex}}`);
         return;
       }
       const updated = applyNavigationToStack(stored, normalized, replace);

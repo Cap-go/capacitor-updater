@@ -2669,6 +2669,31 @@ describe('src/history.ts caching and fast paths', () => {
     expect(parsed.stack[parsed.index]).toBe('/changed');
   });
 
+  it('never throws out of pushState/replaceState when the stored stack cannot be reserialized', async () => {
+    const env = await setupActiveHistory('/start', { stack: ['/start'], index: 0 });
+    const spy = spySessionStorage(env);
+    spy.writeExternal('{"stack":["/a","/b"],"index":1}');
+    const originalStringify = JSON.stringify;
+    JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+      if (value === '/boom') {
+        throw new RangeError('Maximum call stack size exceeded');
+      }
+      return (originalStringify as (...args: unknown[]) => string)(value, ...rest);
+    }) as typeof JSON.stringify;
+    try {
+      expect(() => env.history.pushState(null, '', '/boom')).not.toThrow();
+      expect(() => env.history.replaceState(null, '', '/boom')).not.toThrow();
+    } finally {
+      JSON.stringify = originalStringify;
+    }
+    // The browser navigation still happened and later writes recover from storage, not a mutated cache.
+    expect(env.browserStack[env.browserIndex]).toBe('/boom');
+    env.history.pushState(null, '', '/after');
+    const persisted = JSON.parse(spy.readRaw()) as { stack: string[]; index: number };
+    expect(persisted.stack[persisted.index]).toBe('/after');
+    expect(persisted.stack).toContain('/a');
+  });
+
   it('writes every URL-changing navigation to sessionStorage synchronously (nothing deferred or batched)', async () => {
     const env = await setupActiveHistory('/start', { stack: ['/start'], index: 0 });
     const spy = spySessionStorage(env);
@@ -2788,9 +2813,8 @@ describe('src/history.ts caching and fast paths', () => {
       expect(stringifyCalls).toBe(0);
 
       for (let i = 0; i < 20; i += 1) {
-        env.history.pushState(null, '', `/unique-${i}`);
-        // Restore trackedState on history.state to verify reconcileBeforeWrappedNavigation skips fingerprinting when URLs are unique.
-        env.history.state = trackedState;
+        // Push the marker itself (history.state is read-only in real browsers) so eager fingerprinting would be counted.
+        env.history.pushState(trackedState, '', `/unique-${i}`);
       }
       expect(stringifyCalls).toBe(0);
 
