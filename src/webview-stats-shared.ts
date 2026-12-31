@@ -55,6 +55,125 @@ export function getReportsSentCount(win: CapStatsWindow): number {
   return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? count : 0;
 }
 
+const nativeArrayJoin = Array.prototype.join;
+const nativeArrayToString = Array.prototype.toString;
+
+function hasOwnDataValue(obj: object, key: PropertyKey, expected: unknown): boolean {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc !== undefined && 'value' in desc && desc.value === expected;
+}
+
+function hasIntactArrayPrototypes(): boolean {
+  return (
+    hasOwnDataValue(Array.prototype, 'toString', nativeArrayToString) &&
+    hasOwnDataValue(Array.prototype, 'join', nativeArrayJoin) &&
+    Object.getOwnPropertyDescriptor(Array.prototype, Symbol.toPrimitive) === undefined &&
+    Object.getOwnPropertyDescriptor(Object.prototype, Symbol.toPrimitive) === undefined
+  );
+}
+
+function isPlainNativeArray(value: unknown): value is readonly unknown[] {
+  return (
+    Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Array.prototype &&
+    Object.getOwnPropertyDescriptor(value, Symbol.toPrimitive) === undefined &&
+    Object.getOwnPropertyDescriptor(value, 'toString') === undefined &&
+    Object.getOwnPropertyDescriptor(value, 'valueOf') === undefined &&
+    Object.getOwnPropertyDescriptor(value, 'join') === undefined
+  );
+}
+
+type BoundedAppendStatus = 'done' | 'exceeded' | 'bail';
+
+function appendPlainArrayBounded(
+  arr: readonly unknown[],
+  limit: number,
+  state: { out: string },
+  visited: Set<unknown> | null,
+): BoundedAppendStatus {
+  const { length } = arr;
+  for (let i = 0; i < length; i++) {
+    if (i > 0) {
+      if (state.out.length >= limit) {
+        return 'exceeded';
+      }
+      state.out += ',';
+    }
+    const desc = Object.getOwnPropertyDescriptor(arr, i);
+    if (!desc) {
+      if (
+        Object.getOwnPropertyDescriptor(Array.prototype, i) !== undefined ||
+        Object.getOwnPropertyDescriptor(Object.prototype, i) !== undefined
+      ) {
+        return 'bail';
+      }
+      continue;
+    }
+    if (!('value' in desc)) {
+      return 'bail';
+    }
+    const el: unknown = desc.value;
+    if (el === null || el === undefined) {
+      continue;
+    }
+    let rendered: string;
+    if (typeof el === 'string') {
+      rendered = el;
+    } else if (typeof el === 'number' || typeof el === 'boolean' || typeof el === 'bigint') {
+      rendered = `${el}`;
+    } else if (Array.isArray(el)) {
+      if (!isPlainNativeArray(el)) {
+        return 'bail';
+      }
+      const active = visited ?? new Set<unknown>([arr]);
+      if (active.has(el)) {
+        continue;
+      }
+      active.add(el);
+      const nestedStatus = appendPlainArrayBounded(el, limit, state, active);
+      active.delete(el);
+      if (nestedStatus !== 'done') {
+        return nestedStatus;
+      }
+      continue;
+    } else {
+      return 'bail';
+    }
+    if (rendered.length === 0) {
+      continue;
+    }
+    const remaining = limit - state.out.length;
+    if (rendered.length > remaining) {
+      if (remaining > 0) {
+        state.out += rendered.slice(0, remaining);
+      }
+      return 'exceeded';
+    }
+    state.out += rendered;
+  }
+  return 'done';
+}
+
+function tryFormatPlainArrayBounded(value: readonly unknown[], maxChars: number): string | null {
+  if (!hasIntactArrayPrototypes() || !isPlainNativeArray(value)) {
+    return null;
+  }
+  const state = { out: '' };
+  const status = appendPlainArrayBounded(value, maxChars, state, null);
+  if (status === 'bail') {
+    return null;
+  }
+  return status === 'exceeded' ? `${state.out}...` : state.out;
+}
+
+function formatArrayValue(value: readonly unknown[], maxChars: number): string {
+  const fast = tryFormatPlainArrayBounded(value, maxChars);
+  if (fast !== null) {
+    return fast;
+  }
+  return truncateText(value.join(','), maxChars);
+}
+
 function formatObjectValue(value: object): string {
   if ('message' in value) {
     const msg = (value as { message?: unknown }).message;
@@ -69,7 +188,7 @@ function formatObjectValue(value: object): string {
     return truncateText(value.href, MAX_FIELD_CHARS);
   }
   if (Array.isArray(value)) {
-    return truncateText(value.join(','), MAX_FIELD_CHARS);
+    return formatArrayValue(value, MAX_FIELD_CHARS);
   }
   const customToString = (value as { toString?: unknown }).toString;
   if (typeof customToString === 'function' && customToString !== Object.prototype.toString) {

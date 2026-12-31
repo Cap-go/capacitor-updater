@@ -2813,10 +2813,37 @@ import UIKit
         let size: Int64?
     }
 
+    private struct BuiltinFileStatStamp: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+    }
+
+    private struct CachedBuiltinFileHash {
+        let stamp: BuiltinFileStatStamp
+        let hash: String
+    }
+
+    static let defaultMaxCachedBuiltinFileHashes = 4096
+
     private var cachedBuiltinHashes: [String: BuiltinHashEntry]?
+    private var cachedBuiltinFileHashes: [String: CachedBuiltinFileHash] = [:]
+    var maxCachedBuiltinFileHashes = defaultMaxCachedBuiltinFileHashes
     private let builtinHashesLock = NSLock()
     /// Disk reads of `ota-builtin-hashes.json` (lazy once per updater instance / process).
     private(set) var builtinHashesTableLoadCount = 0
+    /// Fallback SHA-256 computations of builtin files when not answered by `ota-builtin-hashes.json`.
+    private(set) var builtinFileHashComputeCount = 0
+
+    var cachedBuiltinFileHashCount: Int {
+        builtinHashesLock.lock()
+        defer { builtinHashesLock.unlock() }
+        return cachedBuiltinFileHashes.count
+    }
 
     private func builtinHashes() -> [String: BuiltinHashEntry] {
         builtinHashesLock.lock()
@@ -2872,17 +2899,66 @@ import UIKit
         return entry.hash.lowercased() == expectedHash.lowercased()
     }
 
+    private func builtinFileHashMatches(_ builtinFilePath: URL, canonicalPath: String, expectedHash: String) -> Bool {
+        var fileStat = Darwin.stat()
+        guard stat(canonicalPath, &fileStat) == 0 else {
+            return false
+        }
+        guard (fileStat.st_mode & S_IFMT) == S_IFREG else {
+            return verifyChecksum(file: builtinFilePath, expectedHash: expectedHash)
+        }
+
+        let stamp = BuiltinFileStatStamp(
+            dev: fileStat.st_dev,
+            ino: fileStat.st_ino,
+            size: fileStat.st_size,
+            mtimeSec: fileStat.st_mtimespec.tv_sec,
+            mtimeNsec: fileStat.st_mtimespec.tv_nsec,
+            ctimeSec: fileStat.st_ctimespec.tv_sec,
+            ctimeNsec: fileStat.st_ctimespec.tv_nsec
+        )
+
+        builtinHashesLock.lock()
+        let cached = cachedBuiltinFileHashes[canonicalPath]
+        builtinHashesLock.unlock()
+
+        if let cached, cached.stamp == stamp {
+            return cached.hash == expectedHash || cached.hash == expectedHash.lowercased()
+        }
+
+        let actualHash = CryptoCipher.calcChecksum(filePath: builtinFilePath).lowercased()
+        builtinHashesLock.lock()
+        builtinFileHashComputeCount += 1
+        if !actualHash.isEmpty && maxCachedBuiltinFileHashes > 0 {
+            if cachedBuiltinFileHashes[canonicalPath] == nil,
+               cachedBuiltinFileHashes.count >= maxCachedBuiltinFileHashes {
+                cachedBuiltinFileHashes.removeAll(keepingCapacity: true)
+            }
+            cachedBuiltinFileHashes[canonicalPath] = CachedBuiltinFileHash(stamp: stamp, hash: actualHash)
+        }
+        builtinHashesLock.unlock()
+
+        return actualHash == expectedHash || actualHash == expectedHash.lowercased()
+    }
+
     private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]? = nil) -> Bool {
         let basePath = builtinFolderURL().standardizedFileURL.path
         let filePath = builtinFilePath.standardizedFileURL.path
         if filePath.hasPrefix(basePath + "/") {
-            let relativePath = String(filePath.dropFirst(basePath.count + 1))
-            if let verdict = builtinTableVerdict(relativePath: relativePath, fileURL: builtinFilePath, expectedHash: expectedHash, hashes: hashes ?? builtinHashes()) {
-                return verdict
+            let resolvedHashes = hashes ?? builtinHashes()
+            if !resolvedHashes.isEmpty {
+                let relativePath = String(filePath.dropFirst(basePath.count + 1))
+                if let verdict = builtinTableVerdict(
+                    relativePath: relativePath,
+                    fileURL: builtinFilePath,
+                    expectedHash: expectedHash,
+                    hashes: resolvedHashes
+                ) {
+                    return verdict
+                }
             }
         }
-        return FileManager.default.fileExists(atPath: builtinFilePath.path) &&
-            verifyChecksum(file: builtinFilePath, expectedHash: expectedHash)
+        return builtinFileHashMatches(builtinFilePath, canonicalPath: filePath, expectedHash: expectedHash)
     }
 
     private func resolveManifestFileHash(entry: ManifestEntry, sessionKey: String) -> String? {

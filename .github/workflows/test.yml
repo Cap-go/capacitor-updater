@@ -403,6 +403,7 @@ jobs:
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/BuiltinHashesTests
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
+              -only-testing:CapacitorUpdaterPluginTests/BundleStatusTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests

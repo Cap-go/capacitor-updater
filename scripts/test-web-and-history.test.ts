@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 
 import { CapacitorUpdaterWeb } from '../src/web';
+import { asString, MAX_FIELD_CHARS, truncateText } from '../src/webview-stats-shared';
 
 type Listener = (event: unknown) => void;
 
@@ -2432,5 +2433,269 @@ describe('src/web.ts', () => {
     expect(caught).toBeInstanceOf(Error);
     expect((caught as Error).message).toBe('Cannot listChannels in web');
     expect((caught as { error?: string }).error).toBe('platform_not_supported');
+  });
+});
+
+describe('src/webview-stats-shared.ts bounded array truncation', () => {
+  it('matches truncateText(arr.join(","), MAX_FIELD_CHARS) across edge cases and 200k-element arrays', () => {
+    const cyclic: unknown[] = ['head'];
+    cyclic.push(cyclic, 'tail');
+    const shared = [1, 2];
+    const customJoin = Object.assign(['x', 'y'], { join: () => 'custom-joined' });
+    const sparseFive = new Array(5);
+    const sparseExact = new Array(MAX_FIELD_CHARS + 1);
+    const sparseOver = new Array(MAX_FIELD_CHARS + 2);
+    const big200k = Array.from({ length: 200_000 }, (_, i) => `item-${i}`);
+    const customToString = { toString: () => 'rendered-obj' };
+
+    const cases: unknown[][] = [
+      [],
+      ['only'],
+      ['a', 'b', 3, true, 4n],
+      [null, undefined, 'mid', null, undefined],
+      sparseFive,
+      sparseExact,
+      sparseOver,
+      [1, [2, [3, null, undefined, 4]], 5],
+      [shared, shared],
+      cyclic,
+      [customToString, { toString: () => '' }, customToString],
+      customJoin,
+      ['a'.repeat(MAX_FIELD_CHARS)],
+      ['a'.repeat(MAX_FIELD_CHARS), ''],
+      ['a'.repeat(MAX_FIELD_CHARS - 1), ''],
+      ['a'.repeat(MAX_FIELD_CHARS - 1), 'x'],
+      ['a'.repeat(MAX_FIELD_CHARS - 2), 'xy'],
+      ['a'.repeat(MAX_FIELD_CHARS + 50)],
+      [['b'.repeat(MAX_FIELD_CHARS)], ''],
+      big200k,
+    ];
+
+    for (const arr of cases) {
+      expect(asString(arr)).toBe(truncateText(arr.join(','), MAX_FIELD_CHARS));
+    }
+
+    // Symbol elements throw in Array.prototype.join(',') and must still yield '' via asString.
+    expect(asString([Symbol('boom')])).toBe('');
+
+    // Length is snapshotted once before iteration (matching Array.prototype.join), and nested Symbol.toPrimitive is honored.
+    const makeResizing = (): unknown[] => {
+      const target: unknown[] = ['h', null, 't'];
+      target[1] = {
+        toString() {
+          target.push('n');
+          return 'q';
+        },
+      };
+      return target;
+    };
+    expect(asString(makeResizing())).toBe(truncateText(makeResizing().join(','), MAX_FIELD_CHARS));
+
+    const nestedPrimitive = Object.assign([1, 2], { [Symbol.toPrimitive]: () => 'custom-primitive' });
+    expect(asString([nestedPrimitive, 'end'])).toBe(truncateText([nestedPrimitive, 'end'].join(','), MAX_FIELD_CHARS));
+
+    // Nested array with Symbol.toPrimitive and a throwing toString getter must never invoke toString.
+    const nestedPrimitiveWithThrowingToString: unknown[] = [1, 2];
+    Object.defineProperty(nestedPrimitiveWithThrowingToString, Symbol.toPrimitive, {
+      value: () => 'converted',
+    });
+    Object.defineProperty(nestedPrimitiveWithThrowingToString, 'toString', {
+      get() {
+        throw new Error('toString getter should not be read');
+      },
+    });
+    expect(asString([nestedPrimitiveWithThrowingToString, 'end'])).toBe('converted,end');
+
+    // Nested array with a custom toString getter must read the getter only once.
+    let nestedToStringReads = 0;
+    const nestedCountingToString: unknown[] = [1, 2];
+    Object.defineProperty(nestedCountingToString, 'toString', {
+      get() {
+        nestedToStringReads += 1;
+        return () => `read-${nestedToStringReads}`;
+      },
+    });
+    expect(asString([nestedCountingToString])).toBe('read-1');
+    expect(nestedToStringReads).toBe(1);
+
+    // Reentrant cycle via custom toString calling parent.join(',') must match native join.
+    const reentrant: unknown[] = ['a'];
+    reentrant.push({ toString: () => reentrant.join(',') });
+    expect(asString(reentrant)).toBe('a,');
+
+    // Custom join accessor must be read only once and invoked with the array as receiver.
+    let joinReads = 0;
+    const customJoinGetter: unknown[] = ['x'];
+    Object.defineProperty(customJoinGetter, 'join', {
+      get() {
+        joinReads += 1;
+        return joinReads === 1
+          ? function (this: unknown[], sep?: string) {
+              return `${this.length}:${sep ?? ''}:${joinReads}`;
+            }
+          : undefined;
+      },
+    });
+    expect(asString(customJoinGetter)).toBe('1:,:1');
+    expect(joinReads).toBe(1);
+
+    // Indexed getter at index 0 + reentrant cycle at index 1 must match native join without replaying getter.
+    let index0Reads = 0;
+    const indexedGetterCycle: unknown[] = [];
+    Object.defineProperty(indexedGetterCycle, 0, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        index0Reads += 1;
+        return 'a';
+      },
+    });
+    indexedGetterCycle[1] = { toString: () => indexedGetterCycle.join(',') };
+    expect(asString(indexedGetterCycle)).toBe('a,');
+    expect(index0Reads).toBe(1);
+
+    // Trailing indexed getter + reentrant cycle must also match native join ('a,,').
+    let trailingGetterReads = 0;
+    const trailingGetterCycle: unknown[] = ['a'];
+    trailingGetterCycle.push({ toString: () => trailingGetterCycle.join(',') });
+    Object.defineProperty(trailingGetterCycle, 2, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        trailingGetterReads += 1;
+        return '';
+      },
+    });
+    expect(asString(trailingGetterCycle)).toBe('a,,');
+    expect(trailingGetterReads).toBe(1);
+
+    // Throwing Object.prototype.toString getter must not be read when an object defines Symbol.toPrimitive.
+    const origObjToStringDesc = Object.getOwnPropertyDescriptor(Object.prototype, 'toString')!;
+    try {
+      Object.defineProperty(Object.prototype, 'toString', {
+        configurable: true,
+        get() {
+          throw new Error('Object.prototype.toString should not be read');
+        },
+      });
+      const objWithPrimitive = { [Symbol.toPrimitive]: () => 'obj-primitive' };
+      const bigWithObj = new Array<unknown>(MAX_FIELD_CHARS + 10).fill('y');
+      bigWithObj[0] = objWithPrimitive;
+      expect(asString(bigWithObj).startsWith('obj-primitive,y,')).toBe(true);
+    } finally {
+      Object.defineProperty(Object.prototype, 'toString', origObjToStringDesc);
+    }
+
+    // Throwing Array.prototype.toString getter must not be invoked when inspecting nested arrays with Symbol.toPrimitive.
+    const origArrayToStringDesc = Object.getOwnPropertyDescriptor(Array.prototype, 'toString')!;
+    try {
+      Object.defineProperty(Array.prototype, 'toString', {
+        configurable: true,
+        get() {
+          throw new Error('Array.prototype.toString should not be read');
+        },
+      });
+      const nestedWithPrimitive: unknown[] = [1, 2];
+      Object.defineProperty(nestedWithPrimitive, Symbol.toPrimitive, { value: () => 'converted' });
+      const bigWithNested = new Array<unknown>(MAX_FIELD_CHARS + 10).fill('x');
+      bigWithNested[0] = nestedWithPrimitive;
+      expect(asString(bigWithNested).startsWith('converted,x,')).toBe(true);
+      expect(asString([nestedWithPrimitive])).toBe('converted');
+    } finally {
+      Object.defineProperty(Array.prototype, 'toString', origArrayToStringDesc);
+    }
+
+    // Plain nested 100k-slot array must remain bounded and never read tail getters past MAX_FIELD_CHARS.
+    let nestedTailReads = 0;
+    const nestedHuge: unknown[] = new Array(100_000);
+    Object.defineProperty(nestedHuge, 99_999, {
+      get() {
+        nestedTailReads += 1;
+        return 'tail';
+      },
+    });
+    const boundedNestedResult = asString([nestedHuge]);
+    expect(boundedNestedResult).toHaveLength(MAX_FIELD_CHARS + 3);
+    expect(boundedNestedResult.endsWith('...')).toBe(true);
+    expect(nestedTailReads).toBe(0);
+
+    // Oversized element followed by a throwing getter must stop at MAX_FIELD_CHARS without invoking the getter.
+    const oversizedThenThrow: unknown[] = ['x'.repeat(MAX_FIELD_CHARS + 1)];
+    Object.defineProperty(oversizedThenThrow, 1, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        throw new Error('should not read getter past MAX_FIELD_CHARS');
+      },
+    });
+    expect(asString(oversizedThenThrow)).toBe(`${'x'.repeat(MAX_FIELD_CHARS)}...`);
+
+    // Large-array reentrant cycle beyond MAX_FIELD_CHARS + 1 must match native join prefix ('a,,...').
+    const origArrayJoin = Array.prototype.join;
+    const largeCycle: unknown[] = ['a'];
+    largeCycle.push({ toString: () => largeCycle.join(',') });
+    largeCycle.length = MAX_FIELD_CHARS + 2;
+    expect(asString(largeCycle)).toBe(truncateText(largeCycle.join(','), MAX_FIELD_CHARS));
+
+    // Own native join method on cyclic array must also match native join ('a,').
+    const ownNativeJoinCycle: unknown[] = ['a'];
+    ownNativeJoinCycle.join = Array.prototype.join;
+    ownNativeJoinCycle.push({ toString: () => ownNativeJoinCycle.join(',') });
+    expect(asString(ownNativeJoinCycle)).toBe('a,');
+
+    // Reentrant indexed getter calling a.join(',') must invoke getter once and match native join ('a,').
+    let reentrantGetterReads = 0;
+    const reentrantGetterCycle: unknown[] = ['a'];
+    Object.defineProperty(reentrantGetterCycle, 1, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        reentrantGetterReads += 1;
+        return reentrantGetterCycle.join(',');
+      },
+    });
+    expect(asString(reentrantGetterCycle)).toBe('a,');
+    expect(reentrantGetterReads).toBe(1);
+
+    // Proxy object element overriding toString via get trap must bail cleanly to native join ('a,').
+    const proxyCycle: unknown[] = ['a'];
+    proxyCycle.push(
+      new Proxy(
+        {},
+        {
+          get(target, key, receiver) {
+            return key === 'toString' ? () => proxyCycle.join(',') : Reflect.get(target, key, receiver);
+          },
+        },
+      ),
+    );
+    expect(asString(proxyCycle)).toBe('a,');
+
+    // Array.prototype.join is never mutated, even during throwing custom coercions.
+    const throwingElem: unknown[] = [
+      {
+        toString() {
+          throw new Error('custom coercion boom');
+        },
+      },
+    ];
+    expect(asString(throwingElem)).toBe('');
+    expect(Array.prototype.join).toBe(origArrayJoin);
+  });
+
+  it('stops iterating large arrays once MAX_FIELD_CHARS is exceeded', () => {
+    let accessedAfterCutoff = 0;
+    const arr: unknown[] = new Array(50_000).fill('abcdefghij');
+    Object.defineProperty(arr, 10_000, {
+      get() {
+        accessedAfterCutoff += 1;
+        return 'should-not-visit';
+      },
+    });
+
+    const result = asString(arr);
+    expect(result).toHaveLength(MAX_FIELD_CHARS + 3);
+    expect(result.endsWith('...')).toBe(true);
+    expect(accessedAfterCutoff).toBe(0);
   });
 });

@@ -60,9 +60,20 @@ enum BundleStatus: LocalizedString, CaseIterable, Decodable, Encodable {
         return self.rawValue.value
     }
 
+    func localizedString(in bundle: Bundle) -> String {
+        if bundle === Bundle.main {
+            return self.rawValue.value
+        }
+        return NSLocalizedString(self.storedValue, bundle: bundle, comment: "")
+    }
+
     init?(localizedString: String) {
+        self.init(localizedString: localizedString, bundle: .main)
+    }
+
+    init?(localizedString: String, bundle: Bundle) {
         let normalized = localizedString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let status = BundleStatus.allCases.first(where: { $0.localizedString == normalized }) else {
+        guard let status = BundleStatus.allCases.first(where: { $0.localizedString(in: bundle) == normalized }) else {
             return nil
         }
         self = status
@@ -75,14 +86,36 @@ enum BundleStatus: LocalizedString, CaseIterable, Decodable, Encodable {
         self = status
     }
 
-    private static func fromStoredValue(_ value: String) -> BundleStatus? {
-        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let status = BundleStatus(localizedString: normalized) {
+    private static func canonicalStatus(_ value: String) -> BundleStatus? {
+        switch value {
+        case "success":
+            return .SUCCESS
+        case "error":
+            return .ERROR
+        case "pending":
+            return .PENDING
+        case "deleted":
+            return .DELETED
+        case "deleting":
+            return .DELETING
+        case "downloading":
+            return .DOWNLOADING
+        default:
+            return nil
+        }
+    }
+
+    static func fromStoredValue(_ value: String, bundle: Bundle = .main) -> BundleStatus? {
+        if let status = canonicalStatus(value) {
             return status
         }
 
-        let storedValue = normalized.lowercased()
-        return BundleStatus.allCases.first(where: { $0.storedValue == storedValue })
+        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let status = canonicalStatus(normalized.lowercased()) {
+            return status
+        }
+
+        return BundleStatus(localizedString: normalized, bundle: bundle)
     }
 
     init(from decoder: Decoder) throws {
