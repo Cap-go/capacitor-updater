@@ -3431,38 +3431,50 @@ async function executeE2ECommand(command) {
   throw new Error(`Unknown E2E command ${command.kind}:${command.value}`);
 }
 
+// Stop polling once this page is going away, so a reloading WebView never keeps a stale poll open.
+let e2eCommandPollingActive = true;
+
+async function pollE2ECommandOnce(commandUrl) {
+  let command = null;
+  try {
+    const response = await fetch(commandUrl, { cache: 'no-store' });
+    if (response.status === 200) {
+      command = await response.json();
+    }
+  } catch {
+    return 250;
+  }
+  const commandId = Number(command?.id);
+  if (!Number.isSafeInteger(commandId) || commandId < 1) {
+    return 0;
+  }
+  await fetch(e2eEndpoint(`/api/control/e2e/ack?id=${commandId}`), { method: 'POST' }).catch(() => {});
+  try {
+    await executeE2ECommand(command);
+  } catch (error) {
+    console.error(`E2E command #${commandId} failed`, error);
+  }
+  return 0;
+}
+
+function scheduleE2ECommandPoll(commandUrl, delayMs) {
+  if (!e2eCommandPollingActive) {
+    return;
+  }
+  window.setTimeout(() => {
+    void pollE2ECommandOnce(commandUrl).then((nextDelayMs) => scheduleE2ECommandPoll(commandUrl, nextDelayMs));
+  }, delayMs);
+}
+
 async function runE2ECommandLoop() {
   const commandUrl = e2eEndpoint(`/api/control/e2e/command?boot=${encodeURIComponent(e2eBootId)}`);
   if (!e2eChannelEnabled || !commandUrl) {
     return;
   }
-  // Stop polling once this page is going away, so a reloading WebView never keeps a stale poll open.
-  let pageActive = true;
   window.addEventListener('pagehide', () => {
-    pageActive = false;
+    e2eCommandPollingActive = false;
   });
-  while (pageActive) {
-    let command = null;
-    try {
-      const response = await fetch(commandUrl, { cache: 'no-store' });
-      if (response.status === 200) {
-        command = await response.json();
-      }
-    } catch {
-      await new Promise((resolve) => window.setTimeout(resolve, 250));
-      continue;
-    }
-    const commandId = Number(command?.id);
-    if (!Number.isSafeInteger(commandId) || commandId < 1) {
-      continue;
-    }
-    await fetch(e2eEndpoint(`/api/control/e2e/ack?id=${commandId}`), { method: 'POST' }).catch(() => {});
-    try {
-      await executeE2ECommand(command);
-    } catch (error) {
-      console.error(`E2E command #${commandId} failed`, error);
-    }
-  }
+  scheduleE2ECommandPoll(commandUrl, 0);
 }
 
 async function attachMaestroDeepLinks() {

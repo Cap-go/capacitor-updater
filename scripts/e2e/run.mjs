@@ -112,7 +112,8 @@ try {
 const total = ((Date.now() - startedAll) / 1000).toFixed(1);
 console.log(`\n${platform} E2E summary (${total}s):`);
 for (const result of results) {
-  console.log(`  ${result.ok ? 'PASS' : 'FAIL'} ${result.id} (${result.seconds}s)${result.ok ? '' : ` - ${result.error.split('\n')[0]}`}`);
+  const detail = result.ok ? '' : ' - ' + result.error.split('\n')[0];
+  console.log(`  ${result.ok ? 'PASS' : 'FAIL'} ${result.id} (${result.seconds}s)${detail}`);
 }
 await writeFile(path.join(resultsDir, 'summary.json'), JSON.stringify({ platform, total, results }, null, 2));
 process.exit(results.every((result) => result.ok) ? 0 : 1);
