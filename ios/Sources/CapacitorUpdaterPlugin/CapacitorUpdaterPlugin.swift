@@ -425,20 +425,9 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     private var backgroundWork: DispatchWorkItem?
     private var taskRunning = false
     private var periodCheckDelay = 0
-    private struct ManifestFingerprintEntry: Equatable {
-        let targetPath: String
-        let fileHash: String
-    }
-
     private enum VersionDownloadDescriptor: Equatable {
         case zip(expectedChecksum: String, sessionKey: String)
         case manifest(entries: [ManifestFingerprintEntry], sessionKey: String)
-    }
-
-    /// How a bundle completed by an in-process download was delivered, so reuse can require the same delivery.
-    private enum CompletedDownloadFingerprint: Equatable {
-        case zip
-        case manifest([ManifestFingerprintEntry])
     }
 
     enum DirectUpdateResult {
@@ -485,7 +474,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     /// Bumped under `nextBundleLock` whenever the queued next bundle is actually changed by next(), reload(), or the queue path.
     var queuedBundleGeneration: UInt64 = 0
     private var inFlightDownloadsByVersion: [String: InFlightVersionDownload] = [:]
-    private var completedDownloadFingerprintsByBundleId: [String: CompletedDownloadFingerprint] = [:]
+    private var completedDownloadFingerprintsByBundleId = CompletedDownloadFingerprints()
     internal var onCoalesceWaiterJoinedForTesting: ((String) -> Void)?
     internal var onDownloadSlotAcquireAttemptForTesting: ((String) -> Void)?
     private let onLaunchDirectUpdateStateLock = NSLock()
@@ -2227,29 +2216,15 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private func recordCompletedDownloadFingerprint(bundleId: String, fingerprint: CompletedDownloadFingerprint) {
         self.downloadLock.lock()
-        self.completedDownloadFingerprintsByBundleId[bundleId] = fingerprint
-        let candidateIds = self.completedDownloadFingerprintsByBundleId.count > 16
-            ? Array(self.completedDownloadFingerprintsByBundleId.keys)
-            : []
+        let candidates = self.completedDownloadFingerprintsByBundleId.record(id: bundleId, fingerprint: fingerprint)
         self.downloadLock.unlock()
 
-        guard !candidateIds.isEmpty else {
-            return
-        }
-        let staleIds = candidateIds.filter { id in
-            guard id != bundleId else {
-                return false
-            }
-            // getBundleInfo(id:) returns a PENDING placeholder for a missing record, so check storage directly:
-            // bundles removed by autoDeletePrevious/delete(id:) have no record or no folder any more.
-            return !self.implementation.hasStoredDownloadedBundle(id: id)
-        }
-        guard !staleIds.isEmpty else {
-            return
-        }
+        // getBundleInfo returns a PENDING placeholder for a missing record. Check storage directly.
+        let stale = candidates.filter { !self.implementation.hasStoredDownloadedBundle(id: $0.id) }
+        guard !stale.isEmpty else { return }
         self.downloadLock.lock()
-        for id in staleIds {
-            self.completedDownloadFingerprintsByBundleId.removeValue(forKey: id)
+        for candidate in stale {
+            self.completedDownloadFingerprintsByBundleId.removeIfUnchanged(candidate)
         }
         self.downloadLock.unlock()
     }
@@ -2333,6 +2308,12 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
         let existing = matchingManifestCopy ?? diskMatch
+        // Keep this single storage check atomic with the version lookup and fingerprint read.
+        if requestedManifest != nil, let id = (existing ?? registryMatch)?.getId(),
+           self.completedDownloadFingerprintsByBundleId.needsStorageCheckBeforeManifest(id: id),
+           !self.implementation.hasStoredDownloadedBundle(id: id) {
+            self.completedDownloadFingerprintsByBundleId.removeValue(forKey: id)
+        }
         let recordedFingerprint = existing.flatMap { self.completedDownloadFingerprintsByBundleId[$0.getId()] }
         return VersionDownloadSnapshot(
             inFlight: inFlight,
@@ -5470,7 +5451,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     var completedDownloadFingerprintIdsForTesting: Set<String> {
         self.downloadLock.lock()
         defer { self.downloadLock.unlock() }
-        return Set(self.completedDownloadFingerprintsByBundleId.keys)
+        return self.completedDownloadFingerprintsByBundleId.ids
     }
 
     func queueBuiltinBundleAsNextForTesting() -> Bool {
