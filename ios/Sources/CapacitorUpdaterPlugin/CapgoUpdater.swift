@@ -5994,6 +5994,8 @@ import UIKit
             try self.requireVersionNotBelowBuiltin(bundle.getVersionName())
             let bundleDir = try self.getBundleDirectory(id: bundle.getId())
             self.setCurrentBundle(bundle: bundleDir.path)
+            // A bundle queued while it was running and confirmed is still SUCCESS: its new page must confirm again.
+            self.setBundleStatus(id: bundle.getId(), status: BundleStatus.PENDING)
             return true
         } catch {
             return false
@@ -7267,7 +7269,13 @@ import UIKit
         }
         UserDefaults.standard.synchronize()
         nextBundleLock.unlock()
-        self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
+        // The running bundle already called notifyAppReady and its page does not reload here, so nothing
+        // would confirm it again: PENDING would make the next readiness check roll back a good bundle.
+        let isConfirmedCurrent = nextId == self.getCurrentBundleId()
+            && self.getBundleInfo(id: nextId).getStatus() == BundleStatus.SUCCESS.storedValue
+        if !isConfirmedCurrent {
+            self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
+        }
         self.sendStats(action: "set_next", versionName: newBundle.getVersionName(), oldVersionName: self.getCurrentBundle().getVersionName())
         self.notifyListeners("setNext", ["bundle": newBundle.toJSON()])
         return true
