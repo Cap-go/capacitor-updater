@@ -147,6 +147,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private static final String LAST_FAILED_BUNDLE_PREF_KEY = "CapacitorUpdater.lastFailedBundle";
     private static final String LAST_REPORTED_APP_EXIT_TIMESTAMP_PREF_KEY = "CapacitorUpdater.lastReportedAppExitTimestamp";
     private static final String LAST_WEBVIEW_RENDER_PROCESS_GONE_PREF_KEY = "CapacitorUpdater.lastWebViewRenderProcessGone";
+    private static final String AT_INSTALL_PENDING_PREF_KEY = "CapacitorUpdater.atInstallPending";
     private static final String LAST_VERSION_OS_PREF_KEY = "CapacitorUpdater.lastVersionOs";
     private static final String LAST_VERSION_BUILD_PREF_KEY = "CapacitorUpdater.lastVersionBuild";
     private static final String LAST_VERSION_CODE_PREF_KEY = "CapacitorUpdater.lastVersionCode";
@@ -245,6 +246,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private int splashscreenInvocationToken = 0;
     private String directUpdateMode = "false";
     private Boolean wasRecentlyInstalledOrUpdated = false;
+    private static boolean atInstallHandledInProcess = false;
     private volatile boolean onLaunchDirectUpdateUsed = false;
     volatile Boolean shakeMenuEnabled = false;
     volatile Boolean shakeChannelSelectorEnabled = false;
@@ -1594,6 +1596,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
         // Check if app was recently installed/updated BEFORE cleanupObsoleteVersions updates LatestVersionNative
         this.wasRecentlyInstalledOrUpdated = this.checkIfRecentlyInstalledOrUpdated();
+        this.keepAtInstallUntilAnswered();
 
         this.resetStartupBundleAndReportAppLaunchStart(resetWhenUpdate, nativeBuildVersionChanged);
         this.captureInitialReadyPage();
@@ -2673,6 +2676,30 @@ public class CapacitorUpdaterPlugin extends Plugin {
         }
 
         return false;
+    }
+
+    /**
+     * The first check after an install can end without an answer (offline, server error, app closed). Remember that
+     * until a check is answered, so the next cold start is treated as the install. Not earlier: a later foreground or
+     * a recreated activity in this process must not reload while the user is in the middle of something.
+     */
+    private void keepAtInstallUntilAnswered() {
+        if (!"atInstall".equals(this.directUpdateMode)) {
+            return;
+        }
+        if (!atInstallHandledInProcess && this.prefs.getBoolean(AT_INSTALL_PENDING_PREF_KEY, false)) {
+            this.wasRecentlyInstalledOrUpdated = true;
+        }
+        atInstallHandledInProcess = true;
+        if (this.wasRecentlyInstalledOrUpdated) {
+            this.prefs.edit().putBoolean(AT_INSTALL_PENDING_PREF_KEY, true).apply();
+        }
+    }
+
+    private void updateCheckAnswered() {
+        if (this.prefs != null && this.prefs.contains(AT_INSTALL_PENDING_PREF_KEY)) {
+            this.prefs.edit().remove(AT_INSTALL_PENDING_PREF_KEY).apply();
+        }
     }
 
     static boolean shouldClearPersistedDefaultChannel(
@@ -10336,6 +10363,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 "",
                                 updateCheckErrorMetadata(error, statusCode)
                             );
+                        } else {
+                            CapacitorUpdaterPlugin.this.updateCheckAnswered();
                         }
                         CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
                             errorMessage,
@@ -10351,6 +10380,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         return;
                     }
                     try {
+                        CapacitorUpdaterPlugin.this.updateCheckAnswered();
                         // File mutations wait here. getLatest already ran in parallel with cleanup.
                         waitForCleanupIfNeeded();
                         if (!CapacitorUpdaterPlugin.this.ownsBackgroundDownload(downloadContext)) {

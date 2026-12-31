@@ -291,6 +291,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
     static let defaultChannelFromSetChannelStorageKey = "CapacitorUpdater.defaultChannelFromSetChannel"
     let defaultChannelFromSetChannelDefaultsKey = CapacitorUpdaterPlugin.defaultChannelFromSetChannelStorageKey
     private let lastFailedBundleDefaultsKey = "CapacitorUpdater.lastFailedBundle"
+    private let atInstallPendingDefaultsKey = "CapacitorUpdater.atInstallPending"
     private let lastVersionOsDefaultsKey = "CapacitorUpdater.lastVersionOs"
     private let lastVersionBuildDefaultsKey = "CapacitorUpdater.lastVersionBuild"
     private let lastVersionCodeDefaultsKey = "CapacitorUpdater.lastVersionCode"
@@ -1497,6 +1498,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
         // Check if app was recently installed/updated BEFORE cleanup updates the stored native build version.
         self.wasRecentlyInstalledOrUpdated = self.checkIfRecentlyInstalledOrUpdated()
+        self.keepAtInstallUntilAnswered()
         #if CAPGO_UPDATER_PREVIEW
         if nativeBuildVersionChanged {
             self.clearPreviewSessionForNativeBuildChange()
@@ -4971,6 +4973,25 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         return false
     }
 
+    /// The first check after an install can end without an answer (offline, server error, app closed). Remember that
+    /// until a check is answered, so the next cold start is treated as the install. Not earlier: a later foreground
+    /// of this launch must not reload while the user is in the middle of something.
+    private func keepAtInstallUntilAnswered() {
+        guard self.directUpdateMode == "atInstall" else {
+            return
+        }
+        if UserDefaults.standard.bool(forKey: atInstallPendingDefaultsKey) {
+            self.wasRecentlyInstalledOrUpdated = true
+        }
+        if self.wasRecentlyInstalledOrUpdated {
+            UserDefaults.standard.set(true, forKey: atInstallPendingDefaultsKey)
+        }
+    }
+
+    private func updateCheckAnswered() {
+        UserDefaults.standard.removeObject(forKey: atInstallPendingDefaultsKey)
+    }
+
     private func shouldUseDirectUpdate(consumeAtInstall: Bool = true) -> Bool {
         if !self.autoUpdate || self.autoUpdateMode == Self.autoUpdateModeOnlyDownload {
             return false
@@ -5705,6 +5726,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 oldVersionName: "",
                 metadata: CapacitorUpdaterPlugin.updateCheckErrorMetadata(error: backendError, statusCode: res.statusCode)
             )
+        } else {
+            self.updateCheckAnswered()
         }
         self.endBackGroundTaskWithNotif(
             msg: message,
@@ -6044,6 +6067,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 )
                 return
             }
+            self.updateCheckAnswered()
             // File mutations wait here. getLatest already ran in parallel with cleanup.
             do {
                 try self.waitForCleanupIfNeeded()

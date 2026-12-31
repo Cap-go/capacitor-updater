@@ -504,6 +504,8 @@ final class UpdateLifecycleTests: XCTestCase {
     private let updateUrl = URL(string: "https://example.com/updates")!
     private let lastFailedBundleKey = "CapacitorUpdater.lastFailedBundle"
 
+    private var delayUpdateUtils: DelayUpdateUtils!
+
     override func setUpWithError() throws {
         try super.setUpWithError()
         let testLogger = Logger(withTag: "UpdateLifecycleTests", options: Logger.Options(level: .silent))
@@ -516,9 +518,11 @@ final class UpdateLifecycleTests: XCTestCase {
             plugin?.notifyListenersOnMainForTesting(eventName, data: data, retainUntilConsumed: false)
         }
         plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
-        plugin.setDelayUpdateUtilsForTesting(
-            DelayUpdateUtils(currentVersionNative: try CapgoSemanticVersion("1.0.0"), logger: Logger.quietForTests("UpdateLifecycleTests"))
+        delayUpdateUtils = DelayUpdateUtils(
+            currentVersionNative: try CapgoSemanticVersion("1.0.0"),
+            logger: Logger.quietForTests("UpdateLifecycleTests")
         )
+        plugin.setDelayUpdateUtilsForTesting(delayUpdateUtils)
         UserDefaults.standard.removeObject(forKey: delayPreferencesKey)
         UserDefaults.standard.removeObject(forKey: delayConditionModeKey)
         resetRetryState()
@@ -1009,6 +1013,125 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertTrue(plugin.shouldUseDirectUpdateForTesting(consumeAtInstall: false))
         XCTAssertTrue(plugin.shouldUseDirectUpdateForTesting(consumeAtInstall: true))
         XCTAssertFalse(plugin.shouldUseDirectUpdateForTesting(consumeAtInstall: false))
+    }
+
+    // MARK: atInstall after a failed first check
+
+    private let atInstallStorageKeys = ["LatestNativeBuildVersion", "LatestVersionNative", "CapacitorUpdater.atInstallPending"]
+
+    /// Starts the app: a new plugin on the storage the previous one left.
+    private func startApp(mode: String = "atInstall") {
+        plugin.clearDeferredBackgroundWork()
+        plugin = LifecyclePlugin()
+        plugin.implementation = updater
+        plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
+        plugin.reloadResult = true
+        plugin.setCurrentBuildVersionForTesting("10")
+        plugin.configureDirectUpdateModeForTesting(mode)
+        plugin.setDelayUpdateUtilsForTesting(delayUpdateUtils)
+        _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(resetWhenUpdate: false, nativeBuildVersionChanged: false)
+    }
+
+    private func freshInstall() {
+        atInstallStorageKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        addTeardownBlock { [atInstallStorageKeys] in
+            atInstallStorageKeys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        }
+        updater.downloadedBundleValue = pendingBundle()
+    }
+
+    private func answer(kind: String, error: String) -> AppVersion {
+        let response = AppVersion()
+        response.kind = kind
+        response.error = error
+        return response
+    }
+
+    private func assertInstalledNow(line: UInt = #line) {
+        XCTAssertEqual(plugin.reloadCalls, 1, line: line)
+        XCTAssertEqual(updater.currentBundleValue.getVersionName(), "2.0.0", line: line)
+    }
+
+    private func assertOnlyQueued(line: UInt = #line) {
+        XCTAssertEqual(plugin.reloadCalls, 0, line: line)
+        XCTAssertEqual(updater.currentBundleValue.getVersionName(), "1.0.0", line: line)
+        XCTAssertEqual(updater.nextBundleValue?.getVersionName(), "2.0.0", line: line)
+    }
+
+    func testAtInstallFirstCheckInstallsAtOnce() {
+        freshInstall()
+        startApp()
+        updater.latestResponse = latest(version: "2.0.0")
+        plugin.appMovedToForeground()
+        assertInstalledNow()
+    }
+
+    func testAtInstallNextStartInstallsAtOnceAfterFailedChecks() {
+        freshInstall()
+        updater.latestResponse = answer(kind: "failed", error: "network_error")
+        for _ in 0..<3 {
+            startApp()
+            plugin.appMovedToForeground()
+        }
+        startApp()
+        updater.latestResponse = latest(version: "2.0.0")
+        plugin.appMovedToForeground()
+        assertInstalledNow()
+    }
+
+    func testAtInstallNextStartInstallsAtOnceWhenTheAppWasClosedBeforeTheAnswer() {
+        freshInstall()
+        startApp()
+        plugin.deferBackgroundWork = true
+        plugin.appMovedToForeground()
+        XCTAssertNotNil(plugin.takeNextDeferredBackgroundWork())
+        startApp()
+        updater.latestResponse = latest(version: "2.0.0")
+        plugin.appMovedToForeground()
+        assertInstalledNow()
+    }
+
+    func testAtInstallLaterForegroundOfTheSameSessionOnlyQueuesAfterAFailedCheck() {
+        freshInstall()
+        startApp()
+        updater.latestResponse = answer(kind: "failed", error: "network_error")
+        plugin.appMovedToForeground()
+        plugin.appMovedToBackground()
+        updater.latestResponse = latest(version: "2.0.0")
+        plugin.appMovedToForeground()
+        assertOnlyQueued()
+    }
+
+    func testAtInstallNextStartOnlyQueuesAfterAnAnswer() {
+        for kind in ["up_to_date", "blocked"] {
+            for failedFirst in [false, true] {
+                freshInstall()
+                updater.nextBundleValue = nil
+                startApp()
+                if failedFirst {
+                    updater.latestResponse = answer(kind: "failed", error: "network_error")
+                    plugin.appMovedToForeground()
+                    plugin.appMovedToBackground()
+                }
+                updater.latestResponse = answer(kind: kind, error: kind)
+                plugin.appMovedToForeground()
+                startApp()
+                updater.latestResponse = latest(version: "2.0.0")
+                plugin.appMovedToForeground()
+                assertOnlyQueued()
+            }
+        }
+    }
+
+    func testAtBackgroundNextStartOnlyQueuesAfterAFailedCheck() {
+        freshInstall()
+        startApp(mode: "false")
+        updater.latestResponse = answer(kind: "failed", error: "network_error")
+        plugin.appMovedToForeground()
+        startApp(mode: "false")
+        updater.latestResponse = latest(version: "2.0.0")
+        plugin.appMovedToForeground()
+        assertOnlyQueued()
     }
 
     func testHideSplashscreenDoesNotScheduleRetryWhenBridgeIsMissing() {
