@@ -687,6 +687,30 @@ final class ZipResumeTests: XCTestCase {
         XCTAssertEqual(partials().map { size($0) }, [1_000_000], "503 with Retry-After must preserve the partial")
     }
 
+    func testInterruptedErrorBodiesRespectPartialRetentionAfterHeaders() throws {
+        updater.downloadInactivityTimeoutOverride = 1
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        let body = Data(repeating: 1, count: 32_768)
+        for (status, stalled, keep) in [(404, true, false), (410, false, false), (429, true, true), (408, false, true), (503, false, true)] {
+            let before = server.requests.count
+            try plantPartial(files.body.prefix(1_000_000))
+            server.respond { _ in
+                .init(
+                    status: status, body: body,
+                    headers: ["Content-Type": "application/octet-stream", "Retry-After": "120"],
+                    truncateBodyAt: stalled ? nil : 16_384, chunkSize: 16_384, chunkDelay: 3
+                )
+            }
+            XCTAssertThrowsError(try download()) { error in
+                if stalled {
+                    XCTAssertEqual((error as NSError).code, NSURLErrorTimedOut)
+                }
+            }
+            XCTAssertEqual(server.requests.count - before, 1, "HTTP \(status)")
+            XCTAssertEqual(partials().map { size($0) }, keep ? [1_000_000] : [], "HTTP \(status)")
+        }
+    }
+
     func testStalledErrorBodiesRespectHTTPRetryExclusions() throws {
         try assertStalledErrorBodiesDoNotRetry(headers: [:])
     }

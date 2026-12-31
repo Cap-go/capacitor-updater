@@ -6483,8 +6483,13 @@ import UIKit
             }
             return transfer
         }
+        // A stalled or dropped error body must not keep bytes a completed terminal 4xx would discard.
+        // Without response headers the partial may still be useful.
+        let terminalClientError = result.response.map {
+            (400..<500).contains($0.statusCode) && !Self.isTemporaryHTTPFailure($0.statusCode)
+        } ?? false
         if result.timedOut {
-            transfer.keepsPartial = true
+            transfer.keepsPartial = !terminalClientError
             transfer.error = NSError(
                 domain: NSURLErrorDomain,
                 code: NSURLErrorTimedOut,
@@ -6493,7 +6498,7 @@ import UIKit
         } else if let error = result.error {
             logger.error("Download failed")
             // A local write error (such as a full disk) is not worth keeping the file for.
-            transfer.keepsPartial = !(error is POSIXError)
+            transfer.keepsPartial = !terminalClientError && !(error is POSIXError)
             transfer.error = error as NSError
         } else if let statusCode = result.response?.statusCode, statusCode < 200 || statusCode >= 300 {
             logger.error("Download failed")
