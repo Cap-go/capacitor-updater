@@ -891,12 +891,17 @@ public class CryptoCipher {
         }
     }
 
-    // 256 KiB: one size for checksum, copy, and decode.
+    // 256 KiB for large or unknown inputs and decode.
     // 64 workers * 256 KiB = 16 MiB for one buffer; AES/Brotli hold two (~32 MiB).
     static final int IO_BUFFER_BYTES = 256 * 1024;
 
     static int ioBufferBytes() {
         return IO_BUFFER_BYTES;
+    }
+
+    // A length hint only controls allocation. Always read to EOF, even if the size changes.
+    static int ioBufferBytes(long sizeHint) {
+        return sizeHint < 0 ? IO_BUFFER_BYTES : (int) Math.max(8 * 1024, Math.min(sizeHint, IO_BUFFER_BYTES));
     }
 
     static int checksumBufferBytes() {
@@ -908,8 +913,8 @@ public class CryptoCipher {
     }
 
     public static String calcChecksum(File file) {
-        try (FileInputStream fis = new FileInputStream(file)) {
-            return calcChecksum(fis);
+        try {
+            return calcChecksumOrThrow(file);
         } catch (IOException e) {
             final Logger log = logger;
             if (log != null) {
@@ -942,7 +947,7 @@ public class CryptoCipher {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
         }
         try (FileInputStream input = new FileInputStream(file)) {
-            return calcChecksumOrThrow(input, shouldStop);
+            return calcChecksumOrThrow(input, shouldStop, ioBufferBytes(file.length()));
         }
     }
 
@@ -951,6 +956,10 @@ public class CryptoCipher {
     }
 
     static String calcChecksumOrThrow(InputStream input, BooleanSupplier shouldStop) throws IOException {
+        return calcChecksumOrThrow(input, shouldStop, checksumBufferBytes());
+    }
+
+    private static String calcChecksumOrThrow(InputStream input, BooleanSupplier shouldStop, int bufferBytes) throws IOException {
         if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
         }
@@ -960,7 +969,7 @@ public class CryptoCipher {
         } catch (java.security.NoSuchAlgorithmException error) {
             throw new IOException("SHA-256 algorithm not available", error);
         }
-        byte[] buffer = new byte[checksumBufferBytes()];
+        byte[] buffer = new byte[bufferBytes];
         int length;
         while ((length = input.read(buffer)) != -1) {
             if (Thread.currentThread().isInterrupted() || (shouldStop != null && shouldStop.getAsBoolean())) {
