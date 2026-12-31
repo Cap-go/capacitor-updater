@@ -433,6 +433,25 @@ extension ManifestLookupFastPathTests {
         try fileManager.createSymbolicLink(at: dir, withDestinationURL: relocated)
         XCTAssertNil(resolver.resolve(fileName: "assets/b.js"))
     }
+
+    func testCurrentBundleFileResolverRejectsRelocatedAncestorReplacedBySymlink() throws {
+        let bundle = tempRoot.appendingPathComponent("reloc-ancestor-bundle")
+        let ancestor = bundle.appendingPathComponent("assets")
+        let nested = ancestor.appendingPathComponent("nested")
+        try fileManager.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: nested.appendingPathComponent("a.js"))
+        try Data("b".utf8).write(to: nested.appendingPathComponent("b.js"))
+
+        let resolver = try XCTUnwrap(CapgoUpdater.CurrentBundleFileResolver(bundleRoot: bundle))
+        XCTAssertNotNil(resolver.resolve(fileName: "assets/nested/a.js"))
+
+        // Move an ancestor out of the bundle and link it back: `nested` keeps its inode, but the path escapes.
+        let relocated = tempRoot.appendingPathComponent("relocated-ancestor")
+        try fileManager.moveItem(at: ancestor, to: relocated)
+        try fileManager.createSymbolicLink(at: ancestor, withDestinationURL: relocated)
+        XCTAssertNil(resolver.resolve(fileName: "assets/nested/b.js"))
+        XCTAssertNil(resolver.resolve(fileName: "assets/nested/a.js"))
+    }
 }
 
 extension ManifestLookupFastPathTests {

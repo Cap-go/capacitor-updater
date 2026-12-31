@@ -3665,32 +3665,7 @@ import UIKit
                 return nil
             }
 
-            // The returned pathname is reopened later (hash/copy). Re-check that it still resolves to the
-            // directory generation whose containment was verified, so a swapped parent cannot be reused.
-            // Following a symlink here would accept a relocated directory that kept the same inode.
             let parentPath = standardizedRootPath + relativeParent
-            var parentLinkInfo = Darwin.stat()
-            guard fstatat(AT_FDCWD, parentPath, &parentLinkInfo, AT_SYMLINK_NOFOLLOW) == 0 else {
-                return nil
-            }
-            if (parentLinkInfo.st_mode & S_IFMT) == S_IFDIR {
-                guard parentLinkInfo.st_dev == parentDevice, parentLinkInfo.st_ino == parentInode else {
-                    return nil
-                }
-            } else {
-                guard let realParentPtr = Darwin.realpath(parentPath, nil) else {
-                    return nil
-                }
-                defer { free(realParentPtr) }
-                let realParentPath = String(cString: realParentPtr)
-                var parentInfo = Darwin.stat()
-                guard (realParentPath == realRootPath || realParentPath.hasPrefix(realRootPrefix)),
-                      fstatat(AT_FDCWD, realParentPath, &parentInfo, 0) == 0,
-                      parentInfo.st_dev == parentDevice, parentInfo.st_ino == parentInode else {
-                    return nil
-                }
-            }
-
             let filePath = standardizedRootPath + relativePath
             var info = Darwin.stat()
             let statSucceeded: Bool
@@ -3699,7 +3674,7 @@ import UIKit
             } else {
                 // Beyond the descriptor cap: open the parent briefly and bind the leaf lookup to that handle after
                 // confirming it is the validated directory generation (no path-only leaf lookup).
-                let tempFD = Self.openLookupDirectory(standardizedRootPath + relativeParent)
+                let tempFD = Self.openLookupDirectory(parentPath)
                 if tempFD >= 0 {
                     defer { Darwin.close(tempFD) }
                     var openedInfo = Darwin.stat()
@@ -3713,7 +3688,25 @@ import UIKit
             guard statSucceeded, (info.st_mode & S_IFMT) == S_IFREG else {
                 return nil
             }
+            // Misses stay on the handle-bound lookup above. A hit's pathname is reopened later (hash), so the whole
+            // parent path must still resolve, through every ancestor, to the verified directory inside the bundle:
+            // a moved ancestor replaced by a symlink keeps the parent's inode but escapes the root.
+            guard parentPathStillResolvesInsideRoot(parentPath, device: parentDevice, inode: parentInode) else {
+                return nil
+            }
             return (URL(fileURLWithPath: filePath, isDirectory: false), info.st_dev, info.st_ino)
+        }
+
+        private func parentPathStillResolvesInsideRoot(_ parentPath: String, device: dev_t, inode: ino_t) -> Bool {
+            guard let realParentPtr = Darwin.realpath(parentPath, nil) else {
+                return false
+            }
+            defer { free(realParentPtr) }
+            let realParentPath = String(cString: realParentPtr)
+            var parentInfo = Darwin.stat()
+            return (realParentPath == realRootPath || realParentPath.hasPrefix(realRootPrefix))
+                && fstatat(AT_FDCWD, realParentPath, &parentInfo, 0) == 0
+                && parentInfo.st_dev == device && parentInfo.st_ino == inode
         }
 
         private func parentVerdict(for relativeParent: String) -> CurrentBundleParentVerdict {
