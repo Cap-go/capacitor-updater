@@ -15925,6 +15925,29 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void deleteBurstPreservesEarlierStatsAtCapacity() {
+        final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class));
+        updater.statsUrl = "https://example.com/stats";
+        updater.prefs = mock(SharedPreferences.class);
+        updater.CAP_SERVER_PATH = "server-path";
+        when(updater.prefs.getString("server-path", "public")).thenReturn("public");
+        CapgoUpdater.configureStatsFlushForTests(null, false);
+        try {
+            updater.sendStats("download_fail", "previous");
+            for (int i = 0; i < 250; i++) {
+                updater.sendStats("delete", "obsolete-" + i);
+            }
+            final List<String> actions = updater.pendingStatsActionsForTests();
+            assertEquals(200, actions.size());
+            assertEquals("download_fail", actions.get(0));
+            assertEquals(199, java.util.Collections.frequency(actions, "delete"));
+        } finally {
+            updater.shutdown(false);
+            CapgoUpdater.resetStatsFlushForTests();
+        }
+    }
+
+    @Test
     public void rejectedAdoptionRollbackPreservesQueueOrderAndIdentity() throws Exception {
         final CapgoUpdater live = new CapgoUpdater(mock(Logger.class));
         live.documentsDir = Files.createTempDirectory("capgo-stats-adopt-rollback").toFile();
