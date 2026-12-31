@@ -2,6 +2,7 @@ package ee.forgr.capacitor_updater;
 
 import static org.junit.Assert.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -44,6 +45,8 @@ public class BackgroundDetectionTest {
     private static final String CAMERA = PACKAGE + ".CameraActivity";
 
     private static final String MAIN = MainActivity.class.getName();
+    private static final int OWN_TASK = 7;
+    private static final int OTHER_TASK = 8;
 
     private static TestPlugin plugin;
 
@@ -63,6 +66,11 @@ public class BackgroundDetectionTest {
         }
 
         @Override
+        public int getTaskId() {
+            return plugin.taskId;
+        }
+
+        @Override
         protected void onStart() {
             super.onStart();
             plugin.activity = this;
@@ -79,6 +87,7 @@ public class BackgroundDetectionTest {
     private static final class TestPlugin extends CapacitorUpdaterPlugin {
 
         AppCompatActivity activity;
+        int taskId = OWN_TASK;
         int foregrounds;
         int reloads;
         boolean holdThreads;
@@ -179,6 +188,19 @@ public class BackgroundDetectionTest {
         this.main.pause().stop();
     }
 
+    /** The user left, but the thread that installs has not run yet. */
+    private void stopWithTheInstallHeld(final String start) {
+        plugin.holdThreads = true;
+        this.stopWith(task(intent(start), MAIN));
+        plugin.holdThreads = false;
+    }
+
+    private static void runHeldThreads() {
+        final List<Runnable> held = new ArrayList<>(plugin.heldThreads);
+        plugin.heldThreads.clear();
+        held.forEach(Runnable::run);
+    }
+
     private void comeBack() {
         this.main.restart().resume();
     }
@@ -188,12 +210,18 @@ public class BackgroundDetectionTest {
         shadowOf((ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE)).setAppTasks(List.of(tasks));
     }
 
+    /** The task the Capacitor activity runs in. */
     private static ActivityManager.AppTask task(final Intent base, final String topActivity) {
-        return task(base, new ComponentName(PACKAGE, topActivity));
+        return task(OWN_TASK, base, topActivity);
     }
 
-    private static ActivityManager.AppTask task(final Intent base, final ComponentName topActivity) {
+    private static ActivityManager.AppTask task(final int id, final Intent base, final String topActivity) {
+        return task(id, base, new ComponentName(PACKAGE, topActivity));
+    }
+
+    private static ActivityManager.AppTask task(final int id, final Intent base, final ComponentName topActivity) {
         final ActivityManager.RecentTaskInfo info = new ActivityManager.RecentTaskInfo();
+        info.id = id;
         info.baseIntent = base;
         info.topActivity = topActivity;
         final ActivityManager.AppTask task = ShadowAppTask.newInstance();
@@ -276,8 +304,50 @@ public class BackgroundDetectionTest {
     @Test
     public void installsWhenLeavingWhileAnOlderTaskOfTheAppIsStillOpen() throws Exception {
         this.open(intent(SPLASH));
-        this.stopWith(task(intent(SPLASH), MAIN), task(intent(CAMERA), CAMERA));
+        this.stopWith(task(intent(SPLASH), MAIN), task(OTHER_TASK, intent(CAMERA), CAMERA));
         this.assertInstalledOnce();
+    }
+
+    /** Two documents of the app: same activities, different tasks. */
+    @Test
+    public void installsWhenLeavingTheFrontOneOfTwoIdenticalTasks() throws Exception {
+        for (final String start : new String[] { MAIN, SPLASH }) {
+            this.setUp();
+            this.open(intent(start));
+            this.stopWith(task(intent(start), MAIN), task(OTHER_TASK, intent(start), MAIN));
+            this.assertInstalledOnce();
+        }
+    }
+
+    @Test
+    public void neverInstallsUnderAnIdenticalTaskOfTheApp() throws Exception {
+        for (final String start : new String[] { MAIN, SPLASH }) {
+            this.setUp();
+            this.open(intent(start));
+            this.stopWith(task(OTHER_TASK, intent(start), MAIN), task(intent(start), MAIN));
+            this.assertNothingInstalled();
+        }
+    }
+
+    @Test
+    public void comparesWithTheBaseIntentWhenATaskIdIsUnknown() throws Exception {
+        for (final int[] ids : new int[][] {
+            { -1, OWN_TASK },
+            { OWN_TASK, -1 },
+            { -1, -1 }
+        }) {
+            this.setUp();
+            plugin.taskId = ids[1];
+            this.open(intent(SPLASH));
+            this.stopWith(task(ids[0], intent(SPLASH), MAIN));
+            this.assertNothingInstalled();
+
+            this.setUp();
+            plugin.taskId = ids[1];
+            this.open(intent(MAIN));
+            this.stopWith(task(ids[0], intent(MAIN), MAIN));
+            this.assertInstalledOnce();
+        }
     }
 
     @Test
@@ -335,7 +405,7 @@ public class BackgroundDetectionTest {
             for (final ComponentName top : onTop) {
                 this.setUp();
                 this.open(intent(start));
-                this.stopWith(task(intent(start), top));
+                this.stopWith(task(OWN_TASK, intent(start), top));
                 this.assertNothingInstalled();
             }
         }
@@ -371,7 +441,7 @@ public class BackgroundDetectionTest {
         for (final String start : new String[] { MAIN, SPLASH }) {
             this.setUp();
             this.open(intent(start));
-            this.stopWith(task(intent(CAMERA), CAMERA), task(intent(start), MAIN));
+            this.stopWith(task(OTHER_TASK, intent(CAMERA), CAMERA), task(intent(start), MAIN));
             this.assertNothingInstalled();
         }
     }
@@ -381,12 +451,31 @@ public class BackgroundDetectionTest {
         for (final String start : new String[] { MAIN, SPLASH }) {
             this.setUp();
             this.open(intent(start));
-            plugin.holdThreads = true;
-            this.stopWith(task(intent(start), MAIN));
+            this.stopWithTheInstallHeld(start);
             this.comeBack();
-            plugin.holdThreads = false;
-            plugin.heldThreads.forEach(Runnable::run);
+            runHeldThreads();
             this.assertNothingInstalled();
+        }
+    }
+
+    @Test
+    public void staysQueuedWhenTheUserReturnsJustBeforeTheInstall() throws Exception {
+        for (final String start : new String[] { MAIN, SPLASH }) {
+            this.setUp();
+            this.open(intent(start));
+            final CapgoUpdater.ResetState state = this.updater.captureResetState();
+            when(this.updater.captureResetState()).thenAnswer((invocation) -> {
+                this.comeBack();
+                return state;
+            });
+            this.stopWithTheInstallHeld(start);
+            runHeldThreads();
+            this.assertNothingInstalled();
+
+            // The next time the user leaves, it installs.
+            doReturn(state).when(this.updater).captureResetState();
+            this.stopWith(task(intent(start), MAIN));
+            this.assertInstalledOnce();
         }
     }
 }
