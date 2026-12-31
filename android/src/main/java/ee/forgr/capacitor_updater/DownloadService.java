@@ -388,15 +388,17 @@ public class DownloadService extends Worker {
     }
 
     static File resolveManifestTargetFile(final File destFolder, final String fileName) throws IOException {
-        final boolean isBrotli = fileName.endsWith(".br");
-        final String targetFileName = isBrotli ? fileName.substring(0, fileName.length() - 3) : fileName;
-        return CapgoUpdater.resolvePathInsideDirectory(destFolder, targetFileName);
+        return resolveManifestFile(destFolder.getCanonicalFile(), fileName);
+    }
+
+    /** Path of a manifest entry without its .br suffix, checked against an already canonical root. */
+    private static File resolveManifestFile(final File canonicalRoot, final String fileName) throws IOException {
+        final String targetFileName = fileName.endsWith(".br") ? fileName.substring(0, fileName.length() - 3) : fileName;
+        return CapgoUpdater.resolveInsideCanonicalBase(canonicalRoot, targetFileName);
     }
 
     static File resolveManifestBuiltinFile(final File builtinFolder, final String fileName) throws IOException {
-        final boolean isBrotli = fileName.endsWith(".br");
-        final String resolvedName = isBrotli ? fileName.substring(0, fileName.length() - 3) : fileName;
-        return CapgoUpdater.resolvePathInsideDirectory(builtinFolder, resolvedName);
+        return resolveManifestFile(builtinFolder.getCanonicalFile(), fileName);
     }
 
     /** APK web assets live in assets/public/; strip .br so store files match. */
@@ -492,8 +494,9 @@ public class DownloadService extends Worker {
         return true;
     }
 
-    static boolean rememberManifestTarget(final Set<String> seenTargets, final File targetFile) throws IOException {
-        return seenTargets.add(targetFile.getCanonicalPath());
+    /** targetFile is already canonical: every manifest path comes from resolveManifestFile. */
+    static boolean rememberManifestTarget(final Set<String> seenTargets, final File targetFile) {
+        return seenTargets.add(targetFile.getPath());
     }
 
     private static final class ManifestDownloadTask {
@@ -917,6 +920,8 @@ public class DownloadService extends Worker {
             final AtomicBoolean hasError = new AtomicBoolean(false);
             final List<ManifestDownloadTask> tasks = new ArrayList<>();
             final Set<String> seenTargets = new HashSet<>();
+            final File canonicalDest = destFolder.getCanonicalFile();
+            final File canonicalBuiltin = builtinFolder.getCanonicalFile();
 
             for (int i = 0; i < totalFiles; i++) {
                 JSONObject entry = manifest.getJSONObject(i);
@@ -964,8 +969,8 @@ public class DownloadService extends Worker {
                 File targetFile;
                 File builtinFile;
                 try {
-                    targetFile = resolveManifestTargetFile(destFolder, fileName);
-                    builtinFile = resolveManifestBuiltinFile(builtinFolder, fileName);
+                    targetFile = resolveManifestFile(canonicalDest, fileName);
+                    builtinFile = resolveManifestFile(canonicalBuiltin, fileName);
                     if (!rememberManifestTarget(seenTargets, targetFile)) {
                         logger.error("Duplicate manifest target path: " + fileName);
                         sendStatsAsync("manifest_path_fail", version + ":" + fileName);
@@ -1011,8 +1016,10 @@ public class DownloadService extends Worker {
                 throw new IOException("Manifest contains invalid or duplicate file paths");
             }
 
+            final Set<File> preparedParents = new HashSet<>();
             for (final ManifestDownloadTask task : tasks) {
-                if (!Objects.requireNonNull(task.targetFile.getParentFile()).exists() && !task.targetFile.getParentFile().mkdirs()) {
+                File parent = Objects.requireNonNull(task.targetFile.getParentFile());
+                if (preparedParents.add(parent) && !parent.isDirectory() && !parent.mkdirs()) {
                     logger.error("Failed to create parent directory for: " + task.targetFile.getAbsolutePath());
                     throw new IOException("Failed to create parent directory for: " + task.targetFile.getAbsolutePath());
                 }
