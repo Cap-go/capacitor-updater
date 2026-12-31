@@ -151,6 +151,11 @@ import UIKit
     private var statsRetryAt: TimeInterval = 0
     /// Monotonic clock for the retry backoff, so wall clock changes cannot stretch it. Replaced in unit tests only.
     internal var statsBackoffClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    // Replaced in unit tests only.
+    internal var manifestRetryClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    internal var manifestRetryPause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    /// Set once by the plugin; see `ManifestRetries`. Read from download threads.
+    internal var isLaunchWaitingForUpdate: () -> Bool = { false }
     // Guarded by statsQueueLock. True when the queue may hold events that the last file write did not include.
     private var statsUnsaved = false
     private let pendingStatsFileName = "capgo_pending_stats.json"
@@ -221,7 +226,22 @@ import UIKit
         return relativePath.split(separator: "/").contains(where: { $0 == ".." })
     }
 
+    private struct PathRoot {
+        let canonicalBase: URL
+        let normalizedBasePath: String
+
+        init(_ directory: URL) {
+            canonicalBase = directory.standardizedFileURL
+            let path = canonicalBase.path
+            normalizedBasePath = path.hasSuffix("/") ? path : "\(path)/"
+        }
+    }
+
     static func resolvePathInsideDirectory(baseDirectory: URL, relativePath: String) throws -> URL {
+        try resolvePathInsideDirectory(root: PathRoot(baseDirectory), relativePath: relativePath)
+    }
+
+    private static func resolvePathInsideDirectory(root: PathRoot, relativePath: String) throws -> URL {
         if relativePath.isEmpty {
             throw SecurePathError.emptyPath
         }
@@ -235,14 +255,11 @@ import UIKit
             throw SecurePathError.absolutePath
         }
 
-        let canonicalBase = baseDirectory.standardizedFileURL
-        let canonicalBasePath = canonicalBase.path
-        let normalizedBasePath = canonicalBasePath.hasSuffix("/") ? canonicalBasePath : "\(canonicalBasePath)/"
-        let canonicalTarget = canonicalBase.appendingPathComponent(relativePath).standardizedFileURL
+        let canonicalTarget = root.canonicalBase.appendingPathComponent(relativePath).standardizedFileURL
         let canonicalTargetPath = canonicalTarget.path
 
         // Require a strict child of the base. Equality would accept "." and wipe/write the root.
-        if !canonicalTargetPath.hasPrefix(normalizedBasePath) {
+        if !canonicalTargetPath.hasPrefix(root.normalizedBasePath) {
             throw SecurePathError.pathTraversal
         }
 
@@ -2003,8 +2020,12 @@ import UIKit
     private func unflatFolder(source: URL, dest: URL) throws -> Bool {
         let index: URL = source.appendingPathComponent("index.html")
         do {
-            let files: [String] = try FileManager.default.contentsOfDirectory(atPath: source.path)
-            if files.count == 1 && source.appendingPathComponent(files[0]).isDirectory && !FileManager.default.fileExists(atPath: index.path) {
+            // A root index rules out promotion. Still try listing unreadable roots so permission errors propagate.
+            let hasIndex = FileManager.default.fileExists(atPath: index.path)
+            let files = hasIndex && FileManager.default.isReadableFile(atPath: source.path)
+                ? []
+                : try FileManager.default.contentsOfDirectory(atPath: source.path)
+            if !hasIndex && files.count == 1 && source.appendingPathComponent(files[0]).isDirectory {
                 try FileManager.default.moveItem(at: source.appendingPathComponent(files[0]), to: dest)
                 return true
             } else {
@@ -2018,9 +2039,9 @@ import UIKit
         }
     }
 
-    private func resolveZipEntry(path: String, destUnZip: URL) throws -> URL {
+    private func resolveZipEntry(path: String, root: PathRoot) throws -> URL {
         do {
-            return try Self.resolvePathInsideDirectory(baseDirectory: destUnZip, relativePath: path)
+            return try Self.resolvePathInsideDirectory(root: root, relativePath: path)
         } catch SecurePathError.windowsPath {
             logger.error("Unzip failed: Windows path not supported")
             logger.debug("Invalid path: \(path)")
@@ -2332,12 +2353,14 @@ import UIKit
     }
 
     private func prepareParallelZipEntries(_ archive: ZipArchiveReader, root: URL) throws -> [(ZipEntry, URL)]? {
+        let pathRoot = PathRoot(root)
         var targets = Set<String>()
         var directories = Set<URL>()
         var files: [(ZipEntry, URL)] = []
         for entry in archive.entries {
-            let target = try resolveZipEntry(path: entry.path, destUnZip: root)
-            directories.insert(entry.type == .directory ? target : target.deletingLastPathComponent())
+            let target = try resolveZipEntry(path: entry.path, root: pathRoot)
+            let parent = entry.type == .directory ? target : target.deletingLastPathComponent()
+            directories.insert(parent)
             if entry.type == .file {
                 guard targets.insert(target.path.folding(options: .caseInsensitive, locale: nil)).inserted else { return nil }
                 files.append((entry, target))
@@ -2436,7 +2459,7 @@ import UIKit
                 let serialScratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
                 for entry in archive.entries {
                     try autoreleasepool {
-                        let destPath = try resolveZipEntry(path: entry.path, destUnZip: destUnZip)
+                        let destPath = try resolveZipEntry(path: entry.path, root: PathRoot(destUnZip))
                         do {
                             // Symlinks extracted earlier must not move this entry out of the bundle folder.
                             try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
@@ -3460,6 +3483,12 @@ import UIKit
         let builtinIndex = builtinHashes()
         let currentBundle = currentBundleRoot()
         let taskTracker = ActiveDownloadTaskTracker()
+        let retries = ManifestRetries(
+            clock: manifestRetryClock,
+            pause: manifestRetryPause,
+            shouldStop: { [weak self] in hasError.value || (self?.isStatsStopped() ?? true) },
+            launchWaiting: isLaunchWaitingForUpdate
+        )
 
         for task in tasks {
             let operation = BlockOperation { [weak self] in
@@ -3493,9 +3522,9 @@ import UIKit
                     }
                     // Download
                     else {
-                        try self.downloadManifestFile(task, version: version, bundleId: id, decryptionSession: decryptionSession) {
-                            hasError.value
-                        }
+                        try self.downloadManifestFile(
+                            task, version: version, bundleId: id, decryptionSession: decryptionSession, retries: retries
+                        )
                     }
 
                     progressLock.lock()
@@ -3583,10 +3612,9 @@ import UIKit
     /// Used by downloadManifest for concurrent file downloads
     private func downloadManifestFile(
         _ task: ManifestDownloadTask, version: String, bundleId: String, decryptionSession: CryptoCipher.DecryptionSession,
-        shouldStop: () -> Bool
+        retries: ManifestRetries
     ) throws {
         let resume = ManifestResumeState()
-        let maxOrdinaryAttempts = 3
         var attempt = 1
         var usedCleanGetFallback = false
         while true {
@@ -3595,19 +3623,14 @@ import UIKit
                 return
             } catch {
                 let isResumeRejection = Self.manifestFailureCause(error).domain == Self.manifestResumeErrorDomain
-                let canRetryOrdinarily = attempt < maxOrdinaryAttempts && Self.isRetryableManifestError(error)
-                let canUseCleanGetFallback = attempt == maxOrdinaryAttempts && isResumeRejection && !usedCleanGetFallback
-                guard canRetryOrdinarily || canUseCleanGetFallback else {
-                    throw error
-                }
-                if canUseCleanGetFallback {
+                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
+                if useCleanGetFallback {
                     usedCleanGetFallback = true
                     resume.data = nil
                 }
-                // Back off in short steps so a failed or cancelled manifest stops retrying promptly.
-                for _ in 0..<(5 * attempt) {
-                    if shouldStop() { throw error }
-                    Thread.sleep(forTimeInterval: 0.05)
+                guard Self.isRetryableManifestError(error),
+                      retries.wait(afterAttempt: attempt, cleanGetFallback: useCleanGetFallback) else {
+                    throw error
                 }
                 attempt += 1
             }
