@@ -3002,20 +3002,29 @@ describe('src/history.ts caching and fast paths', () => {
     const spy = spySessionStorage(env);
     spy.writeExternal('{"stack":["/a","/b"],"index":1}');
     const originalStringify = JSON.stringify;
+    const faultHits = { push: 0, replace: 0 };
     JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
       if (value === '/boom') {
+        faultHits.push += 1;
+        throw new RangeError('Maximum call stack size exceeded');
+      }
+      if (value === '/boom-replace') {
+        faultHits.replace += 1;
         throw new RangeError('Maximum call stack size exceeded');
       }
       return (originalStringify as (...args: unknown[]) => string)(value, ...rest);
     }) as typeof JSON.stringify;
     try {
       expect(() => env.history.pushState(null, '', '/boom')).not.toThrow();
-      expect(() => env.history.replaceState(null, '', '/boom')).not.toThrow();
+      // A URL-changing replace, so the replace serialization path really runs into the fault.
+      expect(() => env.history.replaceState(null, '', '/boom-replace')).not.toThrow();
     } finally {
       JSON.stringify = originalStringify;
     }
+    expect(faultHits.push).toBeGreaterThan(0);
+    expect(faultHits.replace).toBeGreaterThan(0);
     // The browser navigation still happened and later writes recover from storage, not a mutated cache.
-    expect(env.browserStack[env.browserIndex]).toBe('/boom');
+    expect(env.browserStack[env.browserIndex]).toBe('/boom-replace');
     env.history.pushState(null, '', '/after');
     const persisted = JSON.parse(spy.readRaw()) as { stack: string[]; index: number };
     expect(persisted.stack[persisted.index]).toBe('/after');
