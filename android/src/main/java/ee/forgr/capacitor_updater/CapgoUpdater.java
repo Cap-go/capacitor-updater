@@ -8884,7 +8884,7 @@ public class CapgoUpdater {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor != null) {
             prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
-            prefsEditor.commit();
+            this.commitPrefs(prefsEditor);
         }
     }
 
@@ -8936,7 +8936,7 @@ public class CapgoUpdater {
             prefsEditor.putString(targetNextId + INFO_SUFFIX, pendingBundle.toString());
         }
         prefsEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
-        if (!prefsEditor.commit()) {
+        if (!this.commitPrefs(prefsEditor)) {
             logger.error("Failed to restore pre-preview next bundle target: " + targetNextId);
             final String rawAfterFail = this.prefs != null ? this.prefs.getString(NEXT_VERSION, null) : null;
             final String afterFailNextId = rawAfterFail == null || rawAfterFail.isEmpty() ? null : rawAfterFail;
@@ -8945,7 +8945,7 @@ public class CapgoUpdater {
                 if (clearEditor != null) {
                     clearEditor.remove(NEXT_VERSION);
                     clearEditor.remove(REJECTED_BELOW_FLOOR_NEXT_BUNDLE_ID);
-                    clearEditor.commit();
+                    this.commitPrefs(clearEditor);
                 }
             } else if (queueChanged && targetNextId != null) {
                 bundleToNotifyOut[0] = pendingBundle;
@@ -9053,7 +9053,7 @@ public class CapgoUpdater {
                 prefsEditor.remove(PREVIEW_NEXT_BUNDLE_RESTORE_PENDING_PREF_KEY);
                 prefsEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
             }
-            if (!prefsEditor.commit()) {
+            if (!this.commitPrefs(prefsEditor)) {
                 logger.error("Failed to commit next bundle preference");
                 final SharedPreferences.Editor rollbackEditor = this.editPrefs();
                 if (rollbackEditor != null) {
@@ -9071,7 +9071,7 @@ public class CapgoUpdater {
                             rollbackEditor.remove(PREVIEW_PREVIOUS_NEXT_BUNDLE_PREF_KEY);
                         }
                     }
-                    rollbackEditor.commit();
+                    this.commitPrefs(rollbackEditor);
                 }
                 return false;
             }

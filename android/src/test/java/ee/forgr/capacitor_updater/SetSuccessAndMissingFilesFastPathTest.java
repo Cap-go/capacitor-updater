@@ -62,6 +62,7 @@ public class SetSuccessAndMissingFilesFastPathTest {
         final AtomicInteger editCalls = new AtomicInteger();
         final AtomicInteger commitCalls = new AtomicInteger();
         final AtomicBoolean failNextCommit = new AtomicBoolean();
+        final AtomicInteger remainingFailedCommits = new AtomicInteger();
 
         CountingSharedPreferences(final SharedPreferences delegate) {
             this.delegate = delegate;
@@ -170,7 +171,14 @@ public class SetSuccessAndMissingFilesFastPathTest {
                     commitCalls.incrementAndGet();
                     // Mirror AOSP SharedPreferencesImpl: apply writes to memory before reporting disk commit result.
                     final boolean committed = inner.commit();
-                    return !failNextCommit.getAndSet(false) && committed;
+                    if (failNextCommit.getAndSet(false)) {
+                        return false;
+                    }
+                    if (remainingFailedCommits.get() > 0) {
+                        remainingFailedCommits.decrementAndGet();
+                        return false;
+                    }
+                    return committed;
                 }
 
                 @Override
@@ -633,5 +641,76 @@ public class SetSuccessAndMissingFilesFastPathTest {
 
         final JSONArray missingAfterClear = updater.getMissingBundleFiles(manifest, "");
         assertEquals("Cleared thread must reuse currentBundle file normally", 0, missingAfterClear.length());
+    }
+
+    @Test
+    public void failedNextBundleHelperCommitTriggersRepairOnNextSetSuccess() {
+        final String bundleId = "nxtRepair1";
+        final BundleInfo steady = new BundleInfo(bundleId, "4.0.0", BundleStatus.SUCCESS, new Date(), "ccc");
+        countingPrefs
+            .edit()
+            .putString(bundleId + "_info", steady.toString())
+            .putString("pastVersion", bundleId)
+            .putString("nextVersion", "queued0001")
+            .commit();
+        countingPrefs.resetCounters();
+
+        // commitNextBundleSnapshotLocked updates memory but its disk commit returns false (no rollback when memory already matches).
+        countingPrefs.failNextCommit.set(true);
+        assertFalse(updater.restoreNextBundleSnapshot(null));
+        assertEquals(1, countingPrefs.commitCalls.get());
+
+        updater.setSuccess(steady, false);
+        assertEquals("setSuccess must repair disk after failed commitNextBundleSnapshotLocked commit", 2, countingPrefs.commitCalls.get());
+
+        updater.setSuccess(steady, false);
+        assertEquals(2, countingPrefs.commitCalls.get());
+
+        // ensureNextBundleClearedIfMatches: fail the write and its rollback so repair stays pending.
+        countingPrefs.edit().putString("nextVersion", "queued0002").commit();
+        countingPrefs.resetCounters();
+        countingPrefs.remainingFailedCommits.set(2);
+        assertFalse(updater.ensureNextBundleClearedIfMatches("queued0002"));
+        assertEquals(2, countingPrefs.commitCalls.get());
+
+        updater.setSuccess(steady, false);
+        assertEquals(
+            "setSuccess must repair disk after failed ensureNextBundleClearedIfMatches commit and rollback",
+            3,
+            countingPrefs.commitCalls.get()
+        );
+
+        updater.setSuccess(steady, false);
+        assertEquals(3, countingPrefs.commitCalls.get());
+    }
+
+    @Test
+    public void getMissingBundleFilesReportsOversizedCurrentBundleFileMissing() throws Exception {
+        final File cacheRoot = temporary.newFolder("oversize_cache");
+        final File filesDir = temporary.newFolder("oversize_files");
+        final File currentBundle = new File(filesDir, "versions/oversize01");
+        assertTrue(currentBundle.mkdirs());
+        final long limit = DownloadService.MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES;
+        final File big = new File(currentBundle, "big.bin");
+        // Sparse, so it takes no disk space. Known SHA-256 of limit + 1 zero bytes.
+        final String hash = "7c40fe5ce847740d0f0d0cdde3949d6585804cdec3ae61a15b923165699c8137";
+        try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(big, "rw")) {
+            file.setLength(limit + 1);
+        }
+
+        final AssetManager assets = mock(AssetManager.class);
+        when(assets.open(anyString())).thenThrow(new FileNotFoundException("no asset"));
+        final Activity ctx = mock(Activity.class);
+        when(ctx.getCacheDir()).thenReturn(cacheRoot);
+        when(ctx.getFilesDir()).thenReturn(filesDir);
+        when(ctx.getAssets()).thenReturn(assets);
+
+        updater.activity = ctx;
+        updater.documentsDir = filesDir;
+        countingPrefs.edit().putString("serverBasePath", currentBundle.getCanonicalPath()).commit();
+
+        final JSONArray missing = updater.getMissingBundleFiles(new JSONArray().put(manifestEntry("big.bin", hash)), "");
+        assertEquals("Current-bundle files over MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES must be reported missing", 1, missing.length());
+        assertEquals("big.bin", missing.getJSONObject(0).getString("file_name"));
     }
 }
