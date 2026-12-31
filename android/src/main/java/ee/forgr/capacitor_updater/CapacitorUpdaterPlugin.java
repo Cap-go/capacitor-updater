@@ -872,16 +872,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
     private JSArray listPreviewInfos(final boolean cleanup) {
         synchronized (this.previewSessionsLock) {
             final JSONObject sessions = this.previewSessionsJson();
-            final Set<String> availableBundleIds = this.availableBundleIds();
-            final String currentBundleId = this.implementation.getCurrentBundle().getId();
             final JSArray previews = new JSArray();
-            final List<String> staleIds = new ArrayList<>();
-
             final JSONArray names = sessions.names();
             if (names == null) {
                 return previews;
             }
 
+            final Set<String> availableBundleIds = this.availableBundleIds();
+            final String currentBundleId = this.implementation.getCurrentBundle().getId();
+            final List<String> staleIds = new ArrayList<>();
             final List<JSObject> sortedPreviews = new ArrayList<>();
             for (int i = 0; i < names.length(); i++) {
                 final String id = names.optString(i, "");
@@ -4058,6 +4057,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     try {
                         final String previous = this.getStoredNativeBuildVersion();
                         final boolean nativeVersionChanged = !"".equals(previous) && !Objects.equals(this.currentBuildVersion, previous);
+                        if (nativeVersionChanged) {
+                            // A new native build may fix what made the bundle fail: let auto-update offer it again.
+                            this.implementation.clearFailedActivation();
+                        }
                         if (resetWhenUpdate && nativeVersionChanged) {
                             logger.info("New native build version detected: " + this.currentBuildVersion);
                             this.implementation.reset(true);
@@ -4271,8 +4274,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return;
             }
         }
+        final boolean changed = !url.equals(this.implementation.statsUrl);
         this.implementation.statsUrl = url;
-        this.implementation.resetStatsBackoff();
+        if (changed) this.implementation.resetStatsBackoff();
         call.resolve();
     }
 
@@ -4391,6 +4395,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                                 call.reject(errorMessage, "UNSETCHANNEL_FAILED", null, errorObj);
                             } else {
+                                CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
                                 if (CapacitorUpdaterPlugin.this._isAutoUpdateEnabled() && Boolean.TRUE.equals(triggerAutoUpdate)) {
                                     logger.info("Calling autoupdater after channel change!");
                                     // Check if download is already in progress (with timeout protection)
@@ -4461,6 +4466,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                                 call.reject(errorMessage, "SETCHANNEL_FAILED", null, errorObj);
                             } else {
+                                CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
                                 if (CapacitorUpdaterPlugin.this._isAutoUpdateEnabled() && Boolean.TRUE.equals(triggerAutoUpdate)) {
                                     logger.info("Calling autoupdater after channel change!");
                                     // Check if download is already in progress (with timeout protection)
@@ -5736,6 +5742,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("Set next id failed. Bundle " + id + " does not exist.");
                 call.reject("Set next id failed. Bundle " + id + " does not exist.");
             } else {
+                this.implementation.clearFailedActivation();
                 call.resolve(InternalUtils.mapToJSObject(this.implementation.getBundleInfo(id).toJSONMap()));
             }
         } catch (final Exception e) {
@@ -5859,6 +5866,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         call.reject("Reload failed after setting bundle " + id);
                     } else {
                         this.commitStagedTransition(transition);
+                        this.implementation.clearFailedActivation();
                         // The bundle is now active: it must not stay reported as the pending next bundle.
                         this.implementation.clearNextBundleIfCurrent();
                         logger.info("Bundle successfully set to " + id);
@@ -8011,6 +8019,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return;
                 }
                 if (outcome == ResetOutcome.APPLIED) {
+                    this.implementation.clearFailedActivation();
                     call.resolve();
                     return;
                 }
@@ -10375,6 +10384,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         }
                         final BundleInfo current = CapacitorUpdaterPlugin.this.implementation.getCurrentBundle();
                         final String latestVersionName = jsRes.getString("version");
+                        if ("builtin".equals(latestVersionName) || current.getVersionName().equals(latestVersionName)) {
+                            // The server moved away from the failed bundle: a later re-promotion may download it again.
+                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
+                        }
 
                         if ("builtin".equals(latestVersionName)) {
                             logger.info("Latest version is builtin");
@@ -10461,6 +10474,25 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         if (
                             latestVersionName != null && !latestVersionName.isEmpty() && !current.getVersionName().equals(latestVersionName)
                         ) {
+                            if (
+                                CapacitorUpdaterPlugin.this.implementation.isFailedActivationOffer(
+                                    latestVersionName,
+                                    CapacitorUpdaterPlugin.this.offeredZipChecksum(jsRes)
+                                )
+                            ) {
+                                logger.info(
+                                    "Latest bundle " + latestVersionName + " already failed to activate, skipping automatic download"
+                                );
+                                CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                    "Latest version already failed to activate",
+                                    latestVersionName,
+                                    current,
+                                    false,
+                                    plannedDirectUpdate,
+                                    downloadContext
+                                );
+                                return;
+                            }
                             // builtinMinimum also covers an already-downloaded bundle reused without a new download.
                             try {
                                 CapacitorUpdaterPlugin.this.implementation.requireVersionNotBelowBuiltin(latestVersionName);
@@ -11178,6 +11210,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.reportAppLaunchTimeout(current);
             this.implementation.sendStats("update_fail", current.getVersionName());
             this.implementation.setError(current);
+            // Remembered even when autoDeleteFailed removes the ERROR row, so auto-update does not loop on it.
+            this.implementation.markFailedActivation(current);
             this.performReset(true, false, true);
             if (CapacitorUpdaterPlugin.this.autoDeleteFailed && !current.isBuiltin()) {
                 final String failedId = current.getId();

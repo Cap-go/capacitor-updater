@@ -223,6 +223,10 @@ public class SessionKeyRequiredTest {
         assertFalse(CryptoCipher.isValidSessionKey("abc:"));
         assertFalse(CryptoCipher.isValidSessionKey(":xyz"));
         assertFalse(CryptoCipher.isValidSessionKey("invalid-format"));
+        assertFalse(CryptoCipher.isValidSessionKey("abc:def:"));
+        assertFalse(CryptoCipher.isValidSessionKey("abc::def"));
+        assertTrue(CryptoCipher.isValidSessionKey(" : "));
+        assertTrue(CryptoCipher.isValidSessionKey("iv:\u0301"));
         assertTrue(CryptoCipher.isValidSessionKey("abc:def"));
     }
 
