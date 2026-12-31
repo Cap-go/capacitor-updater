@@ -2917,12 +2917,12 @@ import UIKit
         return entry.hash.lowercased() == expectedHash.lowercased()
     }
 
-    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String, hashes: [String: BuiltinHashEntry]? = nil) -> Bool {
+    private func builtinFileMatches(_ builtinFilePath: URL, expectedHash: String) -> Bool {
         let basePath = builtinFolderURL().standardizedFileURL.path
         let filePath = builtinFilePath.standardizedFileURL.path
         if filePath.hasPrefix(basePath + "/") {
             let relativePath = String(filePath.dropFirst(basePath.count + 1))
-            if let verdict = builtinTableVerdict(relativePath: relativePath, fileURL: builtinFilePath, expectedHash: expectedHash, hashes: hashes ?? builtinHashes()) {
+            if let verdict = builtinTableVerdict(relativePath: relativePath, fileURL: builtinFilePath, expectedHash: expectedHash, hashes: builtinHashes()) {
                 return verdict
             }
         }
@@ -3446,7 +3446,6 @@ import UIKit
         }
 
         var operations: [Operation] = []
-        let builtinIndex = builtinHashes()
         let currentBundle = currentBundleRoot()
         let taskTracker = ActiveDownloadTaskTracker()
         let retries = ManifestRetries(
@@ -3476,7 +3475,7 @@ import UIKit
                         self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
                     }
                     // Try builtin
-                    else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash, hashes: builtinIndex) {
+                    else if self.builtinFileMatches(task.builtinFilePath, expectedHash: task.finalFileHash) {
                         try self.copyItemReplacing(from: task.builtinFilePath, to: task.destFilePath)
                         self.logger.debug("downloadManifest \(task.fileName) using builtin file \(id)")
                     }
