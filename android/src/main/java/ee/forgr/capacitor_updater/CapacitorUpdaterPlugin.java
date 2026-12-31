@@ -4057,6 +4057,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     try {
                         final String previous = this.getStoredNativeBuildVersion();
                         final boolean nativeVersionChanged = !"".equals(previous) && !Objects.equals(this.currentBuildVersion, previous);
+                        if (nativeVersionChanged) {
+                            // A new native build may fix what made the bundle fail: let auto-update offer it again.
+                            this.implementation.clearFailedActivation();
+                        }
                         if (resetWhenUpdate && nativeVersionChanged) {
                             logger.info("New native build version detected: " + this.currentBuildVersion);
                             this.implementation.reset(true);
@@ -4391,6 +4395,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                                 call.reject(errorMessage, "UNSETCHANNEL_FAILED", null, errorObj);
                             } else {
+                                CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
                                 if (CapacitorUpdaterPlugin.this._isAutoUpdateEnabled() && Boolean.TRUE.equals(triggerAutoUpdate)) {
                                     logger.info("Calling autoupdater after channel change!");
                                     // Check if download is already in progress (with timeout protection)
@@ -4461,6 +4466,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                                 call.reject(errorMessage, "SETCHANNEL_FAILED", null, errorObj);
                             } else {
+                                CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
                                 if (CapacitorUpdaterPlugin.this._isAutoUpdateEnabled() && Boolean.TRUE.equals(triggerAutoUpdate)) {
                                     logger.info("Calling autoupdater after channel change!");
                                     // Check if download is already in progress (with timeout protection)
@@ -5736,6 +5742,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 logger.error("Set next id failed. Bundle " + id + " does not exist.");
                 call.reject("Set next id failed. Bundle " + id + " does not exist.");
             } else {
+                this.implementation.clearFailedActivation();
                 call.resolve(InternalUtils.mapToJSObject(this.implementation.getBundleInfo(id).toJSONMap()));
             }
         } catch (final Exception e) {
@@ -5859,6 +5866,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         call.reject("Reload failed after setting bundle " + id);
                     } else {
                         this.commitStagedTransition(transition);
+                        this.implementation.clearFailedActivation();
                         // The bundle is now active: it must not stay reported as the pending next bundle.
                         this.implementation.clearNextBundleIfCurrent();
                         logger.info("Bundle successfully set to " + id);
@@ -8011,6 +8019,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     return;
                 }
                 if (outcome == ResetOutcome.APPLIED) {
+                    this.implementation.clearFailedActivation();
                     call.resolve();
                     return;
                 }
@@ -10375,6 +10384,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         }
                         final BundleInfo current = CapacitorUpdaterPlugin.this.implementation.getCurrentBundle();
                         final String latestVersionName = jsRes.getString("version");
+                        if ("builtin".equals(latestVersionName) || current.getVersionName().equals(latestVersionName)) {
+                            // The server moved away from the failed bundle: a later re-promotion may download it again.
+                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
+                        }
 
                         if ("builtin".equals(latestVersionName)) {
                             logger.info("Latest version is builtin");
@@ -10461,6 +10474,25 @@ public class CapacitorUpdaterPlugin extends Plugin {
                         if (
                             latestVersionName != null && !latestVersionName.isEmpty() && !current.getVersionName().equals(latestVersionName)
                         ) {
+                            if (
+                                CapacitorUpdaterPlugin.this.implementation.isFailedActivationOffer(
+                                    latestVersionName,
+                                    CapacitorUpdaterPlugin.this.offeredZipChecksum(jsRes)
+                                )
+                            ) {
+                                logger.info(
+                                    "Latest bundle " + latestVersionName + " already failed to activate, skipping automatic download"
+                                );
+                                CapacitorUpdaterPlugin.this.endBackGroundTaskWithNotif(
+                                    "Latest version already failed to activate",
+                                    latestVersionName,
+                                    current,
+                                    false,
+                                    plannedDirectUpdate,
+                                    downloadContext
+                                );
+                                return;
+                            }
                             // builtinMinimum also covers an already-downloaded bundle reused without a new download.
                             try {
                                 CapacitorUpdaterPlugin.this.implementation.requireVersionNotBelowBuiltin(latestVersionName);
@@ -11075,17 +11107,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     boolean installed = false;
                     boolean deferredForForeground = false;
                     try {
-                        if (!this.appInBackground) {
-                            deferredForForeground = true;
-                            logger.info("App returned to foreground before deferred install, keeping bundle queued");
-                            return;
-                        }
                         final CapgoUpdater.ResetState previousState;
                         final String previousBundleName;
                         final Long stagedSequence;
                         synchronized (this) {
                             previousState = this.implementation.captureResetState();
                             previousBundleName = this.implementation.getCurrentBundle().getVersionName();
+                            // Last, because the user can come back while this thread waits or reads the state above.
+                            if (!this.appInBackground) {
+                                deferredForForeground = true;
+                                logger.info("App returned to foreground before deferred install, keeping bundle queued");
+                                return;
+                            }
                             stagedSequence = this.stageBundleForReloadCapturingSequence(
                                 () -> this.implementation.setQueuedBundle(next),
                                 previousState,
@@ -11178,6 +11211,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
             this.reportAppLaunchTimeout(current);
             this.implementation.sendStats("update_fail", current.getVersionName());
             this.implementation.setError(current);
+            // Remembered even when autoDeleteFailed removes the ERROR row, so auto-update does not loop on it.
+            this.implementation.markFailedActivation(current);
             this.performReset(true, false, true);
             if (CapacitorUpdaterPlugin.this.autoDeleteFailed && !current.isBuiltin()) {
                 final String failedId = current.getId();
@@ -11382,7 +11417,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
-     * Check if the current activity is the main activity.
+     * Check if the current activity is the main activity: it stops while still on top of the app's most recent task,
+     * so the user left the app. The base intent only names the activity that started the task, which can be a splash,
+     * notification or deep link activity, so it is only compared with the top activity when our own task is unknown.
      * Used for activity-based foreground/background detection on Android < 14.
      * On Android 14+, topActivity returns null due to security restrictions, so we use
      * ProcessLifecycleOwner instead.
@@ -11396,11 +11433,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             android.app.ActivityManager.RecentTaskInfo runningTask = runningTasks.get(0).getTaskInfo();
-            String className = java.util.Objects.requireNonNull(runningTask.baseIntent.getComponent()).getClassName();
             if (runningTask.topActivity == null) {
                 return false;
             }
             String runningActivity = runningTask.topActivity.getClassName();
+            final Activity activity = this.getActivity();
+            // "taskId" needs API 29. "id" is the same number for a running task on every level, and -1 otherwise.
+            if (activity != null && activity.getTaskId() != -1 && runningTask.id != -1) {
+                // Another task of the app in front can show the same activity class.
+                // Android 8 and 9 report an activity-alias launcher by its alias, as getComponentName() does.
+                // An activity recreated for a configuration change stops while the user still looks at it.
+                return (
+                    runningTask.id == activity.getTaskId() &&
+                    !activity.isChangingConfigurations() &&
+                    (runningTask.topActivity.equals(activity.getComponentName()) || runningActivity.equals(activity.getClass().getName()))
+                );
+            }
+            String className = java.util.Objects.requireNonNull(runningTask.baseIntent.getComponent()).getClassName();
             return className.equals(runningActivity);
         } catch (NullPointerException e) {
             return false;

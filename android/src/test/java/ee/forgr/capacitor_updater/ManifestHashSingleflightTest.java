@@ -450,7 +450,7 @@ public class ManifestHashSingleflightTest {
             if (percent >= 0) {
                 progressUpdates.add(percent);
             }
-            return null;
+            return DownloadProgressTest.ProgressWrite.done();
         })
             .when(worker)
             .setProgressAsync(any(Data.class));

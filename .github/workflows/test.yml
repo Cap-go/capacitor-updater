@@ -2,7 +2,9 @@ name: Build source code and test it
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Called by bump_version.yml, github.workflow is "Bump version". A merge must not cancel the tests of the
+  # release before it: with frequent merges none would ever finish. The newest merge waits, and replaces a waiting one.
+  cancel-in-progress: ${{ github.workflow != 'Bump version' }}
 
 on:
   push:
@@ -21,7 +23,36 @@ env:
 permissions: {}
 
 jobs:
+  # At most five macOS jobs run at once for the whole organization. Pull requests
+  # that cannot affect iOS skip them. Every other event runs everything.
+  changes:
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    outputs:
+      ios: ${{ steps.ios.outputs.ios }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          # The merge commit and its first parent, the base branch.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check whether iOS jobs are needed
+        id: ios
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ios=true
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            ios=$(git diff --name-only --no-renames -z HEAD^1 HEAD | bash scripts/ci/needs-ios.sh)
+          fi
+          echo "ios=$ios" | tee -a "$GITHUB_OUTPUT"
+
   check_wiring:
+    needs: changes
     permissions:
       contents: read
     timeout-minutes: 10
@@ -29,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(needs.changes.outputs.ios == 'false' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out
@@ -215,6 +246,8 @@ jobs:
         run: ./gradlew compileDebugUnitTestJavaWithJavac
 
   build_ios:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
     # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
@@ -263,6 +296,8 @@ jobs:
           CAPACITOR_PLATFORM_NAME=ios CAPACITOR_CONFIG='{}' node scripts/configure-dependencies.mjs
 
   verify_packed_ios:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
     # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
@@ -286,6 +321,8 @@ jobs:
         run: CAPGO_VERIFY_PACKED_SKIP_BUILD=1 bash ./.github/scripts/verify-packed-example.sh ios
 
   test_ios_build:
+    needs: changes
+    if: needs.changes.outputs.ios != 'false'
     permissions:
       contents: read
     # Keep compilation separate from simulator startup and test teardown under the same hard cap.
@@ -403,9 +440,11 @@ jobs:
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/BuiltinHashesTests
               -only-testing:CapacitorUpdaterPluginTests/BundleHardeningTests
+              -only-testing:CapacitorUpdaterPluginTests/BundleInfoCacheTests
               -only-testing:CapacitorUpdaterPluginTests/CapgoSemanticVersionTests
               -only-testing:CapacitorUpdaterPluginTests/ChecksumRequiredTests
               -only-testing:CapacitorUpdaterPluginTests/CurrentBundleReuseTests
+              -only-testing:CapacitorUpdaterPluginTests/DeviceIdHelperFastPathTests
           - shard: rest-b
             parallel_testing: '0'
             select: >-
@@ -680,7 +719,8 @@ jobs:
     permissions:
       contents: read
       actions: write
-    needs: maestro_web_assets
+    needs: [changes, maestro_web_assets]
+    if: needs.changes.outputs.ios != 'false'
     timeout-minutes: 10
     runs-on: macOS-latest
     name: Build iOS Maestro apps
@@ -1087,7 +1127,8 @@ jobs:
     permissions:
       contents: read
       actions: write
-    needs: maestro_web_assets
+    needs: [changes, maestro_web_assets]
+    if: needs.changes.outputs.ios != 'false'
     timeout-minutes: 10
     runs-on: macOS-latest
     name: Build iOS Maestro edge case apps
