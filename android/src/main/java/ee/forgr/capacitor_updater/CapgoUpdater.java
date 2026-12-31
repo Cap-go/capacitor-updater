@@ -46,6 +46,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -340,6 +341,8 @@ public class CapgoUpdater {
         final long size;
         final long lastModifiedNanos;
         final Object fileKey;
+        // The bytes behind this stamp. Metadata alone misses in-place edits that keep size and mtime.
+        final byte[] content;
 
         PendingStatsFileStamp(
             final String path,
@@ -348,11 +351,36 @@ public class CapgoUpdater {
             final long lastModifiedNanos,
             final Object fileKey
         ) {
+            this(path, writeGeneration, size, lastModifiedNanos, fileKey, null);
+        }
+
+        private PendingStatsFileStamp(
+            final String path,
+            final long writeGeneration,
+            final long size,
+            final long lastModifiedNanos,
+            final Object fileKey,
+            final byte[] content
+        ) {
             this.path = path;
             this.writeGeneration = writeGeneration;
             this.size = size;
             this.lastModifiedNanos = lastModifiedNanos;
             this.fileKey = fileKey;
+            this.content = content;
+        }
+
+        PendingStatsFileStamp withContent(final byte[] bytes) {
+            return new PendingStatsFileStamp(path, writeGeneration, size, lastModifiedNanos, fileKey, bytes);
+        }
+
+        boolean matchesFile(final File file) {
+            if (content == null || !matches(readPendingStatsFileStamp(file, writeGeneration))) return false;
+            try {
+                return Arrays.equals(content, Files.readAllBytes(file.toPath()));
+            } catch (IOException | SecurityException | OutOfMemoryError ignored) {
+                return false;
+            }
         }
 
         boolean matches(final PendingStatsFileStamp other) {
@@ -7266,7 +7294,7 @@ public class CapgoUpdater {
                 }
                 final PendingStatsFileStamp stamp =
                     backupDeletedOrAbsent && before != null && before.matches(readPendingStatsFileStamp(file, pendingStatsWriteGeneration))
-                        ? before
+                        ? before.withContent(raw.getBytes(StandardCharsets.UTF_8))
                         : null;
                 boolean hadMalformed = false;
                 final int restoredCount;
@@ -7713,7 +7741,7 @@ public class CapgoUpdater {
         ) {
             return false;
         }
-        return emptyStamp.matches(readPendingStatsFileStamp(file, emptyStamp.writeGeneration));
+        return emptyStamp.matchesFile(file);
     }
 
     private boolean matchesPersistedStatsStampLocked(final File file) {
@@ -7721,7 +7749,7 @@ public class CapgoUpdater {
         if (stamp == null || stamp.writeGeneration != pendingStatsWriteGeneration || !stamp.path.equals(file.getAbsolutePath())) {
             return false;
         }
-        return stamp.matches(readPendingStatsFileStamp(file, stamp.writeGeneration));
+        return stamp.matchesFile(file);
     }
 
     private JSONArray persistStatsQueue(final boolean force, final List<QueuedStatsEvent> handoff, final boolean needResult) {
@@ -7906,7 +7934,8 @@ public class CapgoUpdater {
             out.flush();
             // Rename preserves the staged inode and mtime. A subsequent stat of the destination
             // could instead describe a replacement published by another process.
-            final PendingStatsFileStamp written = readPendingStatsFileStamp(tmp, file, pendingStatsWriteGeneration + 1);
+            final PendingStatsFileStamp stagedStamp = readPendingStatsFileStamp(tmp, file, pendingStatsWriteGeneration + 1);
+            final PendingStatsFileStamp written = stagedStamp == null ? null : stagedStamp.withContent(bytes);
             if (tmp.renameTo(file)) {
                 return written;
             }

@@ -622,6 +622,37 @@ public class StatsRetryBackoffTest {
 
     @Test
     @Config(sdk = 28)
+    public void equalSizeInPlaceRewriteRestoringExactTimeIsPersisted() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        final Path path = pendingFile().toPath();
+        Files.writeString(path, "[{\"action\":\"aaa\"}]");
+        final FileTime before = Files.getLastModifiedTime(path);
+        updater.restorePendingStats();
+        // Same inode, size and exact modification time: only the bytes differ.
+        Files.writeString(path, "[{\"action\":\"bbb\"}]");
+        Files.setLastModifiedTime(path, before);
+        assertEquals(before, Files.getLastModifiedTime(path));
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
+    public void equalSizeInPlaceRewriteAfterOwnWriteRestoringExactTimeIsPersisted() throws Exception {
+        final CapgoUpdater updater = newUpdater();
+        updater.enqueuePendingStatsEventForTests("aaa");
+        updater.persistPendingStats();
+        final Path path = pendingFile().toPath();
+        final String written = Files.readString(path);
+        final FileTime before = Files.getLastModifiedTime(path);
+        Files.writeString(path, written.replace("aaa", "bbb"));
+        Files.setLastModifiedTime(path, before);
+        updater.persistPendingStats();
+        assertEquals(List.of("aaa"), persistedActions());
+    }
+
+    @Test
+    @Config(sdk = 28)
     public void equalSizeReplacementWithIdenticalTimeInvalidatesStampByIdentity() throws Exception {
         final CapgoUpdater updater = newUpdater();
         final Path path = pendingFile().toPath();

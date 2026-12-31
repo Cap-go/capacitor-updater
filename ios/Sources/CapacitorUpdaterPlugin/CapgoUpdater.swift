@@ -155,6 +155,8 @@ import UIKit
     private var statsRetryAt: TimeInterval = 0
     /// Monotonic clock for the retry backoff, so wall clock changes cannot stretch it. Replaced in unit tests only.
     internal var statsBackoffClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Runs between the pending stats restore read and its second stamp. Unit tests only.
+    internal var afterPendingStatsReadForTests: (() -> Void)?
     // Replaced in unit tests only.
     internal var manifestRetryClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     internal var manifestRetryPause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
@@ -182,8 +184,15 @@ import UIKit
 
     private enum PendingStatsDiskState {
         case unknown
-        case cleanEmpty(stamp: PendingStatsFileStamp?)
-        case cleanNonEmpty(PendingStatsFileStamp)
+        // content holds the bytes behind the stamp. Metadata alone misses in-place edits that keep size and mtime.
+        case cleanEmpty(stamp: PendingStatsFileStamp?, content: Data?)
+        case cleanNonEmpty(PendingStatsFileStamp, content: Data)
+    }
+
+    /// Caller must hold pendingStatsFileWriteLock.
+    private static func pendingStatsFileContentMatches(path: String, expected: Data?) -> Bool {
+        guard let expected else { return false }
+        return (try? Data(contentsOf: URL(fileURLWithPath: path))) == expected
     }
 
     // Leaf lock shared across all CapgoUpdater instances in the process to serialize
@@ -6711,17 +6720,23 @@ import UIKit
         let filePath = fileURL.path
         CapgoUpdater.pendingStatsFileWriteLock.lock()
         let fileExists = FileManager.default.fileExists(atPath: filePath)
-        let rawData = fileExists ? (try? Data(contentsOf: fileURL)) : nil
         let writeGen = CapgoUpdater.pendingStatsWriteGeneration
-        let stamp = rawData != nil
+        // Keep the stamp only if the file did not change while it was read.
+        let stampBefore = fileExists
             ? CapgoUpdater.readPendingStatsFileStamp(directory: rootDir, path: filePath, writeGeneration: writeGen)
             : nil
+        let rawData = fileExists ? (try? Data(contentsOf: fileURL)) : nil
+        afterPendingStatsReadForTests?()
+        let stampAfter = rawData != nil
+            ? CapgoUpdater.readPendingStatsFileStamp(directory: rootDir, path: filePath, writeGeneration: writeGen)
+            : nil
+        let stamp = stampBefore == stampAfter ? stampAfter : nil
         CapgoUpdater.pendingStatsFileWriteLock.unlock()
 
         guard fileExists else {
             statsQueueLock.lock()
             if statsInFlight.isEmpty && statsQueue.isEmpty && !statsUnsaved {
-                pendingStatsDiskState = .cleanEmpty(stamp: nil)
+                pendingStatsDiskState = .cleanEmpty(stamp: nil, content: nil)
             }
             statsQueueLock.unlock()
             statsPersistLock.unlock()
@@ -6745,7 +6760,8 @@ import UIKit
         updatePendingStatsDiskStateAfterRestore(
             wasEmpty: wasEmpty,
             restoredEventCount: events.count,
-            stamp: stamp
+            stamp: stamp,
+            content: data
         )
         statsQueueLock.unlock()
         statsPersistLock.unlock()
@@ -6760,13 +6776,14 @@ import UIKit
     private func updatePendingStatsDiskStateAfterRestore(
         wasEmpty: Bool,
         restoredEventCount: Int,
-        stamp: PendingStatsFileStamp?
+        stamp: PendingStatsFileStamp?,
+        content: Data
     ) {
         if wasEmpty && !statsUnsaved {
             if restoredEventCount == 0 {
-                pendingStatsDiskState = stamp.map { .cleanEmpty(stamp: $0) } ?? .unknown
+                pendingStatsDiskState = stamp.map { .cleanEmpty(stamp: $0, content: content) } ?? .unknown
             } else if restoredEventCount <= CapgoUpdater.maxPendingStats, let stamp {
-                pendingStatsDiskState = .cleanNonEmpty(stamp)
+                pendingStatsDiskState = .cleanNonEmpty(stamp, content: content)
             } else {
                 pendingStatsDiskState = .unknown
             }
@@ -6788,7 +6805,7 @@ import UIKit
     private func writePendingStatsFile(
         events: [StatsEvent],
         root: URL
-    ) -> (stamp: PendingStatsFileStamp?, succeeded: Bool) {
+    ) -> (stamp: PendingStatsFileStamp?, content: Data?, succeeded: Bool) {
         let fileURL = root.appendingPathComponent(pendingStatsFileName)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -6812,7 +6829,7 @@ import UIKit
                     path: fileURL.path,
                     writeGeneration: writeGen
                 )
-                return (stamp, true)
+                return (stamp, data, true)
             } catch {
                 CapgoUpdater.pendingStatsWriteGeneration &+= 1
                 throw error
@@ -6820,7 +6837,7 @@ import UIKit
         } catch {
             logger.error("Failed to persist stats queue")
             logger.debug("Error: \(error.localizedDescription)")
-            return (nil, false)
+            return (nil, nil, false)
         }
     }
 
@@ -6841,10 +6858,13 @@ import UIKit
     /// Returns true if on-disk state matches a clean empty queue (caller holds statsPersistLock).
     private func canSkipCleanEmptyPendingStats(rootDir: URL, cachedState: PendingStatsDiskState) -> Bool {
         let cachedStamp: PendingStatsFileStamp?
-        if case let .cleanEmpty(stamp) = cachedState, stamp?.directory == rootDir {
+        let cachedContent: Data?
+        if case let .cleanEmpty(stamp, content) = cachedState, stamp?.directory == rootDir {
             cachedStamp = stamp
+            cachedContent = content
         } else {
             cachedStamp = nil
+            cachedContent = nil
         }
         let filePath = cachedStamp?.path ?? rootDir.appendingPathComponent(pendingStatsFileName).path
         CapgoUpdater.pendingStatsFileWriteLock.lock()
@@ -6854,14 +6874,18 @@ import UIKit
             path: filePath,
             writeGeneration: currentGen
         )
+        let matchesDisk = diskStamp == nil || (
+            cachedStamp != nil && cachedStamp?.writeGeneration == currentGen && diskStamp == cachedStamp &&
+                CapgoUpdater.pendingStatsFileContentMatches(path: filePath, expected: cachedContent)
+        )
         CapgoUpdater.pendingStatsFileWriteLock.unlock()
-        guard diskStamp == nil || (cachedStamp != nil && cachedStamp?.writeGeneration == currentGen && diskStamp == cachedStamp) else {
+        guard matchesDisk else {
             return false
         }
         statsQueueLock.lock()
         let stillCleanEmpty = statsInFlight.isEmpty && statsQueue.isEmpty && !statsUnsaved
         if stillCleanEmpty && diskStamp == nil {
-            pendingStatsDiskState = .cleanEmpty(stamp: nil)
+            pendingStatsDiskState = .cleanEmpty(stamp: nil, content: nil)
         }
         statsQueueLock.unlock()
         return stillCleanEmpty
@@ -6882,7 +6906,7 @@ import UIKit
             return canSkipCleanEmptyPendingStats(rootDir: rootDir, cachedState: cachedState)
         }
 
-        guard case let .cleanNonEmpty(stamp) = cachedState, stamp.directory == rootDir else {
+        guard case let .cleanNonEmpty(stamp, content) = cachedState, stamp.directory == rootDir else {
             return false
         }
         CapgoUpdater.pendingStatsFileWriteLock.lock()
@@ -6892,7 +6916,8 @@ import UIKit
                 directory: rootDir,
                 path: stamp.path,
                 writeGeneration: currentGen
-            ) == stamp
+            ) == stamp &&
+            CapgoUpdater.pendingStatsFileContentMatches(path: stamp.path, expected: content)
         CapgoUpdater.pendingStatsFileWriteLock.unlock()
         guard matchesDisk else {
             return false
@@ -6922,9 +6947,9 @@ import UIKit
         let result = writePendingStatsFile(events: events, root: rootDir)
         if result.succeeded {
             if events.isEmpty {
-                pendingStatsDiskState = result.stamp.map { .cleanEmpty(stamp: $0) } ?? .unknown
-            } else if let stamp = result.stamp {
-                pendingStatsDiskState = .cleanNonEmpty(stamp)
+                pendingStatsDiskState = result.stamp.map { .cleanEmpty(stamp: $0, content: result.content) } ?? .unknown
+            } else if let stamp = result.stamp, let content = result.content {
+                pendingStatsDiskState = .cleanNonEmpty(stamp, content: content)
             } else {
                 pendingStatsDiskState = .unknown
             }

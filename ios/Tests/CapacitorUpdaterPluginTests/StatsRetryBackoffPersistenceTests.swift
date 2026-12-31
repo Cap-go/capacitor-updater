@@ -93,6 +93,40 @@ extension StatsRetryBackoffTests {
         XCTAssertEqual(try persistedActions(), [])
     }
 
+    func testInPlaceEditPreservingSizeAndModificationTimeIsPersisted() throws {
+        respond(200)
+        try Data("[{\"action\":\"aaa\",\"timestamp\":1}]".utf8).write(to: statsFile)
+        let updater = makeUpdater()
+        updater.restorePendingStats()
+        let savedDate = try XCTUnwrap(modificationDate())
+
+        // Same inode, size and modification time: only the bytes differ.
+        let handle = try FileHandle(forWritingTo: statsFile)
+        try handle.write(contentsOf: Data("[{\"action\":\"bbb\",\"timestamp\":1}]".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: savedDate], ofItemAtPath: statsFile.path)
+        XCTAssertEqual(try modificationDate(), savedDate)
+
+        updater.persistPendingStats()
+        XCTAssertEqual(try persistedActions(), ["aaa"])
+    }
+
+    func testRestoreDoesNotCacheAStampForAFileReplacedDuringTheRead() throws {
+        respond(200)
+        try Data("[{\"action\":\"aaa\",\"timestamp\":1}]".utf8).write(to: statsFile)
+        let updater = makeUpdater()
+        let replacement = statsDirectory.appendingPathComponent("replacement.json")
+        try Data("[{\"action\":\"bbb\",\"timestamp\":1}]".utf8).write(to: replacement)
+        updater.afterPendingStatsReadForTests = { [statsFile] in
+            _ = rename(replacement.path, statsFile.path)
+        }
+        updater.restorePendingStats()
+        updater.afterPendingStatsReadForTests = nil
+
+        updater.persistPendingStats()
+        XCTAssertEqual(try persistedActions(), ["aaa"])
+    }
+
     func testMultiInstancePersistDoesNotCacheOtherInstanceStamp() throws {
         respond(500)
         let first = makeUpdater()
