@@ -4,6 +4,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import ee.forgr.capacitor_updater.Compat.Consumer;
+import ee.forgr.capacitor_updater.Compat.LongSupplier;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -12,8 +14,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Consumer;
-import java.util.function.LongSupplier;
 import org.junit.Test;
 
 /**
@@ -990,7 +990,7 @@ public class PageTransitionEventGateTest {
         final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000L);
         final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
         final List<String> delivered = new ArrayList<>();
-        final java.util.function.Consumer<String> deliver = delivered::add;
+        final Compat.Consumer<String> deliver = delivered::add;
         final long id = clocked.hold(SHORT_MS);
         assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(id, deliver));
         clocked.navigationStarted(id);
@@ -1004,7 +1004,7 @@ public class PageTransitionEventGateTest {
         now.addAndGet(1);
         // As the plugin calls it: the immediate callback sends only the offered event, the drain sends
         // the held ones.
-        final java.util.function.Consumer<String> immediate = (event) -> delivered.add("now:after");
+        final Compat.Consumer<String> immediate = (event) -> delivered.add("now:after");
         assertFalse(clocked.offerOrDeliver("after", immediate, deliver));
         assertEquals(java.util.Arrays.asList("held", "still held", "now:after"), delivered);
         assertFalse(clocked.isHolding());
@@ -1016,7 +1016,7 @@ public class PageTransitionEventGateTest {
         final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000L);
         final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
         final List<String> delivered = new ArrayList<>();
-        final java.util.function.Consumer<String> deliver = delivered::add;
+        final Compat.Consumer<String> deliver = delivered::add;
         final long id = clocked.hold(SHORT_MS);
         assertEquals(PageTransitionEventGate.Admission.HELD, clocked.admitDispatch(id, deliver));
         clocked.navigationStarted(id);
@@ -1024,7 +1024,7 @@ public class PageTransitionEventGateTest {
         now.addAndGet(TimeUnit.MILLISECONDS.toNanos(SHORT_MS));
         // A retained event Capacitor replays after the deadline ends the expired load, and still goes
         // out before the events emitted during the hold, once, through the drain.
-        final java.util.function.Consumer<String> immediate = (event) -> delivered.add("now:" + event);
+        final Compat.Consumer<String> immediate = (event) -> delivered.add("now:" + event);
         assertFalse(clocked.offerReplayOrDeliver("replayed", immediate, deliver));
         assertEquals(java.util.Arrays.asList("replayed", "held"), delivered);
         assertFalse(clocked.isHolding());
@@ -1035,7 +1035,7 @@ public class PageTransitionEventGateTest {
         final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000L);
         final PageTransitionEventGate<String> clocked = new PageTransitionEventGate<>(now::get);
         final List<String> delivered = new ArrayList<>();
-        final java.util.function.Consumer<String> deliver = delivered::add;
+        final Compat.Consumer<String> deliver = delivered::add;
         // The reload's own load ended before it dispatched, so the hold is gone and it loads UNHELD.
         final long id = clocked.hold(SHORT_MS);
         clocked.releaseUndispatched(id, deliver);
@@ -1045,7 +1045,7 @@ public class PageTransitionEventGateTest {
         // Its page never starts. Past its deadline, a retained event Capacitor replays (and already took
         // out of its retained queue) ends the expired load and goes out at once: no hold is left to drain it.
         now.addAndGet(TimeUnit.MILLISECONDS.toNanos(SHORT_MS));
-        final java.util.function.Consumer<String> immediate = (event) -> delivered.add("now:" + event);
+        final Compat.Consumer<String> immediate = (event) -> delivered.add("now:" + event);
         assertFalse(clocked.offerReplayOrDeliver("replayed", immediate, deliver));
         assertEquals(java.util.Arrays.asList("now:replayed"), delivered);
         assertFalse(clocked.isHolding());

@@ -10,7 +10,7 @@
 -keep class ee.forgr.capacitor_updater.CapacitorUpdaterPlugin$* { *; }
 
 # Splash automation calls other plugins through PluginHandle; Capacitor may route that by name, so keep invoke.
--keepclassmembers class * implements com.getcapacitor.PluginHandle {
+-keepclassmembers class com.getcapacitor.PluginHandle {
     public void invoke(java.lang.String, com.getcapacitor.PluginCall);
 }
 
@@ -27,13 +27,16 @@
     <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
-# Document start script support reflects WebViewFeature and WebViewCompat by name on older API levels.
--keepclassmembers class androidx.webkit.WebViewFeature {
+# Document start script support reflects WebViewFeature, WebViewCompat, and ScriptHandler by name on older API levels.
+-keep class androidx.webkit.WebViewFeature {
     public static final java.lang.String DOCUMENT_START_SCRIPT;
     public static boolean isFeatureSupported(java.lang.String);
 }
 -keep class androidx.webkit.WebViewCompat {
-    public static void addDocumentStartJavaScript(android.webkit.WebView, java.lang.String, java.util.Set);
+    public static androidx.webkit.ScriptHandler addDocumentStartJavaScript(android.webkit.WebView, java.lang.String, java.util.Set);
+}
+-keepclassmembers class * implements androidx.webkit.ScriptHandler {
+    public void remove();
 }
 
 # WorkManager constructs these worker classes by class object or class name at runtime.
@@ -43,6 +46,9 @@
 -keepclassmembers class ee.forgr.capacitor_updater.HeadlessUpdateWorker {
     <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+
+# WorkManager (via Room) builds WorkDatabase_Impl reflectively; Room's own rule keeps the class but not its no-arg constructor under R8 full mode.
+-keep class * extends androidx.room.RoomDatabase { <init>(); }
 
 # Used by Capacitor and androidx APIs that read annotations and generic types at runtime.
 -keepattributes *Annotation*, Signature

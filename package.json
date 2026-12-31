@@ -1,6 +1,6 @@
 {
   "name": "@capgo/capacitor-updater",
-  "version": "5.54.22",
+  "version": "5.54.23",
   "license": "MPL-2.0",
   "description": "Live update for capacitor apps",
   "main": "dist/plugin.cjs.js",
@@ -52,7 +52,8 @@
   "scripts": {
     "verify": "bun run verify:ios && bun run verify:android && bun run verify:web",
     "verify:ios": "xcodebuild -scheme CapgoCapacitorUpdater -destination generic/platform=iOS",
-    "verify:android": "bash scripts/verify-android.sh",
+    "verify:android": "bun run check:android-gradle10 && bash scripts/verify-android.sh",
+    "check:android-gradle10": "bun scripts/check-android-gradle10.mjs",
     "verify:web": "bun run build",
     "native:compile": "./scripts/native-platform.sh compile all",
     "native:compile:ios": "./scripts/native-platform.sh compile ios",
@@ -102,7 +103,7 @@
     "@capacitor/core": "^5.0.0",
     "@capacitor/docgen": "^0.3.0",
     "@capacitor/ios": "^5.0.0",
-    "@capgo/cli": "8.116.0",
+    "@capgo/cli": "8.132.5",
     "@ionic/eslint-config": "^0.5.0",
     "@typescript-eslint/eslint-plugin": "^8.70.0",
     "@typescript-eslint/parser": "^8.70.0",

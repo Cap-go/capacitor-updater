@@ -5,6 +5,10 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -13,16 +17,22 @@ import static org.mockito.Mockito.when;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.os.Looper;
 import com.getcapacitor.PluginConfig;
+import java.io.IOException;
 import java.lang.reflect.Method;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.Shadows;
+import org.robolectric.annotation.LooperMode;
 
 @RunWith(RobolectricTestRunner.class)
 public class HeadlessUpdateTest {
@@ -30,15 +40,16 @@ public class HeadlessUpdateTest {
     @After
     public void resetInstanceFlag() {
         synchronized (CapacitorUpdaterPlugin.INSTANCE_LOADED_LOCK) {
-            CapacitorUpdaterPlugin.instanceLoaded = false;
+            CapacitorUpdaterPlugin.registerLoadedPlugin(null);
         }
+        Http3.resetForTest();
         DownloadService.setHttpsOnly(true);
         DownloadService.setAllowHttpsToHttpRedirect(false);
         DownloadService.setLogger(null);
         DownloadWorkerManager.setLogger(null);
     }
 
-    private static PluginConfig config(final String autoUpdate, final boolean autoUpdateBool, final String directUpdate) {
+    private static PluginConfig config(final String autoUpdate, final boolean autoUpdateBool, final String directUpdate) throws Exception {
         final PluginConfig config = mock(PluginConfig.class);
         when(config.getString("autoUpdate", null)).thenReturn(autoUpdate);
         when(config.getBoolean("autoUpdate", true)).thenReturn(autoUpdateBool);
@@ -48,12 +59,18 @@ public class HeadlessUpdateTest {
     }
 
     @Test
-    public void autoUpdateModeMatchesThePluginConfig() {
+    public void autoUpdateModeMatchesThePluginConfig() throws Exception {
         assertEquals("onlyDownload", CapacitorUpdaterPlugin.autoUpdateModeFromConfig(config("onlyDownload", true, null), null));
         assertEquals("off", CapacitorUpdaterPlugin.autoUpdateModeFromConfig(config("false", true, null), null));
         assertEquals("atBackground", CapacitorUpdaterPlugin.autoUpdateModeFromConfig(config(null, true, null), null));
-        assertEquals("atInstall", CapacitorUpdaterPlugin.autoUpdateModeFromConfig(config(null, true, "atInstall"), null));
+        assertEquals("atInstall", CapacitorUpdaterPlugin.autoUpdateModeFromConfig(config("atInstall", true, null), null));
         assertEquals("off", CapacitorUpdaterPlugin.autoUpdateModeFromConfig(config(null, false, null), null));
+    }
+
+    @Test
+    public void legacyDirectUpdateConfigStillSelectsTheMode() throws Exception {
+        assertEquals("atInstall", CapacitorUpdaterPlugin.autoUpdateModeFromConfig(config(null, true, "atInstall"), null));
+        assertEquals("always", CapacitorUpdaterPlugin.autoUpdateModeFromConfig(config("always", true, null), null));
     }
 
     private static CapgoUpdater updaterWithDelays(final String delays) {
@@ -72,6 +89,42 @@ public class HeadlessUpdateTest {
 
         assertTrue(HeadlessUpdateWorker.applyIfNoUi(updater, bundle, new Logger("test")));
         verify(updater).setNextBundle(null);
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    public void completedHeadlessDownloadDelegatesToCurrentBackgroundInstallGuard() {
+        CapacitorUpdaterPlugin plugin = mock(CapacitorUpdaterPlugin.class);
+        when(plugin.getConfig()).thenReturn(mock(PluginConfig.class));
+        CapacitorUpdaterPlugin.registerLoadedPlugin(plugin);
+        CapgoUpdater owner = updaterWithDelays("[]");
+        BundleInfo bundle = new BundleInfo("id1", "1.0.1", BundleStatus.PENDING, "", "");
+        CapgoUpdater.deleteLock.lock();
+        try {
+            assertFalse(HeadlessUpdateWorker.applyIfNoUi(owner, bundle, new Logger("test")));
+            verify(plugin, never()).installNextIfInBackground();
+        } finally {
+            CapgoUpdater.deleteLock.unlock();
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        verify(plugin).installNextIfInBackground();
+        verify(owner, never()).set(any(BundleInfo.class));
+    }
+
+    @Test
+    @LooperMode(LooperMode.Mode.PAUSED)
+    public void queuedNotificationUsesThePluginStillLoadedAtDispatch() {
+        CapacitorUpdaterPlugin previous = mock(CapacitorUpdaterPlugin.class);
+        CapacitorUpdaterPlugin current = mock(CapacitorUpdaterPlugin.class);
+        when(previous.getConfig()).thenReturn(mock(PluginConfig.class));
+        when(current.getConfig()).thenReturn(mock(PluginConfig.class));
+        CapacitorUpdaterPlugin.registerLoadedPlugin(previous);
+        BundleInfo bundle = new BundleInfo("id1", "1.0.1", BundleStatus.PENDING, "", "");
+        assertFalse(HeadlessUpdateWorker.applyIfNoUi(updaterWithDelays("[]"), bundle, new Logger("test")));
+        CapacitorUpdaterPlugin.registerLoadedPlugin(current);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        verify(previous, never()).installNextIfInBackground();
+        verify(current).installNextIfInBackground();
     }
 
     @Test
@@ -106,6 +159,62 @@ public class HeadlessUpdateTest {
     }
 
     @Test
+    public void reusedBundleBelowTheNativeVersionIsNotQueued() throws Exception {
+        final CapgoUpdater updater = updaterWithDelays("[]");
+        final BundleInfo existing = new BundleInfo("id1", "1.0.0", BundleStatus.SUCCESS, new Date(), "");
+        doThrow(new IOException("Bundle version 1.0.0 is below native version 2.0.0 (builtinMinimum)"))
+            .when(updater)
+            .requireVersionNotBelowBuiltin("1.0.0");
+
+        assertEquals("skipped", HeadlessUpdateWorker.reuseDownloadedBundle(updater, existing, "1.0.0", true, new Logger("test")));
+        verify(updater, never()).setNextBundle(any());
+        verify(updater, never()).set(any(BundleInfo.class));
+    }
+
+    @Test
+    public void reusedBundleAllowedByTheGateIsQueuedAndInstalled() throws Exception {
+        final CapgoUpdater updater = updaterWithDelays("[]");
+        final BundleInfo existing = new BundleInfo("id1", "2.0.0", BundleStatus.SUCCESS, new Date(), "");
+        when(updater.canSet(existing)).thenReturn(true);
+        when(updater.setNextBundle("id1")).thenReturn(true);
+        when(updater.set(existing)).thenReturn(true);
+
+        assertEquals("installed", HeadlessUpdateWorker.reuseDownloadedBundle(updater, existing, "2.0.0", true, new Logger("test")));
+        verify(updater).requireVersionNotBelowBuiltin("2.0.0");
+        assertEquals("downloaded", HeadlessUpdateWorker.reuseDownloadedBundle(updater, existing, "2.0.0", false, new Logger("test")));
+    }
+
+    @Test
+    public void onlyDownloadedBundlesAreReused() {
+        final CapgoUpdater updater = updaterWithDelays("[]");
+        final Logger logger = new Logger("test");
+        assertNull(HeadlessUpdateWorker.reuseDownloadedBundle(updater, null, "2.0.0", true, logger));
+        final BundleInfo downloading = new BundleInfo("id1", "2.0.0", BundleStatus.DOWNLOADING, new Date(), "");
+        assertNull(HeadlessUpdateWorker.reuseDownloadedBundle(updater, downloading, "2.0.0", true, logger));
+    }
+
+    /** Runs HeadlessUpdateWorker#configure with a config that returns each key's default unless overridden. */
+    private static CapgoUpdater configuredUpdater(final Boolean builtinMinimum) throws Exception {
+        final PluginConfig config = mock(PluginConfig.class);
+        when(config.getBoolean(anyString(), anyBoolean())).thenAnswer((invocation) -> invocation.getArgument(1));
+        when(config.getString(anyString(), any())).thenAnswer((invocation) -> invocation.getArgument(1));
+        when(config.getInt(anyString(), anyInt())).thenAnswer((invocation) -> invocation.getArgument(1));
+        if (builtinMinimum != null) {
+            when(config.getBoolean("builtinMinimum", false)).thenReturn(builtinMinimum);
+        }
+        final Logger logger = new Logger("test");
+        final CapgoUpdater updater = new CapgoUpdater(logger);
+        invokeHeadlessConfigureWith("headless-config-test", config, logger, updater);
+        return updater;
+    }
+
+    @Test
+    public void configureAppliesTheBuiltinMinimumDefaultAndOptIn() throws Exception {
+        assertFalse(configuredUpdater(null).builtinMinimum);
+        assertTrue(configuredUpdater(true).builtinMinimum);
+    }
+
+    @Test
     public void detectsAPendingNativeUpdate() {
         final SharedPreferences prefs = mock(SharedPreferences.class);
         when(prefs.getString("LatestNativeBuildVersion", "")).thenReturn("41");
@@ -134,6 +243,18 @@ public class HeadlessUpdateTest {
         assertFalse(updater.httpsOnly);
         assertFalse(DownloadService.httpsOnly);
         assertTrue(DownloadService.isAllowHttpsToHttpRedirect());
+    }
+
+    @Test
+    public void configureDefaultsBuiltinMinimumOffForPreviewContainerApps() throws Exception {
+        final PluginConfig config = mockHeadlessPluginConfig();
+        when(config.getBoolean("allowPreview", false)).thenReturn(true);
+        when(config.getBoolean("builtinMinimum", false)).thenAnswer((invocation) -> invocation.getArgument(1));
+        final Logger headlessLogger = new Logger("headless-preview-config-test");
+        final CapgoUpdater updater = new CapgoUpdater(headlessLogger);
+        invokeHeadlessConfigureWith("headless-preview-config-test", config, headlessLogger, updater);
+
+        assertFalse(updater.builtinMinimum);
     }
 
     @Test

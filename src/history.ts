@@ -17,15 +17,16 @@ type KeepUrlPathState = {
   resubscribe: () => void;
 };
 
+type HistoryEntry = { index?: unknown; url?: string | null; sameDocument?: boolean };
+
 type CapHistoryWindow = Window & {
   __capgoHistoryPatched?: boolean;
   __capgoKeepUrlPathAfterReload?: boolean;
   __capgoKeepUrlPathNativeSubscribed?: boolean;
   __capgoKeepUrlPathState?: KeepUrlPathState;
   navigation?: {
-    currentEntry?: {
-      index?: unknown;
-    };
+    currentEntry?: HistoryEntry;
+    entries?: () => HistoryEntry[];
   };
   Capacitor?: {
     isNativePlatform?: () => boolean;
@@ -69,6 +70,61 @@ function getNavigationEntryIndex(win: CapHistoryWindow): number | null {
     return typeof idx === 'number' && Number.isFinite(idx) && idx >= 0 ? idx : null;
   } catch {
     return null;
+  }
+}
+
+// Revalidate every entry before trusting an index. Browser eviction and hash navigation can shift the stack.
+function matchesNavigationStack(win: CapHistoryWindow, stack: string[], index: number): boolean {
+  if (
+    stack.length < 2 ||
+    stack.length > MAX_STACK_ENTRIES ||
+    !Number.isInteger(index) ||
+    index < 0 ||
+    index >= stack.length
+  ) {
+    return false;
+  }
+  try {
+    const nav = win.navigation;
+    if (nav?.currentEntry?.index !== index || !nav.entries) {
+      return false;
+    }
+    const { origin, href } = win.location;
+    if (!origin || origin === 'null' || href !== origin + stack[index]) {
+      return false;
+    }
+    const entries = nav.entries();
+    if (entries.length !== stack.length || entries[index] !== nav.currentEntry) {
+      return false;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (
+        entry.index !== i ||
+        entry.sameDocument !== true ||
+        typeof stack[i] !== 'string' ||
+        !stack[i].startsWith('/') ||
+        entry.url !== origin + stack[i]
+      ) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A reload can retain the entire SPA stack, including state that our URL-only snapshot cannot reproduce.
+function hasIntactReloadStack(win: CapHistoryWindow, stack: string[], index: number): boolean {
+  if (index !== stack.length - 1 || !matchesNavigationStack(win, stack, index)) {
+    return false;
+  }
+  try {
+    const timing = win.performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    return timing?.type === 'reload';
+  } catch {
+    return false;
   }
 }
 
@@ -318,6 +374,7 @@ if (isBrowser) {
     let lateRewindDeferredPushes = 0;
     let isRestoring = false;
     let hasRestored = false;
+    let reusedReloadStack = false;
     let restoreScheduled = false;
     let restoredEntryCount = 0;
     let pendingRestorePhysicalIndex: number | null = null;
@@ -355,9 +412,25 @@ if (isBrowser) {
       return trimStack(stack, index);
     };
 
+    // An earlier router listener can mutate history before our popstate handler runs.
+    // Check the cursor first so ordinary pushes never need to enumerate navigation entries.
+    const validatedCursorChange = (stack: string[], expected: number, url: string): number | null => {
+      if (!reusedReloadStack) {
+        return null;
+      }
+      const current = getNavigationEntryIndex(win);
+      return current !== null &&
+        current !== expected &&
+        stack[current] === url &&
+        matchesNavigationStack(win, stack, current)
+        ? current
+        : null;
+    };
+
     const applyPopstateToStack = (stored: StoredHistory, normalized: string): StoredHistory => {
       const stack = [...stored.stack];
-      const idx = stack.lastIndexOf(normalized);
+      const last = stack.lastIndexOf(normalized);
+      const idx = validatedCursorChange(stack, last, normalized) ?? last;
       let nextIndex: number;
       if (idx >= 0) {
         nextIndex = idx;
@@ -686,9 +759,13 @@ if (isBrowser) {
       if (!normalized) {
         return;
       }
-      const acceptedState = cloneHistoryState(history.state);
       if (!featureActive && pendingNativeFlag) {
         pendingTouched = true;
+        if (!pendingHadSavedHistory) {
+          pendingHistory = applyNavigationToStack(pendingHistory, normalized, replace);
+          return;
+        }
+        const acceptedState = cloneHistoryState(history.state);
         const result = applyNavigationWithMeta(pendingHistory, normalized, replace, acceptedState);
         pendingHistory = result.history;
         updatePhysical(normalized, replace ? 'replace' : 'push', acceptedState, result.entryId);
@@ -696,6 +773,7 @@ if (isBrowser) {
       }
       restoredEntryCount = 0;
       if (!hasRestored) {
+        const acceptedState = cloneHistoryState(history.state);
         const result = applyNavigationWithMeta(readStored(), normalized, replace, acceptedState);
         writeStored(result.history.stack, result.history.index);
         if (trackPhysicalUntilRestore) {
@@ -960,6 +1038,17 @@ if (isBrowser) {
         restoredEntryCount = 0;
         return;
       }
+      if (
+        restoredEntryCount === 0 &&
+        startupStates.length === 0 &&
+        logicalEntryIds.length === 0 &&
+        hasIntactReloadStack(win, stored.stack, stored.index)
+      ) {
+        reusedReloadStack = true;
+        hasRestored = true;
+        finalizeRestoreNavigation(true, 0, stored.index, null, null);
+        return;
+      }
       syncStartupMetadataLength(stored.stack.length);
       const replaceState = originalReplaceState ?? history.replaceState;
       const pushState = originalPushState ?? history.pushState;
@@ -1035,6 +1124,9 @@ if (isBrowser) {
       }, 0);
     };
 
+    // Fresh startup commits only URLs when authorized. Only saved history needs state for replay.
+    const readStartupState = () => (pendingNativeFlag && !pendingHadSavedHistory ? undefined : history.state);
+
     const reconcileStartupPopstate = (
       normalized: string,
       hasEventState: boolean,
@@ -1042,6 +1134,11 @@ if (isBrowser) {
       currentState: unknown,
       isPendingStartup: boolean,
     ): void => {
+      if (isPendingStartup && !pendingHadSavedHistory) {
+        pendingTouched = true;
+        pendingHistory = applyPopstateToStack(pendingHistory, normalized);
+        return;
+      }
       const acceptedPopState = cloneHistoryState(currentState);
       if (isPendingStartup) {
         pendingTouched = true;
@@ -1192,7 +1289,13 @@ if (isBrowser) {
       if (hasRestored) {
         const stored = readStored();
         const currentTracked = stored.index >= 0 ? stored.stack[stored.index] : undefined;
-        if (currentTracked && preUrl !== currentTracked) {
+        if (currentTracked === preUrl) {
+          const cursor = validatedCursorChange(stored.stack, stored.index, preUrl);
+          if (cursor !== null) {
+            writeStored(stored.stack, cursor);
+            markPopstateReconciled();
+          }
+        } else if (currentTracked) {
           restoredEntryCount = 0;
           const updated = applyPopstateToStack(stored, preUrl);
           writeStored(updated.stack, updated.index);
@@ -1200,7 +1303,7 @@ if (isBrowser) {
         }
         return;
       }
-      const preState = history.state;
+      const preState = readStartupState();
       const isPendingStartup = !featureActive && pendingNativeFlag;
       if (trackPhysicalUntilRestore) {
         if (hasPhysicalStartupTraversed(preUrl, preState)) {
@@ -1320,7 +1423,7 @@ if (isBrowser) {
       const isPendingStartup = !featureActive && pendingNativeFlag;
       const shouldTrackStartupPopstate = isPendingStartup || !hasRestored;
       if (shouldTrackStartupPopstate) {
-        reconcileStartupPopstate(normalized, hasEventState, eventState, history.state, isPendingStartup);
+        reconcileStartupPopstate(normalized, hasEventState, eventState, readStartupState(), isPendingStartup);
         return;
       }
       restoredEntryCount = 0;
@@ -1458,6 +1561,7 @@ if (isBrowser) {
         clearPendingReconciledMarker();
         clearPendingRewindMatchMarker();
         hasRestored = false;
+        reusedReloadStack = false;
         restoredEntryCount = 0;
         clearPendingRestore();
         unpatchHistory();
@@ -1515,6 +1619,7 @@ if (isBrowser) {
       clearStartupMetadata();
       setFeatureActive(false);
       if (wasPending) {
+        clearStartupMetadata();
         unpatchHistory();
         clearStored();
       }

@@ -28,9 +28,6 @@ final class CliCryptoFixtureTests: XCTestCase {
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-cli-fixtures-\(UUID().uuidString)")
-        #if !CAPGO_UPDATER_ENCRYPTION
-        throw XCTSkip("Encryption is not compiled into this configuration")
-        #endif
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         // Zip downloads are staged in Documents, which a fresh simulator without a host app may not have yet.
         if let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
@@ -49,9 +46,9 @@ final class CliCryptoFixtureTests: XCTestCase {
         let bundles: [Bundle]
     }
 
-    private static let fixtureFolders = ["native-contract-tests/cli", "native-contract-tests/cli-fresh"]
+    private static let fixtureFolders = ["native-contract-tests/cli", "native-contract-tests/cli-v4", "native-contract-tests/cli-fresh"]
 
-    private static func fixtureDirectories() throws -> [URL] {
+    static func fixtureDirectories() throws -> [URL] {
         let fileManager = FileManager.default
         for start in [URL(fileURLWithPath: fileManager.currentDirectoryPath), URL(fileURLWithPath: #filePath)] {
             var current = start
@@ -104,8 +101,19 @@ final class CliCryptoFixtureTests: XCTestCase {
                 try bundle.encrypted.write(to: file)
 
                 XCTAssertTrue(CryptoCipher.isValidSessionKey(bundle.ivSessionKey), bundle.id)
-                try CryptoCipher.decryptFile(filePath: file, publicKey: fixture.publicKey, sessionKey: bundle.ivSessionKey, version: "1.0.0")
-                let expectedChecksum = try CryptoCipher.decryptChecksum(checksum: bundle.checksum, publicKey: fixture.publicKey)
+                let signed = try CryptoCipher.decryptBundleChecksum(checksum: bundle.checksum, publicKey: fixture.publicKey)
+                // LTS bundles sign only the plaintext digest.
+                if let ciphertext = signed.ciphertext {
+                    XCTAssertEqual(ciphertext, CryptoCipher.calcChecksum(filePath: file), "\(bundle.id): signed ciphertext checksum")
+                }
+                try CryptoCipher.decryptFile(
+                    filePath: file,
+                    publicKey: fixture.publicKey,
+                    sessionKey: bundle.ivSessionKey,
+                    version: "1.0.0",
+                    expectedCiphertextSha256: signed.ciphertext
+                )
+                let expectedChecksum = signed.plain
 
                 XCTAssertEqual(try Data(contentsOf: file), bundle.zip, "\(bundle.id): decrypted bytes")
                 XCTAssertEqual(expectedChecksum, bundle.sha256, "\(bundle.id): decrypted checksum")
@@ -117,8 +125,12 @@ final class CliCryptoFixtureTests: XCTestCase {
     /// Serves the CLI-encrypted payload instead of fetching the URL.
     private final class FixtureDownloadCapgoUpdater: CapgoUpdater {
         var payload = Data()
+        var downloadRequests = 0
+        var sentStatsActions: [String] = []
 
-        override func sendStats(action _: String, versionName _: String? = nil, oldVersionName _: String? = "") {}
+        override func sendStats(action: String, versionName _: String? = nil, oldVersionName _: String? = "") {
+            sentStatsActions.append(action)
+        }
 
         override func performDownloadRequest(
             _ request: URLRequest,
@@ -126,6 +138,7 @@ final class CliCryptoFixtureTests: XCTestCase {
             resumeData _: Data? = nil,
             onProgress _: ((Int64, Int64) -> Void)? = nil
         ) -> DownloadRequestResult {
+            downloadRequests += 1
             let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-cli-fixture-\(UUID().uuidString).zip")
             do {
                 try payload.write(to: fileURL)
@@ -166,6 +179,66 @@ final class CliCryptoFixtureTests: XCTestCase {
             }
         }
     }
+    /// Encrypted bytes that miss the signed digest surface the same checksum error as a plaintext mismatch.
+    func testDownloadVerifiedMapsCiphertextMismatchToChecksumError() throws {
+        for fixture in try loadFixtures() {
+            let bundle = try XCTUnwrap(fixture.bundles.first)
+            let updater = FixtureDownloadCapgoUpdater()
+            updater.setLogger(Logger(withTag: "cli-fixture-tests", options: Logger.Options(level: .silent)))
+            updater.httpsOnly = false
+            updater.setPublicKey(fixture.publicKey)
+            var tampered = bundle.encrypted
+            tampered[tampered.count - 17] ^= 1
+            updater.payload = tampered
+            defer { updater.shutdown() }
+            let tamperedVersion = "9.9.9-cli-tampered-\(bundle.id)"
+            // Bundle records live in the shared UserDefaults, so drop any left by earlier runs first.
+            for stale in updater.list(raw: true) where stale.getVersionName() == tamperedVersion {
+                _ = updater.saveBundleInfo(id: stale.getId(), bundle: nil)
+            }
+
+            XCTAssertThrowsError(
+                try updater.downloadVerified(
+                    url: root.appendingPathComponent("\(bundle.id)-tampered.zip"),
+                    version: tamperedVersion,
+                    sessionKey: bundle.ivSessionKey,
+                    expectedChecksum: bundle.checksum
+                )
+            ) { error in
+                XCTAssertEqual(error as? ObjectSavableError, .checksum, "\(fixture.label): \(error)")
+            }
+            XCTAssertTrue(updater.sentStatsActions.contains("checksum_fail"), fixture.label)
+            // No ERROR record may stay behind, or the next automatic check would not download this version again.
+            let leftover = updater.list(raw: true).filter { $0.getVersionName() == tamperedVersion && $0.isErrorStatus() }
+            XCTAssertTrue(leftover.isEmpty, "\(fixture.label): \(leftover)")
+        }
+    }
+
+    /// The unchecked entry point cannot decrypt, so it rejects an encrypted download before any network I/O.
+    func testUncheckedDownloadRejectsEncryptedBundleBeforeNetwork() throws {
+        for fixture in try loadFixtures() {
+            let bundle = try XCTUnwrap(fixture.bundles.first)
+            let updater = FixtureDownloadCapgoUpdater()
+            updater.setLogger(Logger(withTag: "cli-fixture-tests", options: Logger.Options(level: .silent)))
+            updater.httpsOnly = false
+            updater.setPublicKey(fixture.publicKey)
+            updater.payload = bundle.encrypted
+            defer { updater.shutdown() }
+
+            XCTAssertThrowsError(
+                try updater.download(
+                    url: root.appendingPathComponent("\(bundle.id).zip"),
+                    version: "9.9.9-cli-unchecked-\(bundle.id)",
+                    sessionKey: bundle.ivSessionKey
+                )
+            ) { error in
+                XCTAssertEqual((error as NSError).domain, "ChecksumError", fixture.label)
+                XCTAssertEqual((error as NSError).code, 2, fixture.label)
+            }
+            XCTAssertEqual(updater.downloadRequests, 0, fixture.label)
+        }
+    }
+
     func testConcurrentManifestSessionsResetCipherAndKeepKeysSeparate() throws {
         for fixture in try loadFixtures() {
             let (publicKey, bundles) = (fixture.publicKey, fixture.bundles)
@@ -177,7 +250,7 @@ final class CliCryptoFixtureTests: XCTestCase {
                     let selected = index % bundles.count
                     let file = root.appendingPathComponent("session-file-\(index)")
                     try bundles[selected].encrypted.write(to: file)
-                    try sessions[selected].decryptFile(filePath: file)
+                    try sessions[selected].decryptFile(filePath: file, expectedCiphertextSha256: CryptoCipher.calcChecksum(filePath: file))
                     let actual = try Data(contentsOf: file)
                     if actual != bundles[selected].zip {
                         throw NSError(domain: "SessionTest", code: 1)
@@ -198,15 +271,51 @@ final class CliCryptoFixtureTests: XCTestCase {
             let bundle = try XCTUnwrap(bundles.first)
             let file = root.appendingPathComponent("invalid-session")
             try bundle.encrypted.write(to: file)
-            XCTAssertThrowsError(try CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: "").decryptFile(filePath: file))
+            let encryptedSha256 = CryptoCipher.calcChecksum(filePath: file)
+            XCTAssertThrowsError(
+                try CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: "")
+                    .decryptFile(filePath: file, expectedCiphertextSha256: encryptedSha256)
+            )
             XCTAssertEqual(try Data(contentsOf: file), bundle.encrypted)
             let invalid = CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: "AAAA:AAAA")
             for _ in 0..<2 {
-                XCTAssertThrowsError(try invalid.decryptFile(filePath: file))
+                XCTAssertThrowsError(try invalid.decryptFile(filePath: file, expectedCiphertextSha256: encryptedSha256))
                 XCTAssertEqual(try Data(contentsOf: file), bundle.encrypted)
             }
-            try CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: bundle.ivSessionKey).decryptFile(filePath: file)
+            try CryptoCipher.DecryptionSession(publicKey: publicKey, sessionKey: bundle.ivSessionKey)
+                .decryptFile(filePath: file, expectedCiphertextSha256: encryptedSha256)
             XCTAssertEqual(try Data(contentsOf: file), bundle.zip)
+        }
+    }
+
+    func testTamperedCiphertextIsRejectedBeforeAnyDecryption() throws {
+        var checked = 0
+        defer { XCTAssertGreaterThan(checked, 0, "No V4 fixture was checked") }
+        for fixture in try loadFixtures() {
+            let bundle = try XCTUnwrap(fixture.bundles.first)
+            let signed = try CryptoCipher.decryptBundleChecksum(checksum: bundle.checksum, publicKey: fixture.publicKey)
+            guard let ciphertext = signed.ciphertext else { continue }
+            checked += 1
+            // Flip a bit in the second to last block: in CBC this only changes the final padding byte.
+            var tampered = bundle.encrypted
+            tampered[tampered.count - 17] ^= 1
+            let file = root.appendingPathComponent("tampered")
+            try tampered.write(to: file)
+            // An invalid session key would fail the moment the key is unwrapped: the mismatch error proves the
+            // encrypted bytes were rejected first.
+            let session = CryptoCipher.DecryptionSession(publicKey: fixture.publicKey, sessionKey: bundle.ivSessionKey)
+            XCTAssertThrowsError(try session.decryptFile(filePath: file, expectedCiphertextSha256: ciphertext)) { error in
+                guard case CryptoCipher.CiphertextChecksumError.mismatch = error else {
+                    return XCTFail("\(fixture.label): expected a ciphertext checksum mismatch, got \(error)")
+                }
+            }
+            XCTAssertEqual(try Data(contentsOf: file), tampered)
+            XCTAssertThrowsError(try session.decryptFile(filePath: file, expectedCiphertextSha256: "")) { error in
+                guard case CryptoCipher.CiphertextChecksumError.missing = error else {
+                    return XCTFail("\(fixture.label): expected a missing ciphertext checksum, got \(error)")
+                }
+            }
+            XCTAssertEqual(try Data(contentsOf: file), tampered)
         }
     }
 }

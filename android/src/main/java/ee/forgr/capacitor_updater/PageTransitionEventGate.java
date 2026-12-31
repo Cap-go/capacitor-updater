@@ -1,12 +1,12 @@
 package ee.forgr.capacitor_updater;
 
+import ee.forgr.capacitor_updater.Compat.Consumer;
+import ee.forgr.capacitor_updater.Compat.LongSupplier;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
-import java.util.function.LongSupplier;
 
 /**
  * Holds plugin traffic while the WebView replaces the current document.

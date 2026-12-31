@@ -4,7 +4,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import Compression
 import Foundation
 
 enum ZipError: Error, Equatable {
@@ -18,6 +17,8 @@ enum ZipError: Error, Equatable {
     case unsupportedCompressionMethod(UInt16)
     case invalidBufferSize
     case entryTooLarge
+    case tooManyEntries(UInt64)
+    case centralDirectoryTooLarge(UInt64)
 }
 
 enum ZipEntryType {
@@ -31,6 +32,7 @@ struct ZipEntry {
     let type: ZipEntryType
     let generalPurposeFlags: UInt16
     let compressionMethod: UInt16
+    let crc32: UInt32
     let compressedSize: UInt64
     let uncompressedSize: UInt64
     let localHeaderOffset: UInt64
@@ -56,10 +58,10 @@ final class ZipArchiveReader {
     private static let localFileHeaderSize = 30
 
     let entries: [ZipEntry]
-    private let fileHandle: FileHandle
-    private let fileSize: UInt64
+    let fileHandle: FileHandle
+    let fileSize: UInt64
 
-    init(url: URL) throws {
+    init(url: URL, maxEntries: Int? = nil, maxCentralDirectoryBytes: UInt64? = nil) throws {
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: url)
@@ -70,7 +72,12 @@ final class ZipArchiveReader {
             let size = try handle.seekToEnd()
             self.fileHandle = handle
             self.fileSize = size
-            self.entries = try ZipCentralDirectory.readEntries(handle: handle, fileSize: size)
+            self.entries = try ZipCentralDirectory.readEntries(
+                handle: handle,
+                fileSize: size,
+                maxEntries: maxEntries,
+                maxCentralDirectoryBytes: maxCentralDirectoryBytes
+            )
         } catch {
             try? handle.close()
             throw error
@@ -83,7 +90,12 @@ final class ZipArchiveReader {
 
     /// Streams the uncompressed contents of `entry` to `consumer` in chunks of at most `bufferSize` bytes.
     /// Directory entries produce no data.
-    func extract(_ entry: ZipEntry, bufferSize: Int, consumer: (Data) throws -> Void) throws {
+    func extract(
+        _ entry: ZipEntry,
+        bufferSize: Int,
+        scratch: ExtractionScratch? = nil,
+        consumer: (Data) throws -> Void
+    ) throws {
         guard bufferSize > 0 else {
             throw ZipError.invalidBufferSize
         }
@@ -94,23 +106,7 @@ final class ZipArchiveReader {
             throw ZipError.encryptedEntry
         }
 
-        let header = try ZipBytes.readChunk(handle: fileHandle, fileSize: fileSize, at: entry.localHeaderOffset, count: Self.localFileHeaderSize)
-        guard ZipBytes.uint32(header, 0) == Self.localFileHeaderSignature else {
-            throw ZipError.invalidLocalFileHeader
-        }
-        let localFlags = ZipBytes.uint16(header, 6)
-        let localMethod = ZipBytes.uint16(header, 8)
-        let nameLength = UInt64(ZipBytes.uint16(header, 26))
-        let extraLength = UInt64(ZipBytes.uint16(header, 28))
-        if localFlags & 0x0001 != 0 {
-            throw ZipError.encryptedEntry
-        }
-
-        let headerLength = UInt64(Self.localFileHeaderSize) + nameLength + extraLength
-        let (dataOffset, overflow) = entry.localHeaderOffset.addingReportingOverflow(headerLength)
-        guard !overflow, dataOffset <= fileSize else {
-            throw ZipError.invalidLocalFileHeader
-        }
+        let (localMethod, dataOffset) = try resolveLocalEntryData(entry)
 
         // Like the previous ZIPFoundation-based extraction, the local header decides the compression method
         // while sizes come from the central directory.
@@ -120,17 +116,26 @@ final class ZipArchiveReader {
             guard entry.compressedSize == entry.uncompressedSize else {
                 throw ZipError.corruptedEntryData
             }
-            try readStored(from: dataOffset, size: entry.uncompressedSize, bufferSize: bufferSize, consumer: consumer)
+            try readStored(
+                from: dataOffset,
+                size: entry.uncompressedSize,
+                expectedCRC32: entry.crc32,
+                bufferSize: bufferSize,
+                consumer: consumer
+            )
         case Self.compressionMethodDeflate:
             if entry.compressedSize == 0 && entry.uncompressedSize == 0 {
                 // Some writers store empty files as deflate with no payload at all.
+                guard entry.crc32 == 0 else {
+                    throw ZipError.corruptedEntryData
+                }
                 return
             }
             try readDeflated(
-                from: dataOffset,
-                compressedSize: entry.compressedSize,
-                expectedSize: entry.uncompressedSize,
+                entry,
+                dataOffset: dataOffset,
                 bufferSize: bufferSize,
+                scratch: scratch,
                 consumer: consumer
             )
         default:
@@ -138,10 +143,75 @@ final class ZipArchiveReader {
         }
     }
 
+    func resolveLocalEntryData(_ entry: ZipEntry) throws -> (method: UInt16, dataOffset: UInt64) {
+        let header = try readLocalHeader(for: entry)
+        guard header.signature == Self.localFileHeaderSignature else {
+            throw ZipError.invalidLocalFileHeader
+        }
+        if header.flags & 0x0001 != 0 {
+            throw ZipError.encryptedEntry
+        }
+        let headerLength = UInt64(Self.localFileHeaderSize) + header.nameLength + header.extraLength
+        let (dataOffset, overflow) = entry.localHeaderOffset.addingReportingOverflow(headerLength)
+        guard !overflow, dataOffset <= fileSize else {
+            throw ZipError.invalidLocalFileHeader
+        }
+        return (header.method, dataOffset)
+    }
+
+    private struct LocalHeader {
+        let flags: UInt16
+        let method: UInt16
+        let nameLength: UInt64
+        let extraLength: UInt64
+        let signature: UInt32
+    }
+
+    private func readLocalHeader(for entry: ZipEntry) throws -> LocalHeader {
+        var headerBuf = (
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0),
+            UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0), UInt8(0)
+        )
+        return try withUnsafeMutableBytes(of: &headerBuf) { raw in
+            guard entry.localHeaderOffset <= fileSize,
+                  UInt64(Self.localFileHeaderSize) <= fileSize - entry.localHeaderOffset,
+                  let baseAddress = raw.baseAddress else {
+                throw ZipError.invalidCentralDirectory
+            }
+            try ZipBytes.readExactly(
+                handle: fileHandle,
+                into: baseAddress,
+                at: entry.localHeaderOffset,
+                count: Self.localFileHeaderSize
+            )
+            func u16(_ off: Int) -> UInt16 { UInt16(raw[off]) | (UInt16(raw[off + 1]) << 8) }
+            func u32(_ off: Int) -> UInt32 {
+                UInt32(raw[off])
+                    | (UInt32(raw[off + 1]) << 8)
+                    | (UInt32(raw[off + 2]) << 16)
+                    | (UInt32(raw[off + 3]) << 24)
+            }
+            return LocalHeader(
+                flags: u16(6),
+                method: u16(8),
+                nameLength: UInt64(u16(26)),
+                extraLength: UInt64(u16(28)),
+                signature: u32(0)
+            )
+        }
+    }
+
     /// Reads the full contents of a small entry (e.g. a symlink target), refusing entries larger than `maxBytes`.
-    func readSmallEntry(_ entry: ZipEntry, maxBytes: Int, bufferSize: Int) throws -> Data {
+    func readSmallEntry(
+        _ entry: ZipEntry,
+        maxBytes: Int,
+        bufferSize: Int,
+        scratch: ExtractionScratch? = nil
+    ) throws -> Data {
         var result = Data()
-        try extract(entry, bufferSize: bufferSize) { chunk in
+        try extract(entry, bufferSize: bufferSize, scratch: scratch) { chunk in
             guard result.count + chunk.count <= maxBytes else {
                 throw ZipError.entryTooLarge
             }
@@ -150,98 +220,84 @@ final class ZipArchiveReader {
         return result
     }
 
-    private func readStored(from offset: UInt64, size: UInt64, bufferSize: Int, consumer: (Data) throws -> Void) throws {
+    private func readStored(
+        from offset: UInt64,
+        size: UInt64,
+        expectedCRC32: UInt32,
+        bufferSize: Int,
+        consumer: (Data) throws -> Void
+    ) throws {
         guard size <= fileSize, offset <= fileSize - size else {
             throw ZipError.truncatedEntryData
         }
-        try fileHandle.seek(toOffset: offset)
         var remaining = size
+        var runningCRC: UInt32 = 0
         while remaining > 0 {
             let chunkSize = Int(min(UInt64(bufferSize), remaining))
             try autoreleasepool {
-                guard let chunk = try fileHandle.read(upToCount: chunkSize), chunk.count == chunkSize else {
-                    throw ZipError.truncatedEntryData
+                let chunk = try ZipBytes.readChunk(
+                    handle: fileHandle, fileSize: fileSize, at: offset + (size - remaining),
+                    count: chunkSize, eofError: .truncatedEntryData
+                )
+                runningCRC = chunk.withUnsafeBytes { raw in
+                    guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return runningCRC }
+                    return ZipBytes.updateCRC32(runningCRC, bytes: base, count: chunk.count)
                 }
                 try consumer(chunk)
             }
             remaining -= UInt64(chunkSize)
         }
-    }
-
-    /// Inflates an entry, rejecting output that differs from the central directory's uncompressed size.
-    /// This also bounds decompression bombs to the declared size.
-    private func readDeflated(
-        from offset: UInt64,
-        compressedSize: UInt64,
-        expectedSize: UInt64,
-        bufferSize: Int,
-        consumer: (Data) throws -> Void
-    ) throws {
-        guard compressedSize <= fileSize, offset <= fileSize - compressedSize else {
-            throw ZipError.truncatedEntryData
-        }
-        try fileHandle.seek(toOffset: offset)
-
-        let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
-        defer { stream.deallocate() }
-        // COMPRESSION_ZLIB decodes raw DEFLATE (RFC 1951), which is what ZIP method 8 stores.
-        guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+        guard runningCRC == expectedCRC32 else {
             throw ZipError.corruptedEntryData
         }
-        defer { compression_stream_destroy(stream) }
+    }
 
-        let sourceBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-        defer { sourceBuffer.deallocate() }
-        let destinationBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-        defer { destinationBuffer.deallocate() }
-
-        var remaining = compressedSize
-        stream.pointee.src_ptr = UnsafePointer(sourceBuffer)
-        stream.pointee.src_size = 0
-
-        var producedTotal: UInt64 = 0
-        var finished = false
-        while !finished {
-            try autoreleasepool {
-                if stream.pointee.src_size == 0 && remaining > 0 {
-                    let chunkSize = Int(min(UInt64(bufferSize), remaining))
-                    guard let chunk = try fileHandle.read(upToCount: chunkSize), chunk.count == chunkSize else {
-                        throw ZipError.truncatedEntryData
-                    }
-                    chunk.copyBytes(to: sourceBuffer, count: chunkSize)
-                    stream.pointee.src_ptr = UnsafePointer(sourceBuffer)
-                    stream.pointee.src_size = chunkSize
-                    remaining -= UInt64(chunkSize)
+    private func readDeflated(
+        _ entry: ZipEntry,
+        dataOffset: UInt64,
+        bufferSize: Int,
+        scratch: ExtractionScratch?,
+        consumer: (Data) throws -> Void
+    ) throws {
+        guard entry.compressedSize <= fileSize, dataOffset <= fileSize - entry.compressedSize else {
+            throw ZipError.truncatedEntryData
+        }
+        if let scratch, let decoded = try decodeDeflateOneShot(entry, dataOffset: dataOffset, scratch: scratch) {
+            var offset = 0
+            while offset < decoded {
+                let chunk = min(bufferSize, decoded - offset)
+                try autoreleasepool {
+                    try consumer(Data(bytes: scratch.inflateBuffer.advanced(by: offset), count: chunk))
                 }
-
-                stream.pointee.dst_ptr = destinationBuffer
-                stream.pointee.dst_size = bufferSize
-                let flags = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
-                let status = compression_stream_process(stream, flags)
-                let produced = bufferSize - stream.pointee.dst_size
-                if produced > 0 {
-                    producedTotal += UInt64(produced)
-                    guard producedTotal <= expectedSize else {
-                        throw ZipError.corruptedEntryData
-                    }
-                    try consumer(Data(bytes: destinationBuffer, count: produced))
-                }
-
-                switch status {
-                case COMPRESSION_STATUS_END:
-                    guard producedTotal == expectedSize else {
-                        throw ZipError.corruptedEntryData
-                    }
-                    finished = true
-                case COMPRESSION_STATUS_OK:
-                    // All input consumed and no output produced: the deflate stream is truncated.
-                    if remaining == 0 && stream.pointee.src_size == 0 && produced == 0 {
-                        throw ZipError.truncatedEntryData
-                    }
-                default:
-                    throw ZipError.corruptedEntryData
-                }
+                offset += chunk
             }
+            return
+        }
+        // Clamp ZIP64 sizes before conversion and keep both pointers valid for empty streams.
+        let sourceCapacity = max(1, Int(min(UInt64(bufferSize), entry.compressedSize)))
+        let destinationCapacity = max(1, Int(min(UInt64(bufferSize), entry.uncompressedSize)))
+        if let scratch,
+           scratch.readBufferCapacity >= sourceCapacity,
+           scratch.inflateBufferCapacity >= destinationCapacity {
+            let buffers = DeflateBuffers(
+                read: scratch.readBuffer, inflate: scratch.inflateBuffer,
+                sourceCapacity: sourceCapacity, destinationCapacity: destinationCapacity
+            )
+            try inflateStreaming(entry, dataOffset: dataOffset, buffers: buffers) { ptr, count in
+                try autoreleasepool { try consumer(Data(bytes: ptr, count: count)) }
+            }
+            return
+        }
+        let sourceBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: sourceCapacity)
+        defer { sourceBuffer.deallocate() }
+        let destinationBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: destinationCapacity)
+        defer { destinationBuffer.deallocate() }
+        let buffers = DeflateBuffers(
+            read: sourceBuffer, inflate: destinationBuffer,
+            sourceCapacity: sourceCapacity, destinationCapacity: destinationCapacity
+        )
+        try inflateStreaming(entry, dataOffset: dataOffset, buffers: buffers) { ptr, count in
+            try autoreleasepool { try consumer(Data(bytes: ptr, count: count)) }
         }
     }
 }

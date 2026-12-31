@@ -15,7 +15,7 @@ CapacitorUpdater can be configured with these options:
 | Prop | Type | Description | Default | Since |
 | --- | --- | --- | --- | --- |
 | **`appReadyTimeout`** | `number` | Configure the number of milliseconds the native plugin should wait before considering an update 'failed'. Only available for Android and iOS. | `10000 // (10 seconds)` |  |
-| **`responseTimeout`** | `number` | Configure the number of seconds the native plugin should wait before considering an HTTP timeout. Applies to update checks and file downloads. On Android these are idle connect/read/write timeouts and do not cap total download time; on iOS the request timeout also bounds the total download duration. Only available for Android and iOS. | `20 // (20 second)` |  |
+| **`responseTimeout`** | `number` | Configure the number of seconds the native plugin should wait before considering an HTTP timeout. Applies to update checks and file downloads. Android caps each connect, read and write timeout at 600 seconds. These limits do not cap total download time. On iOS the request timeout also bounds the total download duration. Only available for Android and iOS. | `20 // (20 second)` |  |
 | **`autoDeleteFailed`** | `boolean` | Configure whether the plugin should use automatically delete failed bundles. Only available for Android and iOS. | `true` |  |
 | **`autoDeletePrevious`** | `boolean` | Configure whether the plugin should use automatically delete previous bundles after a successful update. Only available for Android and iOS. | `true` |  |
 | **`autoUpdate`** | `boolean \| 'always' \| 'off' \| 'atBackground' \| 'atInstall' \| 'onLaunch' \| 'onlyDownload'` | Configure how the plugin checks for, downloads, and applies live updates. The plugin checks for updates when the app moves to the foreground. When {@link periodCheckDelay} is greater than 0, it also checks on a repeating timer while the app stays open. Boolean values keep their existing behavior: - `true`: Same as `"atBackground"`. - `false`: Same as `"off"`. String values merge the previous Auto Update and Direct Update configuration: - `"off"`: Disable automatic update checks. - `"atBackground"`: Check and download automatically on each foreground check, then apply the update the next time the app moves to background. - `"atInstall"`: Apply immediately only after a fresh install or native app store update; otherwise use `"atBackground"` behavior. - `"onLaunch"`: Apply immediately only when the app is brought to the foreground from a killed state (cold start). After that first check, fall back to `"atBackground"` behavior. - `"always"`: Check on every foreground transition and apply immediately whenever an update is available. - `"onlyDownload"`: Check and download automatically, emit `updateAvailable`, and never set the next bundle or apply an update automatically. Instant apply modes (`"atInstall"`, `"onLaunch"`, `"always"`) apply while the user is waiting. Upload with `npx @capgo/cli@latest bundle upload --delta` so only changed files download. A full zip upload slows the user experience. These modes require `autoSplashscreen: true` and `@capacitor/splash-screen` installed with `launchAutoHide: false`. Only available for Android and iOS. | `true` |  |
@@ -41,11 +41,11 @@ CapacitorUpdater can be configured with these options:
 | **`allowHttpsToHttpRedirect`** | `boolean` | Allow the plugin to follow redirects from HTTPS to plain HTTP for its own network requests (update checks, stats, channel calls, and bundle/manifest downloads). Blocked by default so a redirect can never downgrade updater traffic to an unencrypted connection. Only enable this if your self-hosted update server or CDN must redirect to an HTTP URL. `httpsOnly` (default `true`) rejects every non-https URL and redirect hop regardless of this setting, so an HTTP redirect also needs `httpsOnly: false`. Direct HTTP URLs (for example `localApi` during development) are only allowed with `httpsOnly: false` as well. Only available for Android and iOS. | `false` | 8.52.0 |
 | **`httpsOnly`** | `boolean` | Require https for every URL the plugin talks to: `updateUrl`, `statsUrl`, `channelUrl` (from config, persisted values and `setUpdateUrl` / `setStatsUrl` / `setChannelUrl`), bundle zip URLs, every manifest `download_url`, preview payload URLs and every redirect hop. When enabled it overrides `allowHttpsToHttpRedirect`. A non-https URL fails the call or download with `httpsOnly is enabled and <url> is not https`. Set to `false` only for local development servers (for example a plain-http `localApi` on loopback) or a self-hosted plain-http update server you control. Upgrading with a plain-http `updateUrl`, `statsUrl`, `channelUrl` or `allowHttpsToHttpRedirect: true` requires setting this to `false` explicitly. Only available for Android and iOS. | `true` | 8.54.0 |
 | **`http3`** | `boolean` | Let bundle and manifest downloads use HTTP/3 when the server advertises it. Android 14+ (and Android 12 or 13 with the S extension at level 7) sends https downloads through the platform `HttpEngine`, which keeps the server's HTTP/3 support across app launches and falls back to HTTP/2 on its own when QUIC is blocked. Older Android versions keep the current HTTP/2 client. iOS marks download requests as HTTP/3 capable, and URLSession falls back to HTTP/2 when QUIC fails. Update checks, stats and channel calls are not affected. Set to `false` to stop preferring HTTP/3. Android then keeps downloads on the previous OkHttp client (HTTP/2 or HTTP/1.1). iOS no longer marks downloads as HTTP/3 capable, but URLSession can still pick HTTP/3 on its own if it already learned the server supports it, so `false` is not a hard HTTP/2 guarantee there. Only available for Android and iOS. | `true` | 8.55.0 |
-| **`builtinMinimum`** | `boolean` | Refuse to download or install a bundle whose version is lower than the native app version (`version` config override, else `CFBundleShortVersionString` / `versionName`). This is the on-device counterpart of the Capgo channel setting "disable auto update under native" and protects against a replayed old update response rolling the app back below its store version. Only the numeric `major.minor.patch` part is compared (a `1.2.3-beta.1` bundle is accepted on native `1.2.3`), and versions that do not parse as semver skip the check. Rejections are reported as the `version_below_native` stat. Keep it off if you version web bundles independently of the native app (for example native `2.0.0` with bundle `1.4.7`). Future-major default candidate: `true`. Only available for Android and iOS. | `false` | 8.54.0 |
+| **`builtinMinimum`** | `boolean` | Refuse to download or install a bundle whose version is lower than the native app version (`version` config override, else `CFBundleShortVersionString` / `versionName`). This is the on-device counterpart of the Capgo channel setting "disable auto update under native" and protects against a replayed old update response rolling the app back below its store version. This is not strict semver validation: both versions are read as a numeric core, ignoring whitespace and `+build` metadata, cutting the prerelease at the first `-`, and taking the leading digits of the first three dot-separated parts (missing or non-numeric parts count as `0`, extra parts are ignored). So a `1.2.3-beta.1` bundle is accepted on native `1.2.3`, `1.2.preview` is read as `1.2.0`, and native `2.0.0.4` compares as `2.0.0`. Only a version that does not start with a digit (after whitespace is removed) skips the check. Rejections are reported as the `version_below_native` stat. Keep it off if you version web bundles independently of the native app (for example native `2.0.0` with bundle `1.4.7`), or if a preview container app loads other apps' bundles. Future-major default candidate: `true`. Only available for Android and iOS. | `false` | 8.54.0 |
 | **`allowModifyAppId`** | `boolean` | Allow the plugin to modify the appId dynamically from the JavaScript side. On iOS, native appId mutation code is excluded from compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before running `cap sync`. | `false` | 7.14.0 |
 | **`allowManualBundleError`** | `boolean` | Allow marking bundles as errored from JavaScript while using manual update flows. When enabled, {@link CapacitorUpdaterPlugin.setBundleError} can change a bundle status to `error`. | `false` | 7.20.0 |
 | **`allowPreview`** | `boolean` | Allow JavaScript to start a native preview session and temporarily request updates for another app id. This is intended for trusted container apps that implement Expo Go-style preview flows. On iOS, native preview session code (`PreviewSession.swift`) is excluded from compilation by default and compiled in only when this option is set to `true` in `capacitor.config` before running `cap sync`. Only available for Android and iOS. | `false` | 8.47.0 |
-| **`persistCustomId`** | `boolean` | Persist the customId set through {@link CapacitorUpdaterPlugin.setCustomId} across app restarts. Only available for Android and iOS. | `false (will be true by default in a future major release v8.x.x)` | 7.17.3 |
+| **`persistCustomId`** | `boolean` | Persist the customId set through {@link CapacitorUpdaterPlugin.setCustomId} across app restarts. Calling `setCustomId({ customId: '' })` clears the saved value even when persistence is disabled. Only available for Android and iOS. | `false (will be true by default in a future major release v8.x.x)` | 7.17.3 |
 | **`persistModifyUrl`** | `boolean` | Persist the updateUrl, statsUrl and channelUrl set through {@link CapacitorUpdaterPlugin.setUpdateUrl}, {@link CapacitorUpdaterPlugin.setStatsUrl} and {@link CapacitorUpdaterPlugin.setChannelUrl} across app restarts. Only available for Android and iOS. | `false` | 7.20.0 |
 | **`allowSetDefaultChannel`** | `boolean` | Allow or disallow the {@link CapacitorUpdaterPlugin.setChannel} method to modify the defaultChannel. When set to `false`, calling `setChannel()` will return an error with code `disabled_by_config`. | `true` | 7.34.0 |
 | **`persistDefaultChannelOnReinstall`** | `boolean` | Keep the default channel stored by {@link CapacitorUpdaterPlugin.setChannel} or refreshed by {@link CapacitorUpdaterPlugin.getChannel} when app data is restored into a new app install. `setChannel()` and a successful `getChannel()` still persist the selected channel across app restarts. When this option is `false`, native startup clears that persisted channel when it detects app data restored into a new installation. Native build cleanup clears the persisted channel only when `persistDefaultChannelOnReinstall` is `false`, `resetWhenUpdate` is `true`, and the native build version has changed. Only available for Android and iOS. | `true` | 8.51.0 |
@@ -54,11 +54,11 @@ CapacitorUpdater can be configured with these options:
 | **`keepUrlPathAfterReload`** | `boolean` | Configure the plugin to keep the URL path after a reload. WARNING: When a reload is triggered, 'window.history' will be cleared. | `false` | 6.8.0 |
 | **`disableJSLogging`** | `boolean` | Disable the JavaScript logging of the plugin. if true, the plugin will not log to the JavaScript console. only the native log will be done | `false` | 7.3.0 |
 | **`osLogging`** | `boolean` | Enable OS-level logging. When enabled, logs are written to the system log which can be inspected in production builds. - **iOS**: Uses os_log instead of Swift.print, logs accessible via Console.app or Instruments - **Android**: Logs to Logcat (android.util.Log) When set to false, system logging is disabled on both platforms (only JavaScript console logging will occur if enabled). This is useful for debugging production apps (App Store/TestFlight builds on iOS, or production APKs on Android). | `true` | 8.42.0 |
-| **`shakeMenu`** | `boolean` | Enable the native preview menu gesture while a preview session is active. Outside preview sessions this preview menu is ignored, unless {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled. `cap sync` strips native gestures by default. Set this option to `true` to include them, or use `keepShakeMenu: true` to enable them only at runtime. | `false` | 7.5.0 |
-| **`stripShakeMenu`** | `boolean` | Strip native gesture code from iOS and Android during `cap sync` by default. Set to `false` to keep it. Enabling `shakeMenu`, `allowShakeChannelSelector`, `allowPreview` or `keepShakeMenu` keeps the code even when `stripShakeMenu` is `true`. Capacitor 5 CLI skips plugin sync hooks, so the checked-in settings keep gesture support. | `true` |  |
-| **`keepShakeMenu`** | `boolean` | Keep native gestures compiled without enabling a menu at launch. Set this to `true` before `cap sync` if you only use `setShakeMenu()` or `setShakeChannelSelector()` at runtime. | `false` |  |
+| **`shakeMenu`** | `boolean` | Enable the native preview menu gesture while a preview session is active. Outside preview sessions this preview menu is ignored, unless {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector} is enabled. By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true` to keep it, or use `keepShakeMenu: true` to enable it only at runtime. | `false` | 7.5.0 |
+| **`keepShakeMenu`** | `boolean` | Keep the native gesture code on iOS and Android without enabling either menu at startup. Set this to `true` before running `cap sync` if you use `setShakeMenu` or `setShakeChannelSelector` to enable a menu at runtime. This takes precedence over `stripShakeMenu: true`. | `false` |  |
+| **`stripShakeMenu`** | `boolean` | Strip native shake and three-finger pinch gestures during `cap sync`. Set this to `false` to keep the code, just like `keepShakeMenu: true`. If any of `shakeMenu`, `allowShakeChannelSelector`, `allowPreview` or `keepShakeMenu` is `true`, the code stays in the build even when this option is `true`. The Capacitor 5 CLI skips plugin sync hooks, so the `lts-v5` package ships with gesture support compiled in. These sync options have no effect on Capacitor 5. | `true` |  |
 | **`shakeMenuGesture`** | `ShakeMenuGesture` | Choose which native gesture opens the preview/channel menu. This applies to both {@link PluginsConfig.CapacitorUpdater.shakeMenu} and {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}. Only available for Android and iOS. | `'shake'` | 8.48.0 |
-| **`allowShakeChannelSelector`** | `boolean` | Enable the native menu gesture to show a channel selector menu for switching between update channels. If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active, the shake menu includes both preview actions and channel switching. The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}. `cap sync` strips native gestures by default. Set this option to `true` to include them, or use `keepShakeMenu: true` to enable them only at runtime. Only available for Android and iOS. | `false` | 8.43.0 |
+| **`allowShakeChannelSelector`** | `boolean` | Enable the native menu gesture to show a channel selector menu for switching between update channels. If {@link PluginsConfig.CapacitorUpdater.shakeMenu} is also enabled while a preview session is active, the shake menu includes both preview actions and channel switching. The native gesture can be changed with {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}. By default, `cap sync` strips the native gesture code on iOS and Android. Set this option to `true` to keep it, or use `keepShakeMenu: true` to enable it only at runtime. Only available for Android and iOS. | `false` | 8.43.0 |
 | **`nativeUpdatePrompt`** | `boolean` | When enabled, show a native dialog prompting the user to install a newer native app from the App Store or Play Store. The prompt appears when a live update is blocked because the device native app is too old, including backend `disable_auto_update_*` responses, `store_update_required`, and `breakingAvailable` / `majorAvailable` flows. Only available for Android and iOS. No-op on web. | `false` | 8.53.0 |
 | **`nativeUpdatePromptTitle`** | `string` | Optional title for the native store update dialog shown when {@link PluginsConfig.CapacitorUpdater.nativeUpdatePrompt} is enabled. Only available for Android and iOS. | `"Update available"` | 8.53.0 |
 | **`nativeUpdatePromptMessage`** | `string` | Optional message body for the native store update dialog shown when {@link PluginsConfig.CapacitorUpdater.nativeUpdatePrompt} is enabled. Only available for Android and iOS. | `A short message explaining that a newer native app is available in the store.` | 8.53.0 |
@@ -305,6 +305,20 @@ The bundle must include an `index.html` file at the root level.
 
 For encrypted bundles, provide the `sessionKey` and `checksum` parameters.
 For multi-file delta updates, provide the `manifest` array.
+
+On Android, a rejection with code `DOWNLOAD_UNCONFIRMED` means the plugin
+could not confirm the transfer status while waiting. The download may still
+finish in the same process if Android loses track of the queued request
+by name but continues observing the request by ID. For a timeout or
+interruption of a non-preview manifest download, Android tries to cancel
+the transfer. It may still finish after restart if the app exits before
+cancellation takes effect. A `downloadFailed` event for the same version
+may follow the rejection if Android confirms failure.
+
+Check `list({ raw: true })` before retrying. The default list can omit
+an in-progress manifest. A `downloading` row is still unresolved.
+A completed manual download still requires
+`next()` or `set()` to activate it.
 
 **Android Background Runner note:** `@capacitor/background-runner` loads its
 configured runner script from native APK assets. Live updates cannot replace
@@ -709,6 +723,12 @@ Use this to:
 - Delete old bundles with {@link delete}
 - Monitor bundle download status
 
+After `DOWNLOAD_UNCONFIRMED`, use `list({ raw: true })` to include downloads
+that have no bundle directory yet. Avoid retrying while the status is
+`downloading`. If Android cannot save the failure status to disk,
+the current process can show `error` while the saved status is still
+`downloading`. Check the raw list again after restart before retrying.
+
 **Parameters**
 
 | Name | Type | Description |
@@ -744,6 +764,22 @@ Use cases:
 - Emergency recovery when an update causes critical issues
 - Testing rollback functionality
 - Providing users a "reset to factory" option
+
+Android requests cancellation of pending downloads without waiting for it to finish. A successful
+reset does not confirm that all downloads stopped. Once Android starts switching bundles, older
+manifest downloads can no longer publish their results. If Android restores the previous bundle
+after a failed switch, it also blocks unfinished manifest downloads started during the switch.
+Restart any downloads you still need after the rollback.
+
+On Android, a manifest download that finishes before cancellation but cannot publish its files
+can still trigger `downloadFailed` after a successful reset. A download stopped by cancellation
+may emit no event. Check that you still want the reported version before retrying it.
+
+If the reset takes effect but Android cannot save the marker that prevents older manifest downloads
+from resuming after a restart, the native plugin logs a warning and rejects the call with
+`RESET_CANCELLATION_UNCONFIRMED`. This code reports the failed marker write, not the outcome of cancellation.
+The reload may already have destroyed the calling JavaScript context, so do not rely on catching the
+rejection. After reload, use `current()` to check the active bundle before retrying.
 
 **Parameters**
 
@@ -812,6 +848,14 @@ Common use cases:
 - Testing update flows during development
 
 If no update is pending (no call to {@link next}), this simply reloads the current bundle.
+If `builtinMinimum` rejects a pending bundle below the native version, that rejected pending
+update is cleared from the queue if it is still queued, and the promise rejects with code
+`VERSION_BELOW_NATIVE` and a message naming both versions. On Android, if committing the
+preference removal fails, the rejected bundle may remain queued, `failed to clear pending
+bundle from queue` is appended to the rejection message, and a subsequent `reload()` can
+reject the same bundle again. Otherwise the current bundle remains unchanged, and a
+subsequent `reload()` re-evaluates the queue (reloading the current bundle when no other
+bundle is queued, or applying a newly queued bundle).
 
 **Returns**
 
@@ -1029,7 +1073,7 @@ Return the manifest entries that still need to be downloaded for a partial updat
 
 Pass the result from {@link getLatest} directly when it includes a `manifest`.
 The native plugin compares each manifest entry with the files already available
-in the builtin bundle and the local delta cache. Entries that can be reused are
+in the builtin bundle, the local delta cache, and the current bundle. Entries that can be reused are
 omitted from the returned `missing` list.
 
 For encrypted manifests, pass the `sessionKey` returned by {@link getLatest} so
@@ -1289,7 +1333,7 @@ to your update server and can be used for:
 - When `false`, the ID is only kept for the current session
 
 **Clearing the custom ID:**
-- Pass an empty string `""` to remove any stored custom ID
+- Pass an empty string `""` to remove any stored custom ID, even when persistence is disabled
 
 **Parameters**
 
@@ -1482,8 +1526,10 @@ Listen for every updater event with a single listener.
 
 Each call receives `{ type, data }`: `type` is the event name (`download`, `updateAvailable`,
 `downloadFailed`, `appReady`, ...) and `data` is the payload the matching legacy listener receives.
-When the native layer retains an event until a listener attaches (for example `set` and `appReady`),
-`updaterEvent` gets the same retention.
+Some events are retained natively until a listener attaches: `set`, `appReady`, `noNeedUpdate`, and
+`updateAvailable` from the automatic update when `autoUpdate` is `onlyDownload`. `updaterEvent` gets the
+same retention. Do not rely on retention for an `updateAvailable` from a manual `download()` (iOS does not
+retain it): register the listener before calling it.
 
 The per-event listeners below are deprecated and will be removed in v9.
 
@@ -2048,7 +2094,9 @@ shown outside preview sessions when {@link PluginsConfig.CapacitorUpdater.allowS
 This can also be configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
 
-If native gestures were stripped at sync, this logs a warning and resolves without changing state.
+Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+warns and leaves the menu disabled. Use {@link isShakeMenuEnabled} to confirm the current state.
+To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
 
 **Parameters**
 
@@ -2058,7 +2106,7 @@ If native gestures were stripped at sync, this logs a warning and resolves witho
 
 **Returns**
 
-`Promise<void>` — Resolves when the setting is applied or native gestures are unavailable.
+`Promise<void>` — Resolves when the plugin has handled the request.
 
 **Since:** 7.5.0
 
@@ -2078,6 +2126,7 @@ Check if the native preview menu gesture is currently enabled.
 
 Returns the current state of the shake menu feature that can be toggled via
 {@link setShakeMenu} or configured via {@link PluginsConfig.CapacitorUpdater.shakeMenu}.
+If `cap sync` stripped the gesture code, this call warns and returns `enabled: false` with the gesture.
 
 Use this to:
 - Check if debug features are enabled
@@ -2113,7 +2162,9 @@ both preview actions and channel switching.
 This can also be configured via {@link PluginsConfig.CapacitorUpdater.allowShakeChannelSelector}.
 The native gesture is configured via {@link PluginsConfig.CapacitorUpdater.shakeMenuGesture}.
 
-If native gestures were stripped at sync, this logs a warning and resolves without changing state.
+Resolution means the plugin handled the request. If `cap sync` stripped the gesture code, the plugin
+warns and leaves the menu disabled. Use {@link isShakeChannelSelectorEnabled} to confirm the current state.
+To enable it at runtime, set `keepShakeMenu: true` or `stripShakeMenu: false`, run `cap sync` and rebuild.
 
 **Parameters**
 
@@ -2123,7 +2174,7 @@ If native gestures were stripped at sync, this logs a warning and resolves witho
 
 **Returns**
 
-`Promise<void>` — Resolves when the setting is applied or native gestures are unavailable.
+`Promise<void>` — Resolves when the plugin has handled the request.
 
 **Since:** 8.43.0
 

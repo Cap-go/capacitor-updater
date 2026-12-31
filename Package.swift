@@ -28,7 +28,12 @@ let package = Package(
             path: "ios/Sources/CapacitorUpdaterPlugin",
             // capgo-updater-features:begin
             // capgo-updater-features: shakeMenu=true, preview=true, allowModifyUrl=true, allowModifyAppId=true, autoSplashscreen=true, encryption=true
-            exclude: [],
+            exclude: [
+                "Info.plist"
+            ],
+            resources: [
+                .copy("PrivacyInfo.xcprivacy")
+            ],
             swiftSettings: [
                 .define("CAPGO_UPDATER_SHAKE_MENU"),
                 .define("CAPGO_UPDATER_PREVIEW"),

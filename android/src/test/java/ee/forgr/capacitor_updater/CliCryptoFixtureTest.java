@@ -45,20 +45,36 @@ public class CliCryptoFixtureTest {
     }
 
     private static Path fixtureDir() throws IOException {
+        return fixtureDir("cli");
+    }
+
+    private static Path v4FixtureDir() throws IOException {
+        return fixtureDir("cli-v4");
+    }
+
+    private static Path fixtureDir(final String name) throws IOException {
         Path current = Path.of(System.getProperty("user.dir")).toAbsolutePath();
         while (current != null) {
-            Path candidate = current.resolve("native-contract-tests/cli");
+            Path candidate = current.resolve("native-contract-tests").resolve(name);
             if (Files.exists(candidate.resolve("cli-crypto.json"))) {
                 return candidate;
             }
             current = current.getParent();
         }
-        throw new IOException("native-contract-tests/cli/cli-crypto.json not found");
+        throw new IOException("native-contract-tests/" + name + "/cli-crypto.json not found");
     }
 
     @Test
     public void everyCliEncryptedBundleDecryptsToItsZip() throws Exception {
-        Path dir = fixtureDir();
+        assertBundlesDecryptToTheirZip(fixtureDir());
+    }
+
+    @Test
+    public void everyCliEncryptedBundleDecryptsToItsZipWithSignedCiphertext() throws Exception {
+        assertBundlesDecryptToTheirZip(v4FixtureDir());
+    }
+
+    private void assertBundlesDecryptToTheirZip(final Path dir) throws Exception {
         JSONObject fixture = fixture(dir);
         String publicKey = fixture.getString("publicKey");
         JSONArray bundles = fixture.getJSONArray("bundles");
@@ -71,11 +87,16 @@ public class CliCryptoFixtureTest {
             File downloaded = temp.newFile(id + ".zip");
             Files.copy(dir.resolve(bundle.getString("encrypted")), downloaded.toPath(), StandardCopyOption.REPLACE_EXISTING);
 
-            // finishDownload: decrypt the file, decrypt the checksum, compare with the file's SHA-256.
+            // finishDownload: decrypt the signed checksum, check the encrypted bytes, decrypt, compare with the file's SHA-256.
             String sessionKey = bundle.getString("ivSessionKey");
             assertTrue(id, CryptoCipher.isValidSessionKey(sessionKey));
-            CryptoCipher.decryptFile(downloaded, publicKey, sessionKey);
-            String expectedChecksum = CryptoCipher.decryptChecksum(bundle.getString("checksum"), publicKey);
+            CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(bundle.getString("checksum"), publicKey);
+            // LTS bundles sign only the plaintext digest.
+            if (signed.ciphertext != null) {
+                assertEquals(id + ": signed ciphertext checksum", CryptoCipher.calcChecksum(downloaded), signed.ciphertext);
+            }
+            CryptoCipher.decryptFile(downloaded, publicKey, sessionKey, signed.ciphertext);
+            String expectedChecksum = signed.plain;
 
             assertArrayEquals(id + ": decrypted bytes", expectedZip, Files.readAllBytes(downloaded.toPath()));
             assertEquals(id + ": decrypted checksum", bundle.getString("sha256"), expectedChecksum);
@@ -100,7 +121,7 @@ public class CliCryptoFixtureTest {
             for (int index = 0; index < 3; index++) {
                 File file = temp.newFile("shared-" + index);
                 Files.copy(dir.resolve(bundle.getString("encrypted")), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                session.decryptFile(file);
+                session.decryptFile(file, CryptoCipher.calcChecksum(file));
                 assertArrayEquals(expected, Files.readAllBytes(file.toPath()));
             }
             calls.verify(() -> CryptoCipher.stringToPublicKey(publicKey), org.mockito.Mockito.times(1));
@@ -131,7 +152,7 @@ public class CliCryptoFixtureTest {
                         JSONObject bundle = bundles.getJSONObject(selected);
                         Path file = work.resolve("file-" + task);
                         Files.copy(dir.resolve(bundle.getString("encrypted")), file);
-                        sessions[selected].decryptFile(file.toFile());
+                        sessions[selected].decryptFile(file.toFile(), CryptoCipher.calcChecksum(file.toFile()));
                         assertArrayEquals(Files.readAllBytes(dir.resolve(bundle.getString("zip"))), Files.readAllBytes(file));
                         return null;
                     })
@@ -151,8 +172,9 @@ public class CliCryptoFixtureTest {
         File file = temp.newFile("invalid-session");
         Files.copy(dir.resolve(bundle.getString("encrypted")), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
         byte[] encrypted = Files.readAllBytes(file.toPath());
+        String encryptedSha256 = CryptoCipher.calcChecksum(file);
         org.junit.Assert.assertThrows(IOException.class, () ->
-            new CryptoCipher.DecryptionSession(fixture.getString("publicKey"), "").decryptFile(file)
+            new CryptoCipher.DecryptionSession(fixture.getString("publicKey"), "").decryptFile(file, encryptedSha256)
         );
         assertArrayEquals(encrypted, Files.readAllBytes(file.toPath()));
         CryptoCipher.DecryptionSession invalid = new CryptoCipher.DecryptionSession(fixture.getString("publicKey"), "AAAA:AAAA");
@@ -164,17 +186,67 @@ public class CliCryptoFixtureTest {
         );
         for (CryptoCipher.DecryptionSession session : new CryptoCipher.DecryptionSession[] { invalid, malformed }) {
             for (int attempt = 0; attempt < 2; attempt++) {
-                org.junit.Assert.assertThrows(IOException.class, () -> session.decryptFile(file));
+                org.junit.Assert.assertThrows(IOException.class, () -> session.decryptFile(file, encryptedSha256));
                 assertArrayEquals(encrypted, Files.readAllBytes(file.toPath()));
             }
         }
-        new CryptoCipher.DecryptionSession(fixture.getString("publicKey"), bundle.getString("ivSessionKey")).decryptFile(file);
+        new CryptoCipher.DecryptionSession(fixture.getString("publicKey"), bundle.getString("ivSessionKey")).decryptFile(
+            file,
+            encryptedSha256
+        );
         assertArrayEquals(Files.readAllBytes(dir.resolve(bundle.getString("zip"))), Files.readAllBytes(file.toPath()));
     }
 
     @Test
+    public void tamperedCiphertextIsRejectedBeforeAnyDecryption() throws Exception {
+        Path dir = v4FixtureDir();
+        JSONObject fixture = fixture(dir);
+        String publicKey = fixture.getString("publicKey");
+        JSONObject bundle = fixture.getJSONArray("bundles").getJSONObject(0);
+        CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(bundle.getString("checksum"), publicKey);
+        byte[] encrypted = Files.readAllBytes(dir.resolve(bundle.getString("encrypted")));
+        // Flip a bit in the second to last block: in CBC this only changes the final padding byte.
+        byte[] tampered = encrypted.clone();
+        tampered[tampered.length - 17] ^= 1;
+        File file = temp.newFile("tampered");
+        Files.write(file.toPath(), tampered);
+        CryptoCipher.DecryptionSession session = new CryptoCipher.DecryptionSession(publicKey, bundle.getString("ivSessionKey"));
+        try (
+            org.mockito.MockedStatic<CryptoCipher> calls = org.mockito.Mockito.mockStatic(
+                CryptoCipher.class,
+                org.mockito.Mockito.CALLS_REAL_METHODS
+            )
+        ) {
+            IOException error = org.junit.Assert.assertThrows(IOException.class, () -> session.decryptFile(file, signed.ciphertext));
+            assertEquals(CryptoCipher.CIPHERTEXT_CHECKSUM_MISMATCH, error.getMessage());
+            // The key is never unwrapped and the cipher never runs on bytes that were not signed.
+            calls.verify(() -> CryptoCipher.stringToPublicKey(publicKey), org.mockito.Mockito.never());
+            calls.verify(
+                () ->
+                    CryptoCipher.decryptAesFile(
+                        org.mockito.ArgumentMatchers.any(File.class),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any()
+                    ),
+                org.mockito.Mockito.never()
+            );
+        }
+        assertArrayEquals(tampered, Files.readAllBytes(file.toPath()));
+        org.junit.Assert.assertThrows(IOException.class, () -> session.decryptFile(file, ""));
+        assertArrayEquals(tampered, Files.readAllBytes(file.toPath()));
+    }
+
+    @Test
     public void finishDownloadInstallsEveryCliEncryptedBundle() throws Exception {
-        Path dir = fixtureDir();
+        assertFinishDownloadInstallsBundles(fixtureDir());
+    }
+
+    @Test
+    public void finishDownloadInstallsEveryCliEncryptedBundleWithSignedCiphertext() throws Exception {
+        assertFinishDownloadInstallsBundles(v4FixtureDir());
+    }
+
+    private void assertFinishDownloadInstallsBundles(final Path dir) throws Exception {
         JSONObject fixture = fixture(dir);
         CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
             @Override
@@ -182,6 +254,7 @@ public class CliCryptoFixtureTest {
         };
         updater.prefs = mock(SharedPreferences.class);
         updater.editor = mock(SharedPreferences.Editor.class);
+        when(updater.editor.commit()).thenReturn(true);
         when(updater.prefs.getString(anyString(), anyString())).thenReturn("");
         updater.setPublicKey(fixture.getString("publicKey"));
         updater.documentsDir = temp.newFolder("documents");
