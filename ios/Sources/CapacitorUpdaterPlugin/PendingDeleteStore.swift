@@ -17,11 +17,16 @@ struct PendingDeleteStore {
     }
 
     func remove(_ id: String) {
-        guard !id.isEmpty else { return }
-        update { $0.remove(id) != nil }
+        remove(id, synchronize: true)
     }
 
-    private func update(_ change: (inout Set<String>) -> Bool) {
+    // Bulk deletion flushes once after the loop. Each mutation still holds the shared lock.
+    func remove(_ id: String, synchronize: Bool) {
+        guard !id.isEmpty else { return }
+        update(synchronize: synchronize) { $0.remove(id) != nil }
+    }
+
+    private func update(synchronize: Bool = true, _ change: (inout Set<String>) -> Bool) {
         Self.lock.lock()
         defer { Self.lock.unlock() }
         var pending = ids()
@@ -31,6 +36,8 @@ struct PendingDeleteStore {
         } else {
             defaults.set(pending.sorted().joined(separator: ","), forKey: Self.key)
         }
-        defaults.synchronize()
+        if synchronize {
+            defaults.synchronize()
+        }
     }
 }

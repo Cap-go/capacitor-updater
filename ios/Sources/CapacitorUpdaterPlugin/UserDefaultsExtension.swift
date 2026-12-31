@@ -34,8 +34,15 @@ extension UserDefaults: ObjectSavable {
     }
 
     func getObj<Object>(forKey: String, castTo type: Object.Type) throws -> Object where Object: Decodable {
+        try getObj(forKey: forKey, castTo: type, decoder: JSONDecoder())
+    }
+
+    func getObj<Object>(forKey: String, castTo type: Object.Type, decoder: JSONDecoder) throws -> Object where Object: Decodable {
         guard let data: Data = data(forKey: forKey) else { throw ObjectSavableError.noValue }
-        let decoder: JSONDecoder = JSONDecoder()
+        return try decodeObj(from: data, castTo: type, decoder: decoder)
+    }
+
+    func decodeObj<Object>(from data: Data, castTo type: Object.Type, decoder: JSONDecoder) throws -> Object where Object: Decodable {
         do {
             let object: Object = try decoder.decode(type, from: data)
             return object

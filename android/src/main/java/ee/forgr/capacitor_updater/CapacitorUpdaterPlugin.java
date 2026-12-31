@@ -4065,16 +4065,15 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             logger.info("New native build version detected: " + this.currentBuildVersion);
                             this.implementation.reset(true);
                             final List<BundleInfo> installed = this.implementation.list(false);
+                            final List<String> obsoleteIds = new ArrayList<>(installed.size());
                             for (final BundleInfo bundle : installed) {
-                                if (Thread.currentThread().isInterrupted()) {
-                                    return;
+                                if (bundle != null && bundle.getId() != null) {
+                                    obsoleteIds.add(bundle.getId());
                                 }
-                                try {
-                                    logger.info("Deleting obsolete bundle: " + bundle.getId());
-                                    this.implementation.delete(bundle.getId());
-                                } catch (final Exception e) {
-                                    logger.error("Failed to delete: " + bundle.getId() + " " + e.getMessage());
-                                }
+                            }
+                            if (!obsoleteIds.isEmpty()) {
+                                logger.info("Deleting " + obsoleteIds.size() + " obsolete bundle(s)");
+                                this.implementation.deleteObsoleteBundles(obsoleteIds);
                             }
                             if (Thread.currentThread().isInterrupted()) {
                                 return;
@@ -4082,14 +4081,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
                             this.implementation.cleanupDeltaCache();
                         }
 
-                        // Resume any DELETING leftovers from prior kills, one-by-one.
-                        this.implementation.drainPendingDeletes();
+                        // Capture one SharedPreferences snapshot for pending-delete drain and interrupted
+                        // reconciliation; destructive orphan sweeps read live state after pending deletes finish.
+                        final CapgoUpdater.LaunchPrefsSnapshot launchSnapshot = this.implementation.captureLaunchPrefsSnapshot();
+
+                        // Resume any DELETING leftovers from prior kills.
+                        final Set<String> drainedIds = this.implementation.drainPendingDeletes(launchSnapshot);
                         if (Thread.currentThread().isInterrupted()) {
                             return;
                         }
 
-                        // Always sweep orphan folders so incomplete prior cleanups (or failed deletes)
-                        // cannot leave hundreds of MB behind across launches.
+                        // Always sweep orphan folders using live state captured after drainPendingDeletes
+                        // so any bundle registered during drain cannot be treated as an orphan.
                         final Set<String> allowedIds = this.implementation.allowedBundleIdsForCleanup();
                         this.implementation.cleanupDownloadDirectories(allowedIds);
                         this.implementation.cleanupOrphanedTempFolders(null);
@@ -4097,7 +4100,7 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                         this.persistCurrentNativeBuildVersion();
                         if (this.implementation != null) {
-                            this.implementation.reconcileInterruptedDownloadsOnLaunch();
+                            this.implementation.reconcileInterruptedDownloadsOnLaunch(launchSnapshot, drainedIds);
                         }
                     } catch (Exception e) {
                         logger.error("Error during cleanupObsoleteVersions: " + e.getMessage());

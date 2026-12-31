@@ -52,6 +52,7 @@ import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -276,7 +277,6 @@ public class CapgoUpdater {
     static final String MANIFEST_DEST_SUFFIX = "_manifest_dest";
     /** ZIP archive name (under documentsDir) a background download renames its temp file to before unzip. */
     static final String ZIP_DEST_SUFFIX = "_zip_dest";
-    private static final String LEGACY_MANIFEST_STAGING_FOLDER_PATTERN = "^[0-9A-Za-z]{10}$";
     static final ReentrantLock deleteLock = new ReentrantLock();
     private static final Set<File> activeBundleDeletes = ConcurrentHashMap.newKeySet();
     // Plugin and headless observers share storage, including work queued before handover.
@@ -1605,11 +1605,20 @@ public class CapgoUpdater {
      * once on the next launch, then move to ERROR so a later update check can retry.
      */
     public void reconcileInterruptedDownloadsOnLaunch() {
-        for (final BundleInfo info : this.list(true)) {
+        this.reconcileInterruptedDownloadsOnLaunch(null, null);
+    }
+
+    void reconcileInterruptedDownloadsOnLaunch(final LaunchPrefsSnapshot providedSnapshot, final Set<String> excludedIds) {
+        final LaunchPrefsSnapshot snapshot = providedSnapshot != null ? providedSnapshot : this.captureLaunchPrefsSnapshot();
+        final String currentBundleId = this.getCurrentBundleId();
+        for (final BundleInfo info : snapshot.bundles) {
             if (info == null || info.isBuiltin() || info.getId() == null || info.getId().isEmpty()) {
                 continue;
             }
-            if (info.getId().equals(this.getCurrentBundleId())) {
+            if (excludedIds != null && excludedIds.contains(info.getId())) {
+                continue;
+            }
+            if (info.getId().equals(currentBundleId)) {
                 continue;
             }
             final String version = info.getVersionName();
@@ -1618,9 +1627,15 @@ public class CapgoUpdater {
             }
             if (info.getStatus() == BundleStatus.ERROR) {
                 retireOrphanedSettlement(info.getId(), version);
-                // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
-                // remove the directory. Retry on every launch until the files are gone.
-                this.removeCappedInterruptedBundleFiles(info.getId(), version);
+                // Fast pre-check before taking deleteLock and re-parsing JSON for ordinary ERROR rows.
+                if (
+                    this.isInterruptedDownloadBundle(info.getId()) &&
+                    this.incompleteDownloadRetryCount(version) >= MAX_INCOMPLETE_DOWNLOAD_RETRIES
+                ) {
+                    // Recoverable capped cleanup: a previous launch may have died after the ERROR write, or failed to
+                    // remove the directory. Retry on every launch until the files are gone.
+                    this.removeCappedInterruptedBundleFiles(info.getId(), version);
+                }
                 continue;
             }
             if (info.getStatus() != BundleStatus.DOWNLOADING) {
@@ -1674,8 +1689,9 @@ public class CapgoUpdater {
                 this.sendStats("download_fail", version);
             }
         }
+        // Workers can record failures after the launch snapshot was taken.
         this.reportRecoveredFailures();
-        this.sweepAbandonedZips();
+        this.sweepAbandonedZips(snapshot.zipDestKeys);
     }
 
     private static String recoveredFailureId(JSONObject event) {
@@ -1702,7 +1718,7 @@ public class CapgoUpdater {
             Map<String, String> reports = new HashMap<>();
             Set<String> diskFailures = new HashSet<>();
             for (String key : prefs.getAll().keySet()) {
-                if (!key.startsWith(RECOVERED_FAILURE_PREFIX)) continue;
+                if (key == null || !key.startsWith(RECOVERED_FAILURE_PREFIX)) continue;
                 String id = key.substring(RECOVERED_FAILURE_PREFIX.length());
                 String version = prefs.getString(key, null);
                 if (version == null) continue;
@@ -1817,12 +1833,33 @@ public class CapgoUpdater {
         return sb.toString();
     }
 
-    static boolean isManifestStagingFolderName(final String name) {
-        if (name == null || !name.startsWith(MANIFEST_STAGING_PREFIX)) {
+    private static boolean isAsciiAlnum(final char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    }
+
+    private static boolean isTenCharAlnum(final String value, final int offset) {
+        if (value == null || value.length() < offset + 10) {
             return false;
         }
-        final String suffix = name.substring(MANIFEST_STAGING_PREFIX.length());
-        return suffix.length() == 10 && suffix.matches("[0-9A-Za-z]{10}");
+        for (int i = 0; i < 10; i++) {
+            if (!isAsciiAlnum(value.charAt(offset + i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean isBundleInfoKey(final String key) {
+        return key != null && key.length() == 10 + INFO_SUFFIX.length() && key.endsWith(INFO_SUFFIX) && isTenCharAlnum(key, 0);
+    }
+
+    static boolean isManifestStagingFolderName(final String name) {
+        return (
+            name != null &&
+            name.length() == MANIFEST_STAGING_PREFIX.length() + 10 &&
+            name.startsWith(MANIFEST_STAGING_PREFIX) &&
+            isTenCharAlnum(name, MANIFEST_STAGING_PREFIX.length())
+        );
     }
 
     String manifestStagingDest() {
@@ -1830,7 +1867,7 @@ public class CapgoUpdater {
     }
 
     private static boolean isLegacyBareManifestStagingFolderName(final String name) {
-        return name != null && name.matches(LEGACY_MANIFEST_STAGING_FOLDER_PATTERN);
+        return name != null && name.length() == 10 && isTenCharAlnum(name, 0);
     }
 
     private static boolean isSymbolicLinkEntry(final File file) {
@@ -1970,19 +2007,25 @@ public class CapgoUpdater {
     }
 
     static boolean isZipDestKey(final String key) {
-        return key != null && key.matches("[A-Za-z0-9]{10}" + ZIP_DEST_SUFFIX);
+        return key != null && key.length() == 10 + ZIP_DEST_SUFFIX.length() && key.endsWith(ZIP_DEST_SUFFIX) && isTenCharAlnum(key, 0);
     }
 
     /** Launch sweep: retries removal of every recorded ZIP and orphaned ZIP temp/info files for non-active bundles. */
     void sweepAbandonedZips() {
+        this.sweepAbandonedZips(null);
+    }
+
+    void sweepAbandonedZips(final List<String> candidateZipDestKeys) {
         if (this.prefs != null) {
-            for (final String key : new ArrayList<>(this.prefs.getAll().keySet())) {
+            final Iterable<String> keysToInspect =
+                candidateZipDestKeys != null ? candidateZipDestKeys : new ArrayList<>(this.prefs.getAll().keySet());
+            for (final String key : keysToInspect) {
                 if (!isZipDestKey(key)) {
                     // Only ZIP keys written by saveDownloadDestination (ten-character bundle id + suffix): other preferences such as
                     // retry counters of a version named "x_zip_dest" share the suffix but are not archive records.
                     continue;
                 }
-                final String id = key.substring(0, key.length() - ZIP_DEST_SUFFIX.length());
+                final String id = key.substring(0, 10);
                 deleteLock.lock();
                 try {
                     final BundleInfo info = this.getBundleInfo(id);
@@ -2012,13 +2055,11 @@ public class CapgoUpdater {
         if (fileName == null) {
             return null;
         }
-        if (fileName.startsWith("temp_") && fileName.endsWith(".tmp")) {
-            final String id = fileName.substring("temp_".length(), fileName.length() - ".tmp".length());
-            return id.matches("[A-Za-z0-9]{10}") ? id : null;
+        if (fileName.length() == 19 && fileName.startsWith("temp_") && fileName.endsWith(".tmp")) {
+            return isTenCharAlnum(fileName, 5) ? fileName.substring(5, 15) : null;
         }
-        if (fileName.startsWith("update_") && fileName.endsWith(".dat")) {
-            final String id = fileName.substring("update_".length(), fileName.length() - ".dat".length());
-            return id.matches("[A-Za-z0-9]{10}") ? id : null;
+        if (fileName.length() == 21 && fileName.startsWith("update_") && fileName.endsWith(".dat")) {
+            return isTenCharAlnum(fileName, 7) ? fileName.substring(7, 17) : null;
         }
         return null;
     }
@@ -6416,6 +6457,59 @@ public class CapgoUpdater {
         }
     }
 
+    static final class LaunchPrefsSnapshot {
+
+        final List<BundleInfo> bundles;
+        final List<String> zipDestKeys;
+
+        LaunchPrefsSnapshot(final List<BundleInfo> bundles, final List<String> zipDestKeys) {
+            this.bundles = bundles;
+            this.zipDestKeys = zipDestKeys;
+        }
+    }
+
+    private BundleInfo parseBundleInfoEntry(final String id, final Object rawValue) {
+        if (rawValue instanceof String) {
+            final String stored = (String) rawValue;
+            if (!stored.isEmpty()) {
+                try {
+                    return BundleInfo.fromJSON(stored);
+                } catch (final JSONException ignored) {
+                    // Fall back to getBundleInfo(id) so corrupted-row cleanup under bundleInfoLockFor(id) runs.
+                }
+            }
+        }
+        return this.getBundleInfo(id);
+    }
+
+    /**
+     * Captures bundle metadata and abandoned-zip keys in ONE {@code prefs.getAll()} pass
+     * with zero regex compilation. Mutating launch phases still re-validate live state under locks.
+     */
+    LaunchPrefsSnapshot captureLaunchPrefsSnapshot() {
+        final List<BundleInfo> bundles = new ArrayList<>();
+        final List<String> zipDestKeys = new ArrayList<>();
+        if (this.prefs == null) {
+            return new LaunchPrefsSnapshot(bundles, zipDestKeys);
+        }
+        final Map<String, ?> all = this.prefs.getAll();
+        if (all == null || all.isEmpty()) {
+            return new LaunchPrefsSnapshot(bundles, zipDestKeys);
+        }
+        for (final Map.Entry<String, ?> entry : all.entrySet()) {
+            final String key = entry.getKey();
+            if (key == null) {
+                continue;
+            }
+            if (isBundleInfoKey(key)) {
+                bundles.add(this.parseBundleInfoEntry(key.substring(0, 10), entry.getValue()));
+            } else if (isZipDestKey(key)) {
+                zipDestKeys.add(key);
+            }
+        }
+        return new LaunchPrefsSnapshot(bundles, zipDestKeys);
+    }
+
     public List<BundleInfo> list(boolean rawList) {
         if (!rawList) {
             final List<BundleInfo> res = new ArrayList<>();
@@ -6435,12 +6529,19 @@ public class CapgoUpdater {
             return res;
         } else {
             final List<BundleInfo> res = new ArrayList<>();
-            for (String value : this.prefs.getAll().keySet()) {
-                if (!value.matches("^[0-9A-Za-z]{10}_info$")) {
+            if (this.prefs == null) {
+                return res;
+            }
+            final Map<String, ?> all = this.prefs.getAll();
+            if (all == null || all.isEmpty()) {
+                return res;
+            }
+            for (final Map.Entry<String, ?> entry : all.entrySet()) {
+                final String key = entry.getKey();
+                if (!isBundleInfoKey(key)) {
                     continue;
                 }
-
-                res.add(this.getBundleInfo(value.split("_")[0]));
+                res.add(this.parseBundleInfoEntry(key.substring(0, 10), entry.getValue()));
             }
             return res;
         }
@@ -6487,14 +6588,8 @@ public class CapgoUpdater {
                 logger.debug("Bundle ID: " + id);
                 return false;
             }
-            final BundleInfo previewFallback = this.getPreviewFallbackBundle();
-            if (
-                previewFallback != null &&
-                !previewFallback.isDeleted() &&
-                !previewFallback.isErrorStatus() &&
-                !previewFallback.isDeleting() &&
-                previewFallback.getId().equals(id)
-            ) {
+            final String protectedPreviewId = protectedBundleId(this.getPreviewFallbackBundle());
+            if (protectedPreviewId != null && protectedPreviewId.equals(id)) {
                 logger.error("Cannot delete the preview fallback bundle");
                 logger.debug("Bundle ID: " + id);
                 return false;
@@ -6502,8 +6597,8 @@ public class CapgoUpdater {
             // Keep the existing activation-to-queue lock order. Queue validation and deletion
             // admission must finish together; neither lock is held during cancellation or disk removal.
             synchronized (nextBundleLock) {
-                final BundleInfo next = this.getNextBundle();
-                if (next != null && !next.isDeleted() && !next.isErrorStatus() && !next.isDeleting() && next.getId().equals(id)) {
+                final String protectedNextId = protectedBundleId(this.getNextBundle());
+                if (protectedNextId != null && protectedNextId.equals(id)) {
                     logger.error("Cannot delete the next bundle");
                     logger.debug("Bundle ID: " + id);
                     return false;
@@ -6536,27 +6631,7 @@ public class CapgoUpdater {
                     }
                 }
 
-                activeBundleDeletes.add(bundle);
-                final Set<DownloadFinalization> pending = downloadFinalizations.get(bundle);
-                if (pending != null) {
-                    final Iterator<DownloadFinalization> iterator = pending.iterator();
-                    while (iterator.hasNext()) {
-                        final DownloadFinalization finalization = iterator.next();
-                        if (finalization.running == Thread.currentThread()) {
-                            // Failed verification cleans up its own bundle before reporting the failure.
-                            continue;
-                        }
-                        finalization.cancelled = true;
-                        if (finalization.running == null) {
-                            iterator.remove();
-                        } else {
-                            runningFinalizations.add(finalization);
-                        }
-                    }
-                    if (pending.isEmpty()) {
-                        downloadFinalizations.remove(bundle);
-                    }
-                }
+                this.registerActiveDeleteAndCancelFinalizationsLocked(bundle, runningFinalizations);
             }
         } finally {
             deleteLock.unlock();
@@ -6564,43 +6639,7 @@ public class CapgoUpdater {
 
         boolean completed = false;
         try {
-            // Cancel only the selected bundle attempt
-            if (shouldCancelDownload && this.context() != null) {
-                if (!DownloadWorkerManager.cancelBundleDownloadAndAwait(this.context(), id, deleted.getVersionName())) {
-                    logger.error("Failed to cancel active download before delete");
-                    return false;
-                }
-            }
-
-            // WorkManager reaching a terminal state does not settle observers' queued disk work.
-            // Wait outside the admission lock so unrelated activation and lifecycle calls can proceed.
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-            for (final DownloadFinalization finalization : runningFinalizations) {
-                try {
-                    if (!finalization.finished.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
-                        logger.warn("Download finalization is still running; retaining pending deletion");
-                        return false;
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return false;
-                }
-            }
-
-            if (bundle.exists()) {
-                try {
-                    this.deleteDirectory(bundle);
-                } catch (final IOException e) {
-                    logger.error("Failed to delete bundle folder, will retry later");
-                    logger.debug("Bundle ID: " + id + ", Error: " + e.getMessage());
-                    return false;
-                }
-            }
-
-            // Only drop registry after the folder is confirmed gone.
-            if (bundle.exists()) {
-                logger.error("Bundle folder still present after delete, will retry later");
-                logger.debug("Bundle ID: " + id);
+            if (!this.cancelAndRemoveBundleDirectory(id, bundle, deleted, shouldCancelDownload, runningFinalizations)) {
                 return false;
             }
 
@@ -6657,30 +6696,459 @@ public class CapgoUpdater {
         }
     }
 
+    private static String protectedBundleId(final BundleInfo bundle) {
+        return bundle != null && !bundle.isDeleted() && !bundle.isErrorStatus() && !bundle.isDeleting() ? bundle.getId() : null;
+    }
+
+    private void registerActiveDeleteAndCancelFinalizationsLocked(
+        final File bundle,
+        final List<DownloadFinalization> runningFinalizations
+    ) {
+        activeBundleDeletes.add(bundle);
+        final Set<DownloadFinalization> pending = downloadFinalizations.get(bundle);
+        if (pending == null) {
+            return;
+        }
+        final Iterator<DownloadFinalization> iterator = pending.iterator();
+        while (iterator.hasNext()) {
+            final DownloadFinalization finalization = iterator.next();
+            if (finalization.running == Thread.currentThread()) {
+                // Failed verification cleans up its own bundle before reporting the failure.
+                continue;
+            }
+            finalization.cancelled = true;
+            if (finalization.running == null) {
+                iterator.remove();
+            } else {
+                runningFinalizations.add(finalization);
+            }
+        }
+        if (pending.isEmpty()) {
+            downloadFinalizations.remove(bundle);
+        }
+    }
+
+    private boolean cancelAndRemoveBundleDirectory(
+        final String id,
+        final File bundle,
+        final BundleInfo deleted,
+        final boolean shouldCancelDownload,
+        final List<DownloadFinalization> runningFinalizations
+    ) {
+        // Cancel only the selected bundle attempt
+        if (shouldCancelDownload && this.context() != null) {
+            if (!DownloadWorkerManager.cancelBundleDownloadAndAwait(this.context(), id, deleted.getVersionName())) {
+                logger.error("Failed to cancel active download before delete");
+                return false;
+            }
+        }
+
+        // WorkManager reaching a terminal state does not settle observers' queued disk work.
+        // Wait outside the admission lock so unrelated activation and lifecycle calls can proceed.
+        if (!runningFinalizations.isEmpty()) {
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            for (final DownloadFinalization finalization : runningFinalizations) {
+                try {
+                    if (!finalization.finished.await(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS)) {
+                        logger.warn("Download finalization is still running; retaining pending deletion");
+                        return false;
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+
+        if (bundle.exists()) {
+            try {
+                this.deleteDirectory(bundle);
+            } catch (final IOException e) {
+                logger.error("Failed to delete bundle folder, will retry later");
+                logger.debug("Bundle ID: " + id + ", Error: " + e.getMessage());
+                return false;
+            }
+        }
+
+        // Only drop registry after the folder is confirmed gone.
+        if (bundle.exists()) {
+            logger.error("Bundle folder still present after delete, will retry later");
+            logger.debug("Bundle ID: " + id);
+            return false;
+        }
+        return true;
+    }
+
+    private static final class AdmittedBatchDelete {
+
+        final String id;
+        final File bundle;
+        final BundleInfo deleted;
+        final boolean shouldCancelDownload;
+        final List<DownloadFinalization> runningFinalizations;
+
+        AdmittedBatchDelete(
+            final String id,
+            final File bundle,
+            final BundleInfo deleted,
+            final boolean shouldCancelDownload,
+            final List<DownloadFinalization> runningFinalizations
+        ) {
+            this.id = id;
+            this.bundle = bundle;
+            this.deleted = deleted;
+            this.shouldCancelDownload = shouldCancelDownload;
+            this.runningFinalizations = runningFinalizations;
+        }
+    }
+
+    private void withBundleInfoLocks(final Collection<String> ids, final Runnable action) {
+        int mask = 0;
+        for (final String id : ids) {
+            if (id != null) {
+                mask |= 1 << ((id.hashCode() & Integer.MAX_VALUE) % bundleInfoLocks.length);
+            }
+        }
+        this.runWithBundleInfoLockMask(mask, 0, action);
+    }
+
+    private void runWithBundleInfoLockMask(final int mask, final int index, final Runnable action) {
+        int next = index;
+        while (next < bundleInfoLocks.length && (mask & (1 << next)) == 0) {
+            next++;
+        }
+        if (next >= bundleInfoLocks.length) {
+            action.run();
+            return;
+        }
+        synchronized (bundleInfoLocks[next]) {
+            this.runWithBundleInfoLockMask(mask, next + 1, action);
+        }
+    }
+
+    private static void stageBundleInfoDeletionUpdate(final SharedPreferences.Editor prefsEditor, final String id, final BundleInfo info) {
+        prefsEditor.remove(id + DOWNLOAD_GENERATION_SUFFIX);
+        if (info == null || info.isDeleted()) {
+            prefsEditor.remove(id + FAILURE_SETTLEMENT_SUFFIX);
+            prefsEditor.remove(id + FAILURE_COUNT_SUFFIX);
+            prefsEditor.remove(id + RECOVERY_RECEIPT_SUFFIX);
+        }
+        if (info == null) {
+            prefsEditor.remove(id + INFO_SUFFIX);
+        } else {
+            prefsEditor.putString(id + INFO_SUFFIX, info.setId(id).toString());
+        }
+    }
+
     /**
-     * Resume incomplete deletes one-by-one. Safe across app kill / OOM because
-     * delete() marks DELETING before disk work and only clears registry after confirm.
+     * Crash-safe bulk deletion for obsolete-bundle cleanup: persists DELETING + pendingDeleteIds for all
+     * eligible bundles in 1 commit(), deletes directories outside locks, then clears metadata + pendingDeleteIds
+     * for confirmed removals in 1 commit(). Failed removals remain durably marked DELETING + pending.
+     */
+    Set<String> deleteObsoleteBundles(final Collection<String> ids) {
+        return this.deleteBundlesBatch(ids, true, DeletionDownloadPolicy.CANCEL);
+    }
+
+    Set<String> deleteBundlesBatch(
+        final Collection<String> candidateIds,
+        final boolean removeInfo,
+        final DeletionDownloadPolicy downloadPolicy
+    ) {
+        if (candidateIds == null || candidateIds.isEmpty() || Thread.currentThread().isInterrupted()) {
+            return Collections.emptySet();
+        }
+        final LinkedHashSet<String> uniqueIds = new LinkedHashSet<>();
+        for (final String id : candidateIds) {
+            if (id != null && !id.isEmpty()) {
+                uniqueIds.add(id);
+            }
+        }
+        if (uniqueIds.isEmpty()) {
+            return Collections.emptySet();
+        }
+
+        final List<AdmittedBatchDelete> admitted = new ArrayList<>();
+        final Set<String> retiredAlreadyGone = new LinkedHashSet<>();
+
+        // Phase 1: Validate guards and durably persist pendingDeleteIds + DELETING markers in ONE commit().
+        deleteLock.lock();
+        try {
+            if (Thread.currentThread().isInterrupted()) {
+                return Collections.emptySet();
+            }
+            final String currentId = this.getCurrentBundleId();
+            final String protectedPreviewId = protectedBundleId(this.getPreviewFallbackBundle());
+
+            synchronized (nextBundleLock) {
+                final String protectedNextId = protectedBundleId(this.getNextBundle());
+
+                final List<AdmittedBatchDelete> staged = new ArrayList<>();
+                final List<String> stagedIds = new ArrayList<>();
+                final List<String> alreadyGonePending = new ArrayList<>();
+                final Set<String> currentPendingSnapshot = this.getPendingDeleteIds();
+
+                for (final String id : uniqueIds) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        return Collections.emptySet();
+                    }
+                    final File bundle;
+                    try {
+                        bundle = this.getBundleDirectory(id);
+                    } catch (IOException e) {
+                        logger.error("Cannot delete bundle with invalid id");
+                        logger.debug("Bundle ID: " + id + ", Error: " + e.getMessage());
+                        continue;
+                    }
+                    final BundleInfo deleted = this.getBundleInfo(id);
+                    if (this.isBundleBeingDeleted(id)) {
+                        continue;
+                    }
+                    if (deleted.isBuiltin() || deleted.isUnknown() || currentId.equals(id)) {
+                        logger.error("Cannot delete current or builtin bundle");
+                        logger.debug("Bundle ID: " + id);
+                        continue;
+                    }
+                    if (protectedPreviewId != null && protectedPreviewId.equals(id)) {
+                        logger.error("Cannot delete the preview fallback bundle");
+                        logger.debug("Bundle ID: " + id);
+                        continue;
+                    }
+                    if (protectedNextId != null && protectedNextId.equals(id)) {
+                        logger.error("Cannot delete the next bundle");
+                        logger.debug("Bundle ID: " + id);
+                        continue;
+                    }
+                    final boolean hadRegistry = this.hasStoredBundleInfo(id);
+                    final boolean hadFolder = bundle.exists();
+                    if (!hadRegistry && !hadFolder) {
+                        if (currentPendingSnapshot.contains(id)) {
+                            alreadyGonePending.add(id);
+                        } else {
+                            logger.error("Cannot delete unknown bundle");
+                            logger.debug("Bundle ID: " + id);
+                        }
+                        continue;
+                    }
+                    staged.add(new AdmittedBatchDelete(id, bundle, deleted, false, new ArrayList<>()));
+                    stagedIds.add(id);
+                }
+
+                if (staged.isEmpty() && alreadyGonePending.isEmpty()) {
+                    return Collections.emptySet();
+                }
+
+                final boolean[] admittedCommitted = new boolean[] { false };
+                this.withBundleInfoLocks(stagedIds, () -> {
+                    synchronized (pendingDeleteLock) {
+                        final SharedPreferences.Editor admissionEditor = this.editPrefs();
+                        if (admissionEditor == null || this.prefs == null) {
+                            return;
+                        }
+                        final Set<String> pendingIds = this.getPendingDeleteIds();
+                        final Set<String> noCancelIds = this.getPendingDeleteIds(PENDING_DELETE_NO_CANCEL_IDS);
+
+                        for (final String goneId : alreadyGonePending) {
+                            pendingIds.remove(goneId);
+                            noCancelIds.remove(goneId);
+                        }
+
+                        final List<AdmittedBatchDelete> resolved = new ArrayList<>(staged.size());
+                        for (final AdmittedBatchDelete candidate : staged) {
+                            pendingIds.add(candidate.id);
+                            if (downloadPolicy == DeletionDownloadPolicy.CANCEL) {
+                                noCancelIds.remove(candidate.id);
+                            } else if (downloadPolicy == DeletionDownloadPolicy.KEEP) {
+                                noCancelIds.add(candidate.id);
+                            }
+                            final boolean shouldCancel = !noCancelIds.contains(candidate.id);
+                            if (!candidate.deleted.isDeleting()) {
+                                stageBundleInfoDeletionUpdate(
+                                    admissionEditor,
+                                    candidate.id,
+                                    candidate.deleted.setStatus(BundleStatus.DELETING)
+                                );
+                            }
+                            resolved.add(
+                                new AdmittedBatchDelete(
+                                    candidate.id,
+                                    candidate.bundle,
+                                    candidate.deleted,
+                                    shouldCancel,
+                                    candidate.runningFinalizations
+                                )
+                            );
+                        }
+
+                        this.writePendingDeleteIds(admissionEditor, PENDING_DELETE_IDS, pendingIds);
+                        this.writePendingDeleteIds(admissionEditor, PENDING_DELETE_NO_CANCEL_IDS, noCancelIds);
+                        if (!admissionEditor.commit()) {
+                            logger.error("Failed to persist batch pending deletion markers, aborting disk delete");
+                            return;
+                        }
+                        admittedCommitted[0] = true;
+                        admitted.addAll(resolved);
+                        retiredAlreadyGone.addAll(alreadyGonePending);
+                    }
+                });
+
+                if (!admittedCommitted[0]) {
+                    return Collections.emptySet();
+                }
+
+                for (final AdmittedBatchDelete item : admitted) {
+                    this.registerActiveDeleteAndCancelFinalizationsLocked(item.bundle, item.runningFinalizations);
+                }
+            }
+        } finally {
+            deleteLock.unlock();
+        }
+
+        if (admitted.isEmpty()) {
+            return retiredAlreadyGone;
+        }
+
+        // Phase 2: Cancel active downloads and remove directories outside locks.
+        final List<AdmittedBatchDelete> confirmedDeleted = new ArrayList<>();
+        final Set<String> confirmedIds = new LinkedHashSet<>(retiredAlreadyGone);
+        final Set<String> finalizedOnDiskIds = new HashSet<>();
+        boolean finalizedCommitted = false;
+
+        try {
+            for (final AdmittedBatchDelete item : admitted) {
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                final boolean removed;
+                try {
+                    removed = this.cancelAndRemoveBundleDirectory(
+                        item.id,
+                        item.bundle,
+                        item.deleted,
+                        item.shouldCancelDownload,
+                        item.runningFinalizations
+                    );
+                } catch (final RuntimeException e) {
+                    logger.error("Unexpected error deleting bundle, will retry later");
+                    logger.debug("Bundle ID: " + item.id + ", Error: " + e.getMessage());
+                    continue;
+                }
+                if (!removed) {
+                    continue;
+                }
+
+                confirmedDeleted.add(item);
+                finalizedOnDiskIds.add(item.id);
+            }
+        } finally {
+            // Phase 3: Clear registry + pendingDeleteIds for confirmed removals in ONE commit(),
+            // repair any overwritten DELETING markers on failed items, and release activeBundleDeletes.
+            deleteLock.lock();
+            try {
+                try {
+                    if (!confirmedDeleted.isEmpty()) {
+                        final List<String> confirmedIdList = new ArrayList<>(confirmedDeleted.size());
+                        for (final AdmittedBatchDelete item : confirmedDeleted) {
+                            confirmedIdList.add(item.id);
+                        }
+                        final boolean[] ok = new boolean[] { false };
+                        this.withBundleInfoLocks(confirmedIdList, () -> {
+                            synchronized (pendingDeleteLock) {
+                                final SharedPreferences.Editor finalizeEditor = this.editPrefs();
+                                if (finalizeEditor == null || this.prefs == null) {
+                                    return;
+                                }
+                                final Set<String> pendingIds = this.getPendingDeleteIds();
+                                final Set<String> noCancelIds = this.getPendingDeleteIds(PENDING_DELETE_NO_CANCEL_IDS);
+                                for (final AdmittedBatchDelete item : confirmedDeleted) {
+                                    if (!removeInfo) {
+                                        stageBundleInfoDeletionUpdate(
+                                            finalizeEditor,
+                                            item.id,
+                                            item.deleted.setStatus(BundleStatus.DELETED)
+                                        );
+                                    } else {
+                                        stageBundleInfoDeletionUpdate(finalizeEditor, item.id, null);
+                                    }
+                                    pendingIds.remove(item.id);
+                                    noCancelIds.remove(item.id);
+                                }
+                                this.writePendingDeleteIds(finalizeEditor, PENDING_DELETE_IDS, pendingIds);
+                                this.writePendingDeleteIds(finalizeEditor, PENDING_DELETE_NO_CANCEL_IDS, noCancelIds);
+                                ok[0] = finalizeEditor.commit();
+                            }
+                        });
+                        finalizedCommitted = ok[0];
+                        if (!finalizedCommitted) {
+                            logger.error("Failed to finalize batch delete registry update, will retry later");
+                        }
+                    }
+
+                    final List<AdmittedBatchDelete> needMarkerRepair = new ArrayList<>();
+                    final List<String> repairIds = new ArrayList<>();
+                    for (final AdmittedBatchDelete item : admitted) {
+                        if (!finalizedOnDiskIds.contains(item.id) && !this.getBundleInfo(item.id).isDeleting()) {
+                            needMarkerRepair.add(item);
+                            repairIds.add(item.id);
+                        }
+                    }
+                    if (!needMarkerRepair.isEmpty()) {
+                        this.withBundleInfoLocks(repairIds, () -> {
+                            final SharedPreferences.Editor repairEditor = this.editPrefs();
+                            if (repairEditor == null) {
+                                return;
+                            }
+                            for (final AdmittedBatchDelete item : needMarkerRepair) {
+                                stageBundleInfoDeletionUpdate(repairEditor, item.id, item.deleted.setStatus(BundleStatus.DELETING));
+                            }
+                            repairEditor.commit();
+                        });
+                    }
+                } finally {
+                    for (final AdmittedBatchDelete item : admitted) {
+                        activeBundleDeletes.remove(item.bundle);
+                    }
+                }
+            } finally {
+                deleteLock.unlock();
+            }
+        }
+
+        if (finalizedCommitted) {
+            for (final AdmittedBatchDelete item : confirmedDeleted) {
+                confirmedIds.add(item.id);
+                this.sendStats("delete", item.deleted.getVersionName());
+                logger.info("Bundle deleted and confirmed gone");
+                logger.debug("Bundle ID: " + item.id);
+            }
+        }
+        return confirmedIds;
+    }
+
+    /**
+     * Resume incomplete deletes. Safe across app kill / OOM because
+     * batch deletion marks DELETING + pendingDeleteIds before disk work and only clears registry after confirm.
      */
     public void drainPendingDeletes() {
+        this.drainPendingDeletes(null);
+    }
+
+    Set<String> drainPendingDeletes(final LaunchPrefsSnapshot snapshot) {
+        if (Thread.currentThread().isInterrupted()) {
+            return Collections.emptySet();
+        }
         final LinkedHashSet<String> pendingIds = new LinkedHashSet<>();
-        for (final BundleInfo info : this.list(true)) {
+        final List<BundleInfo> bundles = snapshot != null ? snapshot.bundles : this.list(true);
+        for (final BundleInfo info : bundles) {
             if (info != null && info.isDeleting() && info.getId() != null && !info.getId().isEmpty()) {
                 pendingIds.add(info.getId());
             }
         }
         pendingIds.addAll(this.getPendingDeleteIds());
-        for (final String id : pendingIds) {
-            if (Thread.currentThread().isInterrupted()) {
-                return;
-            }
-            try {
-                logger.info("Resuming pending delete for bundle: " + id);
-                this.deleteBundle(id, true, DeletionDownloadPolicy.RESUME, false);
-            } catch (final Exception e) {
-                logger.error("Pending delete failed, will retry next launch");
-                logger.debug("Bundle ID: " + id + ", Error: " + e.getMessage());
-            }
+        if (pendingIds.isEmpty()) {
+            return Collections.emptySet();
         }
+        logger.info("Resuming pending deletes for " + pendingIds.size() + " bundle(s)");
+        return this.deleteBundlesBatch(pendingIds, true, DeletionDownloadPolicy.RESUME);
     }
 
     private Set<String> getPendingDeleteIds() {

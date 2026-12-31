@@ -1640,17 +1640,26 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.implementation.reset(isInternal: true)
                 }
                 let res = self.implementation.list()
+                self.implementation.markBundlesDeletingForBulkDelete(ids: res.map { $0.getId() })
+                var touchedAny = false
                 for version in res {
                     if Thread.current.isCancelled {
+                        if touchedAny {
+                            UserDefaults.standard.synchronize()
+                        }
                         return
                     }
                     autoreleasepool {
                         self.logger.info("Deleting obsolete bundle: \(version.getId())")
-                        let deleted = self.implementation.delete(id: version.getId())
+                        touchedAny = true
+                        let deleted = self.implementation.delete(id: version.getId(), removeInfo: true, synchronize: false)
                         if !deleted {
                             self.logger.error("Delete failed, id \(version.getId()) doesn't exist")
                         }
                     }
+                }
+                if touchedAny {
+                    UserDefaults.standard.synchronize()
                 }
                 self.implementation.cleanupDeltaCache(threadToCheck: Thread.current)
             }
@@ -1659,15 +1668,19 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
+            // Capture one UserDefaults raw bundle snapshot for pending-delete drain and interrupted
+            // reconciliation; destructive orphan sweeps read live state after pending deletes finish.
+            let rawBundles = self.implementation.list(raw: true)
+
             // Resume any DELETING leftovers from prior kills, one-by-one.
-            self.implementation.drainPendingDeletes()
+            let drainedIds = self.implementation.drainPendingDeletes(rawBundles: rawBundles)
 
             if Thread.current.isCancelled {
                 return
             }
 
-            // Always sweep orphan directories so incomplete prior cleanups (or failed deletes)
-            // cannot leave hundreds of MB behind across launches.
+            // Always sweep orphan directories using live state captured after drainPendingDeletes
+            // so any bundle registered during drain cannot be treated as an orphan.
             let allowedIds = self.implementation.allowedBundleIdsForCleanup()
             self.implementation.cleanupDownloadDirectories(allowedIds: allowedIds, threadToCheck: Thread.current)
             if Thread.current.isCancelled {
@@ -1675,7 +1688,7 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             self.implementation.cleanupOrphanedTempFolders(threadToCheck: Thread.current)
 
-            self.implementation.reconcileInterruptedDownloadsOnLaunch()
+            self.implementation.reconcileInterruptedDownloadsOnLaunch(rawBundles: rawBundles, excludingDeletedIds: drainedIds)
 
             if self.defaultChannelCleanupMustRetry {
                 self.logger.warn("Keeping the previous native build version so default channel cleanup retries")
