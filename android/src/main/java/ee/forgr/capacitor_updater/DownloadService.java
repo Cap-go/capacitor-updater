@@ -1850,7 +1850,7 @@ public class DownloadService extends Worker {
                 throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
             }
 
-            if (!freshCache && (recoveredFromProcessDeath || getRunAttemptCount() > 0 || !freshDest)) {
+            if (!freshCache && (recoveredFromProcessDeath || workManagerRetry || !freshDest)) {
                 recoverPlainTransfers(cacheFolder, getId().toString());
             }
             final File canonicalDest = destFolder.getCanonicalFile();

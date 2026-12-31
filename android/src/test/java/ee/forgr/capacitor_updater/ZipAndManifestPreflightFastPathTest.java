@@ -238,6 +238,10 @@ public class ZipAndManifestPreflightFastPathTest {
         doReturn(context).when(worker).getApplicationContext();
         doReturn(requestId).when(worker).getId();
         doReturn(runAttemptCount).when(worker).getRunAttemptCount();
+        // Set by doWork() from getRunAttemptCount(), which this mocked worker skips.
+        java.lang.reflect.Field retry = DownloadService.class.getDeclaredField("workManagerRetry");
+        retry.setAccessible(true);
+        retry.set(worker, runAttemptCount > 0);
         doReturn(new Data.Builder().putString(DownloadService.VERSION, "2.0.0").putString(DownloadService.ID, requestId.toString()).build())
             .when(worker)
             .getInputData();
