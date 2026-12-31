@@ -11365,7 +11365,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
-     * Check if the current activity is the main activity.
+     * Check if the current activity is the main activity: it stops while still on top of the app's most recent task,
+     * so the user left the app. The base intent only names the activity that started the task, which can be a splash,
+     * notification or deep link activity, so it is not compared with the top activity when our own activity is known.
      * Used for activity-based foreground/background detection on Android < 14.
      * On Android 14+, topActivity returns null due to security restrictions, so we use
      * ProcessLifecycleOwner instead.
@@ -11379,11 +11381,20 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             android.app.ActivityManager.RecentTaskInfo runningTask = runningTasks.get(0).getTaskInfo();
-            String className = java.util.Objects.requireNonNull(runningTask.baseIntent.getComponent()).getClassName();
             if (runningTask.topActivity == null) {
                 return false;
             }
             String runningActivity = runningTask.topActivity.getClassName();
+            final Activity activity = this.getActivity();
+            if (activity != null) {
+                // Android 8 and 9 report an activity-alias launcher by its alias, as getComponentName() does.
+                // An activity recreated for a configuration change stops while the user still looks at it.
+                return (
+                    !activity.isChangingConfigurations() &&
+                    (runningTask.topActivity.equals(activity.getComponentName()) || runningActivity.equals(activity.getClass().getName()))
+                );
+            }
+            String className = java.util.Objects.requireNonNull(runningTask.baseIntent.getComponent()).getClassName();
             return className.equals(runningActivity);
         } catch (NullPointerException e) {
             return false;
