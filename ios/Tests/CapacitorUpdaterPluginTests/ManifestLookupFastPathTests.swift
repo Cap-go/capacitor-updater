@@ -452,6 +452,21 @@ extension ManifestLookupFastPathTests {
         XCTAssertNil(resolver.resolve(fileName: "assets/nested/b.js"))
         XCTAssertNil(resolver.resolve(fileName: "assets/nested/a.js"))
     }
+
+    func testCurrentBundleFileResolverRejectsRelocatedRootReplacedBySymlink() throws {
+        let bundle = tempRoot.appendingPathComponent("reloc-root-bundle")
+        try fileManager.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try Data("root".utf8).write(to: bundle.appendingPathComponent("index.html"))
+
+        let resolver = try XCTUnwrap(CapgoUpdater.CurrentBundleFileResolver(bundleRoot: bundle))
+        XCTAssertNotNil(resolver.resolve(fileName: "index.html"))
+
+        // Root paths keep a trailing slash; relocating the bundle and linking it back must still miss.
+        let relocated = tempRoot.appendingPathComponent("relocated-root")
+        try fileManager.moveItem(at: bundle, to: relocated)
+        try fileManager.createSymbolicLink(at: bundle, withDestinationURL: relocated)
+        XCTAssertNil(resolver.resolve(fileName: "index.html"))
+    }
 }
 
 extension ManifestLookupFastPathTests {

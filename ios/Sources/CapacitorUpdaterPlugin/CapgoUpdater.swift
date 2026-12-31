@@ -3609,11 +3609,13 @@ import UIKit
         /// Opens a directory for `fstatat` leaf lookups. Search-only (`0111`) parents are opened with `O_SEARCH`,
         /// which still binds no-follow leaf lookups to that directory.
         static func openLookupDirectory(_ path: String) -> Int32 {
-            let descriptor = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            // Trailing slashes make Darwin follow a last-component symlink even with O_NOFOLLOW.
+            let lookupPath = (path.count > 1 && path.hasSuffix("/")) ? String(path.dropLast()) : path
+            let descriptor = Darwin.open(lookupPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
             if descriptor >= 0 || errno != EACCES {
                 return descriptor
             }
-            return Darwin.open(path, O_SEARCH | O_CLOEXEC)
+            return Darwin.open(lookupPath, O_SEARCH | O_CLOEXEC | O_NOFOLLOW)
         }
 
         /// Opens `path` and keeps the handle only if it is the directory generation `device`/`inode` that was
