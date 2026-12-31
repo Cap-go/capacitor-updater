@@ -727,6 +727,49 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertEqual(updater.nextBundleValue?.getId(), "bundle-2")
     }
 
+    // After its first-use direct update, atInstall is documented to behave as atBackground.
+    func testSpentAtInstallInstallsRightAwayWhileInBackground() {
+        plugin.setAutoUpdateModeForTesting("atInstall")
+        plugin.setWasRecentlyInstalledOrUpdatedForTesting(false)
+        updater.latestResponse = latest(version: "2.0.0")
+        updater.downloadedBundleValue = pendingBundle()
+        plugin.reloadResult = true
+        plugin.appMovedToBackground()
+
+        plugin.runPeriodicUpdateCheck(url: updateUrl)
+
+        XCTAssertEqual(updater.currentBundleValue.getId(), "bundle-2")
+        XCTAssertNil(updater.nextBundleValue)
+        XCTAssertEqual(plugin.readyMessages.last, "update downloaded and installed in background")
+    }
+
+    func testSpentAtInstallNeverReloadsInForeground() {
+        plugin.setAutoUpdateModeForTesting("atInstall")
+        plugin.setWasRecentlyInstalledOrUpdatedForTesting(false)
+        updater.latestResponse = latest(version: "2.0.0")
+        updater.downloadedBundleValue = pendingBundle()
+        plugin.reloadResult = true
+        plugin.appMovedToBackground()
+        plugin.appMovedToForeground()
+
+        plugin.runPeriodicUpdateCheck(url: updateUrl)
+
+        XCTAssertFalse(plugin.installNextIfInBackground())
+        XCTAssertEqual(updater.setBundleCalls, [])
+        XCTAssertEqual(updater.nextBundleValue?.getId(), "bundle-2")
+    }
+
+    func testUnspentAtInstallDoesNotInstallTheQueueInBackground() {
+        plugin.setAutoUpdateModeForTesting("atInstall")
+        plugin.setWasRecentlyInstalledOrUpdatedForTesting(true)
+        plugin.reloadResult = true
+        plugin.appMovedToBackground()
+        updater.nextBundleValue = pendingBundle()
+
+        XCTAssertFalse(plugin.installNextIfInBackground())
+        XCTAssertEqual(updater.setBundleCalls, [])
+    }
+
     func testOnLaunchRetriesQueuedBundleOnForegroundAfterFailedDirectReload() {
         plugin.setAutoUpdateModeForTesting("onLaunch")
         updater.latestResponse = latest(version: "2.0.0")
