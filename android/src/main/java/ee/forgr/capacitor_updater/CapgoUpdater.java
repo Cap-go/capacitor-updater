@@ -1280,7 +1280,7 @@ public class CapgoUpdater {
         this.cachedKeyId = CryptoCipher.calcKeyId(publicKey);
     }
 
-    private void requireSessionKeyForEncryptedUpdate(final String sessionKey) throws IOException {
+    void requireSessionKeyForEncryptedUpdate(final String sessionKey) throws IOException {
         if (!this.publicKey.isEmpty() && !CryptoCipher.isValidSessionKey(sessionKey)) {
             logger.error("Public key present but no valid session key provided");
             this.sendStats("session_key_required");
@@ -1442,6 +1442,10 @@ public class CapgoUpdater {
     }
 
     static File resolvePathInsideDirectory(final File baseDirectory, final String relativePath) throws IOException {
+        return resolveInsideCanonicalBase(baseDirectory.getCanonicalFile(), relativePath);
+    }
+
+    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
         if (relativePath == null || relativePath.isEmpty()) {
             throw new IOException("Invalid empty path");
         }
@@ -1455,7 +1459,6 @@ public class CapgoUpdater {
             throw new IOException("Absolute paths are not allowed");
         }
 
-        final File canonicalBase = baseDirectory.getCanonicalFile();
         final File canonicalTarget = new File(canonicalBase, relativePath).getCanonicalFile();
         final String basePath = canonicalBase.getPath();
         final String targetPath = canonicalTarget.getPath();
@@ -5703,7 +5706,7 @@ public class CapgoUpdater {
         if (bundleToNotify != null) {
             this.sendStats("set_next", bundleToNotify.getVersionName(), this.getCurrentBundle().getVersionName());
             final Map<String, Object> payload = new HashMap<>();
-            payload.put("bundle", bundleToNotify.toJSONMap());
+            payload.put("bundle", InternalUtils.mapToJSObject(bundleToNotify.toJSONMap()));
             this.notifyListeners("setNext", payload);
         }
         return true;

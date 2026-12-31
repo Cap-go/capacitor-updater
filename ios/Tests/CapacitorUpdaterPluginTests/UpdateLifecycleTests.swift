@@ -638,13 +638,76 @@ final class UpdateLifecycleTests: XCTestCase {
     #endif
 
     #if !CAPGO_UPDATER_SHAKE_MENU
-    func testStrippedGesturesKeepDisabledPublicInterface() {
+    private final class GestureLogger: Logger {
+        var warnings: [String] = []
+        override func warn(_ message: String) {
+            warnings.append(message)
+        }
+    }
+
+    private func readGestureStatus(_ logger: GestureLogger) throws -> (enabled: Bool?, gesture: String?) {
+        let warningCount = logger.warnings.count
+        var enabled: Bool?
+        var gesture: String?
+        plugin.isShakeMenuEnabled(try XCTUnwrap(CAPPluginCall(
+            callbackId: "status", methodName: "isShakeMenuEnabled", options: [:],
+            success: { result, _ in
+                enabled = result?.data?["enabled"] as? Bool
+                gesture = result?.data?["gesture"] as? String
+            },
+            error: { _ in XCTFail("Unexpected status rejection") }
+        )))
+        XCTAssertEqual(logger.warnings.count, warningCount + 1)
+        return (enabled, gesture)
+    }
+
+    func testStrippedGesturesKeepDisabledPublicInterface() throws {
+        let logger = GestureLogger(withTag: "Gestures")
+        plugin.logger = logger
+        for (name, setter) in [("setShakeMenu", plugin.setShakeMenu), ("setShakeChannelSelector", plugin.setShakeChannelSelector)] {
+            XCTAssertTrue(plugin.pluginMethods.contains { $0.name == name })
+            for enabled in [true, false] {
+                let warningCount = logger.warnings.count
+                var resolved = false
+                setter(try XCTUnwrap(CAPPluginCall(
+                    callbackId: name, methodName: name, options: ["enabled": enabled],
+                    success: { _, _ in resolved = true },
+                    error: { _ in XCTFail("Unexpected rejection from \(name)") }
+                )))
+                XCTAssertTrue(resolved)
+                XCTAssertEqual(logger.warnings.count, warningCount + 1)
+                XCTAssertFalse(plugin.shakeMenuEnabled)
+                XCTAssertFalse(plugin.shakeChannelSelectorEnabled)
+            }
+            var rejection: String?
+            setter(try XCTUnwrap(CAPPluginCall(
+                callbackId: name, methodName: name, options: [:],
+                success: { _, _ in XCTFail("Expected missing enabled to reject") },
+                error: { rejection = $0?.message }
+            )))
+            XCTAssertEqual(rejection, "\(name) called without enabled parameter")
+        }
+        let (enabled, gesture) = try readGestureStatus(logger)
+        XCTAssertEqual(enabled, false)
+        XCTAssertEqual(gesture, "shake")
+
         plugin.shakeMenuEnabled = true
         plugin.shakeChannelSelectorEnabled = true
         plugin.shakeMenuGesture = "threeFingerPinch"
         XCTAssertFalse(plugin.shakeMenuEnabled)
         XCTAssertFalse(plugin.shakeChannelSelectorEnabled)
         XCTAssertEqual(plugin.shakeMenuGesture, "shake")
+
+        let descriptor = InstanceDescriptor()
+        descriptor.pluginConfigurations = [plugin.jsName: ["shakeMenuGesture": "threeFingerPinch"]]
+        plugin.configureShakeMenu(InstanceConfiguration(with: descriptor, isDebug: true).getPluginConfig(plugin.jsName))
+        let configured = try readGestureStatus(logger)
+        XCTAssertEqual(configured.enabled, false)
+        XCTAssertEqual(configured.gesture, "threeFingerPinch")
+        for warning in logger.warnings {
+            XCTAssertTrue(warning.contains("excluded at cap sync"))
+            XCTAssertTrue(warning.contains("keepShakeMenu"))
+        }
     }
     #endif
 

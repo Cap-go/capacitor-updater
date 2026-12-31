@@ -2613,6 +2613,48 @@ public class CapacitorUpdaterUnitTest {
     }
 
     @Test
+    public void testSetNextNotifiesListenersWithJSObjectBundle() throws Exception {
+        final String bundleId = "bundleB001";
+        final Path tempDir = createExistingBundleDirectory("capgo-set-next-event", bundleId);
+        final Map<String, String> store = new HashMap<>();
+        store.put(bundleId + "_info", new BundleInfo(bundleId, "2.0.0", BundleStatus.SUCCESS, new Date(), "checksum").toString());
+
+        final List<String> events = new ArrayList<>();
+        final List<Map<String, Object>> payloads = new ArrayList<>();
+        final CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            void notifyListeners(final String id, final Map<String, Object> res) {
+                events.add(id);
+                payloads.add(res);
+            }
+        };
+        final SharedPreferences prefs = mock(SharedPreferences.class);
+        final SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+        updater.documentsDir = tempDir.toFile();
+        updater.CAP_SERVER_PATH = "server-path";
+        updater.prefs = prefs;
+        updater.editor = editor;
+        updater.statsUrl = "";
+
+        when(prefs.getString(anyString(), any())).thenAnswer((inv) -> store.getOrDefault(inv.getArgument(0), inv.getArgument(1)));
+        when(editor.putString(anyString(), anyString())).thenAnswer((inv) -> {
+            store.put(inv.getArgument(0), inv.getArgument(1));
+            return editor;
+        });
+        when(editor.commit()).thenReturn(true);
+
+        assertTrue(updater.setNextBundle(bundleId));
+
+        assertEquals(Arrays.asList("setNext"), events);
+        final Object bundle = payloads.get(0).get("bundle");
+        assertTrue("setNext bundle must be a JSObject, not a raw Map", bundle instanceof JSObject);
+        final JSObject bundleObject = (JSObject) bundle;
+        assertEquals(bundleId, bundleObject.getString("id"));
+        assertEquals("2.0.0", bundleObject.getString("version"));
+        assertEquals("checksum", bundleObject.getString("checksum"));
+    }
+
+    @Test
     public void testClearingInstalledBundleCannotEraseConcurrentQueueWrite() throws Exception {
         assertClearingInstalledBundleCannotEraseConcurrentQueueWrite(false);
     }
@@ -14935,6 +14977,50 @@ public class CapacitorUpdaterUnitTest {
             final String result = (String) getVersionCode.invoke(plugin, packageInfo);
 
             assertEquals("42", result);
+        }
+    }
+
+    @Test
+    public void shakeSettersRespectCompiledGestureSupport() throws Exception {
+        try (
+            MockedStatic<Looper> looper = mockStatic(Looper.class);
+            MockedConstruction<Handler> ignored = mockConstruction(Handler.class)
+        ) {
+            looper.when(Looper::getMainLooper).thenReturn(mock(Looper.class));
+            final DirectUpdateDispatchPlugin plugin = new DirectUpdateDispatchPlugin();
+            final Logger logger = mock(Logger.class);
+            plugin.setLoggerForTesting(logger);
+            final boolean supported = CapacitorUpdaterUnitTest.class.getResource("ShakeMenu.class") != null;
+            assertEquals(supported, ShakeMenuFactory.isSupported());
+            for (boolean enabled : new boolean[] { true, false }) {
+                final PluginCall setter = mock(PluginCall.class);
+                when(setter.getBoolean("enabled")).thenReturn(enabled);
+                plugin.setShakeMenu(setter);
+                plugin.setShakeChannelSelector(setter);
+                verify(setter, times(2)).resolve();
+                verify(setter, never()).reject(anyString());
+                assertEquals(supported && enabled, plugin.shakeChannelSelectorEnabled);
+
+                final PluginCall status = mock(PluginCall.class);
+                plugin.isShakeMenuEnabled(status);
+                final ArgumentCaptor<JSObject> result = ArgumentCaptor.forClass(JSObject.class);
+                verify(status).resolve(result.capture());
+                assertEquals(supported && enabled, result.getValue().getBoolean("enabled"));
+                assertEquals("shake", result.getValue().getString("gesture"));
+
+                final PluginCall selector = mock(PluginCall.class);
+                plugin.isShakeChannelSelectorEnabled(selector);
+                verify(selector).resolve(result.capture());
+                assertEquals(supported && enabled, result.getValue().getBoolean("enabled"));
+            }
+            verify(logger, times(supported ? 0 : 6)).warn(contains("keepShakeMenu"));
+
+            final PluginCall missing = mock(PluginCall.class);
+            when(missing.getBoolean("enabled")).thenReturn(null);
+            plugin.setShakeMenu(missing);
+            plugin.setShakeChannelSelector(missing);
+            verify(missing).reject("setShakeMenu called without enabled parameter");
+            verify(missing).reject("setShakeChannelSelector called without enabled parameter");
         }
     }
 

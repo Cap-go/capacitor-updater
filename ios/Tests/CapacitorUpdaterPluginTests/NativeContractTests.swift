@@ -157,4 +157,144 @@ final class NativeContractTests: XCTestCase {
             )
         }
     }
+
+    /// A silent updater whose pending stats stay out of the real capgo_pending_stats.json.
+    private func makeUpdater() -> CapgoUpdater {
+        let updater = CapgoUpdater()
+        let statsDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NativeContractTests-\(UUID().uuidString)", isDirectory: true)
+        updater.pendingStatsDirectoryOverride = statsDirectory
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: statsDirectory)
+        }
+        updater.setLogger(Logger(withTag: "NativeContractTests", options: Logger.Options(level: .silent)))
+        return updater
+    }
+
+    /// Expected values for iOS: `expect`, overridden by `platformExpect.ios` where v8 platforms differ.
+    private func platformExpect(_ testCase: [String: Any], id: String) throws -> [String: Any] {
+        if let overrides = testCase["platformExpect"] as? [String: Any], let ios = overrides["ios"] as? [String: Any] {
+            return ios
+        }
+        return try dictionary(testCase, "expect", id: id)
+    }
+
+    private func orderName(_ order: ComparisonResult?) -> String {
+        guard let order else {
+            return "unparseable"
+        }
+        if order == .orderedAscending {
+            return "below"
+        }
+        return order == .orderedSame ? "same" : "above"
+    }
+
+    func testBuiltinMinimumMatchesNativeContract() throws {
+        for testCase in try contractCases("builtinMinimum") {
+            let id = try string(testCase, "id", id: "builtinMinimum")
+            let input = try dictionary(testCase, "input", id: id)
+            let expect = try platformExpect(testCase, id: id)
+            let bundleVersion = try string(input, "bundleVersion", id: id)
+            let nativeVersion = try string(input, "nativeVersion", id: id)
+            let order = orderName(CapgoUpdater.compareBuiltinMinimumCore(bundleVersion, nativeVersion))
+            let updater = makeUpdater()
+            updater.builtinMinimum = try bool(input, "builtinMinimum", id: id)
+            updater.versionBuild = nativeVersion
+            let blocked: Bool
+            do {
+                try updater.requireVersionNotBelowBuiltin(bundleVersion)
+                blocked = false
+            } catch {
+                blocked = true
+            }
+
+            XCTAssertEqual(order, try string(expect, "order", id: id), id)
+            XCTAssertEqual(blocked, try bool(expect, "blocked", id: id), id)
+        }
+    }
+
+    func testHttpsOnlyMatchesNativeContract() throws {
+        for testCase in try contractCases("httpsOnly") {
+            let id = try string(testCase, "id", id: "httpsOnly")
+            let input = try dictionary(testCase, "input", id: id)
+            let expect = try dictionary(testCase, "expect", id: id)
+            let url = try XCTUnwrap(URL(string: try string(input, "url", id: id)), id)
+            let updater = makeUpdater()
+            updater.httpsOnly = try bool(input, "httpsOnly", id: id)
+
+            XCTAssertEqual(updater.checkAllowedScheme(url) == nil, try bool(expect, "allowed", id: id), id)
+        }
+    }
+
+    func testSessionKeyRequiredMatchesNativeContract() throws {
+        for testCase in try contractCases("sessionKeyRequired") {
+            let id = try string(testCase, "id", id: "sessionKeyRequired")
+            let input = try dictionary(testCase, "input", id: id)
+            let expect = try dictionary(testCase, "expect", id: id)
+            let sessionKey = try string(input, "sessionKey", id: id)
+            let valid = CryptoCipher.isValidSessionKey(sessionKey)
+            let updater = makeUpdater()
+            // The gate only checks presence; a placeholder avoids needing a real RSA key here.
+            updater.publicKey = try bool(input, "publicKeyPresent", id: id) ? "contract-public-key" : ""
+            let required: Bool
+            do {
+                try updater.requireSessionKeyForEncryptedUpdate(sessionKey: sessionKey)
+                required = false
+            } catch {
+                required = true
+            }
+
+            XCTAssertEqual(valid, try bool(expect, "sessionKeyValid", id: id), id)
+            XCTAssertEqual(required, try bool(expect, "required", id: id), id)
+        }
+    }
+
+    func testChecksumDigestMatchesNativeContract() throws {
+        for testCase in try contractCases("checksumDigest") {
+            let id = try string(testCase, "id", id: "checksumDigest")
+            let input = try dictionary(testCase, "input", id: id)
+            let expect = try dictionary(testCase, "expect", id: id)
+            let file = FileManager.default.temporaryDirectory
+                .appendingPathComponent("native-contract-checksum-\(UUID().uuidString).bin")
+            defer { try? FileManager.default.removeItem(at: file) }
+            try Data(try string(input, "content", id: id).utf8).write(to: file)
+
+            XCTAssertEqual(try CryptoCipher.calcChecksumOrThrow(filePath: file), try string(expect, "sha256", id: id), id)
+        }
+    }
+
+    func testAllowSetDefaultChannelMatchesNativeContract() throws {
+        for testCase in try contractCases("allowSetDefaultChannel") {
+            let id = try string(testCase, "id", id: "allowSetDefaultChannel")
+            let input = try dictionary(testCase, "input", id: id)
+            let expect = try dictionary(testCase, "expect", id: id)
+            let updater = makeUpdater()
+            let allow = try bool(input, "allowSetDefaultChannel", id: id)
+            let defaultsKey = "NativeContractTests.defaultChannel.\(UUID().uuidString)"
+            let operation = try string(input, "operation", id: id)
+
+            let response: SetChannel
+            switch operation {
+            case "set":
+                response = updater.setChannel(
+                    channel: try string(input, "channel", id: id),
+                    defaultChannelKey: defaultsKey,
+                    defaultChannelFromSetChannelKey: "\(defaultsKey).fromSet",
+                    allowSetDefaultChannel: allow
+                )
+            case "unset":
+                response = updater.unsetChannel(
+                    defaultChannelKey: defaultsKey,
+                    defaultChannelFromSetChannelKey: "\(defaultsKey).fromSet",
+                    configDefaultChannel: "",
+                    allowSetDefaultChannel: allow
+                )
+            default:
+                throw ContractError.invalidCase("\(id).operation \(operation)")
+            }
+
+            XCTAssertEqual(response.error, try string(expect, "error", id: id), id)
+            XCTAssertEqual(response.message, try string(expect, "message", id: id), id)
+        }
+    }
 }

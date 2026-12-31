@@ -596,7 +596,13 @@ final class ImmutableCacheLinkTests: XCTestCase {
         try manager.removeItem(at: source)
         XCTAssertEqual(try Data(contentsOf: cache), original)
         try updater.linkOrCopyImmutableFile(from: cache, to: restored)
+        let cachedAttributes = try manager.attributesOfItem(atPath: cache.path)
+        let restoredAttributes = try manager.attributesOfItem(atPath: restored.path)
+        XCTAssertEqual(cachedAttributes[.systemFileNumber] as? NSNumber, restoredAttributes[.systemFileNumber] as? NSNumber)
         try Data("replacement".utf8).write(to: restored, options: .atomic)
+        XCTAssertEqual(try Data(contentsOf: cache), original)
+        try updater.linkOrCopyImmutableFile(from: cache, to: restored)
+        XCTAssertEqual(try Data(contentsOf: restored), original)
         XCTAssertEqual(try Data(contentsOf: cache), original)
         XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix("capgo-link-") }.count, 0)
     }
