@@ -336,6 +336,56 @@ final class ZipResumeTests: XCTestCase {
         }
     }
 
+    func testInterruptedSecond416DiscardsPartialAndDefersCleanDownload() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        let body = files.body
+        try plantPartial(body.prefix(1_500_000))
+        server.respond { request in
+            guard let range = request.headers["range"] else {
+                return .init(status: 200, body: body, truncateBodyAt: 524_288, chunkSize: 64 * 1024, chunkDelay: 0.002)
+            }
+            return .init(
+                status: 416, body: Data(repeating: 1, count: 32_768),
+                headers: ["Content-Range": "bytes */1000", "Content-Type": "application/octet-stream"],
+                truncateBodyAt: range == "bytes=1500000-" ? nil : 16_384
+            )
+        }
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 416) }
+        XCTAssertEqual(sentRanges(), ["bytes=1500000-", nil, "bytes=524288-"])
+        XCTAssertTrue(partials().isEmpty)
+        XCTAssertFalse(updater.isIntegrityBlockedVersion(version: version))
+        serve(body)
+        assertInstalled(try download())
+        XCTAssertNil(server.requests.last?.headers["range"])
+    }
+
+    func testShutdownAtBackoffStopsRetryAndKeepsPartial() throws {
+        try plantPartial(files.body.prefix(1_000_000))
+        server.respond { _ in .init(status: 503, body: Data("busy".utf8)) }
+        var retries: [Int] = []
+        updater.zipInlineRetryDelayOverride = { [weak updater] attempt in
+            retries.append(attempt)
+            updater?.shutdown()
+            return 0.25
+        }
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, 503) }
+        XCTAssertEqual(retries, [1])
+        XCTAssertEqual(sentRanges(), ["bytes=1000000-"])
+        XCTAssertEqual(partials().map { size($0) }, [1_000_000])
+    }
+
+    func testTimeoutBeforeHeadersDefersRetryAndKeepsPartial() throws {
+        updater.downloadInactivityTimeoutOverride = 1
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        try plantPartial(files.body.prefix(1_000_000))
+        server.respond { _ in
+            .init(status: 416, body: Data(), waitBeforeResponse: { false }, waitBeforeResponseTimeout: 3)
+        }
+        XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, NSURLErrorTimedOut) }
+        XCTAssertEqual(sentRanges(), ["bytes=1000000-"])
+        XCTAssertEqual(partials().map { size($0) }, [1_000_000])
+    }
+
     func testRejectedRangeWithRetryAfterDiscardsPartialWithoutRestart() throws {
         try plantPartial(files.body.prefix(1_500_000))
         server.respond { _ in .init(status: 416, body: Data(), headers: ["Retry-After": "120"]) }

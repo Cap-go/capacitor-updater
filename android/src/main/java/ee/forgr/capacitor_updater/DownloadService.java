@@ -2529,7 +2529,6 @@ public class DownloadService extends Worker {
                 clearDownloadData(documentsDir, id);
             }
 
-            boolean retriedFromZeroAfter416 = false;
             boolean restartedCleanAfterBadResume = false;
             boolean resumedFromPartial = false;
             int inlineRetriesUsed = 0;
@@ -2565,13 +2564,14 @@ public class DownloadService extends Worker {
                         inlineRetriesUsed++;
                         sleepZipInlineBackoff(inlineRetriesUsed);
                         downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
-                        retriedFromZeroAfter416 = false;
                         continue;
                     }
                     throw new DownloadRetryException(e.getMessage(), e);
                 }
                 int responseCode = response.code();
 
+                // A truncated clean GET may itself resume. All rejected resumes share one restart per attempt.
+                boolean canRestartClean = !restartedCleanAfterBadResume && !hasRetryAfterHeader(response.header("Retry-After"));
                 if (responseCode == 416 && downloadedBytes > 0) {
                     long totalLength = parseUnsatisfiedContentRangeTotal(response.header("Content-Range"));
                     if (totalLength >= 0 && downloadedBytes == totalLength && tempFile.length() == totalLength) {
@@ -2585,7 +2585,7 @@ public class DownloadService extends Worker {
                                 response.close();
                                 response = null;
                                 deleteZipTempFiles(tempFile, infoFile);
-                                if (!restartedCleanAfterBadResume) {
+                                if (canRestartClean) {
                                     if (logger != null) {
                                         logger.warn("Resumed zip partial failed checksum after 416; restarting cleanly from byte 0");
                                     }
@@ -2593,7 +2593,6 @@ public class DownloadService extends Worker {
                                     downloadedBytes = 0;
                                     entityTag = null;
                                     resumedFromPartial = false;
-                                    retriedFromZeroAfter416 = false;
                                     continue;
                                 }
                                 throw new DownloadRetryException("resumed_checksum_mismatch");
@@ -2614,14 +2613,14 @@ public class DownloadService extends Worker {
                     response.close();
                     response = null;
                     deleteZipTempFiles(tempFile, infoFile);
-                    if (!retriedFromZeroAfter416) {
+                    if (canRestartClean) {
                         downloadedBytes = 0;
                         entityTag = null;
                         resumedFromPartial = false;
-                        retriedFromZeroAfter416 = true;
+                        restartedCleanAfterBadResume = true;
                         continue;
                     }
-                    throw new RuntimeException("HTTP error: 416");
+                    throw new DownloadRetryException("HTTP error: 416");
                 }
 
                 if (responseCode == HttpURLConnection.HTTP_OK || responseCode == HttpURLConnection.HTTP_PARTIAL) {
@@ -2656,7 +2655,7 @@ public class DownloadService extends Worker {
                             response.close();
                             response = null;
                             deleteZipTempFiles(tempFile, infoFile);
-                            if (!restartedCleanAfterBadResume) {
+                            if (canRestartClean) {
                                 if (logger != null) {
                                     logger.warn("Unusable 206 continuation for bundle download; restarting cleanly from byte 0");
                                 }
@@ -2664,7 +2663,6 @@ public class DownloadService extends Worker {
                                 downloadedBytes = 0;
                                 entityTag = null;
                                 resumedFromPartial = false;
-                                retriedFromZeroAfter416 = false;
                                 continue;
                             }
                             throw new DownloadRetryException("invalid_content_range");
@@ -2678,12 +2676,11 @@ public class DownloadService extends Worker {
                         response.close();
                         response = null;
                         deleteZipTempFiles(tempFile, infoFile);
-                        if (!restartedCleanAfterBadResume) {
+                        if (canRestartClean) {
                             restartedCleanAfterBadResume = true;
                             downloadedBytes = 0;
                             entityTag = null;
                             resumedFromPartial = false;
-                            retriedFromZeroAfter416 = false;
                             continue;
                         }
                         throw planError;
@@ -2767,7 +2764,7 @@ public class DownloadService extends Worker {
                                 response.close();
                                 response = null;
                                 deleteZipTempFiles(tempFile, infoFile);
-                                if (!restartedCleanAfterBadResume) {
+                                if (canRestartClean) {
                                     if (logger != null) {
                                         logger.warn("Resumed zip partial failed checksum; restarting cleanly from byte 0");
                                     }
@@ -2775,7 +2772,6 @@ public class DownloadService extends Worker {
                                     downloadedBytes = 0;
                                     entityTag = null;
                                     resumedFromPartial = false;
-                                    retriedFromZeroAfter416 = false;
                                     continue;
                                 }
                                 throw new DownloadRetryException("resumed_checksum_mismatch");
@@ -2828,7 +2824,6 @@ public class DownloadService extends Worker {
                             inlineRetriesUsed++;
                             sleepZipInlineBackoff(inlineRetriesUsed);
                             downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
-                            retriedFromZeroAfter416 = false;
                             continue;
                         }
                         throw e;
@@ -2867,7 +2862,6 @@ public class DownloadService extends Worker {
                             inlineRetriesUsed++;
                             sleepZipInlineBackoff(inlineRetriesUsed);
                             downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
-                            retriedFromZeroAfter416 = false;
                             continue;
                         }
                         throw new DownloadRetryException(e.getMessage(), e);
@@ -2887,7 +2881,6 @@ public class DownloadService extends Worker {
                         inlineRetriesUsed++;
                         sleepZipInlineBackoff(inlineRetriesUsed);
                         downloadedBytes = tempFile.isFile() ? tempFile.length() : 0;
-                        retriedFromZeroAfter416 = false;
                         continue;
                     }
                     throw new DownloadRetryException("HTTP error: " + responseCode);

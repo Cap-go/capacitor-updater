@@ -944,6 +944,84 @@ public class ZipResumeTest {
     }
 
     @Test
+    public void matching416WithRetryAfterStillVerifiesCompletePartial() throws Throwable {
+        byte[] payload = patternPayload(65536, 107L);
+        String checksum = sha256(payload);
+        File docs = temporary.newFolder("docs-complete-range");
+        try (
+            LoopbackServer server = new LoopbackServer((line, headers, out, socket) -> {
+                String response =
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */65536\r\n" +
+                    "Retry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                out.write(response.getBytes(StandardCharsets.US_ASCII));
+            })
+        ) {
+            String url = server.url("/complete.zip");
+            File partial = new File(cacheDownloadsDir, DownloadService.zipPartialFileName(HttpUrl.get(url), "12.0.0", checksum));
+            partial.getParentFile().mkdirs();
+            Files.write(partial.toPath(), new byte[payload.length]);
+            assertThrows(DownloadService.DownloadRetryException.class, () ->
+                invokeHandleSingleFileDownload(url, "verify0001", docs, "attempt.zip", "12.0.0", checksum, null)
+            );
+            assertFalse(partial.exists());
+            assertEquals(1, server.headersLog.size());
+            Files.write(partial.toPath(), payload);
+            assertEquals(checksum, invokeHandleSingleFileDownload(url, "verify0002", docs, "attempt.zip", "12.0.0", checksum, null));
+            assertEquals(2, server.headersLog.size());
+            assertArrayEquals(payload, Files.readAllBytes(new File(docs, "attempt.zip").toPath()));
+        }
+    }
+
+    @Test
+    public void mismatched416AfterTruncatedRestartDefersToNextAttempt() throws Throwable {
+        assertRejectedRange(false);
+    }
+
+    @Test
+    public void mismatched416WithRetryAfterDefersImmediately() throws Throwable {
+        assertRejectedRange(true);
+    }
+
+    private void assertRejectedRange(boolean retryAfter) throws Throwable {
+        byte[] payload = patternPayload(256 * 1024, 106L);
+        String checksum = sha256(payload);
+        File docs = temporary.newFolder("docs-rejected-range");
+        RequestHandler clean = rangeServer(payload, null, new ConcurrentLinkedQueue<>(List.of(payload.length / 2)), new AtomicInteger());
+        try (
+            LoopbackServer server = new LoopbackServer((line, headers, out, socket) -> {
+                if (headers.containsKey("range")) {
+                    String response =
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */1000\r\n" +
+                        (retryAfter ? "Retry-After: 120\r\n" : "") +
+                        "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                    out.write(response.getBytes(StandardCharsets.US_ASCII));
+                } else {
+                    clean.handle(line, headers, out, socket);
+                }
+            })
+        ) {
+            String url = server.url("/rejected.zip");
+            File partial = new File(cacheDownloadsDir, DownloadService.zipPartialFileName(HttpUrl.get(url), "12.0.0", checksum));
+            partial.getParentFile().mkdirs();
+            Files.write(partial.toPath(), Arrays.copyOf(payload, 65536));
+            File meta = DownloadService.zipPartialMetaFile(partial);
+            DownloadService.writeZipResumeMetadata(meta, "12.0.0", true);
+            assertThrows(DownloadService.DownloadRetryException.class, () ->
+                invokeHandleSingleFileDownload(url, "reject0001", docs, "attempt.zip", "12.0.0", checksum, null)
+            );
+            assertEquals(retryAfter ? 1 : 3, server.headersLog.size());
+            assertEquals("bytes=65536-", server.headersLog.get(0).get("range"));
+            if (!retryAfter) {
+                assertNull(server.headersLog.get(1).get("range"));
+                assertEquals("bytes=131072-", server.headersLog.get(2).get("range"));
+            }
+            assertFalse(partial.exists());
+            assertFalse(meta.exists());
+            assertFalse(new File(docs, "attempt.zip").exists());
+        }
+    }
+
+    @Test
     public void secondBadResumeInOneAttemptDeletesPartialAndRetriesCleanly() throws Throwable {
         assertSecondBadResume(false);
     }
