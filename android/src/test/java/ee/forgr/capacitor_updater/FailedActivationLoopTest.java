@@ -659,12 +659,12 @@ public class FailedActivationLoopTest {
                     final String json = offered.startsWith("kind:")
                         ? "{\"kind\":\"up_to_date\",\"error\":\"" + offered.substring(5) + "\",\"message\":\"none\"}"
                         : "{\"version\":\"" +
-                        offeredVersion.get() +
-                        "\",\"url\":\"http://127.0.0.1:" +
-                        port +
-                        "/bundle.zip\",\"checksum\":\"" +
-                        zipSha +
-                        "\"}";
+                          offeredVersion.get() +
+                          "\",\"url\":\"http://127.0.0.1:" +
+                          port +
+                          "/bundle.zip\",\"checksum\":\"" +
+                          zipSha +
+                          "\"}";
                     final byte[] body = json.getBytes(StandardCharsets.UTF_8);
                     final String headers =
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
