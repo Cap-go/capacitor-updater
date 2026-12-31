@@ -11070,12 +11070,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
                                 logger.info("App returned to foreground before deferred install, keeping bundle queued");
                                 return;
                             }
+                            // Asked again once setQueuedBundle holds deleteLock: the user can come back during that wait.
+                            final java.util.concurrent.atomic.AtomicBoolean returned = new java.util.concurrent.atomic.AtomicBoolean();
                             stagedSequence = this.stageBundleForReloadCapturingSequence(
-                                () -> this.implementation.setQueuedBundle(next),
+                                () ->
+                                    this.implementation.setQueuedBundle(next, () -> {
+                                        returned.set(!this.appInBackground);
+                                        return !returned.get();
+                                    }),
                                 previousState,
                                 false,
                                 next.isBuiltin()
                             );
+                            if (returned.get()) {
+                                deferredForForeground = true;
+                                logger.info("App returned to foreground before deferred install, keeping bundle queued");
+                                return;
+                            }
                         }
                         if (stagedSequence != null && this.reloadAutomaticBundle(next, previousState, stagedSequence)) {
                             if (next.isBuiltin()) {

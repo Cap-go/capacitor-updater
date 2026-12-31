@@ -5828,6 +5828,23 @@ public class CapgoUpdater {
         return this.set(bundle.getId());
     }
 
+    /**
+     * Same as {@link #setQueuedBundle(BundleInfo)}, but stages nothing when {@code stillWanted} answers false.
+     * It is asked once deleteLock is held, so a change that arrives while this thread waits for the lock counts.
+     */
+    boolean setQueuedBundle(final BundleInfo bundle, final java.util.function.BooleanSupplier stillWanted) {
+        deleteLock.lock();
+        try {
+            if (!stillWanted.getAsBoolean()) {
+                return false;
+            }
+            // Reentrant: set() takes deleteLock again, so the lock order stays deleteLock -> nextBundleLock.
+            return this.setQueuedBundle(bundle);
+        } finally {
+            deleteLock.unlock();
+        }
+    }
+
     boolean setQueuedBundle(final BundleInfo bundle) {
         if (!bundle.isBuiltin()) {
             return this.set(bundle);

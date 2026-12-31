@@ -2,6 +2,7 @@ package ee.forgr.capacitor_updater;
 
 import static org.junit.Assert.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -20,6 +21,7 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -139,6 +141,9 @@ public class BackgroundDetectionTest {
     private final BundleInfo queued = new BundleInfo("queued", "2.0.0", BundleStatus.PENDING, new Date(), "");
     private CapgoUpdater updater;
     private ActivityController<MainActivity> main;
+    private int staged;
+    /** Runs while setQueuedBundle waits for deleteLock, before it asks whether the bundle is still wanted. */
+    private Runnable whileWaitingForTheLock;
 
     @Before
     public void setUp() throws Exception {
@@ -148,7 +153,17 @@ public class BackgroundDetectionTest {
         when(this.updater.getNextBundle()).thenReturn(this.queued);
         when(this.updater.getBundleInfo(this.queued.getId())).thenReturn(this.queued);
         when(this.updater.captureResetState()).thenReturn(new CapgoUpdater.ResetState("public", BundleInfo.ID_BUILTIN, null));
-        when(this.updater.setQueuedBundle(this.queued)).thenAnswer((invocation) -> {
+        this.staged = 0;
+        this.whileWaitingForTheLock = null;
+        when(this.updater.setQueuedBundle(eq(this.queued), any())).thenAnswer((invocation) -> {
+            if (this.whileWaitingForTheLock != null) {
+                this.whileWaitingForTheLock.run();
+            }
+            final BooleanSupplier stillWanted = invocation.getArgument(1);
+            if (stillWanted != null && !stillWanted.getAsBoolean()) {
+                return false;
+            }
+            this.staged++;
             when(this.updater.getCurrentBundle()).thenReturn(this.queued);
             when(this.updater.getNextBundle()).thenReturn(null);
             return true;
@@ -234,12 +249,12 @@ public class BackgroundDetectionTest {
     }
 
     private void assertInstalledOnce() {
-        verify(this.updater).setQueuedBundle(this.queued);
+        assertEquals(1, this.staged);
         assertEquals(1, plugin.reloads);
     }
 
     private void assertNothingInstalled() {
-        verify(this.updater, never()).setQueuedBundle(this.queued);
+        assertEquals(0, this.staged);
         assertEquals(0, plugin.reloads);
     }
 
@@ -474,6 +489,24 @@ public class BackgroundDetectionTest {
 
             // The next time the user leaves, it installs.
             doReturn(state).when(this.updater).captureResetState();
+            this.stopWith(task(intent(start), MAIN));
+            this.assertInstalledOnce();
+        }
+    }
+
+    @Test
+    public void staysQueuedWhenTheUserReturnsWhileTheInstallWaitsForTheDeleteLock() throws Exception {
+        for (final String start : new String[] { MAIN, SPLASH }) {
+            this.setUp();
+            this.open(intent(start));
+            this.whileWaitingForTheLock = this::comeBack;
+            this.stopWithTheInstallHeld(start);
+            runHeldThreads();
+            this.assertNothingInstalled();
+            verify(this.updater, never()).clearNextBundleIfMatches(this.queued.getId());
+
+            // The next time the user leaves, it installs.
+            this.whileWaitingForTheLock = null;
             this.stopWith(task(intent(start), MAIN));
             this.assertInstalledOnce();
         }

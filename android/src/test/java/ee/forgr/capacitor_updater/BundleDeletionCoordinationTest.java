@@ -75,6 +75,37 @@ public class BundleDeletionCoordinationTest {
     }
 
     @Test
+    public void queuedInstallChecksAgainAfterWaitingForDeleteLock() throws Exception {
+        final CapgoUpdater updater = updater(temporary.newFolder().toPath(), new ConcurrentHashMap<>());
+        bundle(updater, ID);
+        final BundleInfo queued = updater.getBundleInfo(ID);
+        final java.util.concurrent.atomic.AtomicBoolean wanted = new java.util.concurrent.atomic.AtomicBoolean(true);
+        final AtomicReference<Boolean> result = new AtomicReference<>();
+        final Thread installer = new Thread(() -> result.set(updater.setQueuedBundle(queued, wanted::get)));
+        CapgoUpdater.deleteLock.lock();
+        try {
+            installer.start();
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (!CapgoUpdater.deleteLock.hasQueuedThread(installer)) {
+                assertTrue("installer never waited for deleteLock", System.nanoTime() < deadline);
+                Thread.sleep(5);
+            }
+            // The user comes back while the install waits.
+            wanted.set(false);
+        } finally {
+            CapgoUpdater.deleteLock.unlock();
+        }
+        installer.join(5000);
+        assertEquals(Boolean.FALSE, result.get());
+        assertTrue(updater.getCurrentBundle().isBuiltin());
+        assertEquals(BundleStatus.PENDING, updater.getBundleInfo(ID).getStatus());
+
+        wanted.set(true);
+        assertTrue(updater.setQueuedBundle(queued, wanted::get));
+        assertEquals(ID, updater.getCurrentBundle().getId());
+    }
+
+    @Test
     public void deletedDirectInstallCandidatePreservesQueuedBundle() throws Exception {
         assertDirectInstallCandidateAdmission("deleted");
     }
