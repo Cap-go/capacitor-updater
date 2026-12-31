@@ -36,9 +36,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -221,9 +219,10 @@ public class DownloadService extends Worker {
     public static final String IS_PROD = "is_prod";
     public static final String IS_EMULATOR = "is_emulator";
     public static final String HTTP3 = "http3";
-    // 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
+    // 32 files in flight on every device to start. Fewer leaves 2-core phones waiting on per-request latency;
     // capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
-    // Keep the global cap at 64 so API calls on another host are not starved by manifest downloads.
+    // ManifestConcurrency raises a run to 256 once its host answers over HTTP/2 or HTTP/3. Manifest files use
+    // synchronous calls, which the dispatcher limits below do not apply to; they keep async API calls bounded.
     static final int MANIFEST_MAX_CONCURRENT_FILES = 32;
     static final int MANIFEST_LOW_RAM_CONCURRENT_FILES = 6;
     static final int MAX_ZIP_WORK_RETRIES = 4;
@@ -611,6 +610,8 @@ public class DownloadService extends Worker {
     private int sentProgressPercent = -1;
     private boolean progressWriting;
     private volatile Set<Call> activeCalls = ConcurrentHashMap.newKeySet();
+    // The manifest run in progress on this worker; null outside handleManifestDownload.
+    private volatile ManifestConcurrency manifestConcurrency;
     long manifestShutdownGraceTimeoutMs = 10_000L;
 
     public DownloadService(@NonNull Context context, @NonNull WorkerParameters params) {
@@ -2003,17 +2004,14 @@ public class DownloadService extends Worker {
 
             CryptoCipher.DecryptionSession decryptionSession = new CryptoCipher.DecryptionSession(publicKey, sessionKey, parsedPublicKey);
             final Semaphore decodeSemaphore = new Semaphore(manifestDecodePermits(Runtime.getRuntime().availableProcessors()));
-            final int maxConcurrent = manifestMaxConcurrentFiles(isLowRamDevice());
             final AtomicBoolean runCancelled = new AtomicBoolean(false);
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
-            int threads = Math.min(maxConcurrent, Math.max(1, totalFiles));
-            ExecutorService executor = new ThreadPoolExecutor(threads, threads, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
-                @Override
-                protected void terminated() {
-                    // This may run after the worker's bounded shutdown wait expired.
-                    if (dest != null && !dest.isEmpty()) unregisterManifestExecutor(dest, this);
-                }
-            };
+            final ManifestConcurrency concurrency = new ManifestConcurrency(isLowRamDevice(), totalFiles, (terminatedExecutor) -> {
+                // This may run after the worker's bounded shutdown wait expired.
+                if (dest != null && !dest.isEmpty()) unregisterManifestExecutor(dest, terminatedExecutor);
+            });
+            ExecutorService executor = concurrency.executor();
+            manifestConcurrency = concurrency;
             // A WorkManager retry already waited between runs, so only the first run waits out an outage itself.
             final ManifestRetries retries = new ManifestRetries(
                 workManagerRetry ? ManifestRetries.QUICK_ATTEMPTS : ManifestRetries.MAX_ATTEMPTS,
@@ -2160,6 +2158,7 @@ public class DownloadService extends Worker {
                     executorTerminated = awaitExecutorTermination(executor, manifestShutdownGraceTimeoutMs);
                 }
                 unregisterManifestExecutorIfTerminated(dest, executor);
+                if (manifestConcurrency == concurrency) manifestConcurrency = null;
             }
 
             if (!executorTerminated) {
@@ -3351,6 +3350,8 @@ public class DownloadService extends Worker {
         // True while the bytes on disk come from more than one response; a bad result then earns a clean GET.
         boolean resumed = false;
         final long transferMaxBytes = maxManifestTransferBytes(isBrotli, decryptionSession.isEncrypted(), maxUncompressedBytes);
+        final ManifestConcurrency concurrency = manifestConcurrency;
+        int memoryHeld = 0;
         if (!ACTIVE_MANIFEST_PARTIALS.add(partial)) throw new ManifestTransferBusyException();
         try {
             long existing = partial.isFile() ? partial.length() : 0;
@@ -3371,6 +3372,14 @@ public class DownloadService extends Worker {
             try (Response response = executeTrackedCall(sharedClient.newCall(builder.build()), shouldStop)) {
                 final boolean servedByEngine = Http3.servedByEngine(response);
                 int code = response.code();
+                if (concurrency != null) {
+                    concurrency.observe(response.protocol());
+                    // Hold body memory only once headers arrive, so a ramped run waits here instead of buffering more.
+                    ResponseBody sized = response.body();
+                    int cost = ManifestConcurrency.transferCost(sized == null ? -1L : sized.contentLength());
+                    concurrency.acquireMemory(cost, shouldStop);
+                    memoryHeld = cost;
+                }
                 if (code == 416 && existing > 0) {
                     if (logger != null) logger.debug("Range not satisfiable, using existing partial " + partial.getName());
                     keepPartial = true;
@@ -3522,6 +3531,12 @@ public class DownloadService extends Worker {
                         throw new DownloadRetryException("corrupt_content_range", null, true);
                     }
                 }
+            }
+
+            if (inlineBytes == null && memoryHeld > 0) {
+                // The body is on disk: decoding reads it with its own bounded buffers.
+                concurrency.releaseMemory(memoryHeld);
+                memoryHeld = 0;
             }
 
             if (inlineBytes != null) {
@@ -3746,6 +3761,7 @@ public class DownloadService extends Worker {
                 }
             } finally {
                 ACTIVE_MANIFEST_PARTIALS.remove(partial);
+                if (memoryHeld > 0) concurrency.releaseMemory(memoryHeld);
             }
         }
     }

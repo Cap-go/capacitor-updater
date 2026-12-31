@@ -536,8 +536,113 @@ final class IoBufferSizeTests: XCTestCase {
 }
 
 final class ManifestConcurrencyTests: XCTestCase {
-    func testManifestConcurrencyIsFixedAt32() {
+    func testManifestConcurrencyStartsAt32() {
         XCTAssertEqual(CapgoUpdater.manifestMaxConcurrentFiles, 32)
+        XCTAssertEqual(CapgoUpdater.manifestMultiplexedConcurrentFiles, 64)
+        let updater = CapgoUpdater()
+        XCTAssertEqual(updater.manifestConcurrency.limit, 32)
+        XCTAssertEqual(updater.manifestConcurrency.queue.maxConcurrentOperationCount, 32)
+    }
+
+    private func policy() -> ManifestConcurrencyPolicy {
+        ManifestConcurrencyPolicy(baseLimit: 32, rampLimit: 64, queueName: "test.manifest")
+    }
+
+    func testRampsOnlyAfterMultiplexedResponsesDuringARun() {
+        let policy = policy()
+        // Outside a run nothing is learned.
+        for _ in 0..<10 { policy.observe(protocolName: "h2") }
+        XCTAssertEqual(policy.limit, 32)
+        policy.beginRun()
+        for _ in 1..<ManifestConcurrencyPolicy.multiplexedProbeResponses {
+            policy.observe(protocolName: "h2")
+            XCTAssertEqual(policy.limit, 32)
+        }
+        policy.observe(protocolName: "h3")
+        XCTAssertEqual(policy.limit, 64)
+        XCTAssertEqual(policy.queue.maxConcurrentOperationCount, 64)
+        policy.endRun()
+        XCTAssertEqual(policy.limit, 32)
+        XCTAssertEqual(policy.queue.maxConcurrentOperationCount, 32)
+    }
+
+    func testHttp1HostStaysAt32ForTheRun() {
+        let policy = policy()
+        policy.beginRun()
+        policy.observe(protocolName: "http/1.1")
+        for _ in 0..<10 { policy.observe(protocolName: "h2") }
+        XCTAssertEqual(policy.limit, 32)
+        policy.endRun()
+        // A new run probes again.
+        policy.beginRun()
+        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2") }
+        XCTAssertEqual(policy.limit, 64)
+        policy.endRun()
+    }
+
+    func testHttp1AfterRampReturnsTo32AndNilProtocolIsIgnored() {
+        let policy = policy()
+        policy.beginRun()
+        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2") }
+        XCTAssertEqual(policy.limit, 64)
+        policy.observe(protocolName: nil)
+        policy.observe(protocolName: "")
+        XCTAssertEqual(policy.limit, 64)
+        policy.observe(protocolName: "http/1.0")
+        XCTAssertEqual(policy.limit, 32)
+        policy.observe(protocolName: "h2")
+        XCTAssertEqual(policy.limit, 32)
+        policy.endRun()
+    }
+
+    func testOverlappingRunsShareOneProbe() {
+        let policy = policy()
+        policy.beginRun()
+        for _ in 0..<ManifestConcurrencyPolicy.multiplexedProbeResponses { policy.observe(protocolName: "h2") }
+        policy.beginRun()
+        XCTAssertEqual(policy.limit, 64)
+        policy.endRun()
+        XCTAssertEqual(policy.limit, 64)
+        policy.endRun()
+        XCTAssertEqual(policy.limit, 32)
+    }
+
+    func testOnlyHttp2AndHttp3CountAsMultiplexed() {
+        XCTAssertTrue(ManifestConcurrencyPolicy.isMultiplexed("h2"))
+        XCTAssertTrue(ManifestConcurrencyPolicy.isMultiplexed("h3"))
+        XCTAssertTrue(ManifestConcurrencyPolicy.isMultiplexed("h3-29"))
+        XCTAssertTrue(ManifestConcurrencyPolicy.isMultiplexed("H2"))
+        XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("http/1.1"))
+        XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("http/1.0"))
+        XCTAssertFalse(ManifestConcurrencyPolicy.isMultiplexed("spdy/3.1"))
+    }
+
+    func testMemoryBudgetMatchesTheBaseCapWorstCase() {
+        let updater = CapgoUpdater()
+        XCTAssertEqual(CapgoUpdater.manifestTransferBufferBytes, 512 * 1024)
+        XCTAssertEqual(updater.manifestMemoryBudget.capacity, 32 * 512 * 1024)
+        let budget = ManifestMemoryBudget(capacity: 1000)
+        XCTAssertTrue(budget.tryReserve(600))
+        XCTAssertFalse(budget.tryReserve(600))
+        XCTAssertTrue(budget.tryReserve(400))
+        budget.release(1000)
+        XCTAssertEqual(budget.availableBytes, 1000)
+        budget.release(50)
+        XCTAssertEqual(budget.availableBytes, 1000)
+    }
+
+    func testPlanReleasesEveryReservationOnce() {
+        let budget = ManifestMemoryBudget(capacity: 1000)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-plan-\(UUID().uuidString)")
+        let plan = CapgoUpdater.StreamingTransferPlan(directFileURL: url, inlineMaxBytes: 512, hashWireBytes: true)
+        XCTAssertTrue(plan.reserveMemory(5000), "no budget means no limit")
+        plan.memoryBudget = budget
+        XCTAssertTrue(plan.reserveMemory(700))
+        XCTAssertFalse(plan.reserveMemory(400))
+        XCTAssertEqual(budget.availableBytes, 300)
+        plan.releaseMemory()
+        plan.releaseMemory()
+        XCTAssertEqual(budget.availableBytes, 1000)
     }
 }
 

@@ -1,0 +1,131 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import Foundation
+
+/// Concurrency of manifest file downloads.
+///
+/// Every run starts at the base cap. HTTP/2 and HTTP/3 multiplex requests on one connection, so per-request latency,
+/// not sockets, bounds a delta update: the cap rises only after the host answered several requests over a multiplexed
+/// protocol and none over HTTP/1.x. One HTTP/1.x response returns to the base cap until every run ends.
+///
+/// Each file still parks one operation thread while it waits for its response. Past about 90 parked threads GCD's
+/// global queues were measured to stall for 300+ ms, so the raised cap stays at 64.
+final class ManifestConcurrencyPolicy {
+    static let multiplexedProbeResponses = 4
+
+    let baseLimit: Int
+    let rampLimit: Int
+    /// Runs one operation per manifest file. Only this policy changes its width.
+    let queue: OperationQueue
+    private let lock = NSLock()
+    private var activeRuns = 0
+    private var multiplexedResponses = 0
+    private var serialSeen = false
+    private var currentLimit: Int
+
+    init(baseLimit: Int, rampLimit: Int, queueName: String = "com.capgo.manifestDownload") {
+        self.baseLimit = baseLimit
+        self.rampLimit = max(baseLimit, rampLimit)
+        self.currentLimit = baseLimit
+        let queue = OperationQueue()
+        queue.name = queueName
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = baseLimit
+        self.queue = queue
+    }
+
+    var limit: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentLimit
+    }
+
+    /// ALPN names reported by URLSession metrics: "h2", "h3" (and draft "h3-29"), or "http/1.1".
+    static func isMultiplexed(_ protocolName: String) -> Bool {
+        let name = protocolName.lowercased()
+        return name == "h2" || name.hasPrefix("h3") || name.hasPrefix("quic")
+    }
+
+    func beginRun() {
+        lock.lock()
+        defer { lock.unlock() }
+        activeRuns += 1
+        if activeRuns == 1 {
+            multiplexedResponses = 0
+            serialSeen = false
+            setLimit(baseLimit)
+        }
+    }
+
+    func endRun() {
+        lock.lock()
+        defer { lock.unlock() }
+        activeRuns = max(0, activeRuns - 1)
+        if activeRuns == 0 {
+            setLimit(baseLimit)
+        }
+    }
+
+    /// `protocolName` is nil when the task never reached the network; that says nothing about the host.
+    func observe(protocolName: String?) {
+        guard let protocolName, !protocolName.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeRuns > 0, !serialSeen else { return }
+        if !Self.isMultiplexed(protocolName) {
+            serialSeen = true
+            setLimit(baseLimit)
+            return
+        }
+        multiplexedResponses += 1
+        if multiplexedResponses >= Self.multiplexedProbeResponses {
+            setLimit(rampLimit)
+        }
+    }
+
+    private func setLimit(_ next: Int) {
+        guard next != currentLimit else { return }
+        currentLimit = next
+        queue.maxConcurrentOperationCount = next
+    }
+}
+
+/// Bytes that manifest response bodies hold in memory, shared by every file of every run.
+///
+/// The capacity is the base cap times the largest per-transfer buffer, the worst case the base cap already allowed, so
+/// a ramped run never buffers more. A transfer that cannot reserve its buffer streams to disk through small blocks.
+final class ManifestMemoryBudget {
+    let capacity: Int
+    private let lock = NSLock()
+    private var available: Int
+
+    init(capacity: Int) {
+        self.capacity = capacity
+        self.available = capacity
+    }
+
+    var availableBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return available
+    }
+
+    func tryReserve(_ bytes: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard bytes <= available else { return false }
+        available -= bytes
+        return true
+    }
+
+    func release(_ bytes: Int) {
+        guard bytes > 0 else { return }
+        lock.lock()
+        available = min(capacity, available + bytes)
+        lock.unlock()
+    }
+}
