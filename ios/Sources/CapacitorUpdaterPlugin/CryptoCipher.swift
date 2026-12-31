@@ -480,6 +480,23 @@ public struct CryptoCipher {
         if sessionKey.isEmpty {
             return false
         }
+        // Only accept the common ASCII form here. Leave all other inputs to Foundation.
+        let validASCII = sessionKey.utf8.withContiguousStorageIfAvailable { bytes in
+            var separator = -1
+            for index in bytes.indices {
+                let byte = bytes[index]
+                guard byte < 128 else { return false }
+                if byte == 0x3A { // ":"
+                    guard separator == -1 else { return false }
+                    separator = index
+                }
+            }
+            return separator > 0 && separator < bytes.count - 1
+        }
+        if validASCII == true {
+            return true
+        }
+
         let sessionKeyParts = sessionKey.components(separatedBy: ":")
         return sessionKeyParts.count == 2 && !sessionKeyParts[0].isEmpty && !sessionKeyParts[1].isEmpty
     }
