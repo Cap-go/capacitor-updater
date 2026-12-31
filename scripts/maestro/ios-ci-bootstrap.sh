@@ -140,6 +140,19 @@ cache_bootstrap_developer_dir() {
   fi
 }
 
+select_for_bootstrap() {
+  local selected
+  selected="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")" || return $?
+  printf '%s\n' "$selected"
+  # Cold hosts can have no runtime volumes until discovery completes.
+  # Keep the optional lookup and reads within the same two-second budget.
+  if [[ "${CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS:-0}" == 1 &&
+        "${CAPGO_IOS_RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    run_with_timeout 2 python3 "$ROOT_DIR/scripts/maestro/ios-warm-app-metadata.py" "$selected" >&2 ||
+      echo "[bootstrap] optional metadata read incomplete" >&2
+  fi
+}
+
 run_bootstrap() {
   local simulator_id=""
   CURRENT_STAGE="setup"
@@ -163,7 +176,7 @@ run_bootstrap() {
 
   local selection_started="$SECONDS"
   stage_started "simulator select"
-  simulator_id="$("$ROOT_DIR/scripts/maestro/select-ios-simulator.sh")"
+  simulator_id="$(select_for_bootstrap)"
   echo "$simulator_id" > "$SIMULATOR_ID_FILE.tmp"
   mv "$SIMULATOR_ID_FILE.tmp" "$SIMULATOR_ID_FILE"
   echo "Selected iOS simulator: $simulator_id"

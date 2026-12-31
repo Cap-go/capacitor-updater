@@ -6361,6 +6361,10 @@ class CapacitorUpdaterTests: XCTestCase {
         // i.e. after it decided whether a download is in flight, and give it time to persist A before the lookup
         // returns. With an atomic snapshot the JS download cannot claim its slot (and so cannot persist A) until the
         // lookup is done; without it, A is persisted here and was previously reused without a fingerprint check.
+        // Catch a second disk read even when the JS worker loses the race.
+        updater.onSingleVersionLookup = {
+            XCTFail("The background check must use the same disk snapshot as the in-flight check")
+        }
         updater.onVersionLookup = {
             guard backgroundLookupStarted.signal() else {
                 return
@@ -6761,6 +6765,7 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     var onManifestDownload: (([ManifestEntry]) -> Void)?
     var onVersionValidated: (() -> Void)?
     var onVersionLookup: (() -> Void)?
+    var onSingleVersionLookup: (() -> Void)?
     var zipDownloadBundles: [BundleInfo?] = []
     private var transferEvents: [String] = []
 
@@ -6874,6 +6879,11 @@ private final class CoalescingDownloadCapgoUpdater: FreshDownloadCapgoUpdater {
     override func requireVersionNotBelowBuiltin(_ version: String) throws {
         try super.requireVersionNotBelowBuiltin(version)
         onVersionValidated?()
+    }
+
+    override func getBundleInfoByVersionName(version: String) -> BundleInfo? {
+        onSingleVersionLookup?()
+        return super.getBundleInfoByVersionName(version: version)
     }
 
     override func getBundleInfosByVersionName(version: String) -> [BundleInfo] {

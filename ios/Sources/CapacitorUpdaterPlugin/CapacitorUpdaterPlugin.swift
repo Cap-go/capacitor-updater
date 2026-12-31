@@ -2149,6 +2149,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private struct VersionDownloadSnapshot {
         let inFlight: Bool
+        let diskMatch: BundleInfo?
+        let registryFallback: BundleInfo?
         let existing: BundleInfo?
         let retainedErrorBundle: BundleInfo?
         let recordedFingerprint: CompletedDownloadFingerprint?
@@ -2166,6 +2168,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         defer { self.downloadLock.unlock() }
         let inFlight = !key.isEmpty && self.inFlightDownloadsByVersion[key] != nil
         let matchingBundles = self.implementation.getBundleInfosByVersionName(version: version)
+        // Keep both lookups under the slot lock. A new owner can publish
+        // a PENDING row without its manifest fingerprint as soon as we unlock.
+        let diskMatch = matchingBundles.first
+        let registryFallback = diskMatch == nil ? self.implementation.findRegistryBundleByVersionName(version: version) : nil
         // A retained ERROR copy of the version must block automatic updates wherever it is listed.
         let retainedErrorBundle = matchingBundles.first { $0.isErrorStatus() }
         // For a manifest request, prefer a complete copy delivered with that exact manifest over the first match.
@@ -2180,6 +2186,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
         let recordedFingerprint = existing.flatMap { self.completedDownloadFingerprintsByBundleId[$0.getId()] }
         return VersionDownloadSnapshot(
             inFlight: inFlight,
+            diskMatch: diskMatch,
+            registryFallback: registryFallback,
             existing: existing,
             retainedErrorBundle: retainedErrorBundle,
             recordedFingerprint: recordedFingerprint
@@ -5307,8 +5315,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
                     var downloadedByThisCheck = false
                     var expectedZipChecksum: String?
 
-                    let diskMatch = self.implementation.getBundleInfoByVersionName(version: latestVersionName)
-                    var nextImpl = diskMatch ?? self.implementation.findRegistryBundleByVersionName(version: latestVersionName)
+                    let diskMatch = versionSnapshot.diskMatch
+                    var nextImpl = diskMatch ?? versionSnapshot.registryFallback
                     // A registry-only DOWNLOADING row (no bundle directory yet) may be a live manual download(), which
                     // the auto check does not track: only launch reconciliation's interruption marker proves it is
                     // abandoned, so leave it alone otherwise. An in-process slot is joined through coalescing instead.

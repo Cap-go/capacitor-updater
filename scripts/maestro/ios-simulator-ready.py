@@ -10,14 +10,19 @@ import uuid
 
 MAX_LATENCY = 3
 PROBE_RESERVE_SECONDS = 90
+READINESS_STARTED = time.monotonic()
 HOSTED_STAGE_LIMIT = MAX_LATENCY / 3
 # First-boot calendar and widget work also competes with UI probes.
 # Match ps ucomm exactly, including its truncated extraction service name.
 # Health indexing can start during boot or later during driver installation.
 HEALTH_SERVICES = frozenset(("healthappd", "healthd"))
+# Watch sync can compete with WebKit even after driver installation.
+PAIRING_SERVICES = frozenset(("pairedsyncd",))
 # These stock extensions can start late in boot and relaunch during
 # driver installation. Match only their exact, truncated ps names.
-LATE_WIDGETS = frozenset(("HealthMentalHeal", "HealthMedication", "ShortcutsWidgetE"))
+LATE_WIDGETS = frozenset((
+    "SleepWidgetExten", "HealthBalanceWid", "HealthCycleTrack", "HealthMentalHeal", "HealthMedication", "PhotosReliveWidg", "ShortcutsWidgetE",
+))
 # Stock wallpaper extensions can compete with both boot and XCTest.
 # Match only observed ps names, never PosterBoard or SpringBoard.
 WALLPAPER_EXTENSIONS = frozenset((
@@ -25,28 +30,32 @@ WALLPAPER_EXTENSIONS = frozenset((
     "UnityPoster", "WeatherPoster", "GradientPosterEx", "ExtragalacticPos",
     "PhotosPosterProv", "PridePosterExten", "EmojiPosterExten",
 ))
-# Nice alone left Health and asset work competing with preference reads.
-BACKGROUND_IO_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | frozenset((
-    # iOS 18.5 can still start searchd despite the boot exclusion.
-    "searchd", "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
+# Nice alone left wallpaper work competing with system app startup.
+BACKGROUND_IO_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
+    # iOS 18.5 can still start searchd and parsecd despite boot exclusions.
+    "searchd", "parsecd", "STExtractionServ", "diagnosticd", "amsengagementd", "mobileassetd", "assetsd", "triald",
+    # CloudKit sync and associated domain registration compete with
+    # guest preference reads during first boot.
+    # Leave shared network, trust and push services at normal priority.
+    "cloudd", "swcd",
+    # Match the observed truncated guest name, not the shared accountsd.
+    "AccountSubscribe",
     # Stock widgets compete with readiness probes during the first boot.
     # Leave their shared hosts (chronod and SpringBoard) untouched.
     # Calendar, wallpaper and watch assets can load before bootstatus returns.
     "MobileCal", "AegirPoster", "nanotimekitcompa", "WatchEnrollmentS",
     "ScreenTimeWidget", "CalendarWidgetEx", "GeneralMapsWidge", "NewsToday2",
-    "HealthBalanceWid", "FitnessWidget", "com.apple.MapKit",
+    "FitnessWidget", "com.apple.MapKit", "PeopleWidget_iOS",
 ))
-BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | WALLPAPER_EXTENSIONS | frozenset((
-    # assistantd can already be busy during guest preference preflight.
-    "assistantd",
+BACKGROUND_SERVICES = BACKGROUND_IO_SERVICES | frozenset((
     # The engagement extension runs independently of amsengagementd.
     "AMDEngagementExt",
-    "PeopleWidget_iOS",
-    "NewsTag", "BatteriesAvocado", "SleepWidgetExten",
+    "NewsTag", "BatteriesAvocado",
 ))
 # Wallpaper and assistant services can start well into XCTest installation.
 # Match observed ucomm names only, never PosterBoard or SpringBoard.
-DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
+DRIVER_BACKGROUND_SERVICES = HEALTH_SERVICES | PAIRING_SERVICES | LATE_WIDGETS | WALLPAPER_EXTENSIONS | frozenset((
+    # Leave Siri services at normal priority while first-boot widgets initialize.
     "assistantd", "assistant_servic",
     "AegirPoster", "nanotimekitcompa",
 ))
@@ -117,10 +126,35 @@ def probe_environment(command):
 
 # Only the caller samples guest preferences. The concurrent worker probes UI.
 # Remember key availability for this bootstrap process, never a probe result.
-_devices_with_locale = set()
+_preference_keys = {}
 
 
-def sample(*args):
+def observed_preference_key(domain):
+    # Match the top-level indentation in defaults output. Never pass an
+    # arbitrary key from the guest to simctl or print preference values.
+    for key in ("AppleLocale", "AppleLanguages"):
+        if any(f"\n    {name} = ".encode() in domain for name in (key, f'"{key}"')):
+            return key
+    return None
+
+
+def launch_paired_read(command, options, after_launch, started):
+    # Submit the UI query once the slower guest client has actually started.
+    # Both processes still share the original preflight deadline.
+    with subprocess.Popen(command, **options) as child:
+        try:
+            after_launch()
+            remaining = max(0, MAX_LATENCY - (time.monotonic() - started))
+            stdout, _ = child.communicate(timeout=remaining)
+        except BaseException:
+            child.kill()
+            raise
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, command)
+        return subprocess.CompletedProcess(command, 0, stdout)
+
+
+def sample(*args, after_launch=None):
     # A late response cannot count. Reap the stale client before sampling
     # again, staying in the supervisor's process group for cancellation.
     # Keep a pipe even for the latency-only global read. On older Python,
@@ -129,18 +163,20 @@ def sample(*args):
     # Only decode UI and write confirmation values.
     discard = args[-3:] == ("defaults", "read", "-g")
     # Avoid serializing the entire global domain on every hosted guest
-    # launch. Read a single scalar only if this device reported it first.
+    # launch. Read a single key only if this device reported it first.
     hosted_read = discard and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted"
-    narrow = hosted_read and args[1] in _devices_with_locale
-    if narrow:
-        args = (*args, "AppleLocale")
+    key = _preference_keys.get(args[1]) if hosted_read else None
+    if key:
+        args = (*args, key)
     start = time.monotonic()
     try:
-        result = subprocess.run(
-            [*SIMCTL, *args], check=True, stdout=subprocess.PIPE,
-            text=not discard, timeout=MAX_LATENCY, env=probe_environment(args[0]),
-            **PROBE_LAUNCH_OPTIONS,
-        )
+        command = [*SIMCTL, *args]
+        options = dict(stdout=subprocess.PIPE, text=not discard, env=probe_environment(args[0]),
+                       **PROBE_LAUNCH_OPTIONS)
+        if after_launch is None:
+            result = subprocess.run(command, check=True, timeout=MAX_LATENCY, **options)
+        else:
+            result = launch_paired_read(command, options, after_launch, start)
     except subprocess.TimeoutExpired:
         print(f"[bootstrap] {args[0]} probe exceeded {MAX_LATENCY}s")
         return None
@@ -148,8 +184,11 @@ def sample(*args):
     print(f"[bootstrap] {args[0]} probe took {elapsed:.2f}s")
     if elapsed >= MAX_LATENCY:
         return None
-    if hosted_read and not narrow and b"\n    AppleLocale = " in result.stdout:
-        _devices_with_locale.add(args[1])
+    if hosted_read and not key:
+        key = observed_preference_key(result.stdout)
+        if args[1] not in _preference_keys or key:
+            print(f"[bootstrap] subsequent preference probes use {key or 'full domain'}")
+        _preference_keys[args[1]] = key
     return "" if discard else result.stdout.strip()
 
 
@@ -197,13 +236,31 @@ def responsive_preferences(device, started, hosted):
     return read is not None
 
 
+class AppearanceProbe:
+    def __init__(self, worker, device):
+        self.worker = worker
+        self.device = device
+        self.future = None
+
+    def submit(self):
+        self.future = self.worker.submit(responsive_appearance, self.device)
+
+    def result(self):
+        if self.future is None:
+            raise RuntimeError("Preflight did not submit the simulator UI probe")
+        return self.future.result()
+
+
 def ready_to_write(device, started, worker):
     # Only the two independent, read-only preflight probes overlap.
     # Join both before mutating preferences and propagate either failure.
-    # Keep the slower guest spawn on the caller. A fixed head start
-    # can push an otherwise responsive UI past the shared deadline.
-    appearance = worker.submit(responsive_appearance, device)
-    read = sample("spawn", device, "defaults", "read", "-g")
+    appearance = AppearanceProbe(worker, device)
+    args = ("spawn", device, "defaults", "read", "-g")
+    if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+        read = sample(*args, after_launch=appearance.submit)
+    else:
+        appearance.submit()
+        read = sample(*args)
     ui_ready = appearance.result()
     if not ui_ready and read is None:
         print("[bootstrap] both probes stalled, pausing before the next sample")
@@ -264,39 +321,61 @@ def request_background_scheduling(pid):
     return True
 
 
+BACKGROUND_NICE = 19
+
+
 def lower_service_priority(pid, name):
     try:
-        os.setpriority(os.PRIO_PROCESS, pid, 19)
+        os.setpriority(os.PRIO_PROCESS, pid, BACKGROUND_NICE)
+        applied = True
         if name in BACKGROUND_IO_SERVICES:
-            outcome = "requested" if request_background_scheduling(pid) else "skipped"
+            applied = request_background_scheduling(pid)
+            outcome = "requested" if applied else "skipped"
             print(f"[bootstrap] {outcome} simulator {name} background scheduling")
         print(f"[bootstrap] lowered simulator {name} priority")
+        return applied
     except OSError as error:
         print(f"[bootstrap] skipped {name} priority adjustment: {type(error).__name__}")
+        return False
 
 
-def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES):
+def deprioritize_simulator_background_services(services=BACKGROUND_SERVICES, *, previous=frozenset()):
     # Leave diagnostics running, but give UI and preference work priority.
     # Only disposable hosted jobs have a dedicated simulator. Never adjust
     # the host copy of the service or require elevated privileges.
     if os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
-        return
+        return set()
+    adjusted = set()
     try:
         snapshot = subprocess.check_output(
-            ["/bin/ps", "-A", "-o", "pid=,ppid=,ucomm="], text=True, timeout=MAX_LATENCY
+            ["/bin/ps", "-A", "-o", "pid=,ppid=,nice=,ucomm="], text=True, timeout=MAX_LATENCY
         )
-        rows = [line.rstrip().split(maxsplit=2) for line in snapshot.splitlines() if line.strip()]
-        processes = {pid: (parent, name) for pid, parent, name in rows if pid.isdecimal() and pid != "0"}
-        for pid, (parent, name) in processes.items():
-            if name not in services or processes.get(parent, (None, None))[1] != "launchd_sim":
+        rows = [line.rstrip().split(maxsplit=3) for line in snapshot.splitlines() if line.strip()]
+        processes = {pid: (parent, name, nice) for pid, parent, nice, name in rows if pid.isdecimal() and pid != "0"}
+        for pid, (parent, name, nice) in processes.items():
+            if name not in services or processes.get(parent, (None, None, None))[1] != "launchd_sim":
                 continue
-            lower_service_priority(int(pid), name)
+            identity = (pid, parent, name)
+            # A service can regain foreground priority without changing PID.
+            # Check the same snapshot used for parent and name matching.
+            cached = identity in previous and nice == str(BACKGROUND_NICE)
+            if identity in previous and not cached:
+                print(f"[bootstrap] simulator {name} nice changed to {nice}")
+            if cached or lower_service_priority(int(pid), name):
+                adjusted.add(identity)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"[bootstrap] skipped simulator process scan: {type(error).__name__}")
+    return adjusted
+
+
+# Each readiness process handles one simulator. Only the caller scans,
+# and the next snapshot replaces the set even when discovery fails.
+_readiness_services = frozenset()
 
 
 def scan_background_services():
-    deprioritize_simulator_background_services()
+    global _readiness_services
+    _readiness_services = deprioritize_simulator_background_services(previous=_readiness_services)
     return time.monotonic() + 5 * MAX_LATENCY
 
 
@@ -320,14 +399,20 @@ def wait_for_ui_recovery(device, drain_until, next_scan):
         next_scan = pause_between_probes(finished, next_scan)
 
 
-def pause_between_probes(finished, next_scan, *, pause=HOSTED_STAGE_LIMIT):
+def pause_between_probes(finished, next_scan, *, pause=HOSTED_STAGE_LIMIT, scan_ahead=0):
     # Charge host-side scans to the existing quiet interval.
-    if next_scan is not None and finished >= next_scan:
+    if next_scan is not None and finished + scan_ahead >= next_scan:
         next_scan = scan_background_services()
         pause -= time.monotonic() - finished
     if pause > 0:
         time.sleep(pause)
     return next_scan
+
+
+def sleep_after_scan(finished, pause):
+    remaining = pause - (time.monotonic() - finished)
+    if remaining > 0:
+        time.sleep(remaining)
 
 
 def recover_preflight(device, surge_start, both_stalled, next_scan=None):
@@ -353,12 +438,19 @@ def recover_preflight(device, surge_start, both_stalled, next_scan=None):
 
 def short_probe_window():
     remaining = os.environ.get("CAPGO_IOS_BOOT_REMAINING_SECONDS")
-    return remaining is not None and int(remaining) - selection_overrun() < PROBE_RESERVE_SECONDS
+    if remaining is None:
+        return False
+    # The shell exports whole seconds once, before this helper starts.
+    # Account for time spent probing without moving the supervisor deadline.
+    elapsed = int(time.monotonic() - READINESS_STARTED)
+    return int(remaining) - selection_overrun() - elapsed < PROBE_RESERVE_SECONDS
 
 
-def pace_recovery_sample(started, interval, *, slow_pairs=0):
+def pace_recovery_sample(started, interval, *, slow_pairs=0, finished=None):
     # Space sample starts while guaranteeing a quiet stage after each reply.
-    elapsed = time.monotonic() - started
+    if finished is None:
+        finished = time.monotonic()
+    elapsed = finished - started
     # Repeated subsecond misses can consume the whole boot budget in
     # pauses. After three misses, keep just the quiet stage for these
     # replies. Preserve full backoff for stalls and spacing for successes.
@@ -369,29 +461,60 @@ def pace_recovery_sample(started, interval, *, slow_pairs=0):
             interval = HOSTED_STAGE_LIMIT
         else:
             interval = min(interval, 2 * HOSTED_STAGE_LIMIT)
-    time.sleep(max(HOSTED_STAGE_LIMIT, interval - elapsed))
+    sleep_after_scan(finished, max(HOSTED_STAGE_LIMIT, interval - elapsed))
 
 
-def pace_slow_pairs(ready, required, recovering, slow_pairs, started):
+def pace_slow_pairs(ready, required, recovering, slow_pairs, started, *, isolating=False, finished=None):
     # Double stalls already pause and wait for UI recovery.
     if required == 1 or ready is None:
         return 0
     slow_pairs += 1
+    if finished is None:
+        finished = time.monotonic()
+    # A fast pair resets slow_pairs. If the next pair breaks the streak,
+    # keep the full quiet stage before probing the guest alone.
+    if recovering and isolating and slow_pairs > 1 and short_probe_window():
+        # The next sample launches only the guest. Apply its existing
+        # cadence to near misses, keeping ordinary pair spacing for stalls.
+        elapsed = finished - started
+        if preference_stage_limit() <= elapsed <= 1.5 * preference_stage_limit():
+            sleep_after_scan(finished, isolated_read_pause(1, elapsed))
+            return slow_pairs
     if recovering:
         # A slow pair already spaces out requests. Keep one quiet stage
         # after it, but do not add a full probe budget to a near-timeout.
         interval = min(slow_pairs * HOSTED_STAGE_LIMIT, MAX_LATENCY)
-        pace_recovery_sample(started, interval, slow_pairs=slow_pairs)
+        pace_recovery_sample(started, interval, slow_pairs=slow_pairs, finished=finished)
     return slow_pairs
 
 
 def isolated_read_pause(misses, elapsed):
-    # Allow two groups of three probes to catch a brief recovery in a
-    # short window. Sustained misses need the normal spacing even when
-    # individual reads finish in under a second.
-    if misses < 3 or (misses < 6 and elapsed < HOSTED_STAGE_LIMIT and short_probe_window()):
+    if elapsed < HOSTED_STAGE_LIMIT and short_probe_window():
+        limit = preference_stage_limit()
+        if misses >= 10 and elapsed >= limit:
+            # Track recovery across the whole subsecond range. Reserve
+            # full stall spacing for reads taking a stage or longer.
+            fraction = max(0, elapsed - limit) / (HOSTED_STAGE_LIMIT - limit)
+            spacing = HOSTED_STAGE_LIMIT + fraction * (MAX_LATENCY - HOSTED_STAGE_LIMIT)
+            # Sustained near misses need a quiet stage even as reads speed up.
+            return max(HOSTED_STAGE_LIMIT, spacing - elapsed)
+        # Charge read duration toward the one-second start spacing.
+        start = 1.5 * limit
+        if elapsed <= start:
+            return max(HOSTED_STAGE_LIMIT - elapsed, 2 * elapsed - limit)
+        if misses < 6:
+            return HOSTED_STAGE_LIMIT
+        fraction = (elapsed - start) / (HOSTED_STAGE_LIMIT - start)
+        return HOSTED_STAGE_LIMIT * (1 + fraction)
+    if misses < 3 or elapsed < preference_stage_limit():
         return HOSTED_STAGE_LIMIT
     return max(HOSTED_STAGE_LIMIT, MAX_LATENCY - elapsed)
+
+
+def recovery_scan_ahead(misses):
+    # Check for late first-boot services after six seconds instead of
+    # fifteen during sustained guest stalls. Scans consume the quiet pause.
+    return 3 * MAX_LATENCY if misses >= 3 and short_probe_window() else 0
 
 
 def wait_for_preference_recovery(device, next_scan):
@@ -403,13 +526,17 @@ def wait_for_preference_recovery(device, next_scan):
         read = sample("spawn", device, "defaults", "read", "-g")
         finished = time.monotonic()
         elapsed = finished - started
+        pause = isolated_read_pause(misses + 1, elapsed)
         if read is not None and elapsed < preference_stage_limit():
-            return pause_between_probes(finished, next_scan)
-        # Repeated global reads can keep the guest busy throughout recovery.
-        # Count each read and scan toward the spacing between starts.
+            # After sustained misses, switching straight from a fast solo
+            # read to two clients can stall both again. Match the paired
+            # recovery cadence without counting this read as a pair.
+            if misses >= 3 and short_probe_window() and os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") == "github-hosted":
+                pause = 2 * HOSTED_STAGE_LIMIT - elapsed
+            return pause_between_probes(finished, next_scan, pause=pause)
         misses += 1
-        pause = isolated_read_pause(misses, elapsed)
-        next_scan = pause_between_probes(finished, next_scan, pause=pause)
+        scan_ahead = recovery_scan_ahead(misses)
+        next_scan = pause_between_probes(finished, next_scan, pause=pause, scan_ahead=scan_ahead)
 
 
 def wait_for_preflight(device, required):
@@ -418,10 +545,16 @@ def wait_for_preflight(device, required):
         return sample_preflight(device, required, worker)
 
 
-def should_isolate_guest(slow_pairs, streak, required):
+def should_isolate_guest(slow_pairs, streak, required, *, was_isolating=False):
     # Double stalls reset slow_pairs and already have a UI recovery path.
     if not slow_pairs or os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
         return False
+    # In a short window, a single fast pair can be a transient lull.
+    # If the streak breaks, check guest recovery before adding UI work.
+    # A fast isolated read does not prove the guest can handle concurrent
+    # UI work. Keep isolating after a failed pair until both recover.
+    if (was_isolating or slow_pairs >= 3 or streak > 0) and short_probe_window():
+        return True
     # Isolate a missed final confirmation or every third consecutive miss.
     return streak >= required or slow_pairs % 3 == 0
 
@@ -432,6 +565,7 @@ def sample_preflight(device, required, worker):
     needs_confirmation = False
     next_scan = None
     recovering = False
+    isolating = False
     slow_pairs = 0
     # Only paired probes have a one-time boot surge window.
     surge_start = time.monotonic() if required > 1 else None
@@ -439,19 +573,27 @@ def sample_preflight(device, required, worker):
         started = time.monotonic()
         ready = ready_to_write(device, started, worker) if required > 1 else responsive_appearance(device)
         if not ready:
-            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started)
+            isolating = ready is not None and required > 1 and should_isolate_guest(
+                slow_pairs + 1, streak, required, was_isolating=isolating
+            )
+            # Process scans submit no simulator work. Run them during the
+            # quiet interval, keeping their cost out of the probe duration.
+            finished = time.monotonic()
+            next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
+            slow_pairs = pace_slow_pairs(ready, required, recovering, slow_pairs, started,
+                                         isolating=isolating, finished=finished)
             # Two fast pairs can be a brief lull after either a double
             # timeout or repeated slow pairs. Confirm recovery before writing.
             needs_confirmation = needs_confirmation or ready is None or slow_pairs >= 2
-            next_scan = recover_preflight(device, surge_start, ready is None, next_scan)
             # A fast isolated read can be followed by another run of slow
             # pairs. Only a fast pair or a double stall resets the counter.
-            if should_isolate_guest(slow_pairs, streak, required):
+            if isolating:
                 next_scan = wait_for_preference_recovery(device, next_scan)
             surge_start = None
             recovering = True
             streak = 0
             continue
+        isolating = False
         slow_pairs = 0
         streak += 1
         if streak == required + int(needs_confirmation):
@@ -492,23 +634,41 @@ def wait_before_launch(device):
     wait_for_confirmations(device, True, 2, responsive)
 
 
+def confirmation_pause(started, finished, recovering, responsive):
+    # Keep two seconds between successful recovery confirmations.
+    if not recovering or started is None or os.environ.get("CAPGO_IOS_RUNNER_ENVIRONMENT") != "github-hosted":
+        return HOSTED_STAGE_LIMIT
+    # In a short boot window a failed round has no streak to protect.
+    # Preserve the quiet second and charge any process scan to it.
+    if not responsive and short_probe_window():
+        return HOSTED_STAGE_LIMIT
+    return max(HOSTED_STAGE_LIMIT, 2 * HOSTED_STAGE_LIMIT - (finished - started))
+
+
 def wait_for_confirmations(device, hosted, required, responsive):
     # Widgets can start after preflight. Charge the first scan to the
     # first failed round's pause, never to a successful confirmation.
     next_scan = time.monotonic() if hosted and os.environ.get("GITHUB_ACTIONS") == "true" else None
+    recovering = not responsive
+    misses = 0
+    started = None
     while responsive < required:
         if hosted:
-            # A fast read during recovery can still leave the next spawn
-            # queued. Space both samples inside the existing boot deadline.
-            # The pause is outside the measured round. Never repeat the write.
+            finished = time.monotonic()
+            pause = confirmation_pause(started, finished, recovering, responsive)
             if responsive:
-                time.sleep(HOSTED_STAGE_LIMIT)
+                time.sleep(pause)
             else:
-                next_scan = pause_between_probes(time.monotonic(), next_scan)
+                misses += 1
+                next_scan = pause_between_probes(finished, next_scan, pause=pause,
+                                                 scan_ahead=recovery_scan_ahead(misses))
+            started = time.monotonic()
         if confirm_readback(device, hosted):
+            misses = 0
             responsive += 1
         else:
             responsive = 0
+            recovering = True
 
 
 def wait_for_boot(device):
@@ -518,12 +678,19 @@ def wait_for_boot(device):
     # Preserve migration and service progress in the hosted bootstrap log
     # even when the supervisor expires before readiness sampling starts.
     output = None if hosted else subprocess.DEVNULL
-    with subprocess.Popen([*XCRUN_SIMCTL, "bootstatus", device], stdout=output) as child:
+    # During migration, avoid setting the same priorities on every tick.
+    # A missing process drops out of the next snapshot. Readiness starts
+    # with a fresh scan even if the simulator reused a process ID.
+    previous = set()
+    # Limit unified logging on the long-lived read-only monitor too.
+    # Its progress stream and the simulator launch environment stay intact.
+    with subprocess.Popen([*XCRUN_SIMCTL, "bootstatus", device], stdout=output,
+                          env=probe_environment("bootstatus")) as child:
         while True:
             try:
                 return child.wait(timeout=5 * MAX_LATENCY if hosted else None)
             except subprocess.TimeoutExpired:
-                deprioritize_simulator_background_services()
+                previous = deprioritize_simulator_background_services(previous=previous)
 
 
 def scan_during_driver_startup():

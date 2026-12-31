@@ -420,7 +420,7 @@ jobs:
       matrix:
         include:
           # -only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests
-          # Interleave core tests across four shards to leave room for simulator startup and result finalization.
+          # Interleave core tests across six shards to leave room for simulator startup and result finalization.
           - shard: core-a
             parallel_testing: '0'
             select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh a
@@ -433,6 +433,12 @@ jobs:
           - shard: core-d
             parallel_testing: '0'
             select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh d
+          - shard: core-e
+            parallel_testing: '0'
+            select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh e
+          - shard: core-f
+            parallel_testing: '0'
+            select_cmd: scripts/ci/ios-capacitor-updater-core-shard-args.sh f
           # PopulateDeltaCacheTests and its companion classes in PopulateDeltaCacheTests.swift need long IO and can push a single "rest" shard past the 5 minute cap; run them alone.
           - shard: delta
             parallel_testing: '0'
@@ -452,13 +458,14 @@ jobs:
               -only-testing:CapacitorUpdaterPluginTests/ListChannelsTests
               -only-testing:CapacitorUpdaterPluginTests/LoggerSecurityTests
               -only-testing:CapacitorUpdaterPluginTests/WebKitOverlayGuardTests
+              -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
+          # Keep the network suite separate from the RSA tests to leave room for cold simulator discovery.
           - shard: rest-c
             parallel_testing: '0'
             select: >-
               -only-testing:CapacitorUpdaterPluginTests/NativeContractTests
               -only-testing:CapacitorUpdaterPluginTests/NetworkTransportTests
               -only-testing:CapacitorUpdaterPluginTests/RedirectPolicyTests
-              -only-testing:CapacitorUpdaterPluginTests/RsaContractTests
           - shard: rest-d
             parallel_testing: '0'
             select: >-
@@ -1029,7 +1036,6 @@ jobs:
           - manual-zip-no-persist
           - manual-zip-config-guards
     steps:
-      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1042,6 +1048,8 @@ jobs:
           CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # Overlap Spotlight setup with discovery. Boot still waits for staged assets.
+      - *ios_host_indexing
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -1157,7 +1165,6 @@ jobs:
           - legacy-true
           - on-launch
     steps:
-      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1170,6 +1177,8 @@ jobs:
           CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # Overlap Spotlight setup with discovery. Boot still waits for staged assets.
+      - *ios_host_indexing
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -1269,12 +1278,7 @@ jobs:
           rm -rf "$artifact_root" "$derived_data_path"
           mkdir -p "$artifact_root"
 
-          # Reuse the build job's Bun so each edge job avoids a separate runtime cache restore.
-          mkdir -p "$artifact_root/runtime"
-          cp -L "$(command -v bun)" "$artifact_root/runtime/bun"
-          ln -s bun "$artifact_root/runtime/bunx"
-          tar -czf "$artifact_root/bun-runtime.tar.gz" -C "$artifact_root" runtime
-
+          # Prebuilt edge flows run their helpers with Node. Keep Bun in this build job.
           for scenario in "${scenarios[@]}"; do
             bun scripts/maestro/prepare-ios-scenario.mjs "$scenario"
             # shellcheck source=scripts/maestro/ios-example-container.sh
@@ -1294,11 +1298,18 @@ jobs:
               -C "$RUNNER_TEMP" "maestro-ios-edge-apps/$scenario/App.app" \
               -C "$GITHUB_WORKSPACE" dist .maestro-artifacts
           done
-      - name: Upload iOS apps
+      - name: Upload iOS edge app (deferred)
         uses: actions/upload-artifact@v7
         with:
-          name: maestro-ios-edge-apps
-          path: ${{ runner.temp }}/maestro-ios-edge-apps/*.tar.gz
+          name: maestro-ios-edge-deferred
+          path: ${{ runner.temp }}/maestro-ios-edge-apps/edge-deferred.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+      - name: Upload iOS edge app (direct)
+        uses: actions/upload-artifact@v7
+        with:
+          name: maestro-ios-edge-direct
+          path: ${{ runner.temp }}/maestro-ios-edge-apps/edge-direct.tar.gz
           compression-level: 0
           if-no-files-found: error
 
@@ -1337,7 +1348,6 @@ jobs:
             app: edge-direct
             edge_case_retries: 1
     steps:
-      - *ios_host_indexing
       - name: Check out
         uses: actions/checkout@v7
         with:
@@ -1350,6 +1360,8 @@ jobs:
           CAPGO_IOS_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS: '1'
         run: ./scripts/maestro/ios-ci-bootstrap.sh start
+      # Overlap Spotlight setup with discovery. Boot still waits for staged assets.
+      - *ios_host_indexing
       - name: Setup Maestro
         uses: ./.github/actions/setup-maestro
         with:
@@ -1359,19 +1371,11 @@ jobs:
           driver_dir="$(mktemp -d "$RUNNER_TEMP/live-driver.XXXXXX")"
           bash scripts/maestro/start-ios-smoke-driver.sh --extract "$driver_dir"
           echo "CAPGO_MAESTRO_LIVE_DRIVER_DIR=$driver_dir" >> "$GITHUB_ENV"
-      - name: Download iOS apps and Bun runtime
+      - name: Download selected iOS edge app and web fixtures
         uses: actions/download-artifact@v8
         with:
-          name: maestro-ios-edge-apps
+          name: maestro-ios-${{ matrix.app }}
           path: maestro-ios-edge-apps
-      - name: Restore Bun runtime from app artifact
-        run: |
-          set -euo pipefail
-          tar -xzf maestro-ios-edge-apps/bun-runtime.tar.gz -C maestro-ios-edge-apps
-          runtime_bin="$GITHUB_WORKSPACE/maestro-ios-edge-apps/runtime"
-          test "$("$runtime_bin/bun" --version)" = "$BUN_VERSION"
-          echo "$runtime_bin" >> "$GITHUB_PATH"
-          "$runtime_bin/bun" --revision
       - name: Extract selected iOS app
         env:
           APP_SCENARIO: ${{ matrix.app }}

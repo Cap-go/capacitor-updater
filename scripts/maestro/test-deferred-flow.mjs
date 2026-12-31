@@ -56,16 +56,17 @@ const coldLaunch = recovery.findIndex((step) => step.runFlow?.file === '../helpe
 const relaunch = recovery.findIndex((step) => step.launchApp?.arguments?.isE2E);
 assert.ok(coldLaunch >= 0 && relaunch > coldLaunch, 'The conditional launch must precede activation');
 assert.equal(recovery[coldLaunch].runFlow.when.true, '${EDGE_CASE_ID != "edge-kill-download"}');
-assert.equal(recovery[relaunch - 3]?.pressKey, 'Home');
-const resume = recovery[relaunch - 2]?.runFlow;
-assert.equal(resume?.when?.true, '${EDGE_CASE_ID == "edge-kill-download"}');
+assert.equal(recovery[relaunch - 4]?.pressKey, 'Home');
+assert.deepEqual(recovery[relaunch - 3], { launchApp: { stopApp: false, permissions: {} } });
 assert.deepEqual(
-  resume.commands,
-  [
-    { launchApp: { stopApp: false, permissions: {} } },
-    { extendedWaitUntil: { visible: '${APPLIED_PATTERN}', timeout: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}' } },
-  ],
-  'Kill recovery must acknowledge the downloaded release before the persistence check',
+  recovery[relaunch - 2]?.extendedWaitUntil,
+  { visible: '${APPLIED_PATTERN}', timeout: '${output.activationMs}' },
+  'Every deferred recovery must acknowledge activation before the cold persistence check',
+);
+assert.equal(
+  recovery[relaunch - 5]?.evalScript,
+  '${output.activationMs = Math.floor(Number(CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000) / (EDGE_CASE_ID == "edge-kill-download" ? 1 : 2))}',
+  'Only kill recovery already had two full waits',
 );
 assert.deepEqual(recovery[relaunch].launchApp.permissions, {}, 'Leave simulator permissions unchanged on relaunch');
 assert.notEqual(recovery[relaunch].launchApp.stopApp, false, 'Persistence must still be checked after a cold launch');
@@ -104,7 +105,7 @@ assert.deepEqual(recovery[relaunch + 1]?.runScript, {
     WAIT_STAGE: 'applied',
     HOST_SERVER_URL: '${HOST_SERVER_URL}',
     SCENARIO_ID: '${SCENARIO_ID}',
-    SUMMARY_BUDGET: '${CAPGO_MAESTRO_SUMMARY_WAIT_MS || 120000}',
+    SUMMARY_BUDGET: '${output.activationMs}',
   },
 });
 assert.equal(recovery[relaunch + 2]?.runFlow?.env?.SUMMARY_PATTERN, '${APPLIED_PATTERN}');

@@ -948,6 +948,233 @@ run_edge_case_once edge-direct-network-drop
         events = [line for line in result.stdout.splitlines() if line in ('reset', 'recovery')]
         self.assertEqual(events, ['recovery', 'reset', 'recovery'])
 
+    def test_metadata_warmup_uses_available_ios_runtime_root(self):
+        warm = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['warm_apps']
+        runtime = self.root / 'mounted after discovery'
+        for name in ('Calendar.app', 'Other.bundle'):
+            info = runtime / 'Applications' / name / 'Info.plist'
+            info.parent.mkdir(parents=True)
+            info.write_bytes(b'fixture')
+        ios = dict(identifier='com.apple.CoreSimulator.SimRuntime.iOS-18-5', isAvailable=True)
+        invalid = [None, ios, dict(ios, runtimeRoot='relative'), dict(ios, runtimeRoot=str(runtime), isAvailable=False),
+                   dict(ios, runtimeRoot=str(runtime), identifier='com.apple.CoreSimulator.SimRuntime.tvOS-18-5')]
+        devices = {ios['identifier']: [dict(udid='selected')]}
+        self.assertEqual(warm(dict(devices=devices, runtimes=invalid), 'selected'), 0)
+        runtimes = invalid + [dict(ios, runtimeRoot=str(runtime))]
+        preferred = 'com.apple.CoreSimulator.SimRuntime.iOS-26-2'
+        devices[preferred] = [dict(udid='ipad')]
+        runtimes.insert(0, dict(ios, identifier=preferred, runtimeRoot=str(self.root / 'other')))
+        inventory = dict(devices=devices, runtimes=runtimes)
+        self.assertEqual(warm(inventory, 'missing'), 0)
+        self.assertEqual(warm(inventory, 'selected'), 1)
+
+    def test_metadata_reads_apps_before_bundled_extensions_only(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        apps = self.root / 'Applications'
+        paths = ['Maps.app/Info.plist', 'Maps.app/PlugIns/Widget.appex/Info.plist',
+                 'Maps.app/PlugIns/Other.bundle/Info.plist', 'Other.bundle/PlugIns/Widget.appex/Info.plist',
+                 'Calendar.app/Info.plist', 'Maps.app/Resources/Widget.appex/Info.plist']
+        for name in paths:
+            info = apps / name
+            info.parent.mkdir(parents=True, exist_ok=True)
+            info.write_bytes(b'fixture')
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 3)
+            self.assertCountEqual([call.args[0] for call in opened.call_args_list[:2]], [apps / paths[0], apps / paths[4]])
+            self.assertEqual(opened.call_args_list[-1].args[0], apps / paths[1])
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 3)
+
+    def test_stock_registration_reads_are_bounded_and_last(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        app = self.root / 'Applications/Maps.app'
+        migrator = self.root / 'System/Library/DataClassMigrators/Other.migrator/Info.plist'
+        widget = app / 'PlugIns/Widget.appex'
+        system = self.root / 'System/Library/ExtensionKit/Extensions/People.appex'
+        expected = [app / 'Info.plist', widget / 'Info.plist', system / 'Info.plist', migrator,
+                    app / 'Maps', app / '_CodeSignature/CodeResources', widget / 'Widget', widget / '_CodeSignature/CodeResources',
+                    system / 'People', system / '_CodeSignature/CodeResources']
+        for path in [*expected, system / 'Assets.car', system.parent / 'Missing.appex/Missing', app / 'Other', app / 'Assets.car', app / 'PlugIns/Other.bundle/Other', widget / 'Assets.car']:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 2)
+            self.assertEqual([call.args[0] for call in opened.call_args_list], expected)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * len(expected))
+
+    def test_localized_registration_uses_only_remaining_budget_and_known_bundles(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        app = self.root / 'Applications/Maps.app'
+        widget = app / 'PlugIns/Widget.appex'
+        system = self.root / 'System/Library/PlugIns/People.appex'
+        localized = [app / 'en.lproj/InfoPlist.strings', widget / 'Base.lproj/InfoPlist.strings',
+                     system / 'English.lproj/InfoPlist.strings']
+        first = [app / 'Info.plist', widget / 'Info.plist', system / 'Info.plist', system / 'People']
+        for path in [*first, *localized, app / 'en.lproj/Localizable.strings',
+                     app / 'fr.lproj/InfoPlist.strings', system.parent / 'Missing.appex/en.lproj/InfoPlist.strings']:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 2)
+            paths = [call.args[0] for call in opened.call_args_list]
+            self.assertEqual(paths[:len(first)], first)
+            self.assertCountEqual(paths[len(first):], localized)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 7)
+
+    def test_app_manifests_overlap_and_finish_before_extension_scan(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        apps = self.root / 'Applications'
+        paths = ['Maps.app', 'Calendar.app', 'Maps.app/PlugIns/Widget.appex']
+        for name in paths:
+            (apps / name).mkdir(parents=True)
+            (apps / name / 'Info.plist').touch()
+        barrier = threading.Barrier(2, timeout=2)
+        completed = []
+
+        def warm(path):
+            if path.parent.suffix == '.app':
+                barrier.wait()
+                completed.append(path.parent.name)
+            else:
+                self.assertCountEqual(completed, paths[:2])
+            return True
+
+        with mock.patch.dict(read.__globals__, warm_file=warm):
+            self.assertEqual(read(self.root), 3)
+
+    def test_registration_overlaps_independent_bundles_after_manifest_reads(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))
+        read = module['read_metadata']
+        apps = self.root / 'Applications'
+        manifests = set()
+        completed = mock.Mock()
+        barrier = threading.Barrier(2, action=completed, timeout=2)
+        for name in ['Maps', 'Calendar']:
+            folder = apps / f'{name}.app'
+            folder.mkdir(parents=True)
+            (folder / 'Info.plist').touch()
+            (folder / name).touch()
+
+        def warm(path):
+            if path.name == 'Info.plist':
+                manifests.add(path.parent.stem)
+            else:
+                self.assertEqual(manifests, {'Maps', 'Calendar'})
+                barrier.wait()
+            return True
+
+        with mock.patch.dict(read.__globals__, warm_file=warm):
+            self.assertEqual(read(self.root), 2)
+        completed.assert_called_once_with()
+
+    def test_boot_service_warmup_reads_only_known_existing_runtime_files(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        library = self.root / 'System/Library'
+        springboard = library / 'CoreServices/SpringBoard.app'
+        expected = [self.root / 'usr/libexec/locationd', library / 'LaunchDaemons/com.apple.locationd.plist',
+                    springboard / 'Info.plist', springboard / 'SpringBoard',
+                    self.root / 'usr/libexec/lsd', library / 'LaunchDaemons/com.apple.lsd.plist']
+        for path in [*expected, springboard / 'Other', self.root / 'usr/libexec/unrelated']:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 0)
+            self.assertCountEqual([call.args[0] for call in opened.call_args_list], expected)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * len(expected))
+
+    def test_metadata_warms_migration_manifests_but_only_observed_binaries(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        folder = self.root / 'System/Library/DataClassMigrators'
+        app = self.root / 'Applications/Maps.app/Info.plist'
+        app.parent.mkdir(parents=True)
+        app.touch()
+        files = [app]
+        for name in ('00LaunchServicesMigrator', 'CoreLocationMigrator', 'FaceTimeMigrator',
+                     'PreferencesMigrator', 'HAENDataMigrator', 'MCMDM', 'MessageAccountsMigrator',
+                     'AddressBookLegacy', 'CloudTabsMigrator', 'TVMigrator', 'MCProfile', 'Other'):
+            bundle = folder / f'{name}.migrator'
+            bundle.mkdir(parents=True)
+            for leaf in ('Info.plist', name, 'OtherResource'):
+                path = bundle / leaf
+                path.touch()
+                if leaf == 'Info.plist' or (name != 'Other' and leaf == name):
+                    files.append(path)
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 1)
+            self.assertEqual([call.args[0] for call in opened.call_args_list], files)
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 24)
+
+    def test_system_extension_reads_overlap_and_finish_before_remaining_migrations(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        library = self.root / 'System/Library'
+        extensions = [library / f'PlugIns/{name}.appex/Info.plist' for name in ('One', 'Two')]
+        other = library / 'DataClassMigrators/Other.migrator/Info.plist'
+        for info in [*extensions, other]:
+            info.parent.mkdir(parents=True)
+            info.touch()
+        barrier = threading.Barrier(2, timeout=2)
+        completed = []
+
+        def warm(path):
+            if path in extensions:
+                barrier.wait()
+            else:
+                self.assertCountEqual(completed, extensions)
+            completed.append(path)
+            return True
+
+        with mock.patch.dict(read.__globals__, warm_file=warm):
+            read(self.root)
+        self.assertCountEqual(completed, [*extensions, other])
+
+    def test_system_extension_manifests_follow_app_and_migrator_reads(self):
+        read = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-warm-app-metadata.py')))['read_metadata']
+        library = self.root / 'System/Library'
+        app = self.root / 'Applications/Maps.app/Info.plist'
+        migrator = library / 'DataClassMigrators/CoreLocationMigrator.migrator'
+        extensions = [library / 'ExtensionKit/Extensions/Example.appex/Info.plist',
+                      library / 'PlugIns/Widget.appex/Info.plist']
+        for path in [app, migrator / 'Info.plist', migrator / 'CoreLocationMigrator', *extensions,
+                     library / 'PlugIns/Other.bundle/Info.plist', library / 'Other/Example.appex/Info.plist']:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        with mock.patch.object(pathlib.Path, 'open', autospec=True) as opened:
+            self.assertEqual(read(self.root), 1)
+            self.assertEqual([call.args[0] for call in opened.call_args_list],
+                             [app, migrator / 'Info.plist', migrator / 'CoreLocationMigrator', *extensions])
+            self.assertEqual(opened.return_value.__enter__.return_value.read.call_args_list, [mock.call(65536)] * 5)
+
+    def test_metadata_read_follows_successful_discovery_and_preserves_selection_result(self):
+        script = pathlib.Path(__file__).with_name('ios-ci-bootstrap.sh').read_text()
+        start = script.index('select_for_bootstrap() {')
+        select = script[start:script.index('\n}\n', start) + 3]
+        chooser = self.root / 'scripts/maestro/select-ios-simulator.sh'
+        chooser.parent.mkdir(parents=True)
+        chooser.write_text("""#!/bin/bash
+echo device
+touch selected
+exit "$STATUS"
+""")
+        chooser.chmod(0o755)
+        fixture = select + """
+ROOT_DIR=$PWD
+CAPGO_MAESTRO_IOS_WAIT_FOR_ASSETS=1
+run_with_timeout() {
+  [[ -f selected && $1 == 2 && $4 == device ]] || return 98
+  echo diagnostic
+  touch warmed
+  return 124
+}
+select_for_bootstrap
+"""
+        for runner, status in [('github-hosted', 0), ('github-hosted', 17), ('self-hosted', 0)]:
+            for marker in ('selected', 'warmed'):
+                (self.root / marker).unlink(missing_ok=True)
+            result = subprocess.run(['bash', '-ec', fixture], cwd=self.root, capture_output=True, text=True,
+                                    env=dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner, STATUS=str(status)))
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertEqual(result.stdout.strip(), '' if status else 'device')
+            self.assertEqual((self.root / 'warmed').exists(), runner == 'github-hosted' and status == 0)
+
     def test_hosted_selection_overlaps_setup_but_boot_requires_assets(self):
         self.run_bootstrap(prewarm=False, trim=True, boot_state='stage-assets')
 
@@ -1055,7 +1282,7 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true', CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'), mock.patch.dict(
             wait.__globals__, drain_boot_surge=lambda _: events.append('drain'),
             time=mock.Mock(monotonic=lambda: 0, sleep=lambda delay: events.append(f'pause {delay:g}')),
-            deprioritize_simulator_background_services=lambda: events.append('priority'),
+            deprioritize_simulator_background_services=lambda *, previous: events.append('priority'),
             ready_to_write=preflight, enable_reduce_motion=lambda _: events.append('write'),
             responsive_appearance=lambda _: True, responsive_preferences=lambda *_: True
         ):
@@ -1084,16 +1311,64 @@ run_edge_case_once edge-direct-network-drop
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_boot']
         for runner, waits, scans in [('self-hosted', [0], 0), ('github-hosted', [0], 0),
                                      ('github-hosted', [subprocess.TimeoutExpired('bootstatus', 15)] * 2 + [17], 2)]:
-            with self.subTest(runner=runner, scans=scans), mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner), \
+            with self.subTest(runner=runner, scans=scans), mock.patch.dict(os.environ, clear=True, CAPGO_IOS_RUNNER_ENVIRONMENT=runner), \
                     mock.patch.object(subprocess, 'Popen') as launch, mock.patch.dict(
                         wait.__globals__, deprioritize_simulator_background_services=mock.Mock()):
                 child = launch.return_value.__enter__.return_value
                 child.wait.side_effect = waits
                 self.assertEqual(wait('device'), waits[-1])
-                launch.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'device'],
+                expected_env = os.environ.copy() if runner == 'github-hosted' else None
+                if expected_env is not None:
+                    expected_env.setdefault('OS_ACTIVITY_MODE', 'disable')
+                launch.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'device'], env=expected_env,
                                                stdout=None if runner == 'github-hosted' else subprocess.DEVNULL)
                 self.assertEqual(wait.__globals__['deprioritize_simulator_background_services'].call_count, scans)
                 self.assertEqual(child.wait.call_args_list, [mock.call(timeout=15 if runner == 'github-hosted' else None)] * len(waits))
+
+    def test_boot_scans_skip_only_successful_continuously_present_services(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_boot']
+        base = '1 0 19 launchd_sim\n2 1 19 healthd\n3 1 19 diagnosticd\n'
+        snapshots = [base, base + '4 1 19 healthd\n', '1 0 19 launchd_sim\n2 1 19 healthappd\n', base]
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.object(subprocess, 'Popen') as launch, \
+                mock.patch.object(subprocess, 'check_output', side_effect=snapshots), \
+                mock.patch.object(os, 'setpriority') as priority, \
+                mock.patch.dict(wait.__globals__, request_background_scheduling=mock.Mock(
+                    side_effect=[True, False] + [True] * 6)):
+            child = launch.return_value.__enter__.return_value
+            child.wait.side_effect = [subprocess.TimeoutExpired('bootstatus', 15)] * len(snapshots) + [0]
+            self.assertEqual(wait('device'), 0)
+            self.assertEqual([call.args[1] for call in priority.call_args_list], [2, 3, 3, 4, 2, 2, 3])
+
+    def test_cached_guest_priority_is_rechecked_after_a_reset(self):
+        adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
+        base = '1 0 0 launchd_sim\n2 1 19 CalendarWidgetEx\n3 1 19 triald\n4 0 0 CalendarWidgetEx\n'
+        reset = base.replace('2 1 19', '2 1 0')
+        lower = mock.Mock(return_value=True)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
+                mock.patch.object(subprocess, 'check_output', side_effect=[base, base, reset, base]):
+            previous = set()
+            for _ in range(4):
+                previous = adjust(previous=previous)
+        self.assertEqual(lower.call_args_list, [
+            mock.call(2, 'CalendarWidgetEx'), mock.call(3, 'triald'), mock.call(2, 'CalendarWidgetEx'),
+        ])
+
+    def test_readiness_scans_reuse_only_continuous_successes(self):
+        scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_background_services']
+        base = '1 0 19 launchd_sim\n2 1 19 CalendarWidgetEx\n3 1 19 triald\n'
+        snapshots = [base, base, base.replace('triald', 'assetsd'), OSError(), base]
+        lower = mock.Mock(side_effect=[True, False] + [True] * 6)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(scan.__globals__, lower_service_priority=lower), \
+                mock.patch.object(subprocess, 'check_output', side_effect=snapshots):
+            for _ in snapshots:
+                scan()
+        self.assertEqual(lower.call_args_list, [
+            mock.call(2, 'CalendarWidgetEx'), mock.call(3, 'triald'), mock.call(3, 'triald'),
+            mock.call(3, 'assetsd'), mock.call(2, 'CalendarWidgetEx'), mock.call(3, 'triald'),
+        ])
 
     def test_hosted_driver_followup_scans_only_target_late_background_services(self):
         scan = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['scan_during_driver_startup']
@@ -1110,10 +1385,43 @@ run_edge_case_once edge-direct-network-drop
             self.assertEqual(events.mock_calls, [mock.call.sleep(15), mock.call.adjust(services | late_services)]
                              + [mock.call.sleep(15), mock.call.adjust(late_services)] * 4)
 
+    def test_cloud_domain_and_account_priority_only_targets_hosted_guest_in_boot_service_set(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = ('1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 cloudd\n4 2 19 cloudd\n5 2 19 cloudd_helper\n'
+                    '6 2 19 nsurlsessiond\n7 2 19 apsd\n8 2 19 trustd\n9 1 19 swcd\n10 2 19 swcd\n11 2 19 swcd_helper\n'
+                    '12 1 19 AccountSubscribe\n13 2 19 AccountSubscribe\n14 2 19 AccountSubscribeX\n15 2 19 accountsd')
+        background = mock.Mock(return_value=True)
+        with mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
+                mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                mock.patch.object(os, 'setpriority') as priority, \
+                mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='self-hosted'):
+            adjust()
+            os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
+            adjust(module['DRIVER_BACKGROUND_SERVICES'])
+            priority.assert_not_called()
+            adjust()
+            self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 10, 13)])
+            self.assertEqual(background.call_args_list, [mock.call(4), mock.call(10), mock.call(13)])
+
+    def test_pairing_priority_only_targets_simulator_children_in_both_stages(self):
+        module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+        adjust = module['deprioritize_simulator_background_services']
+        snapshot = '1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 pairedsyncd\n4 2 19 pairedsyncd_alt\n5 2 19 pairedsyncd\n6 2 19 App\n7 2 19 com.apple.WebKit'
+        for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
+            background = mock.Mock(return_value=True)
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                priority.assert_called_once_with(os.PRIO_PROCESS, 5, 19)
+                background.assert_called_once_with(5)
+
     def test_health_priority_only_targets_simulator_children_in_both_stages(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
-        snapshot = '1 0 launchd\n2 1 launchd_sim\n3 1 healthd\n4 1 healthappd\n5 2 healthd\n6 2 healthappd\n7 2 Health'
+        snapshot = '1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 healthd\n4 1 19 healthappd\n5 2 19 healthd\n6 2 19 healthappd\n7 2 19 Health'
         for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
             background = mock.Mock(return_value=True)
             with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
@@ -1127,58 +1435,64 @@ run_edge_case_once edge-direct-network-drop
     def test_late_widgets_are_scoped_to_simulator_children_through_driver_startup(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
-        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 HealthMedication\n4 2 HealthMedication\n'
-                    '5 1 HealthMentalHeal\n6 2 HealthMentalHeal\n7 1 ShortcutsWidgetE\n8 2 ShortcutsWidgetE\n'
-                    '9 2 Health\n10 2 Shortcuts\n11 2 chronod\n12 2 HealthMedicationX')
+        snapshot = ('1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 HealthMedication\n4 2 19 HealthMedication\n'
+                    '5 1 19 HealthMentalHeal\n6 2 19 HealthMentalHeal\n7 1 19 ShortcutsWidgetE\n8 2 19 ShortcutsWidgetE\n'
+                    '9 2 19 Health\n10 2 19 Shortcuts\n11 2 19 chronod\n12 2 19 HealthMedicationX\n'
+                    '13 1 19 HealthCycleTrack\n14 2 19 HealthCycleTrack\n15 2 19 HealthCycleTrackX\n'
+                    '16 1 19 PhotosReliveWidg\n17 2 19 PhotosReliveWidg\n18 2 19 PhotosReliveWidgX\n19 2 19 Photos\n'
+                    '20 1 19 SleepWidgetExten\n21 2 19 SleepWidgetExten\n22 2 19 SleepWidgetExtenX\n'
+                    '23 1 19 HealthBalanceWid\n24 2 19 HealthBalanceWid\n25 2 19 HealthBalanceWidX')
         for stage in ('BACKGROUND_SERVICES', 'DRIVER_BACKGROUND_SERVICES'):
             with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
                     mock.patch.dict(adjust.__globals__, request_background_scheduling=mock.Mock()) as scope, \
                     mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
                     mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
                 adjust(module[stage])
-                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8)])
-                self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8)])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 6, 8, 14, 17, 21, 24)])
+                self.assertEqual(scope['request_background_scheduling'].call_args_list, [mock.call(pid) for pid in (4, 6, 8, 14, 17, 21, 24)])
 
-    def test_boot_and_driver_scans_ignore_host_services_and_simulator_ui(self):
+    def test_boot_and_driver_scans_ignore_host_services_and_reserve_assistant_changes_for_driver(self):
         module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
         adjust = module['deprioritize_simulator_background_services']
-        snapshot = ('1 0 launchd\n2 1 launchd_sim\n3 1 Unity2025Poster\n4 2 Unity2025Poster\n'
-                    '5 2 SpringBoard\n6 2 PosterBoard\n7 2 MercuryPosterExt\n8 2 OtherPoster\n9 2 diagnosticd\n'
-                    '10 1 assistantd\n11 1 assistant_servic\n12 2 assistantd\n13 2 assistant_servic\n'
-                    '14 2 assistant_other\n15 2 MTLCompilerServi\n16 1 MercuryPosterExt')
-        lower = mock.Mock()
-        with mock.patch.dict(adjust.__globals__, lower_service_priority=lower), \
-                mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
-                mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
-            adjust(module['BACKGROUND_SERVICES'])
-            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
-                                                mock.call(9, 'diagnosticd'), mock.call(12, 'assistantd')])
-            lower.reset_mock()
-            adjust(module['DRIVER_BACKGROUND_SERVICES'])
-            self.assertEqual(lower.mock_calls, [mock.call(4, 'Unity2025Poster'), mock.call(7, 'MercuryPosterExt'),
-                                                mock.call(12, 'assistantd'), mock.call(13, 'assistant_servic')])
+        snapshot = ('1 0 19 launchd\n2 1 19 launchd_sim\n3 1 19 Unity2025Poster\n4 2 19 Unity2025Poster\n'
+                    '5 2 19 SpringBoard\n6 2 19 PosterBoard\n7 2 19 MercuryPosterExt\n8 2 19 OtherPoster\n9 2 19 diagnosticd\n'
+                    '10 1 19 assistantd\n11 1 19 assistant_servic\n12 2 19 assistantd\n13 2 19 assistant_servic\n'
+                    '14 2 19 assistant_other\n15 2 19 MTLCompilerServi\n16 1 19 MercuryPosterExt')
+        for stage, expected, background_pids in (
+            ('BACKGROUND_SERVICES', [4, 7, 9], [4, 7, 9]),
+            ('DRIVER_BACKGROUND_SERVICES', [4, 7, 12, 13], [4, 7]),
+        ):
+            background = mock.Mock(return_value=True)
+            with self.subTest(stage=stage), mock.patch.object(os, 'setpriority') as priority, \
+                    mock.patch.dict(adjust.__globals__, request_background_scheduling=background), \
+                    mock.patch.object(subprocess, 'check_output', return_value=snapshot), \
+                    mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+                adjust(module[stage])
+                self.assertEqual(priority.call_args_list, [mock.call(os.PRIO_PROCESS, pid, 19) for pid in expected])
+                self.assertEqual(background.call_args_list, [mock.call(pid) for pid in background_pids])
 
     def test_background_priority_is_limited_to_hosted_simulator_children(self):
         adjust = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['deprioritize_simulator_background_services']
-        snapshot = ('1 0 launchd\n2 1 amsengagementd\n3 1 launchd_sim\n4 3 amsengagementd\n'
-                    '5 3 diagnosticd\n6 3 other process\n7 9 amsengagementd\n0 3 amsengagementd\n8 1 diagnosticd\n'
-                    '9 1 mobileassetd\n10 3 mobileassetd\n11 3 mobileassetd2\n'
-                    '12 3 MobileCal\n13 3 PeopleWidget_iOS\n14 3 STExtractionServ\n'
-                    '15 1 MobileCal\n16 1 PeopleWidget_iOS\n17 1 STExtractionServ\n18 3 MobileCalendar\n'
-                    '19 3 NewsTag\n20 3 CalendarWidgetEx\n21 3 BatteriesAvocado\n'
-                    '22 1 NewsTag\n23 1 CalendarWidgetEx\n24 1 BatteriesAvocado\n'
-                    '25 3 SpringBoard\n26 3 PosterBoard\n27 3 chronod\n28 3 extensionkitserv\n'
-                    '29 3 AMDEngagementExt\n30 1 AMDEngagementExt\n31 3 AMDEngagementEx\n32 1 WeatherWidget\n'
-                    '33 3 SleepWidgetExten\n34 1 SleepWidgetExten\n35 3 SleepWidget\n'
-                    '36 3 com.apple.MapKit\n37 1 com.apple.MapKit\n38 3 NewsToday2\n39 1 NewsToday2\n'
-                    '40 3 ScreenTimeWidget\n41 1 ScreenTimeWidget\n42 3 ScreenTime\n'
-                    '43 3 GeneralMapsWidge\n44 1 GeneralMapsWidge\n45 3 HealthBalanceWid\n46 1 HealthBalanceWid\n'
-                    '47 3 FitnessWidget\n48 1 FitnessWidget\n49 3 Fitness\n50 3 HealthBalance\n'
-                    '51 3 HealthMentalHeal\n52 1 HealthMentalHeal\n'
-                    '53 3 assetsd\n54 1 assetsd\n55 3 triald\n56 1 triald\n'
-                    '57 3 AegirPoster\n58 1 AegirPoster\n59 3 nanotimekitcompa\n60 1 nanotimekitcompa\n'
-                    '61 3 WatchEnrollmentS\n62 1 WatchEnrollmentS\n63 3 WatchEnrollment\n'
-                    '64 3 searchd\n65 1 searchd\n66 3 searchd_helper')
+        snapshot = ('1 0 19 launchd\n2 1 19 amsengagementd\n3 1 19 launchd_sim\n4 3 19 amsengagementd\n'
+                    '5 3 19 diagnosticd\n6 3 19 other process\n7 9 19 amsengagementd\n0 3 19 amsengagementd\n8 1 19 diagnosticd\n'
+                    '9 1 19 mobileassetd\n10 3 19 mobileassetd\n11 3 19 mobileassetd2\n'
+                    '12 3 19 MobileCal\n13 3 19 PeopleWidget_iOS\n14 3 19 STExtractionServ\n'
+                    '15 1 19 MobileCal\n16 1 19 PeopleWidget_iOS\n17 1 19 STExtractionServ\n18 3 19 MobileCalendar\n'
+                    '19 3 19 NewsTag\n20 3 19 CalendarWidgetEx\n21 3 19 BatteriesAvocado\n'
+                    '22 1 19 NewsTag\n23 1 19 CalendarWidgetEx\n24 1 19 BatteriesAvocado\n'
+                    '25 3 19 SpringBoard\n26 3 19 PosterBoard\n27 3 19 chronod\n28 3 19 extensionkitserv\n'
+                    '29 3 19 AMDEngagementExt\n30 1 19 AMDEngagementExt\n31 3 19 AMDEngagementEx\n32 1 19 WeatherWidget\n'
+                    '33 3 19 SleepWidgetExten\n34 1 19 SleepWidgetExten\n35 3 19 SleepWidget\n'
+                    '36 3 19 com.apple.MapKit\n37 1 19 com.apple.MapKit\n38 3 19 NewsToday2\n39 1 19 NewsToday2\n'
+                    '40 3 19 ScreenTimeWidget\n41 1 19 ScreenTimeWidget\n42 3 19 ScreenTime\n'
+                    '43 3 19 GeneralMapsWidge\n44 1 19 GeneralMapsWidge\n45 3 19 HealthBalanceWid\n46 1 19 HealthBalanceWid\n'
+                    '47 3 19 FitnessWidget\n48 1 19 FitnessWidget\n49 3 19 Fitness\n50 3 19 HealthBalance\n'
+                    '51 3 19 HealthMentalHeal\n52 1 19 HealthMentalHeal\n'
+                    '53 3 19 assetsd\n54 1 19 assetsd\n55 3 19 triald\n56 1 19 triald\n'
+                    '57 3 19 AegirPoster\n58 1 19 AegirPoster\n59 3 19 nanotimekitcompa\n60 1 19 nanotimekitcompa\n'
+                    '61 3 19 WatchEnrollmentS\n62 1 19 WatchEnrollmentS\n63 3 19 WatchEnrollment\n'
+                    '64 3 19 searchd\n65 1 19 searchd\n66 3 19 searchd_helper\n67 3 19 PeopleWidget_iOS2\n'
+                    '68 3 19 parsecd\n69 1 19 parsecd\n70 3 19 parsecd_helper')
         # macOS ps pads the final ucomm column, including launchd_sim.
         snapshot = ''.join(f'{pid:>5} {parent:>5} {name:<16}\n'
                            for pid, parent, name in (row.split(maxsplit=2) for row in snapshot.splitlines()))
@@ -1192,10 +1506,10 @@ run_edge_case_once edge-direct-network-drop
             ps.assert_not_called()
             os.environ['CAPGO_IOS_RUNNER_ENVIRONMENT'] = 'github-hosted'
             adjust()
-            ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,ucomm='], text=True, timeout=3)
+            ps.assert_called_once_with(['/bin/ps', '-A', '-o', 'pid=,ppid=,nice=,ucomm='], text=True, timeout=3)
             # Exclude host engagement, diagnostics and asset services (2, 8, 9).
-            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 14, 20, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)])
-            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64)]
+            self.assertEqual(background.call_args_list, [mock.call(pid) for pid in (4, 5, 10, 12, 13, 14, 20, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64, 68)])
+            expected = [mock.call(os.PRIO_PROCESS, pid, 19) for pid in (4, 5, 10, 12, 13, 14, 19, 20, 21, 29, 33, 36, 38, 40, 43, 45, 47, 51, 53, 55, 57, 59, 61, 64, 68)]
             self.assertEqual(priority.call_args_list, expected)
             priority.reset_mock()
             priority.side_effect = [ProcessLookupError()] + [None] * (len(expected) - 1)
@@ -1311,12 +1625,91 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.dict(os.environ, CAPGO_MAESTRO_IOS_KEEP_DAEMONS='0', GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, wait_for_preflight=lambda *_: 0, enable_reduce_motion=write, time=clock,
             responsive_appearance=lambda _: True, responsive_preferences=read,
-            deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
+            deprioritize_simulator_background_services=lambda *, previous: scans.append(clock.monotonic()),
         ):
             wait('device')
         write.assert_called_once_with('device')
         self.assertEqual(scans, [0, 15])
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
+
+    def test_hosted_readback_recovery_spaces_starts_and_charges_scan_time(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_confirmations']
+        for runner, expected in [('github-hosted', [1, 3, 5, 7.25, 9.25]), ('self-hosted', [1, 2.5, 4.25, 6.5, 8.125])]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            starts = []
+            replies = iter([(0.5, False), (0.75, True), (1.25, False), (0.625, True), (0.625, True)])
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+
+            def check(*_):
+                starts.append(clock.monotonic())
+                elapsed, ready = next(replies)
+                advance(elapsed)
+                return ready
+
+            clock.sleep.side_effect = advance
+            with self.subTest(runner=runner), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT=runner, GITHUB_ACTIONS='true'
+            ), mock.patch.dict(wait.__globals__, time=clock, confirm_readback=check,
+                               deprioritize_simulator_background_services=lambda *, previous: advance(0.25)):
+                wait('device', True, 2, 1)
+                self.assertEqual(starts, expected)
+
+    def test_short_boot_trims_only_failed_readback_pauses_and_keeps_both_confirmations(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_confirmations']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        starts = []
+        replies = iter([(0.625, False), (0.5, False), (0.625, True), (0.625, True)])
+
+        def advance(seconds):
+            clock.monotonic.return_value += seconds
+
+        def check(*_):
+            starts.append(clock.monotonic())
+            elapsed, ready = next(replies)
+            advance(elapsed)
+            return ready
+
+        clock.sleep.side_effect = advance
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                             CAPGO_IOS_BOOT_REMAINING_SECONDS='77', GITHUB_ACTIONS='true'), mock.patch.dict(
+            wait.__globals__, time=clock, READINESS_STARTED=0, confirm_readback=check,
+            deprioritize_simulator_background_services=lambda *, previous: advance(0.25)
+        ):
+            wait('device', True, 2, 0)
+        self.assertEqual(starts, [1, 2.625, 4.125, 6.125])
+
+    def test_stalled_confirmation_rescans_during_quiet_time_only_in_short_window(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_confirmations']
+        for remaining, expected in [('58', [0, 6.5]), ('120', [0])]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            scans = []
+            replies = iter([False] * 4 + [True, True])
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+
+            def check(*_):
+                advance(0.625)
+                return next(replies)
+
+            def scan(*, previous):
+                scans.append(clock.monotonic())
+                advance(0.25)
+
+            clock.sleep.side_effect = advance
+            with self.subTest(remaining=remaining), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining, GITHUB_ACTIONS='true'
+            ), mock.patch.dict(wait.__globals__, time=clock, READINESS_STARTED=0, confirm_readback=check,
+                               deprioritize_simulator_background_services=scan):
+                wait('device', True, 2, 0)
+                self.assertEqual(scans, expected)
+                self.assertEqual(clock.monotonic(), 10.125 if remaining == '58' else 11.625)
 
     def test_fast_ui_cannot_mask_slow_hosted_readback(self):
         check = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['responsive_preferences']
@@ -1338,6 +1731,30 @@ run_edge_case_once edge-direct-network-drop
             ), mock.patch.dict(check.__globals__, time=clock, sample=lambda *_: '1'):
                 self.assertEqual(check('device', 0, True), expected)
 
+    def test_hosted_preflight_starts_guest_before_ui_and_reaps_stalls(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        events = []
+        child = mock.MagicMock()
+        child.__enter__.side_effect = lambda: events.append('guest') or child
+        child.communicate.side_effect = subprocess.TimeoutExpired('simctl', 3)
+        worker = mock.Mock()
+        worker.submit.side_effect = lambda *_: events.append('ui') or mock.Mock(result=lambda: True)
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            ready.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'Popen', return_value=child):
+            self.assertFalse(ready('device', time.monotonic(), worker))
+        self.assertEqual(events, ['guest', 'ui'])
+        child.kill.assert_called_once()
+        child.__exit__.assert_called_once()
+        self.assertLessEqual(child.communicate.call_args.kwargs['timeout'], 3)
+
+    def test_hosted_preflight_rejects_missing_ui_submission(self):
+        ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            ready.__globals__, sample=mock.Mock(return_value='ok')
+        ), self.assertRaisesRegex(RuntimeError, 'did not submit the simulator UI probe'):
+            ready('device', time.monotonic(), mock.Mock())
+
     def test_hosted_preflight_gives_both_clients_the_full_pair_window(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
         caller = threading.current_thread()
@@ -1351,7 +1768,7 @@ run_edge_case_once edge-direct-network-drop
 
         with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
             ready.__globals__, responsive_appearance=lambda _: probe('ui', True),
-            sample=lambda *_: probe('preferences', 'ok'), time=mock.Mock(monotonic=lambda: 0.48)
+            sample=lambda *_, after_launch: (after_launch(), probe('preferences', 'ok'))[1], time=mock.Mock(monotonic=lambda: 0.48)
         ), ThreadPoolExecutor(max_workers=1) as worker:
             self.assertTrue(ready('device', 0, worker))
         self.assertIs(threads['preferences'], caller)
@@ -1359,7 +1776,12 @@ run_edge_case_once edge-direct-network-drop
 
     def test_preflight_reserves_time_for_write_and_readback(self):
         ready = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['ready_to_write']
-        with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=lambda *_: 'ok',
+        def sample(*_, after_launch=None):
+            if after_launch:
+                after_launch()
+            return 'ok'
+
+        with mock.patch.dict(ready.__globals__, responsive_appearance=lambda _: True, sample=sample,
                              time=mock.Mock(monotonic=mock.Mock(return_value=10))), ThreadPoolExecutor(max_workers=1) as worker:
             self.assertFalse(ready('device', 8.61, worker))
             self.assertFalse(ready('device', 9, worker))
@@ -1440,10 +1862,24 @@ run_edge_case_once edge-direct-network-drop
                     clock.sleep.assert_called_once_with(pause)
                     clock.sleep.reset_mock()
 
+    def test_probe_window_counts_elapsed_time_and_selection_overrun(self):
+        with mock.patch.object(time, 'monotonic', return_value=100) as now, mock.patch.dict(
+            os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='92', CAPGO_IOS_SELECTION_SECONDS='62',
+            CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'
+        ):
+            module = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))
+            pause = module['isolated_read_pause']
+            self.assertEqual(pause(6, 0.625), 2.375)
+            now.return_value += 2.81
+            self.assertEqual(pause(6, 0.625), 0.75)
+            self.assertTrue(module['should_isolate_guest'](4, 0, 2))
+            del os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS']
+            self.assertEqual(pause(6, 0.625), 2.375)
+
     def test_long_boot_trims_only_optional_backoff_for_hosted_near_misses(self):
         pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_recovery_sample']
         clock = mock.Mock()
-        with mock.patch.dict(pace.__globals__, time=clock), mock.patch.dict(
+        with mock.patch.dict(pace.__globals__, READINESS_STARTED=0, time=clock), mock.patch.dict(
             os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='65'
         ):
             clock.monotonic.return_value = 0.625
@@ -1477,7 +1913,7 @@ run_edge_case_once edge-direct-network-drop
             return result
 
         with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
-            wait.__globals__, ready_to_write=pair, recover_preflight=lambda *_: 3, sample=read, time=clock,
+            wait.__globals__, ready_to_write=pair, recover_preflight=lambda *_: 3, sample=read, READINESS_STARTED=0, time=clock,
             scan_background_services=lambda: events.append('scan') or 18
         ):
             wait('device', 2)
@@ -1487,8 +1923,8 @@ run_edge_case_once edge-direct-network-drop
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
         # A slow selection can leave less foreground time than the boot supervisor reports.
         for remaining, selection, pauses in [
-            ('70', '0', (1, 1, 1, 2, 1, 1)), ('90', '60', (1, 1, 2.25, 2, 2.5, 1)),
-            ('92', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 1, 1)),
+            ('70', '0', (1, 1, 1, 2, 0.5, 1.625)), ('120', '60', (1, 1, 2.25, 2, 2.5, 1)),
+            ('122', '62', (1, 1, 2.25, 2, 2.5, 1)), ('92', '83', (1, 1, 1, 2, 0.5, 1.625)),
         ]:
             clock = mock.Mock()
             clock.monotonic.return_value = 0
@@ -1501,9 +1937,19 @@ run_edge_case_once edge-direct-network-drop
             with self.subTest(remaining=remaining, selection=selection), mock.patch.dict(
                 os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining,
                 CAPGO_IOS_SELECTION_SECONDS=selection
-            ), mock.patch.dict(recover.__globals__, time=clock, sample=read):
+            ), mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
                 recover('device', None)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in pauses])
+
+    def test_sustained_isolated_backoff_has_no_cliff_at_750_ms(self):
+        pause = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['isolated_read_pause']
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='88', CAPGO_IOS_SELECTION_SECONDS='57',
+                             CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            for milliseconds, expected in [(500, 0.5), (625, 0.75), (740, 0.98), (750, 1), (760, 1.04), (875, 1.5), (1000, 2), (1250, 1.75)]:
+                self.assertAlmostEqual(pause(6, milliseconds / 1000), expected)
+            self.assertEqual(pause(5, 0.875), 1)
+            os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '90'
+            self.assertEqual(pause(6, 0.75), 2.25)
 
     def test_short_window_restores_spacing_during_persistent_guest_stalls(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
@@ -1516,9 +1962,103 @@ run_edge_case_once edge-direct-network-drop
             return 'ok'
 
         with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='60', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
-                mock.patch.dict(recover.__globals__, time=clock, sample=read):
+                mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
             recover('device', None)
-        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 1, 1, 1, 2.125, 2.25, 1)])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (0.75, 0.75, 0.75, 0.75, 0.75, 1.5, 1, 1.625)])
+
+    def test_short_window_paces_near_misses_without_crediting_them(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([1] * 5 + [0.625, 0.5, 0.75, 0.625, 0.375])
+
+        def read(*_):
+            clock.monotonic.return_value += next(durations)
+            return 'ok'
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='62', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
+            recover('device', None)
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 1, 2, 2, 2, 0.75, 0.5, 1, 0.75, 1.625)])
+
+    def test_prolonged_near_misses_ramp_back_to_full_spacing(self):
+        pause = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['isolated_read_pause']
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='71', CAPGO_IOS_SELECTION_SECONDS='48',
+                             CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'):
+            for elapsed, spacing in [(0.49, 1), (0.50, 1.5), (0.51, 1.51), (0.625, 1.625), (0.75, 2), (0.875, 2.5), (1, 3), (1.25, 3)]:
+                self.assertAlmostEqual(elapsed + pause(14, elapsed), spacing)
+            os.environ['CAPGO_IOS_BOOT_REMAINING_SECONDS'] = '200'
+            self.assertAlmostEqual(0.51 + pause(14, 0.51), 3)
+
+    def test_prolonged_guest_misses_track_latency_until_recovery(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        starts = []
+        durations = iter([0.625] * 9 + [1, 0.875, 0.75, 0.625, 0.375, 0.625, 0.375])
+
+        def advance(seconds):
+            clock.monotonic.return_value += seconds
+
+        def read(*_):
+            starts.append(clock.monotonic())
+            advance(next(durations))
+            return 'ok'
+
+        clock.sleep.side_effect = advance
+        with mock.patch.dict(os.environ, CAPGO_IOS_BOOT_REMAINING_SECONDS='75', CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), \
+                mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read):
+            recover('device', None)
+            recover('device', None)
+        self.assertEqual(len(starts), 16)
+        self.assertEqual([b - a for a, b in zip(starts, starts[1:])], [1.375] * 9 + [3, 2.5, 2, 1.625, 2, 1.375])
+
+    def test_rejoining_ui_after_sustained_misses_charges_scan_to_recovery_spacing(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        for misses, expected in [(2, 1), (3, 2)]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+
+            clock.sleep.side_effect = advance
+            durations = iter([0.5] * misses + [0.4375])
+            with self.subTest(misses=misses), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='69'
+            ), mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock,
+                               sample=lambda *_: advance(next(durations)) or 'ok',
+                               scan_background_services=lambda: advance(0.25) or 20):
+                next_scan = misses + 0.25
+                self.assertEqual(recover('device', next_scan), 20)
+                self.assertEqual(clock.monotonic(), misses + expected)
+
+    def test_short_window_rescans_during_sustained_isolated_misses_without_extra_sleep(self):
+        recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
+        for remaining, expected in [('45', [8]), ('120', [16.25])]:
+            clock = mock.Mock()
+            clock.monotonic.return_value = 0
+            scans = []
+            durations = iter([1] * 6 + [0.25])
+
+            def advance(seconds):
+                clock.monotonic.return_value += seconds
+
+            def read(*_):
+                advance(next(durations))
+                return 'ok'
+
+            def scan(*, previous):
+                scans.append(clock.monotonic())
+                advance(0.25)
+
+            clock.sleep.side_effect = advance
+            with self.subTest(remaining=remaining), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining
+            ), mock.patch.dict(recover.__globals__, READINESS_STARTED=0, time=clock, sample=read, deprioritize_simulator_background_services=scan):
+                recover('device', 15)
+                self.assertEqual(scans, expected)
+                self.assertEqual(clock.monotonic(), 18 if remaining == '45' else 17.25)
 
     def test_isolated_reads_back_off_under_sustained_load_and_charge_scan_time(self):
         recover = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preference_recovery']
@@ -1541,8 +2081,8 @@ run_edge_case_once edge-direct-network-drop
             return 20
 
         clock.sleep.side_effect = advance
-        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='90'), mock.patch.dict(
-            recover.__globals__, time=clock, sample=read, scan_background_services=scan
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='120'), mock.patch.dict(
+            recover.__globals__, READINESS_STARTED=0, time=clock, sample=read, scan_background_services=scan
         ):
             self.assertEqual(recover('device', 3), 20)
         self.assertEqual(starts, [0, 1.75, 3.25, 6.25, 10.25])
@@ -1564,6 +2104,87 @@ run_edge_case_once edge-direct-network-drop
             wait('device', 2)
         self.assertEqual(isolated, [3, 6])
         self.assertEqual(pairs.call_count, 13)
+
+    def test_short_window_paces_transition_to_isolation_without_crediting_misses(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        durations = iter([0.625, 0.625, 0.625, 0.875, 0.25, 0.5, 0.25, 0.25, 0.25])
+        isolated = []
+
+        def pair(*_):
+            elapsed = next(durations)
+            clock.monotonic.return_value += elapsed
+            return elapsed < 0.5
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                             CAPGO_IOS_BOOT_REMAINING_SECONDS='56'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), READINESS_STARTED=0, time=clock,
+            wait_for_preference_recovery=lambda *_: isolated.append(clock.sleep.call_count)
+        ):
+            wait('device', 2)
+        self.assertEqual(list(durations), [])
+        self.assertEqual(isolated, [2, 3, 5])
+        self.assertEqual(clock.sleep.call_args_list, [mock.call(n) for n in (1, 0.75, 1, 1.75, 1, 1.75, 1.75)])
+
+    def test_short_window_preserves_quiet_stage_after_missed_final_confirmation(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        clock = mock.Mock()
+        clock.monotonic.return_value = 0
+        pairs = iter([None, True, True, False, True, True, True])
+        isolated = []
+
+        def pair(*_):
+            result = next(pairs)
+            clock.monotonic.return_value += 0.51 if result is False else 0.4
+            return result
+
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                             CAPGO_IOS_BOOT_REMAINING_SECONDS='54'), mock.patch.dict(
+            wait.__globals__, ready_to_write=pair, recover_preflight=mock.Mock(), READINESS_STARTED=0, time=clock,
+            wait_for_preference_recovery=lambda *_: isolated.append(clock.sleep.call_args)
+        ):
+            wait('device', 2)
+        self.assertEqual(isolated, [mock.call(1)])
+        self.assertEqual(list(pairs), [])
+
+    def test_short_window_isolates_guest_again_after_transient_fast_pair(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        for remaining, expected in [('89', [3, 4, 5, 7]), ('90', [3])]:
+            pairs = mock.Mock(side_effect=[False] * 5 + [True, False, True, True, True])
+            isolated = []
+
+            def recover(device, next_scan):
+                isolated.append(pairs.call_count)
+                return next_scan
+
+            with self.subTest(remaining=remaining), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining, CAPGO_IOS_SELECTION_SECONDS='8'
+            ), mock.patch.dict(wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+                               wait_for_preference_recovery=recover, pace_recovery_sample=mock.Mock()):
+                wait('device', 2)
+                self.assertEqual(isolated, expected)
+                self.assertEqual(pairs.call_count, 10)
+
+    def test_short_window_keeps_isolation_until_a_pair_recovers_or_both_stall(self):
+        wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
+        for remaining, expected in [('73', [2, 3, 4, 6]), ('120', [4])]:
+            pairs = mock.Mock(side_effect=[True, False, False, False, True, False, None, False, True, True, True])
+            isolated = []
+
+            def recover(device, next_scan):
+                isolated.append(pairs.call_count)
+                return next_scan
+
+            with self.subTest(remaining=remaining), mock.patch.dict(
+                os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted',
+                CAPGO_IOS_BOOT_REMAINING_SECONDS=remaining, CAPGO_IOS_SELECTION_SECONDS='51'
+            ), mock.patch.dict(wait.__globals__, ready_to_write=pairs, recover_preflight=mock.Mock(),
+                               wait_for_preference_recovery=recover, pace_recovery_sample=mock.Mock()), mock.patch.object(time, 'sleep'):
+                wait('device', 2)
+                self.assertEqual(isolated, expected)
+                self.assertEqual(pairs.call_count, 11)
 
     def test_missed_final_pair_isolates_guest_before_restarting_full_streak(self):
         wait = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['wait_for_preflight']
@@ -1606,6 +2227,21 @@ run_edge_case_once edge-direct-network-drop
         self.assertEqual(clock.sleep.call_args_list, [
             mock.call(n) for n in (1.25, 1.25, 1, 1, 1.75, 1.75, 1, 1.25, 1.75, 1.75)
         ])
+
+    def test_slow_pair_scan_consumes_quiet_time_without_changing_probe_latency(self):
+        pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
+        clock = mock.Mock()
+        with mock.patch.dict(pace.__globals__, time=clock, READINESS_STARTED=0), mock.patch.dict(
+            os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted', CAPGO_IOS_BOOT_REMAINING_SECONDS='76'
+        ):
+            for isolated, pause in [(True, 0.25), (False, 0.5)]:
+                clock.monotonic.return_value = 1.125
+                self.assertEqual(pace(False, 2, True, 2, 0, isolating=isolated, finished=0.625), 3)
+                clock.sleep.assert_called_once_with(pause)
+                clock.sleep.reset_mock()
+            clock.monotonic.return_value = 2
+            pace(False, 2, True, 2, 0, finished=0.625)
+            clock.sleep.assert_not_called()
 
     def test_slow_pairs_credit_probe_time_but_preserve_a_quiet_stage(self):
         pace = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['pace_slow_pairs']
@@ -1676,7 +2312,7 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=lambda *_: events.pair(), responsive_appearance=lambda _: events.ui(),
             drain_boot_surge=lambda *args, **kwargs: events.drain(*args, **kwargs),
-            deprioritize_simulator_background_services=events.priority,
+            deprioritize_simulator_background_services=lambda *, previous: events.priority(),
             time=mock.Mock(sleep=events.pause, monotonic=lambda: 0),
         ):
             wait('device', 2)
@@ -1700,7 +2336,7 @@ run_edge_case_once edge-direct-network-drop
         with mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
             wait.__globals__, ready_to_write=pair, responsive_appearance=lambda _: True, time=clock,
             drain_boot_surge=mock.Mock(),
-            deprioritize_simulator_background_services=lambda: scans.append(clock.monotonic()),
+            deprioritize_simulator_background_services=lambda *, previous: scans.append(clock.monotonic()),
         ):
             wait('device', 2)
         self.assertEqual(scans, [0, 15])
@@ -1717,7 +2353,7 @@ run_edge_case_once edge-direct-network-drop
             clock.monotonic.return_value = now
             return ready
 
-        def scan():
+        def scan(*, previous):
             scans.append(clock.monotonic())
             clock.monotonic.return_value += {0: 0, 15: 0.5, 31: 2}[scans[-1]]
 
@@ -1735,7 +2371,7 @@ run_edge_case_once edge-direct-network-drop
             clock.monotonic.return_value = 0
             with self.subTest(duration=duration), mock.patch.dict(os.environ, GITHUB_ACTIONS='true'), mock.patch.dict(
                 recover.__globals__, time=clock, responsive_appearance=lambda _: True,
-                deprioritize_simulator_background_services=lambda: setattr(clock.monotonic, 'return_value', duration),
+                deprioritize_simulator_background_services=lambda *, previous: setattr(clock.monotonic, 'return_value', duration),
             ):
                 self.assertEqual(recover('device', None, True), duration + 15)
                 self.assertEqual(clock.sleep.call_args_list, [mock.call(3 - duration)] if duration < 3 else [])
@@ -1766,7 +2402,7 @@ run_edge_case_once edge-direct-network-drop
             recover.__globals__, responsive_appearance=ui, time=clock, deprioritize_simulator_background_services=adjust,
         ):
             next_scan = recover('device', None, True)
-        adjust.assert_called_once_with()
+        adjust.assert_called_once_with(previous=frozenset())
         self.assertEqual(next_scan, 18)
         self.assertEqual(ui.call_count, 5)
         self.assertEqual(clock.sleep.call_args_list, [mock.call(1)] * 4)
@@ -1837,6 +2473,25 @@ run_edge_case_once edge-direct-network-drop
         narrow = [*full, 'AppleLocale']
         self.assertEqual([call.args[0] for call in run.call_args_list], [full, full, narrow, ['simctl', *other], narrow])
         self.assertTrue(all(call.kwargs['check'] for call in run.call_args_list))
+
+    def test_hosted_probe_uses_only_observed_top_level_keys_without_logging_values(self):
+        sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
+        full = ('spawn', 'device', 'defaults', 'read', '-g')
+        unknown = b'{\n        AppleLocale = nested;\n    AppleLanguagesOther = secret;\n}'
+        languages = b'{\n    AppleLanguages = (secret);\n}'
+        locale = b'{\n    AppleLanguages = (secret);\n    "AppleLocale" = secret;\n}'
+        with mock.patch.dict(os.environ, CAPGO_IOS_RUNNER_ENVIRONMENT='github-hosted'), mock.patch.dict(
+            sample.__globals__, SIMCTL=('simctl',)
+        ), mock.patch.object(subprocess, 'run', side_effect=[
+            mock.Mock(stdout=value) for value in (unknown, languages, b'secret', locale, b'secret')
+        ]) as run, mock.patch('sys.stdout', new_callable=io.StringIO) as log:
+            for device in ('device', 'device', 'device', 'second', 'second'):
+                sample('spawn', device, *full[2:])
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list],
+                         ['-g', '-g', 'AppleLanguages', '-g', 'AppleLocale'])
+        self.assertIn('full domain', log.getvalue())
+        self.assertIn('AppleLanguages', log.getvalue())
+        self.assertNotIn('secret', log.getvalue())
 
     def test_global_probe_waits_for_eof_without_decoding_preferences(self):
         sample = runpy.run_path(str(pathlib.Path(__file__).with_name('ios-simulator-ready.py')))['sample']
