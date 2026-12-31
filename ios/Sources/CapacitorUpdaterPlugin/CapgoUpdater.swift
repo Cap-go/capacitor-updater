@@ -221,7 +221,22 @@ import UIKit
         return relativePath.split(separator: "/").contains(where: { $0 == ".." })
     }
 
+    private struct PathRoot {
+        let canonicalBase: URL
+        let normalizedBasePath: String
+
+        init(_ directory: URL) {
+            canonicalBase = directory.standardizedFileURL
+            let path = canonicalBase.path
+            normalizedBasePath = path.hasSuffix("/") ? path : "\(path)/"
+        }
+    }
+
     static func resolvePathInsideDirectory(baseDirectory: URL, relativePath: String) throws -> URL {
+        try resolvePathInsideDirectory(root: PathRoot(baseDirectory), relativePath: relativePath)
+    }
+
+    private static func resolvePathInsideDirectory(root: PathRoot, relativePath: String) throws -> URL {
         if relativePath.isEmpty {
             throw SecurePathError.emptyPath
         }
@@ -235,14 +250,11 @@ import UIKit
             throw SecurePathError.absolutePath
         }
 
-        let canonicalBase = baseDirectory.standardizedFileURL
-        let canonicalBasePath = canonicalBase.path
-        let normalizedBasePath = canonicalBasePath.hasSuffix("/") ? canonicalBasePath : "\(canonicalBasePath)/"
-        let canonicalTarget = canonicalBase.appendingPathComponent(relativePath).standardizedFileURL
+        let canonicalTarget = root.canonicalBase.appendingPathComponent(relativePath).standardizedFileURL
         let canonicalTargetPath = canonicalTarget.path
 
         // Require a strict child of the base. Equality would accept "." and wipe/write the root.
-        if !canonicalTargetPath.hasPrefix(normalizedBasePath) {
+        if !canonicalTargetPath.hasPrefix(root.normalizedBasePath) {
             throw SecurePathError.pathTraversal
         }
 
@@ -2022,9 +2034,9 @@ import UIKit
         }
     }
 
-    private func resolveZipEntry(path: String, destUnZip: URL) throws -> URL {
+    private func resolveZipEntry(path: String, root: PathRoot) throws -> URL {
         do {
-            return try Self.resolvePathInsideDirectory(baseDirectory: destUnZip, relativePath: path)
+            return try Self.resolvePathInsideDirectory(root: root, relativePath: path)
         } catch SecurePathError.windowsPath {
             logger.error("Unzip failed: Windows path not supported")
             logger.debug("Invalid path: \(path)")
@@ -2287,11 +2299,12 @@ import UIKit
     }
 
     private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
+        let pathRoot = PathRoot(root)
         var targets = Set<String>()
         var directories = Set<URL>()
         var files: [(ZipEntry, URL)] = []
         for entry in archive.entries {
-            let target = try resolveZipEntry(path: entry.path, destUnZip: root)
+            let target = try resolveZipEntry(path: entry.path, root: pathRoot)
             let parent = entry.type == .directory ? target : target.deletingLastPathComponent()
             directories.insert(parent)
             if entry.type == .file {
@@ -2405,7 +2418,7 @@ import UIKit
             if !extracted {
                 for entry in archive.entries {
                     try autoreleasepool {
-                        let destPath = try resolveZipEntry(path: entry.path, destUnZip: destUnZip)
+                        let destPath = try resolveZipEntry(path: entry.path, root: PathRoot(destUnZip))
                         do {
                             // Symlinks extracted earlier must not move this entry out of the bundle folder.
                             try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
