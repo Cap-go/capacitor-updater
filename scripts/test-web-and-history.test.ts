@@ -2669,6 +2669,33 @@ describe('src/history.ts caching and fast paths', () => {
     expect(parsed.stack[parsed.index]).toBe('/changed');
   });
 
+  it('writes every URL-changing navigation to sessionStorage synchronously (nothing deferred or batched)', async () => {
+    const env = await setupActiveHistory('/start', { stack: ['/start'], index: 0 });
+    const spy = spySessionStorage(env);
+    const readNow = () => JSON.parse(spy.readRaw()) as { stack: string[]; index: number };
+
+    // Each assertion runs in the same synchronous tick as the navigation: no microtask, timer or idle flush.
+    env.history.pushState(null, '', '/one');
+    expect(readNow()).toEqual({ stack: ['/start', '/one'], index: 1 });
+    env.history.pushState({ k: 1 }, '', '/two');
+    expect(readNow()).toEqual({ stack: ['/start', '/one', '/two'], index: 2 });
+    env.history.replaceState(null, '', '/two-b');
+    expect(readNow()).toEqual({ stack: ['/start', '/one', '/two-b'], index: 2 });
+    const writesBefore = spy.setCalls();
+    for (let i = 0; i < 50; i += 1) {
+      env.history.pushState(null, '', `/burst-${i}`);
+      // A "crash"/reload right here must still find this entry persisted.
+      const persisted = readNow();
+      expect(persisted.stack[persisted.index]).toBe(`/burst-${i}`);
+    }
+    expect(spy.setCalls() - writesBefore).toBe(50);
+
+    // Simulated reload: a fresh module instance reads exactly what was written synchronously.
+    const raw = spy.readRaw();
+    await loadHistoryFresh();
+    expect(spy.readRaw()).toBe(raw);
+  });
+
   it('does not resurrect cleared or externally replaced sessionStorage while enabled', async () => {
     const env = await setupActiveHistory('/here', { stack: ['/old', '/here'], index: 1 });
     const spy = spySessionStorage(env);
