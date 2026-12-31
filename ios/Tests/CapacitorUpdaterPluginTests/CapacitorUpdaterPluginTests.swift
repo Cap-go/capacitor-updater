@@ -3563,7 +3563,7 @@ class CapacitorUpdaterTests: XCTestCase {
         )
         var attempt = 1
         while now < seconds {
-            guard retries.wait(afterAttempt: attempt, cleanGetFallback: false) else {
+            guard retries.beforeRequest(), retries.wait(afterAttempt: attempt, retryable: true, networkDrop: true) else {
                 XCTAssertEqual(attempt, ManifestRetries.quickAttempts)
                 return false
             }

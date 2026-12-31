@@ -3583,21 +3583,36 @@ import UIKit
         let resume = ManifestResumeState()
         var attempt = 1
         var usedCleanGetFallback = false
+        var lastError: Error?
         while true {
+            guard retries.beforeRequest() else {
+                throw lastError ?? NSError(
+                    domain: ManifestRetries.networkOutageErrorDomain,
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Manifest download stopped after a network outage"]
+                )
+            }
             do {
                 try downloadManifestFileOnce(task, version: version, bundleId: bundleId, decryptionSession: decryptionSession, resume: resume)
+                retries.succeeded()
                 return
             } catch {
-                let isResumeRejection = Self.manifestFailureCause(error).domain == Self.manifestResumeErrorDomain
-                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
+                let failure = Self.manifestFailureCause(error)
+                let isResumeRejection = failure.domain == Self.manifestResumeErrorDomain
+                let useCleanGetFallback = attempt == ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
                 if useCleanGetFallback {
                     usedCleanGetFallback = true
                     resume.data = nil
                 }
-                guard Self.isRetryableManifestError(error),
-                      retries.wait(afterAttempt: attempt, cleanGetFallback: useCleanGetFallback) else {
+                guard retries.wait(
+                    afterAttempt: attempt,
+                    retryable: Self.isRetryableManifestError(error),
+                    networkDrop: ManifestRetries.isNetworkDrop(failure),
+                    cleanGetFallback: useCleanGetFallback
+                ) else {
                     throw error
                 }
+                lastError = error
                 attempt += 1
             }
         }

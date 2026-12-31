@@ -12421,13 +12421,9 @@ public class CapacitorUpdaterUnitTest {
         ManifestRetries.clock = now::get;
         ManifestRetries.pause = now::addAndGet;
         try {
-            final ManifestRetries retries = new ManifestRetries(
-                ManifestRetries.MAX_ATTEMPTS,
-                () -> false,
-                plugin::isLaunchWaitingForUpdate
-            );
+            final ManifestRetries retries = new ManifestRetries(true, () -> false, plugin::isLaunchWaitingForUpdate);
             for (int attempt = 1; now.get() < outageMs; attempt++) {
-                if (!retries.await(attempt, () -> false)) {
+                if (!retries.beforeRequest(() -> false) || !retries.await(attempt, true, true, () -> false)) {
                     assertEquals(ManifestRetries.QUICK_ATTEMPTS, attempt);
                     return false;
                 }

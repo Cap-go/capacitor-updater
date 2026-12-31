@@ -1815,7 +1815,7 @@ public class DownloadService extends Worker {
             final BooleanSupplier shouldStop = () -> isStopped() || runCancelled.get();
             // A WorkManager retry already waited between runs, so only the first run waits out an outage itself.
             final ManifestRetries retries = new ManifestRetries(
-                workManagerRetry ? ManifestRetries.QUICK_ATTEMPTS : ManifestRetries.MAX_ATTEMPTS,
+                !workManagerRetry,
                 hasError::get,
                 DownloadService::isLaunchWaitingForUpdate
             );
@@ -2744,7 +2744,7 @@ public class DownloadService extends Worker {
             relativeName,
             decodeSemaphore,
             this::isStopped,
-            new ManifestRetries(ManifestRetries.MAX_ATTEMPTS, () -> false, () -> false)
+            new ManifestRetries(true, () -> false, () -> false)
         );
     }
 
@@ -2761,8 +2761,12 @@ public class DownloadService extends Worker {
         BooleanSupplier shouldStop,
         ManifestRetries retries
     ) throws Exception {
+        Exception lastError = null;
         for (int attempt = 1; ; attempt++) {
             if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
+            if (!retries.beforeRequest(shouldStop)) {
+                throw lastError != null ? lastError : new IOException(ManifestRetries.NETWORK_OUTAGE_ERROR);
+            }
             try {
                 downloadAndVerifyOnce(
                     downloadUrl,
@@ -2777,9 +2781,11 @@ public class DownloadService extends Worker {
                     MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES,
                     shouldStop
                 );
+                retries.succeeded();
                 return;
             } catch (Exception error) {
-                if (!isRetryableManifestError(error) || !retries.await(attempt, shouldStop)) throw error;
+                if (!retries.await(attempt, isRetryableManifestError(error), isNetworkDrop(error), shouldStop)) throw error;
+                lastError = error;
             }
         }
     }
@@ -2796,6 +2802,22 @@ public class DownloadService extends Worker {
                 cause instanceof java.net.SocketTimeoutException ||
                 cause instanceof java.net.UnknownHostException ||
                 cause instanceof java.net.ProtocolException ||
+                cause instanceof java.io.EOFException
+            ) return true;
+        }
+        return false;
+    }
+
+    /** True when a request got no answer: timeout, reset or closed connection, no route, unknown host. HTTP and TLS errors are not. */
+    static boolean isNetworkDrop(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof DownloadRetryException || cause instanceof javax.net.ssl.SSLException) return false;
+        }
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (
+                cause instanceof java.net.SocketException ||
+                cause instanceof java.net.SocketTimeoutException ||
+                cause instanceof java.net.UnknownHostException ||
                 cause instanceof java.io.EOFException
             ) return true;
         }
