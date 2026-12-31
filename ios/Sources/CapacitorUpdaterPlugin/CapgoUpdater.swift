@@ -2409,7 +2409,12 @@ import UIKit
         bufferSize: Int,
         scratch: ZipArchiveReader.ExtractionScratch? = nil
     ) throws {
-        let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW
+        var descriptor = Darwin.open(target.path, flags, 0o644)
+        // The file system can match an earlier entry under another spelling (Straße / STRASSE). The last entry wins.
+        if descriptor < 0 && errno == EEXIST && Darwin.unlink(target.path) == 0 {
+            descriptor = Darwin.open(target.path, flags, 0o644)
+        }
         guard descriptor >= 0 else {
             let code = errno
             logger.error("Unzip failed: cannot create regular file (errno \(code))")
@@ -2622,6 +2627,8 @@ import UIKit
                 }
             }
         }
+        // Two entries name the same file on disk. Ordered extraction replaces every file written here.
+        if openErrorCode == EEXIST { return false }
         if let code = openErrorCode {
             logger.error("Unzip failed: cannot create regular file (errno \(code))")
         }
