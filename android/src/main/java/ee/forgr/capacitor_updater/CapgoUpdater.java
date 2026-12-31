@@ -528,6 +528,8 @@ public class CapgoUpdater {
     private final Map<String, BackgroundDownloadContext> backgroundDownloadContexts = new ConcurrentHashMap<>();
     private final Object backgroundDownloadRegistrationLock = new Object();
     private final ExecutorService io = createIoExecutor();
+    private final ExecutorService deltaCacheExecutor = createDeltaCacheExecutor();
+    private final ThreadLocal<Map<String, String>> activeUnzipHashes = new ThreadLocal<>();
 
     private static ExecutorService createAsyncDeleteExecutor() {
         final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), (runnable) -> {
@@ -625,6 +627,17 @@ public class CapgoUpdater {
 
     private static ExecutorService createIoExecutor() {
         final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    private static ExecutorService createDeltaCacheExecutor() {
+        final ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), (runnable) -> {
+            final Thread thread = new Thread(runnable, "capgo-delta-cache");
+            thread.setDaemon(true);
+            thread.setPriority(Thread.MIN_PRIORITY);
+            return thread;
+        });
         executor.allowCoreThreadTimeOut(true);
         return executor;
     }
@@ -2535,6 +2548,17 @@ public class CapgoUpdater {
         if (stopped != null && stopped.getAsBoolean()) {
             throw new CancellationException();
         }
+        return unzip(id, zipFile, dest, bufferSize, stopped, activeUnzipHashes.get());
+    }
+
+    File unzip(
+        String id,
+        File zipFile,
+        String dest,
+        int bufferSize,
+        java.util.function.BooleanSupplier stopped,
+        Map<String, String> extractedHashes
+    ) throws IOException {
         long maxBytes = MAX_UNZIP_BYTES;
         if (this.documentsDir != null && this.documentsDir.exists()) {
             long usableSpace = this.documentsDir.getUsableSpace();
@@ -2559,7 +2583,18 @@ public class CapgoUpdater {
         final java.util.concurrent.atomic.AtomicInteger progressFloor = new java.util.concurrent.atomic.AtomicInteger(75);
         try {
             // A free-space-capped size-limit failure may be retried, so it is not reported as unzip_fail yet.
-            return unzip(id, zipFile, dest, bufferSize, maxBytes, MAX_UNZIP_ENTRIES, stopped, !capFromFreeSpace, progressFloor);
+            return unzip(
+                id,
+                zipFile,
+                dest,
+                bufferSize,
+                maxBytes,
+                MAX_UNZIP_ENTRIES,
+                stopped,
+                !capFromFreeSpace,
+                progressFloor,
+                extractedHashes
+            );
         } catch (IOException limitError) {
             if (!capFromFreeSpace || !isZipSizeLimitFailure(limitError)) {
                 throw limitError;
@@ -2579,7 +2614,18 @@ public class CapgoUpdater {
                 this.sendStats("unzip_fail");
                 throw limitError;
             }
-            return unzip(id, zipFile, dest, bufferSize, retryMaxBytes, MAX_UNZIP_ENTRIES, stopped, true, progressFloor);
+            return unzip(
+                id,
+                zipFile,
+                dest,
+                bufferSize,
+                retryMaxBytes,
+                MAX_UNZIP_ENTRIES,
+                stopped,
+                true,
+                progressFloor,
+                extractedHashes
+            );
         }
     }
 
@@ -2615,8 +2661,46 @@ public class CapgoUpdater {
             maxUnzipEntries,
             () -> false,
             true,
-            new java.util.concurrent.atomic.AtomicInteger(75)
+            new java.util.concurrent.atomic.AtomicInteger(75),
+            null
         );
+    }
+
+    File unzip(
+        final String id,
+        final File zipFile,
+        final String dest,
+        final int bufferSize,
+        final long maxUnzipBytes,
+        final int maxUnzipEntries,
+        final Map<String, String> extractedHashes
+    ) throws IOException {
+        return unzip(
+            id,
+            zipFile,
+            dest,
+            bufferSize,
+            maxUnzipBytes,
+            maxUnzipEntries,
+            () -> false,
+            true,
+            new java.util.concurrent.atomic.AtomicInteger(75),
+            extractedHashes
+        );
+    }
+
+    private static String normalizedDirPrefix(final File dir) throws IOException {
+        final String path = dir.getCanonicalPath();
+        return path.endsWith(File.separator) ? path : path + File.separator;
+    }
+
+    private static String relativeZipPath(final String rootPrefix, final File target) {
+        final String path = target.getPath();
+        if (!path.startsWith(rootPrefix)) {
+            return null;
+        }
+        final String rel = path.substring(rootPrefix.length());
+        return File.separatorChar == '/' ? rel : rel.replace(File.separatorChar, '/');
     }
 
     private File unzip(
@@ -2628,10 +2712,14 @@ public class CapgoUpdater {
         int maxUnzipEntries,
         java.util.function.BooleanSupplier stopped,
         boolean reportSizeLimitFailure,
-        java.util.concurrent.atomic.AtomicInteger progressFloor
+        java.util.concurrent.atomic.AtomicInteger progressFloor,
+        Map<String, String> extractedHashes
     ) throws IOException {
         final File targetDirectory = resolvePathInsideDirectory(this.documentsDir, dest);
         final boolean freshRoot = !java.nio.file.Files.exists(targetDirectory.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        final String rootPrefix = extractedHashes != null ? normalizedDirPrefix(targetDirectory) : null;
+        final Set<String> parallelSeenFolded = extractedHashes != null ? ConcurrentHashMap.newKeySet() : null;
+        final AtomicBoolean parallelHashCollision = new AtomicBoolean(false);
         boolean succeeded = false;
         try {
             final int startPercent = progressFloor.get();
@@ -2660,12 +2748,37 @@ public class CapgoUpdater {
                                 notifyDownload(id, percent);
                             }
                         }
-                    }
+                    },
+                    extractedHashes == null
+                        ? null
+                        : (file, hash) -> {
+                              if (parallelHashCollision.get()) {
+                                  return;
+                              }
+                              final String rel = relativeZipPath(rootPrefix, file);
+                              if (rel == null || rel.isEmpty() || hash == null || hash.isEmpty()) {
+                                  parallelHashCollision.set(true);
+                                  return;
+                              }
+                              if (!parallelSeenFolded.add(rel.toLowerCase(java.util.Locale.ROOT))) {
+                                  parallelHashCollision.set(true);
+                                  return;
+                              }
+                              extractedHashes.put(rel, hash);
+                          }
                 )
             ) {
+                if (extractedHashes != null && parallelHashCollision.get()) {
+                    extractedHashes.clear();
+                }
                 succeeded = true;
                 return targetDirectory;
             }
+            if (extractedHashes != null) {
+                extractedHashes.clear();
+            }
+            boolean collectInlineHashes = extractedHashes != null;
+            final Set<String> sequentialSeenFolded = collectInlineHashes ? new HashSet<>() : null;
             try (
                 final BufferedInputStream bis = new BufferedInputStream(new FileInputStream(zipFile), bufferSize);
                 final ZipInputStream zis = new ZipInputStream(bis)
@@ -2701,6 +2814,21 @@ public class CapgoUpdater {
                         continue;
                     }
 
+                    String relativePath = null;
+                    if (collectInlineHashes) {
+                        relativePath = relativeZipPath(rootPrefix, file);
+                        if (
+                            relativePath == null ||
+                            relativePath.isEmpty() ||
+                            !sequentialSeenFolded.add(relativePath.toLowerCase(java.util.Locale.ROOT))
+                        ) {
+                            // Case-insensitive or duplicate overwrite: fall back to hashing the final on-disk tree.
+                            collectInlineHashes = false;
+                            extractedHashes.clear();
+                        }
+                    }
+
+                    final MessageDigest sha256 = collectInlineHashes ? CryptoCipher.acquireSha256() : null;
                     try (final FileOutputStream outputStream = new FileOutputStream(file)) {
                         while ((count = zis.read(buffer)) != -1) {
                             if (stopped.getAsBoolean()) throw new java.util.concurrent.CancellationException();
@@ -2708,8 +2836,14 @@ public class CapgoUpdater {
                             if (maxUnzipBytes > 0 && totalUncompressedBytes > maxUnzipBytes) {
                                 throw new ZipSizeLimitException(maxUnzipBytes);
                             }
+                            if (sha256 != null) {
+                                sha256.update(buffer, 0, count);
+                            }
                             outputStream.write(buffer, 0, count);
                         }
+                    }
+                    if (sha256 != null) {
+                        extractedHashes.put(relativePath, CryptoCipher.digestToHex(sha256));
                     }
 
                     final long compressedSize = entry.getCompressedSize();
@@ -2736,12 +2870,15 @@ public class CapgoUpdater {
             throw new IOException("Failed to unzip: " + zipFile.getPath() + ": " + e.getMessage(), e);
         } finally {
             if (!succeeded) {
+                if (extractedHashes != null) {
+                    extractedHashes.clear();
+                }
                 safeDelete(targetDirectory);
             }
         }
     }
 
-    private void flattenAssets(final File sourceFile, final File destinationFile) throws IOException {
+    private String flattenAssets(final File sourceFile, final File destinationFile) throws IOException {
         if (!sourceFile.exists()) {
             throw new FileNotFoundException("Source file not found: " + sourceFile.getPath());
         }
@@ -2751,7 +2888,67 @@ public class CapgoUpdater {
         if (!root.renameTo(destinationFile)) {
             throw new IOException("Failed to move bundle contents: " + root.getPath() + " -> " + destinationFile.getPath());
         }
+        final String flattenedPrefix = root.equals(sourceFile) ? null : root.getName();
         sourceFile.delete();
+        return flattenedPrefix;
+    }
+
+    static Map<String, String> remapFlattenedHashes(final Map<String, String> extractedHashes, final String flattenedPrefix) {
+        if (extractedHashes == null) {
+            return null;
+        }
+        if (flattenedPrefix == null || flattenedPrefix.isEmpty()) {
+            return extractedHashes;
+        }
+        final String prefix = flattenedPrefix + "/";
+        final Map<String, String> remapped = new HashMap<>(extractedHashes.size());
+        for (Map.Entry<String, String> entry : extractedHashes.entrySet()) {
+            final String path = entry.getKey();
+            if (path != null && path.startsWith(prefix)) {
+                remapped.put(path.substring(prefix.length()), entry.getValue());
+            }
+        }
+        if (!extractedHashes.isEmpty() && remapped.isEmpty()) {
+            return null;
+        }
+        return remapped;
+    }
+
+    private boolean isExcludedByFilter(final String relativePath) {
+        int start = 0;
+        final int length = relativePath.length();
+        while (start < length) {
+            int slash = relativePath.indexOf('/', start);
+            final String segment = slash < 0 ? relativePath.substring(start) : relativePath.substring(start, slash);
+            if (!segment.isEmpty() && !this.filter.accept(null, segment)) {
+                return true;
+            }
+            if (slash < 0) {
+                break;
+            }
+            start = slash + 1;
+        }
+        return false;
+    }
+
+    void cacheBundleFilesAsync(final String id) {
+        cacheBundleFilesAsync(id, null);
+    }
+
+    void cacheBundleFilesAsync(final String id, final Map<String, String> precomputedHashes) {
+        try {
+            deltaCacheExecutor.execute(() -> {
+                try {
+                    cacheBundleFiles(id, precomputedHashes);
+                } catch (Exception | OutOfMemoryError e) {
+                    logger.debug("Delta cache population failed: " + e.getMessage());
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            logger.debug("Skip delta cache population: executor shut down");
+        } catch (Exception | OutOfMemoryError e) {
+            logger.debug("Skip delta cache population: " + e.getMessage());
+        }
     }
 
     private File selectBundleRoot(final File sourceFile) throws IOException {
@@ -2777,11 +2974,11 @@ public class CapgoUpdater {
         return new File(sourceFile, first);
     }
 
-    private void cacheBundleFilesAsync(final String id) {
-        io.execute(() -> cacheBundleFiles(id));
+    void cacheBundleFiles(final String id) {
+        cacheBundleFiles(id, null);
     }
 
-    void cacheBundleFiles(final String id) {
+    void cacheBundleFiles(final String id, final Map<String, String> precomputedHashes) {
         if (this.context() == null) {
             logger.debug("Skip delta cache population: no context");
             return;
@@ -2809,36 +3006,203 @@ public class CapgoUpdater {
             return;
         }
 
+        final String[] existingNames = cacheDir.list();
+        final Set<String> existingCacheFiles = new HashSet<>(existingNames != null ? existingNames.length * 2 + 16 : 16);
+        if (existingNames != null) {
+            Collections.addAll(existingCacheFiles, existingNames);
+        }
+
         final File builtinFolder = new File(this.context().getFilesDir(), "public");
+        final boolean hasBuiltinFolder = builtinFolder.isDirectory();
+        final byte[] builtinScratch = hasBuiltinFolder ? new byte[CryptoCipher.checksumBufferBytes()] : null;
+
+        if (precomputedHashes != null) {
+            final File canonicalBundleDir;
+            try {
+                canonicalBundleDir = bundleDir.getCanonicalFile();
+            } catch (IOException e) {
+                logger.debug("Skip delta cache population: cannot canonicalize bundle dir");
+                return;
+            }
+            final List<File> pendingSources = new ArrayList<>(precomputedHashes.size());
+            final List<File> pendingDests = new ArrayList<>(precomputedHashes.size());
+            for (Map.Entry<String, String> entry : precomputedHashes.entrySet()) {
+                final String relativePath = entry.getKey();
+                final String checksum = entry.getValue();
+                if (relativePath == null || relativePath.isEmpty() || !CryptoCipher.isSha256Hex(checksum)) {
+                    continue;
+                }
+                if (isExcludedByFilter(relativePath)) {
+                    continue;
+                }
+
+                final File file;
+                try {
+                    file = resolveInsideCanonicalBase(canonicalBundleDir, relativePath);
+                } catch (IOException e) {
+                    continue;
+                }
+                final BasicFileAttributes attrs;
+                try {
+                    attrs = Files.readAttributes(file.toPath(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                } catch (IOException ignored) {
+                    continue;
+                }
+                if (!attrs.isRegularFile()) {
+                    continue;
+                }
+
+                // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
+                // so there's no need to also duplicate a byte-identical file into the delta cache.
+                if (hasBuiltinFolder) {
+                    final File builtinFile = new File(builtinFolder, relativePath);
+                    if (verifyChecksum(builtinFile, checksum, builtinScratch)) {
+                        continue;
+                    }
+                }
+
+                final String cacheName = checksum + "_" + file.getName();
+                if (!existingCacheFiles.add(cacheName)) {
+                    continue;
+                }
+                pendingSources.add(file);
+                pendingDests.add(new File(cacheDir, cacheName));
+            }
+            linkPendingCacheEntries(pendingSources, pendingDests);
+            return;
+        }
 
         final List<File> files = new ArrayList<>();
         collectFiles(bundleDir, files);
+        if (files.isEmpty()) {
+            return;
+        }
+
+        final String[] checksums = computeFallbackChecksums(files);
         final int bundlePrefixLength = bundleDir.getAbsolutePath().length() + 1;
-        for (File file : files) {
-            final String checksum = CryptoCipher.calcChecksum(file);
-            if (checksum.isEmpty()) {
+        final List<File> pendingSources = new ArrayList<>(files.size());
+        final List<File> pendingDests = new ArrayList<>(files.size());
+        for (int i = 0; i < files.size(); i++) {
+            final File file = files.get(i);
+            final String checksum = checksums[i];
+            if (checksum == null || checksum.isEmpty()) {
                 continue;
             }
 
             // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
             // so there's no need to also duplicate a byte-identical file into the delta cache.
-            final String relativePath = file.getAbsolutePath().substring(bundlePrefixLength);
-            final File builtinFile = new File(builtinFolder, relativePath);
-            if (verifyChecksum(builtinFile, checksum)) {
-                continue;
+            if (hasBuiltinFolder) {
+                final String relativePath = file.getAbsolutePath().substring(bundlePrefixLength);
+                final File builtinFile = new File(builtinFolder, relativePath);
+                if (verifyChecksum(builtinFile, checksum, builtinScratch)) {
+                    continue;
+                }
             }
 
             final String cacheName = checksum + "_" + file.getName();
-            final File cacheFile = new File(cacheDir, cacheName);
-            if (cacheFile.exists()) {
+            if (!existingCacheFiles.add(cacheName)) {
                 continue;
             }
-            try {
-                DownloadService.linkOrCopyImmutableFile(file, cacheFile);
-            } catch (IOException e) {
-                logger.debug("Delta cache copy failed: " + file.getPath());
-            }
+            pendingSources.add(file);
+            pendingDests.add(new File(cacheDir, cacheName));
         }
+        linkPendingCacheEntries(pendingSources, pendingDests);
+    }
+
+    private void linkPendingCacheEntries(final List<File> sources, final List<File> dests) {
+        final int count = sources.size();
+        if (count == 0) {
+            return;
+        }
+        final int workers = count >= 32 ? Math.min(4, Math.min(count, Runtime.getRuntime().availableProcessors())) : 1;
+        if (workers <= 1) {
+            for (int i = 0; i < count; i++) {
+                final File source = sources.get(i);
+                try {
+                    DownloadService.linkOrCopyImmutableFile(source, dests.get(i));
+                } catch (IOException e) {
+                    logger.debug("Delta cache copy failed: " + source.getPath());
+                }
+            }
+            return;
+        }
+        final ExecutorService pool = Executors.newFixedThreadPool(workers, (runnable) -> {
+            final Thread thread = new Thread(runnable, "capgo-delta-link");
+            thread.setDaemon(true);
+            thread.setPriority(Thread.MIN_PRIORITY);
+            return thread;
+        });
+        final java.util.concurrent.atomic.AtomicInteger next = new java.util.concurrent.atomic.AtomicInteger();
+        final List<CompletableFuture<Void>> tasks = new ArrayList<>(workers);
+        try {
+            for (int w = 0; w < workers; w++) {
+                tasks.add(
+                    CompletableFuture.runAsync(() -> {
+                        while (true) {
+                            final int idx = next.getAndIncrement();
+                            if (idx >= count) {
+                                return;
+                            }
+                            final File source = sources.get(idx);
+                            try {
+                                DownloadService.linkOrCopyImmutableFile(source, dests.get(idx));
+                            } catch (IOException e) {
+                                logger.debug("Delta cache copy failed: " + source.getPath());
+                            }
+                        }
+                    }, pool)
+                );
+            }
+        } finally {
+            pool.shutdown();
+            CompletableFuture.allOf(tasks.toArray(new CompletableFuture<?>[0]))
+                .handle((ignored, err) -> null)
+                .join();
+        }
+    }
+
+    private String[] computeFallbackChecksums(final List<File> files) {
+        final int count = files.size();
+        final String[] checksums = new String[count];
+        final int workers = count >= 32 ? Math.min(4, Math.min(count, Runtime.getRuntime().availableProcessors())) : 1;
+        if (workers <= 1) {
+            final byte[] scratch = new byte[CryptoCipher.checksumBufferBytes()];
+            for (int i = 0; i < count; i++) {
+                checksums[i] = CryptoCipher.calcChecksum(files.get(i), scratch);
+            }
+            return checksums;
+        }
+
+        final ExecutorService pool = Executors.newFixedThreadPool(workers, (runnable) -> {
+            final Thread thread = new Thread(runnable, "capgo-delta-hash");
+            thread.setDaemon(true);
+            thread.setPriority(Thread.MIN_PRIORITY);
+            return thread;
+        });
+        final java.util.concurrent.atomic.AtomicInteger next = new java.util.concurrent.atomic.AtomicInteger();
+        final List<CompletableFuture<Void>> tasks = new ArrayList<>(workers);
+        try {
+            for (int w = 0; w < workers; w++) {
+                tasks.add(
+                    CompletableFuture.runAsync(() -> {
+                        final byte[] scratch = new byte[CryptoCipher.checksumBufferBytes()];
+                        while (true) {
+                            final int idx = next.getAndIncrement();
+                            if (idx >= count) {
+                                return;
+                            }
+                            checksums[idx] = CryptoCipher.calcChecksum(files.get(idx), scratch);
+                        }
+                    }, pool)
+                );
+            }
+        } finally {
+            pool.shutdown();
+            CompletableFuture.allOf(tasks.toArray(new CompletableFuture<?>[0]))
+                .handle((ignored, err) -> null)
+                .join();
+        }
+        return checksums;
     }
 
     private void collectFiles(final File dir, final List<File> files) {
@@ -2848,6 +3212,9 @@ public class CapgoUpdater {
         }
         for (File entry : entries) {
             if (!this.filter.accept(dir, entry.getName())) {
+                continue;
+            }
+            if (Files.isSymbolicLink(entry.toPath())) {
                 continue;
             }
             if (entry.isDirectory()) {
@@ -2869,10 +3236,14 @@ public class CapgoUpdater {
     }
 
     private boolean verifyChecksum(final File file, final String expectedHash) {
-        if (expectedHash == null || expectedHash.isEmpty() || file == null || !file.exists()) {
+        return verifyChecksum(file, expectedHash, null);
+    }
+
+    private boolean verifyChecksum(final File file, final String expectedHash, final byte[] scratchBuffer) {
+        if (expectedHash == null || expectedHash.isEmpty() || file == null || !file.isFile()) {
             return false;
         }
-        final String actualHash = CryptoCipher.calcChecksum(file);
+        final String actualHash = scratchBuffer != null ? CryptoCipher.calcChecksum(file, scratchBuffer) : CryptoCipher.calcChecksum(file);
         return expectedHash.equalsIgnoreCase(actualHash);
     }
 
@@ -4842,6 +5213,7 @@ public class CapgoUpdater {
 
         File bundleDir = null;
         boolean movedToBundleDir = false;
+        Map<String, String> bundleHashes = null;
         final BundleInfo next;
         try {
             if (finalization != null && (finalization.cancelled || finalization.isTimedOut())) {
@@ -4850,22 +5222,28 @@ public class CapgoUpdater {
             }
             bundleDir = this.getBundleDirectory(id);
             if (!isManifest) {
-                extractedDir = this.unzip(
-                    id,
-                    downloaded,
-                    TEMP_UNZIP_PREFIX + this.randomString(),
-                    CryptoCipher.ioBufferBytes(),
-                    () -> finalization != null && (finalization.cancelled || finalization.isTimedOut())
-                );
+                final Map<String, String> extractedHashes = new ConcurrentHashMap<>();
+                activeUnzipHashes.set(extractedHashes);
+                try {
+                    extractedDir = this.unzip(
+                        id,
+                        downloaded,
+                        TEMP_UNZIP_PREFIX + this.randomString(),
+                        CryptoCipher.ioBufferBytes(),
+                        () -> finalization != null && (finalization.cancelled || finalization.isTimedOut())
+                    );
+                } finally {
+                    activeUnzipHashes.remove();
+                }
                 if (finalization != null && (finalization.cancelled || finalization.isTimedOut())) {
                     safeDelete(extractedDir);
                     safeDelete(downloaded);
                     return false;
                 }
                 this.notifyDownload(id, 91);
-                this.flattenAssets(extractedDir, bundleDir);
+                final String flattenedPrefix = this.flattenAssets(extractedDir, bundleDir);
                 movedToBundleDir = true;
-                this.cacheBundleFilesAsync(id);
+                bundleHashes = extractedHashes.isEmpty() ? null : remapFlattenedHashes(extractedHashes, flattenedPrefix);
             } else {
                 this.notifyDownload(id, 91);
                 this.flattenAssets(downloaded, bundleDir);
@@ -4992,6 +5370,11 @@ public class CapgoUpdater {
             return false;
         }
         if (!isManifest) {
+            try {
+                this.cacheBundleFilesAsync(id, bundleHashes);
+            } catch (Exception | OutOfMemoryError e) {
+                logger.debug("Skip delta cache population after publication: " + e.getMessage());
+            }
             try {
                 safeDelete(extractedDir);
                 safeDelete(downloaded);
@@ -9908,6 +10291,7 @@ public class CapgoUpdater {
      */
     public void shutdown(final boolean persistStats) {
         // Detach any LiveData.observeForever download observers and cancel unstarted finalizations.
+        deltaCacheExecutor.shutdown();
         for (final Runnable teardown : new ArrayList<>(activeObserverTeardowns)) {
             try {
                 teardown.run();

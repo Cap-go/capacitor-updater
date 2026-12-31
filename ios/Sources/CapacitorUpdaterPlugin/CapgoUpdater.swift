@@ -1766,6 +1766,10 @@ import UIKit
         statsFlushTimer = nil
         statsQueueLock.unlock()
 
+        extractedHashesLock.withLock {
+            extractedHashesByBundleId.removeAll()
+        }
+
         if let timer {
             if Thread.isMainThread {
                 timer.invalidate()
@@ -2303,7 +2307,7 @@ import UIKit
         }
     }
 
-    private func unflatFolder(source: URL, dest: URL) throws -> Bool {
+    private func unflatFolder(source: URL, dest: URL) throws -> String? {
         let index: URL = source.appendingPathComponent("index.html")
         do {
             // A root index rules out promotion. Still try listing unreadable roots so permission errors propagate.
@@ -2313,10 +2317,10 @@ import UIKit
                 : try FileManager.default.contentsOfDirectory(atPath: source.path)
             if !hasIndex && files.count == 1 && source.appendingPathComponent(files[0]).isDirectory {
                 try FileManager.default.moveItem(at: source.appendingPathComponent(files[0]), to: dest)
-                return true
+                return files[0]
             } else {
                 try FileManager.default.moveItem(at: source, to: dest)
-                return false
+                return nil
             }
         } catch {
             logger.error("File not moved")
@@ -2578,6 +2582,7 @@ import UIKit
         }
     }
 
+    @discardableResult
     private func extractZipEntry(
         _ archive: ZipArchiveReader,
         entry: ZipEntry,
@@ -2585,11 +2590,13 @@ import UIKit
         root: URL,
         relativePath: String,
         bufferSize: Int = CryptoCipher.ioBufferBytes(),
-        scratch: ZipArchiveReader.ExtractionScratch? = nil
-    ) throws {
+        scratch: ZipArchiveReader.ExtractionScratch? = nil,
+        computeSha256: Bool = false
+    ) throws -> (hash: String?, replacedExisting: Bool) {
         switch entry.type {
         case .directory:
             try ensureZipDirectories(root: root, relativePath: relativePath, entryPath: entry.path)
+            return (nil, false)
         case .file:
             let parent = try ensureZipDirectories(root: root, relativePath: Self.parentRelativePath(relativePath), entryPath: entry.path)
             let target = parent.appendingPathComponent(Self.lastRelativeComponent(relativePath))
@@ -2598,12 +2605,22 @@ import UIKit
             // still matches on create (APFS folds `Foo.js`/`foo.js` and `Straße.js`/`STRASSE.js`).
             // Keep the descriptor from exclusive creation through the last write, including on collision fallback.
             do {
-                try extractRegularFile(archive, entry: entry, target: target, bufferSize: bufferSize, scratch: scratch)
+                return (
+                    try extractRegularFile(
+                        archive, entry: entry, target: target, bufferSize: bufferSize, scratch: scratch, computeSha256: computeSha256
+                    ),
+                    false
+                )
             } catch let openFailure as ZipOpenFailure where openFailure.code == EEXIST {
                 // Remove the earlier entry without following links and retry once: last entry wins.
                 try Self.removeEntryNoFollow(at: target, root: root)
                 do {
-                    try extractRegularFile(archive, entry: entry, target: target, bufferSize: bufferSize, scratch: scratch)
+                    return (
+                        try extractRegularFile(
+                            archive, entry: entry, target: target, bufferSize: bufferSize, scratch: scratch, computeSha256: computeSha256
+                        ),
+                        true
+                    )
                 } catch let retryFailure as ZipOpenFailure {
                     logger.error("Unzip failed: cannot create regular file (errno \(retryFailure.code))")
                     throw CustomError.cannotUnzip
@@ -2631,11 +2648,14 @@ import UIKit
                 throw CustomError.cannotUnzip
             }
 
+            var replacedExisting = false
             if Darwin.symlink(linkPath, target.path) != 0 {
                 guard errno == EEXIST else { throw Self.posixError(errno) }
                 try Self.removeEntryNoFollow(at: target, root: root)
                 guard Darwin.symlink(linkPath, target.path) == 0 else { throw Self.posixError(errno) }
+                replacedExisting = true
             }
+            return (nil, replacedExisting)
         }
     }
 
@@ -2696,13 +2716,25 @@ import UIKit
         return (archive, totalUncompressedBytes)
     }
 
+    @discardableResult
     private func extractRegularFile(
         _ archive: ZipArchiveReader,
         entry: ZipEntry,
         target: URL,
         bufferSize: Int,
-        scratch: ZipArchiveReader.ExtractionScratch? = nil
-    ) throws {
+        scratch: ZipArchiveReader.ExtractionScratch? = nil,
+        computeSha256: Bool = false
+    ) throws -> String? {
+        if let scratch {
+            do {
+                return try Self.extractSingleRegularFile(
+                    archive, entry: entry, target: target, scratch: scratch, computeSha256: computeSha256
+                )
+            } catch let openFailure as ZipOpenFailure {
+                logger.error("Unzip failed: cannot create regular file (errno \(openFailure.code))")
+                throw CustomError.cannotUnzip
+            }
+        }
         let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
         guard descriptor >= 0 else {
             let code = errno
@@ -2714,8 +2746,15 @@ import UIKit
             throw CustomError.cannotUnzip
         }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        try archive.extract(entry, bufferSize: bufferSize, scratch: scratch) { try output.write(contentsOf: $0) }
+        let hasher = computeSha256 ? CryptoCipher.RunningChecksum() : nil
+        try archive.extract(entry, bufferSize: bufferSize) { data in
+            if !data.isEmpty {
+                hasher?.update(data)
+            }
+            try output.write(contentsOf: data)
+        }
         try output.close()
+        return hasher?.hex()
     }
 
     // Explicit directory entries and implicit ancestors can both be replaced by a later file.
@@ -2823,8 +2862,9 @@ import UIKit
         _ archive: ZipArchiveReader,
         entry: ZipEntry,
         target: URL,
-        scratch: ZipArchiveReader.ExtractionScratch
-    ) throws {
+        scratch: ZipArchiveReader.ExtractionScratch,
+        computeSha256: Bool = false
+    ) throws -> String? {
         let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
         guard descriptor >= 0 else {
             throw ZipOpenFailure(code: errno)
@@ -2835,12 +2875,75 @@ import UIKit
                 Darwin.close(descriptor)
             }
         }
-        try archive.extractToDescriptor(entry, fd: descriptor, scratch: scratch)
+        let hash = try archive.extractToDescriptor(entry, fd: descriptor, scratch: scratch, computeSha256: computeSha256)
         let closeStatus = Darwin.close(descriptor)
         descriptorClosed = true
         if closeStatus != 0 {
             throw CustomError.cannotUnzip
         }
+        return hash
+    }
+
+    private let extractedHashesLock = NSLock()
+    private var extractedHashesByBundleId: [String: [String: String]] = [:]
+
+    private func storeExtractedHashes(_ hashes: [String: String]?, for id: String) {
+        extractedHashesLock.withLock {
+            if let hashes {
+                if extractedHashesByBundleId.count >= 8 {
+                    extractedHashesByBundleId.removeAll()
+                }
+                extractedHashesByBundleId[id] = hashes
+            } else {
+                extractedHashesByBundleId.removeValue(forKey: id)
+            }
+        }
+    }
+
+    internal func takeExtractedHashes(for id: String) -> [String: String]? {
+        extractedHashesLock.withLock {
+            extractedHashesByBundleId.removeValue(forKey: id)
+        }
+    }
+
+    private static func relativePath(of target: URL, insideRootPrefix rootPrefix: String) -> String? {
+        let targetPath = target.standardizedFileURL.path
+        guard targetPath.hasPrefix(rootPrefix) else { return nil }
+        return String(targetPath.dropFirst(rootPrefix.count))
+    }
+
+    private static func remapFlattenedHashes(_ hashes: [String: String], flattenedDirectory: String?) -> [String: String]? {
+        guard let flattenedDirectory else { return hashes }
+        let prefix = "\(flattenedDirectory)/"
+        var remapped: [String: String] = [:]
+        remapped.reserveCapacity(hashes.count)
+        for (path, hash) in hashes {
+            // Different root spellings can flatten into one directory. Scan instead of caching a partial map.
+            guard path.hasPrefix(prefix) else { return nil }
+            remapped[String(path.dropFirst(prefix.count))] = hash
+        }
+        return remapped
+    }
+
+    private static func hasHiddenPathComponent(_ relativePath: String) -> Bool {
+        relativePath.split(separator: "/").contains { $0.hasPrefix(".") }
+    }
+
+    private static func listDirectoryEntryNames(atPath path: String) -> Set<String> {
+        var names = Set<String>()
+        guard let dir = Darwin.opendir(path) else {
+            return names
+        }
+        defer { Darwin.closedir(dir) }
+        while let entry = Darwin.readdir(dir) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            if name != "." && name != ".." {
+                names.insert(name)
+            }
+        }
+        return names
     }
 
     private func prepareParallelZipEntries(_ archive: ZipArchiveReader, root: URL) throws -> [(ZipEntry, URL)]? {
@@ -2896,20 +2999,24 @@ import UIKit
         return files
     }
 
-    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
-        guard let files = try prepareParallelZipEntries(archive, root: root) else { return false }
-        guard !files.isEmpty else { return true }
+    private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> [String: String]? {
+        guard let files = try prepareParallelZipEntries(archive, root: root) else { return nil }
+        guard !files.isEmpty else { return [:] }
 
         let lock = NSLock()
         var failure: Error?
         var openErrorCode: Int32?
         var completed = archive.entries.count - files.count
         var nextIndex = 0
+        var indexedHashes: [(Int, String)] = []
+        indexedHashes.reserveCapacity(files.count)
         let workers = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount), files.count)
         let claimBatchSize = files.count < 64 ? 1 : 8
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
             let scratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
             var localDone = 0
+            var localHashes: [(Int, String)] = []
+            localHashes.reserveCapacity((files.count / max(1, workers)) + 1)
             while let range: Range<Int> = lock.withLock({
                 if localDone > 0 {
                     completed += localDone
@@ -2925,7 +3032,12 @@ import UIKit
                     if claimBatchSize > 1 && lock.withLock({ failure != nil }) { return }
                     do {
                         let (entry, target) = files[index]
-                        try Self.extractSingleRegularFile(archive, entry: entry, target: target, scratch: scratch)
+                        let hash = try Self.extractSingleRegularFile(
+                            archive, entry: entry, target: target, scratch: scratch, computeSha256: true
+                        )
+                        if let hash, !hash.isEmpty {
+                            localHashes.append((index, hash))
+                        }
                         localDone += 1
                     } catch let openFailure as ZipOpenFailure {
                         lock.withLock {
@@ -2941,6 +3053,11 @@ import UIKit
                     }
                 }
             }
+            if !localHashes.isEmpty {
+                lock.withLock {
+                    indexedHashes.append(contentsOf: localHashes)
+                }
+            }
         }
         if let code = openErrorCode {
             if code == EEXIST {
@@ -2948,15 +3065,129 @@ import UIKit
                 // `STRASSE.js`). Restart from an empty folder with ordered extraction so the last entry wins.
                 try FileManager.default.removeItem(at: root)
                 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: nil)
-                return false
+                return nil
             }
             logger.error("Unzip failed: cannot create regular file (errno \(code))")
         }
         if let failure { throw failure }
-        return true
+        let pathRoot = PathRoot(root)
+        let rootPrefix = pathRoot.normalizedBasePath
+        var hashes: [String: String] = [:]
+        hashes.reserveCapacity(indexedHashes.count)
+        for (index, hash) in indexedHashes {
+            if let rel = Self.relativePath(of: files[index].1, insideRootPrefix: rootPrefix) {
+                hashes[rel] = hash
+            }
+        }
+        return hashes
     }
 
     func saveDownloaded(sourceZip: URL, id: String, base: URL, notify: Bool, bufferSize: Int = CryptoCipher.ioBufferBytes()) throws {
+        let hashes = try saveDownloadedCollectingHashes(sourceZip: sourceZip, id: id, base: base, notify: notify, bufferSize: bufferSize)
+        storeExtractedHashes(hashes, for: id)
+    }
+
+    private func extractEntriesSerially(
+        _ archive: ZipArchiveReader,
+        root destUnZip: URL,
+        id: String,
+        notify: Bool,
+        bufferSize: Int,
+        collectHashes: Bool,
+        unzipPercent: inout Int
+    ) throws -> [String: String]? {
+        let totalEntries = archive.entries.count
+        var processedEntries = 0
+        var serialHashes: [String: String]? = collectHashes ? [:] : nil
+        var seenFoldedPaths = Set<String>()
+        let pathRoot = PathRoot(destUnZip)
+        let rootPrefix = pathRoot.normalizedBasePath
+        let serialScratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
+        for entry in archive.entries {
+            try autoreleasepool {
+                let destPath = try resolveZipEntry(path: entry.path, root: pathRoot)
+                let (normalizedRel, _) = try resolveZipEntryNormalized(path: entry.path)
+                do {
+                    // Symlinks extracted earlier must not move this entry out of the bundle folder.
+                    try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
+                } catch {
+                    logger.error("Unzip failed: entry resolves outside the bundle folder")
+                    logger.debug("Entry: \(entry.path)")
+                    self.sendStats(action: "canonical_path_fail")
+                    throw CustomError.cannotUnzip
+                }
+
+                if entry.type == .directory {
+                    try self.extractZipEntry(
+                        archive,
+                        entry: entry,
+                        to: destPath,
+                        root: pathRoot.canonicalBase,
+                        relativePath: normalizedRel,
+                        bufferSize: bufferSize,
+                        scratch: serialScratch
+                    )
+                } else {
+                    var relativePath: String?
+                    if serialHashes != nil && entry.type == .file {
+                        if let rel = Self.relativePath(of: destPath, insideRootPrefix: rootPrefix) {
+                            let folded = rel.precomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: nil)
+                            if seenFoldedPaths.insert(folded).inserted {
+                                relativePath = rel
+                            } else {
+                                // Case-insensitive or duplicate overwrite: fall back to hashing the final on-disk tree.
+                                serialHashes = nil
+                            }
+                        } else {
+                            serialHashes = nil
+                        }
+                    }
+                    let extracted = try self.extractZipEntry(
+                        archive,
+                        entry: entry,
+                        to: destPath,
+                        root: pathRoot.canonicalBase,
+                        relativePath: normalizedRel,
+                        bufferSize: bufferSize,
+                        scratch: serialScratch,
+                        computeSha256: serialHashes != nil && entry.type == .file
+                    )
+                    // EEXIST retry can replace a name the folded-path key missed (APFS folds more than Swift).
+                    if extracted.replacedExisting {
+                        serialHashes = nil
+                    }
+                    if let hash = extracted.hash, !hash.isEmpty, let rel = relativePath, serialHashes != nil {
+                        serialHashes?[rel] = hash
+                    } else if serialHashes != nil && entry.type == .file {
+                        serialHashes = nil
+                    }
+                }
+
+                processedEntries += 1
+                if notify && totalEntries > 0 {
+                    let newPercent = self.calcTotalPercent(
+                        percent: Int(Double(processedEntries) / Double(totalEntries) * 100),
+                        min: 75,
+                        max: 81
+                    )
+                    if newPercent != unzipPercent {
+                        unzipPercent = newPercent
+                        self.notifyDownload(id: id, percent: newPercent)
+                    }
+                }
+            }
+        }
+        return serialHashes
+    }
+
+    @discardableResult
+    func saveDownloadedCollectingHashes(
+        sourceZip: URL,
+        id: String,
+        base: URL,
+        notify: Bool,
+        bufferSize: Int = CryptoCipher.ioBufferBytes()
+    ) throws -> [String: String]? {
         try prepareFolder(source: base)
         let destPersist: URL = base.appendingPathComponent(id)
         let destUnZip: URL = (unzipStagingRootOverride ?? libraryDir).appendingPathComponent(TEMP_UNZIP_PREFIX + randomString(length: 10))
@@ -2965,29 +3196,23 @@ import UIKit
         self.notifyDownload(id: id, percent: 75)
 
         // Open and validate the archive with entry and central-directory byte limits before parsing oversized directories.
-        let entryLimit = maxZipEntryCountOverride ?? Self.maxZipEntryCount
-        let centralDirectoryLimit = maxZipCentralDirectoryBytesOverride ?? Self.maxZipCentralDirectoryBytes
-        let uncompressedLimit = maxZipTotalUncompressedBytesOverride ?? Self.maxZipTotalUncompressedBytes
         let (archive, totalUncompressedBytes) = try openValidatedZipArchive(
             sourceZip: sourceZip,
-            entryLimit: entryLimit,
-            centralDirectoryLimit: centralDirectoryLimit,
-            uncompressedLimit: uncompressedLimit
+            entryLimit: maxZipEntryCountOverride ?? Self.maxZipEntryCount,
+            centralDirectoryLimit: maxZipCentralDirectoryBytesOverride ?? Self.maxZipCentralDirectoryBytes,
+            uncompressedLimit: maxZipTotalUncompressedBytesOverride ?? Self.maxZipTotalUncompressedBytes
         )
         let estimatedDiskBytes = totalUncompressedBytes > UInt64(Int64.max) ? Int64.max : Int64(totalUncompressedBytes)
         try checkDiskSpace(estimatedSize: estimatedDiskBytes)
-
-        // Create destination directory
         try FileManager.default.createDirectory(at: destUnZip, withIntermediateDirectories: false, attributes: nil)
 
-        // Count total entries for progress
         let totalEntries = archive.entries.count
-        var processedEntries = 0
+        let hasSymlinks = archive.entries.contains(where: { $0.type == .symlink })
+        var extractedHashes: [String: String]?
 
         do {
-            var extracted = false
             if Self.shouldExtractZipInParallel(entries: archive.entries, totalUncompressedBytes: totalUncompressedBytes) {
-                extracted = try extractRegularFiles(archive, root: destUnZip, bufferSize: bufferSize) { completed in
+                extractedHashes = try extractRegularFiles(archive, root: destUnZip, bufferSize: bufferSize) { completed in
                     guard notify else { return }
                     let percent = self.calcTotalPercent(percent: completed * 100 / totalEntries, min: 75, max: 81)
                     if percent != unzipPercent {
@@ -2996,55 +3221,16 @@ import UIKit
                     }
                 }
             }
-            if !extracted {
-                let serialScratch = ZipArchiveReader.ExtractionScratch(bufferSize: bufferSize)
-                let serialRoot = PathRoot(destUnZip)
-                for entry in archive.entries {
-                    try autoreleasepool {
-                        let destPath = try resolveZipEntry(path: entry.path, root: serialRoot)
-                        let (relativePath, _) = try resolveZipEntryNormalized(path: entry.path)
-                        do {
-                            // Symlinks extracted earlier must not move this entry out of the bundle folder.
-                            try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
-                        } catch {
-                            logger.error("Unzip failed: entry resolves outside the bundle folder")
-                            logger.debug("Entry: \(entry.path)")
-                            self.sendStats(action: "canonical_path_fail")
-                            throw CustomError.cannotUnzip
-                        }
-
-                        try self.extractZipEntry(
-                            archive,
-                            entry: entry,
-                            to: destPath,
-                            root: serialRoot.canonicalBase,
-                            relativePath: relativePath,
-                            bufferSize: bufferSize,
-                            scratch: serialScratch
-                        )
-                        if entry.type == .directory {
-                            processedEntries += 1
-                            if notify && totalEntries > 0 {
-                                let newPercent = self.calcTotalPercent(percent: Int(Double(processedEntries) / Double(totalEntries) * 100), min: 75, max: 81)
-                                if newPercent > unzipPercent {
-                                    unzipPercent = newPercent
-                                    self.notifyDownload(id: id, percent: newPercent)
-                                }
-                            }
-                            return
-                        }
-
-                        // Update progress
-                        processedEntries += 1
-                        if notify && totalEntries > 0 {
-                            let newPercent = self.calcTotalPercent(percent: Int(Double(processedEntries) / Double(totalEntries) * 100), min: 75, max: 81)
-                            if newPercent > unzipPercent {
-                                unzipPercent = newPercent
-                                self.notifyDownload(id: id, percent: newPercent)
-                            }
-                        }
-                    }
-                }
+            if extractedHashes == nil {
+                extractedHashes = try extractEntriesSerially(
+                    archive,
+                    root: destUnZip,
+                    id: id,
+                    notify: notify,
+                    bufferSize: bufferSize,
+                    collectHashes: !hasSymlinks,
+                    unzipPercent: &unzipPercent
+                )
             }
         } catch {
             self.sendStats(action: "unzip_fail")
@@ -3052,11 +3238,11 @@ import UIKit
             throw error
         }
 
-        if try unflatFolder(source: destUnZip, dest: destPersist) {
+        let flattenedDir = try unflatFolder(source: destUnZip, dest: destPersist)
+        if flattenedDir != nil {
             try deleteFolder(source: destUnZip)
         }
 
-        // Cleanup: remove the downloaded/decrypted zip after successful extraction
         do {
             if FileManager.default.fileExists(atPath: sourceZip.path) {
                 try FileManager.default.removeItem(at: sourceZip)
@@ -3065,11 +3251,21 @@ import UIKit
             logger.error("Could not delete source zip")
             logger.debug("Path: \(sourceZip.path), Error: \(error)")
         }
+
+        guard let hashes = extractedHashes else {
+            return nil
+        }
+        return Self.remapFlattenedHashes(hashes, flattenedDirectory: flattenedDir)
     }
 
-    private func populateDeltaCacheAsync(for id: String, manifest: [ManifestEntry]? = nil, sessionKey: String = "") {
+    private func populateDeltaCacheAsync(
+        for id: String,
+        manifest: [ManifestEntry]? = nil,
+        sessionKey: String = "",
+        precomputedHashes: [String: String]? = nil
+    ) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.populateDeltaCache(for: id, manifest: manifest, sessionKey: sessionKey)
+            self?.populateDeltaCache(for: id, manifest: manifest, sessionKey: sessionKey, precomputedHashes: precomputedHashes)
         }
     }
 
@@ -3099,9 +3295,189 @@ import UIKit
         return lookup
     }
 
+    private func linkPendingCacheEntries(_ pending: [(source: URL, destination: URL)]) {
+        guard !pending.isEmpty else { return }
+        if pending.count >= 32 {
+            let workers = min(4, ProcessInfo.processInfo.activeProcessorCount, pending.count)
+            DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                for index in stride(from: worker, to: pending.count, by: workers) {
+                    let item = pending[index]
+                    do {
+                        try linkOrCopyImmutableFile(from: item.source, to: item.destination)
+                    } catch {
+                        logger.debug("Delta cache copy failed: \(item.source.path)")
+                    }
+                }
+            }
+            return
+        }
+        for item in pending {
+            do {
+                try linkOrCopyImmutableFile(from: item.source, to: item.destination)
+            } catch {
+                logger.debug("Delta cache copy failed: \(item.source.path)")
+            }
+        }
+    }
+
+    private func populateDeltaCacheFromPrecomputed(
+        _ precomputed: [String: String],
+        resolvedBundleDir: URL,
+        builtinFolder: URL,
+        builtinFolderExists: Bool,
+        existingCacheNames: inout Set<String>
+    ) {
+        lazy var builtinIndex = self.builtinHashes()
+        var pendingLinks: [(source: URL, destination: URL)] = []
+        pendingLinks.reserveCapacity(precomputed.count)
+        for (relativePath, checksum) in precomputed {
+            if !Self.isSha256Hex(checksum) || Self.hasHiddenPathComponent(relativePath) {
+                continue
+            }
+            guard let fileURL = try? Self.resolvePathInsideDirectory(baseDirectory: resolvedBundleDir, relativePath: relativePath) else {
+                continue
+            }
+            var statBuf = Darwin.stat()
+            guard Darwin.lstat(fileURL.path, &statBuf) == 0,
+                  (statBuf.st_mode & S_IFMT) == S_IFREG else {
+                continue
+            }
+            let cacheName = "\(checksum)_\(fileURL.lastPathComponent)"
+            guard !existingCacheNames.contains(cacheName) else { continue }
+            if builtinFolderExists,
+               let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: relativePath),
+               !Self.builtinPathIsMissing(builtinFilePath),
+               builtinFileMatches(builtinFilePath, expectedHash: checksum, hashes: builtinIndex) {
+                continue
+            }
+            guard existingCacheNames.insert(cacheName).inserted else {
+                continue
+            }
+            pendingLinks.append((source: fileURL, destination: cacheFolder.appendingPathComponent(cacheName)))
+        }
+        linkPendingCacheEntries(pendingLinks)
+    }
+
+    private static func computeFallbackChecksums(for files: [URL], indices: [Int]) -> [Int: String] {
+        guard !indices.isEmpty else { return [:] }
+        let bufferSize = CryptoCipher.checksumBufferBytes()
+        if indices.count < 32 {
+            let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+            defer { scratch.deallocate() }
+            var results: [Int: String] = [:]
+            results.reserveCapacity(indices.count)
+            for idx in indices {
+                results[idx] = CryptoCipher.calcChecksum(filePath: files[idx], buffer: scratch, bufferSize: bufferSize)
+            }
+            return results
+        }
+        let workers = min(4, ProcessInfo.processInfo.activeProcessorCount, indices.count)
+        let lock = NSLock()
+        var hashedPairs: [(Int, String)] = []
+        hashedPairs.reserveCapacity(indices.count)
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+            defer { scratch.deallocate() }
+            var local: [(Int, String)] = []
+            local.reserveCapacity((indices.count / max(1, workers)) + 1)
+            for offset in stride(from: worker, to: indices.count, by: workers) {
+                let idx = indices[offset]
+                local.append((idx, CryptoCipher.calcChecksum(filePath: files[idx], buffer: scratch, bufferSize: bufferSize)))
+            }
+            lock.withLock {
+                hashedPairs.append(contentsOf: local)
+            }
+        }
+        var results: [Int: String] = [:]
+        results.reserveCapacity(hashedPairs.count)
+        for (idx, hash) in hashedPairs {
+            results[idx] = hash
+        }
+        return results
+    }
+
+    private func populateDeltaCacheByScanning(
+        resolvedBundleDir: URL,
+        manifest: [ManifestEntry]?,
+        sessionKey: String,
+        builtinFolder: URL,
+        builtinFolderExists: Bool,
+        existingCacheNames: inout Set<String>
+    ) {
+        guard let enumerator = FileManager.default.enumerator(
+            at: resolvedBundleDir,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let knownEntries = manifestHashLookup(manifest: manifest, sessionKey: sessionKey)
+        let resolvedBundleDirPath = resolvedBundleDir.path
+        let normalizedBundleDirPrefix = resolvedBundleDirPath.hasSuffix("/")
+            ? resolvedBundleDirPath
+            : "\(resolvedBundleDirPath)/"
+
+        var candidateURLs: [URL] = []
+        var candidateRelPaths: [String] = []
+        var candidateKnown: [ManifestLookupEntry?] = []
+        var unhashedIndices: [Int] = []
+        var sawSymlink = false
+        for case let fileURL as URL in enumerator {
+            autoreleasepool {
+                let resourceValues = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                let isSymlink = resourceValues?.isSymbolicLink == true
+                if isSymlink { sawSymlink = true }
+                if resourceValues?.isDirectory == true { return }
+
+                let resolvedFilePath = (sawSymlink || isSymlink || !fileURL.path.hasPrefix(normalizedBundleDirPrefix))
+                    ? fileURL.resolvingSymlinksInPath().path
+                    : fileURL.path
+                guard resolvedFilePath.hasPrefix(normalizedBundleDirPrefix) else { return }
+                let relativePath = String(resolvedFilePath.dropFirst(normalizedBundleDirPrefix.count))
+                let knownEntry = knownEntries[relativePath]
+                let idx = candidateURLs.count
+                candidateURLs.append(fileURL)
+                candidateRelPaths.append(relativePath)
+                candidateKnown.append(knownEntry)
+                if knownEntry == nil { unhashedIndices.append(idx) }
+            }
+        }
+
+        let computedHashes = Self.computeFallbackChecksums(for: candidateURLs, indices: unhashedIndices)
+        lazy var builtinIndex = self.builtinHashes()
+        var pendingLinks: [(source: URL, destination: URL)] = []
+        pendingLinks.reserveCapacity(candidateURLs.count)
+        for idx in 0..<candidateURLs.count {
+            let checksum = candidateKnown[idx]?.hash ?? computedHashes[idx] ?? ""
+            if checksum.isEmpty { continue }
+            let fileURL = candidateURLs[idx]
+            let cacheName = "\(checksum)_\(fileURL.lastPathComponent)"
+            guard !existingCacheNames.contains(cacheName) else { continue }
+            let builtinLookupName = candidateKnown[idx]?.originalFileName ?? candidateRelPaths[idx]
+            if builtinFolderExists,
+               let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: builtinLookupName),
+               manifest != nil || !Self.builtinPathIsMissing(builtinFilePath),
+               builtinFileMatches(builtinFilePath, expectedHash: checksum, hashes: builtinIndex) {
+                continue
+            }
+            guard existingCacheNames.insert(cacheName).inserted else { continue }
+            pendingLinks.append((source: fileURL, destination: cacheFolder.appendingPathComponent(cacheName)))
+        }
+        linkPendingCacheEntries(pendingLinks)
+    }
+
     /// `manifest` must only contain entries the caller already checksum-verified
     /// (as `downloadManifest` does) — the hashes are trusted as-is, not re-checked.
-    func populateDeltaCache(for id: String, manifest: [ManifestEntry]? = nil, sessionKey: String = "") {
+    /// `precomputedHashes` (from inline SHA-256 during ZIP extraction) avoids re-reading
+    /// and re-hashing every extracted file on disk.
+    func populateDeltaCache(
+        for id: String,
+        manifest: [ManifestEntry]? = nil,
+        sessionKey: String = "",
+        precomputedHashes: [String: String]? = nil
+    ) {
+        let effectivePrecomputed = precomputedHashes ?? (manifest == nil ? takeExtractedHashes(for: id) : nil)
         let bundleDir: URL
         do {
             bundleDir = try self.getBundleDirectory(id: id)
@@ -3110,12 +3486,10 @@ import UIKit
             return
         }
         let fileManager = FileManager.default
-
         guard fileManager.fileExists(atPath: bundleDir.path) else {
             logger.debug("Skip delta cache population: bundle dir missing")
             return
         }
-
         do {
             try fileManager.createDirectory(at: cacheFolder, withIntermediateDirectories: true, attributes: nil)
         } catch {
@@ -3124,67 +3498,29 @@ import UIKit
         }
 
         let resolvedBundleDir = bundleDir.resolvingSymlinksInPath()
-        guard let enumerator = fileManager.enumerator(at: resolvedBundleDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+        let builtinFolder = self.builtinFolderURL()
+        let builtinFolderExists = fileManager.fileExists(atPath: builtinFolder.path)
+        var existingCacheNames = Self.listDirectoryEntryNames(atPath: cacheFolder.path)
+
+        if let precomputed = effectivePrecomputed, manifest == nil {
+            populateDeltaCacheFromPrecomputed(
+                precomputed,
+                resolvedBundleDir: resolvedBundleDir,
+                builtinFolder: builtinFolder,
+                builtinFolderExists: builtinFolderExists,
+                existingCacheNames: &existingCacheNames
+            )
             return
         }
 
-        let knownEntries = manifestHashLookup(manifest: manifest, sessionKey: sessionKey)
-        let builtinFolder = self.builtinFolderURL()
-        let resolvedBundleDirPath = resolvedBundleDir.path
-        let normalizedBundleDirPrefix = resolvedBundleDirPath.hasSuffix("/")
-            ? resolvedBundleDirPath
-            : "\(resolvedBundleDirPath)/"
-
-        var checkCacheFirst = true
-        for case let fileURL as URL in enumerator {
-            autoreleasepool {
-                let resourceValues = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
-                if resourceValues?.isDirectory == true {
-                    return
-                }
-
-                let resolvedFilePath = fileURL.resolvingSymlinksInPath().path
-                guard Self.pathHasUTF8Prefix(resolvedFilePath, prefix: normalizedBundleDirPrefix) else {
-                    return
-                }
-                let relativePath = String(decoding: resolvedFilePath.utf8.dropFirst(normalizedBundleDirPrefix.utf8.count), as: UTF8.self)
-                let knownEntry = knownEntries[relativePath]
-
-                let checksum = knownEntry?.hash ?? CryptoCipher.calcChecksum(filePath: fileURL)
-                if checksum.isEmpty {
-                    return
-                }
-
-                // New ZIP filenames can miss both sources. Keep checking the cache first until
-                // an actual builtin candidate needs the hash table, then avoid extra probes.
-                lazy var cacheFile = cacheFolder.appendingPathComponent("\(checksum)_\(fileURL.lastPathComponent)", isDirectory: false)
-                if checkCacheFirst && fileManager.fileExists(atPath: cacheFile.path) {
-                    return
-                }
-
-                // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
-                // so there's no need to also duplicate this file into the delta cache
-                let builtinLookupName = knownEntry?.originalFileName ?? relativePath
-                if let builtinFilePath = try? Self.resolveManifestTargetPath(baseDirectory: builtinFolder, fileName: builtinLookupName),
-                   !checkCacheFirst || manifest != nil || !Self.builtinPathIsMissing(builtinFilePath) {
-                    checkCacheFirst = false
-                    if builtinFileMatches(builtinFilePath, expectedHash: checksum) {
-                        return
-                    }
-                }
-
-                // A download may have finished during the builtin lookup.
-                if fileManager.fileExists(atPath: cacheFile.path) {
-                    return
-                }
-
-                do {
-                    try linkOrCopyImmutableFile(from: fileURL, to: cacheFile)
-                } catch {
-                    logger.debug("Delta cache copy failed: \(fileURL.path)")
-                }
-            }
-        }
+        populateDeltaCacheByScanning(
+            resolvedBundleDir: resolvedBundleDir,
+            manifest: manifest,
+            sessionKey: sessionKey,
+            builtinFolder: builtinFolder,
+            builtinFolderExists: builtinFolderExists,
+            existingCacheNames: &existingCacheNames
+        )
     }
 
     // Leave symlinks and inconclusive errors to the normal builtin verifier.
@@ -5598,13 +5934,15 @@ import UIKit
         } else {
             linkSource = source.resolvingSymlinksInPath().path
         }
+        if Darwin.clonefile(linkSource, destination.path, 0) == 0 { return }
         if Darwin.link(linkSource, destination.path) == 0 { return }
         let manager = FileManager.default
         let parent = destination.deletingLastPathComponent()
         try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        if Darwin.clonefile(linkSource, destination.path, 0) == 0 { return }
         if Darwin.link(linkSource, destination.path) == 0 { return }
         let temp = parent.appendingPathComponent("capgo-link-\(UUID().uuidString).tmp")
-        guard Darwin.link(linkSource, temp.path) == 0 else {
+        guard Darwin.clonefile(linkSource, temp.path, 0) == 0 || Darwin.link(linkSource, temp.path) == 0 else {
             try copyItemAtomically(from: URL(fileURLWithPath: linkSource), to: destination)
             return
         }
@@ -6199,9 +6537,11 @@ import UIKit
         do {
             logger.info("Downloading: 80% (unzipping)")
             try self.saveDownloaded(sourceZip: finalPath, id: id, base: self.libraryDir.appendingPathComponent(self.bundleDirectory), notify: true)
-            self.populateDeltaCacheAsync(for: id)
+            let extractedHashes = self.takeExtractedHashes(for: id)
+            self.populateDeltaCacheAsync(for: id, precomputedHashes: extractedHashes)
 
         } catch CustomError.insufficientDiskSpace {
+            _ = self.takeExtractedHashes(for: id)
             logger.warn("Insufficient disk space to extract bundle; deferring update without charging automatic retry cap")
             if let chargedVersion = retryChargeReceipt.chargedVersion {
                 self.refundIncompleteDownloadRetry(version: chargedVersion)
@@ -6212,6 +6552,7 @@ import UIKit
             self.removeDeferredDownloadingRecord(id: id)
             throw CustomError.insufficientDiskSpace
         } catch {
+            _ = self.takeExtractedHashes(for: id)
             logger.error("Failed to unzip file")
             logger.debug("Error: \(error)")
             self.markInterruptedDownloadBundle(bundleId: id)
@@ -6707,6 +7048,7 @@ import UIKit
     public func delete(id: String, removeInfo: Bool) -> Bool {
         self.deleteLock.lock()
         defer { self.deleteLock.unlock() }
+        _ = self.takeExtractedHashes(for: id)
 
         let destPersist: URL
         do {
