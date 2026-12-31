@@ -30,6 +30,7 @@ import androidx.work.Data;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 import androidx.work.WorkerParameters;
+import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginConfig;
 import com.google.common.util.concurrent.ListenableFuture;
 import java.io.ByteArrayInputStream;
@@ -1224,6 +1225,51 @@ public class AndroidCoreHardeningTest {
         assertTrue(err.getCause().getMessage().contains("maximum uncompressed size"));
         assertFalse("targetDirectory must be cleaned up on directory inflation failure", bombTarget.exists());
         updater.shutdown(false);
+    }
+
+    @Test
+    public void setNextNotifiesListenersWithBundleAsJSObject() throws Exception {
+        File docs = temporary.newFolder("docs-set-next-payload");
+        File bundleDir = new File(new File(docs, "versions"), "nextPayl01");
+        assertTrue(bundleDir.mkdirs());
+        assertTrue(new File(bundleDir, "index.html").createNewFile());
+
+        SharedPreferences prefs = mock(SharedPreferences.class);
+        SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+        when(editor.putString(anyString(), anyString())).thenReturn(editor);
+        when(editor.commit()).thenReturn(true);
+        BundleInfo existing = new BundleInfo("nextPayl01", "1.2.3", BundleStatus.SUCCESS, new Date(), "");
+        when(prefs.getString("nextPayl01_info", "")).thenReturn(existing.toString());
+        when(prefs.getString("serverBasePath", "public")).thenReturn("public");
+        when(prefs.edit()).thenReturn(editor);
+
+        List<String> events = new ArrayList<>();
+        AtomicReference<Map<String, Object>> payload = new AtomicReference<>();
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test")) {
+            @Override
+            void notifyListeners(final String id, final Map<String, Object> res) {
+                events.add(id);
+                payload.set(res);
+            }
+        };
+        updater.documentsDir = docs;
+        updater.prefs = prefs;
+        updater.CAP_SERVER_PATH = "serverBasePath";
+
+        try {
+            assertTrue(updater.setNextBundle("nextPayl01"));
+
+            assertEquals(Collections.singletonList("setNext"), events);
+            // A raw Map is stringified by the Capacitor bridge instead of reaching JS as an object.
+            Object bundle = payload.get().get("bundle");
+            assertTrue("setNext bundle payload must be a JSObject", bundle instanceof JSObject);
+            JSObject bundleJson = (JSObject) bundle;
+            assertEquals("nextPayl01", bundleJson.getString("id"));
+            assertEquals("1.2.3", bundleJson.getString("version"));
+            assertEquals("pending", bundleJson.getString("status"));
+        } finally {
+            updater.shutdown(false);
+        }
     }
 
     @Test
