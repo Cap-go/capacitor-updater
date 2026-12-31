@@ -198,8 +198,11 @@ public class AsyncBundleDeletionTest {
         populateBundle(updater, id, 10);
 
         // Simulate orphaned trash folders left behind by a previous process kill/OOM.
-        final File orphanedBundleTrash = new File(docs, CapgoUpdater.TRASH_PREFIX + "orphan-bundle-crash");
-        final File orphanedCacheTrash = new File(cache, CapgoUpdater.TRASH_PREFIX + "orphan-cache-crash");
+        final File orphanedBundleTrash = new File(docs, CapgoUpdater.TRASH_PREFIX + java.util.UUID.randomUUID());
+        final File orphanedCacheTrash = new File(cache, CapgoUpdater.TRASH_PREFIX + java.util.UUID.randomUUID());
+        // App-owned neighbor that only shares the prefix must survive the sweep.
+        final File appOwnedNeighbor = new File(docs, CapgoUpdater.TRASH_PREFIX + "app-owned");
+        assertTrue(appOwnedNeighbor.mkdirs());
         assertTrue(orphanedBundleTrash.mkdirs());
         assertTrue(orphanedCacheTrash.mkdirs());
         Files.write(new File(orphanedBundleTrash, "stale.js").toPath(), "stale".getBytes(StandardCharsets.UTF_8));
@@ -229,6 +232,7 @@ public class AsyncBundleDeletionTest {
             updater.cleanupOrphanedTempFolders(null);
             assertFalse("Orphaned bundle trash must be swept on startup", orphanedBundleTrash.exists());
             assertFalse("Orphaned cache trash must be swept on startup", orphanedCacheTrash.exists());
+            assertTrue("App-owned prefix neighbor must survive the sweep", appOwnedNeighbor.exists());
             assertTrue("In-flight trash folder must be skipped by concurrent sweep", inFlightTrash.get().exists());
         } finally {
             allowUnlink.countDown();
@@ -526,6 +530,101 @@ public class AsyncBundleDeletionTest {
             allowUnlink.countDown();
         }
         assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+    }
+
+    @Test
+    public void zipZeroUsableSpaceStillDrainsAndRechecksBeforeExtracting() throws Exception {
+        final File docs = temporary.newFolder("docs-zip-zero");
+        final AtomicBoolean freed = new AtomicBoolean(false);
+        final AtomicInteger usableChecks = new AtomicInteger(0);
+        final File spyDocs = spy(docs);
+        doAnswer((inv) -> {
+            usableChecks.incrementAndGet();
+            return freed.get() ? DownloadService.MIN_ZIP_FREE_BYTES * 8L : 0L;
+        })
+            .when(spyDocs)
+            .getUsableSpace();
+
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final String id = "bundleZ000";
+        populateBundle(updater, id, 10);
+
+        final CountDownLatch unlinkStarted = new CountDownLatch(1);
+        final CountDownLatch allowUnlink = new CountDownLatch(1);
+        CapgoUpdater.asyncDeleteBeforeUnlinkHookForTesting = (trashDir) -> {
+            unlinkStarted.countDown();
+            try {
+                assertTrue(allowUnlink.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            freed.set(true);
+        };
+
+        try {
+            assertTrue(updater.delete(id, true, false));
+            assertTrue(unlinkStarted.await(5, TimeUnit.SECONDS));
+            // Trash still counts as pending (not yet freed) while the unlink is blocked.
+            assertTrue(CapgoUpdater.hasPendingBundleDeletions());
+
+            final Thread releaser = new Thread(() -> {
+                try {
+                    Thread.sleep(60L);
+                } catch (InterruptedException ignored) {}
+                allowUnlink.countDown();
+            });
+            final File dummyZip = new File(docs, "dummy-zero.zip");
+            Files.write(dummyZip.toPath(), new byte[] { 1, 2, 3, 4 });
+            releaser.start();
+            try {
+                updater.unzip("u-zero", dummyZip, "capgo_unzip_zero", 4096, () -> false);
+            } catch (Exception ignored) {
+                // The dummy archive is invalid; only the drain/recheck ordering matters here.
+            }
+            releaser.join(5_000L);
+            assertTrue("Zero usable bytes must wait for pending trash to be freed", freed.get());
+            assertTrue("Free space must be re-checked after the drain", usableChecks.get() >= 2);
+            assertFalse(CapgoUpdater.hasPendingBundleDeletions());
+        } finally {
+            allowUnlink.countDown();
+        }
+    }
+
+    @Test
+    public void relaunchSweepRecoversPartialTrashLeftByKillDuringUnlinkIdempotently() throws Exception {
+        final File docs = temporary.newFolder("docs-kill");
+        final File cache = temporary.newFolder("cache-kill");
+
+        // Simulate a process kill mid-unlink: a renamed-aside trash folder with a partially deleted tree.
+        final File partialTrash = new File(docs, CapgoUpdater.TRASH_PREFIX + java.util.UUID.randomUUID());
+        final File nested = new File(partialTrash, "assets/js");
+        assertTrue(nested.mkdirs());
+        Files.write(new File(nested, "left.js").toPath(), "left".getBytes(StandardCharsets.UTF_8));
+        assertTrue(new File(partialTrash, "assets/empty-dir").mkdirs());
+        final File partialCacheTrash = new File(cache, CapgoUpdater.TRASH_PREFIX + java.util.UUID.randomUUID());
+        assertTrue(partialCacheTrash.mkdirs());
+        // A symlink inside trash must be unlinked, never followed.
+        final File outside = temporary.newFolder("outside-kill");
+        final File outsideFile = new File(outside, "keep.txt");
+        Files.write(outsideFile.toPath(), "keep".getBytes(StandardCharsets.UTF_8));
+        Files.createSymbolicLink(new File(partialTrash, "link-out").toPath(), outside.toPath());
+
+        // "Relaunch": a fresh updater instance on the same directories.
+        final CapgoUpdater relaunched = makeUpdater(docs, cache, new ConcurrentHashMap<>());
+        for (final BundleInfo listed : relaunched.list(true)) {
+            assertFalse("list() must never expose trash folders", listed.getId().startsWith(CapgoUpdater.TRASH_PREFIX));
+        }
+        relaunched.cleanupOrphanedTempFolders(null);
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+        assertFalse("Partial trash must be removed on relaunch", partialTrash.exists());
+        assertFalse(partialCacheTrash.exists());
+        assertTrue("Symlink targets outside the sandbox must survive", outsideFile.exists());
+
+        // Idempotent: a second sweep (e.g. another relaunch) is a no-op and does not throw.
+        relaunched.cleanupOrphanedTempFolders(null);
+        assertTrue(CapgoUpdater.drainPendingBundleDeletions(10_000L));
+        assertFalse(partialTrash.exists());
+        assertTrue(outsideFile.exists());
     }
 
     @Test

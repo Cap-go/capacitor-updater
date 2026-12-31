@@ -130,6 +130,15 @@ public class CapgoUpdater {
     private static final String bundleDirectory = "versions";
     private static final String TEMP_UNZIP_PREFIX = "capgo_unzip_";
     static final String TRASH_PREFIX = "capgo_trash_";
+    private static final java.util.regex.Pattern TRASH_NAME_PATTERN = java.util.regex.Pattern.compile(
+        "capgo_trash_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    );
+
+    /** Only {@code capgo_trash_<uuid>} names are updater-owned; app folders that merely share the prefix are kept. */
+    static boolean isUpdaterTrashFolderName(final String name) {
+        return name != null && TRASH_NAME_PATTERN.matcher(name).matches();
+    }
+
     static final long DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS = 30_000L;
     private static final long ASYNC_DELETE_DRAIN_POLL_SLICE_MS = 100L;
     private static final Set<String> inFlightTrashPaths = ConcurrentHashMap.newKeySet();
@@ -2362,7 +2371,8 @@ public class CapgoUpdater {
             long usableSpace = this.documentsDir.getUsableSpace();
             final long zipLength = zipFile != null && zipFile.exists() ? zipFile.length() : 0L;
             final long lowSpaceThreshold = Math.max(DownloadService.MIN_ZIP_FREE_BYTES, zipLength > 0L ? zipLength * 4L : 0L);
-            if (usableSpace > 0 && usableSpace < lowSpaceThreshold && hasPendingBundleDeletions()) {
+            // Zero usable bytes must still drain: async trash may be about to release the needed blocks.
+            if (usableSpace >= 0 && usableSpace < lowSpaceThreshold && hasPendingBundleDeletions()) {
                 drainPendingBundleDeletions(DEFAULT_ASYNC_DELETE_DRAIN_TIMEOUT_MS, stopped);
                 if (stopped != null && stopped.getAsBoolean()) {
                     throw new CancellationException();
@@ -5137,7 +5147,7 @@ public class CapgoUpdater {
 
             final String folderName = entry.getName();
             final boolean isTempUnzip = includeTempUnzip && folderName.startsWith(TEMP_UNZIP_PREFIX);
-            final boolean isTrash = folderName.startsWith(TRASH_PREFIX);
+            final boolean isTrash = isUpdaterTrashFolderName(folderName);
 
             if (!isTempUnzip && !isTrash) {
                 continue;

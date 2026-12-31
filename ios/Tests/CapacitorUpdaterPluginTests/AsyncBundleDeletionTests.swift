@@ -160,8 +160,12 @@ final class AsyncBundleDeletionTests: XCTestCase {
 
         let noCloudDir = updater.bundleTrashParentDirectory()
         try fileManager.createDirectory(at: noCloudDir, withIntermediateDirectories: true)
-        let orphanBundleTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)orphan-bundle-\(UUID().uuidString)")
-        let orphanCacheTrash = cachesDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)orphan-cache-\(UUID().uuidString)")
+        let orphanBundleTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)\(UUID().uuidString)")
+        let orphanCacheTrash = cachesDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)\(UUID().uuidString)")
+        // App-owned neighbors that only share the prefix must survive the sweep.
+        let appOwnedNeighbor = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)app-owned")
+        try fileManager.createDirectory(at: appOwnedNeighbor, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: appOwnedNeighbor) }
         try fileManager.createDirectory(at: orphanBundleTrash, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: orphanCacheTrash, withIntermediateDirectories: true)
         try Data("stale".utf8).write(to: orphanBundleTrash.appendingPathComponent("stale.js"))
@@ -183,6 +187,7 @@ final class AsyncBundleDeletionTests: XCTestCase {
         updater.cleanupOrphanedTempFolders(threadToCheck: nil)
         XCTAssertFalse(fileManager.fileExists(atPath: orphanBundleTrash.path))
         XCTAssertFalse(fileManager.fileExists(atPath: orphanCacheTrash.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: appOwnedNeighbor.path))
         XCTAssertTrue(fileManager.fileExists(atPath: activeTrash.path))
 
         gate.release()
@@ -378,5 +383,47 @@ extension AsyncBundleDeletionTests {
         XCTAssertTrue(CapgoUpdater.isMissingFileError(posixEnoent))
         XCTAssertTrue(CapgoUpdater.isMissingFileError(wrapped))
         XCTAssertFalse(CapgoUpdater.isMissingFileError(permissionDenied))
+    }
+}
+
+extension AsyncBundleDeletionTests {
+    func testRelaunchSweepRecoversPartialTrashLeftByKillDuringUnlinkIdempotently() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+        let noCloudDir = updater.bundleTrashParentDirectory()
+        try fileManager.createDirectory(at: noCloudDir, withIntermediateDirectories: true)
+
+        // Simulate a process kill mid-unlink: a renamed-aside trash folder with a partially deleted tree.
+        let partialTrash = noCloudDir.appendingPathComponent("\(CapgoUpdater.trashPrefix)\(UUID().uuidString)")
+        try fileManager.createDirectory(at: partialTrash.appendingPathComponent("assets/js"), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: partialTrash.appendingPathComponent("assets/empty-dir"), withIntermediateDirectories: true)
+        try Data("left".utf8).write(to: partialTrash.appendingPathComponent("assets/js/left.js"))
+        let outsideDir = tempRoot.appendingPathComponent("outside-kill", isDirectory: true)
+        try fileManager.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        let outsideFile = outsideDir.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: outsideFile)
+        try fileManager.createSymbolicLink(at: partialTrash.appendingPathComponent("link-out"), withDestinationURL: outsideDir)
+        defer { try? fileManager.removeItem(at: partialTrash) }
+
+        for listed in updater.list(raw: true) {
+            XCTAssertFalse(listed.getId().hasPrefix(CapgoUpdater.trashPrefix))
+        }
+        updater.cleanupOrphanedTempFolders(threadToCheck: nil)
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        XCTAssertFalse(fileManager.fileExists(atPath: partialTrash.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: outsideFile.path), "symlink targets outside the sandbox must survive")
+
+        // Idempotent second sweep (another relaunch).
+        updater.cleanupOrphanedTempFolders(threadToCheck: nil)
+        XCTAssertTrue(CapgoUpdater.drainPendingBundleDeletions(timeout: 10))
+        XCTAssertTrue(fileManager.fileExists(atPath: outsideFile.path))
+    }
+
+    func testUpdaterTrashFolderNameRequiresUUIDSuffix() {
+        XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName("\(CapgoUpdater.trashPrefix)\(UUID().uuidString)"))
+        XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName("\(CapgoUpdater.trashPrefix)\(UUID().uuidString.lowercased())"))
+        XCTAssertFalse(CapgoUpdater.isUpdaterTrashFolderName("\(CapgoUpdater.trashPrefix)app-owned"))
+        XCTAssertFalse(CapgoUpdater.isUpdaterTrashFolderName(CapgoUpdater.trashPrefix))
+        XCTAssertFalse(CapgoUpdater.isUpdaterTrashFolderName("other_\(UUID().uuidString)"))
     }
 }

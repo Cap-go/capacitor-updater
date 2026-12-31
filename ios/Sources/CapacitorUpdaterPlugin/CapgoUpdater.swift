@@ -6360,6 +6360,14 @@ import UIKit
         return canonicalTrashPath(parent: url.deletingLastPathComponent(), name: url.lastPathComponent)
     }
 
+    /// Only `capgo_trash_<UUID>` names are updater-owned; app folders that merely share the prefix are left alone.
+    static func isUpdaterTrashFolderName(_ name: String) -> Bool {
+        guard name.hasPrefix(trashPrefix) else {
+            return false
+        }
+        return UUID(uuidString: String(name.dropFirst(trashPrefix.count))) != nil
+    }
+
     static func isTrashPathInFlight(_ url: URL) -> Bool {
         let key = canonicalTrashPath(for: url)
         asyncDeleteLock.lock()
@@ -6378,9 +6386,7 @@ import UIKit
         if DispatchQueue.getSpecific(key: asyncDeleteQueueKey) != nil {
             return true
         }
-        if !hasPendingBundleDeletions() {
-            return true
-        }
+        // The group (left after the worker's teardown) is the completion barrier; the pending count drops earlier.
         return asyncDeleteGroup.wait(timeout: .now() + max(0, timeout)) == .success
     }
 
@@ -6781,7 +6787,7 @@ import UIKit
             return nil
         }
         let folderName = url.lastPathComponent
-        if folderName.hasPrefix(Self.trashPrefix) {
+        if Self.isUpdaterTrashFolderName(folderName) {
             return Self.isTrashPathInFlight(url) ? nil : .trash
         }
         if allowTempUnzip && folderName.hasPrefix(TEMP_UNZIP_PREFIX) {
