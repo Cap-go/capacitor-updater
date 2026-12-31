@@ -622,9 +622,7 @@ public class HeadlessUpdateWorker extends Worker {
         updater.versionCode = versionCode;
         updater.versionOs = Build.VERSION.RELEASE;
 
-        String appId = InternalUtils.getPackageName(context.getPackageManager(), context.getPackageName());
-        appId = InternalUtils.getRootConfigString(context, "appId", appId);
-        updater.appId = config.getString("appId", appId);
+        updater.appId = CapacitorUpdaterPlugin.resolveAppId(context, config, packageInfo);
         updater.setPublicKey(config.getString("publicKey", ""));
         // Same default as CapacitorUpdaterPlugin#load: on unless the app opts out or is a preview container.
         updater.builtinMinimum = CapacitorUpdaterPlugin.builtinMinimumFromConfig(config, config.getBoolean("allowPreview", false));
