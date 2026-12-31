@@ -824,7 +824,7 @@ import UIKit
         return String((0..<length).map { _ in letters.randomElement()! })
     }
 
-    private func requireSessionKeyForEncryptedUpdate(sessionKey: String, versionName: String? = nil) throws {
+    func requireSessionKeyForEncryptedUpdate(sessionKey: String, versionName: String? = nil) throws {
         if !self.publicKey.isEmpty && !CryptoCipher.isValidSessionKey(sessionKey) {
             logger.error("Public key present but no valid session key provided")
             self.sendStats(action: "session_key_required", versionName: versionName)
@@ -836,24 +836,36 @@ import UIKit
         }
     }
 
+    /// Orders the `MAJOR.MINOR.PATCH` cores used by `builtinMinimum` (prerelease and build metadata ignored,
+    /// missing minor/patch count as 0). Returns nil when either version does not parse, so the gate is skipped.
+    static func compareBuiltinMinimumCore(_ bundle: String, _ native: String) -> ComparisonResult? {
+        // Build metadata (+...) never takes part in ordering, and may contain dots the parser rejects.
+        let bundleCore = String(bundle.split(separator: "+", maxSplits: 1).first ?? "")
+        let nativeCore = String(native.split(separator: "+", maxSplits: 1).first ?? "")
+        guard let parsedBundle = try? CapgoSemanticVersion(bundleCore),
+              let parsedNative = try? CapgoSemanticVersion(nativeCore) else {
+            return nil
+        }
+        // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
+        let bundleVersion = CapgoSemanticVersion(major: parsedBundle.major, minor: parsedBundle.minor, patch: parsedBundle.patch)
+        let nativeVersion = CapgoSemanticVersion(major: parsedNative.major, minor: parsedNative.minor, patch: parsedNative.patch)
+        if bundleVersion < nativeVersion {
+            return .orderedAscending
+        }
+        return bundleVersion == nativeVersion ? .orderedSame : .orderedDescending
+    }
+
     /// `builtinMinimum`: refuse any bundle version lower than the native app version (`versionBuild`).
     /// Versions that do not parse as semver skip the check so odd native version strings never block updates.
     func requireVersionNotBelowBuiltin(_ version: String) throws {
         guard self.builtinMinimum else {
             return
         }
-        // Build metadata (+...) never takes part in ordering, and may contain dots the parser rejects.
-        let bundleCore = String(version.split(separator: "+", maxSplits: 1).first ?? "")
-        let nativeCore = String(self.versionBuild.split(separator: "+", maxSplits: 1).first ?? "")
-        guard let parsedBundle = try? CapgoSemanticVersion(bundleCore),
-              let parsedNative = try? CapgoSemanticVersion(nativeCore) else {
+        guard let order = Self.compareBuiltinMinimumCore(version, self.versionBuild) else {
             logger?.debug("builtinMinimum skipped: cannot parse bundle version \(version) or native version \(self.versionBuild)")
             return
         }
-        // Only major.minor.patch matter: a prerelease bundle at the native version is not a rollback.
-        let bundleVersion = CapgoSemanticVersion(major: parsedBundle.major, minor: parsedBundle.minor, patch: parsedBundle.patch)
-        let nativeVersion = CapgoSemanticVersion(major: parsedNative.major, minor: parsedNative.minor, patch: parsedNative.patch)
-        if bundleVersion < nativeVersion {
+        if order == .orderedAscending {
             logger?.error("Bundle version \(version) is below native version \(self.versionBuild) (builtinMinimum)")
             self.sendStats(action: "version_below_native", versionName: version)
             throw NSError(

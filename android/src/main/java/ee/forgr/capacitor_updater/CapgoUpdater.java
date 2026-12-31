@@ -1280,7 +1280,7 @@ public class CapgoUpdater {
         this.cachedKeyId = CryptoCipher.calcKeyId(publicKey);
     }
 
-    private void requireSessionKeyForEncryptedUpdate(final String sessionKey) throws IOException {
+    void requireSessionKeyForEncryptedUpdate(final String sessionKey) throws IOException {
         if (!this.publicKey.isEmpty() && !CryptoCipher.isValidSessionKey(sessionKey)) {
             logger.error("Public key present but no valid session key provided");
             this.sendStats("session_key_required");
