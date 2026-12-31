@@ -52,7 +52,6 @@ public class StatsRetryBackoffTest {
     /** Runs on the server while a stats request is in flight. */
     private volatile Runnable whileSending = () -> {};
     private volatile MockResponse response = new MockResponse().setResponseCode(200);
-    private volatile int updateStatus = 200;
     private MockWebServer server;
     private OkHttpClient originalClient;
     private File directory;
@@ -79,7 +78,7 @@ public class StatsRetryBackoffTest {
             new Dispatcher() {
                 @Override
                 public MockResponse dispatch(final RecordedRequest request) {
-                    if (!"/stats".equals(request.getPath())) return new MockResponse().setResponseCode(updateStatus).setBody("{}");
+                    if (!"/stats".equals(request.getPath())) return new MockResponse().setResponseCode(200).setBody("{}");
                     try {
                         final JSONArray events = new JSONArray(request.getBody().clone().readUtf8());
                         received.add(eventField(events, "action"));
@@ -245,6 +244,18 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
+    public void eventsQueuedDuringRetryAfterAreSaved() throws Exception {
+        response = new MockResponse().setResponseCode(429).setHeader("Retry-After", "60");
+        final CapgoUpdater updater = newUpdater();
+        updater.enqueuePendingStatsEventForTests("old");
+        tick(updater);
+        updater.enqueuePendingStatsEventForTests("new");
+        tick(updater);
+        assertEquals("saving must not send", 1, attempts.get());
+        assertEquals(List.of("old", "new"), persistedActions());
+    }
+
+    @Test
     public void eventsQueuedDuringBackoffSurviveAnAppKill() throws Exception {
         response = new MockResponse().setResponseCode(500);
         final CapgoUpdater updater = newUpdater();
@@ -294,22 +305,50 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
-    public void failedSendDoesNotRewriteTheUnchangedFile() throws Exception {
+    public void waitingTicksDoNotRewriteTheUnchangedFile() throws Exception {
         response = new MockResponse().setResponseCode(500);
-        whileSending = () -> assertTrue(pendingFile().setLastModified(1_000_000L));
         final CapgoUpdater updater = newUpdater();
         updater.enqueuePendingStatsEventForTests("a");
-        for (int i = 0; i < 60; i++) {
-            tick(updater);
-            assertEquals("the write before the POST already saved this batch", 1_000_000L, pendingFile().lastModified());
-        }
-        assertTrue(attempts.get() > 1);
+        ticks(updater, 600);
+        waitForBackoffStart(updater);
+        final int before = attempts.get();
+        assertTrue(pendingFile().setLastModified(1_000_000L));
+        ticks(updater, 20);
+        assertEquals("nothing may be sent while waiting", before, attempts.get());
+        assertEquals("nothing new to save while waiting", 1_000_000L, pendingFile().lastModified());
 
         updater.enqueuePendingStatsEventForTests("b");
-        whileSending = () -> {};
         tick(updater);
         assertNotEquals(1_000_000L, pendingFile().lastModified());
         assertEquals(List.of("a", "b"), persistedActions());
+    }
+
+    @Test
+    public void batchSurvivesAnotherWriterDuringAFailedSendAndAnAppKill() throws Exception {
+        response = new MockResponse().setResponseCode(500);
+        final CapgoUpdater updater = newUpdater();
+        final CapgoUpdater older = newUpdater();
+        final List<List<String>> replaced = new CopyOnWriteArrayList<>();
+        whileSending = () -> {
+            older.shutdown(true);
+            try {
+                replaced.add(persistedActions());
+            } catch (final Exception e) {
+                throw new IllegalStateException(e);
+            }
+        };
+        updater.enqueuePendingStatsEventForTests("a");
+        tick(updater);
+        assertEquals("the other writer must have erased the batch", List.of(List.of()), replaced);
+
+        // No shutdown: the process just dies before the retry.
+        whileSending = () -> {};
+        received.clear();
+        response = new MockResponse().setResponseCode(200);
+        final CapgoUpdater restarted = newUpdater();
+        restarted.restorePendingStats();
+        tick(restarted);
+        assertEquals(List.of(List.of("a")), received);
     }
 
     @Test
@@ -381,21 +420,15 @@ public class StatsRetryBackoffTest {
     }
 
     @Test
-    public void successfulUpdateCheckEndsTheBackoffButAFailedOneDoesNot() throws Exception {
+    public void successfulUpdatePollingDoesNotDefeatTheBackoff() throws Exception {
         response = new MockResponse().setResponseCode(500);
         final CapgoUpdater updater = newUpdater();
         updater.enqueuePendingStatsEventForTests("a");
-        ticks(updater, 300);
-        waitForBackoffStart(updater);
-        final int before = received.size();
-        updateStatus = 500;
-        checkForUpdate(updater);
-        tick(updater);
-        assertEquals(before, received.size());
-        updateStatus = 200;
-        checkForUpdate(updater);
-        tick(updater);
-        assertEquals(before + 1, received.size());
+        for (int i = 0; i < 60; i++) {
+            checkForUpdate(updater);
+            tick(updater);
+        }
+        assertTrue("stats requests " + received.size(), received.size() >= 5 && received.size() <= 9);
     }
 
     @Test
@@ -422,17 +455,19 @@ public class StatsRetryBackoffTest {
         final String key = "capgo_recovered_failure_attempt01";
         response = new MockResponse().setResponseCode(500);
         final CapgoUpdater updater = newUpdater();
+        updater.enqueuePendingStatsEventForTests("a");
+        ticks(updater, 600);
+        waitForBackoffStart(updater);
         // A failed write keeps the preference as the source of truth.
         updater.documentsDir = new File(directory, "missing/dir");
         updater.prefs.edit().putString(key, "3.0.0").commit();
         updater.reconcileInterruptedDownloadsOnLaunch();
         assertTrue(updater.prefs.contains(key));
-        updater.enqueuePendingStatsEventForTests("a");
-        tick(updater);
-        assertEquals(List.of(List.of("a")), received);
 
+        final int before = attempts.get();
         updater.documentsDir = directory;
         tick(updater);
+        assertEquals("the tick must be inside an active backoff", before, attempts.get());
         assertFalse("the handoff must finish on the next tick", updater.prefs.contains(key));
         final List<String> saved = persistedActions();
         Collections.sort(saved);
