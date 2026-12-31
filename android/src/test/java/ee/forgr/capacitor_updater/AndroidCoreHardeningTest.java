@@ -3177,7 +3177,8 @@ public class AndroidCoreHardeningTest {
             0,
             observe,
             () -> {},
-            failed
+            failed,
+            false
         );
     }
 
@@ -8642,7 +8643,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -8741,7 +8743,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -8829,7 +8832,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -10489,7 +10493,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {
@@ -10578,7 +10583,8 @@ public class AndroidCoreHardeningTest {
                         org.mockito.ArgumentMatchers.anyLong(),
                         any(),
                         any(),
-                        any()
+                        any(),
+                        anyBoolean()
                     )
                 )
                 .thenAnswer((inv) -> {

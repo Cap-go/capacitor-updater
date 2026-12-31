@@ -3695,7 +3695,9 @@ public class CapgoUpdater {
                             .build(),
                         null
                     );
-                }
+                },
+                // Already includes this attempt when it is a charged retry.
+                this.incompleteDownloadRetryCount(version) < MAX_INCOMPLETE_DOWNLOAD_RETRIES
             );
             if (finalization.cancelled) {
                 DownloadWorkerManager.cancelBundleDownload(context, id, version);
