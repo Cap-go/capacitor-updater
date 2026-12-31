@@ -2,6 +2,7 @@ package ee.forgr.capacitor_updater;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -21,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -63,9 +65,16 @@ public class SetSuccessAndMissingFilesFastPathTest {
         final AtomicInteger commitCalls = new AtomicInteger();
         final AtomicBoolean failNextCommit = new AtomicBoolean();
         final AtomicInteger remainingFailedCommits = new AtomicInteger();
+        // Durable snapshot: only successful commits reach "disk"; a failed commit changes memory alone (AOSP).
+        private volatile Map<String, ?> durable;
 
         CountingSharedPreferences(final SharedPreferences delegate) {
             this.delegate = delegate;
+            this.durable = new HashMap<>(delegate.getAll());
+        }
+
+        Object durableValue(final String key) {
+            return durable.get(key);
         }
 
         void resetCounters() {
@@ -177,6 +186,9 @@ public class SetSuccessAndMissingFilesFastPathTest {
                     if (remainingFailedCommits.get() > 0) {
                         remainingFailedCommits.decrementAndGet();
                         return false;
+                    }
+                    if (committed) {
+                        durable = new HashMap<>(delegate.getAll());
                     }
                     return committed;
                 }
@@ -546,7 +558,7 @@ public class SetSuccessAndMissingFilesFastPathTest {
     }
 
     @Test
-    public void failedCommitRepairsDiskOnSubsequentSetSuccessAndSaveBundleInfo() {
+    public void failedCommitRepairsDiskOnSubsequentSetSuccessAndSaveBundleInfo() throws Exception {
         final String bundleId = "repair0001";
         final BundleInfo pending = new BundleInfo(bundleId, "3.0.0", BundleStatus.PENDING, new Date(), "aaa");
         countingPrefs
@@ -562,10 +574,20 @@ public class SetSuccessAndMissingFilesFastPathTest {
         assertEquals(1, countingPrefs.commitCalls.get());
         assertEquals(BundleStatus.SUCCESS, updater.getBundleInfo(bundleId).getStatus());
         assertEquals(bundleId, updater.getFallbackBundle().getId());
+        assertEquals(
+            "Failed commit must leave the durable row unchanged",
+            pending.toString(),
+            countingPrefs.durableValue(bundleId + "_info")
+        );
 
         // Second setSuccess in the same process must NOT skip commit while disk repair is pending.
         updater.setSuccess(updater.getBundleInfo(bundleId), false);
         assertEquals("Second setSuccess must retry commit to repair failed disk write", 2, countingPrefs.commitCalls.get());
+        assertEquals(
+            "Repair must write the SUCCESS row to the durable store",
+            BundleStatus.SUCCESS,
+            BundleInfo.fromJSON((String) countingPrefs.durableValue(bundleId + "_info")).getStatus()
+        );
 
         // Third setSuccess sees clean state after repair succeeded -> back to 0 commits.
         updater.setSuccess(updater.getBundleInfo(bundleId), false);
@@ -580,6 +602,65 @@ public class SetSuccessAndMissingFilesFastPathTest {
         assertEquals(4, countingPrefs.commitCalls.get());
         assertTrue(updater.saveBundleInfo(bundleId, updated));
         assertEquals("Third saveBundleInfo after repair must skip redundant commit", 4, countingPrefs.commitCalls.get());
+    }
+
+    @Test
+    public void failedHeadlessCommitIsRepairedByUiUpdaterSharingThePrefsStore() throws Exception {
+        final String bundleId = "handoff001";
+        final BundleInfo steady = new BundleInfo(bundleId, "3.2.0", BundleStatus.SUCCESS, new Date(), "ccc");
+        countingPrefs
+            .edit()
+            .putString(bundleId + "_info", steady.toString())
+            .putString("pastVersion", BundleInfo.ID_BUILTIN)
+            .putString(CapgoUpdater.FAILED_ACTIVATION_KEY, "3.2.0\nccc")
+            .commit();
+        updater.setSuccess(steady, false);
+        countingPrefs.resetCounters();
+
+        final CapgoUpdater headless = new CapgoUpdater(mock(Logger.class));
+        headless.CAP_SERVER_PATH = "serverBasePath";
+        headless.prefs = countingPrefs;
+        headless.editor = countingPrefs.edit();
+        headless.documentsDir = temporary.getRoot();
+        try {
+            // Headless clear updates memory, but its disk commit fails: the marker is still durable.
+            countingPrefs.failNextCommit.set(true);
+            headless.clearFailedActivation();
+            assertEquals(1, countingPrefs.commitCalls.get());
+            assertFalse(countingPrefs.contains(CapgoUpdater.FAILED_ACTIVATION_KEY));
+            assertEquals("3.2.0\nccc", countingPrefs.durableValue(CapgoUpdater.FAILED_ACTIVATION_KEY));
+
+            // The UI updater did not record the failure itself, but must still repair the shared store.
+            updater.setSuccess(steady, false);
+            assertEquals("UI setSuccess must flush the store after the headless failure", 2, countingPrefs.commitCalls.get());
+            assertNull(countingPrefs.durableValue(CapgoUpdater.FAILED_ACTIVATION_KEY));
+
+            updater.setSuccess(steady, false);
+            assertEquals("Steady-state setSuccess after repair must return to 0 commits", 2, countingPrefs.commitCalls.get());
+        } finally {
+            headless.shutdown(false);
+        }
+    }
+
+    @Test
+    public void saveBundleInfoRewritesUnrecognizedStoredStatusAsError() throws Exception {
+        final String bundleId = "badstat001";
+        final BundleInfo errored = new BundleInfo(bundleId, "3.3.0", BundleStatus.ERROR, new Date(), "ddd");
+        final JSONObject stored = new JSONObject(errored.toString());
+        stored.put("status", "unexpected");
+        countingPrefs
+            .edit()
+            .putString(bundleId + "_info", stored.toString())
+            .commit();
+        countingPrefs.resetCounters();
+
+        // The unrecognized status reads back as ERROR, but the fast path must not treat it as persisted.
+        assertTrue(updater.saveBundleInfo(bundleId, errored));
+        assertEquals(1, countingPrefs.commitCalls.get());
+        assertEquals("error", new JSONObject((String) countingPrefs.durableValue(bundleId + "_info")).getString("status"));
+
+        assertTrue(updater.saveBundleInfo(bundleId, errored));
+        assertEquals("A valid persisted ERROR row must skip the redundant commit", 1, countingPrefs.commitCalls.get());
     }
 
     @Test

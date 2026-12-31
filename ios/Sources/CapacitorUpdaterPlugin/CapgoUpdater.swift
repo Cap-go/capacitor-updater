@@ -6832,6 +6832,11 @@ import UIKit
         self.finalizeResetTransition(previousBundleName: currentBundleName, isInternal: isInternal)
     }
 
+    /// Flushes `UserDefaults` for `setSuccess`; overridable so tests can count and order flushes.
+    func synchronizeDefaults() {
+        UserDefaults.standard.synchronize()
+    }
+
     public func setSuccess(bundle: BundleInfo, autoDeletePrevious: Bool) {
         let bundleId = bundle.getId()
         let fallback: BundleInfo = self.getFallbackBundle()
@@ -6884,13 +6889,13 @@ import UIKit
                 self.logger.debug("Bundle ID: \(previousFallbackId)")
                 self.pendingDeletes.insert(previousFallbackId)
             }
-            UserDefaults.standard.synchronize()
+            self.synchronizeDefaults()
         }
         if self.updateFallbackBundleKey(fallback: bundle) {
             defaultsDirty = true
         }
         if defaultsDirty {
-            UserDefaults.standard.synchronize()
+            self.synchronizeDefaults()
         }
         if shouldDeletePrevious {
             DispatchQueue.global(qos: .utility).async {

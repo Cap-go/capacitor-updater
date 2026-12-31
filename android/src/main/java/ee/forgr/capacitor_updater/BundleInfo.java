@@ -167,7 +167,10 @@ public class BundleInfo {
     }
 
     public static BundleInfo fromJSON(final String jsonString) throws JSONException {
-        JSONObject json = new JSONObject(new JSONTokener(jsonString));
+        return fromJSON(new JSONObject(new JSONTokener(jsonString)));
+    }
+
+    static BundleInfo fromJSON(final JSONObject json) throws JSONException {
         return new BundleInfo(
             json.has("id") ? json.getString("id") : "",
             json.has("version") ? json.getString("version") : BundleInfo.VERSION_UNKNOWN,

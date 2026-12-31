@@ -59,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -87,6 +88,7 @@ import okhttp3.HttpUrl;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 
 public class CapgoUpdater {
 
@@ -419,23 +421,53 @@ public class CapgoUpdater {
      * Tracks failed {@link SharedPreferences.Editor#commit()} calls (AOSP updates in-memory prefs before a disk write
      * fails and returns {@code false}). Clean-state shortcuts stay bypassed until a subsequent commit succeeds.
      */
-    private final AtomicLong failedPrefsCommitCount = new AtomicLong(0);
-    private final AtomicLong repairedPrefsCommitCount = new AtomicLong(0);
+    private static final class PrefsCommitRepairState {
+
+        final AtomicLong failed = new AtomicLong(0);
+        final AtomicLong repaired = new AtomicLong(0);
+    }
+
+    /**
+     * Repair state is shared by every updater using the same preferences store (for example the headless worker and
+     * the UI plugin), so a failed commit recorded by one instance makes the next successful commit on any instance
+     * flush the store to disk.
+     */
+    private static final Map<SharedPreferences, PrefsCommitRepairState> PREFS_COMMIT_REPAIR_STATES = Collections.synchronizedMap(
+        new WeakHashMap<>()
+    );
+    private final PrefsCommitRepairState localPrefsCommitRepairState = new PrefsCommitRepairState();
+
+    private PrefsCommitRepairState prefsCommitRepairState() {
+        final SharedPreferences store = this.prefs;
+        if (store == null) {
+            return this.localPrefsCommitRepairState;
+        }
+        synchronized (PREFS_COMMIT_REPAIR_STATES) {
+            PrefsCommitRepairState state = PREFS_COMMIT_REPAIR_STATES.get(store);
+            if (state == null) {
+                state = new PrefsCommitRepairState();
+                PREFS_COMMIT_REPAIR_STATES.put(store, state);
+            }
+            return state;
+        }
+    }
 
     private boolean needsPrefsCommitRepair() {
-        return this.failedPrefsCommitCount.get() > this.repairedPrefsCommitCount.get();
+        final PrefsCommitRepairState state = this.prefsCommitRepairState();
+        return state.failed.get() > state.repaired.get();
     }
 
     private boolean commitPrefs(final SharedPreferences.Editor prefsEditor) {
         if (prefsEditor == null) {
             return false;
         }
-        final long observedFailures = this.failedPrefsCommitCount.get();
+        final PrefsCommitRepairState state = this.prefsCommitRepairState();
+        final long observedFailures = state.failed.get();
         final boolean committed = prefsEditor.commit();
         if (!committed) {
-            this.failedPrefsCommitCount.incrementAndGet();
+            state.failed.incrementAndGet();
         } else if (observedFailures > 0) {
-            this.repairedPrefsCommitCount.accumulateAndGet(observedFailures, Math::max);
+            state.repaired.accumulateAndGet(observedFailures, Math::max);
         }
         return committed;
     }
@@ -8704,7 +8736,12 @@ public class CapgoUpdater {
             return false;
         }
         try {
-            final BundleInfo existing = BundleInfo.fromJSON(storedJson);
+            final JSONObject storedObject = new JSONObject(new JSONTokener(storedJson));
+            // An unrecognized stored status reads back as ERROR, but the row must still be rewritten with a valid one.
+            if (storedObject.has("status") && BundleStatus.fromString(storedObject.getString("status")) == null) {
+                return false;
+            }
+            final BundleInfo existing = BundleInfo.fromJSON(storedObject);
             return (
                 existing.getId().equals(expected.getId()) &&
                 existing.getVersionName().equals(expected.getVersionName()) &&

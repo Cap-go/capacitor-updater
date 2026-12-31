@@ -5,6 +5,13 @@ private final class SpySetSuccessUpdater: CapgoUpdater {
     var saveBundleInfoCalls: [(id: String, status: String?)] = []
     var failSaveForId: String?
     var onDelete: ((String) -> Void)?
+    /// Fallback key value observed at each `setSuccess` flush, in call order.
+    var synchronizeFallbackSnapshots: [String?] = []
+
+    override func synchronizeDefaults() {
+        synchronizeFallbackSnapshots.append(UserDefaults.standard.string(forKey: "pastVersion"))
+        super.synchronizeDefaults()
+    }
 
     override func delete(id: String) -> Bool {
         guard let onDelete else { return super.delete(id: id) }
@@ -89,6 +96,7 @@ final class SetSuccessFastPathTests: XCTestCase {
         updater.setSuccess(bundle: bundle, autoDeletePrevious: true)
 
         XCTAssertTrue(updater.saveBundleInfoCalls.isEmpty, "Steady-state setSuccess must skip saveBundleInfo")
+        XCTAssertTrue(updater.synchronizeFallbackSnapshots.isEmpty, "Steady-state setSuccess must not flush UserDefaults")
         XCTAssertEqual(UserDefaults.standard.data(forKey: infoKey), storedBefore)
         XCTAssertEqual(UserDefaults.standard.string(forKey: fallbackKey), bundleId)
 
@@ -97,6 +105,7 @@ final class SetSuccessFastPathTests: XCTestCase {
         UserDefaults.standard.set(BundleInfo.ID_BUILTIN, forKey: fallbackKey)
         updater.setSuccess(bundle: builtin, autoDeletePrevious: false)
         XCTAssertTrue(updater.saveBundleInfoCalls.isEmpty)
+        XCTAssertTrue(updater.synchronizeFallbackSnapshots.isEmpty)
         XCTAssertEqual(UserDefaults.standard.string(forKey: fallbackKey), BundleInfo.ID_BUILTIN)
     }
 
@@ -132,11 +141,14 @@ final class SetSuccessFastPathTests: XCTestCase {
         XCTAssertNil(UserDefaults.standard.object(forKey: reservedKey))
         XCTAssertNil(UserDefaults.standard.object(forKey: blockedKey))
         XCTAssertNil(UserDefaults.standard.object(forKey: interruptedKey))
+        XCTAssertEqual(updater.synchronizeFallbackSnapshots, [bundleId], "First-boot transition must flush exactly once")
 
-        // Second call is steady-state and performs 0 saveBundleInfo calls.
+        // Second call is steady-state and performs 0 saveBundleInfo calls and 0 flushes.
         updater.saveBundleInfoCalls.removeAll()
+        updater.synchronizeFallbackSnapshots.removeAll()
         updater.setSuccess(bundle: updater.getBundleInfo(id: bundleId), autoDeletePrevious: false)
         XCTAssertTrue(updater.saveBundleInfoCalls.isEmpty)
+        XCTAssertTrue(updater.synchronizeFallbackSnapshots.isEmpty)
     }
 
     func testAutoDeletePreviousEnqueuesPendingDeleteWhenDeletingPersistFails() throws {
@@ -170,5 +182,10 @@ final class SetSuccessFastPathTests: XCTestCase {
         wait(for: [attempted], timeout: 5)
         XCTAssertTrue(updater.saveBundleInfoCalls.contains { $0.id == oldId && $0.status == BundleStatus.DELETING.storedValue })
         XCTAssertEqual(UserDefaults.standard.string(forKey: pendingDeleteKey), oldId, "A failed deletion must leave the previous ID queued")
+        XCTAssertEqual(
+            updater.synchronizeFallbackSnapshots,
+            [oldId, newId],
+            "The DELETING marker must be flushed before the fallback switch, then the switch flushed"
+        )
     }
 }
