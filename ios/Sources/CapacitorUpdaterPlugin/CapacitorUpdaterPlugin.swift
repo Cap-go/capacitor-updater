@@ -4997,6 +4997,8 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             guard !self.pauseSplashscreenTimeout() else { return }
             self.autoSplashscreenTimeoutWorkItem?.cancel()
             self.autoSplashscreenTimeoutWorkItem = nil
+            // No timer is armed until the foreground branch below arms one.
+            self.setSplashscreenTimeoutPending(false)
             let remaining = self.splashscreenTimeoutRemaining ?? Double(self.autoSplashscreenTimeout) / 1000
             self.splashscreenTimeoutRemaining = remaining
             // Time in the background does not count: the next foreground starts the timer.
