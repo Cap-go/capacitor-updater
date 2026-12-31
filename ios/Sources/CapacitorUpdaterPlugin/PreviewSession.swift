@@ -206,6 +206,11 @@ extension CapacitorUpdaterPlugin {
     }
 
     private func listPreviewInfos(cleanup: Bool = true) -> [[String: Any]] {
+        guard !self.previewSessions().isEmpty else {
+            return []
+        }
+
+        // Read sessions again after scanning so cleanup includes changes made during the scan.
         let availableBundleIds = Set(self.implementation.list().map { $0.getId() })
         let currentBundleId = self.implementation.getCurrentBundleId()
         var sessions = self.previewSessions()
