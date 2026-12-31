@@ -2512,6 +2512,10 @@ import UIKit
         return !entries.contains(where: { $0.type == .symlink })
     }
 
+    private struct ZipOpenFailure: Error {
+        let code: Int32
+    }
+
     private static func extractSingleRegularFile(
         _ archive: ZipArchiveReader,
         entry: ZipEntry,
@@ -2520,7 +2524,7 @@ import UIKit
     ) throws {
         let descriptor = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
         guard descriptor >= 0 else {
-            throw CustomError.cannotUnzip
+            throw ZipOpenFailure(code: errno)
         }
         var descriptorClosed = false
         defer {
@@ -2578,6 +2582,7 @@ import UIKit
 
         let lock = NSLock()
         var failure: Error?
+        var openErrorCode: Int32?
         var completed = archive.entries.count - files.count
         var nextIndex = 0
         let workers = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount), files.count)
@@ -2602,12 +2607,23 @@ import UIKit
                         let (entry, target) = files[index]
                         try Self.extractSingleRegularFile(archive, entry: entry, target: target, scratch: scratch)
                         localDone += 1
+                    } catch let openFailure as ZipOpenFailure {
+                        lock.withLock {
+                            if failure == nil {
+                                failure = CustomError.cannotUnzip
+                                openErrorCode = openFailure.code
+                            }
+                        }
+                        return
                     } catch {
                         lock.withLock { if failure == nil { failure = error } }
                         return
                     }
                 }
             }
+        }
+        if let code = openErrorCode {
+            logger.error("Unzip failed: cannot create regular file (errno \(code))")
         }
         if let failure { throw failure }
         return true
