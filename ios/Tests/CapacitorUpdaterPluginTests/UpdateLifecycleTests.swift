@@ -496,8 +496,22 @@ private final class LifecyclePlugin: CapacitorUpdaterPlugin {
         work()
     }
 
+    var onReady: (() -> Void)?
+    var onSplashscreen: ((_ visible: Bool) -> Void)?
+
     override func sendReadyToJs(current: BundleInfo, msg: String) {
         readyMessages.append(msg)
+        onReady?()
+    }
+
+    override func performShowSplashscreen() {
+        onSplashscreen?(true)
+        super.performShowSplashscreen()
+    }
+
+    override func performHideSplashscreen() {
+        onSplashscreen?(false)
+        super.performHideSplashscreen()
     }
 }
 
@@ -546,6 +560,7 @@ final class UpdateLifecycleTests: XCTestCase {
         for version in ["1.0.0", "2.0.0", "3.0.0"] {
             updater.resetIncompleteDownloadRetryCount(version: version)
         }
+        updater.clearFailedActivation()
     }
 
     private func pendingBundle() -> BundleInfo {
@@ -727,6 +742,262 @@ final class UpdateLifecycleTests: XCTestCase {
 
         XCTAssertEqual(updater.setBundleCalls, [])
         XCTAssertEqual(updater.nextBundleValue?.getId(), "bundle-2")
+    }
+
+    // MARK: - Splashscreen timeout
+
+    /// Drives the real lifecycle callbacks on a virtual clock and checks the splashscreen after every event.
+    private final class SplashDriver {
+        let plugin: LifecyclePlugin
+        let updater: LifecycleCapgoUpdater
+        let limit: TimeInterval = 5
+        private(set) var now: TimeInterval = 1000
+        private(set) var inForeground = true
+        /// Foreground seconds of the open cycle, nil when no splashscreen is up.
+        private(set) var visibleFor: TimeInterval?
+        private(set) var expiries = 0
+        private(set) var hides = 0
+        private(set) var shows = 0
+        private(set) var lateReloads = 0
+        private var expiriesAtStart: [Int] = []
+        private var waitsForAppReady = false
+        private var version = 1
+
+        init(plugin: LifecyclePlugin, updater: LifecycleCapgoUpdater, mode: String) {
+            self.plugin = plugin
+            self.updater = updater
+            plugin.setAutoUpdateModeForTesting(mode)
+            plugin.setWasRecentlyInstalledOrUpdatedForTesting(true)
+            plugin.configureAutoSplashscreenForTesting(enabled: true, timeoutMs: Int(limit * 1000))
+            plugin.deferBackgroundWork = true
+            plugin.reloadResult = true
+            plugin.splashscreenUptime = { [weak self] in self?.now ?? 0 }
+            plugin.onSplashscreen = { [weak self] visible in
+                guard let self else { return }
+                if visible {
+                    self.shows += 1
+                    self.visibleFor = self.visibleFor ?? 0
+                } else {
+                    self.hides += 1
+                    self.visibleFor = nil
+                }
+            }
+            plugin.onReady = { [weak self] in self?.waitsForAppReady = true }
+        }
+
+        deinit {
+            // SwiftLint required_deinit; no owned resources to release.
+        }
+
+        var downloads: Int { expiriesAtStart.count }
+
+        private func noteStartedDownload() {
+            while expiriesAtStart.count < plugin.deferredBackgroundWork.count { expiriesAtStart.append(expiries) }
+        }
+
+        func foreground() {
+            guard !inForeground || now == 1000 else { return }
+            inForeground = true
+            plugin.appMovedToForeground()
+            if plugin.hasSplashscreenTimeoutScheduledForTesting(), visibleFor == nil { visibleFor = 0 }
+            noteStartedDownload()
+        }
+
+        func background() {
+            guard inForeground else { return }
+            inForeground = false
+            let overdue = (visibleFor ?? 0) >= limit
+            let before = hides
+            if overdue { expiries += 1 }
+            plugin.appMovedToBackground()
+            if overdue { XCTAssertEqual(hides, before + 1, "an overdue splashscreen hides once, right away") }
+        }
+
+        /// `stalled`: the main thread is busy, so a due timer does not run.
+        func advance(_ seconds: TimeInterval, stalled: Bool = false) {
+            guard inForeground, let visible = visibleFor else { return now += seconds }
+            if stalled || visible + seconds < limit {
+                now += seconds
+                visibleFor = visible + seconds
+                return
+            }
+            XCTAssertTrue(plugin.hasSplashscreenTimeoutScheduledForTesting(), "visible for \(limit) s without a timeout")
+            now += limit - visible
+            expiries += 1
+            plugin.fireSplashscreenTimeoutForTesting()
+            XCTAssertNil(visibleFor, "hidden at the limit")
+            now += seconds - (limit - visible)
+        }
+
+        func finishDownload() {
+            guard let work = plugin.takeNextDeferredBackgroundWork() else { return }
+            let expired = expiriesAtStart.removeFirst() != expiries
+            version += 1
+            let latest = AppVersion()
+            latest.version = "\(version).0.0"
+            latest.url = "https://example.com/update.zip"
+            latest.checksum = "abc"
+            updater.latestResponse = latest
+            updater.downloadedBundleValue = BundleInfo(
+                id: "bundle-\(version)", version: latest.version, status: .PENDING, downloaded: Date(), checksum: "abc"
+            )
+            let reloads = plugin.reloadCalls
+            work()
+            // Not a late reload: the deferred install of a spent atInstall, which must run in the background.
+            if plugin.readyMessages.last == "update downloaded and installed in background" {
+                XCTAssertFalse(inForeground)
+            } else if expired {
+                lateReloads += plugin.reloadCalls - reloads
+            }
+        }
+
+        func notifyAppReady() {
+            guard waitsForAppReady else { return }
+            waitsForAppReady = false
+            plugin.triggerHideSplashscreenForTesting()
+        }
+
+        func checkBudget(_ context: String) {
+            guard let visibleFor else { return }
+            XCTAssertLessThan(visibleFor, limit, context)
+            guard let left = plugin.splashscreenTimeoutRemainingForTesting else { return XCTFail("no timeout: \(context)") }
+            XCTAssertEqual(plugin.hasSplashscreenTimeoutScheduledForTesting(), inForeground, context)
+            // `left` is updated when the timer stops; while it runs it is the budget it was started with.
+            if !inForeground { XCTAssertEqual(left, limit - visibleFor, accuracy: 0.0001, context) }
+        }
+    }
+
+    func testOverdueSplashTimeoutExpiresWhenMovingToBackground() {
+        let driver = SplashDriver(plugin: plugin, updater: updater, mode: "onLaunch")
+        driver.foreground()
+        XCTAssertEqual(driver.downloads, 1)
+
+        driver.advance(5.1, stalled: true)
+        driver.background()
+        driver.foreground()
+        driver.finishDownload()
+
+        XCTAssertEqual(plugin.reloadCalls, 0, "the download outlived its splashscreen")
+        XCTAssertEqual(updater.nextBundleValue?.getId(), "bundle-2")
+        XCTAssertEqual(driver.hides, 1)
+    }
+
+    func testRepeatedBackgroundTripsShareOneSplashTimeout() {
+        let driver = SplashDriver(plugin: plugin, updater: updater, mode: "always")
+        driver.foreground()
+        for _ in 0..<2 {
+            driver.advance(2)
+            driver.background()
+            driver.advance(60)
+            driver.foreground()
+        }
+        XCTAssertEqual(driver.shows, 2)
+        XCTAssertEqual(plugin.splashscreenTimeoutRemainingForTesting ?? 0, 1, accuracy: 0.0001)
+
+        driver.advance(1)
+        driver.finishDownload()
+
+        XCTAssertEqual(driver.expiries, 1)
+        XCTAssertEqual(plugin.reloadCalls, 0)
+    }
+
+    func testSplashscreenShownAfterAHideGetsAFullTimeout() {
+        let driver = SplashDriver(plugin: plugin, updater: updater, mode: "always")
+        driver.foreground()
+        driver.advance(3)
+        driver.finishDownload()
+        driver.notifyAppReady()
+        XCTAssertEqual(plugin.reloadCalls, 1)
+
+        driver.background()
+
+        XCTAssertEqual(plugin.splashscreenTimeoutRemainingForTesting ?? 0, 5, accuracy: 0.0001)
+    }
+
+    /// Never visible for longer than the limit in the foreground, always hidden in the end, no reload from an expired download.
+    func testSplashscreenInvariantsHoldForRandomEventSequences() {
+        for seed in 0..<300 {
+            let mode = ["always", "onLaunch", "atInstall"][seed % 3]
+            plugin = LifecyclePlugin()
+            updater = LifecycleCapgoUpdater()
+            updater.setLogger(Logger.quietForTests("UpdateLifecycleTests"))
+            plugin.implementation = updater
+            plugin.setUpdateUrlForTesting(updateUrl.absoluteString)
+            if let version = try? CapgoSemanticVersion("1.0.0") {
+                plugin.setDelayUpdateUtilsForTesting(
+                    DelayUpdateUtils(currentVersionNative: version, logger: Logger.quietForTests("UpdateLifecycleTests"))
+                )
+            }
+            let driver = SplashDriver(plugin: plugin, updater: updater, mode: mode)
+            var state = UInt64(seed + 1)
+            func random(_ bound: UInt64) -> UInt64 {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return (state >> 33) % bound
+            }
+            driver.foreground()
+            for step in 0..<40 {
+                switch random(8) {
+                case 0, 1: driver.background()
+                case 2, 3: driver.foreground()
+                case 4: driver.finishDownload()
+                case 5: driver.notifyAppReady()
+                case 6:
+                    // A busy main thread, then the background callback ahead of the late timer.
+                    driver.advance(Double(random(70)) / 10, stalled: true)
+                    driver.background()
+                default: driver.advance(Double(random(30)) / 10)
+                }
+                driver.checkBudget("seed \(seed) \(mode) step \(step)")
+            }
+            driver.foreground()
+            driver.advance(driver.limit)
+            XCTAssertNil(driver.visibleFor, "seed \(seed) \(mode): hidden in the end")
+            XCTAssertEqual(driver.lateReloads, 0, "seed \(seed) \(mode)")
+            plugin.clearDeferredBackgroundWork()
+        }
+    }
+
+    // After its first-use direct update, atInstall is documented to behave as atBackground.
+    func testSpentAtInstallInstallsRightAwayWhileInBackground() {
+        plugin.setAutoUpdateModeForTesting("atInstall")
+        plugin.setWasRecentlyInstalledOrUpdatedForTesting(false)
+        updater.latestResponse = latest(version: "2.0.0")
+        updater.downloadedBundleValue = pendingBundle()
+        plugin.reloadResult = true
+        plugin.appMovedToBackground()
+
+        plugin.runPeriodicUpdateCheck(url: updateUrl)
+
+        XCTAssertEqual(updater.currentBundleValue.getId(), "bundle-2")
+        XCTAssertNil(updater.nextBundleValue)
+        XCTAssertEqual(plugin.readyMessages.last, "update downloaded and installed in background")
+    }
+
+    func testSpentAtInstallNeverReloadsInForeground() {
+        plugin.setAutoUpdateModeForTesting("atInstall")
+        plugin.setWasRecentlyInstalledOrUpdatedForTesting(false)
+        updater.latestResponse = latest(version: "2.0.0")
+        updater.downloadedBundleValue = pendingBundle()
+        plugin.reloadResult = true
+        plugin.appMovedToBackground()
+        plugin.appMovedToForeground()
+
+        plugin.runPeriodicUpdateCheck(url: updateUrl)
+
+        XCTAssertFalse(plugin.installNextIfInBackground())
+        XCTAssertEqual(updater.setBundleCalls, [])
+        XCTAssertEqual(updater.nextBundleValue?.getId(), "bundle-2")
+    }
+
+    func testUnspentAtInstallDoesNotInstallTheQueueInBackground() {
+        plugin.setAutoUpdateModeForTesting("atInstall")
+        plugin.setWasRecentlyInstalledOrUpdatedForTesting(true)
+        plugin.reloadResult = true
+        plugin.appMovedToBackground()
+        updater.nextBundleValue = pendingBundle()
+
+        XCTAssertFalse(plugin.installNextIfInBackground())
+        XCTAssertEqual(updater.setBundleCalls, [])
     }
 
     func testOnLaunchRetriesQueuedBundleOnForegroundAfterFailedDirectReload() {
@@ -2013,5 +2284,149 @@ final class UpdateLifecycleTests: XCTestCase {
         XCTAssertNil(updater.nextBundleValue)
         XCTAssertEqual(updater.statCount("checksum_required"), 1)
         XCTAssertEqual(plugin.readyMessages.last, "Checksum required")
+    }
+
+    // MARK: - Failed activation (rollback re-download loop under default autoDeleteFailed)
+
+    private static let bundleBytes = 5 * 1024 * 1024
+
+    private func prepareAutoUpdateRollback() {
+        plugin.allowResetTransitionForTesting = true
+        plugin.reloadResult = true
+        plugin.setAutoDeleteFailedForTesting(true)
+        plugin.setAutoUpdateModeForTesting("atBackground")
+    }
+
+    /// One auto-update cycle: check, install what was queued, then roll it back at the next launch.
+    @discardableResult
+    private func brokenCycle(_ plugin: LifecyclePlugin, _ updater: LifecycleCapgoUpdater, id: String, checksum: String = "abc") -> Bool {
+        let version = updater.latestResponse.version
+        updater.downloadedBundleValue = BundleInfo(id: id, version: version, status: .PENDING, downloaded: Date(), checksum: checksum)
+        plugin.backgroundDownload()
+        guard let queued = updater.nextBundleValue, !queued.isBuiltin() else {
+            return false
+        }
+        _ = updater.set(bundle: queued)
+        updater.nextBundleValue = nil
+        plugin.checkRevert()
+        updater.currentBundleValue = updater.fallbackBundleValue
+        return true
+    }
+
+    func testBrokenBundleIsDownloadedOnceAcrossTwentyCycles() {
+        prepareAutoUpdateRollback()
+        updater.latestResponse = latest(version: "2.0.0")
+        var rollbacks = 0
+        for cycle in 0..<20 where brokenCycle(plugin, updater, id: String(format: "brk%07d", cycle)) {
+            rollbacks += 1
+        }
+        print("[10WH] ios broken bundle, 20 cycles: downloads=\(updater.downloadCalls) rollbacks=\(rollbacks) bytes=\(updater.downloadCalls * Self.bundleBytes)")
+        XCTAssertEqual(updater.downloadCalls, 1)
+        XCTAssertEqual(rollbacks, 1)
+        XCTAssertEqual(plugin.readyMessages.last, "Latest version already failed to activate")
+        XCTAssertEqual(updater.statCount("download_fail"), 0)
+        XCTAssertEqual(updater.incompleteDownloadRetryCount(version: "2.0.0"), 0)
+    }
+
+    func testFailedActivationSurvivesRestart() {
+        prepareAutoUpdateRollback()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000001"))
+
+        let restartedUpdater = LifecycleCapgoUpdater()
+        restartedUpdater.setLogger(Logger(withTag: "UpdateLifecycleTests", options: Logger.Options(level: .silent)))
+        let restarted = LifecyclePlugin()
+        restarted.implementation = restartedUpdater
+        restarted.setUpdateUrlForTesting(updateUrl.absoluteString)
+        restarted.setAutoUpdateModeForTesting("atBackground")
+        restartedUpdater.currentBundleValue = restartedUpdater.fallbackBundleValue
+        restartedUpdater.latestResponse = latest(version: "2.0.0")
+        restartedUpdater.downloadedBundleValue = pendingBundle()
+        restarted.backgroundDownload()
+        XCTAssertEqual(restartedUpdater.downloadCalls, 0)
+    }
+
+    func testDifferentChecksumOrVersionClearsFailedActivationAndDownloads() {
+        prepareAutoUpdateRollback()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000001"))
+
+        // Same version id, new content.
+        let reuploaded = latest(version: "2.0.0")
+        reuploaded.checksum = "def"
+        updater.latestResponse = reuploaded
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000002", checksum: "def"))
+        XCTAssertEqual(updater.downloadCalls, 2)
+
+        // A newer version.
+        updater.latestResponse = latest(version: "2.0.1")
+        updater.downloadedBundleValue = BundleInfo(id: "fix0000001", version: "2.0.1", status: .PENDING, downloaded: Date(), checksum: "abc")
+        plugin.backgroundDownload()
+        XCTAssertEqual(updater.downloadCalls, 3)
+        XCTAssertEqual(updater.nextBundleValue?.getVersionName(), "2.0.1")
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+    }
+
+    func testServerMovingToBuiltinClearsFailedActivation() {
+        prepareAutoUpdateRollback()
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000001"))
+
+        let builtin = AppVersion()
+        builtin.version = "builtin"
+        updater.latestResponse = builtin
+        plugin.backgroundDownload()
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        updater.latestResponse = latest(version: "2.0.0")
+        XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000002"))
+        XCTAssertEqual(updater.downloadCalls, 2)
+    }
+
+    func testFailedActivationMatchingRules() {
+        XCTAssertFalse(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+        updater.markFailedActivation(bundle: BundleInfo(id: "bundle-1", version: "2.0.0", status: .ERROR, downloaded: Date(), checksum: "ABC"))
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: nil), "manifest offers match on version")
+        updater.markFailedActivation(bundle: BundleInfo(id: "bundle-2", version: "3.0.0", status: .ERROR, downloaded: Date(), checksum: ""))
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "3.0.0", offeredChecksum: "anything"))
+        XCTAssertFalse(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"), "single bounded record")
+    }
+
+    func testExplicitSetOfFailedVersionClearsOnlyAfterSuccessfulReload() throws {
+        let failed = pendingBundle()
+        updater.bundlesById[failed.getId()] = failed
+        updater.markFailedActivation(bundle: failed)
+
+        plugin.reloadResult = false
+        plugin.set(try XCTUnwrap(CAPPluginCall(callbackId: "set-fail", options: ["id": failed.getId()], success: { _, _ in }, error: { _ in })))
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        plugin.reloadResult = true
+        plugin.set(try XCTUnwrap(CAPPluginCall(callbackId: "set-ok", options: ["id": failed.getId()], success: { _, _ in }, error: { _ in })))
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+    }
+
+    func testExplicitNextAndResetClearFailedActivation() throws {
+        let failed = pendingBundle()
+        updater.bundlesById[failed.getId()] = failed
+        updater.markFailedActivation(bundle: failed)
+        plugin.next(try XCTUnwrap(CAPPluginCall(callbackId: "next", options: ["id": failed.getId()], success: { _, _ in }, error: { _ in })))
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+
+        updater.nextBundleValue = nil
+        updater.markFailedActivation(bundle: failed)
+        plugin.allowResetTransitionForTesting = true
+        plugin.reloadResult = true
+        plugin.reset(try XCTUnwrap(CAPPluginCall(callbackId: "reset", options: [:], success: { _, _ in }, error: { _ in })))
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
+    }
+
+    func testNativeBuildChangeClearsFailedActivation() {
+        updater.markFailedActivation(bundle: pendingBundle())
+        _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(resetWhenUpdate: false, nativeBuildVersionChanged: false)
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+        _ = plugin.resetStartupBundleAndReportAppLaunchStartForTesting(resetWhenUpdate: false, nativeBuildVersionChanged: true)
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
     }
 }

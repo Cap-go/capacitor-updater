@@ -5,7 +5,7 @@ import XCTest
 
 /// End-to-end extraction through `CapgoUpdater.saveDownloaded`, including the path traversal guards.
 final class ZipBundleExtractionTests: XCTestCase {
-    private var root = URL(fileURLWithPath: NSTemporaryDirectory())
+    var root = URL(fileURLWithPath: NSTemporaryDirectory())
 
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("capgo-zip-extract-\(UUID().uuidString)")
@@ -16,19 +16,19 @@ final class ZipBundleExtractionTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func writeZip(_ writer: TestZipWriter, name: String = "test.zip") throws -> URL {
+    func writeZip(_ writer: TestZipWriter, name: String = "test.zip") throws -> URL {
         let url = root.appendingPathComponent(name)
         try writer.write(to: url)
         return url
     }
 
-    private func makeUpdater() -> CapgoUpdater {
+    func makeUpdater() -> CapgoUpdater {
         let updater = CapgoUpdater()
         updater.setLogger(Logger(withTag: "zip-extract-tests", options: Logger.Options(level: .silent)))
         return updater
     }
 
-    private func compressibleData(count: Int) -> Data {
+    func compressibleData(count: Int) -> Data {
         let pattern = Data("capgo-live-update-".utf8)
         var data = Data(capacity: count)
         while data.count < count {
@@ -107,10 +107,14 @@ final class ZipBundleExtractionTests: XCTestCase {
             let url = base.appendingPathComponent("parallel/assets/\(index).js")
             XCTAssertEqual(try Data(contentsOf: url), Data(repeating: UInt8(index), count: 8193 + index))
         }
-        writer.addFile("../outside", Data([42]))
-        let unsafe = try writeZip(writer, name: "unsafe.zip")
-        XCTAssertThrowsError(try updater.saveDownloaded(sourceZip: unsafe, id: "rejected", base: base, notify: false))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("rejected").path))
+        let invalidPaths = ["../outside", "assets/../outside", "/absolute", "assets\\app.js", "assets/\0app.js", "."]
+        for (index, path) in invalidPaths.enumerated() {
+            var invalid = writer
+            invalid.addFile(path, Data([42]))
+            let unsafe = try writeZip(invalid, name: "unsafe-\(index).zip")
+            XCTAssertThrowsError(try updater.saveDownloaded(sourceZip: unsafe, id: "rejected", base: base, notify: false))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("rejected").path))
+        }
     }
 
     func testSaveDownloadedExtractsNestedFilesDirectoriesAndSymlinks() throws {

@@ -40,6 +40,7 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
+import org.robolectric.shadows.ShadowLog;
 
 /** The delta cache is purgeable: a manifest update must then reuse the installed bundle instead of the network. */
 @RunWith(RobolectricTestRunner.class)
@@ -50,8 +51,21 @@ public class CurrentBundleReuseTest {
     @Implements(android.system.Os.class)
     public static class RealLink {
 
+        static final java.util.concurrent.atomic.AtomicInteger linkAttempts = new java.util.concurrent.atomic.AtomicInteger();
+        static volatile int failWithErrno;
+
+        static void reset() {
+            linkAttempts.set(0);
+            failWithErrno = 0;
+        }
+
         @Implementation
         protected static void link(String from, String to) throws android.system.ErrnoException {
+            linkAttempts.incrementAndGet();
+            int forcedErrno = failWithErrno;
+            if (forcedErrno != 0) {
+                throw new android.system.ErrnoException("link", forcedErrno);
+            }
             try {
                 Files.createLink(Paths.get(to), Paths.get(from));
             } catch (FileAlreadyExistsException e) {
@@ -73,6 +87,8 @@ public class CurrentBundleReuseTest {
 
     @Before
     public void setUp() throws Exception {
+        RealLink.reset();
+        DownloadService.currentBundleAfterHashHookForTesting = null;
         java.util.logging.Logger.getLogger(MockWebServer.class.getName()).setLevel(java.util.logging.Level.OFF);
         server = new MockWebServer();
         server.setDispatcher(
@@ -101,6 +117,8 @@ public class CurrentBundleReuseTest {
 
     @After
     public void tearDown() throws Exception {
+        RealLink.reset();
+        DownloadService.currentBundleAfterHashHookForTesting = null;
         DownloadService.setHttpsOnly(true);
         server.shutdown();
     }
@@ -133,6 +151,35 @@ public class CurrentBundleReuseTest {
         assertRequests("changed.js");
         assertContent(installed, "cached.js", "cached");
         assertContent(installed, "purged.js", "purged");
+    }
+
+    @Test
+    public void manifestDebugMessagesFollowTheCurrentLevel() throws Exception {
+        Logger logger = new Logger("ManifestDebug");
+        DownloadService.setLogger(logger);
+        cacheFile("cached.js", "cached");
+        install(new JSONArray().put(entry("cached.js", "cached", null)));
+        assertTrue(
+            ShadowLog.getLogsForTag(logger.getTag())
+                .stream()
+                .noneMatch((item) -> item.type == android.util.Log.DEBUG)
+        );
+
+        logger.setLevelName("debug");
+        JSONArray manifest = new JSONArray();
+        manifest.put(entry("cached.js", "cached", null));
+        manifest.put(entry("same.js", "same", "same"));
+        manifest.put(entry("changed.js", "new", "old"));
+        install(manifest);
+
+        List<String> messages = ShadowLog.getLogsForTag(logger.getTag())
+            .stream()
+            .filter((item) -> item.type == android.util.Log.DEBUG)
+            .map((item) -> item.msg)
+            .toList();
+        assertTrue(messages.contains("🔎 already cached cached.js"));
+        assertTrue(messages.contains("🔎 using current bundle file same.js"));
+        assertTrue(messages.contains("🔎 downloadAndVerify " + server.url("/changed.js")));
     }
 
     @Test
@@ -318,6 +365,185 @@ public class CurrentBundleReuseTest {
         assertContent(assets, "a.js", "same");
     }
 
+    @Test
+    public void retryAfterKillSweepsDeadReuseTempsWithoutDeletingLiveHardlinkedTemps() throws Exception {
+        JSONArray manifest = new JSONArray().put(entry("assets/a.js", "same", "same"));
+        File assets = new File(context.getFilesDir(), "staging_reuse_killed/assets");
+        File deadReuse = new File(assets, "capgo-reuse-deadbeef-1.tmp");
+        File liveReuse = new File(assets, "capgo-reuse-" + DownloadService.REUSE_TEMP_INSTANCE + "-999999.tmp");
+        write(deadReuse, "partial-from-dead-process");
+        write(liveReuse, "in-flight-hardlink-from-current-process");
+        // Simulate a hardlinked live temp that inherited an old source mtime, and a dead temp with a fresh mtime.
+        assertTrue(liveReuse.setLastModified(System.currentTimeMillis() - 2 * 3600_000L));
+
+        install(manifest, "reuse_killed");
+
+        assertFalse("dead-process reuse temp must be swept", deadReuse.exists());
+        assertTrue("live-process reuse temp must not be swept even with old mtime", liveReuse.exists());
+        assertContent(assets, "a.js", "same");
+    }
+
+    @Test
+    public void modifiedFilePerformsZeroDestinationMutations() throws Exception {
+        write(new File(current, "assets/app.js"), "old-version-bytes");
+        File destParent = new File(context.getFilesDir(), "zero_mutation_staging/assets");
+        File dest = new File(destParent, "app.js");
+        File targetCache = new File(cache, sha256("new-version-bytes") + "_app.js");
+        RealLink.reset();
+
+        boolean reused = DownloadService.tryCopyCurrentBundleFile(
+            current.getCanonicalFile(),
+            "assets/app.js",
+            dest,
+            targetCache,
+            sha256("new-version-bytes"),
+            null
+        );
+
+        assertFalse(reused);
+        assertEquals("mismatch must never invoke Os.link", 0, RealLink.linkAttempts.get());
+        assertFalse("mismatch must not even create destination parent dir", destParent.exists());
+        assertFalse(dest.exists());
+        assertFalse(targetCache.exists());
+    }
+
+    @Test
+    public void unchangedFileHardlinksAndRepopulatesDeltaCache() throws Exception {
+        File source = new File(current, "assets/chunk.js");
+        write(source, "unchanged-content");
+        String expectedHash = sha256("unchanged-content");
+        File dest = new File(context.getFilesDir(), "hardlink_staging/assets/chunk.js");
+        File targetCache = new File(cache, expectedHash + "_chunk.js");
+        assertFalse(targetCache.exists());
+
+        boolean reused = DownloadService.tryCopyCurrentBundleFile(
+            current.getCanonicalFile(),
+            "assets/chunk.js",
+            dest,
+            targetCache,
+            expectedHash,
+            null
+        );
+
+        assertTrue(reused);
+        assertContent(dest.getParentFile(), "chunk.js", "unchanged-content");
+        assertTrue("delta cache must be repopulated", targetCache.isFile());
+        Object srcIno = Files.getAttribute(source.toPath(), "unix:ino");
+        assertEquals("dest must hardlink source inode", srcIno, Files.getAttribute(dest.toPath(), "unix:ino"));
+        assertEquals("cache must hardlink verified inode", srcIno, Files.getAttribute(targetCache.toPath(), "unix:ino"));
+        assertNoTemporaryFiles(dest.getParentFile());
+        assertNoTemporaryFiles(cache);
+    }
+
+    @Test
+    public void copyFallbackVerifiesBytesWhenHardlinkUnavailable() throws Exception {
+        File source = new File(current, "fallback.js");
+        write(source, "verified-fallback-payload");
+        String expectedHash = sha256("verified-fallback-payload");
+        File dest = new File(context.getFilesDir(), "fallback_staging/fallback.js");
+        RealLink.failWithErrno = android.system.OsConstants.EXDEV;
+
+        boolean reused = DownloadService.tryCopyCurrentBundleFile(
+            current.getCanonicalFile(),
+            "fallback.js",
+            dest,
+            new File(cache, expectedHash + "_fallback.js"),
+            expectedHash,
+            null
+        );
+
+        assertTrue(reused);
+        assertContent(dest.getParentFile(), "fallback.js", "verified-fallback-payload");
+        assertNotEquals(
+            "fallback copy should create a distinct inode",
+            Files.getAttribute(source.toPath(), "unix:ino"),
+            Files.getAttribute(dest.toPath(), "unix:ino")
+        );
+        assertNoTemporaryFiles(dest.getParentFile());
+    }
+
+    @Test
+    public void symlinkAndTraversalTargetsAreRejectedDirectly() throws Exception {
+        File outside = new File(context.getFilesDir(), "outside_direct");
+        File outsideFile = new File(outside, "escape.js");
+        write(outsideFile, "secret");
+        Files.createSymbolicLink(new File(current, "sym.js").toPath(), outsideFile.toPath());
+        Files.createSymbolicLink(new File(current, "symdir").toPath(), outside.toPath());
+        String hash = sha256("secret");
+        File destDir = new File(context.getFilesDir(), "reject_staging");
+        RealLink.reset();
+
+        assertFalse(
+            DownloadService.tryCopyCurrentBundleFile(current.getCanonicalFile(), "sym.js", new File(destDir, "sym.js"), hash, null)
+        );
+        assertFalse(
+            DownloadService.tryCopyCurrentBundleFile(
+                current.getCanonicalFile(),
+                "symdir/escape.js",
+                new File(destDir, "escape.js"),
+                hash,
+                null
+            )
+        );
+        assertFalse(
+            DownloadService.tryCopyCurrentBundleFile(
+                current.getCanonicalFile(),
+                "../outside_direct/escape.js",
+                new File(destDir, "trav.js"),
+                hash,
+                null
+            )
+        );
+        assertEquals(0, RealLink.linkAttempts.get());
+        assertFalse(destDir.exists());
+    }
+
+    @Test
+    public void concurrentToctouReplacementIsRejected() throws Exception {
+        File source = new File(current, "race.js");
+        write(source, "good-content");
+        String goodHash = sha256("good-content");
+        File replacement = new File(current, "tampered.tmp");
+        write(replacement, "evil-content");
+        File dest = new File(context.getFilesDir(), "toctou_staging/race.js");
+        DownloadService.currentBundleAfterHashHookForTesting = () -> {
+            try {
+                Files.move(replacement.toPath(), source.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        };
+
+        boolean reused = DownloadService.tryCopyCurrentBundleFile(current.getCanonicalFile(), "race.js", dest, goodHash, null);
+
+        assertFalse("swapped inode must be rejected", reused);
+        assertFalse("tampered bytes must never reach dest", dest.exists());
+        assertNoTemporaryFiles(dest.getParentFile());
+    }
+
+    @Test
+    public void emptyFileReuseMatchesOnlyEmptySha256() throws Exception {
+        write(new File(current, "empty.js"), "");
+        String emptyHash = sha256("");
+        String otherHash = sha256("non-empty");
+        File mismatchDest = new File(context.getFilesDir(), "empty_mismatch/empty.js");
+        File matchDest = new File(context.getFilesDir(), "empty_match/empty.js");
+        File matchCache = new File(cache, emptyHash + "_empty.js");
+        RealLink.reset();
+
+        assertFalse(
+            DownloadService.tryCopyCurrentBundleFile(current.getCanonicalFile(), "empty.js", mismatchDest, matchCache, otherHash, null)
+        );
+        assertEquals(0, RealLink.linkAttempts.get());
+        assertFalse(mismatchDest.getParentFile().exists());
+
+        assertTrue(
+            DownloadService.tryCopyCurrentBundleFile(current.getCanonicalFile(), "empty.js", matchDest, matchCache, emptyHash, null)
+        );
+        assertEquals(0L, matchDest.length());
+        assertTrue(matchCache.isFile());
+    }
+
     /** Serves {@code content}; the installed bundle holds {@code installed} at the same path, or nothing when null. */
     private JSONObject entry(String name, String content, String installed) throws Exception {
         remote.put(name, content.getBytes(StandardCharsets.UTF_8));
@@ -336,11 +562,12 @@ public class CurrentBundleReuseTest {
         DownloadService worker = mock(DownloadService.class, CALLS_REAL_METHODS);
         doReturn(context).when(worker).getApplicationContext();
         doReturn(UUID.randomUUID()).when(worker).getId();
+        doReturn(0).when(worker).getRunAttemptCount();
         doReturn(new Data.Builder().putString(DownloadService.VERSION, "2.0.0").putString(DownloadService.ID, id).build())
             .when(worker)
             .getInputData();
         doReturn(false).when(worker).isStopped();
-        doReturn(null).when(worker).setProgressAsync(any());
+        doReturn(DownloadProgressTest.ProgressWrite.done()).when(worker).setProgressAsync(any());
         Method download = DownloadService.class.getDeclaredMethod(
             "handleManifestDownload",
             String.class,

@@ -36,7 +36,10 @@ import java.io.FilenameFilter;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -120,6 +123,8 @@ public class CapgoUpdater {
     static final int MAX_UNZIP_ENTRIES = 50_000;
     static final long DOWNLOAD_FUTURE_TIMEOUT_MINUTES = 10;
     static final String MANIFEST_STAGING_PREFIX = "capgo_manifest_";
+    private static final String FAILURE_DETAIL_SUFFIX = "_failure_settlement_detail";
+    private static final String RECOVERED_DISK_PREFIX = "capgo_recovered_disk_";
     private static final String FAILURE_COUNT_SUFFIX = "_failure_settlement_count";
     private static final String FAILURE_SETTLEMENT_SUFFIX = "_failure_settlement";
     private static final String RECOVERY_RECEIPT_SUFFIX = "_manifest_publication";
@@ -300,7 +305,7 @@ public class CapgoUpdater {
     private final AtomicBoolean statsFlushInFlight = new AtomicBoolean(false);
     private final AtomicBoolean statsStopped = new AtomicBoolean(false);
     private static final long STATS_FLUSH_INTERVAL_MS = 1000;
-    // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
+    // Failed sends wait about 1, 2, 4 ... s, up to this cap. A server Retry-After can be longer.
     private static final long STATS_BACKOFF_MAX_MS = 60 * 1000L;
     private final Object statsBackoffLock = new Object();
     private int statsFailedAttempts = 0;
@@ -876,6 +881,60 @@ public class CapgoUpdater {
         );
     }
 
+    /**
+     * One persisted record ("version\nchecksum") of the last bundle rolled back for missing notifyAppReady. A single
+     * key keeps storage bounded; a different offer, an explicit set/next/reset/setChannel or a native app update
+     * clears it.
+     */
+    static final String FAILED_ACTIVATION_KEY = "capgo_failed_activation";
+
+    void markFailedActivation(final BundleInfo bundle) {
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor == null || bundle == null || bundle.isBuiltin()) {
+            return;
+        }
+        final String version = bundle.getVersionName();
+        if (version == null || version.isEmpty()) {
+            return;
+        }
+        final String checksum = bundle.getChecksum() == null ? "" : bundle.getChecksum();
+        prefsEditor.putString(FAILED_ACTIVATION_KEY, version + "\n" + checksum);
+        prefsEditor.commit();
+    }
+
+    /**
+     * True when the automatic offer is the exact bundle that already failed activation. Any other offer clears the
+     * record so the next failure starts fresh. A null/empty offered checksum matches on version.
+     */
+    boolean isFailedActivationOffer(final String version, final String offeredChecksum) {
+        final String record = this.prefs == null ? null : this.prefs.getString(FAILED_ACTIVATION_KEY, null);
+        if (record == null || version == null || version.isEmpty()) {
+            return false;
+        }
+        final int split = record.indexOf('\n');
+        final String failedVersion = split < 0 ? record : record.substring(0, split);
+        final String failedChecksum = split < 0 ? "" : record.substring(split + 1);
+        final String offered = offeredChecksum == null ? "" : offeredChecksum;
+        final boolean sameChecksum = failedChecksum.isEmpty() || offered.isEmpty() || failedChecksum.equalsIgnoreCase(offered);
+        if (failedVersion.equals(version) && sameChecksum) {
+            return true;
+        }
+        this.clearFailedActivation();
+        return false;
+    }
+
+    void clearFailedActivation() {
+        if (this.prefs == null || !this.prefs.contains(FAILED_ACTIVATION_KEY)) {
+            return;
+        }
+        final SharedPreferences.Editor prefsEditor = this.editPrefs();
+        if (prefsEditor == null) {
+            return;
+        }
+        prefsEditor.remove(FAILED_ACTIVATION_KEY);
+        prefsEditor.commit();
+    }
+
     void markInterruptedDownloadBundle(final String bundleId) {
         final SharedPreferences.Editor prefsEditor = this.editPrefs();
         if (prefsEditor == null || bundleId == null || bundleId.isEmpty()) {
@@ -1057,6 +1116,7 @@ public class CapgoUpdater {
             }
             cleanup.remove(id + FAILURE_SETTLEMENT_SUFFIX);
             cleanup.remove(id + FAILURE_COUNT_SUFFIX);
+            cleanup.remove(id + FAILURE_DETAIL_SUFFIX);
             cleanup.commit();
         } finally {
             deleteLock.unlock();
@@ -1142,7 +1202,9 @@ public class CapgoUpdater {
     }
 
     private static String recoveredFailureId(JSONObject event) {
-        if (event == null || !"download_fail".equals(event.optString("action"))) return null;
+        if (event == null) return null;
+        String action = event.optString("action");
+        if (!"download_fail".equals(action) && !"insufficient_disk_space".equals(action)) return null;
         JSONObject metadata = event.optJSONObject("metadata");
         return metadata == null ? null : metadata.optString("attempt_id", null);
     }
@@ -1161,15 +1223,23 @@ public class CapgoUpdater {
                 for (QueuedStatsEvent item : statsInFlight) queued.add(recoveredFailureId(item.event));
             }
             Map<String, String> reports = new HashMap<>();
+            Set<String> diskFailures = new HashSet<>();
             for (String key : prefs.getAll().keySet()) {
                 if (!key.startsWith(RECOVERED_FAILURE_PREFIX)) continue;
                 String id = key.substring(RECOVERED_FAILURE_PREFIX.length());
                 String version = prefs.getString(key, null);
                 if (version == null) continue;
+                if (prefs.getBoolean(RECOVERED_DISK_PREFIX + id, false)) diskFailures.add(id);
                 if (!queued.contains(id)) {
                     if (
                         statsQueue.size() >= MAX_PENDING_STATS ||
-                        !enqueueStats("download_fail", version, "", java.util.Collections.singletonMap("attempt_id", id), null)
+                        !enqueueStats(
+                            diskFailures.contains(id) ? "insufficient_disk_space" : "download_fail",
+                            version,
+                            "",
+                            java.util.Collections.singletonMap("attempt_id", id),
+                            null
+                        )
                     ) {
                         recoveredReportsWaiting = true;
                         continue;
@@ -1187,7 +1257,7 @@ public class CapgoUpdater {
                 String version = reports.get(id);
                 if (version != null && version.equals(event.optString("version_name"))) {
                     String key = RECOVERED_FAILURE_PREFIX + id;
-                    if (version.equals(prefs.getString(key, null))) acknowledged.remove(key);
+                    if (version.equals(prefs.getString(key, null))) acknowledged.remove(key).remove(RECOVERED_DISK_PREFIX + id);
                 }
             }
             // SharedPreferences can update memory before commit reports a disk
@@ -1197,7 +1267,10 @@ public class CapgoUpdater {
                     SharedPreferences.Editor restore = prefs.edit();
                     reports.forEach((id, version) -> {
                         String key = RECOVERED_FAILURE_PREFIX + id;
-                        if (!prefs.contains(key)) restore.putString(key, version);
+                        if (!prefs.contains(key)) {
+                            restore.putString(key, version);
+                            if (diskFailures.contains(id)) restore.putBoolean(RECOVERED_DISK_PREFIX + id, true);
+                        }
                     });
                     restore.apply();
                 }
@@ -1323,6 +1396,7 @@ public class CapgoUpdater {
         prefsEditor.remove(bundleId + MANIFEST_DEST_SUFFIX);
         prefsEditor.remove(bundleId + FAILURE_SETTLEMENT_SUFFIX);
         prefsEditor.remove(bundleId + FAILURE_COUNT_SUFFIX);
+        prefsEditor.remove(bundleId + FAILURE_DETAIL_SUFFIX);
         // The renamed ZIP is only temporary: retire its record once the archive is confirmed gone and the attempt's
         // worker has finished (a cancelled worker may still rename it), otherwise keep it for the launch sweep.
         if (this.removeAbandonedZip(bundleId) && !this.isBundleWorkUnfinished(bundleId)) {
@@ -1407,12 +1481,12 @@ public class CapgoUpdater {
         } finally {
             deleteLock.unlock();
         }
-        deleteManifestStagingFolder(dest);
+        DownloadService.deleteCancelledStaging(documentsDir, dest);
     }
 
     void cleanupManifestStagingAfterDownloadCancelled(final String bundleId) {
         final String cancelledDest = this.prefs != null ? this.prefs.getString(bundleId + MANIFEST_DEST_SUFFIX, null) : null;
-        this.deleteManifestStagingFolder(cancelledDest);
+        DownloadService.deleteCancelledStaging(documentsDir, cancelledDest);
         this.clearManifestStagingDest(bundleId);
     }
 
@@ -1476,21 +1550,23 @@ public class CapgoUpdater {
     }
 
     private void sweepOrphanedZipTempFiles() {
-        if (this.documentsDir == null || !this.documentsDir.isDirectory()) {
+        final File root = this.documentsDir;
+        if (root == null || !root.isDirectory()) {
             return;
         }
-        final File[] entries = this.documentsDir.listFiles();
+        final String[] entries = root.list();
         if (entries == null) {
             return;
         }
         // Group temp files by bundle ID first so WorkManager is queried at most once outside deleteLock.
         final Map<String, List<File>> filesByBundleId = new HashMap<>();
-        for (final File entry : entries) {
-            if (!entry.isFile()) {
+        for (final String name : entries) {
+            final String id = extractZipTempBundleId(name);
+            if (id == null) {
                 continue;
             }
-            final String id = extractZipTempBundleId(entry.getName());
-            if (id == null) {
+            final File entry = new File(root, name);
+            if (!entry.isFile()) {
                 continue;
             }
             filesByBundleId.computeIfAbsent(id, (k) -> new ArrayList<>()).add(entry);
@@ -1626,12 +1702,13 @@ public class CapgoUpdater {
     }
 
     public void cleanupOrphanedManifestStagingFolders(final Thread threadToCheck) {
-        if (this.documentsDir == null) {
+        final File root = this.documentsDir;
+        if (root == null) {
             logger.warn("Documents directory is null, skipping manifest staging cleanup");
             return;
         }
 
-        final File[] entries = this.documentsDir.listFiles();
+        final String[] entries = root.list();
         if (entries == null) {
             return;
         }
@@ -1639,16 +1716,16 @@ public class CapgoUpdater {
         DataManager.getInstance().cleanupFinishedManifests(this.context());
         final Set<String> protectedDests = this.activeManifestStagingDests();
 
-        for (final File entry : entries) {
+        for (final String folderName : entries) {
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
                 logger.warn("cleanupOrphanedManifestStagingFolders was cancelled");
                 return;
             }
-            if (!entry.isDirectory()) {
+            if (!isManifestStagingFolderName(folderName)) {
                 continue;
             }
-            final String folderName = entry.getName();
-            if (!isManifestStagingFolderName(folderName)) {
+            final File entry = new File(root, folderName);
+            if (!entry.isDirectory()) {
                 continue;
             }
             if (protectedDests.contains(folderName)) {
@@ -1668,21 +1745,23 @@ public class CapgoUpdater {
     }
 
     private void cleanupLegacyBareManifestStagingFolders(final Thread threadToCheck, final Set<String> protectedDests) {
-        final File[] entries = this.documentsDir.listFiles();
+        final File root = this.documentsDir;
+        final String[] entries = root.list();
         if (entries == null) {
             return;
         }
 
-        for (final File entry : entries) {
+        for (final String folderName : entries) {
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
                 logger.warn("cleanupLegacyBareManifestStagingFolders was cancelled");
                 return;
             }
-            if (!entry.isDirectory()) {
+            // Only ten-character names can match. Avoid compiling the legacy regex for regular files.
+            if (folderName.length() != 10) {
                 continue;
             }
-            final String folderName = entry.getName();
-            if (!isLegacyBareManifestStagingFolderName(folderName)) {
+            final File entry = new File(root, folderName);
+            if (!entry.isDirectory() || !isLegacyBareManifestStagingFolderName(folderName)) {
                 continue;
             }
             if (protectedDests.contains(folderName)) {
@@ -1945,21 +2024,56 @@ public class CapgoUpdater {
         return resolveInsideCanonicalBase(baseDirectory.getCanonicalFile(), relativePath);
     }
 
-    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+    static File resolveInsideFreshCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+        if (canonicalBase == null) {
+            throw new IOException("Invalid base directory");
+        }
         if (relativePath == null || relativePath.isEmpty()) {
             throw new IOException("Invalid empty path");
         }
-        if (relativePath.contains("\\") || relativePath.indexOf('\0') >= 0) {
-            throw new IOException("Invalid path separator");
-        }
-        if (containsPathTraversalSegment(relativePath)) {
-            throw new IOException("Path traversal segments are not allowed");
-        }
-        if (new File(relativePath).isAbsolute()) {
+        final int len = relativePath.length();
+        if (relativePath.charAt(0) == '/' || (File.separatorChar != '/' && new File(relativePath).isAbsolute())) {
             throw new IOException("Absolute paths are not allowed");
         }
+        final String basePath = canonicalBase.getPath();
+        final String normalizedBasePath = basePath.endsWith(File.separator) ? basePath : basePath + File.separator;
+        final StringBuilder normalized = new StringBuilder(normalizedBasePath.length() + len);
+        normalized.append(normalizedBasePath);
+        int segmentCount = 0;
+        int start = 0;
+        for (int i = 0; i <= len; i++) {
+            final char c = i < len ? relativePath.charAt(i) : '/';
+            if (c == '\\' || c == '\0') {
+                throw new IOException("Invalid path separator");
+            }
+            if (c == '/') {
+                final int segLen = i - start;
+                if (segLen == 2 && relativePath.charAt(start) == '.' && relativePath.charAt(start + 1) == '.') {
+                    throw new IOException("Path traversal segments are not allowed");
+                }
+                if (segLen > 0 && !(segLen == 1 && relativePath.charAt(start) == '.')) {
+                    if (segmentCount > 0) {
+                        normalized.append(File.separatorChar);
+                    }
+                    normalized.append(relativePath, start, i);
+                    segmentCount++;
+                }
+                start = i + 1;
+            }
+        }
+        if (segmentCount == 0) {
+            throw new IOException("Path escapes base directory: " + relativePath);
+        }
+        final String targetPath = normalized.toString();
+        if (!targetPath.startsWith(normalizedBasePath) || targetPath.length() <= normalizedBasePath.length()) {
+            throw new IOException("Path escapes base directory: " + relativePath);
+        }
+        return new File(targetPath);
+    }
 
-        final File canonicalTarget = new File(canonicalBase, relativePath).getCanonicalFile();
+    static File resolveInsideCanonicalBase(final File canonicalBase, final String relativePath) throws IOException {
+        final File lexicalTarget = resolveInsideFreshCanonicalBase(canonicalBase, relativePath);
+        final File canonicalTarget = lexicalTarget.getCanonicalFile();
         final String basePath = canonicalBase.getPath();
         final String targetPath = canonicalTarget.getPath();
         final String normalizedBasePath = basePath.endsWith(File.separator) ? basePath : basePath + File.separator;
@@ -1981,10 +2095,17 @@ public class CapgoUpdater {
     }
 
     File resolveZipEntry(File root, String name, boolean canonicalRoot) throws IOException {
+        return resolveZipEntry(root, name, canonicalRoot, false);
+    }
+
+    File resolveZipEntry(File root, String name, boolean canonicalRoot, boolean freshRoot) throws IOException {
         try {
+            if (freshRoot && canonicalRoot) {
+                return resolveInsideFreshCanonicalBase(root, name);
+            }
             return canonicalRoot ? resolveInsideCanonicalBase(root, name) : resolvePathInsideDirectory(root, name);
         } catch (IOException error) {
-            if (name.contains("\\")) {
+            if (name != null && name.contains("\\")) {
                 logger.error("Unzip failed: Windows path not supported");
                 logger.debug("Invalid path: " + name);
                 sendStats("windows_path_fail");
@@ -2042,6 +2163,7 @@ public class CapgoUpdater {
         java.util.function.BooleanSupplier stopped
     ) throws IOException {
         final File targetDirectory = resolvePathInsideDirectory(this.documentsDir, dest);
+        final boolean freshRoot = !java.nio.file.Files.exists(targetDirectory.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS);
         boolean succeeded = false;
         try {
             this.notifyDownload(id, 75);
@@ -2082,7 +2204,7 @@ public class CapgoUpdater {
                 long lengthRead = 0;
                 long totalUncompressedBytes = 0;
                 int entryCount = 0;
-                int percent = 0;
+                int lastNotifiedPercent = 75;
 
                 ZipEntry entry;
                 while ((entry = zis.getNextEntry()) != null) {
@@ -2091,7 +2213,7 @@ public class CapgoUpdater {
                     if (maxUnzipEntries > 0 && entryCount > maxUnzipEntries) {
                         throw new IOException("Zip archive exceeds maximum entry count (" + maxUnzipEntries + ")");
                     }
-                    final File file = resolveZipEntry(targetDirectory, entry.getName(), false);
+                    final File file = resolveZipEntry(targetDirectory, entry.getName(), true, freshRoot);
                     final File dir = entry.isDirectory() ? file : file.getParentFile();
                     assert dir != null;
                     ensureZipDirectory(dir);
@@ -2123,10 +2245,11 @@ public class CapgoUpdater {
                         lengthRead += compressedSize;
                     }
                     if (lengthTotal > 0) {
-                        final int newPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
-                        if (newPercent != percent) {
-                            percent = newPercent;
-                            this.notifyDownload(id, this.calcTotalPercent(percent, 75, 90));
+                        final int rawPercent = Math.max(0, Math.min(100, (int) ((lengthRead * 100L) / lengthTotal)));
+                        final int percent = this.calcTotalPercent(rawPercent, 75, 90);
+                        if (percent != lastNotifiedPercent) {
+                            lastNotifiedPercent = percent;
+                            this.notifyDownload(id, percent);
                         }
                     }
                 }
@@ -2149,21 +2272,34 @@ public class CapgoUpdater {
         }
         assertPathInsideBundleRoot(destinationFile);
         Objects.requireNonNull(destinationFile.getParentFile()).mkdirs();
-        final String[] entries = sourceFile.list(this.filter);
-        if (entries == null || entries.length == 0) {
-            throw new IOException("Source file was not a directory or was empty: " + sourceFile.getPath());
-        }
-        if (entries.length == 1 && !"index.html".equals(entries[0])) {
-            final File child = new File(sourceFile, entries[0]);
-            if (!child.renameTo(destinationFile)) {
-                throw new IOException("Failed to move bundle contents: " + child.getPath() + " -> " + destinationFile.getPath());
-            }
-        } else {
-            if (!sourceFile.renameTo(destinationFile)) {
-                throw new IOException("Failed to move bundle contents: " + sourceFile.getPath() + " -> " + destinationFile.getPath());
-            }
+        final File root = selectBundleRoot(sourceFile);
+        if (!root.renameTo(destinationFile)) {
+            throw new IOException("Failed to move bundle contents: " + root.getPath() + " -> " + destinationFile.getPath());
         }
         sourceFile.delete();
+    }
+
+    private File selectBundleRoot(final File sourceFile) throws IOException {
+        // Only a single non-index entry can be unwrapped. Close the stream before moving it.
+        String first = null;
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(sourceFile.toPath())) {
+            for (final Path entry : entries) {
+                final String name = entry.getFileName().toString();
+                if (!this.filter.accept(sourceFile, name)) {
+                    continue;
+                }
+                if (first != null || "index.html".equals(name)) {
+                    return sourceFile;
+                }
+                first = name;
+            }
+        } catch (DirectoryIteratorException e) {
+            throw e.getCause();
+        }
+        if (first == null) {
+            throw new IOException("Source file was not a directory or was empty: " + sourceFile.getPath());
+        }
+        return new File(sourceFile, first);
     }
 
     private void cacheBundleFilesAsync(final String id) {
@@ -2265,36 +2401,14 @@ public class CapgoUpdater {
         return expectedHash.equalsIgnoreCase(actualHash);
     }
 
-    private String resolveManifestFileHash(final JSONObject entry, final String sessionKey) {
-        String fileHash = entry.optString("file_hash", "");
-        if (fileHash.isEmpty()) {
-            return "";
-        }
-        if (this.publicKey != null && !this.publicKey.isEmpty()) {
-            if (!CryptoCipher.isValidSessionKey(sessionKey)) {
-                return "";
-            }
-            try {
-                final PublicKey parsedKey = this.getOrParsePublicKey();
-                fileHash = CryptoCipher.decryptChecksum(fileHash, parsedKey);
-            } catch (Exception e) {
-                logger.error("Checksum decryption failed while checking missing manifest files");
-                logger.debug("File: " + entry.optString("file_name", "unknown") + ", Error: " + e.getMessage());
-                return "";
-            }
-        }
-        return fileHash;
-    }
-
     private boolean isManifestEntryAvailableLocally(
         final JSONObject entry,
-        final String sessionKey,
+        final String fileHash,
         final File cacheFolder,
         final File currentBundle
     ) {
         final String fileName = entry.optString("file_name", "");
-        final String fileHash = resolveManifestFileHash(entry, sessionKey);
-        if (fileName.isEmpty() || fileHash.isEmpty() || this.context() == null) {
+        if (fileName.isEmpty() || fileHash == null || fileHash.isEmpty() || this.context() == null) {
             return false;
         }
 
@@ -2388,9 +2502,53 @@ public class CapgoUpdater {
         final File cacheFolder = this.context() != null ? new File(this.context().getCacheDir(), "capgo_downloads") : null;
         final File currentBundle =
             this.prefs != null ? DownloadService.resolveCurrentBundleRoot(this.documentsDir, this.getCurrentBundlePath()) : null;
-        for (int i = 0; i < manifest.length(); i++) {
+        final int total = manifest.length();
+        CryptoCipher.BatchChecksumResult[] decryptedChecksums = null;
+        final boolean isEncrypted = this.publicKey != null && !this.publicKey.isEmpty();
+        if (isEncrypted) {
+            if (!CryptoCipher.isValidSessionKey(sessionKey)) {
+                for (int i = 0; i < total; i++) {
+                    missing.put(manifest.getJSONObject(i));
+                }
+                return missing;
+            }
+            PublicKey parsedKey = null;
+            try {
+                parsedKey = this.getOrParsePublicKey();
+            } catch (Exception e) {
+                logger.error("Checksum decryption failed while checking missing manifest files");
+                logger.debug("Error: " + e.getMessage());
+            }
+            if (parsedKey == null) {
+                for (int i = 0; i < total; i++) {
+                    missing.put(manifest.getJSONObject(i));
+                }
+                return missing;
+            }
+            final String[] rawHashes = new String[total];
+            for (int i = 0; i < total; i++) {
+                rawHashes[i] = manifest.getJSONObject(i).optString("file_hash", "");
+            }
+            decryptedChecksums = CryptoCipher.decryptBundleChecksumsBatch(rawHashes, parsedKey);
+        }
+        for (int i = 0; i < total; i++) {
             final JSONObject entry = manifest.getJSONObject(i);
-            if (!isManifestEntryAvailableLocally(entry, sessionKey, cacheFolder, currentBundle)) {
+            final String resolvedHash;
+            if (decryptedChecksums != null) {
+                final CryptoCipher.BatchChecksumResult batchResult = decryptedChecksums[i];
+                if (batchResult == null) {
+                    resolvedHash = "";
+                } else if (batchResult.error != null) {
+                    logger.error("Checksum decryption failed while checking missing manifest files");
+                    logger.debug("File: " + entry.optString("file_name", "unknown") + ", Error: " + batchResult.error.getMessage());
+                    resolvedHash = "";
+                } else {
+                    resolvedHash = batchResult.checksum.plain;
+                }
+            } else {
+                resolvedHash = entry.optString("file_hash", "");
+            }
+            if (!isManifestEntryAvailableLocally(entry, resolvedHash, cacheFolder, currentBundle)) {
                 missing.put(entry);
             }
         }
@@ -2415,11 +2573,26 @@ public class CapgoUpdater {
         return parsed.newBuilder().addPathSegment("manifest_size").query(null).build().toString();
     }
 
+    private static JSONObject copyManifestEntry(final JSONObject source) throws JSONException {
+        final JSONObject copy = new JSONObject();
+        final Iterator<String> keys = source.keys();
+        while (keys.hasNext()) {
+            final String key = keys.next();
+            final Object value = source.get(key);
+            if (!(value instanceof String) && value != JSONObject.NULL) {
+                // Preserve deep copies and JSON number normalization for nonstandard entries.
+                return new JSONObject(source.toString());
+            }
+            copy.put(key, value);
+        }
+        return copy;
+    }
+
     private JSONObject unavailableBundleSizeResult(final JSONArray manifest, final String error) throws JSONException {
         final JSONObject ret = new JSONObject();
         final JSONArray files = new JSONArray();
         for (int i = 0; i < manifest.length(); i++) {
-            final JSONObject entry = new JSONObject(manifest.getJSONObject(i).toString());
+            final JSONObject entry = copyManifestEntry(manifest.getJSONObject(i));
             entry.put("error", error);
             files.put(entry);
         }
@@ -2935,12 +3108,13 @@ public class CapgoUpdater {
                         if ("low_mem_fail".equals(error)) {
                             sendStats("low_mem_fail", failedVersion);
                         }
-                        if ("insufficient_disk_space".equals(error)) {
-                            sendStats("insufficient_disk_space", failedVersion);
-                        }
                         ret.put("error", error != null ? error : "download_fail");
                         if (finalization.claimFailureReport()) {
-                            sendStats("download_fail", failedVersion);
+                            if ("insufficient_disk_space".equals(error)) {
+                                sendStats("insufficient_disk_space", failedVersion);
+                            } else {
+                                sendStats("download_fail", failedVersion);
+                            }
                             notifyListeners("downloadFailed", ret);
                             failureReported.set(true);
                         }
@@ -3534,7 +3708,9 @@ public class CapgoUpdater {
                             .build(),
                         null
                     );
-                }
+                },
+                // Already includes this attempt when it is a charged retry.
+                this.incompleteDownloadRetryCount(version) < MAX_INCOMPLETE_DOWNLOAD_RETRIES
             );
             if (finalization.cancelled) {
                 DownloadWorkerManager.cancelBundleDownload(context, id, version);
@@ -3636,6 +3812,8 @@ public class CapgoUpdater {
     // WorkManager also counts waits for an old executor and transfer retries.
     // Charge only exhausted ERROR transactions against the settlement budget.
     int failedSettlements;
+    // Scoped to the cold worker's recoveryRequestId. Either a file summary JSON or a disk refusal.
+    String recoveryFailureDetail;
 
     boolean failRecoveredManifest(String id, String dest, String version, boolean refund, boolean incompleteDrain) {
         retireChargedRetryAttempt(version, id, refund);
@@ -3648,6 +3826,7 @@ public class CapgoUpdater {
             ) return true;
             if (hasPendingDownloadFinalizationForBundleId(id)) return true;
             if (isBundleBeingDeleted(id)) return true;
+            if (retry) recoveryFailureDetail = prefs.getString(id + FAILURE_DETAIL_SUFFIX, null);
             failedSettlements = retry ? prefs.getInt(id + FAILURE_COUNT_SUFFIX, 0) : 0;
             BundleInfo failed = new BundleInfo(id, version, BundleStatus.ERROR, new Date(), "");
             // Retry only the terminal transaction. A failed commit can already have
@@ -3662,6 +3841,7 @@ public class CapgoUpdater {
                     .edit()
                     .putString(id + FAILURE_SETTLEMENT_SUFFIX, recoveryRequestId + ":" + dest)
                     .putInt(id + FAILURE_COUNT_SUFFIX, failedSettlements)
+                    .putString(id + FAILURE_DETAIL_SUFFIX, recoveryFailureDetail)
                     .commit();
                 logger.error("Could not persist recovered manifest failure; retaining recovery inputs");
                 return false;
@@ -4244,31 +4424,29 @@ public class CapgoUpdater {
     }
 
     public void cleanupOrphanedTempFolders(final Thread threadToCheck) {
-        if (this.documentsDir == null) {
+        final File root = this.documentsDir;
+        if (root == null) {
             logger.warn("Documents directory is null, skipping temp folder cleanup");
             return;
         }
 
-        final File[] entries = this.documentsDir.listFiles();
+        final String[] entries = root.list();
         if (entries == null) {
             return;
         }
 
-        for (final File entry : entries) {
+        for (final String folderName : entries) {
             // Check if thread was interrupted (cancelled)
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
                 logger.warn("cleanupOrphanedTempFolders was cancelled");
                 return;
             }
 
-            if (!entry.isDirectory()) {
+            if (!folderName.startsWith(TEMP_UNZIP_PREFIX)) {
                 continue;
             }
-
-            final String folderName = entry.getName();
-
-            // Only delete folders with the temp unzip prefix
-            if (!folderName.startsWith(TEMP_UNZIP_PREFIX)) {
+            final File entry = new File(root, folderName);
+            if (!entry.isDirectory()) {
                 continue;
             }
 
@@ -6397,7 +6575,6 @@ public class CapgoUpdater {
                 public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
                     try (ResponseBody responseBody = response.body()) {
                         final int statusCode = response.code();
-                        if (response.isSuccessful()) resetStatsBackoff(); // The network and backend are reachable again.
                         final String responseData = responseBody != null ? responseBody.string() : "";
                         JSONObject jsonResponse = null;
                         if (!responseData.isEmpty()) {
@@ -7066,6 +7243,17 @@ public class CapgoUpdater {
         final Map<String, String> metadata,
         final Runnable onSent
     ) {
+        return enqueueStats(action, versionName, oldVersionName, metadata, onSent, null);
+    }
+
+    boolean enqueueStats(
+        final String action,
+        final String versionName,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final Runnable onSent,
+        final String appIdOverride
+    ) {
         if (statsStopped.get()) {
             return false;
         }
@@ -7084,7 +7272,7 @@ public class CapgoUpdater {
 
         JSONObject json;
         try {
-            json = this.createInfoObject();
+            json = this.createInfoObject(appIdOverride);
             json.put("version_name", versionName);
             json.put("old_version_name", oldVersionName);
             json.put("action", action);
@@ -7625,7 +7813,7 @@ public class CapgoUpdater {
         }
     }
 
-    /** Lets the next periodic flush send right away: a request succeeded, or the app returned to the foreground. */
+    /** Lets the next periodic flush send right away: the stats server answered, or the app returned to the foreground. */
     void resetStatsBackoff() {
         synchronized (statsBackoffLock) {
             statsFailedAttempts = 0;
@@ -7644,9 +7832,10 @@ public class CapgoUpdater {
         }
         if (statsQueue.isEmpty() && !recoveredReportsWaiting) return;
 
-        // While Retry-After is active, keep stats queued and skip the network call.
+        // While Retry-After is active, save new events but skip the network call.
         if (isRemoteBlocked()) {
             logger.debug("Deferring stats flush until Retry-After expires.");
+            if (statsUnsaved) persistStatsQueue();
             return;
         }
 
@@ -7690,9 +7879,16 @@ public class CapgoUpdater {
             // The report remains authoritative until the queue is durable and
             // acknowledged. A failed write must never expose it to the sender.
             eventsToSend = new ArrayList<>();
+            String batchAppId = null;
             for (QueuedStatsEvent item : statsQueue) {
                 String id = recoveredFailureId(item.event);
                 if (id != null && prefs != null && prefs.contains(RECOVERED_FAILURE_PREFIX + id)) continue;
+                String eventAppId = item.event.optString("app_id", "");
+                if (batchAppId == null) {
+                    batchAppId = eventAppId;
+                } else if (!batchAppId.equals(eventAppId)) {
+                    continue;
+                }
                 eventsToSend.add(item);
             }
             if (eventsToSend.isEmpty()) {
@@ -7745,6 +7941,7 @@ public class CapgoUpdater {
 
                     @Override
                     public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
+                        boolean continueFlush = false;
                         try (ResponseBody responseBody = response.body()) {
                             if (abandonStoppedStatsFlush()) {
                                 return;
@@ -7765,6 +7962,7 @@ public class CapgoUpdater {
                                     }
                                     persistStatsQueue();
                                     runStatsCallbacks(eventsToSend);
+                                    continueFlush = true;
                                     return;
                                 }
                                 if (!isTransientStatsFailure(response.code())) {
@@ -7783,6 +7981,7 @@ public class CapgoUpdater {
                                             )
                                         );
                                     }
+                                    continueFlush = true;
                                     return;
                                 }
                                 requeueStatsEvents(eventsToSend);
@@ -7827,6 +8026,7 @@ public class CapgoUpdater {
                                     logger.debug("Sent " + eventCount + " events");
                                 }
                                 runStatsCallbacks(eventsToSend);
+                                continueFlush = true;
                             } else if (isTransientStatsFailure(response.code())) {
                                 requeueStatsEvents(eventsToSend);
                                 if (logger != null) {
@@ -7855,9 +8055,13 @@ public class CapgoUpdater {
                                         )
                                     );
                                 }
+                                continueFlush = true;
                             }
                         } finally {
                             statsFlushInFlight.set(false);
+                            if (continueFlush && !statsQueue.isEmpty()) {
+                                flushStatsQueue();
+                            }
                         }
                     }
                 }
@@ -7898,8 +8102,7 @@ public class CapgoUpdater {
                 statsQueue.remove(0);
             }
         }
-        // The write before the POST already saved this batch; write again only for newer events or a failed write.
-        if (statsUnsaved) persistStatsQueue();
+        persistStatsQueue();
         ensureStatsTimerStarted();
     }
 
@@ -8053,6 +8256,7 @@ public class CapgoUpdater {
             if (recoveredFailure || info == null || info.isDeleted() || info.getStatus() == BundleStatus.DOWNLOADING) {
                 prefsEditor.remove(id + FAILURE_SETTLEMENT_SUFFIX);
                 prefsEditor.remove(id + FAILURE_COUNT_SUFFIX);
+                prefsEditor.remove(id + FAILURE_DETAIL_SUFFIX);
             }
             if (recoveredFailure) {
                 prefsEditor.putBoolean(INTERRUPTED_DOWNLOAD_BUNDLE_PREFIX + id, true);
@@ -8065,6 +8269,7 @@ public class CapgoUpdater {
                     // but a delayed waiter must still see that recovery owns the failure.
                     prefsEditor.putBoolean(INCOMPLETE_FAIL_REPORTED_PREFIX + id, true);
                     prefsEditor.putString(RECOVERED_FAILURE_PREFIX + id, info.getVersionName());
+                    if ("insufficient_disk_space".equals(recoveryFailureDetail)) prefsEditor.putBoolean(RECOVERED_DISK_PREFIX + id, true);
                 }
             }
             // The receipt and PENDING row must survive the same crash boundary.

@@ -1,6 +1,9 @@
 package ee.forgr.capacitor_updater;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import androidx.work.BackoffPolicy;
 import androidx.work.Configuration;
@@ -12,10 +15,14 @@ import androidx.work.OneTimeWorkRequest;
 import androidx.work.OutOfQuotaPolicy;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
+import androidx.work.WorkQuery;
 import androidx.work.WorkRequest;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -51,6 +58,85 @@ public class DownloadWorkerManager {
     // Count outstanding legacy lookups and UUID cancellations under pendingEnqueues.
     private static final HashMap<String, Integer> legacyCancellations = new HashMap<>();
 
+    private static final Constraints CONNECTED = new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build();
+
+    /**
+     * WorkManager's and JobScheduler's CONNECTED also waits for Android to validate the network. Where Android's
+     * connectivity check is slow or blocked, a download would wait for it, even though the server is reachable.
+     * Only when the current network is in that state, ask for the same network without validation. A download still
+     * never starts without a network, also when WorkManager resumes it after process death. Every other case,
+     * including a captive portal waiting for sign-in, keeps CONNECTED. So does the last automatic retry: a portal that
+     * appears later could otherwise use it up and block the version.
+     */
+    static Constraints networkConstraints(Context context, boolean isEmulator, boolean retryRemains) {
+        final Logger log = logger;
+        if (isEmulator) {
+            if (log != null) {
+                log.info("Emulator detected - using lenient network constraints");
+            }
+            // On emulators, use NOT_REQUIRED to avoid background network issues
+            return new Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED).build();
+        }
+        if (retryRemains && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && isUnvalidatedInternet(context)) {
+            try {
+                // Like CONNECTED, accept a VPN. Android 13+ also drops NOT_RESTRICTED for CONNECTED.
+                final NetworkRequest request = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                    .build();
+                final Constraints relaxed = new Constraints.Builder().setRequiredNetworkRequest(request, NetworkType.CONNECTED).build();
+                if (log != null) {
+                    log.info("Network is not validated by Android, downloading without waiting for validation");
+                }
+                return relaxed;
+            } catch (LinkageError e) {
+                // The host app forces a work-runtime older than 2.10.
+                if (log != null) {
+                    log.warn("WorkManager is too old to download on a network Android has not validated");
+                }
+            }
+        }
+        return CONNECTED;
+    }
+
+    /**
+     * WorkManager 2.10.0 and 2.10.1, which a host app can force, read a stored request back without VPNs
+     * (b/409716532). Go back to CONNECTED unless the stored request still accepts them.
+     */
+    private static void keepRelaxedOnlyIfStored(WorkManager manager, UUID requestId, OneTimeWorkRequest.Builder work) {
+        var lookup = manager.getWorkInfoById(requestId);
+        lookup.addListener(() -> {
+            try {
+                final Constraints stored = lookup.get().getConstraints();
+                if (
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    !stored.getRequiredNetworkRequest().hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ) return;
+            } catch (Exception unreadable) {
+                // Unknown, or KEEP dropped this request and the update below has no row to change.
+            }
+            manager.updateWork(work.setId(requestId).setConstraints(CONNECTED).build());
+        }, Runnable::run);
+    }
+
+    private static boolean isUnvalidatedInternet(Context context) {
+        try {
+            final ConnectivityManager connectivity = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            final NetworkCapabilities current =
+                connectivity == null ? null : connectivity.getNetworkCapabilities(connectivity.getActiveNetwork());
+            return (
+                current != null &&
+                current.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !current.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !current.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            );
+        } catch (RuntimeException e) {
+            // WorkManager guards the same call: some devices throw SecurityException (b/163342798).
+            return false;
+        }
+    }
+
     private static boolean cancellationPending(String name) {
         return outstandingCancellations.containsKey(name) || legacyCancellations.containsKey(name);
     }
@@ -70,6 +156,7 @@ public class DownloadWorkerManager {
         final String version;
 
         final boolean observed;
+        boolean relaxed;
 
         PendingEnqueue(String version, boolean observed) {
             this.observed = observed;
@@ -177,6 +264,16 @@ public class DownloadWorkerManager {
 
     private static volatile boolean isInitialized = false;
     private static final long WORK_QUERY_TIMEOUT_SECONDS = 10;
+    private static final List<WorkInfo.State> UNFINISHED_WORK_STATES = Collections.unmodifiableList(
+        Arrays.asList(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING, WorkInfo.State.BLOCKED)
+    );
+
+    private static WorkQuery unfinishedWorkQueryByTag(String tag) {
+        return WorkQuery.Builder.fromTags(Collections.singletonList(Objects.requireNonNull(tag, "Work tag must not be null")))
+            .addStates(UNFINISHED_WORK_STATES)
+            .build();
+    }
+
     private static final java.util.concurrent.ExecutorService cancelExecutor = Executors.newSingleThreadExecutor();
     private static final java.util.concurrent.ExecutorService ownerReads = Executors.newFixedThreadPool(2);
     // Cancellation can block on WorkManager queries. Keep confirmation timers off that queue.
@@ -215,7 +312,9 @@ public class DownloadWorkerManager {
         try {
             WorkManager manager = WorkManager.getInstance(context);
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WORK_QUERY_TIMEOUT_SECONDS);
-            for (WorkInfo work : manager.getWorkInfosByTag(version).get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            for (WorkInfo work : manager
+                .getWorkInfos(unfinishedWorkQueryByTag(version))
+                .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 if (activeDownload(manager, work, version, deadline) != null) return ActiveDownloadState.ACTIVE;
             }
             return ActiveDownloadState.INACTIVE;
@@ -488,7 +587,8 @@ public class DownloadWorkerManager {
             isManifest ? CapgoUpdater.manifestGeneration(context) : 0,
             null,
             () -> onAdmissionFailure.accept(new CancelledBeforeObservation()),
-            onAdmissionFailure
+            onAdmissionFailure,
+            false
         );
     }
 
@@ -519,7 +619,8 @@ public class DownloadWorkerManager {
         long manifestGeneration,
         java.util.function.Consumer<ObservedWork> observe,
         Runnable cancelBeforeObservation,
-        java.util.function.Consumer<Throwable> enqueueFailed
+        java.util.function.Consumer<Throwable> enqueueFailed,
+        boolean retryRemains
     ) {
         // Freeze the caller's payload before any queue lookup can block.
         DataManager data = DataManager.getInstance();
@@ -574,19 +675,7 @@ public class DownloadWorkerManager {
             .putBoolean(DownloadService.HTTP3, Http3.isEnabled())
             .build();
 
-        // Create network constraints - be more lenient on emulators
-        Constraints.Builder constraintsBuilder = new Constraints.Builder();
-        if (isEmulator) {
-            final Logger log = logger;
-            if (log != null) {
-                log.info("Emulator detected - using lenient network constraints");
-            }
-            // On emulators, use NOT_REQUIRED to avoid background network issues
-            constraintsBuilder.setRequiredNetworkType(NetworkType.NOT_REQUIRED);
-        } else {
-            constraintsBuilder.setRequiredNetworkType(NetworkType.CONNECTED);
-        }
-        Constraints constraints = constraintsBuilder.build();
+        Constraints constraints = networkConstraints(context, isEmulator, retryRemains);
 
         // Create work request with tags for tracking
         OneTimeWorkRequest.Builder workRequestBuilder = new OneTimeWorkRequest.Builder(DownloadService.class)
@@ -611,6 +700,7 @@ public class DownloadWorkerManager {
         // KEEP is shared by ZIP and manifest downloads. Reserve the name through
         // commit so neither can insert a different UUID during the other's lookup.
         PendingEnqueue reservation = new PendingEnqueue(version, observe != null);
+        reservation.relaxed = !isEmulator && !CONNECTED.equals(constraints);
         reservation.selection.whenComplete((selected, failure) -> {
             if (failure != null) cancelExecutor.execute(() -> enqueueFailed.accept(failure));
             else if (selected == null) cancelExecutor.execute(cancelBeforeObservation);
@@ -792,6 +882,7 @@ public class DownloadWorkerManager {
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
+                if (reservation.relaxed) keepRelaxedOnlyIfStored(manager, request.getId(), workRequestBuilder);
                 // KEEP success alone cannot tell parked callers which work was admitted.
                 boolean waiting;
                 synchronized (pendingEnqueues) {
@@ -1134,7 +1225,7 @@ public class DownloadWorkerManager {
                         }
                     }
                     if (cutoff != null) cancellingVersions.add(version);
-                    query = manager.getWorkInfosByTag(version);
+                    query = manager.getWorkInfos(unfinishedWorkQueryByTag(version));
                 }
             }
             List<WorkInfo> snapshot = query.get(remainingNanos(deadline), TimeUnit.NANOSECONDS);
@@ -1392,7 +1483,7 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
         try {
             List<WorkInfo> workInfos = WorkManager.getInstance(context)
-                .getWorkInfosByTag("capacitor_updater_download")
+                .getWorkInfos(unfinishedWorkQueryByTag("capacitor_updater_download"))
                 .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             Set<String> activeTags = new HashSet<>();
             for (WorkInfo workInfo : workInfos) {
@@ -1432,7 +1523,7 @@ public class DownloadWorkerManager {
         initializeIfNeeded(context.getApplicationContext());
         try {
             return WorkManager.getInstance(context)
-                .getWorkInfosByTag(id)
+                .getWorkInfos(unfinishedWorkQueryByTag(id))
                 .get(WORK_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .stream()
                 .anyMatch((workInfo) -> !workInfo.getState().isFinished() && (completed == null || !completed.equals(workInfo.getId())));
@@ -1456,7 +1547,7 @@ public class DownloadWorkerManager {
         DataManager data = DataManager.getInstance();
         Runnable cleanup = data.captureIdleCleanup(context, id);
         if (cleanup == null) return;
-        var remaining = manager.getWorkInfosByTag(id);
+        var remaining = manager.getWorkInfos(unfinishedWorkQueryByTag(id));
         Runnable sweep = () -> {
             try {
                 List<WorkInfo> work = deadline == 0 ? remaining.get() : remaining.get(remainingNanos(deadline), TimeUnit.NANOSECONDS);

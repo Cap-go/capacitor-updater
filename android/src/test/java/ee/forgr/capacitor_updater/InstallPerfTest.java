@@ -492,6 +492,68 @@ public class InstallPerfTest {
     }
 
     @Test
+    public void streamingZipReportsEachScaledPercentOncePerExtraction() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-stream-progress").toFile();
+        File zip = new File(perfTestRoot, "stream.zip");
+        // Fewer than 32 entries selects streaming. Several entries map to the same percent.
+        writeStoredZip(zip, 24, 4096);
+        List<Integer> progress = new ArrayList<>();
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            void notifyDownload(String id, int percent) {
+                assertEquals("test", id);
+                progress.add(percent);
+            }
+        };
+        updater.documentsDir = perfTestRoot;
+        for (String dest : Arrays.asList("first", "second")) {
+            progress.clear();
+            File output = updater.unzip("test", zip, dest);
+            assertEquals(24, countFiles(output));
+            assertEquals(Arrays.asList(75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89), progress);
+        }
+    }
+
+    @Test
+    public void streamingZipCleansUpAfterCancellationAndTruncation() throws Exception {
+        perfTestRoot = Files.createTempDirectory("capgo-stream-stop").toFile();
+        File zip = new File(perfTestRoot, "stream.zip");
+        writeStoredZip(zip, 24, 4096);
+        List<Integer> progress = new ArrayList<>();
+        List<String> stats = new ArrayList<>();
+        CapgoUpdater updater = new CapgoUpdater(mock(Logger.class)) {
+            @Override
+            void notifyDownload(String id, int percent) {
+                progress.add(percent);
+            }
+
+            @Override
+            public void sendStats(String action) {
+                stats.add(action);
+            }
+        };
+        updater.documentsDir = perfTestRoot;
+        org.junit.Assert.assertThrows(java.util.concurrent.CancellationException.class, () ->
+            updater.unzip("test", zip, "cancelled", 4096, () -> progress.contains(77))
+        );
+        assertEquals(Arrays.asList(75, 76, 77), progress);
+        assertTrue(stats.isEmpty());
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "cancelled").exists());
+
+        progress.clear();
+        try (var file = new java.io.RandomAccessFile(zip, "rw")) {
+            file.setLength(zip.length() / 2);
+        }
+        // An existing destination forces streaming even without a central directory.
+        assertTrue(new File(perfTestRoot, "truncated").mkdir());
+        org.junit.Assert.assertThrows(IOException.class, () -> updater.unzip("test", zip, "truncated"));
+        assertTrue(progress.size() > 1);
+        assertTrue(progress.get(progress.size() - 1) < 90);
+        assertEquals(Arrays.asList("unzip_fail"), stats);
+        org.junit.Assert.assertFalse(new File(perfTestRoot, "truncated").exists());
+    }
+
+    @Test
     public void cancelledParallelZipStopsWithoutInterruptOrFailureStats() throws Exception {
         perfTestRoot = Files.createTempDirectory("capgo-cancelled").toFile();
         File zip = new File(perfTestRoot, "parallel.zip");

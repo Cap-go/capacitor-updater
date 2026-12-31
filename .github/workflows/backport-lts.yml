@@ -2,8 +2,8 @@ name: Backport main to LTS
 
 on:
   schedule:
-    # Every 6 hours so LTS backports stay current without waiting a full day
-    - cron: '0 */6 * * *'
+    # Every 3 hours so LTS backports and npm publishes self-heal promptly
+    - cron: '0 */3 * * *'
   push:
     branches:
       - main
@@ -117,7 +117,7 @@ jobs:
           token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Self-test constraint restore
         run: node .github/scripts/restore-lts-constraints.mjs --self-test
       - name: Configure Git
@@ -162,7 +162,7 @@ jobs:
           token: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Self-test constraint restore
         run: node .github/scripts/restore-lts-constraints.mjs --self-test
       - name: Configure Git
@@ -208,7 +208,7 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
       - name: Self-test post-v9 backport
         run: node .github/scripts/backport-v9-to-v8.mjs --self-test
       - name: Configure Git
@@ -291,3 +291,40 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           BACKPORT_ARTIFACT_DIR: ${{ runner.temp }}/v9-backport-artifact
         run: node .github/scripts/backport-v9-to-v8.mjs --publish-artifact "$BACKPORT_ARTIFACT_DIR"
+
+  reconcile-lts-releases:
+    needs: [matrix, backport-v8, backport-cascade, backport-v9-to-v8-prepare, backport-v9-to-v8-publish]
+    if: >-
+      !cancelled() &&
+      needs.matrix.result == 'success'
+    concurrency:
+      group: reconcile-lts-releases
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26.x
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Self-test LTS publish reconciliation
+        run: node .github/scripts/reconcile-lts-publish.mjs --self-test
+      - name: Reconcile v8 backport PRs and LTS npm publishes
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          TARGET_BRANCH_FILTER: ${{ inputs.branch || 'all' }}
+          RUN_V9_BACKPORT: ${{ needs.matrix.outputs.run_v9_backport }}
+        run: node .github/scripts/reconcile-lts-publish.mjs
