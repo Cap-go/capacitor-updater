@@ -164,15 +164,13 @@ public class AesDecryptBufferTest {
             return;
         }
         try (Stream<Path> walk = Files.walk(dir)) {
-            walk
-                .sorted((left, right) -> right.compareTo(left))
-                .forEach(path -> {
-                    try {
-                        Files.deleteIfExists(path);
-                    } catch (IOException ignored) {
-                        path.toFile().deleteOnExit();
-                    }
-                });
+            walk.sorted((left, right) -> right.compareTo(left)).forEach((path) -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException ignored) {
+                    path.toFile().deleteOnExit();
+                }
+            });
         }
     }
 
