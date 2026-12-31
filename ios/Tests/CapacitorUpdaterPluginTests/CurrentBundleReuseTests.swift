@@ -347,6 +347,44 @@ extension CurrentBundleReuseTests {
         XCTAssertTrue(updater.hasIncompleteDownloadRetryReservation(version: version))
     }
 
+    func testARefusedRecountRemovesOnlyItsOwnPartials() throws {
+        updater.freeSpace = lowSpace
+        let manifest = try largeManifest(installed: true)
+        let (directory, folder): (URL, URL) = (current, cache)
+        let other = CapgoUpdater.manifestPartialURL(cacheFolder: folder, downloadId: "other\(salt)", hash: hash("other"), fileName: "a.js")
+        try write("other", to: other)
+        defer { try? manager.removeItem(at: other) }
+        func partials() -> Set<String> {
+            Set(((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix("partial_") })
+        }
+        let before = partials()
+        // The body stops after its first chunk, so the refusal always cancels in the middle of it.
+        let refused = AtomicBool(initialValue: false)
+        server.respond { _ in
+            .init(
+                status: 200, body: Data(count: 2 * 1024 * 1024), chunkSize: 64 * 1024,
+                waitBeforeContinuingBody: { refused.value }, waitBeforeContinuingBodyTimeout: 10
+            )
+        }
+        var sawPartial = false
+        updater.afterEstimate = { [weak updater] in
+            try? FileManager.default.removeItem(at: directory)
+            let deadline = Date().addingTimeInterval(updater?.estimateCount == 2 ? 8 : 0)
+            while !sawPartial, Date() < deadline {
+                sawPartial = partials().subtracting(before).contains {
+                    (try? Data(contentsOf: folder.appendingPathComponent($0)))?.isEmpty == false
+                }
+            }
+        }
+
+        XCTAssertThrowsError(try updater.downloadManifest(manifest: manifest, version: "2.0.0", sessionKey: "")) { error in
+            guard case CustomError.insufficientDiskSpace = error else { return XCTFail("Expected insufficientDiskSpace, got \(error)") }
+        }
+        refused.value = true
+        XCTAssertTrue(sawPartial, "the refusal must come in the middle of a body")
+        XCTAssertEqual(partials(), before, "only the partials of the refused download are removed")
+    }
+
     func testAFewFilesLostAfterTheCountAreDownloaded() throws {
         updater.freeSpace = lowSpace
         let manifest = try largeManifest(installed: true)

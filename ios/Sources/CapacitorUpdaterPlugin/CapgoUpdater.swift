@@ -3568,6 +3568,7 @@ import UIKit
                     self.refundIncompleteDownloadRetry(version: chargedVersion)
                     self.reserveIncompleteDownloadRetry(version: chargedVersion)
                 }
+                self.removeManifestPartials(ownedBy: id)
                 self.removeDeferredDownloadingRecord(id: id)
                 throw resolvedError
             }
