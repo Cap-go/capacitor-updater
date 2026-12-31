@@ -151,12 +151,31 @@ public class CapgoUpdater {
         final File root = new File(parent, TRASH_DIRECTORY_NAME);
         final File marker = new File(root, TRASH_OWNER_MARKER_NAME);
         if (!root.exists() && !isSymbolicLinkEntry(root)) {
-            if (!createIfNeeded || !root.mkdir()) {
+            if (!createIfNeeded) {
                 return null;
             }
+            // Build the root with its marker under a private staging name, then publish it with a non-replacing
+            // move: a crash can never leave an unmarked capgo_trash behind (stale staging is swept).
+            final File staging = new File(parent, TRASH_STAGING_PREFIX + java.util.UUID.randomUUID());
+            if (!staging.mkdir()) {
+                return null;
+            }
+            final File stagingMarker = new File(staging, TRASH_OWNER_MARKER_NAME);
+            boolean published = false;
             try {
-                return marker.createNewFile() ? root : null;
-            } catch (IOException e) {
+                if (stagingMarker.createNewFile()) {
+                    java.nio.file.Files.move(staging.toPath(), root.toPath());
+                    published = true;
+                }
+            } catch (IOException | RuntimeException ignored) {
+                // Lost a race or the move failed: fall back to the marker check below.
+            }
+            if (published) {
+                return root;
+            }
+            stagingMarker.delete();
+            staging.delete();
+            if (!root.exists() && !isSymbolicLinkEntry(root)) {
                 return null;
             }
         }
@@ -164,6 +183,41 @@ public class CapgoUpdater {
             return null;
         }
         return marker.isFile() && !isSymbolicLinkEntry(marker) ? root : null;
+    }
+
+    /** Staging name used while publishing a new trash root; it only ever holds the owner marker. */
+    static final String TRASH_STAGING_PREFIX = "capgo_trash.staging-";
+
+    /**
+     * Removes staging roots left by a crash during publication. Only {@code TRASH_STAGING_PREFIX<UUID>} directories
+     * whose sole entry is the owner marker are removed, so nothing else in {@code parent} is ever touched.
+     */
+    static void removeStaleTrashStaging(final File parent) {
+        final String[] names = parent == null ? null : parent.list();
+        if (names == null) {
+            return;
+        }
+        for (final String name : names) {
+            if (!name.startsWith(TRASH_STAGING_PREFIX) || !isUpdaterTrashFolderName(name.substring(TRASH_STAGING_PREFIX.length()))) {
+                continue;
+            }
+            final File staging = new File(parent, name);
+            if (isSymbolicLinkEntry(staging) || !staging.isDirectory()) {
+                continue;
+            }
+            final String[] contents = staging.list();
+            if (contents == null) {
+                continue;
+            }
+            boolean onlyMarker = true;
+            for (final String entry : contents) {
+                onlyMarker &= TRASH_OWNER_MARKER_NAME.equals(entry);
+            }
+            if (onlyMarker) {
+                new File(staging, TRASH_OWNER_MARKER_NAME).delete();
+                staging.delete();
+            }
+        }
     }
 
     /** Only UUID-named children of {@link #TRASH_DIRECTORY_NAME} are swept; nothing outside it is ever touched. */
@@ -2444,13 +2498,17 @@ public class CapgoUpdater {
                 throw new CancellationException();
             }
             final long retryMaxBytes = Math.min(MAX_UNZIP_BYTES, this.documentsDir.getUsableSpace());
-            if (retryMaxBytes <= maxBytes) {
+            // Free-space readings jitter by a few KB; only a real release of blocks justifies a second pass.
+            if (retryMaxBytes - maxBytes < MIN_UNZIP_RETRY_GROWTH_BYTES) {
                 this.sendStats("unzip_fail");
                 throw limitError;
             }
             return unzip(id, zipFile, dest, bufferSize, retryMaxBytes, MAX_UNZIP_ENTRIES, stopped, true);
         }
     }
+
+    /** Minimum free-space growth after a drain before a free-space-capped unzip is retried. */
+    static final long MIN_UNZIP_RETRY_GROWTH_BYTES = 1024L * 1024L;
 
     static boolean isZipSizeLimitFailure(final Throwable error) {
         for (Throwable current = error; current != null; current = current.getCause()) {
@@ -5212,12 +5270,14 @@ public class CapgoUpdater {
         }
 
         this.sweepOrphanedFoldersInDirectory(this.documentsDir, true, false, threadToCheck);
+        removeStaleTrashStaging(this.documentsDir);
         this.sweepTrashDirectory(ownedTrashRoot(this.documentsDir, false), threadToCheck);
 
         final Context currentContext = this.context();
         if (currentContext != null) {
             final File cacheDir = currentContext.getCacheDir();
             if (cacheDir != null && !sameDirectoryPath(cacheDir, this.documentsDir)) {
+                removeStaleTrashStaging(cacheDir);
                 this.sweepTrashDirectory(ownedTrashRoot(cacheDir, false), threadToCheck);
             }
         }

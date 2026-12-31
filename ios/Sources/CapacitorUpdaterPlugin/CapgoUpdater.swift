@@ -6379,16 +6379,29 @@ import UIKit
         let marker = root.appendingPathComponent(trashOwnerMarkerName, isDirectory: false)
         var info = stat()
         if Darwin.lstat(root.path, &info) != 0 {
-            guard createIfNeeded, errno == ENOENT, Darwin.mkdir(root.path, 0o700) == 0 else {
+            guard createIfNeeded, errno == ENOENT else {
                 return nil
             }
-            // O_EXCL: the marker is only written into the directory this call just created.
-            let fd = Darwin.open(marker.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard fd >= 0 else {
+            // Build the root with its marker under a private staging name, then publish it with an exclusive
+            // rename: a crash can never leave an unmarked `capgo_trash` behind (stale staging is swept).
+            let staging = parent.appendingPathComponent("\(trashStagingPrefix)\(UUID().uuidString)", isDirectory: true)
+            guard Darwin.mkdir(staging.path, 0o700) == 0 else {
                 return nil
             }
-            Darwin.close(fd)
-            return root
+            let stagingMarker = staging.appendingPathComponent(trashOwnerMarkerName, isDirectory: false)
+            let fd = Darwin.open(stagingMarker.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if fd >= 0 {
+                Darwin.close(fd)
+                if renamex_np(staging.path, root.path, UInt32(RENAME_EXCL)) == 0 {
+                    return root
+                }
+            }
+            Darwin.unlink(stagingMarker.path)
+            Darwin.rmdir(staging.path)
+            // Another caller may have published the root meanwhile; only a marked directory is accepted below.
+            guard Darwin.lstat(root.path, &info) == 0 else {
+                return nil
+            }
         }
         guard (info.st_mode & S_IFMT) == S_IFDIR else {
             return nil
@@ -6398,6 +6411,31 @@ import UIKit
             return nil
         }
         return root
+    }
+
+    /// Staging name used while publishing a new trash root; only ever holds the owner marker.
+    internal static let trashStagingPrefix = "capgo_trash.staging-"
+
+    /// Removes staging roots left by a crash during publication. Only `trashStagingPrefix<UUID>` directories whose
+    /// sole entry is the owner marker are removed, so nothing else in `parent` is ever touched.
+    internal static func removeStaleTrashStaging(in parent: URL) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else {
+            return
+        }
+        for name in names where name.hasPrefix(trashStagingPrefix) {
+            guard UUID(uuidString: String(name.dropFirst(trashStagingPrefix.count))) != nil else {
+                continue
+            }
+            let staging = parent.appendingPathComponent(name, isDirectory: true)
+            var info = stat()
+            guard Darwin.lstat(staging.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
+                  let contents = try? FileManager.default.contentsOfDirectory(atPath: staging.path),
+                  contents.allSatisfy({ $0 == trashOwnerMarkerName }) else {
+                continue
+            }
+            Darwin.unlink(staging.appendingPathComponent(trashOwnerMarkerName).path)
+            Darwin.rmdir(staging.path)
+        }
     }
 
     /// Only UUID-named children of `trashDirectoryName` are swept; nothing outside that directory is ever touched.
@@ -6579,7 +6617,7 @@ import UIKit
     }
 
     /// Single exit for a reservation (worker teardown or failed rename): every transition to idle releases the
-    /// background assertion before the drain group can complete; follow-up work re-acquires it.
+    /// background assertion before the drain group can complete; a later reservation re-acquires it.
     private static func finishAsyncDeleteSlot(trashKey: String) {
         asyncDeleteAssertionGate.lock()
         defer {
@@ -6594,15 +6632,9 @@ import UIKit
             asyncDeleteActiveEpoch &+= 1
         }
         asyncDeleteLock.unlock()
+        // Reservations cannot change while the gate is held, so going idle simply ends the assertion.
         if becameIdle {
             endAsyncDeleteBackgroundTaskIfNeeded()
-            asyncDeleteLock.lock()
-            let hasFollowUpWork = pendingAsyncDeleteCount > 0
-            let currentEpoch = asyncDeleteActiveEpoch
-            asyncDeleteLock.unlock()
-            if hasFollowUpWork {
-                beginAsyncDeleteBackgroundTaskIfNeeded(forEpoch: currentEpoch)
-            }
         }
     }
 
@@ -6765,6 +6797,7 @@ import UIKit
         // Temp unzip folders live in Library; trash only ever lives in updater-owned `capgo_trash` directories.
         var sweepRoots: [(directory: URL, allowTempUnzip: Bool)] = [(libraryDir, true)]
         for parent in [bundleTrashParentDirectory(), cacheFolder.deletingLastPathComponent()] {
+            Self.removeStaleTrashStaging(in: parent)
             if let ownedRoot = Self.ownedTrashRoot(in: parent, createIfNeeded: false) {
                 sweepRoots.append((ownedRoot, false))
             }

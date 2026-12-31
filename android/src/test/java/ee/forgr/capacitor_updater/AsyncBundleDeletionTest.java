@@ -712,6 +712,57 @@ public class AsyncBundleDeletionTest {
     }
 
     @Test
+    public void freeSpaceJitterAfterCapFailureDoesNotTriggerASecondPass() throws Exception {
+        final File docs = temporary.newFolder("docs-zip-cap-jitter");
+        final AtomicInteger reads = new AtomicInteger(0);
+        final File spyDocs = spy(docs);
+        // Readings move by a few KB only: not a real release of blocks.
+        doAnswer((inv) -> DownloadService.MIN_ZIP_FREE_BYTES + reads.getAndIncrement() * 4096L)
+            .when(spyDocs)
+            .getUsableSpace();
+        final CapgoUpdater updater = makeUpdater(spyDocs, null, new ConcurrentHashMap<>());
+        final File zip = new File(temporary.getRoot(), "compressible-jitter.zip");
+        writeCompressibleZip(zip);
+        try {
+            updater.unzip("u-jitter", zip, "capgo_unzip_jitter", 64 * 1024, () -> false);
+            fail("Expected the free-space cap to reject the archive");
+        } catch (java.io.IOException expected) {
+            assertTrue(CapgoUpdater.isZipSizeLimitFailure(expected));
+        }
+        assertEquals("Jitter must not cause a second extraction pass", 2, reads.get());
+        verify(updater, times(1)).sendStats("unzip_fail");
+    }
+
+    @Test
+    public void trashRootIsPublishedAtomicallyAndStaleStagingIsSweptSafely() throws Exception {
+        final File docs = temporary.newFolder("docs-staging");
+        final File root = CapgoUpdater.ownedTrashRoot(docs, true);
+        assertNotNull(root);
+        assertTrue(new File(root, CapgoUpdater.TRASH_OWNER_MARKER_NAME).isFile());
+        for (final String name : docs.list()) {
+            assertFalse("No staging may remain after publication", name.startsWith(CapgoUpdater.TRASH_STAGING_PREFIX));
+        }
+
+        // A crash between building and publishing leaves only a marker-only staging directory.
+        final File stale = new File(docs, CapgoUpdater.TRASH_STAGING_PREFIX + java.util.UUID.randomUUID());
+        assertTrue(stale.mkdir());
+        assertTrue(new File(stale, CapgoUpdater.TRASH_OWNER_MARKER_NAME).createNewFile());
+        // Same prefix but with other content, or a non-UUID suffix: never touched.
+        final File withData = new File(docs, CapgoUpdater.TRASH_STAGING_PREFIX + java.util.UUID.randomUUID());
+        assertTrue(new File(withData, "user.db").getParentFile().mkdirs());
+        Files.write(new File(withData, "user.db").toPath(), "data".getBytes(StandardCharsets.UTF_8));
+        final File notUuid = new File(docs, CapgoUpdater.TRASH_STAGING_PREFIX + "app");
+        assertTrue(notUuid.mkdir());
+
+        final CapgoUpdater updater = makeUpdater(docs, null, new ConcurrentHashMap<>());
+        updater.cleanupOrphanedTempFolders(null);
+        assertFalse(stale.exists());
+        assertTrue(new File(withData, "user.db").exists());
+        assertTrue(notUuid.exists());
+        assertEquals(root, CapgoUpdater.ownedTrashRoot(docs, false));
+    }
+
+    @Test
     public void zipSizeLimitFailureIsDetectedThroughWrappedCauses() throws Exception {
         assertTrue(CapgoUpdater.isZipSizeLimitFailure(new java.io.IOException("wrapped", new CapgoUpdater.ZipSizeLimitException(1L))));
         assertFalse(CapgoUpdater.isZipSizeLimitFailure(new java.io.IOException("other")));

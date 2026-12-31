@@ -552,6 +552,36 @@ extension AsyncBundleDeletionTests {
         lock.unlock()
     }
 
+    func testTrashRootIsPublishedAtomicallyAndStaleStagingIsSweptSafely() throws {
+        let updater = makeUpdater()
+        defer { updater.shutdown() }
+        let parent = tempRoot.appendingPathComponent("staging-parent", isDirectory: true)
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let root = try XCTUnwrap(CapgoUpdater.ownedTrashRoot(in: parent, createIfNeeded: true))
+        let rootMarker = root.appendingPathComponent(CapgoUpdater.trashOwnerMarkerName)
+        XCTAssertTrue(fileManager.fileExists(atPath: rootMarker.path))
+        let afterPublish = try fileManager.contentsOfDirectory(atPath: parent.path)
+        XCTAssertFalse(afterPublish.contains { $0.hasPrefix(CapgoUpdater.trashStagingPrefix) })
+
+        // A crash between building and publishing leaves only a marker-only staging directory.
+        let stale = parent.appendingPathComponent(CapgoUpdater.trashStagingPrefix + UUID().uuidString, isDirectory: true)
+        try fileManager.createDirectory(at: stale, withIntermediateDirectories: true)
+        let staleMarker = stale.appendingPathComponent(CapgoUpdater.trashOwnerMarkerName)
+        XCTAssertTrue(fileManager.createFile(atPath: staleMarker.path, contents: Data()))
+        // Same prefix with other content, or a non-UUID suffix: never touched.
+        let withData = parent.appendingPathComponent(CapgoUpdater.trashStagingPrefix + UUID().uuidString, isDirectory: true)
+        try fileManager.createDirectory(at: withData, withIntermediateDirectories: true)
+        try Data("data".utf8).write(to: withData.appendingPathComponent("user.db"))
+        let notUUID = parent.appendingPathComponent(CapgoUpdater.trashStagingPrefix + "app", isDirectory: true)
+        try fileManager.createDirectory(at: notUUID, withIntermediateDirectories: true)
+
+        CapgoUpdater.removeStaleTrashStaging(in: parent)
+        XCTAssertFalse(fileManager.fileExists(atPath: stale.path))
+        XCTAssertTrue(fileManager.fileExists(atPath: withData.appendingPathComponent("user.db").path))
+        XCTAssertTrue(fileManager.fileExists(atPath: notUUID.path))
+        XCTAssertEqual(CapgoUpdater.ownedTrashRoot(in: parent, createIfNeeded: false)?.path, root.path)
+    }
+
     func testUpdaterTrashFolderNameRequiresUUID() {
         XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(UUID().uuidString))
         XCTAssertTrue(CapgoUpdater.isUpdaterTrashFolderName(UUID().uuidString.lowercased()))

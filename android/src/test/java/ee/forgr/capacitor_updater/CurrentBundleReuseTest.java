@@ -117,6 +117,7 @@ public class CurrentBundleReuseTest {
 
     @After
     public void tearDown() throws Exception {
+        CapgoUpdater.drainPendingBundleDeletions(10_000L);
         RealLink.reset();
         DownloadService.currentBundleAfterHashHookForTesting = null;
         DownloadService.setHttpsOnly(true);
@@ -613,6 +614,8 @@ public class CurrentBundleReuseTest {
     }
 
     private static void assertNoTemporaryFiles(File root) throws IOException {
+        // Async rename-aside unlinks may still be running; walking a disappearing trash tree would fail.
+        CapgoUpdater.drainPendingBundleDeletions(10_000L);
         try (var files = Files.walk(root.toPath())) {
             assertTrue(files.map(Path::toString).noneMatch((path) -> path.endsWith(".tmp")));
         }
