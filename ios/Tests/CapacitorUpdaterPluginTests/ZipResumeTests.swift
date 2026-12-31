@@ -612,14 +612,23 @@ final class ZipResumeTests: XCTestCase {
     }
 
     func testStalledErrorBodiesRespectHTTPRetryExclusions() throws {
+        try assertStalledErrorBodiesDoNotRetry(headers: [:])
+    }
+
+    func testStalledJSONErrorBodiesRespectHTTPRetryExclusions() throws {
+        try assertStalledErrorBodiesDoNotRetry(headers: ["Content-Type": "application/json"])
+    }
+
+    private func assertStalledErrorBodiesDoNotRetry(headers: [String: String]) throws {
         updater.zipInlineRetryDelayOverride = { _ in 0 }
         updater.downloadInactivityTimeoutOverride = 1
         for status in [503, 429, 404] {
             let before = server.requests.count
+            let fields = status == 503 ? headers.merging(["Retry-After": "120"]) { _, new in new } : headers
             server.respond { _ in
                 .init(
                     status: status, body: Data("busy".utf8),
-                    headers: status == 503 ? ["Retry-After": "120"] : [:],
+                    headers: fields,
                     chunkSize: 1, chunkDelay: 3
                 )
             }

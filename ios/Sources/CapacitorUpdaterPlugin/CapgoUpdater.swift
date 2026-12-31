@@ -6461,6 +6461,9 @@ import UIKit
         if let response = result.response, !(200..<300).contains(response.statusCode) {
             let code = response.statusCode
             transfer.blocksInlineRetry = Self.hasRetryAfterHeader(response) || (code != 408 && !(500...599).contains(code))
+        } else if result.timedOut && result.response == nil {
+            // URLSession may defer delivering the status and Retry-After until more body bytes arrive.
+            transfer.blocksInlineRetry = true
         }
         if result.timedOut {
             transfer.keepsPartial = true
