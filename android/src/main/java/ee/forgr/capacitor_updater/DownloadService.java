@@ -2034,7 +2034,11 @@ public class DownloadService extends Worker {
                         if (hasError.get()) {
                             return;
                         }
+                        // Copies from the cache, APK and installed bundle keep the base width: only network waits ramp.
+                        boolean localWorkHeld = false;
                         try {
+                            concurrency.acquireLocalWork(shouldStop);
+                            localWorkHeld = true;
                             if (isVerifiedManifestTarget(task.targetFile, task.finalFileHash, shouldStop)) {
                                 if (logger != null) logger.debug("already staged " + task.fileName);
                             } else if (
@@ -2068,6 +2072,8 @@ public class DownloadService extends Worker {
                             } else if (shouldStopTransfer(shouldStop)) {
                                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
                             } else {
+                                concurrency.releaseLocalWork();
+                                localWorkHeld = false;
                                 downloadAndVerify(
                                     task.downloadUrl,
                                     task.targetFile,
@@ -2115,6 +2121,8 @@ public class DownloadService extends Worker {
                             }
                             hasError.set(true);
                             cancelActiveCalls();
+                        } finally {
+                            if (localWorkHeld) concurrency.releaseLocalWork();
                         }
                     });
                     futures.add(future);
@@ -3372,14 +3380,7 @@ public class DownloadService extends Worker {
             try (Response response = executeTrackedCall(sharedClient.newCall(builder.build()), shouldStop)) {
                 final boolean servedByEngine = Http3.servedByEngine(response);
                 int code = response.code();
-                if (concurrency != null) {
-                    concurrency.observe(response.protocol());
-                    // Hold body memory only once headers arrive, so a ramped run waits here instead of buffering more.
-                    ResponseBody sized = response.body();
-                    int cost = ManifestConcurrency.transferCost(sized == null ? -1L : sized.contentLength());
-                    concurrency.acquireMemory(cost, shouldStop);
-                    memoryHeld = cost;
-                }
+                if (concurrency != null) concurrency.observe(response.protocol());
                 if (code == 416 && existing > 0) {
                     if (logger != null) logger.debug("Range not satisfiable, using existing partial " + partial.getName());
                     keepPartial = true;
@@ -3419,10 +3420,22 @@ public class DownloadService extends Worker {
                         keepPartial = false;
                         throw new IOException("File exceeds maximum uncompressed size (" + transferMaxBytes + " bytes)");
                     }
+                    // Never wait for memory with the response open: an unread HTTP/2 stream keeps buffering in OkHttp.
+                    // A body the budget cannot cover streams straight to disk through a small buffer instead.
+                    boolean leanBody = false;
+                    if (concurrency != null) {
+                        int cost = ManifestConcurrency.transferCost(contentLength);
+                        if (concurrency.tryReserveMemory(cost)) {
+                            memoryHeld = cost;
+                        } else {
+                            leanBody = true;
+                        }
+                    }
                     try {
                         InputStream body = responseBody.byteStream();
                         boolean freshTransfer = !shouldAppendHttpBody(writeCode, existing);
                         boolean canInline =
+                            !leanBody &&
                             existing == 0 &&
                             !resumed &&
                             writeCode == HttpURLConnection.HTTP_OK &&
@@ -3470,7 +3483,16 @@ public class DownloadService extends Worker {
                                 plainDigest = CryptoCipher.acquireSha256();
                                 body = new java.security.DigestInputStream(body, plainDigest);
                             }
-                            writeHttpBody(fresh == null ? partial : fresh, body, writeCode, existing, shouldStop, null, transferMaxBytes);
+                            writeHttpBody(
+                                fresh == null ? partial : fresh,
+                                body,
+                                writeCode,
+                                existing,
+                                shouldStop,
+                                null,
+                                transferMaxBytes,
+                                leanBody ? ManifestConcurrency.LEAN_BUFFER_BYTES : CryptoCipher.ioBufferBytes()
+                            );
                             keepPartial = true;
                         }
                     } catch (Exception e) {
@@ -4342,6 +4364,19 @@ public class DownloadService extends Worker {
         LongConsumer onProgress,
         long maxBytes
     ) throws IOException {
+        writeHttpBody(dest, body, statusCode, existingBytes, shouldStop, onProgress, maxBytes, CryptoCipher.ioBufferBytes());
+    }
+
+    static void writeHttpBody(
+        File dest,
+        InputStream body,
+        int statusCode,
+        long existingBytes,
+        BooleanSupplier shouldStop,
+        LongConsumer onProgress,
+        long maxBytes,
+        int bufferBytes
+    ) throws IOException {
         if (shouldStopTransfer(shouldStop)) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
         }
@@ -4350,7 +4385,7 @@ public class DownloadService extends Worker {
         if (maxBytes > 0 && written > maxBytes) {
             throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
         }
-        byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+        byte[] buffer = new byte[bufferBytes];
         try (FileOutputStream fos = new FileOutputStream(dest, append)) {
             int n;
             while (true) {

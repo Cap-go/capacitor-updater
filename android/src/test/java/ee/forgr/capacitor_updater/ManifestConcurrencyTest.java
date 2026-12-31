@@ -118,16 +118,36 @@ public class ManifestConcurrencyTest {
     }
 
     @Test
-    public void exhaustedBudgetWaitsAndAStoppedRunNeverHangs() throws Exception {
+    public void exhaustedBudgetNeverWaitsAndReleasesRestoreIt() {
         ManifestConcurrency policy = new ManifestConcurrency(false, 100);
         try {
             int budget = policy.availableMemory();
-            policy.acquireMemory(budget, () -> false);
+            assertTrue(policy.tryReserveMemory(budget));
+            // Spent budget answers at once: the caller streams through a lean buffer instead of holding the response.
+            long started = System.nanoTime();
+            assertFalse(policy.tryReserveMemory(1));
+            assertTrue(System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(20));
+            policy.releaseMemory(budget);
+            assertEquals(budget, policy.availableMemory());
+            assertTrue(ManifestConcurrency.LEAN_BUFFER_BYTES < ManifestConcurrency.TRANSFER_BUFFER_BYTES);
+        } finally {
+            policy.executor().shutdownNow();
+        }
+    }
+
+    @Test
+    public void localWorkKeepsTheBaseWidthAfterARampAndAStoppedRunNeverHangs() throws Exception {
+        ManifestConcurrency policy = new ManifestConcurrency(false, 1000);
+        try {
+            for (int i = 0; i < ManifestConcurrency.MULTIPLEXED_PROBE_RESPONSES; i++) policy.observe(Protocol.HTTP_2);
+            assertEquals(256, policy.limit());
+            assertEquals(32, policy.availableLocalWork());
+            for (int i = 0; i < 32; i++) policy.acquireLocalWork(() -> false);
             AtomicBoolean stop = new AtomicBoolean(false);
             AtomicInteger outcome = new AtomicInteger();
             Thread waiter = new Thread(() -> {
                 try {
-                    policy.acquireMemory(1, stop::get);
+                    policy.acquireLocalWork(stop::get);
                     outcome.set(1);
                 } catch (IOException e) {
                     outcome.set(DownloadService.DOWNLOAD_STOPPED_ERROR.equals(e.getMessage()) ? 2 : 3);
@@ -139,13 +159,32 @@ public class ManifestConcurrencyTest {
             stop.set(true);
             waiter.join(2000);
             assertEquals(2, outcome.get());
-
-            policy.releaseMemory(budget);
-            policy.acquireMemory(ManifestConcurrency.TRANSFER_BUFFER_BYTES, () -> false);
-            policy.releaseMemory(ManifestConcurrency.TRANSFER_BUFFER_BYTES);
-            assertEquals(budget, policy.availableMemory());
+            for (int i = 0; i < 32; i++) policy.releaseLocalWork();
+            assertEquals(32, policy.availableLocalWork());
         } finally {
             policy.executor().shutdownNow();
+        }
+    }
+
+    @Test
+    public void leanWriteStreamsTheWholeBodyThroughASmallBuffer() throws Exception {
+        java.io.File dest = java.io.File.createTempFile("capgo-lean-", ".bin");
+        try {
+            byte[] payload = new byte[300 * 1024 + 7];
+            for (int i = 0; i < payload.length; i++) payload[i] = (byte) (i * 31);
+            int[] largestRead = { 0 };
+            java.io.InputStream body = new java.io.ByteArrayInputStream(payload) {
+                @Override
+                public synchronized int read(byte[] b, int off, int len) {
+                    largestRead[0] = Math.max(largestRead[0], b.length);
+                    return super.read(b, off, len);
+                }
+            };
+            DownloadService.writeHttpBody(dest, body, 200, 0, () -> false, null, -1L, ManifestConcurrency.LEAN_BUFFER_BYTES);
+            assertArrayEquals(payload, java.nio.file.Files.readAllBytes(dest.toPath()));
+            assertEquals(ManifestConcurrency.LEAN_BUFFER_BYTES, largestRead[0]);
+        } finally {
+            dest.delete();
         }
     }
 

@@ -17,9 +17,10 @@ import okhttp3.Protocol;
  * answered several requests over a multiplexed protocol and none over HTTP/1.x. One HTTP/1.x response returns the run
  * to the base cap for good. Low-RAM devices never ramp.
  *
- * <p>Response bodies held in memory share a byte budget equal to the base cap times the largest per-transfer buffer,
- * which is the worst case the base cap already allowed. A ramped run therefore never buffers more than a run at the base
- * cap could: extra transfers wait for budget after their headers arrive.
+ * <p>Only network waits ramp. Copies from the delta cache, the APK and the installed bundle keep the base width, and
+ * response bodies held in memory share a byte budget equal to the base cap times the largest per-transfer buffer: the
+ * worst case the base cap already allowed. A body the budget cannot cover is never held back (an unread HTTP/2 stream
+ * keeps buffering inside OkHttp); it streams to disk through a {@link #LEAN_BUFFER_BYTES} buffer instead.
  */
 final class ManifestConcurrency {
 
@@ -30,12 +31,16 @@ final class ManifestConcurrency {
     /** Largest buffer one transfer holds: the inline body cap and the streaming write buffer. */
     static final int TRANSFER_BUFFER_BYTES = Math.max(DownloadService.MANIFEST_INLINE_MAX_BYTES, CryptoCipher.IO_BUFFER_BYTES);
 
-    private static final long MEMORY_POLL_MS = 50L;
+    /** Write buffer of a body streamed to disk once the budget is spent. */
+    static final int LEAN_BUFFER_BYTES = 16 * 1024;
+
+    private static final long LOCAL_WORK_POLL_MS = 50L;
 
     private final int baseLimit;
     private final int rampLimit;
     private final ThreadPoolExecutor executor;
     private final Semaphore memory;
+    private final Semaphore localWork;
     private int multiplexedResponses;
     private boolean serialSeen;
     private int limit;
@@ -50,7 +55,8 @@ final class ManifestConcurrency {
         this.baseLimit = Math.min(DownloadService.manifestMaxConcurrentFiles(lowRamDevice), files);
         this.rampLimit = Math.min(rampLimit(lowRamDevice), files);
         this.limit = baseLimit;
-        this.memory = new Semaphore(memoryBudgetBytes(lowRamDevice), true);
+        this.memory = new Semaphore(memoryBudgetBytes(lowRamDevice));
+        this.localWork = new Semaphore(baseLimit, true);
         // Threads above a lowered cap end as soon as they are idle.
         this.executor = new ThreadPoolExecutor(baseLimit, baseLimit, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>()) {
             @Override
@@ -118,10 +124,23 @@ final class ManifestConcurrency {
         limit = next;
     }
 
-    /** Waits for {@code bytes} of the in-memory budget, polling {@code shouldStop} so a cancelled run never hangs here. */
-    void acquireMemory(int bytes, BooleanSupplier shouldStop) throws IOException {
+    /** Reserves {@code bytes} of the in-memory budget without waiting. False: stream the body through a lean buffer. */
+    boolean tryReserveMemory(int bytes) {
+        return memory.tryAcquire(bytes);
+    }
+
+    void releaseMemory(int bytes) {
+        memory.release(bytes);
+    }
+
+    int availableMemory() {
+        return memory.availablePermits();
+    }
+
+    /** Waits for a local copy slot (base width), polling {@code shouldStop} so a cancelled run never hangs here. */
+    void acquireLocalWork(BooleanSupplier shouldStop) throws IOException {
         try {
-            while (!memory.tryAcquire(bytes, MEMORY_POLL_MS, TimeUnit.MILLISECONDS)) {
+            while (!localWork.tryAcquire(LOCAL_WORK_POLL_MS, TimeUnit.MILLISECONDS)) {
                 if (DownloadService.shouldStopTransfer(shouldStop)) {
                     throw new IOException(DownloadService.DOWNLOAD_STOPPED_ERROR);
                 }
@@ -132,11 +151,11 @@ final class ManifestConcurrency {
         }
     }
 
-    void releaseMemory(int bytes) {
-        memory.release(bytes);
+    void releaseLocalWork() {
+        localWork.release();
     }
 
-    int availableMemory() {
-        return memory.availablePermits();
+    int availableLocalWork() {
+        return localWork.availablePermits();
     }
 }
