@@ -33,6 +33,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
+import javax.crypto.IllegalBlockSizeException;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import org.json.JSONArray;
@@ -61,8 +62,24 @@ public class EncryptedManifestParallelRsaTest {
         CryptoCipher.setLogger(new Logger("EncryptedManifestParallelRsaTest", new Logger.Options(Logger.LogLevel.silent)));
         KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
         gen.initialize(2048);
-        primaryKeyPair = gen.generateKeyPair();
-        secondaryKeyPair = gen.generateKeyPair();
+        KeyPair first = gen.generateKeyPair();
+        KeyPair second = gen.generateKeyPair();
+        BigInteger firstModulus = ((RSAPublicKey) first.getPublic()).getModulus();
+        BigInteger secondModulus = ((RSAPublicKey) second.getPublic()).getModulus();
+        while (firstModulus.equals(secondModulus)) {
+            second = gen.generateKeyPair();
+            secondModulus = ((RSAPublicKey) second.getPublic()).getModulus();
+        }
+        // Order moduli so primary < secondary: any ciphertext under primary is strictly smaller than secondary's
+        // modulus, making wrong-key decryption deterministically throw BadPaddingException instead of
+        // IllegalBlockSizeException (DATA_TOO_LARGE_FOR_MODULUS).
+        if (firstModulus.compareTo(secondModulus) < 0) {
+            primaryKeyPair = first;
+            secondaryKeyPair = second;
+        } else {
+            primaryKeyPair = second;
+            secondaryKeyPair = first;
+        }
         primaryPublicKeyPem = toPkcs1Pem(primaryKeyPair.getPublic());
     }
 
@@ -174,8 +191,20 @@ public class EncryptedManifestParallelRsaTest {
         assertThrows(BadPaddingException.class, () -> CryptoCipher.decryptRSA(tampered, k1));
         assertArrayEquals(p1, CryptoCipher.decryptRSA(c1, k1));
 
-        // Wrong key throws and does NOT poison subsequent valid decrypt
+        // Wrong key throws deterministically (modulus(k1) < modulus(k2) => c1 < modulus(k2)) and does NOT poison
+        // subsequent valid decrypt
         assertThrows(BadPaddingException.class, () -> CryptoCipher.decryptRSA(c1, k2));
+        assertArrayEquals(p2, CryptoCipher.decryptRSA(c2, k2));
+
+        // Block >= modulus (Conscrypt IllegalBlockSizeException / SunJCE BadPaddingException) also does NOT poison
+        // subsequent valid decrypt
+        byte[] oversizedBlock = new byte[256];
+        Arrays.fill(oversizedBlock, (byte) 0xFF);
+        Exception oversizedError = assertThrows(Exception.class, () -> CryptoCipher.decryptRSA(oversizedBlock, k2));
+        assertTrue(
+            "Expected BadPaddingException or IllegalBlockSizeException, got " + oversizedError.getClass().getName(),
+            oversizedError instanceof BadPaddingException || oversizedError instanceof IllegalBlockSizeException
+        );
         assertArrayEquals(p2, CryptoCipher.decryptRSA(c2, k2));
 
         // Null key throws InvalidKeyException and does NOT poison subsequent valid decrypt
