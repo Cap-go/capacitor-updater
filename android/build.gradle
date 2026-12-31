@@ -102,7 +102,7 @@ dependencies {
 
 tasks.withType(Test) {
     // Debug and release each run the full suite: split classes across JVMs to keep CI inside its time limit.
-    maxParallelForks = Math.min(4, Math.max(1, Runtime.runtime.availableProcessors().intdiv(2)))
+    maxParallelForks = Math.min(4, Runtime.runtime.availableProcessors())
     testLogging {
         events "passed", "skipped", "failed", "standardOut", "standardError"
         exceptionFormat "full"
