@@ -65,6 +65,28 @@ final class CurrentBundleReuseTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    @MainActor
+    func testManifestReusesLateCachePublicationOffline() throws {
+        let manifest = [try entry("late.js", "late", installed: nil)]
+        let file = cache.appendingPathComponent("\(hash("late"))_late.js")
+        let bytes = Data(salted("late").utf8)
+        server.respond { _ in .init(status: 200, body: Data(), dropConnection: true) }
+        // Initial progress runs synchronously on the main thread after cleanup, before task dispatch.
+        updater.notifyDownloadRaw = { _, percent, initial, _ in
+            guard percent == 0, initial else { return }
+            do {
+                try bytes.write(to: file, options: .atomic)
+            } catch {
+                XCTFail("Could not publish cache entry: \(error)")
+            }
+        }
+        let bundle = try updater.downloadManifest(manifest: manifest, version: "2.0.0", sessionKey: "")
+        installed.append(bundle.getId())
+        let target = try updater.getBundleDirectory(id: bundle.getId())
+        XCTAssertEqual(try read("late.js", in: target), salted("late"))
+        XCTAssertTrue(server.requests.isEmpty)
+    }
+
     func testPurgedCacheDownloadsOnlyChangedFiles() throws {
         var manifest = try (0..<40).map { try entry("assets/\($0).js", "same \($0)", installed: "same \($0)") }
         manifest.append(try entry("index.html", "new", installed: "old"))

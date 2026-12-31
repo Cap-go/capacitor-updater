@@ -307,8 +307,11 @@ public class DownloadService extends Worker {
     // When true it overrides allowHttpsToHttpRedirect: an https -> http redirect is rejected even if that flag is set.
     static volatile boolean httpsOnly = true;
     private static volatile String currentAppId = "unknown";
+    private static final String DEFAULT_USER_AGENT = "CapacitorUpdater/unknown (unknown) android/unknown";
+    private static final Object USER_AGENT_LOCK = new Object();
     private static volatile String currentPluginVersion = "unknown";
     private static volatile String currentVersionOs = "unknown";
+    private static volatile String cachedUserAgent = DEFAULT_USER_AGENT;
 
     // OkHttp retains typed tags on redirects. A resumed transfer must never publish its
     // queued options to other workers, or inherit another worker's later initialization.
@@ -384,7 +387,7 @@ public class DownloadService extends Worker {
                 // Reject plain http before OkHttp opens a connection (the network interceptor below covers redirect hops).
                 assertHttpsAllowed(originalRequest);
                 ManifestTransport policy = originalRequest.tag(ManifestTransport.class);
-                String userAgent = policy == null ? buildUserAgent(currentAppId, currentPluginVersion, currentVersionOs) : policy.userAgent;
+                String userAgent = policy == null ? cachedUserAgent : policy.userAgent;
                 Request requestWithUserAgent = originalRequest.newBuilder().header("User-Agent", userAgent).build();
                 // Apply the cold worker's configuration before HTTP/3 or OkHttp opens a connection.
                 if (policy != null) {
@@ -515,15 +518,20 @@ public class DownloadService extends Worker {
         }
     }
 
+    private static String formatSanitizedUserAgent(String safeAppId, String safePluginVersion, String safeVersionOs) {
+        return "CapacitorUpdater/" + safePluginVersion + " (" + safeAppId + ") android/" + safeVersionOs;
+    }
+
     static String buildUserAgent(String appId, String pluginVersion, String versionOs) {
-        return (
-            "CapacitorUpdater/" +
-            sanitizeUserAgentValue(pluginVersion) +
-            " (" +
-            sanitizeUserAgentValue(appId) +
-            ") android/" +
+        return formatSanitizedUserAgent(
+            sanitizeUserAgentValue(appId),
+            sanitizeUserAgentValue(pluginVersion),
             sanitizeUserAgentValue(versionOs)
         );
+    }
+
+    static String currentUserAgent() {
+        return cachedUserAgent;
     }
 
     private static String sanitizeUserAgentValue(String value) {
@@ -546,11 +554,18 @@ public class DownloadService extends Worker {
 
     // Method to update User-Agent values
     public static void updateUserAgent(String appId, String pluginVersion, String versionOs) {
-        currentAppId = sanitizeUserAgentValue(appId);
-        currentPluginVersion = sanitizeUserAgentValue(pluginVersion);
-        currentVersionOs = sanitizeUserAgentValue(versionOs);
+        String safeAppId = sanitizeUserAgentValue(appId);
+        String safePluginVersion = sanitizeUserAgentValue(pluginVersion);
+        String safeVersionOs = sanitizeUserAgentValue(versionOs);
+        String builtUserAgent = formatSanitizedUserAgent(safeAppId, safePluginVersion, safeVersionOs);
+        synchronized (USER_AGENT_LOCK) {
+            currentAppId = safeAppId;
+            currentPluginVersion = safePluginVersion;
+            currentVersionOs = safeVersionOs;
+            cachedUserAgent = builtUserAgent;
+        }
         if (logger != null) {
-            logger.debug("Updated User-Agent: " + buildUserAgent(currentAppId, currentPluginVersion, currentVersionOs));
+            logger.debug("Updated User-Agent: " + builtUserAgent);
         }
     }
 
@@ -2478,7 +2493,7 @@ public class DownloadService extends Worker {
      * Atomically try to copy a file from cache - returns true if successful, false if file doesn't exist or copy failed.
      * This handles the race condition where OS can delete cache files between exists() check and copy.
      */
-    private boolean tryCopyFromCache(File source, File dest, String expectedHash, BooleanSupplier shouldStop) {
+    boolean tryCopyFromCache(File source, File dest, String expectedHash, BooleanSupplier shouldStop) {
         if (shouldStopTransfer(shouldStop)) {
             return false;
         }

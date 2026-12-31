@@ -10,6 +10,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.AssetManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -49,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -4494,20 +4496,64 @@ public class CapgoUpdater {
         }
     }
 
+    private static final class CachedBackgroundRunnerConfig {
+
+        static final CachedBackgroundRunnerConfig ABSENT = new CachedBackgroundRunnerConfig(null);
+        final BackgroundRunnerWorkConfig config;
+
+        CachedBackgroundRunnerConfig(final BackgroundRunnerWorkConfig config) {
+            this.config = config;
+        }
+    }
+
+    private static final Map<AssetManager, CachedBackgroundRunnerConfig> BACKGROUND_RUNNER_CONFIG_CACHE = new WeakHashMap<>();
+
+    static BackgroundRunnerWorkConfig getCachedBackgroundRunnerWorkConfig(final Context context) {
+        if (context == null) {
+            return null;
+        }
+        final AssetManager assets = context.getAssets();
+        if (assets != null) {
+            synchronized (BACKGROUND_RUNNER_CONFIG_CACHE) {
+                final CachedBackgroundRunnerConfig cached = BACKGROUND_RUNNER_CONFIG_CACHE.get(assets);
+                if (cached != null) {
+                    return cached.config;
+                }
+            }
+        }
+        final BackgroundRunnerWorkConfig parsed;
+        try {
+            parsed = getBackgroundRunnerWorkConfigFromConfig(
+                InternalUtils.readAssetAsString(context, InternalUtils.CAPACITOR_CONFIG_ASSET)
+            );
+        } catch (IOException ignored) {
+            if (assets != null) {
+                synchronized (BACKGROUND_RUNNER_CONFIG_CACHE) {
+                    BACKGROUND_RUNNER_CONFIG_CACHE.put(assets, CachedBackgroundRunnerConfig.ABSENT);
+                }
+            }
+            return null;
+        }
+        if (assets != null) {
+            final CachedBackgroundRunnerConfig entry =
+                parsed != null ? new CachedBackgroundRunnerConfig(parsed) : CachedBackgroundRunnerConfig.ABSENT;
+            synchronized (BACKGROUND_RUNNER_CONFIG_CACHE) {
+                final CachedBackgroundRunnerConfig existing = BACKGROUND_RUNNER_CONFIG_CACHE.get(assets);
+                if (existing != null) {
+                    return existing.config;
+                }
+                BACKGROUND_RUNNER_CONFIG_CACHE.put(assets, entry);
+            }
+        }
+        return parsed;
+    }
+
     private void resetBackgroundRunnerWorkForBundleSwitch(final File bundle) {
         if (this.context() == null) {
             return;
         }
 
-        final BackgroundRunnerWorkConfig config;
-        try {
-            config = getBackgroundRunnerWorkConfigFromConfig(
-                InternalUtils.readAssetAsString(this.context(), InternalUtils.CAPACITOR_CONFIG_ASSET)
-            );
-        } catch (IOException ignored) {
-            return;
-        }
-
+        final BackgroundRunnerWorkConfig config = getCachedBackgroundRunnerWorkConfig(this.context());
         if (config == null) {
             return;
         }

@@ -872,12 +872,22 @@ public class CryptoCipher {
         if (log == null) {
             return;
         }
-        String algorithm = detectChecksumAlgorithm(hexChecksum);
-        int length = hexChecksum == null ? 0 : hexChecksum.length();
-        log.debug(label + ": " + algorithm + " hex format (length: " + length + " chars)");
-        if (algorithm.contains("unknown")) {
+        final int length = hexChecksum == null ? 0 : hexChecksum.length();
+        final boolean isUnknown = length != 0 && length != 64;
+        final Logger.LogLevel currentLevel = log.level;
+        final boolean debugEnabled = currentLevel != null && currentLevel.compareTo(Logger.LogLevel.debug) >= 0;
+        if (!debugEnabled && !isUnknown) {
+            return;
+        }
+        if (debugEnabled) {
+            final String algorithm = length == 64 ? "SHA-256" : length == 0 ? "empty" : "unknown (" + length + " hex chars)";
+            log.debug(label + ": " + algorithm + " hex format (length: " + length + " chars)");
+        }
+        if (isUnknown) {
             log.error("Unknown checksum algorithm detected");
-            log.debug("Char count: " + length + ", Expected: 64 (SHA-256)");
+            if (debugEnabled) {
+                log.debug("Char count: " + length + ", Expected: 64 (SHA-256)");
+            }
         }
     }
 

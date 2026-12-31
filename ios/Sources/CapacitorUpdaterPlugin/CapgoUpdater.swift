@@ -13,7 +13,27 @@ import UIKit
     private var logger: Logger!
 
     private let versionCode: String = Bundle.main.versionCode ?? ""
-    private let versionOs = UIDevice.current.systemVersion
+    private let userAgentLock = NSLock()
+    private var _versionOs: String = UIDevice.current.systemVersion
+    private var _pluginVersion: String = ""
+    private var _appId: String = ""
+    private var cachedUserAgent: String?
+    private var userAgentGeneration: UInt64 = 0
+
+    internal var versionOs: String {
+        get {
+            userAgentLock.lock()
+            defer { userAgentLock.unlock() }
+            return _versionOs
+        }
+        set {
+            userAgentLock.lock()
+            _versionOs = newValue
+            userAgentGeneration &+= 1
+            cachedUserAgent = nil
+            userAgentLock.unlock()
+        }
+    }
     private let libraryDir: URL = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first!
     private let DEFAULT_FOLDER: String = ""
     private let bundleDirectory: String = "NoCloud/ionic_built_snapshots"
@@ -64,7 +84,20 @@ import UIKit
     public let CAP_SERVER_PATH: String = "serverBasePath"
     public var versionBuild: String = ""
     public var customId: String = ""
-    public var pluginVersion: String = ""
+    public var pluginVersion: String {
+        get {
+            userAgentLock.lock()
+            defer { userAgentLock.unlock() }
+            return _pluginVersion
+        }
+        set {
+            userAgentLock.lock()
+            _pluginVersion = newValue
+            userAgentGeneration &+= 1
+            cachedUserAgent = nil
+            userAgentLock.unlock()
+        }
+    }
     public var timeout: Double = 20
     public var statsUrl: String = "" {
         didSet { resetStatsBackoff() }
@@ -73,7 +106,20 @@ import UIKit
     public var beforeDownload: (() throws -> Void)?
     public var channelUrl: String = ""
     public var defaultChannel: String = ""
-    public var appId: String = ""
+    public var appId: String {
+        get {
+            userAgentLock.lock()
+            defer { userAgentLock.unlock() }
+            return _appId
+        }
+        set {
+            userAgentLock.lock()
+            _appId = newValue
+            userAgentGeneration &+= 1
+            cachedUserAgent = nil
+            userAgentLock.unlock()
+        }
+    }
     public var deviceID = ""
     #if CAPGO_UPDATER_PREVIEW
     public var previewSession = false
@@ -185,8 +231,30 @@ import UIKit
         return "CapacitorUpdater/\(safePluginVersion) (\(safeAppId)) ios/\(safeVersionOs)"
     }
 
-    private var userAgent: String {
-        CapgoUpdater.buildUserAgent(appId: appId, pluginVersion: pluginVersion, versionOs: versionOs)
+    internal var userAgent: String {
+        userAgentLock.lock()
+        if let cached = cachedUserAgent {
+            userAgentLock.unlock()
+            return cached
+        }
+        let generation = userAgentGeneration
+        let currentAppId = _appId
+        let currentPluginVersion = _pluginVersion
+        let currentVersionOs = _versionOs
+        userAgentLock.unlock()
+
+        let built = CapgoUpdater.buildUserAgent(
+            appId: currentAppId,
+            pluginVersion: currentPluginVersion,
+            versionOs: currentVersionOs
+        )
+
+        userAgentLock.lock()
+        if userAgentGeneration == generation {
+            cachedUserAgent = built
+        }
+        userAgentLock.unlock()
+        return built
     }
 
     struct RequestResult {
@@ -500,6 +568,7 @@ import UIKit
         } catch {
             return .failure(NetworkError.bodyEncodingFailed(error))
         }
+        request.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return .success(request)
     }
@@ -3437,12 +3506,14 @@ import UIKit
                 }
 
                 do {
-                    // Try cache
-                    if
-                        (task.cacheFilePath != nil &&
-                            self.tryCopyFromCache(from: task.cacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) ||
-                            (task.legacyCacheFilePath != nil &&
-                                self.tryCopyFromCache(from: task.legacyCacheFilePath!, to: task.destFilePath, expectedHash: task.finalFileHash)) {
+                    // Another updater can publish verified files after manifest preparation.
+                    let copiedFromPrimaryCache = task.cacheFilePath.map {
+                        self.tryCopyFromCache(from: $0, to: task.destFilePath, expectedHash: task.finalFileHash)
+                    } ?? false
+                    let copiedFromLegacyCache = !copiedFromPrimaryCache && (task.legacyCacheFilePath.map {
+                        self.tryCopyFromCache(from: $0, to: task.destFilePath, expectedHash: task.finalFileHash)
+                    } ?? false)
+                    if copiedFromPrimaryCache || copiedFromLegacyCache {
                         self.logger.debug("downloadManifest \(task.fileName) copy from cache \(id)")
                     }
                     // Try builtin
@@ -4239,7 +4310,7 @@ import UIKit
 
     /// Atomically try to copy a file from cache - returns true if successful, false if file doesn't exist or copy failed
     /// This handles the race condition where OS can delete cache files between exists() check and copy
-    private func tryCopyFromCache(from source: URL, to destination: URL, expectedHash: String) -> Bool {
+    func tryCopyFromCache(from source: URL, to destination: URL, expectedHash: String) -> Bool {
         // First quick check - if file doesn't exist or was truncated, don't bother
         guard isReusableCacheFile(source, expectedHash: expectedHash) else {
             return false

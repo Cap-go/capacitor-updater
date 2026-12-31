@@ -1,6 +1,6 @@
 import Capacitor
 import Foundation
-import os.log
+import os
 
 public class Logger {
     static let maxWebViewLogPayloadChars = 4096
@@ -106,16 +106,16 @@ public class Logger {
     }
 
     private var storedLevel = LogLevel.info
+    private let levelLock = OSAllocatedUnfairLock(initialState: LogLevel.info)
 
     public var level: LogLevel {
         get {
-            stateLock.lock()
-            defer { stateLock.unlock() }
-            return storedLevel
+            levelLock.withLock { $0 }
         }
         set {
             stateLock.lock()
             storedLevel = newValue
+            levelLock.withLock { $0 = newValue }
             stateLock.unlock()
         }
     }
@@ -310,8 +310,8 @@ public class Logger {
         print(atLevel: level, label: resolvedLabel, tag: tag, message: message, useSyslog: currentUseSyslog)
     }
 
-    private func canLog(atLevel level: LogLevel) -> Bool {
-        self.level.rawValue >= level.rawValue
+    func canLog(atLevel level: LogLevel) -> Bool {
+        levelLock.withLock { $0.rawValue >= level.rawValue }
     }
 
     private func print(atLevel level: LogLevel, label: String, tag: String, message: String, useSyslog: Bool) {
