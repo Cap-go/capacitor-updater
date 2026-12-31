@@ -101,8 +101,15 @@ public class RsaContractTest {
             String checksumHex = testCase.getJSONObject("input").getString("checksumHex");
             String expectedDecryptedHex = testCase.getJSONObject("expect").getString("decryptedHex");
 
+            String expectedCiphertextHex = testCase.getJSONObject("expect").isNull("ciphertextHex")
+                ? null
+                : testCase.getJSONObject("expect").getString("ciphertextHex");
+
             String result = CryptoCipher.decryptChecksum(checksumHex, publicKeyPem);
             assertEquals(id, expectedDecryptedHex, result);
+            CryptoCipher.BundleChecksum signed = CryptoCipher.decryptBundleChecksum(checksumHex, publicKeyPem);
+            assertEquals(id, expectedDecryptedHex, signed.plain);
+            assertEquals(id, expectedCiphertextHex, signed.ciphertext);
         }
     }
 

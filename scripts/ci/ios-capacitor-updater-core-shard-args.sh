@@ -26,4 +26,19 @@ if (selected.length === 0) {
 for (const name of selected) {
   console.log(`-only-testing:CapacitorUpdaterPluginTests/CapacitorUpdaterTests/${name}`)
 }
+
+// Small suites without their own workflow shard run next to the core tests.
+const companionSuites = [
+  'BundleInfoCacheTests',
+  'CurrentBundleReuseTests',
+  'DeviceIdHelperFastPathTests',
+  'ManifestCacheCleanupTests',
+  'PendingDeleteStoreTests',
+  'StatsRetryBackoffTests',
+  'ZipResumeFaultTests',
+  'ZipResumeTests',
+]
+for (const name of companionSuites.filter((_, index) => index % shards.length === shardIndex)) {
+  console.log(`-only-testing:CapacitorUpdaterPluginTests/${name}`)
+}
 EOF

@@ -23,7 +23,7 @@ public class Logger {
 
     static final int MAX_WEBVIEW_LOG_PAYLOAD_CHARS = 4096;
 
-    private Bridge bridge;
+    private volatile Bridge bridge;
 
     public enum LogLevel {
         silent,
@@ -219,23 +219,13 @@ public class Logger {
             return;
         }
 
-        if (label.isEmpty()) {
+        if (label == null || label.isEmpty()) {
             label = labels.get(level);
         }
 
-        // If the label is ASCII, surround it with []
-        String format;
+        String formattedMessage = formatLogMessage(label, message);
 
-        if (label != null) {
-            format = label.charAt(0) <= 127 ? "[%s]: %s" : "%s %s";
-        } else {
-            label = "";
-            format = "%s%s";
-        }
-
-        String formattedMessage = String.format(format, label, message);
-
-        if (tag.isEmpty()) {
+        if (tag == null || tag.isEmpty()) {
             tag = this.tag;
         }
 
@@ -258,12 +248,28 @@ public class Logger {
         }
 
         // Send to JavaScript if webView is available
-        if (bridge != null && bridge.getWebView() != null) {
+        final Bridge localBridge = this.bridge;
+        if (localBridge != null && localBridge.getWebView() != null) {
             String script = buildWebViewConsoleScript(level, tag, formattedMessage);
             if (script != null) {
-                bridge.eval(script, null);
+                try {
+                    localBridge.eval(script, null);
+                } catch (Exception ignored) {}
             }
         }
+    }
+
+    @NonNull
+    static String formatLogMessage(@Nullable String label, @Nullable String message) {
+        String safeMessage = message != null ? message : "null";
+        if (label != null && !label.isEmpty()) {
+            // If the label is ASCII, surround it with []
+            if (label.charAt(0) <= 127) {
+                return "[" + label + "]: " + safeMessage;
+            }
+            return label + " " + safeMessage;
+        }
+        return safeMessage;
     }
 
     @Nullable
@@ -289,6 +295,11 @@ public class Logger {
 
     @NonNull
     static String capWebViewLogPayload(@NonNull String payload) {
+        // UTF-8 needs at most three bytes per UTF-16 code unit (four per surrogate pair).
+        if (payload.length() <= MAX_WEBVIEW_LOG_PAYLOAD_CHARS / 3) {
+            return payload;
+        }
+
         CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE);

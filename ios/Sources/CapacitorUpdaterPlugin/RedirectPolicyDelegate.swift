@@ -8,7 +8,7 @@ import Foundation
 
 /// URLSession delegate that refuses redirects from HTTPS to plain HTTP unless explicitly allowed.
 /// A refused redirect cancels the task, so callers see a transport error instead of the 3xx body.
-final class RedirectPolicyDelegate: NSObject, URLSessionTaskDelegate {
+class RedirectPolicyDelegate: NSObject, URLSessionTaskDelegate {
     private let lock = NSLock()
     private var allowDowngrade = false
     private var httpsOnlyEnabled = true
@@ -93,5 +93,52 @@ extension CapgoUpdater {
 
     static func networkProtocol(of names: [String?]) -> String? {
         return names.last(where: { !($0 ?? "").isEmpty }) ?? nil
+    }
+}
+
+/// Session delegate used before iOS 15, where `URLSessionTask.delegate` does not exist: forwards the callbacks of each
+/// registered data task to its own delegate and keeps the redirect policy of the parent class for every task.
+final class TaskRoutingSessionDelegate: RedirectPolicyDelegate, URLSessionDataDelegate {
+    private let routesLock = NSLock()
+    private var routes: [Int: URLSessionDataDelegate] = [:]
+
+    func register(_ delegate: URLSessionDataDelegate, for task: URLSessionTask) {
+        routesLock.lock()
+        routes[task.taskIdentifier] = delegate
+        routesLock.unlock()
+    }
+
+    private func route(for task: URLSessionTask) -> URLSessionDataDelegate? {
+        routesLock.lock()
+        defer { routesLock.unlock() }
+        return routes[task.taskIdentifier]
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let forward = route(for: dataTask)?.urlSession(_:dataTask:didReceive:completionHandler:) else {
+            completionHandler(.allow)
+            return
+        }
+        forward(session, dataTask, response, completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        route(for: dataTask)?.urlSession?(session, dataTask: dataTask, didReceive: data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        route(for: task)?.urlSession?(session, task: task, didFinishCollecting: metrics)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        routesLock.lock()
+        let delegate = routes.removeValue(forKey: task.taskIdentifier)
+        routesLock.unlock()
+        delegate?.urlSession?(session, task: task, didCompleteWithError: error)
     }
 }

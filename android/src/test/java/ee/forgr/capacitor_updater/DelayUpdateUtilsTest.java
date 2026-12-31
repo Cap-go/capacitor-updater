@@ -92,7 +92,8 @@ public class DelayUpdateUtilsTest {
 
         ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
         verify(editor).putString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), captor.capture());
-        verify(editor).commit();
+        verify(editor).apply();
+        verify(editor, never()).commit();
         verify(editor, never()).remove(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES));
 
         JSONArray updated = new JSONArray(captor.getValue());
@@ -108,12 +109,14 @@ public class DelayUpdateUtilsTest {
         stored.put(new JSONObject().put("kind", "background").put("value", "1"));
         stored.put(new JSONObject().put("kind", "kill").put("value", ""));
         when(prefs.getString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), anyString())).thenReturn(stored.toString());
+        when(prefs.getLong(eq(DelayUpdateUtils.BACKGROUND_TIMESTAMP_KEY), anyLong())).thenReturn(System.currentTimeMillis() - 5000L);
 
         utils.checkCancelDelay(DelayUpdateUtils.CancelDelaySource.FOREGROUND);
 
         ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
         verify(editor).putString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), captor.capture());
-        verify(editor).commit();
+        verify(editor).apply();
+        verify(editor, never()).commit();
 
         JSONArray updated = new JSONArray(captor.getValue());
         assertEquals(1, updated.length());
@@ -186,7 +189,8 @@ public class DelayUpdateUtilsTest {
 
         verify(editor).remove(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES));
         verify(editor).remove(eq(DelayUpdateUtils.DELAY_CONDITION_MODE_PREFERENCES));
-        verify(editor).commit();
+        verify(editor).apply();
+        verify(editor, never()).commit();
     }
 
     @Test
@@ -214,7 +218,8 @@ public class DelayUpdateUtilsTest {
 
         ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
         verify(editor).putString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), captor.capture());
-        verify(editor).commit();
+        verify(editor).apply();
+        verify(editor, never()).commit();
         verify(editor, never()).remove(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES));
 
         JSONArray updated = new JSONArray(captor.getValue());
@@ -234,7 +239,8 @@ public class DelayUpdateUtilsTest {
 
         ArgumentCaptor<String> captor = ArgumentCaptor.forClass(String.class);
         verify(editor).putString(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES), captor.capture());
-        verify(editor).commit();
+        verify(editor).apply();
+        verify(editor, never()).commit();
         verify(editor, never()).remove(eq(DelayUpdateUtils.DELAY_CONDITION_PREFERENCES));
 
         JSONArray updated = new JSONArray(captor.getValue());
