@@ -11107,17 +11107,18 @@ public class CapacitorUpdaterPlugin extends Plugin {
                     boolean installed = false;
                     boolean deferredForForeground = false;
                     try {
-                        if (!this.appInBackground) {
-                            deferredForForeground = true;
-                            logger.info("App returned to foreground before deferred install, keeping bundle queued");
-                            return;
-                        }
                         final CapgoUpdater.ResetState previousState;
                         final String previousBundleName;
                         final Long stagedSequence;
                         synchronized (this) {
                             previousState = this.implementation.captureResetState();
                             previousBundleName = this.implementation.getCurrentBundle().getVersionName();
+                            // Last, because the user can come back while this thread waits or reads the state above.
+                            if (!this.appInBackground) {
+                                deferredForForeground = true;
+                                logger.info("App returned to foreground before deferred install, keeping bundle queued");
+                                return;
+                            }
                             stagedSequence = this.stageBundleForReloadCapturingSequence(
                                 () -> this.implementation.setQueuedBundle(next),
                                 previousState,
@@ -11416,7 +11417,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     }
 
     /**
-     * Check if the current activity is the main activity.
+     * Check if the current activity is the main activity: it stops while still on top of the app's most recent task,
+     * so the user left the app. The base intent only names the activity that started the task, which can be a splash,
+     * notification or deep link activity, so it is only compared with the top activity when our own task is unknown.
      * Used for activity-based foreground/background detection on Android < 14.
      * On Android 14+, topActivity returns null due to security restrictions, so we use
      * ProcessLifecycleOwner instead.
@@ -11430,11 +11433,23 @@ public class CapacitorUpdaterPlugin extends Plugin {
                 return false;
             }
             android.app.ActivityManager.RecentTaskInfo runningTask = runningTasks.get(0).getTaskInfo();
-            String className = java.util.Objects.requireNonNull(runningTask.baseIntent.getComponent()).getClassName();
             if (runningTask.topActivity == null) {
                 return false;
             }
             String runningActivity = runningTask.topActivity.getClassName();
+            final Activity activity = this.getActivity();
+            // "taskId" needs API 29. "id" is the same number for a running task on every level, and -1 otherwise.
+            if (activity != null && activity.getTaskId() != -1 && runningTask.id != -1) {
+                // Another task of the app in front can show the same activity class.
+                // Android 8 and 9 report an activity-alias launcher by its alias, as getComponentName() does.
+                // An activity recreated for a configuration change stops while the user still looks at it.
+                return (
+                    runningTask.id == activity.getTaskId() &&
+                    !activity.isChangingConfigurations() &&
+                    (runningTask.topActivity.equals(activity.getComponentName()) || runningActivity.equals(activity.getClass().getName()))
+                );
+            }
+            String className = java.util.Objects.requireNonNull(runningTask.baseIntent.getComponent()).getClassName();
             return className.equals(runningActivity);
         } catch (NullPointerException e) {
             return false;
