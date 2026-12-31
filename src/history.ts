@@ -219,6 +219,8 @@ if (isBrowser) {
     const UNCOMPUTED_FINGERPRINT = Symbol('uncomputedFingerprint');
     let cachedStored: StoredHistory | null = null;
     let cachedRaw: string | null | undefined = undefined;
+    // Set when the last sessionStorage read threw, so a write derived from that unreadable state cannot erase saved history.
+    let lastReadFailed = false;
     let replaceJsonCache: ReplaceJsonCache | null = null;
     let pushJsonCache: PushJsonCache | null = null;
     let lastLocationHref: string | null = null;
@@ -237,9 +239,11 @@ if (isBrowser) {
       try {
         raw = window.sessionStorage.getItem(HISTORY_STORAGE_KEY) ?? null;
       } catch {
+        lastReadFailed = true;
         invalidateStoredCache();
         return { stack: [], index: -1 };
       }
+      lastReadFailed = false;
       if (cachedStored !== null && raw === cachedRaw) {
         return cachedStored;
       }
@@ -249,7 +253,8 @@ if (isBrowser) {
         try {
           const parsed = JSON.parse(raw) as StoredHistory;
           if (parsed && Array.isArray(parsed.stack) && typeof parsed.index === 'number') {
-            next = parsed;
+            // Externally written fractional indices (e.g. 1.5) are floored so every consumer sees an integer slot.
+            next = Number.isInteger(parsed.index) ? parsed : { stack: parsed.stack, index: Math.floor(parsed.index) };
           }
         } catch {
           // Malformed JSON falls back to empty stack.
@@ -284,6 +289,12 @@ if (isBrowser) {
     };
 
     const writeStoredPayload = (stack: string[], index: number, payload: string): void => {
+      if (lastReadFailed) {
+        // The stack was derived from an unreadable sessionStorage value; skip this write instead of overwriting saved history.
+        lastReadFailed = false;
+        invalidateStoredCache();
+        return;
+      }
       try {
         window.sessionStorage.setItem(HISTORY_STORAGE_KEY, payload);
         cachedStored = { stack, index };

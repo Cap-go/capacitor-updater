@@ -2611,7 +2611,7 @@ describe('src/history.ts caching and fast paths', () => {
   });
 
   for (const badIndex of [0.5, 1.5]) {
-    it(`keeps stored history valid JSON and preserves entries when an external write supplies index ${badIndex}`, async () => {
+    it(`floors an externally written fractional index ${badIndex} and keeps saved entries`, async () => {
       const env = await setupActiveHistory('/a', { stack: ['/a'], index: 0 });
       const spy = spySessionStorage(env);
       spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: badIndex }));
@@ -2619,13 +2619,41 @@ describe('src/history.ts caching and fast paths', () => {
       const raw = env.sessionStorage.getItem('__capgo_history_stack__') ?? '';
       expect(() => JSON.parse(raw)).not.toThrow();
       const parsed = JSON.parse(raw) as { stack: string[]; index: number };
-      expect(parsed.stack).toEqual(['/a', '/b']);
-      expect(raw).not.toContain('[,');
+      expect(Number.isInteger(parsed.index)).toBe(true);
+      expect(parsed.stack).toHaveLength(2);
+      expect(parsed.stack[parsed.index]).toBe('/changed');
       // A follow-up replace must keep producing valid JSON (no stale fast-path cache).
       env.history.replaceState(null, '', '/again');
-      expect(() => JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '')).not.toThrow();
+      const again = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '') as {
+        stack: string[];
+        index: number;
+      };
+      expect(again.index).toBe(parsed.index);
+      expect(again.stack[again.index]).toBe('/again');
+      expect(again.stack).toHaveLength(2);
     });
   }
+
+  it('does not overwrite saved history when a sessionStorage read throws transiently', async () => {
+    const env = await setupActiveHistory('/b', { stack: ['/a', '/b'], index: 1 });
+    const spy = spySessionStorage(env);
+    // Force a cache miss, then make reads throw for the duration of one pushState.
+    spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: 1 }));
+    const origGet = env.sessionStorage.getItem;
+    let failReads = true;
+    env.sessionStorage.getItem = (key: string) => {
+      if (failReads) {
+        throw new Error('SecurityError');
+      }
+      return origGet(key);
+    };
+    env.history.pushState(null, '', '/c');
+    failReads = false;
+    expect(spy.readStored().stack).toEqual(['/a', '/b']);
+    env.history.pushState(null, '', '/d');
+    // Once reads recover, the skipped /c entry is reconciled from the live browser URL; nothing saved is lost.
+    expect(spy.readStored()).toEqual({ stack: ['/a', '/b', '/c', '/d'], index: 3 });
+  });
 
   it('keeps stored history valid JSON when an external write supplies a string index', async () => {
     const env = await setupActiveHistory('/a', { stack: ['/a'], index: 0 });
@@ -2711,47 +2739,55 @@ describe('src/history.ts caching and fast paths', () => {
       }
     });
     const listener = captureKeepUrlPathListener(env);
+    // Structured-cloneable marker (real browsers reject own toJSON functions with DataCloneError).
     let stringifyCalls = 0;
-    const trackedState = {
-      toJSON() {
+    const trackedState = { payload: 'large-fingerprint-marker' };
+    const originalStringify = JSON.stringify;
+    JSON.stringify = ((value: unknown, ...rest: unknown[]) => {
+      const out = (originalStringify as (...args: unknown[]) => string)(value, ...rest);
+      if (typeof out === 'string' && out.includes('large-fingerprint-marker')) {
         stringifyCalls += 1;
-        return { payload: 'large' };
-      },
-    };
-    env.history.replaceState(trackedState, '', '/start');
+      }
+      return out;
+    }) as typeof JSON.stringify;
+    try {
+      env.history.replaceState(trackedState, '', '/start');
 
-    await loadHistoryFresh();
-    // Initial deferForNativeAuth setup must NOT eagerly JSON.stringify history.state.
-    expect(stringifyCalls).toBe(0);
+      await loadHistoryFresh();
+      // Initial deferForNativeAuth setup must NOT eagerly JSON.stringify history.state.
+      expect(stringifyCalls).toBe(0);
 
-    for (let i = 0; i < 20; i += 1) {
-      env.history.pushState(null, '', `/unique-${i}`);
-      // Restore trackedState on history.state to verify reconcileBeforeWrappedNavigation skips fingerprinting when URLs are unique.
-      env.history.state = trackedState;
+      for (let i = 0; i < 20; i += 1) {
+        env.history.pushState(null, '', `/unique-${i}`);
+        // Restore trackedState on history.state to verify reconcileBeforeWrappedNavigation skips fingerprinting when URLs are unique.
+        env.history.state = trackedState;
+      }
+      expect(stringifyCalls).toBe(0);
+
+      // Duplicate URLs still disambiguate via lazy state fingerprinting on an actual Back traversal before a wrapped push.
+      env.history.pushState({ id: 'first' }, '', '/dup');
+      env.history.pushState({ id: 'second' }, '', '/dup');
+      expect(stringifyCalls).toBe(0);
+      env.history.go(-1);
+      expect(pushedAfterDup).toBe(true);
+
+      listener.getCallback()!({ enabled: true });
+      const persisted = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}') as {
+        stack: string[];
+        index: number;
+      };
+      expect(persisted.stack.filter((entry) => entry === '/dup')).toHaveLength(1);
+      expect(persisted.stack.slice(-2)).toEqual(['/dup', '/after-dup']);
+      expect(persisted.index).toBe(persisted.stack.length - 1);
+      expect(env.browserStack[env.browserIndex]).toBe('/after-dup');
+      expect(env.history.state).toEqual({ id: 'after-back' });
+
+      env.history.go(-1);
+      expect(env.browserStack[env.browserIndex]).toBe('/dup');
+      expect(env.history.state).toEqual({ id: 'first' });
+    } finally {
+      JSON.stringify = originalStringify;
     }
-    expect(stringifyCalls).toBe(0);
-
-    // Duplicate URLs still disambiguate via lazy state fingerprinting on an actual Back traversal before a wrapped push.
-    env.history.pushState({ id: 'first' }, '', '/dup');
-    env.history.pushState({ id: 'second' }, '', '/dup');
-    expect(stringifyCalls).toBe(0);
-    env.history.go(-1);
-    expect(pushedAfterDup).toBe(true);
-
-    listener.getCallback()!({ enabled: true });
-    const persisted = JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}') as {
-      stack: string[];
-      index: number;
-    };
-    expect(persisted.stack.filter((entry) => entry === '/dup')).toHaveLength(1);
-    expect(persisted.stack.slice(-2)).toEqual(['/dup', '/after-dup']);
-    expect(persisted.index).toBe(persisted.stack.length - 1);
-    expect(env.browserStack[env.browserIndex]).toBe('/after-dup');
-    expect(env.history.state).toEqual({ id: 'after-back' });
-
-    env.history.go(-1);
-    expect(env.browserStack[env.browserIndex]).toBe('/dup');
-    expect(env.history.state).toEqual({ id: 'first' });
   });
 
   it('invalidates cached history on disable/re-enable and recovers cleanly after sessionStorage write failures', async () => {
