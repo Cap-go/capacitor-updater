@@ -916,8 +916,12 @@ public class CryptoCipher {
     }
 
     public static String calcChecksum(InputStream inputStream) {
+        return calcChecksum(inputStream, -1);
+    }
+
+    static String calcChecksum(InputStream inputStream, long sizeHint) {
         try {
-            return calcChecksumOrThrow(inputStream);
+            return calcChecksumOrThrow(inputStream, null, ioBufferBytes(sizeHint));
         } catch (IOException error) {
             final Logger log = logger;
             if (log != null) {
