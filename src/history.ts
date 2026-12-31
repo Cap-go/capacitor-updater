@@ -59,9 +59,9 @@ function isThenableHandle(value: unknown): value is Promise<ListenerHandle | und
   return value !== null && typeof value === 'object' && typeof (value as Promise<unknown>).then === 'function';
 }
 
-function isNativeIosWindow(win: CapHistoryWindow): boolean {
+function getNativePlatform(win: CapHistoryWindow): string | undefined {
   const cap = win.Capacitor;
-  return cap?.isNativePlatform?.() === true && cap?.getPlatform?.() === 'ios';
+  return cap?.isNativePlatform?.() === true ? cap.getPlatform?.() : undefined;
 }
 
 function getNavigationEntryIndex(win: CapHistoryWindow): number | null {
@@ -1402,8 +1402,10 @@ if (isBrowser) {
         if (win.__capgoKeepUrlPathNativeSubscribed) {
           return true;
         }
-        if (!isNativeIosWindow(win)) {
-          return false;
+        const platform = getNativePlatform(win);
+        if (platform !== 'ios') {
+          // Android sends the flag via DOM events. Keep retrying any pending iOS capture until it settles.
+          return platform === 'android' && !pendingNativeFlag;
         }
         const plugin = win.Capacitor?.Plugins?.CapacitorUpdater;
         if (!plugin || typeof plugin.addListener !== 'function') {
@@ -1486,7 +1488,7 @@ if (isBrowser) {
       hasLiveWindowFlag = false;
     }
     const configured = isFeatureConfigured();
-    const deferForNativeAuth = isNativeIosWindow(win) && !hasLiveWindowFlag;
+    const deferForNativeAuth = getNativePlatform(win) === 'ios' && !hasLiveWindowFlag;
     if (deferForNativeAuth) {
       pendingNativeFlag = true;
       const existing = readStored();
@@ -1529,7 +1531,7 @@ export function resubscribeKeepUrlPathSync(): void {
     return;
   }
   const win = window as CapHistoryWindow;
-  if (!isNativeIosWindow(win)) {
+  if (getNativePlatform(win) !== 'ios') {
     return;
   }
   win.__capgoKeepUrlPathState?.resubscribe();

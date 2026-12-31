@@ -591,6 +591,71 @@ describe('src/history.ts', () => {
     expect(env.popstateEvents).toHaveLength(1);
   });
 
+  it('uses the Android DOM flag without polling for the iOS listener', async () => {
+    const env = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
+    env.window.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'android' };
+    await withQueuedTimeouts(async (callbacks) => {
+      const mod = await import(`../src/history.ts?case=${++importCounter}`);
+      mod.resubscribeKeepUrlPathSync();
+      expect(callbacks).toHaveLength(0);
+      env.dispatchWindowEvent(
+        new MockCustomEvent('CapacitorUpdaterKeepUrlPathAfterReload', { detail: { enabled: true } }),
+      );
+      env.history.pushState(null, '', '/next');
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').stack).toEqual([
+        '/start',
+        '/next',
+      ]);
+    });
+  });
+
+  it('stops polling only once Android is confirmed native', async () => {
+    const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    await withQueuedTimeouts(async (callbacks) => {
+      await loadHistoryFresh();
+      expect(callbacks).toHaveLength(1);
+      env.window.Capacitor = { isNativePlatform: () => false, getPlatform: () => 'android' };
+      callbacks.shift()!();
+      expect(callbacks).toHaveLength(1);
+      env.window.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'android' };
+      callbacks.shift()!();
+      expect(callbacks).toHaveLength(0);
+    });
+  });
+
+  it('subscribes when a web placeholder gives way to the iOS bridge', async () => {
+    const env = installMockBrowser({ initialPath: '/', readyState: 'complete' });
+    env.window.Capacitor = { isNativePlatform: () => false, getPlatform: () => 'web' };
+    await withQueuedTimeouts(async (callbacks) => {
+      await loadHistoryFresh();
+      expect(callbacks).toHaveLength(1);
+      const { getCallback } = captureKeepUrlPathListener(env);
+      callbacks.shift()!();
+      expect(callbacks).toHaveLength(0);
+      getCallback()!({ enabled: true });
+      expect(env.localStorage.getItem('__capgo_keep_url_path_after_reload')).toBe('1');
+    });
+  });
+
+  it('keeps pending iOS history through a transient platform change', async () => {
+    const env = installMockBrowser({ initialPath: '/start', readyState: 'complete' });
+    installIosUpdater(env);
+    await withQueuedTimeouts(async (callbacks) => {
+      await loadHistoryFresh();
+      env.history.pushState(null, '', '/pending');
+      env.window.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'android' };
+      callbacks.shift()!();
+      expect(callbacks).toHaveLength(1);
+      const { getCallback } = captureKeepUrlPathListener(env);
+      callbacks.shift()!();
+      getCallback()!({ enabled: true });
+      expect(JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '{}').stack).toEqual([
+        '/start',
+        '/pending',
+      ]);
+    });
+  });
+
   it('does not overwrite stored query/hash before restoreHistory runs on DOMContentLoaded', async () => {
     const env = installMockBrowser({
       initialPath: '/items',
