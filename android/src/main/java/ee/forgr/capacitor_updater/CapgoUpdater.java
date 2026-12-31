@@ -2483,8 +2483,12 @@ public class CapgoUpdater {
         if (dir == null || !dir.isDirectory()) {
             return false;
         }
-        final String[] entries = dir.list();
-        return entries != null && entries.length > 0;
+        // Stop at the first entry instead of materializing every cached filename.
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir.toPath())) {
+            return entries.iterator().hasNext();
+        } catch (IOException | SecurityException | DirectoryIteratorException e) {
+            return false;
+        }
     }
 
     private static boolean hasBuiltinAssetEntries(final AssetManager assets) {

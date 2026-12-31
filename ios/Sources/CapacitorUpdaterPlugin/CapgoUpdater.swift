@@ -3702,16 +3702,20 @@ import UIKit
     /// Streams a regular file into a caller-owned scratch buffer using POSIX `O_NOFOLLOW` + `fstat`
     /// and CommonCrypto SHA-256, avoiding per-file `FileHandle`/`Data` churn while deterministically
     /// closing the file descriptor.
+    /// Pass `followSymlinks: true` only for trusted read-only sources such as the signed app bundle,
+    /// where builtin symlinks are valid reuse sources.
     static func verifyRegularFileChecksum(
         file: URL,
         expectedHash: String,
         buffer: UnsafeMutableRawPointer,
-        bufferSize: Int
+        bufferSize: Int,
+        followSymlinks: Bool = false
     ) -> Bool {
         guard expectedHash.utf8.count == Int(CC_SHA256_DIGEST_LENGTH) * 2 else {
             return false
         }
-        let fileDescriptor = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | (followSymlinks ? 0 : O_NOFOLLOW)
+        let fileDescriptor = Darwin.open(file.path, flags)
         return verifyOpenRegularFileChecksum(
             fileDescriptor: fileDescriptor,
             expectedHash: expectedHash,
@@ -3822,11 +3826,23 @@ import UIKit
         let currentBundleDirFd: Int32
     }
 
+    /// Stops at the first non-dot entry instead of materializing every cached filename.
     private static func directoryHasEntries(_ url: URL) -> Bool {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: url.path) else {
+        guard let dir = Darwin.opendir(url.path) else {
             return false
         }
-        return !entries.isEmpty
+        defer { Darwin.closedir(dir) }
+        while let entry = Darwin.readdir(dir) {
+            let isDotEntry = withUnsafeBytes(of: entry.pointee.d_name) { raw -> Bool in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                return bytes[0] == UInt8(ascii: ".") &&
+                    (bytes[1] == 0 || (bytes[1] == UInt8(ascii: ".") && bytes[2] == 0))
+            }
+            if !isDotEntry {
+                return true
+            }
+        }
+        return false
     }
 
     private static func openDirectoryDescriptor(_ url: URL?) -> Int32 {
@@ -3881,11 +3897,14 @@ import UIKit
                 return verdict
             }
         }
+        // Builtin assets live in the signed app bundle; follow symlinks there like the downloader's
+        // builtinFileMatches does. Installed-bundle lookups keep their O_NOFOLLOW_ANY restriction.
         return Self.verifyRegularFileChecksum(
             file: builtinFilePath,
             expectedHash: expectedHash,
             buffer: buffer,
-            bufferSize: bufferSize
+            bufferSize: bufferSize,
+            followSymlinks: true
         )
     }
 

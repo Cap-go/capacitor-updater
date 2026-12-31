@@ -325,6 +325,8 @@ public class MissingFilesAndDeviceIdCacheTest {
 
         // Repeat calls immediately hit the warmed cache with zero Keystore lookups.
         for (int i = 0; i < 25; i++) {
+            // Drop the no-backup mirror so each lookup must be answered by the Keystore memo.
+            DeviceIdHelper.clearNoBackupMirrorForTesting(context);
             assertEquals(firstId, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
         }
         assertEquals("Cached calls must not touch Keystore", 1, KEYSTORE_ENTRY_LOOKUPS.get());
@@ -340,6 +342,8 @@ public class MissingFilesAndDeviceIdCacheTest {
         assertEquals("Cold boot decrypt must restore legacy appUUID mirror", firstId, legacyPrefs.getString("appUUID", null));
 
         for (int i = 0; i < 50; i++) {
+            // The cold lookup recreated the mirror; drop it so repeats exercise the decrypted-value memo.
+            DeviceIdHelper.clearNoBackupMirrorForTesting(context);
             assertEquals(firstId, DeviceIdHelper.getOrCreateDeviceId(context, legacyPrefs));
         }
         assertEquals("Subsequent repeat calls must stay memoized", 1, KEYSTORE_ENTRY_LOOKUPS.get());

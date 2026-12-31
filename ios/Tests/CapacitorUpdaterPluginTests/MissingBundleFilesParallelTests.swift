@@ -154,6 +154,19 @@ final class MissingBundleFilesParallelTests: XCTestCase {
         )
     }
 
+    func testBuiltinSymlinkIsReusedWhenCacheAndCurrentBundleAreEmpty() throws {
+        // Builtin assets live in the signed app bundle, where symlinks are valid reuse sources.
+        let body = "builtin-target-\(salt)"
+        try write(body, to: builtinDir.appendingPathComponent("target.js"))
+        try manager.createSymbolicLink(
+            at: builtinDir.appendingPathComponent("app.js"),
+            withDestinationURL: builtinDir.appendingPathComponent("target.js")
+        )
+        let manifest = [makeEntry("app.js", hash: CryptoCipher.sha256Hex(Data(body.utf8)))]
+
+        XCTAssertTrue(updater.getMissingBundleFiles(manifest: manifest, sessionKey: "").isEmpty)
+    }
+
     func testSmallManifestInlinePathAndEmptyManifest() throws {
         XCTAssertTrue(updater.getMissingBundleFiles(manifest: [], sessionKey: "").isEmpty)
 
