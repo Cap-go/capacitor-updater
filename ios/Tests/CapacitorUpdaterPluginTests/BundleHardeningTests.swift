@@ -269,6 +269,20 @@ final class BundleHardeningTests: XCTestCase {
         XCTAssertEqual(aesKey.decrypt(data: fullPadding), rawCbcDecrypt(fullPadding, iv: iv).prefix(16))
     }
 
+    func testAesFileDecryptionRoundTripsSmallFileWithChecksum() throws {
+        // 2 KiB ciphertext: allocation uses the 8 KiB floor, decrypt still reads to EOF.
+        let ciphertext = makeCiphertext(blocks: 128, lastPlainBlock: block(tail: [UInt8](repeating: 7, count: 7)))
+        XCTAssertEqual(ciphertext.count, 2048)
+        let expected = rawCbcDecrypt(ciphertext, iv: iv).dropLast(7)
+        let file = root.appendingPathComponent("small-round-trip.bin")
+        try ciphertext.write(to: file)
+
+        let checksum = CryptoCipher.RunningChecksum()
+        try aesKey.decrypt(from: file, to: file, checksum: checksum)
+        XCTAssertEqual(checksum.hex(), CryptoCipher.calcChecksum(filePath: file))
+        XCTAssertEqual(try Data(contentsOf: file), Data(expected))
+    }
+
     func testAesFileDecryptionRejectsCorruptedCiphertext() throws {
         let valid = makeCiphertext(blocks: 2, lastPlainBlock: block(tail: [3, 3, 3]))
         let cases: [(String, Data)] = [
