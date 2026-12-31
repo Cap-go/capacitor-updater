@@ -3330,7 +3330,8 @@ async function handleMaestroDeepLink(rawUrl) {
 // Driverless E2E channel (scripts/e2e). The app reports what it renders to the fake server and
 // runs commands the runner queues there, so CI needs no UI automation driver on the device.
 const e2eChannelEnabled = import.meta.env.VITE_CAPGO_MAESTRO_BUILD === 'true';
-const e2eBootId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+// Identifies this JS context to the runner. Not a secret, but use the platform CSPRNG anyway.
+const e2eBootId = Array.from(window.crypto.getRandomValues(new Uint32Array(2)), (part) => part.toString(36)).join('-');
 let e2eReportInFlight = false;
 let e2eReportDirty = false;
 let e2eLastReportedText = null;
@@ -3446,14 +3447,15 @@ async function runE2ECommandLoop() {
       await new Promise((resolve) => window.setTimeout(resolve, 250));
       continue;
     }
-    if (!command) {
+    const commandId = Number(command?.id);
+    if (!Number.isSafeInteger(commandId) || commandId < 1) {
       continue;
     }
-    await fetch(e2eEndpoint(`/api/control/e2e/ack?id=${command.id}`), { method: 'POST' }).catch(() => {});
+    await fetch(e2eEndpoint(`/api/control/e2e/ack?id=${commandId}`), { method: 'POST' }).catch(() => {});
     try {
       await executeE2ECommand(command);
     } catch (error) {
-      console.error(`E2E command ${command.kind}:${command.value} failed`, error);
+      console.error(`E2E command #${commandId} failed`, error);
     }
   }
 }

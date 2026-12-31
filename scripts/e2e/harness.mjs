@@ -18,6 +18,10 @@ export class FakeServer {
   }
 
   async start() {
+    const relative = path.relative(process.cwd(), path.resolve(this.logFile));
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error(`Fake server log must be inside ${process.cwd()}: ${this.logFile}`);
+    }
     await mkdir(path.dirname(this.logFile), { recursive: true });
     const log = createWriteStream(this.logFile, { flags: 'a' });
     this.child = spawn(process.execPath, [path.join(repoRoot, 'scripts/maestro/fake-capgo-server.mjs')], {

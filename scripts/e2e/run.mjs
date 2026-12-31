@@ -27,8 +27,18 @@ const { values, positionals } = parseArgs({
 });
 
 const platform = values.platform;
+if (platform !== 'android' && platform !== 'ios') {
+  console.error('--platform must be android or ios');
+  process.exit(2);
+}
 const appsDir = path.resolve(values.apps ?? '');
-const resultsDir = path.resolve(values.results);
+// Results are written, so keep them inside the working directory: no absolute paths, no `..` escapes.
+const resultsDir = path.resolve(process.cwd(), values.results);
+const resultsRelative = path.relative(process.cwd(), resultsDir);
+if (!resultsRelative || resultsRelative.startsWith('..') || path.isAbsolute(resultsRelative)) {
+  console.error(`--results must be a directory inside ${process.cwd()}`);
+  process.exit(2);
+}
 const selected = positionals.length ? positionals : Object.keys(e2eScenarios);
 
 for (const id of selected) {
