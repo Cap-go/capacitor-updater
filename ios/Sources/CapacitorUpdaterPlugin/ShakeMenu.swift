@@ -573,23 +573,31 @@ extension UIWindow {
         return true
     }
 
+    static func channelPickerOptions(_ channels: [[String: Any]]) -> (names: [String], hasMore: Bool) {
+        var names: [String] = []
+        names.reserveCapacity(5)
+        for channel in channels {
+            guard let name = channel["name"] as? String else { continue }
+            if names.count == 5 {
+                return (names, true)
+            }
+            names.append(name)
+        }
+        return (names, false)
+    }
+
     private func presentChannelPicker(channels: [[String: Any]], plugin: CapacitorUpdaterPlugin, bridge: CAPBridgeProtocol) {
         let alert = UIAlertController(title: "Select Channel", message: "Choose a channel to switch to", preferredStyle: .actionSheet)
 
-        // Get channel names
-        let channelNames = channels.compactMap { $0["name"] as? String }
-
-        // Show first 5 channels as actions
-        let channelsToShow = Array(channelNames.prefix(5))
-
-        for channelName in channelsToShow {
+        let options = Self.channelPickerOptions(channels)
+        for channelName in options.names {
             alert.addAction(UIAlertAction(title: channelName, style: .default) { [weak self] _ in
                 self?.selectChannel(name: channelName, plugin: plugin, bridge: bridge)
             })
         }
 
         // If there are more channels, add a "More..." option
-        if channelNames.count > 5 {
+        if options.hasMore {
             alert.addAction(UIAlertAction(title: "More channels...", style: .default) { [weak self] _ in
                 self?.showSearchableChannelPicker(channels: channels, plugin: plugin, bridge: bridge)
             })
