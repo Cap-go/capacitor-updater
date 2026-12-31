@@ -926,6 +926,89 @@ describe('src/webview-stats-bootstrap.ts', () => {
     );
   });
 
+  it.each([0, 5])('skips surplus rejection reads when startup fills the budget after %i sends', async (sent) => {
+    await withWebViewStatsHarness(
+      { initialPath: '/startup-budget', readyState: 'loading', withPlugin: false },
+      async ({ env, reported }) => {
+        await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+        env.window.__capgoWebViewReportsSent = sent;
+        const messages = Array.from({ length: 20 - sent }, (_, i) => `startup ${i}`);
+        for (const reason of messages) {
+          env.dispatchWindowEvent({ type: 'unhandledrejection', reason } as unknown as MockEvent);
+        }
+        expect(env.window.__capgoWebViewStartupQueue).toHaveLength(messages.length);
+        expect(reported).toHaveLength(0);
+
+        let reads = 0;
+        const surplus = {
+          type: 'unhandledrejection',
+          get reason() {
+            reads += 1;
+            return 'surplus';
+          },
+        } as unknown as MockEvent;
+        env.dispatchWindowEvent(surplus);
+        expect(reads).toBe(0);
+
+        installIosUpdater(env, {
+          reportWebViewError: (payload: Record<string, string>) => {
+            reported.push(payload);
+          },
+        });
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+        env.dispatchWindowEvent(surplus);
+        expect(reads).toBe(0);
+        expect(env.window.__capgoWebViewStartupQueue).toHaveLength(0);
+        expect(env.window.__capgoWebViewReportsSent).toBe(20);
+        expect(reported.map((payload) => payload.message)).toEqual(messages);
+      },
+    );
+  });
+
+  it('reads rejection reasons once after handoff and skips event details at the shared cap', async () => {
+    await withWebViewStatsHarness(
+      { initialPath: '/capture-budget', readyState: 'loading' },
+      async ({ env, reported, docListeners }) => {
+        await import(`../src/webview-stats-bootstrap.ts?test=${++importCounter}`);
+        env.window.__capgoWebViewReportsSent = 19;
+        await import(`../src/webview-stats.ts?test=${++importCounter}`);
+
+        let reads = 0;
+        const rejection = {
+          type: 'unhandledrejection',
+          get reason() {
+            reads += 1;
+            return 'last report';
+          },
+        } as unknown as MockEvent;
+        env.dispatchWindowEvent(rejection);
+        expect(reads).toBe(1);
+        expect(reported).toMatchObject([{ type: 'unhandled_rejection', message: 'last report' }]);
+        expect(env.window.__capgoWebViewReportsSent).toBe(20);
+
+        env.dispatchWindowEvent(rejection);
+        env.dispatchWindowEvent({
+          type: 'error',
+          get target() {
+            reads += 1;
+            return env.window;
+          },
+        } as unknown as MockEvent);
+        for (const listener of docListeners.get('securitypolicyviolation') ?? []) {
+          listener({
+            get violatedDirective() {
+              reads += 1;
+              return 'script-src';
+            },
+          });
+        }
+        expect(reads).toBe(1);
+        expect(reported).toHaveLength(1);
+        expect(env.window.__capgoWebViewReportsSent).toBe(20);
+      },
+    );
+  });
+
   it('deduplicates repeated startup errors before consuming the shared 20-report budget across bootstrap and main reporter', async () => {
     await withWebViewStatsHarness(
       {
