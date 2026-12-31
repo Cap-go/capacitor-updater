@@ -107,10 +107,14 @@ final class ZipBundleExtractionTests: XCTestCase {
             let url = base.appendingPathComponent("parallel/assets/\(index).js")
             XCTAssertEqual(try Data(contentsOf: url), Data(repeating: UInt8(index), count: 8193 + index))
         }
-        writer.addFile("../outside", Data([42]))
-        let unsafe = try writeZip(writer, name: "unsafe.zip")
-        XCTAssertThrowsError(try updater.saveDownloaded(sourceZip: unsafe, id: "rejected", base: base, notify: false))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("rejected").path))
+        let invalidPaths = ["../outside", "assets/../outside", "/absolute", "assets\\app.js", "assets/\0app.js", "."]
+        for (index, path) in invalidPaths.enumerated() {
+            var invalid = writer
+            invalid.addFile(path, Data([42]))
+            let unsafe = try writeZip(invalid, name: "unsafe-\(index).zip")
+            XCTAssertThrowsError(try updater.saveDownloaded(sourceZip: unsafe, id: "rejected", base: base, notify: false))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: base.appendingPathComponent("rejected").path))
+        }
     }
 
     func testSaveDownloadedExtractsNestedFilesDirectoriesAndSymlinks() throws {

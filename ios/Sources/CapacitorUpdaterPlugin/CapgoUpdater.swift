@@ -23,7 +23,7 @@ import UIKit
     #if CAPGO_UPDATER_PREVIEW
     private let PREVIEW_FALLBACK_VERSION: String = "previewFallbackVersion"
     #endif
-    private let PENDING_DELETE_IDS: String = "pendingDeleteIds"
+    private let pendingDeletes = PendingDeleteStore(defaults: .standard)
     private let TEMP_UNZIP_PREFIX: String = "capgo_unzip_"
     /// 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
     /// capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
@@ -151,6 +151,11 @@ import UIKit
     private var statsRetryAt: TimeInterval = 0
     /// Monotonic clock for the retry backoff, so wall clock changes cannot stretch it. Replaced in unit tests only.
     internal var statsBackoffClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    // Replaced in unit tests only.
+    internal var manifestRetryClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    internal var manifestRetryPause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    /// Set once by the plugin; see `ManifestRetries`. Read from download threads.
+    internal var isLaunchWaitingForUpdate: () -> Bool = { false }
     // Guarded by statsQueueLock. True when the queue may hold events that the last file write did not include.
     private var statsUnsaved = false
     private let pendingStatsFileName = "capgo_pending_stats.json"
@@ -221,7 +226,22 @@ import UIKit
         return relativePath.split(separator: "/").contains(where: { $0 == ".." })
     }
 
+    private struct PathRoot {
+        let canonicalBase: URL
+        let normalizedBasePath: String
+
+        init(_ directory: URL) {
+            canonicalBase = directory.standardizedFileURL
+            let path = canonicalBase.path
+            normalizedBasePath = path.hasSuffix("/") ? path : "\(path)/"
+        }
+    }
+
     static func resolvePathInsideDirectory(baseDirectory: URL, relativePath: String) throws -> URL {
+        try resolvePathInsideDirectory(root: PathRoot(baseDirectory), relativePath: relativePath)
+    }
+
+    private static func resolvePathInsideDirectory(root: PathRoot, relativePath: String) throws -> URL {
         if relativePath.isEmpty {
             throw SecurePathError.emptyPath
         }
@@ -235,14 +255,11 @@ import UIKit
             throw SecurePathError.absolutePath
         }
 
-        let canonicalBase = baseDirectory.standardizedFileURL
-        let canonicalBasePath = canonicalBase.path
-        let normalizedBasePath = canonicalBasePath.hasSuffix("/") ? canonicalBasePath : "\(canonicalBasePath)/"
-        let canonicalTarget = canonicalBase.appendingPathComponent(relativePath).standardizedFileURL
+        let canonicalTarget = root.canonicalBase.appendingPathComponent(relativePath).standardizedFileURL
         let canonicalTargetPath = canonicalTarget.path
 
         // Require a strict child of the base. Equality would accept "." and wipe/write the root.
-        if !canonicalTargetPath.hasPrefix(normalizedBasePath) {
+        if !canonicalTargetPath.hasPrefix(root.normalizedBasePath) {
             throw SecurePathError.pathTraversal
         }
 
@@ -2028,8 +2045,12 @@ import UIKit
     private func unflatFolder(source: URL, dest: URL) throws -> Bool {
         let index: URL = source.appendingPathComponent("index.html")
         do {
-            let files: [String] = try FileManager.default.contentsOfDirectory(atPath: source.path)
-            if files.count == 1 && source.appendingPathComponent(files[0]).isDirectory && !FileManager.default.fileExists(atPath: index.path) {
+            // A root index rules out promotion. Still try listing unreadable roots so permission errors propagate.
+            let hasIndex = FileManager.default.fileExists(atPath: index.path)
+            let files = hasIndex && FileManager.default.isReadableFile(atPath: source.path)
+                ? []
+                : try FileManager.default.contentsOfDirectory(atPath: source.path)
+            if !hasIndex && files.count == 1 && source.appendingPathComponent(files[0]).isDirectory {
                 try FileManager.default.moveItem(at: source.appendingPathComponent(files[0]), to: dest)
                 return true
             } else {
@@ -2043,9 +2064,9 @@ import UIKit
         }
     }
 
-    private func resolveZipEntry(path: String, destUnZip: URL) throws -> URL {
+    private func resolveZipEntry(path: String, root: PathRoot) throws -> URL {
         do {
-            return try Self.resolvePathInsideDirectory(baseDirectory: destUnZip, relativePath: path)
+            return try Self.resolvePathInsideDirectory(root: root, relativePath: path)
         } catch SecurePathError.windowsPath {
             logger.error("Unzip failed: Windows path not supported")
             logger.debug("Invalid path: \(path)")
@@ -2308,11 +2329,12 @@ import UIKit
     }
 
     private func extractRegularFiles(_ archive: ZipArchiveReader, root: URL, bufferSize: Int, progress: (Int) -> Void) throws -> Bool {
+        let pathRoot = PathRoot(root)
         var targets = Set<String>()
         var directories = Set<URL>()
         var files: [(ZipEntry, URL)] = []
         for entry in archive.entries {
-            let target = try resolveZipEntry(path: entry.path, destUnZip: root)
+            let target = try resolveZipEntry(path: entry.path, root: pathRoot)
             let parent = entry.type == .directory ? target : target.deletingLastPathComponent()
             directories.insert(parent)
             if entry.type == .file {
@@ -2426,7 +2448,7 @@ import UIKit
             if !extracted {
                 for entry in archive.entries {
                     try autoreleasepool {
-                        let destPath = try resolveZipEntry(path: entry.path, destUnZip: destUnZip)
+                        let destPath = try resolveZipEntry(path: entry.path, root: PathRoot(destUnZip))
                         do {
                             // Symlinks extracted earlier must not move this entry out of the bundle folder.
                             try Self.assertPhysicallyInsideDirectory(destPath.deletingLastPathComponent(), root: destUnZip)
@@ -2837,10 +2859,21 @@ import UIKit
     // Loaded lazily once per process; missing or invalid JSON is cached as an empty map.
     static let builtinHashesFileName = "ota-builtin-hashes.json"
     private static func isSha256Hex(_ value: String) -> Bool {
-        guard value.count == 64 else { return false }
-        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
-        return value.unicodeScalars.allSatisfy { hex.contains($0) }
+        var text = value
+        guard text.utf8.count == 64 else { return false }
+        let hex = hexBytes
+        return text.withUTF8 { bytes in
+            bytes.allSatisfy { hex[Int($0)] }
+        }
     }
+
+    private static let hexBytes: [Bool] = {
+        var table = [Bool](repeating: false, count: 256)
+        for byte in "0123456789abcdefABCDEF".utf8 {
+            table[Int(byte)] = true
+        }
+        return table
+    }()
 
     private struct BuiltinHashEntry {
         let hash: String
@@ -3469,6 +3502,12 @@ import UIKit
         let builtinIndex = builtinHashes()
         let currentBundle = currentBundleRoot()
         let taskTracker = ActiveDownloadTaskTracker()
+        let retries = ManifestRetries(
+            clock: manifestRetryClock,
+            pause: manifestRetryPause,
+            shouldStop: { [weak self] in hasError.value || (self?.isStatsStopped() ?? true) },
+            launchWaiting: isLaunchWaitingForUpdate
+        )
 
         for task in tasks {
             let operation = BlockOperation { [weak self] in
@@ -3503,9 +3542,9 @@ import UIKit
                     // Download
                     else {
                         try admitDownload()
-                        try self.downloadManifestFile(task, version: version, bundleId: id, decryptionSession: decryptionSession) {
-                            hasError.value
-                        }
+                        try self.downloadManifestFile(
+                            task, version: version, bundleId: id, decryptionSession: decryptionSession, retries: retries
+                        )
                     }
 
                     progressLock.lock()
@@ -3603,10 +3642,9 @@ import UIKit
     /// Used by downloadManifest for concurrent file downloads
     private func downloadManifestFile(
         _ task: ManifestDownloadTask, version: String, bundleId: String, decryptionSession: CryptoCipher.DecryptionSession,
-        shouldStop: () -> Bool
+        retries: ManifestRetries
     ) throws {
         let resume = ManifestResumeState()
-        let maxOrdinaryAttempts = 3
         var attempt = 1
         var usedCleanGetFallback = false
         while true {
@@ -3615,19 +3653,14 @@ import UIKit
                 return
             } catch {
                 let isResumeRejection = Self.manifestFailureCause(error).domain == Self.manifestResumeErrorDomain
-                let canRetryOrdinarily = attempt < maxOrdinaryAttempts && Self.isRetryableManifestError(error)
-                let canUseCleanGetFallback = attempt == maxOrdinaryAttempts && isResumeRejection && !usedCleanGetFallback
-                guard canRetryOrdinarily || canUseCleanGetFallback else {
-                    throw error
-                }
-                if canUseCleanGetFallback {
+                let useCleanGetFallback = attempt >= ManifestRetries.quickAttempts && isResumeRejection && !usedCleanGetFallback
+                if useCleanGetFallback {
                     usedCleanGetFallback = true
                     resume.data = nil
                 }
-                // Back off in short steps so a failed or cancelled manifest stops retrying promptly.
-                for _ in 0..<(5 * attempt) {
-                    if shouldStop() { throw error }
-                    Thread.sleep(forTimeInterval: 0.05)
+                guard Self.isRetryableManifestError(error),
+                      retries.wait(afterAttempt: attempt, cleanGetFallback: useCleanGetFallback) else {
+                    throw error
                 }
                 attempt += 1
             }
@@ -5282,7 +5315,7 @@ import UIKit
         if !hadRegistry && !hadFolder {
             logger.error("Cannot delete unknown bundle")
             logger.debug("Bundle ID: \(id)")
-            self.dequeuePendingDelete(id: id)
+            self.pendingDeletes.remove(id)
             return false
         }
 
@@ -5325,7 +5358,7 @@ import UIKit
             return false
         }
         UserDefaults.standard.synchronize()
-        self.dequeuePendingDelete(id: id)
+        self.pendingDeletes.remove(id)
         logger.info("Bundle deleted and confirmed gone")
         logger.debug("Version: \(deleted.getVersionName())")
         self.sendStats(action: "delete", versionName: deleted.getVersionName())
@@ -5341,7 +5374,7 @@ import UIKit
         }
         _ = self.saveBundleInfo(id: id, bundle: nil)
         UserDefaults.standard.synchronize()
-        self.dequeuePendingDelete(id: id)
+        self.pendingDeletes.remove(id)
         self.clearInterruptedDownloadBundle(bundleId: id)
     }
 
@@ -5353,7 +5386,7 @@ import UIKit
     /// delete() marks DELETING before disk work and only clears registry after confirm.
     public func drainPendingDeletes() {
         var pendingIds = Set(self.list(raw: true).filter { $0.isDeleting() }.map { $0.getId() }.filter { !$0.isEmpty })
-        pendingIds.formUnion(self.getPendingDeleteIds())
+        pendingIds.formUnion(self.pendingDeletes.ids())
         for id in pendingIds {
             if Thread.current.isCancelled {
                 logger.warn("drainPendingDeletes was cancelled")
@@ -5361,38 +5394,10 @@ import UIKit
             }
             autoreleasepool {
                 logger.info("Resuming pending delete for bundle: \(id)")
-                if self.delete(id: id, removeInfo: true) {
-                    self.dequeuePendingDelete(id: id)
-                }
+                // delete owns retirement. A second removal could erase a newer retry for this ID.
+                _ = self.delete(id: id, removeInfo: true)
             }
         }
-    }
-
-    private func getPendingDeleteIds() -> Set<String> {
-        guard let raw = UserDefaults.standard.string(forKey: self.PENDING_DELETE_IDS), !raw.isEmpty else {
-            return []
-        }
-        return Set(raw.split(separator: ",").map { String($0) }.filter { !$0.isEmpty })
-    }
-
-    private func enqueuePendingDelete(id: String) {
-        guard !id.isEmpty else { return }
-        var ids = self.getPendingDeleteIds()
-        guard ids.insert(id).inserted else { return }
-        UserDefaults.standard.set(ids.sorted().joined(separator: ","), forKey: self.PENDING_DELETE_IDS)
-        UserDefaults.standard.synchronize()
-    }
-
-    private func dequeuePendingDelete(id: String) {
-        guard !id.isEmpty else { return }
-        var ids = self.getPendingDeleteIds()
-        guard ids.remove(id) != nil else { return }
-        if ids.isEmpty {
-            UserDefaults.standard.removeObject(forKey: self.PENDING_DELETE_IDS)
-        } else {
-            UserDefaults.standard.set(ids.sorted().joined(separator: ","), forKey: self.PENDING_DELETE_IDS)
-        }
-        UserDefaults.standard.synchronize()
     }
 
     public func cleanupDeltaCache() {
@@ -6165,7 +6170,7 @@ import UIKit
             if !self.saveBundleInfo(id: previousFallbackId, bundle: fallback.setStatus(status: BundleStatus.DELETING.storedValue)) {
                 self.logger.error("Failed to persist DELETING for previous bundle; queueing durable retry")
                 self.logger.debug("Bundle ID: \(previousFallbackId)")
-                self.enqueuePendingDelete(id: previousFallbackId)
+                self.pendingDeletes.insert(previousFallbackId)
             }
             UserDefaults.standard.synchronize()
         }
