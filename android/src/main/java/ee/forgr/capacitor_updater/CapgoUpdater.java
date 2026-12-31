@@ -303,7 +303,7 @@ public class CapgoUpdater {
     private final AtomicBoolean statsFlushInFlight = new AtomicBoolean(false);
     private final AtomicBoolean statsStopped = new AtomicBoolean(false);
     private static final long STATS_FLUSH_INTERVAL_MS = 1000;
-    // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
+    // Failed sends wait about 1, 2, 4 ... s, up to this cap. A server Retry-After can be longer.
     private static final long STATS_BACKOFF_MAX_MS = 60 * 1000L;
     private final Object statsBackoffLock = new Object();
     private int statsFailedAttempts = 0;
@@ -6449,7 +6449,6 @@ public class CapgoUpdater {
                 public void onResponse(@NonNull Call call, @NonNull Response response) throws IOException {
                     try (ResponseBody responseBody = response.body()) {
                         final int statusCode = response.code();
-                        if (response.isSuccessful()) resetStatsBackoff(); // The network and backend are reachable again.
                         final String responseData = responseBody != null ? responseBody.string() : "";
                         JSONObject jsonResponse = null;
                         if (!responseData.isEmpty()) {
@@ -7677,7 +7676,7 @@ public class CapgoUpdater {
         }
     }
 
-    /** Lets the next periodic flush send right away: a request succeeded, or the app returned to the foreground. */
+    /** Lets the next periodic flush send right away: the stats server answered, or the app returned to the foreground. */
     void resetStatsBackoff() {
         synchronized (statsBackoffLock) {
             statsFailedAttempts = 0;
@@ -7696,9 +7695,10 @@ public class CapgoUpdater {
         }
         if (statsQueue.isEmpty() && !recoveredReportsWaiting) return;
 
-        // While Retry-After is active, keep stats queued and skip the network call.
+        // While Retry-After is active, save new events but skip the network call.
         if (isRemoteBlocked()) {
             logger.debug("Deferring stats flush until Retry-After expires.");
+            if (statsUnsaved) persistStatsQueue();
             return;
         }
 
@@ -7950,8 +7950,7 @@ public class CapgoUpdater {
                 statsQueue.remove(0);
             }
         }
-        // The write before the POST already saved this batch; write again only for newer events or a failed write.
-        if (statsUnsaved) persistStatsQueue();
+        persistStatsQueue();
         ensureStatsTimerStarted();
     }
 

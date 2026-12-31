@@ -67,7 +67,11 @@ import UIKit
     public var pluginVersion: String = ""
     public var timeout: Double = 20
     public var statsUrl: String = "" {
-        didSet { resetStatsBackoff() }
+        didSet {
+            if statsUrl != oldValue {
+                resetStatsBackoff()
+            }
+        }
     }
     /// Optional gate run before any download touches disk (e.g. wait for launch cleanup).
     public var beforeDownload: (() throws -> Void)?
@@ -144,7 +148,7 @@ import UIKit
     private var statsStopped = false
     private static let statsFlushInterval: TimeInterval = 1.0
     private static let maxPendingStats = 200
-    // Failed sends wait about 1, 2, 4 ... s. The cap bounds how late events arrive after a long outage.
+    // Failed sends wait about 1, 2, 4 ... s, up to this cap. A server Retry-After can be longer.
     private static let statsBackoffMax: TimeInterval = 60
     // Guarded by statsQueueLock.
     private var statsFailedAttempts = 0
@@ -672,8 +676,6 @@ import UIKit
             return RequestResult(data: nil, response: nil, error: nil, timedOut: true)
         }
 
-        // The network and backend are reachable again.
-        if let status = httpResponse?.statusCode, (200...299).contains(status) { resetStatsBackoff() }
         // URLSession can report its own timeout (NSURLErrorTimedOut) before the semaphore deadline.
         let timedOut = isTimedOutError(requestError)
         if timedOut {
@@ -6768,7 +6770,7 @@ import UIKit
         }
     }
 
-    /// Lets the next periodic flush send right away: a request succeeded, or the app returned to the foreground.
+    /// Lets the next periodic flush send right away: the stats server answered, or the app returned to the foreground.
     func resetStatsBackoff() {
         statsQueueLock.lock()
         statsFailedAttempts = 0
@@ -6787,10 +6789,9 @@ import UIKit
         if isStatsStopped() {
             return
         }
-        // While Retry-After is active, keep stats queued and skip the network call.
-        if isRemoteBlocked() {
+        let hasRetryAfter = isRemoteBlocked()
+        if hasRetryAfter {
             logger.debug("Deferring stats flush until Retry-After expires.")
-            return
         }
 
         statsQueueLock.lock()
@@ -6798,8 +6799,9 @@ import UIKit
             statsQueueLock.unlock()
             return
         }
-        // The backoff only delays the network call: save events queued since the last write, as a send would.
-        if statsFailedAttempts > 0, statsBackoffClock() < statsRetryAt {
+        // Retry-After and the backoff only delay the network call.
+        // Save events queued since the last write, as a send would.
+        if hasRetryAfter || (statsFailedAttempts > 0 && statsBackoffClock() < statsRetryAt) {
             let unsaved = statsUnsaved
             statsQueueLock.unlock()
             if unsaved {
@@ -6927,12 +6929,8 @@ import UIKit
         if statsQueue.count > CapgoUpdater.maxPendingStats {
             statsQueue.removeFirst(statsQueue.count - CapgoUpdater.maxPendingStats)
         }
-        let unsaved = statsUnsaved
         statsQueueLock.unlock()
-        // The write before the POST already saved this batch; write again only for newer events or a failed write.
-        if unsaved {
-            persistStatsQueueAsync()
-        }
+        persistStatsQueueAsync()
         ensureStatsTimerStarted()
     }
 
