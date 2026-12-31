@@ -6371,9 +6371,9 @@ import UIKit
     internal static let trashOwnerMarkerName = ".capgo_trash_owner"
 
     /// Returns the updater-owned trash root in `parent`, creating it (with its owner marker) when allowed.
-    /// Only a directory this call created (atomic `mkdir`) is ever marked; a pre-existing directory without the
-    /// marker is never adopted, even when empty, because an app may populate it later. A crash between `mkdir`
-    /// and the marker write leaves an unmarked root that keeps deletion on the synchronous path (safe).
+    /// A new root is built with its marker under a private staging name and published with an exclusive rename,
+    /// so a crash never leaves an unmarked root; stale staging is swept. A pre-existing directory without the
+    /// marker is never adopted, even when empty, because an app may populate it later.
     internal static func ownedTrashRoot(in parent: URL, createIfNeeded: Bool) -> URL? {
         let root = parent.appendingPathComponent(trashDirectoryName, isDirectory: true)
         let marker = root.appendingPathComponent(trashOwnerMarkerName, isDirectory: false)
@@ -6469,7 +6469,7 @@ import UIKit
         return libraryDir.appendingPathComponent("NoCloud", isDirectory: true)
     }
 
-    /// Atomically renames `source` aside into a sibling/same-volume `capgo_trash_<uuid>` directory
+    /// Atomically renames `source` aside into `<trashParent>/capgo_trash/<UUID>` (updater-owned, same volume)
     /// and unlinks it on a serial background queue. Falls back to synchronous deletion if rename fails
     /// or if `source` is not a regular directory (e.g. symlink or file).
     internal func removeDirectoryAsync(_ source: URL, trashParent: URL? = nil) throws {

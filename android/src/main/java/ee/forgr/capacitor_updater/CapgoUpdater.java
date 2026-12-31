@@ -140,9 +140,9 @@ public class CapgoUpdater {
 
     /**
      * Returns the updater-owned trash root in {@code parent}, creating it (with its owner marker) when allowed.
-     * Only a directory this call created ({@link File#mkdir()} is atomic) is ever marked; a pre-existing directory
-     * without the marker is never adopted, even when empty, because the app may populate it later. A crash between
-     * mkdir and the marker write leaves an unmarked root that keeps deletion on the synchronous path (safe).
+     * A new root is built with its marker under a private staging name and published with a non-replacing move,
+     * so a crash never leaves an unmarked root; stale staging is swept. A pre-existing directory without the marker
+     * is never adopted, even when empty, because the app may populate it later.
      */
     static File ownedTrashRoot(final File parent, final boolean createIfNeeded) {
         if (parent == null) {
@@ -5001,7 +5001,7 @@ public class CapgoUpdater {
     }
 
     /**
-     * Atomically renames a directory aside to a sibling/same-volume {@code capgo_trash_<uuid>} folder
+     * Atomically renames a directory aside into {@code <trashParent>/capgo_trash/<UUID>} (updater-owned, same volume)
      * and unlinks it on a dedicated low-priority background daemon thread. Falls back to synchronous
      * recursive deletion if rename fails or if {@code file} is not a real directory.
      */
