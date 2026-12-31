@@ -217,9 +217,12 @@ export class E2E {
     await this.device.resume();
   }
 
+  // A user closes an app from the background, never mid-frame. Backgrounding first lets the OS flush
+  // pending native writes (Android runs QueuedWork on onStop), then the process is killed.
   async coldLaunch() {
     const boots = await this.boots();
-    this.step('kill');
+    this.step('background then kill');
+    await this.device.background();
     await this.device.kill();
     this.step('launch');
     await this.device.launch();

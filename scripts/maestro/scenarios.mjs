@@ -106,6 +106,9 @@ export const scenarios = {
     builtinLabel: 'manual-zip-builtin',
     env: {
       ...sharedMutableConfig,
+      // The broken v3 bundle never calls notifyAppReady; the rollback to v2 fires after this delay.
+      // Good bundles notify within 2 s of a cold launch, so the plugin default leaves a wide margin.
+      CAPGO_APP_READY_TIMEOUT: '10000',
     },
     releases: [
       { version: 'manual-zip-v1', label: 'manual-zip-v1' },

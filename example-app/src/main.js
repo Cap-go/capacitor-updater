@@ -3410,7 +3410,8 @@ async function executeE2ECommand(command) {
   await waitForIdleHarness();
   if (command.kind === 'action') {
     const action = getActionById(command.value);
-    if (action.showWhen && !action.showWhen()) {
+    // Boot-only actions are hidden from the UI but the runner may ask for them after a cold launch.
+    if (!action.id.endsWith('-boot') && action.showWhen && !action.showWhen()) {
       elements.output.textContent = `${action.label} is not available in this configuration.`;
       return;
     }

@@ -167,8 +167,9 @@ async function manualZip(t) {
   await t.waitFor(`rollback from ${v3} to ${v2}`, (report) =>
     !boots.includes(report.boot) &&
     textHasAll(report.text, lines({ build: v2, source: 'downloaded', current: v2 })),
-  45_000);
+  );
   await t.action('get-failed-update', 'failed');
+  await t.waitForText('v3 reported as the failed update', [`Failed update: ${v3}`]);
 }
 
 async function manualManifest(t) {
@@ -179,14 +180,19 @@ async function manualManifest(t) {
   await t.action('download-latest-bundle', 'download');
   await t.action('queue-last-downloaded-bundle', 'queue');
   await t.waitForText('manifest v1 queued', [`Set next event: ${v1}`]);
+  let boots = await t.boots();
+  await t.action('reload-app', null);
+  await t.waitFor('manifest v1 active after reload', (report) =>
+    !boots.includes(report.boot) && textHasAll(report.text, lines({ source: 'downloaded', current: v1 })),
+  );
   await t.coldLaunch();
-  await t.waitForText('manifest v1 active after relaunch', lines({ source: 'downloaded', current: v1 }));
+  await t.waitForText('manifest v1 still active after relaunch', lines({ source: 'downloaded', current: v1 }));
   await t.waitForReady();
   await t.action('advance-server-release', 'advance');
   await t.action('download-latest-bundle', 'download');
   await t.action('queue-last-downloaded-bundle', 'queue');
   await t.waitForText('manifest v2 queued', [`Set next event: ${v2}`]);
-  const boots = await t.boots();
+  boots = await t.boots();
   await t.action('reload-app', null);
   await t.waitFor('manifest v2 active after reload', (report) =>
     !boots.includes(report.boot) && textHasAll(report.text, lines({ source: 'downloaded', current: v2 })),
@@ -235,9 +241,9 @@ async function smoke(t) {
   const channelBefore = String(before.debug?.requestCounts?.channel ?? 0);
   await t.coldLaunch();
   await t.waitForReady();
-  await t.waitFor('persisted runtime config verified on boot', (report) =>
-    report.snapshot?.lastActionMarker === 'persisted:success',
-  );
+  // The smoke sequence also queues this check in localStorage for the next boot, but WebView storage
+  // is flushed lazily and may not survive the kill. The runner asks for it directly instead.
+  await t.action('verify-persisted-config-boot', 'persisted');
   const state = await t.waitForServer('boot sent a channel request with the persisted contract', (_debug, current) => {
     try {
       runNodeCheck('smoke-boot-verification.mjs', [JSON.stringify(current), scenarioId, channelBefore, 'app.capgo.updater']);
