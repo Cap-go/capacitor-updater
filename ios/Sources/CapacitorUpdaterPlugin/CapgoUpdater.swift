@@ -2812,10 +2812,21 @@ import UIKit
     // Loaded lazily once per process; missing or invalid JSON is cached as an empty map.
     static let builtinHashesFileName = "ota-builtin-hashes.json"
     private static func isSha256Hex(_ value: String) -> Bool {
-        guard value.count == 64 else { return false }
-        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
-        return value.unicodeScalars.allSatisfy { hex.contains($0) }
+        var text = value
+        guard text.utf8.count == 64 else { return false }
+        let hex = hexBytes
+        return text.withUTF8 { bytes in
+            bytes.allSatisfy { hex[Int($0)] }
+        }
     }
+
+    private static let hexBytes: [Bool] = {
+        var table = [Bool](repeating: false, count: 256)
+        for byte in "0123456789abcdefABCDEF".utf8 {
+            table[Int(byte)] = true
+        }
+        return table
+    }()
 
     private struct BuiltinHashEntry {
         let hash: String
