@@ -6,18 +6,20 @@
 set -euo pipefail
 
 seen=false
+needed=false
+# Reads to the end even once iOS is needed: the writer must not hit a closed pipe.
 while IFS= read -r -d '' file || [[ -n "$file" ]]; do
   seen=true
   case "$file" in
     # configure-dependencies.mjs and test-ios.sh use it on the iOS side too.
-    android/gradle.properties) echo true; exit 0 ;;
+    android/gradle.properties) needed=true ;;
     android/*) ;;
     # Root documents only. The web job regenerates and builds them.
-    */*) echo true; exit 0 ;;
+    */*) needed=true ;;
     *.md) ;;
-    *) echo true; exit 0 ;;
+    *) needed=true ;;
   esac
 done
 
 # An empty list means the diff could not be read as expected.
-if [[ "$seen" == true ]]; then echo false; else echo true; fi
+if [[ "$seen" == true && "$needed" == false ]]; then echo false; else echo true; fi

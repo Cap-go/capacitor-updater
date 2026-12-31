@@ -29,4 +29,9 @@ check true .github/workflows/test.yml
 check true scripts/ci/needs-ios.sh
 check true androidx/file.java
 
+# A list larger than a pipe buffer must be read to its end: under pipefail, git
+# would otherwise fail on the closed pipe and take the whole check with it.
+actual=$(awk 'BEGIN { printf "Package.swift%c", 0; for (i = 0; i < 20000; i++) printf "android/file%d.java%c", i, 0 }' | bash needs-ios.sh)
+[[ "$actual" == true ]] || { echo "needs-ios: expected true for a long list, got $actual" >&2; exit 1; }
+
 echo "needs-ios checks passed"
