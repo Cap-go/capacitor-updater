@@ -27,10 +27,13 @@ import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.spec.InvalidKeySpecException;
 import java.security.spec.X509EncodedKeySpec;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import javax.crypto.BadPaddingException;
@@ -78,7 +81,7 @@ public class CryptoCipher {
         }
     }
 
-    private static int checksumWorkerCount(final int itemCount) {
+    static int checksumWorkerCount(final int itemCount) {
         if (itemCount < PARALLEL_CHECKSUM_THRESHOLD) {
             return 1;
         }
@@ -86,7 +89,7 @@ public class CryptoCipher {
         return Math.min(Math.min(MAX_PARALLEL_CHECKSUM_WORKERS, cpus), (itemCount + 15) / 16);
     }
 
-    private static ThreadPoolExecutor getChecksumPool() {
+    static ThreadPoolExecutor getChecksumPool() {
         ThreadPoolExecutor pool = checksumPool;
         if (pool != null) {
             return pool;
@@ -937,6 +940,9 @@ public class CryptoCipher {
         final int workers = checksumWorkerCount(count);
         if (workers <= 1) {
             for (int i = 0; i < count; i++) {
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
                 final String raw = checksums[i];
                 if (raw == null || raw.isEmpty()) {
                     continue;
@@ -951,30 +957,49 @@ public class CryptoCipher {
         }
         final int chunkSize = (count + workers - 1) / workers;
         final ThreadPoolExecutor pool = getChecksumPool();
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
         @SuppressWarnings("unchecked")
-        final Future<?>[] futures = new Future<?>[workers - 1];
+        final Future<BatchChecksumResult[]>[] futures = new Future[workers - 1];
+        final int[] chunkStarts = new int[workers - 1];
         for (int w = 1; w < workers; w++) {
             final int start = w * chunkSize;
             final int end = Math.min(count, start + chunkSize);
             if (start >= end) {
                 continue;
             }
+            chunkStarts[w - 1] = start;
             futures[w - 1] = pool.submit(() -> {
-                for (int i = start; i < end; i++) {
-                    final String raw = checksums[i];
-                    if (raw == null || raw.isEmpty()) {
-                        continue;
+                final BatchChecksumResult[] chunk = new BatchChecksumResult[end - start];
+                try {
+                    for (int i = start; i < end; i++) {
+                        if (cancelled.get() || Thread.interrupted()) {
+                            return null;
+                        }
+                        final String raw = checksums[i];
+                        if (raw == null || raw.isEmpty()) {
+                            continue;
+                        }
+                        try {
+                            chunk[i - start] = new BatchChecksumResult(decryptBundleChecksumInternal(raw, null, parsedPublicKey), null);
+                        } catch (IOException e) {
+                            chunk[i - start] = new BatchChecksumResult(null, e);
+                        }
                     }
-                    try {
-                        results[i] = new BatchChecksumResult(decryptBundleChecksumInternal(raw, null, parsedPublicKey), null);
-                    } catch (IOException e) {
-                        results[i] = new BatchChecksumResult(null, e);
+                    return cancelled.get() || Thread.interrupted() ? null : chunk;
+                } finally {
+                    if (cancelled.get()) {
+                        Thread.interrupted();
                     }
                 }
             });
         }
         final int localEnd = Math.min(count, chunkSize);
+        boolean interrupted = false;
         for (int i = 0; i < localEnd; i++) {
+            if (Thread.currentThread().isInterrupted()) {
+                interrupted = true;
+                break;
+            }
             final String raw = checksums[i];
             if (raw == null || raw.isEmpty()) {
                 continue;
@@ -985,19 +1010,33 @@ public class CryptoCipher {
                 results[i] = new BatchChecksumResult(null, e);
             }
         }
-        for (Future<?> future : futures) {
+        if (interrupted) {
+            cancelled.set(true);
+            for (Future<BatchChecksumResult[]> f : futures) {
+                if (f != null) f.cancel(true);
+            }
+            return results;
+        }
+        for (int w = 0; w < futures.length; w++) {
+            final Future<BatchChecksumResult[]> future = futures[w];
             if (future == null) {
                 continue;
             }
             try {
-                future.get();
+                final BatchChecksumResult[] chunk = future.get();
+                if (chunk != null) {
+                    System.arraycopy(chunk, 0, results, chunkStarts[w], chunk.length);
+                }
             } catch (InterruptedException ie) {
-                for (Future<?> f : futures) {
+                cancelled.set(true);
+                for (Future<BatchChecksumResult[]> f : futures) {
                     if (f != null) f.cancel(true);
                 }
                 Thread.currentThread().interrupt();
                 break;
-            } catch (java.util.concurrent.ExecutionException ee) {
+            } catch (CancellationException ce) {
+                // Cancelled chunk leaves slots null for fail-safe fallback.
+            } catch (ExecutionException ee) {
                 // Individual entries record their own IOException; unexpected worker errors leave unfinished slots null for fail-safe fallback.
                 final Logger log = logger;
                 if (log != null) {

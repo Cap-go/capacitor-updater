@@ -5,8 +5,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.atLeastOnce;
@@ -31,6 +33,12 @@ import java.security.SecureRandom;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
 import javax.crypto.IllegalBlockSizeException;
@@ -551,6 +559,278 @@ public class EncryptedManifestParallelRsaTest {
             }
         } finally {
             CryptoCipher.setLogger(previousLogger);
+        }
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch, CountDownLatch onInterrupt) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        boolean interrupted = false;
+        while (true) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                break;
+            }
+            try {
+                if (latch.await(remaining, TimeUnit.NANOSECONDS)) {
+                    break;
+                }
+            } catch (InterruptedException ie) {
+                interrupted = true;
+                if (onInterrupt != null) {
+                    onInterrupt.countDown();
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void awaitPoolTasksCompleted(ThreadPoolExecutor pool, long targetCompleted) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (pool.getCompletedTaskCount() < targetCompleted && System.nanoTime() < deadline) {
+            Thread.yield();
+        }
+        assertTrue("Expected checksum pool tasks to complete promptly", pool.getCompletedTaskCount() >= targetCompleted);
+    }
+
+    @Test
+    public void decryptBundleChecksumsBatchInterruptionDoesNotMutateReturnedArrayAndStopsWorkersPromptly() throws Exception {
+        final int count = 64;
+        final int workers = CryptoCipher.checksumWorkerCount(count);
+        assumeTrue("Requires parallel checksum workers", workers > 1);
+        final int submittedWorkers = workers - 1;
+        final ThreadPoolExecutor pool = CryptoCipher.getChecksumPool();
+
+        final String[] raw = new String[count];
+        final String[] expectedPlain = new String[count];
+        final String[] expectedCipher = new String[count];
+        for (int i = 0; i < count; i++) {
+            byte[] p = sha256(("interrupt-plain-" + i).getBytes(StandardCharsets.UTF_8));
+            byte[] c = sha256(("interrupt-cipher-" + i).getBytes(StandardCharsets.UTF_8));
+            expectedPlain[i] = bytesToHex(p);
+            expectedCipher[i] = bytesToHex(c);
+            raw[i] = signV4Checksum(primaryKeyPair.getPrivate(), p, c);
+        }
+
+        final RSAPublicKey realKey = (RSAPublicKey) primaryKeyPair.getPublic();
+
+        // Phase 1: Block one worker mid-chunk on valid entries, interrupt the caller, snapshot the returned array,
+        // release the worker, and verify the returned array never mutates afterward.
+        final CountDownLatch workerBlocked = new CountDownLatch(1);
+        final CountDownLatch workerInterrupted = new CountDownLatch(1);
+        final CountDownLatch releaseWorker = new CountDownLatch(1);
+        final AtomicBoolean blockedOneWorker = new AtomicBoolean(false);
+        final RSAPublicKey blockingKey = new RSAPublicKey() {
+            @Override
+            public BigInteger getPublicExponent() {
+                return realKey.getPublicExponent();
+            }
+
+            @Override
+            public BigInteger getModulus() {
+                if (Thread.currentThread().getName().startsWith("capgo-rsa-checksum-") && blockedOneWorker.compareAndSet(false, true)) {
+                    workerBlocked.countDown();
+                    awaitUninterruptibly(releaseWorker, workerInterrupted);
+                }
+                return realKey.getModulus();
+            }
+
+            @Override
+            public String getAlgorithm() {
+                return realKey.getAlgorithm();
+            }
+
+            @Override
+            public String getFormat() {
+                return realKey.getFormat();
+            }
+
+            @Override
+            public byte[] getEncoded() {
+                return realKey.getEncoded();
+            }
+        };
+
+        final long completedBeforeValid = pool.getCompletedTaskCount();
+        final CountDownLatch callerReturned = new CountDownLatch(1);
+        final AtomicReference<CryptoCipher.BatchChecksumResult[]> callerResult = new AtomicReference<>();
+        final AtomicBoolean callerInterruptedAfterReturn = new AtomicBoolean(false);
+        Thread callerThread = new Thread(() -> {
+            callerResult.set(CryptoCipher.decryptBundleChecksumsBatch(raw, blockingKey));
+            callerInterruptedAfterReturn.set(Thread.currentThread().isInterrupted());
+            callerReturned.countDown();
+        }, "test-batch-interrupt-caller-valid");
+        callerThread.start();
+        try {
+            assertTrue("Blocked worker should enter key init", workerBlocked.await(5, TimeUnit.SECONDS));
+            callerThread.interrupt();
+            assertTrue("Caller should return promptly on interrupt", callerReturned.await(5, TimeUnit.SECONDS));
+            callerThread.join(5000);
+            assertTrue("Caller interrupt flag must be restored", callerInterruptedAfterReturn.get());
+
+            CryptoCipher.BatchChecksumResult[] returned = callerResult.get();
+            assertNotNull(returned);
+            assertEquals(count, returned.length);
+            CryptoCipher.BatchChecksumResult[] snapshot = returned.clone();
+
+            int nullSlots = 0;
+            for (int i = 0; i < count; i++) {
+                if (snapshot[i] == null) {
+                    nullSlots++;
+                } else {
+                    assertNull(snapshot[i].error);
+                    assertNotNull(snapshot[i].checksum);
+                    assertEquals(expectedPlain[i], snapshot[i].checksum.plain);
+                    assertEquals(expectedCipher[i], snapshot[i].checksum.ciphertext);
+                }
+            }
+            assertTrue("Interrupted batch should leave unfinished worker slots null for fail-safe fallback", nullSlots > 0);
+            assertTrue("cancel(true) should interrupt the blocked worker", workerInterrupted.await(5, TimeUnit.SECONDS));
+
+            releaseWorker.countDown();
+            awaitPoolTasksCompleted(pool, completedBeforeValid + submittedWorkers);
+
+            for (int i = 0; i < count; i++) {
+                assertSame("Returned array slot " + i + " must remain stable after worker release", snapshot[i], returned[i]);
+            }
+        } finally {
+            releaseWorker.countDown();
+            callerThread.interrupt();
+            callerThread.join(2000);
+        }
+
+        // Phase 2: Tampered entries evict ThreadLocal cipher on every attempt, so each attempted entry calls
+        // getModulus() during cipher.init(). Verify a cancelled worker stops after its single in-flight entry.
+        byte[] tamperedBytes = new byte[raw[0].length() / 2];
+        for (int i = 0; i < tamperedBytes.length; i++) {
+            tamperedBytes[i] = (byte) Integer.parseInt(raw[0].substring(i * 2, i * 2 + 2), 16);
+        }
+        tamperedBytes[128] ^= 0x55;
+        String tamperedHex = bytesToHex(tamperedBytes);
+        final String[] tamperedRaw = new String[count];
+        Arrays.fill(tamperedRaw, tamperedHex);
+
+        final AtomicInteger singleInitModulusCalls = new AtomicInteger(0);
+        RSAPublicKey probeKey = new RSAPublicKey() {
+            @Override
+            public BigInteger getPublicExponent() {
+                return realKey.getPublicExponent();
+            }
+
+            @Override
+            public BigInteger getModulus() {
+                singleInitModulusCalls.incrementAndGet();
+                return realKey.getModulus();
+            }
+
+            @Override
+            public String getAlgorithm() {
+                return realKey.getAlgorithm();
+            }
+
+            @Override
+            public String getFormat() {
+                return realKey.getFormat();
+            }
+
+            @Override
+            public byte[] getEncoded() {
+                return realKey.getEncoded();
+            }
+        };
+        assertThrows(BadPaddingException.class, () -> CryptoCipher.decryptRSA(tamperedBytes, probeKey));
+        final int modulusCallsPerInit = singleInitModulusCalls.get();
+        assertTrue("Expected at least one getModulus() call per cipher.init()", modulusCallsPerInit >= 1);
+
+        final CountDownLatch workerBlockedTampered = new CountDownLatch(1);
+        final CountDownLatch releaseWorkerTampered = new CountDownLatch(1);
+        final AtomicReference<Thread> trackedWorker = new AtomicReference<>();
+        final AtomicInteger trackedWorkerModulusCalls = new AtomicInteger(0);
+        final RSAPublicKey countingBlockingKey = new RSAPublicKey() {
+            @Override
+            public BigInteger getPublicExponent() {
+                return realKey.getPublicExponent();
+            }
+
+            @Override
+            public BigInteger getModulus() {
+                if (Thread.currentThread().getName().startsWith("capgo-rsa-checksum-")) {
+                    trackedWorker.compareAndSet(null, Thread.currentThread());
+                    if (Thread.currentThread() == trackedWorker.get()) {
+                        int call = trackedWorkerModulusCalls.incrementAndGet();
+                        if (call == 1) {
+                            workerBlockedTampered.countDown();
+                            awaitUninterruptibly(releaseWorkerTampered, null);
+                        }
+                    }
+                }
+                return realKey.getModulus();
+            }
+
+            @Override
+            public String getAlgorithm() {
+                return realKey.getAlgorithm();
+            }
+
+            @Override
+            public String getFormat() {
+                return realKey.getFormat();
+            }
+
+            @Override
+            public byte[] getEncoded() {
+                return realKey.getEncoded();
+            }
+        };
+
+        final long completedBeforeTampered = pool.getCompletedTaskCount();
+        final CountDownLatch callerReturnedTampered = new CountDownLatch(1);
+        final AtomicReference<CryptoCipher.BatchChecksumResult[]> callerResultTampered = new AtomicReference<>();
+        final AtomicBoolean callerInterruptedTampered = new AtomicBoolean(false);
+        Thread callerThreadTampered = new Thread(() -> {
+            callerResultTampered.set(CryptoCipher.decryptBundleChecksumsBatch(tamperedRaw, countingBlockingKey));
+            callerInterruptedTampered.set(Thread.currentThread().isInterrupted());
+            callerReturnedTampered.countDown();
+        }, "test-batch-interrupt-caller-tampered");
+        callerThreadTampered.start();
+        try {
+            assertTrue("Blocked worker should enter tampered key init", workerBlockedTampered.await(5, TimeUnit.SECONDS));
+            callerThreadTampered.interrupt();
+            assertTrue("Caller should return promptly on tampered interrupt", callerReturnedTampered.await(5, TimeUnit.SECONDS));
+            callerThreadTampered.join(5000);
+            assertTrue("Caller interrupt flag must be restored", callerInterruptedTampered.get());
+
+            CryptoCipher.BatchChecksumResult[] returned = callerResultTampered.get();
+            assertNotNull(returned);
+            CryptoCipher.BatchChecksumResult[] snapshot = returned.clone();
+
+            releaseWorkerTampered.countDown();
+            awaitPoolTasksCompleted(pool, completedBeforeTampered + submittedWorkers);
+
+            assertEquals(
+                "Cancelled worker must stop before the next entry in its chunk",
+                modulusCallsPerInit,
+                trackedWorkerModulusCalls.get()
+            );
+            for (int i = 0; i < count; i++) {
+                assertSame("Tampered returned slot " + i + " must remain stable after worker release", snapshot[i], returned[i]);
+            }
+        } finally {
+            releaseWorkerTampered.countDown();
+            callerThreadTampered.interrupt();
+            callerThreadTampered.join(2000);
+        }
+
+        // Phase 3: Subsequent non-interrupted batch on the same shared pool succeeds completely (no stale interrupts
+        // or poisoned ThreadLocal ciphers).
+        CryptoCipher.BatchChecksumResult[] recovery = CryptoCipher.decryptBundleChecksumsBatch(raw, primaryKeyPair.getPublic());
+        assertEquals(count, recovery.length);
+        for (int i = 0; i < count; i++) {
+            assertNotNull("slot " + i + " should recover cleanly", recovery[i]);
+            assertNull(recovery[i].error);
+            assertEquals(expectedPlain[i], recovery[i].checksum.plain);
+            assertEquals(expectedCipher[i], recovery[i].checksum.ciphertext);
         }
     }
 }
