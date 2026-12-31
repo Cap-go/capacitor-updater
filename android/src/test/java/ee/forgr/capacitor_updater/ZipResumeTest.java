@@ -17,6 +17,8 @@ import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.Call;
@@ -180,6 +182,12 @@ public class ZipResumeTest {
         }
     }
 
+    private static int awaitWireBytes(LinkedBlockingQueue<Integer> wireBytes) throws InterruptedException {
+        Integer count = wireBytes.poll(5, TimeUnit.SECONDS);
+        assertNotNull("Missing server byte count", count);
+        return count;
+    }
+
     private static RequestHandler rangeServer(byte[] body, String entityTag, Queue<Integer> dropAtOffsets, AtomicInteger requests) {
         return rangeServer(body, entityTag, dropAtOffsets, requests, null);
     }
@@ -189,7 +197,7 @@ public class ZipResumeTest {
         String entityTag,
         Queue<Integer> dropAtOffsets,
         AtomicInteger requests,
-        List<Integer> wireBytesLog
+        Queue<Integer> wireBytesLog
     ) {
         return (reqLine, headers, out, socket) -> {
             requests.incrementAndGet();
@@ -362,7 +370,7 @@ public class ZipResumeTest {
         int cut2 = (payload.length * 3) / 4;
         Queue<Integer> drops = new ConcurrentLinkedQueue<>(Arrays.asList(cut1, cut2));
         AtomicInteger reqs = new AtomicInteger();
-        List<Integer> wireBytes = new CopyOnWriteArrayList<>();
+        LinkedBlockingQueue<Integer> wireBytes = new LinkedBlockingQueue<>();
 
         try (LoopbackServer server = new LoopbackServer(rangeServer(payload, "\"v1\"", drops, reqs, wireBytes))) {
             String streamed = invokeHandleSingleFileDownload(
@@ -383,8 +391,8 @@ public class ZipResumeTest {
             assertEquals("bytes=" + cut2 + "-", server.headersLog.get(2).get("range"));
             assertEquals("\"v1\"", server.headersLog.get(2).get("if-range"));
             long totalWireBytes = 0;
-            for (int n : wireBytes) {
-                totalWireBytes += n;
+            for (int i = 0; i < 3; i++) {
+                totalWireBytes += awaitWireBytes(wireBytes);
             }
             assertEquals(payload.length, totalWireBytes);
         }
@@ -404,7 +412,7 @@ public class ZipResumeTest {
         // 3 drops exhaust the initial attempt + 2 inline retries.
         Queue<Integer> drops = new ConcurrentLinkedQueue<>(Arrays.asList(cut90, cut90, cut90));
         AtomicInteger reqs = new AtomicInteger();
-        List<Integer> wireBytes = new CopyOnWriteArrayList<>();
+        LinkedBlockingQueue<Integer> wireBytes = new LinkedBlockingQueue<>();
 
         try (LoopbackServer server = new LoopbackServer(rangeServer(payload, "\"v2\"", drops, reqs, wireBytes))) {
             assertThrows(DownloadService.DownloadRetryException.class, () ->
@@ -440,7 +448,10 @@ public class ZipResumeTest {
             assertEquals("bytes=" + partialBytes + "-", resumeHeaders.get("range"));
             assertEquals("identity", resumeHeaders.get("accept-encoding"));
             assertEquals("\"v2\"", resumeHeaders.get("if-range"));
-            assertEquals(payload.length - partialBytes, wireBytes.get(3).longValue());
+            for (int i = 0; i < 3; i++) {
+                awaitWireBytes(wireBytes);
+            }
+            assertEquals(payload.length - partialBytes, awaitWireBytes(wireBytes));
         }
 
         File out = new File(docs, "dest2.zip");
@@ -934,6 +945,15 @@ public class ZipResumeTest {
 
     @Test
     public void secondBadResumeInOneAttemptDeletesPartialAndRetriesCleanly() throws Throwable {
+        assertSecondBadResume(false);
+    }
+
+    @Test
+    public void secondInvalidContinuationDropsPartialBeforeNextAttempt() throws Throwable {
+        assertSecondBadResume(true);
+    }
+
+    private void assertSecondBadResume(boolean invalidRange) throws Throwable {
         byte[] payload = patternPayload(256 * 1024, 105L);
         String checksum = sha256(payload);
         int half = payload.length / 2;
@@ -955,7 +975,7 @@ public class ZipResumeTest {
                     String hdr =
                         "HTTP/1.1 206 Partial Content\r\n" +
                         "Content-Range: bytes " +
-                        start +
+                        (invalidRange && current == 3 ? start + 1 : start) +
                         "-" +
                         (payload.length - 1) +
                         "/" +
@@ -995,7 +1015,7 @@ public class ZipResumeTest {
             DownloadService.DownloadRetryException ex = assertThrows(DownloadService.DownloadRetryException.class, () ->
                 invokeHandleSingleFileDownload(server.url("/second-bad.zip"), "sbr0000001", docs, "attempt1.zip", "12.0.0", checksum, null)
             );
-            assertEquals("resumed_checksum_mismatch", ex.getMessage());
+            assertEquals(invalidRange ? "invalid_content_range" : "resumed_checksum_mismatch", ex.getMessage());
             assertEquals(3, reqCount.get());
             assertFalse("Second bad resume must not publish archive", new File(docs, "attempt1.zip").exists());
             assertTrue("Second bad resume must leave no partial", listZipPartialTmpFiles(cacheDownloadsDir).isEmpty());

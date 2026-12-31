@@ -611,6 +611,23 @@ final class ZipResumeTests: XCTestCase {
         XCTAssertEqual(partials().map { size($0) }, [1_000_000], "503 with Retry-After must preserve the partial")
     }
 
+    func testStalledErrorBodiesRespectHTTPRetryExclusions() throws {
+        updater.zipInlineRetryDelayOverride = { _ in 0 }
+        updater.downloadInactivityTimeoutOverride = 1
+        for status in [503, 429, 404] {
+            let before = server.requests.count
+            server.respond { _ in
+                .init(
+                    status: status, body: Data("busy".utf8),
+                    headers: status == 503 ? ["Retry-After": "120"] : [:],
+                    chunkSize: 1, chunkDelay: 3
+                )
+            }
+            XCTAssertThrowsError(try download()) { XCTAssertEqual(($0 as NSError).code, NSURLErrorTimedOut) }
+            XCTAssertEqual(server.requests.count - before, 1, "Stalled HTTP \(status) must not retry inline")
+        }
+    }
+
     func testInlineRetryBackoffDelayAppliesBoundedJitter() {
         XCTAssertEqual(CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0, retryAttempt: 1), 0)
         XCTAssertEqual(CapgoUpdater.computeZipInlineRetryDelay(baseDelay: 0.25, retryAttempt: 0), 0)

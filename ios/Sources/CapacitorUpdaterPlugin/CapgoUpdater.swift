@@ -1136,6 +1136,12 @@ import UIKit
             onMetrics?(task, metrics)
         }
 
+        func responseSnapshot() -> HTTPURLResponse? {
+            cleanupLock.lock()
+            defer { cleanupLock.unlock() }
+            return httpResponse
+        }
+
         func waitForCompletionOrRevokeFileAccess(timeout: TimeInterval) {
             if finishedSemaphore.wait(timeout: .now() + timeout) == .success {
                 return
@@ -2785,7 +2791,9 @@ import UIKit
             let remainingOverall = overallTimeout - (ProcessInfo.processInfo.systemUptime - monitor.startUptime)
             delegate.waitForCompletionOrRevokeFileAccess(timeout: min(2.0, max(0.05, remainingOverall)))
             logger.error("Request timed out for \(label)")
-            return DownloadRequestResult(fileURL: nil, response: nil, error: nil, timedOut: true, resumeData: nil)
+            return DownloadRequestResult(
+                fileURL: nil, response: delegate.responseSnapshot(), error: nil, timedOut: true, resumeData: nil
+            )
         }
         let timedOut = completed.timedOut || isTimedOutError(completed.error)
         if timedOut {
@@ -6260,8 +6268,8 @@ import UIKit
         var resumeRejected = false
         /// The bytes on disk are worth continuing in a later attempt.
         var keepsPartial = false
-        /// The server asked us to back off via Retry-After, so skip immediate inline retries.
-        var hasRetryAfter = false
+        /// HTTP exclusions still apply if reading the response body fails.
+        var blocksInlineRetry = false
     }
 
     /// Downloads a zip to `privatePath`, continuing what an earlier attempt at the same bytes left on disk.
@@ -6315,7 +6323,7 @@ import UIKit
             if let error = transfer.error,
                transfer.keepsPartial,
                !transfer.resumeRejected,
-               !transfer.hasRetryAfter,
+               !transfer.blocksInlineRetry,
                inlineRetriesUsed < maxInlineRetries,
                !isZipTransferCancelled,
                Self.isRetryableZipTransferError(error) {
@@ -6450,6 +6458,10 @@ import UIKit
         }
 
         var transfer = ZipTransfer(resumed: plan.resumedFile, resumeRejected: plan.resumeRejected)
+        if let response = result.response, !(200..<300).contains(response.statusCode) {
+            let code = response.statusCode
+            transfer.blocksInlineRetry = Self.hasRetryAfterHeader(response) || (code != 408 && !(500...599).contains(code))
+        }
         if result.timedOut {
             transfer.keepsPartial = true
             transfer.error = NSError(
@@ -6474,7 +6486,6 @@ import UIKit
             }
             logger.error("Download failed")
             transfer.keepsPartial = Self.isTemporaryHTTPFailure(statusCode)
-            transfer.hasRetryAfter = Self.hasRetryAfterHeader(result.response)
             transfer.error = NSError(
                 domain: "DownloadError",
                 code: statusCode,

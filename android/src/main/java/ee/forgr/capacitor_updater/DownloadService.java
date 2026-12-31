@@ -2655,11 +2655,11 @@ public class DownloadService extends Worker {
                         if (unusableContinuation) {
                             response.close();
                             response = null;
+                            deleteZipTempFiles(tempFile, infoFile);
                             if (!restartedCleanAfterBadResume) {
                                 if (logger != null) {
                                     logger.warn("Unusable 206 continuation for bundle download; restarting cleanly from byte 0");
                                 }
-                                deleteZipTempFiles(tempFile, infoFile);
                                 restartedCleanAfterBadResume = true;
                                 downloadedBytes = 0;
                                 entityTag = null;
@@ -2677,8 +2677,8 @@ public class DownloadService extends Worker {
                     } catch (DownloadRetryException planError) {
                         response.close();
                         response = null;
+                        deleteZipTempFiles(tempFile, infoFile);
                         if (!restartedCleanAfterBadResume) {
-                            deleteZipTempFiles(tempFile, infoFile);
                             restartedCleanAfterBadResume = true;
                             downloadedBytes = 0;
                             entityTag = null;
