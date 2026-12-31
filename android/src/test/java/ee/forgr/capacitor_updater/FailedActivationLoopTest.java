@@ -497,6 +497,39 @@ public class FailedActivationLoopTest {
     }
 
     @Test
+    public void upToDateOrRunningVersionResponsesClearTheRecord() throws Exception {
+        final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
+        final InlinePlugin plugin = createPlugin(updater);
+        updater.latestResponse.set(offer("1.5.0", "good"));
+        assertEquals(1, cycle(plugin, updater, false));
+        rollBackOnce(plugin, updater, "2.0.0", "brokenchecksum");
+        assertEquals("1.5.0", updater.getCurrentBundle().getVersionName());
+
+        // The channel points back at the running version.
+        updater.latestResponse.set(offer("1.5.0", "good"));
+        invokeBackgroundDownload(plugin);
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        // Capgo cloud answers an up-to-date device with kind up_to_date and no version.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        final Map<String, Object> upToDate = new HashMap<>();
+        upToDate.put("kind", "up_to_date");
+        upToDate.put("error", "no_new_version_available");
+        updater.latestResponse.set(upToDate);
+        invokeBackgroundDownload(plugin);
+        assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
+        // A failed check keeps it.
+        updater.markFailedActivation(new BundleInfo("bundle2000", "2.0.0", BundleStatus.ERROR, new Date(), "brokenchecksum"));
+        final Map<String, Object> failed = new HashMap<>();
+        failed.put("kind", "failed");
+        failed.put("error", "timeout");
+        updater.latestResponse.set(failed);
+        invokeBackgroundDownload(plugin);
+        assertTrue(updater.isFailedActivationOffer("2.0.0", "brokenchecksum"));
+    }
+
+    @Test
     public void recordMatchingRules() {
         final RecordingUpdater updater = new RecordingUpdater(quietLogger, prefs, tempDocsDir, tempNoBackupDir);
         assertFalse(updater.isFailedActivationOffer("2.0.0", "abc"));
@@ -784,6 +817,11 @@ public class FailedActivationLoopTest {
                 assertEquals(0, launchUpdater.incompleteDownloadRetryCount("2.0.0"));
 
                 // Shipping fixed version 2.0.1 immediately recovers via headless worker.
+                // The channel moving back to builtin clears the record in the headless worker too.
+                offeredVersion.set(BundleInfo.ID_BUILTIN);
+                assertEquals("no_update", HeadlessUpdateWorker.run(appContext, quietLogger));
+                assertNull(prefs.getString(CapgoUpdater.FAILED_ACTIVATION_KEY, null));
+
                 offeredVersion.set("2.0.1");
                 final String recoveryStatus = HeadlessUpdateWorker.run(appContext, quietLogger);
                 assertEquals("installed", recoveryStatus);

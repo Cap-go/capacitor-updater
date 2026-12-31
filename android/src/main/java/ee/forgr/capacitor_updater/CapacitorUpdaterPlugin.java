@@ -10344,6 +10344,8 @@ public class CapacitorUpdaterPlugin extends Plugin {
 
                         if ("up_to_date".equals(kind)) {
                             logger.info("No new version available");
+                            // The channel no longer offers the failed bundle: a later re-promotion may download it again.
+                            CapacitorUpdaterPlugin.this.implementation.clearFailedActivation();
                         } else if ("blocked".equals(kind)) {
                             logger.info("Update check blocked with error: " + error);
                         } else {

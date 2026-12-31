@@ -5869,6 +5869,10 @@ public class CapacitorUpdaterPlugin: CAPPlugin, CAPBridgedPlugin {
             current: current
         )
         self.notifyBreakingEventsIfNeeded(response: res, version: res.version)
+        if responseKind == "up_to_date" {
+            // The channel no longer offers the failed bundle: a later re-promotion may download it again.
+            self.implementation.clearFailedActivation()
+        }
 
         let isFailure = responseKind == "failed"
         if isFailure {

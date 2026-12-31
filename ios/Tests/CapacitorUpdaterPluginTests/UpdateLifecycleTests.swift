@@ -2306,7 +2306,8 @@ final class UpdateLifecycleTests: XCTestCase {
         for cycle in 0..<20 where brokenCycle(plugin, updater, id: String(format: "brk%07d", cycle)) {
             rollbacks += 1
         }
-        print("[10WH] ios broken bundle, 20 cycles: downloads=\(updater.downloadCalls) rollbacks=\(rollbacks) bytes=\(updater.downloadCalls * Self.bundleBytes)")
+        let bytes = updater.downloadCalls * Self.bundleBytes
+        print("[10WH] ios broken bundle, 20 cycles: downloads=\(updater.downloadCalls) rollbacks=\(rollbacks) bytes=\(bytes)")
         XCTAssertEqual(updater.downloadCalls, 1)
         XCTAssertEqual(rollbacks, 1)
         XCTAssertEqual(plugin.readyMessages.last, "Latest version already failed to activate")
@@ -2367,6 +2368,23 @@ final class UpdateLifecycleTests: XCTestCase {
         updater.latestResponse = latest(version: "2.0.0")
         XCTAssertTrue(brokenCycle(plugin, updater, id: "brk0000002"))
         XCTAssertEqual(updater.downloadCalls, 2)
+    }
+
+    func testUpToDateResponseClearsFailedActivationButFailedCheckKeepsIt() {
+        updater.markFailedActivation(bundle: pendingBundle())
+        let failed = AppVersion()
+        failed.kind = "failed"
+        failed.error = "timeout"
+        updater.latestResponse = failed
+        plugin.backgroundDownload()
+        XCTAssertTrue(updater.isFailedActivationOffer(version: "2.0.0", offeredChecksum: "abc"))
+
+        let upToDate = AppVersion()
+        upToDate.kind = "up_to_date"
+        upToDate.error = "no_new_version_available"
+        updater.latestResponse = upToDate
+        plugin.backgroundDownload()
+        XCTAssertNil(UserDefaults.standard.object(forKey: CapgoUpdater.failedActivationKey))
     }
 
     func testFailedActivationMatchingRules() {

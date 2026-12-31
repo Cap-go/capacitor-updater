@@ -184,6 +184,10 @@ public class HeadlessUpdateWorker extends Worker {
             }
             final Map<String, Object> latest = latestRef.get();
             if (latest == null || latest.containsKey("error") || latest.containsKey("kind")) {
+                if (latest != null && "up_to_date".equals(latest.get("kind"))) {
+                    // The channel no longer offers the failed bundle: a later re-promotion may download it again.
+                    updater.clearFailedActivation();
+                }
                 return "no_update";
             }
             final BundleInfo current = updater.getCurrentBundle();
