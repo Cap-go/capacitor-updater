@@ -25,6 +25,13 @@ permissions: {}
 jobs:
   # At most five macOS jobs run at once for the whole organization. Pull requests
   # that cannot affect iOS skip them. Every other event runs everything.
+  #
+  # macOS runners: same-repo events (push, workflow_dispatch, workflow_call and pull
+  # requests from branches of this repository) run on the Namespace macOS profile
+  # named by the repository variable NAMESPACE_MACOS_RUNNER (latest macOS jobs) or
+  # NAMESPACE_MACOS_15_RUNNER (jobs that need the macOS 15 image with the iOS 18
+  # simulator). Pull requests from forks, and every job when the variable is empty,
+  # stay on the GitHub-hosted label. Never point these at self-hosted runners.
   changes:
     permissions:
       contents: read
@@ -61,7 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(needs.changes.outputs.ios == 'false' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && ((vars.NAMESPACE_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_RUNNER || 'macos-latest') || matrix.os }}
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -252,7 +259,7 @@ jobs:
       contents: read
     # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
     timeout-minutes: 5
-    runs-on: macOS-latest
+    runs-on: ${{ (vars.NAMESPACE_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_RUNNER || 'macos-latest' }}
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -302,7 +309,7 @@ jobs:
       contents: read
     # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
     timeout-minutes: 5
-    runs-on: macOS-latest
+    runs-on: ${{ (vars.NAMESPACE_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_RUNNER || 'macos-latest' }}
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -327,7 +334,7 @@ jobs:
       contents: read
     # Keep compilation separate from simulator startup and test teardown under the same hard cap.
     timeout-minutes: 5
-    runs-on: macOS-latest
+    runs-on: ${{ (vars.NAMESPACE_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_RUNNER || 'macos-latest' }}
     name: Build iOS native tests
     env:
       CAPGO_IOS_DERIVED_DATA: ${{ github.workspace }}/.ci-ios-test-dd
@@ -414,7 +421,7 @@ jobs:
     # Hard cap: keep every iOS job under 5 minutes. Never raise it; make the job faster instead.
     # Diagnose timing with bun scripts/ci/report-ios-job-budget.mjs <run-id>.
     timeout-minutes: 5
-    runs-on: macOS-latest
+    runs-on: ${{ (vars.NAMESPACE_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_RUNNER || 'macos-latest' }}
     name: test_ios / ${{ matrix.shard }}
     strategy:
       fail-fast: false
@@ -722,7 +729,7 @@ jobs:
     needs: [changes, maestro_web_assets]
     if: needs.changes.outputs.ios != 'false'
     timeout-minutes: 10
-    runs-on: macOS-latest
+    runs-on: ${{ (vars.NAMESPACE_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_RUNNER || 'macos-latest' }}
     name: Build iOS Maestro apps
     steps:
       - name: Check out
@@ -974,7 +981,7 @@ jobs:
     needs: maestro_ios_apps
     timeout-minutes: 10
     # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    runs-on: ${{ (vars.NAMESPACE_MACOS_15_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_15_RUNNER || 'macos-15' }}
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
       CAPGO_MAESTRO_BOOT_VERIFY_ATTEMPTS: '25'
@@ -1045,7 +1052,7 @@ jobs:
     needs: maestro_ios_apps
     timeout-minutes: 10
     # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    runs-on: ${{ (vars.NAMESPACE_MACOS_15_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_15_RUNNER || 'macos-15' }}
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro live update / ${{ matrix.scenario }}
@@ -1130,7 +1137,7 @@ jobs:
     needs: [changes, maestro_web_assets]
     if: needs.changes.outputs.ios != 'false'
     timeout-minutes: 10
-    runs-on: macOS-latest
+    runs-on: ${{ (vars.NAMESPACE_MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_RUNNER || 'macos-latest' }}
     name: Build iOS Maestro edge case apps
     steps:
       - name: Check out
@@ -1206,7 +1213,7 @@ jobs:
       - maestro_ios_edge_apps
     timeout-minutes: 10
     # Use the preinstalled iOS 18 SE for UI automation. Native tests and builds stay on latest.
-    runs-on: macos-15
+    runs-on: ${{ (vars.NAMESPACE_MACOS_15_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.NAMESPACE_MACOS_15_RUNNER || 'macos-15' }}
     env:
       CAPGO_MAESTRO_IOS_SKIP_BOOT: '1'
     name: iOS example app Maestro edge case / ${{ matrix.scenario }}
