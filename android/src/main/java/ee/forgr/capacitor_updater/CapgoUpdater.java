@@ -971,7 +971,7 @@ public class CapgoUpdater {
         }
         final String checksum = bundle.getChecksum() == null ? "" : bundle.getChecksum();
         prefsEditor.putString(FAILED_ACTIVATION_KEY, version + "\n" + checksum);
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     /**
@@ -1004,7 +1004,7 @@ public class CapgoUpdater {
             return;
         }
         prefsEditor.remove(FAILED_ACTIVATION_KEY);
-        prefsEditor.commit();
+        this.commitPrefs(prefsEditor);
     }
 
     void markInterruptedDownloadBundle(final String bundleId) {
