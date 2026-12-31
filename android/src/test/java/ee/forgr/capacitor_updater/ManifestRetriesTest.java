@@ -172,6 +172,13 @@ public class ManifestRetriesTest {
                 "file-" + i,
                 new String(Files.readAllBytes(new File(staging, "file-" + i + ".js").toPath()), StandardCharsets.UTF_8)
             );
+            // The drop was hit: some requests failed and were tried again.
+            assertTrue("requests " + requests.get(), requests.get() > 40);
+            assertTrue(
+                DownloadService.isWorkManagerRetryableManifestError(
+                    new DownloadService.DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR)
+                )
+            );
         }
     }
 

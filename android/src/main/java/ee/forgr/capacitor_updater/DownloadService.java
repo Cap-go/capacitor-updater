@@ -3064,7 +3064,8 @@ public class DownloadService extends Worker {
         for (int attempt = 1; ; attempt++) {
             if (shouldStopTransfer(shouldStop)) throw new IOException(DOWNLOAD_STOPPED_ERROR);
             if (!retries.beforeRequest(shouldStop)) {
-                throw lastError != null ? lastError : new IOException(ManifestRetries.NETWORK_OUTAGE_ERROR);
+                // Retryable, so a WorkManager re-run can still pick the download up.
+                throw lastError != null ? lastError : new DownloadRetryException(ManifestRetries.NETWORK_OUTAGE_ERROR);
             }
             boolean[] engineBodyFailed = new boolean[] { false };
             try {
