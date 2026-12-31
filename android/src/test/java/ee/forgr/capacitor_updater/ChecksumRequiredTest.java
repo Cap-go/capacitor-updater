@@ -101,6 +101,7 @@ public class ChecksumRequiredTest {
     private static void configureFinishDownloadTestState(final StatsTrackingCapgoUpdater updater) {
         updater.prefs = mock(SharedPreferences.class);
         updater.editor = mock(SharedPreferences.Editor.class);
+        when(updater.editor.commit()).thenReturn(true);
         when(updater.prefs.getString(anyString(), anyString())).thenReturn("");
     }
 

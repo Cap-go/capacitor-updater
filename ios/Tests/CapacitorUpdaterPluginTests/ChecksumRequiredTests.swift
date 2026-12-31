@@ -1,4 +1,5 @@
 import XCTest
+import Capacitor
 @testable import CapacitorUpdaterPlugin
 
 final class ChecksumRequiredTests: XCTestCase {
@@ -47,6 +48,11 @@ final class ChecksumRequiredTests: XCTestCase {
     }
 
     private final class TestableCapacitorUpdaterPlugin: CapacitorUpdaterPlugin {
+        override init() {
+            super.init()
+            useQuietTestLogger()
+        }
+
         override func runBackgroundDownloadWork(_ work: @escaping () -> Void) {
             work()
         }
