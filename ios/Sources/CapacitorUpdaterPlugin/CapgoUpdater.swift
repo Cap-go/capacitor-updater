@@ -5351,6 +5351,13 @@ import UIKit
         }
         defer { closedir(directory) }
 
+        // On APFS the link count includes two dot entries. Use this only to
+        // fall back sooner when there are more entries than protected IDs.
+        var info = stat()
+        guard fstat(dirfd(directory), &info) == 0, Int(info.st_nlink) <= allowedIds.count + 2 else {
+            return false
+        }
+
         while threadToCheck?.isCancelled != true {
             errno = 0
             guard let entry = readdir(directory) else {

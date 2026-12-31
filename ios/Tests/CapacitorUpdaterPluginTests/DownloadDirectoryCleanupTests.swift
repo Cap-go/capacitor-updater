@@ -20,7 +20,9 @@ final class DownloadDirectoryCleanupTests: XCTestCase {
         }
         XCTAssertTrue(allowed(["first", "cafe\u{301}", "last"]))
         for name in names {
-            XCTAssertFalse(allowed(names.subtracting([name])))
+            let missing = names.subtracting([name])
+            XCTAssertFalse(allowed(missing))
+            XCTAssertFalse(allowed(missing.union(["builtin"])))
         }
         let cancelled = Thread {}
         cancelled.cancel()
