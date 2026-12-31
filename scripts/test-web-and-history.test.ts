@@ -2610,13 +2610,29 @@ describe('src/history.ts caching and fast paths', () => {
     expect(spy.parseCalls()).toBe(0);
   });
 
-  it('keeps stored history valid JSON when an external write supplies a non-integer index', async () => {
+  for (const badIndex of [0.5, 1.5]) {
+    it(`keeps stored history valid JSON and preserves entries when an external write supplies index ${badIndex}`, async () => {
+      const env = await setupActiveHistory('/a', { stack: ['/a'], index: 0 });
+      const spy = spySessionStorage(env);
+      spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: badIndex }));
+      env.history.replaceState(null, '', '/changed');
+      const raw = env.sessionStorage.getItem('__capgo_history_stack__') ?? '';
+      expect(() => JSON.parse(raw)).not.toThrow();
+      const parsed = JSON.parse(raw) as { stack: string[]; index: number };
+      expect(parsed.stack).toEqual(['/a', '/b']);
+      expect(raw).not.toContain('[,');
+      // A follow-up replace must keep producing valid JSON (no stale fast-path cache).
+      env.history.replaceState(null, '', '/again');
+      expect(() => JSON.parse(env.sessionStorage.getItem('__capgo_history_stack__') ?? '')).not.toThrow();
+    });
+  }
+
+  it('keeps stored history valid JSON when an external write supplies a string index', async () => {
     const env = await setupActiveHistory('/a', { stack: ['/a'], index: 0 });
     const spy = spySessionStorage(env);
-    spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: 0.5 }));
+    spy.writeExternal(JSON.stringify({ stack: ['/a', '/b'], index: '1' }));
     env.history.replaceState(null, '', '/changed');
     const raw = env.sessionStorage.getItem('__capgo_history_stack__') ?? '';
-    expect(() => JSON.parse(raw)).not.toThrow();
     const parsed = JSON.parse(raw) as { stack: string[]; index: number };
     expect(Number.isInteger(parsed.index)).toBe(true);
     expect(parsed.stack[parsed.index]).toBe('/changed');

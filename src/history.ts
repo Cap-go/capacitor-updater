@@ -248,7 +248,7 @@ if (isBrowser) {
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as StoredHistory;
-          if (parsed && Array.isArray(parsed.stack) && Number.isInteger(parsed.index)) {
+          if (parsed && Array.isArray(parsed.stack) && typeof parsed.index === 'number') {
             next = parsed;
           }
         } catch {
@@ -264,6 +264,7 @@ if (isBrowser) {
       if (
         replacedIndex !== undefined &&
         replacedIndex === index &&
+        // Externally written indices like 0.5 must use full serialization so stored JSON stays valid.
         Number.isInteger(index) &&
         index >= 0 &&
         index < stack.length
