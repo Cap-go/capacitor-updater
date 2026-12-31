@@ -12,6 +12,8 @@ import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,8 +28,12 @@ final class AndroidAppExitReporter {
         final SharedPreferences prefs,
         final CapgoUpdater implementation,
         final Logger logger,
-        final String lastReportedAppExitTimestampPrefKey
+        final String lastReportedAppExitTimestampPrefKey,
+        final CapgoUpdater.StatsSnapshot startupStatsSnapshot
     ) {
+        if (context == null || prefs == null || implementation == null || startupStatsSnapshot == null) {
+            return;
+        }
         try {
             final ActivityManager activityManager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
             if (activityManager == null) {
@@ -40,29 +46,44 @@ final class AndroidAppExitReporter {
             }
 
             final long lastReportedTimestamp = prefs.getLong(lastReportedAppExitTimestampPrefKey, 0L);
-            long newestReportedTimestamp = lastReportedTimestamp;
-            final BundleInfo current = implementation.getCurrentBundle();
-            final String versionName = current == null ? "" : current.getVersionName();
-
+            final List<ApplicationExitInfo> pendingExits = new ArrayList<>();
             for (final ApplicationExitInfo exitInfo : exitReasons) {
-                if (exitInfo == null || exitInfo.getTimestamp() <= lastReportedTimestamp) {
-                    continue;
+                if (exitInfo != null && exitInfo.getTimestamp() > lastReportedTimestamp) {
+                    pendingExits.add(exitInfo);
                 }
+            }
+            if (pendingExits.isEmpty()) {
+                return;
+            }
+            pendingExits.sort(Comparator.comparingLong(ApplicationExitInfo::getTimestamp));
 
+            long newestReportedTimestamp = lastReportedTimestamp;
+
+            for (final ApplicationExitInfo exitInfo : pendingExits) {
                 final String action = CapacitorUpdaterPlugin.statsActionForApplicationExitReason(exitInfo.getReason());
                 if (action == null) {
                     continue;
                 }
 
-                implementation.sendStats(action, versionName, "", buildApplicationExitMetadata(exitInfo));
+                if (
+                    !startupStatsSnapshot.previewSession &&
+                    !implementation.enqueueStatsWithSnapshot(action, "", buildApplicationExitMetadata(exitInfo), startupStatsSnapshot)
+                ) {
+                    break;
+                }
                 newestReportedTimestamp = Math.max(newestReportedTimestamp, exitInfo.getTimestamp());
             }
 
             if (newestReportedTimestamp > lastReportedTimestamp) {
-                prefs.edit().putLong(lastReportedAppExitTimestampPrefKey, newestReportedTimestamp).apply();
+                final SharedPreferences.Editor editor = prefs.edit();
+                if (editor != null) {
+                    editor.putLong(lastReportedAppExitTimestampPrefKey, newestReportedTimestamp).apply();
+                }
             }
         } catch (final Exception e) {
-            logger.warn("Unable to report previous app exit reason: " + e.getMessage());
+            if (logger != null) {
+                logger.warn("Unable to report previous app exit reason: " + e.getMessage());
+            }
         }
     }
 

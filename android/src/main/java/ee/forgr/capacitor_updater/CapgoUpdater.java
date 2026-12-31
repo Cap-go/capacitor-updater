@@ -382,6 +382,21 @@ public class CapgoUpdater {
         return executor;
     }
 
+    void executeIo(final Runnable task) {
+        if (task == null) {
+            return;
+        }
+        final ExecutorService executor = this.io;
+        if (executor == null) {
+            return;
+        }
+        try {
+            executor.execute(task);
+        } catch (final RejectedExecutionException ignored) {
+            // Best-effort background task skipped if executor is shut down.
+        }
+    }
+
     private volatile Handler mainHandler;
 
     public CapgoUpdater(Logger logger) {
@@ -1817,9 +1832,125 @@ public class CapgoUpdater {
         return 0;
     }
 
+    private static final int FAST_CORE_COMPARE_FALLBACK = 2;
+
     /** Returns whether {@code c} is an ASCII decimal digit ({@code 0} through {@code 9}). */
     private static boolean isAsciiDigit(final char c) {
         return c >= '0' && c <= '9';
+    }
+
+    /** Returns whether {@code c} is ASCII whitespace matching {@link Version#isUnicodeWhitespace(int)}. */
+    private static boolean isAsciiWhitespace(final char c) {
+        return c == ' ' || (c >= '\t' && c <= '\r');
+    }
+
+    /**
+     * Compares two non-negative ASCII decimal digit slices without allocating. Leading zeros are ignored,
+     * so arbitrary-length (>64-bit) components compare identically to {@link BigInteger#compareTo(BigInteger)}.
+     */
+    private static int compareAsciiDigitSpans(
+        final String left,
+        int leftStart,
+        final int leftEnd,
+        final String right,
+        int rightStart,
+        final int rightEnd
+    ) {
+        while (leftStart < leftEnd && left.charAt(leftStart) == '0') {
+            leftStart++;
+        }
+        while (rightStart < rightEnd && right.charAt(rightStart) == '0') {
+            rightStart++;
+        }
+        final int leftDigits = leftEnd - leftStart;
+        final int rightDigits = rightEnd - rightStart;
+        if (leftDigits != rightDigits) {
+            return leftDigits < rightDigits ? -1 : 1;
+        }
+        for (int i = 0; i < leftDigits; i++) {
+            final char lc = left.charAt(leftStart + i);
+            final char rc = right.charAt(rightStart + i);
+            if (lc != rc) {
+                return lc < rc ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Advances past any remaining ASCII non-delimiter characters in a version component.
+     * Returns the next scan index (or {@code len} when {@code '-'} / {@code '+'} ends the core),
+     * or {@code -1} if whitespace or non-ASCII requires falling back to {@link #parseCoreVersionComponents}.
+     */
+    private static int scanAsciiComponentEnd(final String version, int index, final int len) {
+        while (index < len) {
+            final char c = version.charAt(index);
+            if (c == '.') {
+                return index + 1;
+            }
+            if (c == '-' || c == '+') {
+                return len;
+            }
+            if (c >= 128 || isAsciiWhitespace(c)) {
+                return -1;
+            }
+            index++;
+        }
+        return len;
+    }
+
+    /**
+     * Zero-allocation single-pass ASCII fast path for {@link #compareCoreVersionStrings(String, String)}.
+     * Returns {@code -1}, {@code 0}, {@code 1}, {@link Integer#MIN_VALUE} (unparseable), or
+     * {@link #FAST_CORE_COMPARE_FALLBACK} when whitespace or non-ASCII requires the full parser.
+     */
+    private static int compareCoreVersionStringsAsciiFast(final String left, final String right) {
+        if (left == null || right == null) {
+            return Integer.MIN_VALUE;
+        }
+        final int leftLen = left.length();
+        final int rightLen = right.length();
+        if (leftLen == 0 || rightLen == 0) {
+            return Integer.MIN_VALUE;
+        }
+        final char leftFirst = left.charAt(0);
+        final char rightFirst = right.charAt(0);
+        if (leftFirst >= 128 || rightFirst >= 128 || isAsciiWhitespace(leftFirst) || isAsciiWhitespace(rightFirst)) {
+            return FAST_CORE_COMPARE_FALLBACK;
+        }
+        if (!isAsciiDigit(leftFirst) || !isAsciiDigit(rightFirst)) {
+            return Integer.MIN_VALUE;
+        }
+
+        int li = 0;
+        int ri = 0;
+        for (int component = 0; component < 3; component++) {
+            final int lStart = li;
+            while (li < leftLen && isAsciiDigit(left.charAt(li))) {
+                li++;
+            }
+            final int lEnd = li;
+            li = scanAsciiComponentEnd(left, li, leftLen);
+            if (li < 0) {
+                return FAST_CORE_COMPARE_FALLBACK;
+            }
+
+            final int rStart = ri;
+            while (ri < rightLen && isAsciiDigit(right.charAt(ri))) {
+                ri++;
+            }
+            final int rEnd = ri;
+            ri = scanAsciiComponentEnd(right, ri, rightLen);
+            if (ri < 0) {
+                return FAST_CORE_COMPARE_FALLBACK;
+            }
+
+            final int cmp = compareAsciiDigitSpans(left, lStart, lEnd, right, rStart, rEnd);
+            if (cmp != 0) {
+                return cmp;
+            }
+        }
+        return 0;
     }
 
     /**
@@ -1869,6 +2000,10 @@ public class CapgoUpdater {
      * version core is not parseable.
      */
     static int compareCoreVersionStrings(final String left, final String right) {
+        final int fast = compareCoreVersionStringsAsciiFast(left, right);
+        if (fast != FAST_CORE_COMPARE_FALLBACK) {
+            return fast;
+        }
         final BigInteger[] a = parseCoreVersionComponents(left);
         final BigInteger[] b = parseCoreVersionComponents(right);
         if (a == null || b == null) {
@@ -6281,13 +6416,49 @@ public class CapgoUpdater {
         }
     }
 
+    /** Immutable startup stats identity captured before dispatching async telemetry work. */
+    static final class StatsSnapshot {
+
+        final String versionName;
+        final String appId;
+        final String customId;
+        final String defaultChannel;
+        final boolean previewSession;
+        final String statsUrl;
+
+        StatsSnapshot(
+            final String versionName,
+            final String appId,
+            final String customId,
+            final String defaultChannel,
+            final boolean previewSession,
+            final String statsUrl
+        ) {
+            this.versionName = versionName == null ? "" : versionName;
+            this.appId = appId == null ? "" : appId;
+            this.customId = customId == null ? "" : customId;
+            this.defaultChannel = defaultChannel == null ? "" : defaultChannel;
+            this.previewSession = previewSession;
+            this.statsUrl = statsUrl == null ? "" : statsUrl;
+        }
+    }
+
+    StatsSnapshot captureStatsSnapshot() {
+        final BundleInfo current = this.getCurrentBundle();
+        final String currentVersion = current == null ? "" : current.getVersionName();
+        return new StatsSnapshot(currentVersion, this.appId, this.customId, this.defaultChannel, this.previewSession, this.statsUrl);
+    }
+
     /** Whether sendStats would queue an event right now (not stopped, not previewing, stats URL set). */
     boolean canQueueStats() {
         return !this.statsStopped.get() && !this.previewSession && this.hasStatsUrl();
     }
 
     private boolean hasStatsUrl() {
-        final String url = this.statsUrl;
+        return hasStatsUrl(this.statsUrl);
+    }
+
+    private static boolean hasStatsUrl(final String url) {
         return url != null && !url.isEmpty();
     }
 
@@ -7066,25 +7237,54 @@ public class CapgoUpdater {
         final Map<String, String> metadata,
         final Runnable onSent
     ) {
+        return this.enqueueStatsInternal(action, versionName, oldVersionName, metadata, onSent, null);
+    }
+
+    boolean enqueueStatsWithSnapshot(
+        final String action,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final StatsSnapshot snapshot
+    ) {
+        if (snapshot == null) {
+            return false;
+        }
+        return this.enqueueStatsInternal(action, snapshot.versionName, oldVersionName, metadata, null, snapshot);
+    }
+
+    private boolean enqueueStatsInternal(
+        final String action,
+        final String versionName,
+        final String oldVersionName,
+        final Map<String, String> metadata,
+        final Runnable onSent,
+        final StatsSnapshot snapshot
+    ) {
         if (statsStopped.get()) {
             return false;
         }
 
-        if (this.previewSession) {
+        final boolean isPreview = snapshot != null ? snapshot.previewSession : this.previewSession;
+        if (isPreview) {
             if (logger != null) {
                 logger.debug("Skipping sendStats during preview session.");
             }
             return false;
         }
 
-        String statsUrl = this.statsUrl;
-        if (statsUrl == null || statsUrl.isEmpty()) {
+        final String effectiveStatsUrl = snapshot != null ? snapshot.statsUrl : this.statsUrl;
+        if (!hasStatsUrl(effectiveStatsUrl)) {
             return false;
         }
 
         JSONObject json;
         try {
-            json = this.createInfoObject();
+            json = this.createInfoObject(snapshot != null ? snapshot.appId : null);
+            if (snapshot != null) {
+                json.put("app_id", snapshot.appId);
+                json.put("custom_id", snapshot.customId);
+                json.put("defaultChannel", snapshot.defaultChannel);
+            }
             json.put("version_name", versionName);
             json.put("old_version_name", oldVersionName);
             json.put("action", action);
@@ -7101,7 +7301,9 @@ public class CapgoUpdater {
         }
 
         synchronized (statsQueue) {
-            if (!canQueueStats()) {
+            final boolean allowed =
+                snapshot != null ? !this.statsStopped.get() && !snapshot.previewSession && hasStatsUrl(snapshot.statsUrl) : canQueueStats();
+            if (!allowed) {
                 return false;
             }
             // A cleanup burst must not displace earlier reports from the combined retry snapshot.

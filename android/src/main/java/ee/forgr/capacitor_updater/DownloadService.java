@@ -43,6 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
+import java.util.function.LongSupplier;
 import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.ConnectionPool;
@@ -562,9 +563,12 @@ public class DownloadService extends Worker {
         super(context, params);
         // Use shared client - no need to create new instances
 
-        // Clean up old temporary files on service initialization
-        cleanupOldTempFiles(getApplicationContext().getCacheDir());
-        cleanupOldTempFiles(new File(getApplicationContext().getCacheDir(), "capgo_downloads"));
+        // Clean up old temporary files on service initialization (throttled per directory to 1h)
+        final File cacheDir = getApplicationContext().getCacheDir();
+        if (cacheDir != null) {
+            cleanupOldTempFiles(cacheDir);
+            cleanupOldTempFiles(new File(cacheDir, "capgo_downloads"));
+        }
     }
 
     private Set<Call> activeCalls() {
@@ -4088,18 +4092,84 @@ public class DownloadService extends Worker {
         }
     }
 
+    static final long TEMP_CLEANUP_INTERVAL_MS = 3_600_000L;
+    private static final int MAX_TRACKED_TEMP_CLEANUP_DIRS = 64;
+    private static final ConcurrentHashMap<String, Long> LAST_TEMP_CLEANUP_MS_BY_DIR = new ConcurrentHashMap<>();
+    static volatile LongSupplier tempCleanupClockMs = System::currentTimeMillis;
+
+    static void resetTempCleanupThrottleForTests() {
+        LAST_TEMP_CLEANUP_MS_BY_DIR.clear();
+        tempCleanupClockMs = System::currentTimeMillis;
+    }
+
+    private static boolean isWithinTempCleanupWindow(final Long lastSweepMs, final long nowMs) {
+        return lastSweepMs != null && nowMs >= lastSweepMs && nowMs - lastSweepMs < TEMP_CLEANUP_INTERVAL_MS;
+    }
+
+    private static void pruneTempCleanupHistoryIfFull(final String incomingKey, final long nowMs) {
+        if (LAST_TEMP_CLEANUP_MS_BY_DIR.size() < MAX_TRACKED_TEMP_CLEANUP_DIRS || LAST_TEMP_CLEANUP_MS_BY_DIR.containsKey(incomingKey)) {
+            return;
+        }
+        String oldestKey = null;
+        long oldestTime = Long.MAX_VALUE;
+        for (Map.Entry<String, Long> entry : LAST_TEMP_CLEANUP_MS_BY_DIR.entrySet()) {
+            final Long ts = entry.getValue();
+            if (!isWithinTempCleanupWindow(ts, nowMs)) {
+                LAST_TEMP_CLEANUP_MS_BY_DIR.remove(entry.getKey(), ts);
+            } else if (ts < oldestTime) {
+                oldestTime = ts;
+                oldestKey = entry.getKey();
+            }
+        }
+        if (LAST_TEMP_CLEANUP_MS_BY_DIR.size() >= MAX_TRACKED_TEMP_CLEANUP_DIRS && oldestKey != null) {
+            LAST_TEMP_CLEANUP_MS_BY_DIR.remove(oldestKey, oldestTime);
+        }
+    }
+
+    private static boolean isTempCleanupCandidate(final String name) {
+        return name.endsWith(".tmp") || (name.startsWith("update_") && name.endsWith(".dat"));
+    }
+
     /**
-     * Clean up old temporary files (both .tmp and update_*.dat files)
+     * Clean up old temporary files (both .tmp and update_*.dat files), throttled per directory
+     * to the 1-hour expiry window so back-to-back worker initializations avoid rescanning cache dirs.
      */
     private void cleanupOldTempFiles(File directory) {
-        if (directory == null || !directory.exists()) return;
+        if (directory == null) {
+            return;
+        }
 
-        File[] tempFiles = directory.listFiles(
-            (dir, name) -> name.endsWith(".tmp") || (name.startsWith("update_") && name.endsWith(".dat"))
-        );
-        if (tempFiles != null) {
-            long oneHourAgo = System.currentTimeMillis() - 3600000;
-            for (File tempFile : tempFiles) {
+        final String dirKey = directory.getAbsolutePath();
+        final long nowMs = tempCleanupClockMs.getAsLong();
+        if (isWithinTempCleanupWindow(LAST_TEMP_CLEANUP_MS_BY_DIR.get(dirKey), nowMs)) {
+            return;
+        }
+
+        if (!directory.isDirectory()) {
+            return;
+        }
+
+        pruneTempCleanupHistoryIfFull(dirKey, nowMs);
+        final boolean[] claimed = { false };
+        LAST_TEMP_CLEANUP_MS_BY_DIR.compute(dirKey, (ignored, previousMs) -> {
+            if (isWithinTempCleanupWindow(previousMs, nowMs)) {
+                return previousMs;
+            }
+            claimed[0] = true;
+            return nowMs;
+        });
+        if (!claimed[0]) {
+            return;
+        }
+
+        final String[] names = directory.list();
+        if (names == null || names.length == 0) {
+            return;
+        }
+        final long oneHourAgo = nowMs - TEMP_CLEANUP_INTERVAL_MS;
+        for (final String name : names) {
+            if (isTempCleanupCandidate(name)) {
+                final File tempFile = new File(directory, name);
                 if (tempFile.lastModified() < oneHourAgo) {
                     tempFile.delete();
                 }
