@@ -362,6 +362,11 @@ private extension CapgoSemanticVersion {
     }
 
     /// Reference scalar-based floor parser used whenever non-ASCII bytes are present.
+    /// Returns major, minor and patch digit strings without leading zeros (missing components are "0"). Mirrors
+    /// Android's `parseCoreVersionComponents`: drop build metadata and whitespace, cut the prerelease at the first
+    /// `-`, then read the leading ASCII digits of the first three dot-separated tokens. Non-ASCII decimal digits are
+    /// not counted. This is deliberately looser than the public version grammar, so native overrides such as
+    /// `2.0.0.4` still get a floor instead of skipping it.
     static func numericCore(_ string: String) -> [String]? {
         let compactScalars: [Unicode.Scalar] = string.unicodeScalars.filter { !Character($0).isWhitespace }
         guard let firstScalar = compactScalars.first, firstScalar.value >= 48 && firstScalar.value <= 57 else {
