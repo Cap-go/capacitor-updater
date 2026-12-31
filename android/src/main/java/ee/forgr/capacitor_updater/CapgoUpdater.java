@@ -1280,7 +1280,7 @@ public class CapgoUpdater {
         this.cachedKeyId = CryptoCipher.calcKeyId(publicKey);
     }
 
-    private void requireSessionKeyForEncryptedUpdate(final String sessionKey) throws IOException {
+    void requireSessionKeyForEncryptedUpdate(final String sessionKey) throws IOException {
         if (!this.publicKey.isEmpty() && !CryptoCipher.isValidSessionKey(sessionKey)) {
             logger.error("Public key present but no valid session key provided");
             this.sendStats("session_key_required");
@@ -5706,7 +5706,7 @@ public class CapgoUpdater {
         if (bundleToNotify != null) {
             this.sendStats("set_next", bundleToNotify.getVersionName(), this.getCurrentBundle().getVersionName());
             final Map<String, Object> payload = new HashMap<>();
-            payload.put("bundle", bundleToNotify.toJSONMap());
+            payload.put("bundle", InternalUtils.mapToJSObject(bundleToNotify.toJSONMap()));
             this.notifyListeners("setNext", payload);
         }
         return true;

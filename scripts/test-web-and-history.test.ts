@@ -2680,20 +2680,46 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
     await expect(iosWrapped.isShakeMenuEnabled()).resolves.toEqual({ enabled: false, gesture: 'shake' });
     await expect(iosWrapped.isShakeChannelSelectorEnabled()).resolves.toEqual({ enabled: false });
     await expect(iosWrapped.resetPreview()).resolves.toBeUndefined();
-    // Gestures are stripped unless enabled at cap sync: enabling rejects with the config fix, disabling is a no-op.
-    await expect(iosWrapped.setShakeMenu({ enabled: true })).rejects.toThrow(
-      'Set shakeMenu: true (or stripShakeMenu: false) in capacitor.config and run cap sync.',
-    );
-    await expect(iosWrapped.setShakeChannelSelector({ enabled: true })).rejects.toThrow(
-      'Set allowShakeChannelSelector: true (or stripShakeMenu: false) in capacitor.config and run cap sync.',
-    );
-    await expect(iosWrapped.setShakeMenu({ enabled: false })).resolves.toBeUndefined();
-    await expect(iosWrapped.setShakeChannelSelector({ enabled: false })).resolves.toBeUndefined();
+    const originalWarn = console.warn;
+    const warnings: string[] = [];
+    try {
+      console.warn = (message) => {
+        warnings.push(message);
+      };
+      for (const [method, option] of [
+        ['setShakeMenu', 'shakeMenu'],
+        ['setShakeChannelSelector', 'allowShakeChannelSelector'],
+      ] as const) {
+        await expect(iosWrapped[method]({ enabled: true })).resolves.toBeUndefined();
+        expect(warnings).toHaveLength(1);
+        const warning = warnings.pop();
+        expect(warning).toContain('native code is excluded');
+        expect(warning).toContain('keepShakeMenu: true');
+        expect(warning).toContain(`${option}: true`);
+        expect(warning).toContain('stripShakeMenu: false');
+
+        await expect(iosWrapped[method]({ enabled: false })).resolves.toBeUndefined();
+        for (const invalid of [undefined, {}, { enabled: 'true' }]) {
+          await expect(iosWrapped[method](invalid as never)).rejects.toThrow(
+            `${method} called without enabled parameter`,
+          );
+        }
+        expect(warnings).toHaveLength(0);
+      }
+    } finally {
+      console.warn = originalWarn;
+    }
 
     // Non-UNIMPLEMENTED errors must pass through unchanged.
     const otherError = new Error('network down');
     const wrappedOther = wrapCapacitorUpdaterPlugin(
       {
+        setShakeMenu: async () => {
+          throw otherError;
+        },
+        setShakeChannelSelector: async () => {
+          throw otherError;
+        },
         setUpdateUrl: async () => {
           throw otherError;
         },
@@ -2701,6 +2727,9 @@ describe('wrapCapacitorUpdaterPlugin (src/index.ts)', () => {
       { getPlatform: () => 'ios' },
     );
     await expect(wrappedOther.setUpdateUrl({ url: 'https://example.com' })).rejects.toBe(otherError);
+
+    await expect(wrappedOther.setShakeMenu({ enabled: true })).rejects.toBe(otherError);
+    await expect(wrappedOther.setShakeChannelSelector({ enabled: false })).rejects.toBe(otherError);
 
     // Non-iOS platforms pass through untouched.
     capturedReadyArg = 'sentinel';

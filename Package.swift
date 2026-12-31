@@ -4,6 +4,7 @@ import PackageDescription
 // `cap sync` rewrites the capgo-updater-features blocks below via
 // scripts/configure-dependencies.mjs from capacitor.config: gestures, preview,
 // mutation, autoSplashscreen and decryption code are compiled only when enabled.
+// Sync strips gestures by default. Use keepShakeMenu for runtime setters.
 // The checked-in block is the state used when that hook never runs, so it keeps
 // gestures, autoSplashscreen and decryption compiled for existing apps.
 let package = Package(
