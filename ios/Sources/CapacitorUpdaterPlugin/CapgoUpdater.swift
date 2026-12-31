@@ -5351,10 +5351,11 @@ import UIKit
         }
         defer { closedir(directory) }
 
-        // On APFS the link count includes two dot entries. Use this only to
-        // fall back sooner when there are more entries than protected IDs.
+        // The builtin bundle lives outside the download root. Discount it only
+        // for the APFS count hint (which includes two dot entries), never for deletion.
+        let downloadCount = allowedIds.count - (allowedIds.contains(BundleInfo.ID_BUILTIN) ? 1 : 0)
         var info = stat()
-        guard fstat(dirfd(directory), &info) == 0, Int(info.st_nlink) <= allowedIds.count + 2 else {
+        guard fstat(dirfd(directory), &info) == 0, Int(info.st_nlink) <= downloadCount + 2 else {
             return false
         }
 

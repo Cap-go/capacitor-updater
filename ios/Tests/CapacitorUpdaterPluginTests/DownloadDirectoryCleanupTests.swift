@@ -19,10 +19,12 @@ final class DownloadDirectoryCleanupTests: XCTestCase {
             try manager.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
         }
         XCTAssertTrue(allowed(["first", "cafe\u{301}", "last"]))
+        XCTAssertTrue(allowed(names.union([BundleInfo.ID_BUILTIN])))
         for name in names {
             let missing = names.subtracting([name])
             XCTAssertFalse(allowed(missing))
-            XCTAssertFalse(allowed(missing.union(["builtin"])))
+            XCTAssertFalse(allowed(missing.union([BundleInfo.ID_BUILTIN])))
+            XCTAssertFalse(allowed(missing.union(["absent"])))
         }
         let cancelled = Thread {
             // The test only reads the cancellation flag and never starts this thread.
