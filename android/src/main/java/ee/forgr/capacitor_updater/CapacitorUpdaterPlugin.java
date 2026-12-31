@@ -94,6 +94,10 @@ public class CapacitorUpdaterPlugin extends Plugin {
     static final String SHAKE_MENU_GESTURE_SHAKE = "shake";
     static final String SHAKE_MENU_GESTURE_THREE_FINGER_PINCH = "threeFingerPinch";
 
+    static final String SHAKE_MENU_EXCLUDED =
+        "Native gesture code was excluded at cap sync. In plugins.CapacitorUpdater, set keepShakeMenu, shakeMenu, " +
+        "allowShakeChannelSelector or allowPreview to true, or stripShakeMenu to false, then run cap sync and rebuild.";
+
     private static final String AUTO_UPDATE_MODE_OFF = "off";
     private static final String AUTO_UPDATE_MODE_BACKGROUND = "atBackground";
     private static final String AUTO_UPDATE_MODE_INSTALL = "atInstall";
@@ -8476,11 +8480,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             call.reject("setShakeMenu called without enabled parameter");
             return;
         }
-        if (Boolean.TRUE.equals(enabled) && !ShakeMenuFactory.isSupported()) {
-            logger.error("setShakeMenu called while shake menu native code is excluded");
-            call.reject(
-                "Shake menu native code is excluded. Set shakeMenu or allowShakeChannelSelector to true in capacitor.config and run cap sync."
-            );
+        if (!ShakeMenuFactory.isSupported()) {
+            logger.warn(SHAKE_MENU_EXCLUDED);
+            call.resolve();
             return;
         }
 
@@ -8495,6 +8497,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
     public void isShakeMenuEnabled(final PluginCall call) {
         try {
             final JSObject ret = new JSObject();
+            if (!ShakeMenuFactory.isSupported()) {
+                logger.warn(SHAKE_MENU_EXCLUDED);
+            }
             ret.put("enabled", this.shakeMenuEnabled);
             ret.put("gesture", this.shakeMenuGesture);
             call.resolve(ret);
@@ -8512,11 +8517,9 @@ public class CapacitorUpdaterPlugin extends Plugin {
             call.reject("setShakeChannelSelector called without enabled parameter");
             return;
         }
-        if (Boolean.TRUE.equals(enabled) && !ShakeMenuFactory.isSupported()) {
-            logger.error("setShakeChannelSelector called while shake menu native code is excluded");
-            call.reject(
-                "Shake channel selector native code is excluded. Set allowShakeChannelSelector to true in capacitor.config and run cap sync."
-            );
+        if (!ShakeMenuFactory.isSupported()) {
+            logger.warn(SHAKE_MENU_EXCLUDED);
+            call.resolve();
             return;
         }
 
