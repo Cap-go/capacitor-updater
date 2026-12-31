@@ -10,10 +10,10 @@ avdmanager="$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager"
 
 rm -rf "$ANDROID_HOME/.temp"
 if [[ ! -f "$ANDROID_HOME/system-images/android-30/default/x86_64/system.img" ]]; then
-  yes | "$sdkmanager" --install "$image" >/dev/null
+  (yes || true) | "$sdkmanager" --install "$image" >/dev/null
 fi
 if [[ ! -x "$ANDROID_HOME/emulator/emulator" ]]; then
-  yes | "$sdkmanager" --install emulator >/dev/null
+  (yes || true) | "$sdkmanager" --install emulator >/dev/null
 fi
 
 echo no | "$avdmanager" create avd --force -n capgo-e2e -k "$image" -d pixel_7 >/dev/null
