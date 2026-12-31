@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Runs driverless E2E scenarios on one booted device (Android emulator or iOS simulator).
 //
-//   node scripts/e2e/run.mjs --platform android --apps <dir> [--results <dir>] <scenario...>
+//   node scripts/e2e/run.mjs --platform android --apps <dir> <scenario...>  (results go to ./e2e-results)
 //
 // Android apps are read from <dir>/<app-scenario>.apk, iOS apps from <dir>/<app-scenario>/App.app.
 // Scenarios run one after another; each one starts from a fresh install and fresh server state.
@@ -22,7 +22,6 @@ const { values, positionals } = parseArgs({
   options: {
     platform: { type: 'string' },
     apps: { type: 'string' },
-    results: { type: 'string', default: 'e2e-results' },
   },
 });
 
@@ -32,13 +31,8 @@ if (platform !== 'android' && platform !== 'ios') {
   process.exit(2);
 }
 const appsDir = path.resolve(values.apps ?? '');
-// Results are written, so keep them inside the working directory: no absolute paths, no `..` escapes.
-const resultsDir = path.resolve(process.cwd(), values.results);
-const resultsRelative = path.relative(process.cwd(), resultsDir);
-if (!resultsRelative || resultsRelative.startsWith('..') || path.isAbsolute(resultsRelative)) {
-  console.error(`--results must be a directory inside ${process.cwd()}`);
-  process.exit(2);
-}
+// Results always go to ./e2e-results; the path is never taken from the command line.
+const resultsDir = path.join(process.cwd(), 'e2e-results');
 const selected = positionals.length ? positionals : Object.keys(e2eScenarios);
 
 for (const id of selected) {

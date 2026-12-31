@@ -651,7 +651,7 @@ jobs:
       - name: Build apps (${{ matrix.apps }})
         run: bun scripts/e2e/build-apps.mjs android "$RUNNER_TEMP/e2e-apps" ${{ matrix.apps }}
       - name: Run E2E scenarios
-        run: node scripts/e2e/run.mjs --platform android --apps "$RUNNER_TEMP/e2e-apps" --results e2e-results ${{ matrix.scenarios }}
+        run: node scripts/e2e/run.mjs --platform android --apps "$RUNNER_TEMP/e2e-apps" ${{ matrix.scenarios }}
       - name: Upload results
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
@@ -708,7 +708,7 @@ jobs:
       - name: Build apps (${{ matrix.apps }})
         run: bun scripts/e2e/build-apps.mjs ios "$RUNNER_TEMP/e2e-apps" ${{ matrix.apps }}
       - name: Run E2E scenarios
-        run: node scripts/e2e/run.mjs --platform ios --apps "$RUNNER_TEMP/e2e-apps" --results e2e-results ${{ matrix.scenarios }}
+        run: node scripts/e2e/run.mjs --platform ios --apps "$RUNNER_TEMP/e2e-apps" ${{ matrix.scenarios }}
       - name: Upload results
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
