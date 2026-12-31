@@ -1637,7 +1637,8 @@ public class CapgoUpdater {
         }
 
         DataManager.getInstance().cleanupFinishedManifests(this.context());
-        final Set<String> protectedDests = this.activeManifestStagingDests();
+        // Only staging directories need the full bundle history scan. Share it within this sweep only.
+        Set<String> protectedDests = null;
 
         for (final File entry : entries) {
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
@@ -1650,6 +1651,12 @@ public class CapgoUpdater {
             final String folderName = entry.getName();
             if (!isManifestStagingFolderName(folderName)) {
                 continue;
+            }
+            if (protectedDests == null) {
+                protectedDests = this.activeManifestStagingDests();
+                if (threadToCheck != null && threadToCheck.isInterrupted()) {
+                    return;
+                }
             }
             if (protectedDests.contains(folderName)) {
                 continue;
@@ -1672,6 +1679,7 @@ public class CapgoUpdater {
         if (entries == null) {
             return;
         }
+        Set<String> activeDests = protectedDests;
 
         for (final File entry : entries) {
             if (threadToCheck != null && threadToCheck.isInterrupted()) {
@@ -1685,7 +1693,13 @@ public class CapgoUpdater {
             if (!isLegacyBareManifestStagingFolderName(folderName)) {
                 continue;
             }
-            if (protectedDests.contains(folderName)) {
+            if (activeDests == null) {
+                activeDests = this.activeManifestStagingDests();
+                if (threadToCheck != null && threadToCheck.isInterrupted()) {
+                    return;
+                }
+            }
+            if (activeDests.contains(folderName)) {
                 continue;
             }
             if (!looksLikeLeakedManifestStaging(entry)) {
