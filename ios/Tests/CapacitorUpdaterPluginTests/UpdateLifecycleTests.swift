@@ -112,7 +112,10 @@ private final class LifecycleCapgoUpdater: CapgoUpdater {
         knownBundle(id: id) != nil
     }
 
+    var onList: (() -> Void)?
+
     override func list(raw _: Bool = false) -> [BundleInfo] {
+        onList?()
         var bundles = bundlesById
         if !currentBundleValue.isBuiltin() && bundles[currentBundleValue.getId()] == nil {
             bundles[currentBundleValue.getId()] = currentBundleValue
@@ -1784,6 +1787,45 @@ final class UpdateLifecycleTests: XCTestCase {
     }
 
     #if CAPGO_UPDATER_PREVIEW
+    func testPreviewListSkipsBundleScanWithoutValidSessions() {
+        let defaults = UserDefaults.standard
+        let key = plugin.previewSessionsDefaultsKey
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+
+        for index in 0..<1000 {
+            let id = "bundle-\(index)"
+            updater.bundlesById[id] = BundleInfo(id: id, version: "1", status: .SUCCESS, checksum: "")
+        }
+        updater.onList = { XCTFail("No preview sessions require a bundle scan") }
+        defaults.removeObject(forKey: key)
+        XCTAssertTrue(plugin.previewMenuPreviews().isEmpty)
+        defaults.set([String: String](), forKey: key)
+        XCTAssertTrue(plugin.previewMenuPreviews().isEmpty)
+        defaults.set(["invalid": 42], forKey: key)
+        XCTAssertTrue(plugin.previewMenuPreviews().isEmpty)
+        XCTAssertEqual(defaults.dictionary(forKey: key)?["invalid"] as? Int, 42)
+    }
+
+    func testPreviewListPreservesSessionsAddedDuringScanAndCleansStaleEntries() {
+        let defaults = UserDefaults.standard
+        let key = plugin.previewSessionsDefaultsKey
+        let previous = defaults.object(forKey: key)
+        defer { defaults.set(previous, forKey: key) }
+
+        let current = updater.currentBundleValue.getId()
+        let added = BundleInfo.ID_BUILTIN
+        var sessions = [current: ["lastUsedAt": "2026-01-01"], "stale": ["lastUsedAt": "2025-01-01"]]
+        defaults.set(sessions, forKey: key)
+        updater.onList = {
+            sessions[added] = ["lastUsedAt": "2026-02-01"]
+            defaults.set(sessions, forKey: key)
+        }
+
+        XCTAssertEqual(plugin.previewMenuPreviews().compactMap { $0["id"] as? String }, [added, current])
+        XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: [String: String]], sessions.filter { $0.key != "stale" })
+    }
+
     func testSupersededUpdatePreviewRejectsWhenActiveBundleHasNoPreviewRecord() throws {
         let previewSessionsKey = "CapacitorUpdater.previewSessions"
         let previousSessions = UserDefaults.standard.object(forKey: previewSessionsKey)

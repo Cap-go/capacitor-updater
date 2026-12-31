@@ -146,7 +146,14 @@ public class ManifestNetworkReliabilityTest {
         assertThrows(IOException.class, () -> CryptoCipher.calcChecksumOrThrow(failed));
     }
 
-    private void interruptBeforeDecode(DownloadService worker, String url, File target, String hash) throws Exception {
+    private void interruptBeforeDecode(
+        DownloadService worker,
+        String url,
+        File target,
+        String hash,
+        boolean isBrotli,
+        String fileName
+    ) throws Exception {
         Semaphore permit = mock(Semaphore.class);
         doThrow(new InterruptedException()).when(permit).acquire();
         Method once = DownloadService.class.getDeclaredMethod(
@@ -164,13 +171,23 @@ public class ManifestNetworkReliabilityTest {
         once.setAccessible(true);
         try {
             InvocationTargetException failure = assertThrows(InvocationTargetException.class, () ->
-                once.invoke(worker, url, target, null, hash, null, new CryptoCipher.DecryptionSession("", ""), false, "index.html", permit)
+                once.invoke(worker, url, target, null, hash, null, new CryptoCipher.DecryptionSession("", ""), isBrotli, fileName, permit)
             );
             assertTrue(failure.getCause() instanceof IOException);
             verify(permit).acquire();
         } finally {
             Thread.interrupted();
         }
+    }
+
+    private static byte[] wrapQualityZeroBrotli(byte[] raw) {
+        byte[] wrapped = new byte[raw.length + 4];
+        wrapped[0] = 0x0b;
+        wrapped[1] = 0x02;
+        wrapped[2] = (byte) 0x80;
+        System.arraycopy(raw, 0, wrapped, 3, raw.length);
+        wrapped[wrapped.length - 1] = 0x03;
+        return wrapped;
     }
 
     private void runManifest(int firstStatus, int expectedRequests, boolean success) throws Exception {
@@ -187,7 +204,10 @@ public class ManifestNetworkReliabilityTest {
         String rangeMode
     ) throws Exception {
         File root = Files.createTempDirectory("capgo-manifest-retry").toFile();
+        boolean brotliTransfer = firstStatus == CANCEL_BEFORE_DECODE;
         byte[] body = "<html>recovered</html>".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] wireBody = brotliTransfer ? wrapQualityZeroBrotli(body) : body;
+        String fileName = brotliTransfer ? "index.html.br" : "index.html";
         AtomicInteger requests = new AtomicInteger();
         AtomicInteger lastOffset = new AtomicInteger();
         ServerSocket server = new ServerSocket(0, 8, java.net.InetAddress.getLoopbackAddress());
@@ -210,14 +230,16 @@ public class ManifestNetworkReliabilityTest {
                     else if (first && firstStatus >= 0) status = firstStatus;
                     else status = offset > 0 ? 206 : 200;
                     byte[] response = truncated
-                        ? java.util.Arrays.copyOf(body, 10)
+                        ? java.util.Arrays.copyOf(wireBody, 10)
                         : status == 206
-                          ? java.util.Arrays.copyOfRange(body, Math.min(rangeStart, body.length), body.length)
+                          ? java.util.Arrays.copyOfRange(wireBody, Math.min(rangeStart, wireBody.length), wireBody.length)
                           : status == 200
-                            ? body
+                            ? wireBody
                             : new byte[0];
                     String range =
-                        status == 206 ? "Content-Range: bytes " + rangeStart + "-" + (body.length - 1) + "/" + body.length + "\r\n" : "";
+                        status == 206
+                            ? "Content-Range: bytes " + rangeStart + "-" + (wireBody.length - 1) + "/" + wireBody.length + "\r\n"
+                            : "";
                     java.io.OutputStream output = socket.getOutputStream();
                     output.write(
                         (
@@ -226,7 +248,7 @@ public class ManifestNetworkReliabilityTest {
                             " test\r\n" +
                             range +
                             "Content-Length: " +
-                            (truncated ? body.length : response.length) +
+                            (truncated ? wireBody.length : response.length) +
                             "\r\nConnection: close\r\n\r\n"
                         ).getBytes(java.nio.charset.StandardCharsets.US_ASCII)
                     );
@@ -275,13 +297,13 @@ public class ManifestNetworkReliabilityTest {
             );
             method.setAccessible(true);
             java.io.FileOutputStream heldPartial = null;
-            File partial = DownloadService.manifestPartialFile(new File(root, "capgo_downloads"), requestId.toString(), hash, "index.html");
+            File partial = DownloadService.manifestPartialFile(new File(root, "capgo_downloads"), requestId.toString(), hash, fileName);
             if (holdPartialOpen || firstStatus == -2 || firstStatus == -3) {
                 assertTrue(partial.getParentFile().mkdirs() || partial.getParentFile().isDirectory());
                 assertTrue(partial.createNewFile());
             }
             if (firstStatus == -2) {
-                byte[] corrupt = body.clone();
+                byte[] corrupt = wireBody.clone();
                 corrupt[0] ^= 1;
                 Files.write(partial.toPath(), corrupt);
             }
@@ -290,17 +312,24 @@ public class ManifestNetworkReliabilityTest {
                 Files.createDirectories(cache.toPath());
                 File interrupted = DownloadService.newPlainTransfer(partial);
                 assertEquals(cache, interrupted.getParentFile());
-                Files.write(interrupted.toPath(), java.util.Arrays.copyOf(body, 10));
+                Files.write(interrupted.toPath(), java.util.Arrays.copyOf(wireBody, 10));
                 DownloadService.recoverPlainTransfers(cache, "another-id");
                 assertTrue(interrupted.exists());
                 DownloadService.recoverPlainTransfers(cache, requestId.toString());
                 assertFalse(interrupted.exists());
             }
-            if (firstStatus == -3) Files.write(partial.toPath(), body);
+            if (firstStatus == -3) Files.write(partial.toPath(), wireBody);
             if (firstStatus == CANCEL_BEFORE_DECODE) {
-                interruptBeforeDecode(worker, "http://127.0.0.1:" + server.getLocalPort() + "/file", target, hash);
+                interruptBeforeDecode(
+                    worker,
+                    "http://127.0.0.1:" + server.getLocalPort() + "/file",
+                    target,
+                    hash,
+                    brotliTransfer,
+                    fileName
+                );
                 assertFalse(target.exists());
-                assertArrayEquals(body, Files.readAllBytes(partial.toPath()));
+                assertArrayEquals(wireBody, Files.readAllBytes(partial.toPath()));
             }
             if (holdPartialOpen) heldPartial = new java.io.FileOutputStream(partial, true);
             try {
@@ -312,8 +341,8 @@ public class ManifestNetworkReliabilityTest {
                     hash,
                     null,
                     new CryptoCipher.DecryptionSession("", ""),
-                    false,
-                    "index.html"
+                    brotliTransfer,
+                    fileName
                 );
                 assertTrue(success);
                 assertArrayEquals(body, Files.readAllBytes(target.toPath()));
@@ -327,7 +356,7 @@ public class ManifestNetworkReliabilityTest {
                 assertFalse(target.exists());
             }
             if (firstStatus == INTERRUPTED_TRANSFER) assertEquals(10, lastOffset.get());
-            if (firstStatus == CANCEL_BEFORE_DECODE) assertEquals(body.length, lastOffset.get());
+            if (firstStatus == CANCEL_BEFORE_DECODE) assertEquals(wireBody.length, lastOffset.get());
             assertEquals(expectedRequests, requests.get());
         } finally {
             new File(root, "read-only").setWritable(true);

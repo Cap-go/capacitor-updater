@@ -292,6 +292,11 @@ public class Logger {
 
     @NonNull
     static String capWebViewLogPayload(@NonNull String payload) {
+        // UTF-8 needs at most three bytes per UTF-16 code unit (four per surrogate pair).
+        if (payload.length() <= MAX_WEBVIEW_LOG_PAYLOAD_CHARS / 3) {
+            return payload;
+        }
+
         CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE);

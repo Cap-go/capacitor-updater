@@ -694,7 +694,7 @@ public class DownloadService extends Worker {
             }
             response = call.execute();
             shouldCloseResponse = true;
-            if (isStopped()) {
+            if (isStopped() || shouldStop.getAsBoolean()) {
                 call.cancel();
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
@@ -1060,24 +1060,77 @@ public class DownloadService extends Worker {
         }
     }
 
-    static long builtinAssetLength(final AssetManager assets, final String assetPath) throws IOException {
-        try (android.content.res.AssetFileDescriptor afd = assets.openFd(assetPath)) {
-            return afd.getLength();
-        } catch (IOException openFdFailed) {
-            // Compressed APK assets cannot use openFd(); length is still the uncompressed byte count.
-            try (InputStream in = assets.open(assetPath)) {
-                final long fromAvailable = in.available();
-                if (fromAvailable > 0) {
-                    return fromAvailable;
-                }
-                long total = 0;
-                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
-                int read;
-                while ((read = in.read(buffer)) != -1) {
-                    total += read;
-                }
-                return total;
+    private static final Object COMPRESSED_EXT_LOCK = new Object();
+    private static volatile java.lang.ref.WeakReference<AssetManager> compressedExtAssetsRef;
+    private static volatile Set<String> compressedAssetExtensions = java.util.Collections.emptySet();
+
+    private static String assetExtensionKey(final String assetPath) {
+        if (assetPath == null) {
+            return null;
+        }
+        final int slash = assetPath.lastIndexOf('/');
+        final int dot = assetPath.lastIndexOf('.');
+        if (dot <= slash || dot + 1 >= assetPath.length()) {
+            return "";
+        }
+        return assetPath.substring(dot + 1).toLowerCase(java.util.Locale.US);
+    }
+
+    private static boolean isKnownCompressedExtension(final AssetManager assets, final String ext) {
+        if (assets == null || ext == null) {
+            return false;
+        }
+        final java.lang.ref.WeakReference<AssetManager> ref = compressedExtAssetsRef;
+        return ref != null && ref.get() == assets && compressedAssetExtensions.contains(ext);
+    }
+
+    private static void markCompressedExtension(final AssetManager assets, final String ext) {
+        if (assets == null || ext == null) {
+            return;
+        }
+        synchronized (COMPRESSED_EXT_LOCK) {
+            final java.lang.ref.WeakReference<AssetManager> ref = compressedExtAssetsRef;
+            if (ref == null || ref.get() != assets) {
+                compressedExtAssetsRef = new java.lang.ref.WeakReference<>(assets);
+                compressedAssetExtensions = java.util.concurrent.ConcurrentHashMap.newKeySet();
             }
+            compressedAssetExtensions.add(ext);
+        }
+    }
+
+    private static long streamAssetLength(final InputStream in) throws IOException {
+        final long fromAvailable = in.available();
+        if (fromAvailable > 0) {
+            return fromAvailable;
+        }
+        final int first = in.read();
+        if (first == -1) {
+            return 0L;
+        }
+        long total = 1L;
+        final byte[] buffer = new byte[8192];
+        int read;
+        while ((read = in.read(buffer)) != -1) {
+            total += read;
+        }
+        return total;
+    }
+
+    static long builtinAssetLength(final AssetManager assets, final String assetPath) throws IOException {
+        final String ext = assetExtensionKey(assetPath);
+        if (!isKnownCompressedExtension(assets, ext)) {
+            try (android.content.res.AssetFileDescriptor afd = assets.openFd(assetPath)) {
+                return afd.getLength();
+            } catch (IOException openFdFailed) {
+                // Compressed APK assets cannot use openFd(); length is still the uncompressed byte count.
+                try (InputStream in = assets.open(assetPath)) {
+                    markCompressedExtension(assets, ext);
+                    return streamAssetLength(in);
+                }
+            }
+        }
+        try (InputStream in = assets.open(assetPath)) {
+            return streamAssetLength(in);
         }
     }
 
@@ -1116,6 +1169,15 @@ public class DownloadService extends Worker {
     }
 
     static boolean copyStreamUnchecked(final InputStream input, final File dest, final BooleanSupplier shouldStop) throws IOException {
+        return copyStreamUnchecked(input, dest, shouldStop, -1);
+    }
+
+    static boolean copyStreamUnchecked(
+        final InputStream input,
+        final File dest,
+        final BooleanSupplier shouldStop,
+        final long sizeHint
+    ) throws IOException {
         if (shouldStopTransfer(shouldStop)) {
             throw new IOException(DOWNLOAD_STOPPED_ERROR);
         }
@@ -1129,7 +1191,7 @@ public class DownloadService extends Worker {
         final File tempFile = File.createTempFile("capgo_asset_", ".tmp", parent);
         try {
             try (FileOutputStream outStream = new FileOutputStream(tempFile)) {
-                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes()];
+                final byte[] buffer = new byte[CryptoCipher.ioBufferBytes(sizeHint)];
                 int length;
                 while ((length = input.read(buffer)) != -1) {
                     if (shouldStopTransfer(shouldStop)) {
@@ -1151,6 +1213,21 @@ public class DownloadService extends Worker {
         return tryCopyBuiltinAsset(assets, fileName, dest, expectedHash, null);
     }
 
+    private static boolean isBuiltinHashMismatch(
+        final AssetManager assets,
+        final String assetPath,
+        final BuiltinHashEntry entry,
+        final String expectedHash
+    ) {
+        if (entry == null || expectedHash == null || entry.hash.equalsIgnoreCase(expectedHash)) {
+            return false;
+        }
+        final boolean knownCompressed = isKnownCompressedExtension(assets, assetExtensionKey(assetPath));
+        return (
+            (entry.size < 0 || !knownCompressed) && Boolean.FALSE.equals(builtinHashVerdictForEntry(assets, assetPath, entry, expectedHash))
+        );
+    }
+
     static boolean tryCopyBuiltinAsset(
         final AssetManager assets,
         final String fileName,
@@ -1163,12 +1240,8 @@ public class DownloadService extends Worker {
         }
         try {
             final String assetPath = resolveBuiltinAssetPath(fileName);
-            BuiltinHashEntry entry = builtinHashes(assets).get(assetPath.substring("public/".length()));
-            if (
-                entry != null &&
-                !entry.hash.equalsIgnoreCase(expectedHash) &&
-                Boolean.FALSE.equals(builtinHashVerdictForEntry(assets, assetPath, entry, expectedHash))
-            ) {
+            final BuiltinHashEntry entry = builtinHashes(assets).get(assetPath.substring("public/".length()));
+            if (isBuiltinHashMismatch(assets, assetPath, entry, expectedHash)) {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
@@ -1179,7 +1252,7 @@ public class DownloadService extends Worker {
                     if (!verdict) return false;
                 }
                 return verdict != null
-                    ? copyStreamUnchecked(in, dest, shouldStop)
+                    ? copyStreamUnchecked(in, dest, shouldStop, entry.size)
                     : copyStreamIfChecksumMatches(in, dest, expectedHash, shouldStop);
             }
         } catch (IOException e) {
@@ -1193,13 +1266,13 @@ public class DownloadService extends Worker {
         }
         try {
             final String assetPath = resolveBuiltinAssetPath(fileName);
-            final Boolean verdict = builtinHashVerdict(assets, assetPath, expectedHash);
-            if (Boolean.FALSE.equals(verdict)) {
+            final BuiltinHashEntry entry = builtinHashes(assets).get(assetPath.substring("public/".length()));
+            if (isBuiltinHashMismatch(assets, assetPath, entry, expectedHash)) {
                 return false;
             }
             try (InputStream in = assets.open(assetPath)) {
-                if (verdict != null) {
-                    return verdict;
+                if (entry != null && (entry.size < 0 || (entry.size > 0 && in.available() == entry.size))) {
+                    return entry.hash.equalsIgnoreCase(expectedHash);
                 }
                 return expectedHash.equalsIgnoreCase(CryptoCipher.calcChecksum(in));
             }
@@ -1602,17 +1675,21 @@ public class DownloadService extends Worker {
             AssetManager assets = getApplicationContext().getAssets();
 
             // Ensure directories are created
-            if (!destFolder.exists() && !destFolder.mkdirs()) {
+            final boolean freshDest = !destFolder.exists() && destFolder.mkdirs();
+            if (!freshDest && !destFolder.isDirectory()) {
                 throw new IOException("Failed to create destination directory: " + destFolder.getAbsolutePath());
             }
-            cleanupOrphanedAssetTemps(destFolder);
+            if (!freshDest) {
+                cleanupOrphanedAssetTemps(destFolder);
+            }
             if (!cacheFolder.exists() && !cacheFolder.mkdirs()) {
                 throw new IOException("Failed to create cache directory: " + cacheFolder.getAbsolutePath());
             }
 
             recoverPlainTransfers(cacheFolder, getId().toString());
             final File canonicalDest = destFolder.getCanonicalFile();
-            final File canonicalBuiltin = builtinFolder.getCanonicalFile();
+            final boolean hasBuiltinFolder = builtinFolder.isDirectory();
+            final File canonicalBuiltin = hasBuiltinFolder ? builtinFolder.getCanonicalFile() : null;
             int totalFiles = manifest.length();
             final AtomicBoolean hasError = new AtomicBoolean(false);
             final AtomicBoolean busyPartial = new AtomicBoolean(false);
@@ -1672,8 +1749,10 @@ public class DownloadService extends Worker {
                 File targetFile;
                 File builtinFile;
                 try {
-                    targetFile = CapgoUpdater.resolveInsideCanonicalBase(canonicalDest, targetFileName);
-                    builtinFile = CapgoUpdater.resolveInsideCanonicalBase(canonicalBuiltin, targetFileName);
+                    targetFile = freshDest
+                        ? CapgoUpdater.resolveInsideFreshCanonicalBase(canonicalDest, targetFileName)
+                        : CapgoUpdater.resolveInsideCanonicalBase(canonicalDest, targetFileName);
+                    builtinFile = hasBuiltinFolder ? CapgoUpdater.resolveInsideCanonicalBase(canonicalBuiltin, targetFileName) : null;
                     if (!seenTargets.add(targetFile.getPath())) {
                         logger.error("Duplicate manifest target path: " + fileName);
                         sendStatsAsync("manifest_path_fail", version + ":" + fileName);
@@ -1798,10 +1877,15 @@ public class DownloadService extends Worker {
                                 busyPartial.set(true);
                                 return;
                             }
-                            if (logger != null) logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
-                            recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
+                            // Before the early return: a bad file counts even when another file failed first.
                             if (isVerificationFailure(e)) manifestVerificationFailed = true;
+                            // Only the first terminal failure owns the diagnostic. Cancel peers even if
+                            // the coordinator is still waiting on an earlier file in submission order.
+                            if (isStopped() || !runCancelled.compareAndSet(false, true)) return;
                             hasError.set(true);
+                            cancelActiveCalls();
+                            recordManifestFileFailure(summary, failedFiles, task.fileName, "process_file", e);
+                            if (logger != null) logger.error("Error processing file: " + task.fileName + " " + e.getMessage());
                         }
                     });
                     futures.add(future);
@@ -2914,7 +2998,6 @@ public class DownloadService extends Worker {
                         InputStream body = responseBody.byteStream();
                         boolean freshTransfer = !shouldAppendHttpBody(writeCode, existing);
                         boolean canInline =
-                            (isBrotli || decryptionSession.isEncrypted()) &&
                             existing == 0 &&
                             !resumed &&
                             writeCode == HttpURLConnection.HTTP_OK &&
@@ -2922,25 +3005,30 @@ public class DownloadService extends Worker {
                         if (canInline) {
                             final File[] spilledFresh = new File[1];
                             final MessageDigest[] spilledDigest = new MessageDigest[1];
-                            byte[] inlineBuf = readInlineOrSpill(
-                                body,
-                                contentLength,
-                                transferMaxBytes,
-                                shouldStop,
-                                (spilledBytes, spilledLen) -> {
-                                    // Spill to disk when the response exceeds the inline cap.
-                                    File spillDest;
-                                    if (!isBrotli && !decryptionSession.isEncrypted()) {
-                                        spilledFresh[0] = newPlainTransfer(partial);
-                                        spillDest = spilledFresh[0];
-                                    } else {
-                                        spillDest = partial;
+                            final byte[] inlineBuf;
+                            try {
+                                inlineBuf = readInlineOrSpill(
+                                    body,
+                                    contentLength,
+                                    transferMaxBytes,
+                                    shouldStop,
+                                    (spilledBytes, spilledLen) -> {
+                                        // Spill to disk when the response exceeds the inline cap.
+                                        File spillDest;
+                                        if (!isBrotli && !decryptionSession.isEncrypted()) {
+                                            spilledFresh[0] = newPlainTransfer(partial);
+                                            spillDest = spilledFresh[0];
+                                        } else {
+                                            spillDest = partial;
+                                        }
+                                        spilledDigest[0] = CryptoCipher.acquireSha256();
+                                        return new SpillTarget(spillDest, spilledDigest[0]);
                                     }
-                                    spilledDigest[0] = CryptoCipher.acquireSha256();
-                                    return new SpillTarget(spillDest, spilledDigest[0]);
-                                }
-                            );
-                            fresh = spilledFresh[0];
+                                );
+                            } finally {
+                                // Hand ownership to finishPlainTransfer even when the spill fails.
+                                fresh = spilledFresh[0];
+                            }
                             plainDigest = spilledDigest[0];
                             if (inlineBuf != null) {
                                 inlineBytes = inlineBuf;
@@ -3015,8 +3103,9 @@ public class DownloadService extends Worker {
                 throw new IOException(DOWNLOAD_STOPPED_ERROR);
             }
 
+            boolean needDecrypt = decryptionSession.isEncrypted();
             boolean permitAcquired = false;
-            if (decodeSemaphore != null) {
+            if (decodeSemaphore != null && (needDecrypt || isBrotli)) {
                 try {
                     decodeSemaphore.acquire();
                     permitAcquired = true;
@@ -3029,7 +3118,6 @@ public class DownloadService extends Worker {
                 if (shouldStopTransfer(shouldStop)) {
                     throw new IOException(DOWNLOAD_STOPPED_ERROR);
                 }
-                boolean needDecrypt = decryptionSession.isEncrypted();
                 File source = fresh == null ? partial : fresh;
                 String streamedWireSha256 = plainDigest != null ? CryptoCipher.digestToHex(plainDigest) : null;
                 if (needDecrypt) {
@@ -3332,28 +3420,40 @@ public class DownloadService extends Worker {
         BooleanSupplier shouldStop,
         SpillOpener spillOpener
     ) throws IOException {
-        int initialCap = contentLength >= 0 ? Math.max(0, (int) contentLength) : 16 * 1024;
+        int initialCap = contentLength >= 0 ? (int) Math.min(contentLength, MANIFEST_INLINE_MAX_BYTES) : 4 * 1024;
         byte[] buf = new byte[initialCap];
         int len = 0;
-        byte[] readScratch = new byte[Math.min(MANIFEST_INLINE_MAX_BYTES, Math.max(16 * 1024, initialCap > 0 ? initialCap : 16 * 1024))];
         boolean spilled = false;
         try {
             while (true) {
                 if (shouldStopTransfer(shouldStop)) {
                     throw new IOException(DOWNLOAD_STOPPED_ERROR);
                 }
-                int n = body.read(readScratch);
+                if (len < buf.length) {
+                    int n = body.read(buf, len, buf.length - len);
+                    if (shouldStopTransfer(shouldStop)) {
+                        throw new IOException(DOWNLOAD_STOPPED_ERROR);
+                    }
+                    if (n == -1) {
+                        return len == buf.length ? buf : Arrays.copyOf(buf, len);
+                    }
+                    if (maxBytes > 0 && (long) len + n > maxBytes) {
+                        throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
+                    }
+                    len += n;
+                    continue;
+                }
+                int extra = body.read();
                 if (shouldStopTransfer(shouldStop)) {
                     throw new IOException(DOWNLOAD_STOPPED_ERROR);
                 }
-                if (n == -1) {
-                    if (len == buf.length) return buf;
-                    return Arrays.copyOf(buf, len);
+                if (extra == -1) {
+                    return buf;
                 }
-                if (maxBytes > 0 && (long) len + n > maxBytes) {
+                if (maxBytes > 0 && (long) len + 1 > maxBytes) {
                     throw new IOException("File exceeds maximum uncompressed size (" + maxBytes + " bytes)");
                 }
-                if (len + n > MANIFEST_INLINE_MAX_BYTES) {
+                if (len >= MANIFEST_INLINE_MAX_BYTES) {
                     SpillTarget target = spillOpener.open(buf, len);
                     spilled = true;
                     try (FileOutputStream fos = new FileOutputStream(target.file, false)) {
@@ -3361,9 +3461,10 @@ public class DownloadService extends Worker {
                             fos.write(buf, 0, len);
                             target.digest.update(buf, 0, len);
                         }
-                        fos.write(readScratch, 0, n);
-                        target.digest.update(readScratch, 0, n);
-                        long written = (long) len + n;
+                        byte extraByte = (byte) extra;
+                        fos.write(extraByte);
+                        target.digest.update(extraByte);
+                        long written = (long) len + 1;
                         byte[] diskBuf = new byte[CryptoCipher.ioBufferBytes()];
                         while (true) {
                             if (shouldStopTransfer(shouldStop)) {
@@ -3384,12 +3485,9 @@ public class DownloadService extends Worker {
                     }
                     return null;
                 }
-                if (len + n > buf.length) {
-                    int nextCap = Math.min(MANIFEST_INLINE_MAX_BYTES, Math.max(buf.length * 2, len + n));
-                    buf = Arrays.copyOf(buf, nextCap);
-                }
-                System.arraycopy(readScratch, 0, buf, len, n);
-                len += n;
+                int nextCap = Math.min(MANIFEST_INLINE_MAX_BYTES, Math.max(Math.max(buf.length * 2, 4 * 1024), len + 1));
+                buf = Arrays.copyOf(buf, nextCap);
+                buf[len++] = (byte) extra;
             }
         } catch (IOException e) {
             if (spilled) throw e;
@@ -3857,7 +3955,10 @@ public class DownloadService extends Worker {
         }
     }
 
-    /** Regular file at the manifest path inside the installed bundle, or {@code null}. Symlinks are never followed. */
+    /**
+     * Regular file at the manifest path inside the installed bundle, or {@code null}. Symlinks are never followed.
+     * Files over the manifest size limit are rejected here, so the size API and the update agree on what is reusable.
+     */
     static File resolveCurrentBundleFile(final File bundleRoot, final String fileName) {
         if (bundleRoot == null || fileName == null) {
             return null;
@@ -3865,7 +3966,11 @@ public class DownloadService extends Worker {
         try {
             final String name = fileName.endsWith(".br") ? fileName.substring(0, fileName.length() - 3) : fileName;
             final File resolved = CapgoUpdater.resolveInsideCanonicalBase(bundleRoot, name);
-            return resolved.equals(new File(bundleRoot, name)) && resolved.isFile() ? resolved : null;
+            final boolean reusable =
+                resolved.equals(new File(bundleRoot, name)) &&
+                resolved.isFile() &&
+                resolved.length() <= MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES;
+            return reusable ? resolved : null;
         } catch (IOException invalid) {
             return null;
         }
@@ -3886,7 +3991,7 @@ public class DownloadService extends Worker {
             return false;
         }
         final File source = resolveCurrentBundleFile(bundleRoot, fileName);
-        if (source == null || source.length() > MAX_MANIFEST_FILE_UNCOMPRESSED_BYTES) {
+        if (source == null) {
             return false;
         }
         try (InputStream input = new FileInputStream(source)) {

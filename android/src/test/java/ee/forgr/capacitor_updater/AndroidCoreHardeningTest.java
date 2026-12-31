@@ -30,6 +30,7 @@ import androidx.work.Data;
 import androidx.work.WorkInfo;
 import androidx.work.WorkManager;
 import androidx.work.WorkerParameters;
+import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginConfig;
 import com.google.common.util.concurrent.ListenableFuture;
 import java.io.ByteArrayInputStream;
@@ -523,6 +524,143 @@ public class AndroidCoreHardeningTest {
         assertSame(manifest, DataManager.getInstance().getManifest("dl-peek-1"));
         DataManager.getInstance().clearManifest("dl-peek-1");
         assertNull(DataManager.getInstance().getManifest("dl-peek-1"));
+    }
+
+    @Test
+    public void terminalManifestFailureCancelsBlockedPeerWithoutReportingAnotherFailure() throws Exception {
+        DownloadService.setHttpsOnly(false);
+        Logger logger = mock(Logger.class);
+        DownloadService.setLogger(logger);
+        Context context = RuntimeEnvironment.getApplication();
+        WorkerParameters params = mock(WorkerParameters.class);
+        when(params.getId()).thenReturn(UUID.randomUUID());
+        when(params.getInputData()).thenReturn(Data.EMPTY);
+        when(params.getProgressUpdater()).thenReturn(mock(androidx.work.ProgressUpdater.class));
+        DownloadService worker = new DownloadService(context, params);
+        File cache = new File(context.getCacheDir(), "capgo_downloads");
+        assertTrue(cache.isDirectory() || cache.mkdirs());
+        byte[] complete = "savedtail".getBytes(StandardCharsets.UTF_8);
+        String hash = CryptoCipher.sha256Hex(complete, 0, complete.length);
+        File partial = DownloadService.manifestPartialFile(cache, worker.getId().toString(), hash, "slow.js");
+        Files.writeString(partial.toPath(), "saved");
+
+        CountDownLatch requested = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicReference<String> range = new AtomicReference<>();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (
+            TestHttpServer slow = new TestHttpServer((line, headers, out) -> {
+                range.set(headers.get("range"));
+                requested.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            TestHttpServer missing = new TestHttpServer((line, headers, out) -> {
+                try {
+                    requested.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            });
+            TestHttpServer retry = new TestHttpServer((line, headers, out) -> {
+                range.set(headers.get("range"));
+                out.write(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-8/9\r\nContent-Length: 4\r\n\r\ntail".getBytes(
+                        StandardCharsets.US_ASCII
+                    )
+                );
+            })
+        ) {
+            JSONArray manifest = new JSONArray()
+                .put(new JSONObject().put("file_name", "slow.js").put("file_hash", hash).put("download_url", slow.url()))
+                .put(new JSONObject().put("file_name", "missing.js").put("file_hash", hash).put("download_url", missing.url()));
+            Method method = DownloadService.class.getDeclaredMethod(
+                "handleManifestDownload",
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                String.class,
+                JSONArray.class
+            );
+            method.setAccessible(true);
+            // The first future cannot finish until the second task cancels its call.
+            Future<InvocationTargetException> failure = executor.submit(() ->
+                assertThrows(InvocationTargetException.class, () ->
+                    method.invoke(worker, "id12345678", temporary.getRoot().getAbsolutePath(), "dest", "1.0.0", "", "", manifest)
+                )
+            );
+            assertTrue(requested.await(5, TimeUnit.SECONDS));
+            assertTrue(failure.get(5, TimeUnit.SECONDS).getCause().getMessage().contains("One or more files failed"));
+            assertEquals("bytes=5-", range.get());
+            assertEquals("saved", Files.readString(partial.toPath()));
+            verify(logger).error(org.mockito.ArgumentMatchers.startsWith("Error processing file: missing.js "));
+            verify(logger, times(1)).error(org.mockito.ArgumentMatchers.startsWith("Error processing file: "));
+
+            // Retry under the same WorkManager ID. The peer must have released its partial.
+            range.set(null);
+            manifest.remove(1);
+            manifest.getJSONObject(0).put("download_url", retry.url());
+            method.invoke(
+                new DownloadService(context, params),
+                "id12345678",
+                temporary.getRoot().getAbsolutePath(),
+                "dest",
+                "1.0.0",
+                "",
+                "",
+                manifest
+            );
+            assertEquals("bytes=5-", range.get());
+            assertEquals("savedtail", Files.readString(new File(temporary.getRoot(), "dest/slow.js").toPath()));
+            assertFalse(partial.exists());
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void manifestCancellationGuardsRegistrationAndResponseHandoff() throws Exception {
+        DownloadService worker = new DownloadService(RuntimeEnvironment.getApplication(), mock(WorkerParameters.class));
+        Method execute = DownloadService.class.getDeclaredMethod(
+            "executeTrackedCall",
+            Call.class,
+            java.util.function.BooleanSupplier.class
+        );
+        execute.setAccessible(true);
+
+        // A cancellation sweep can finish between the initial check and registration.
+        Call late = mock(Call.class);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        java.util.function.BooleanSupplier duringRegistration = () -> cancelled.getAndSet(true);
+        InvocationTargetException before = assertThrows(InvocationTargetException.class, () ->
+            execute.invoke(worker, late, duringRegistration)
+        );
+        assertEquals("download_stopped", before.getCause().getMessage());
+        verify(late).cancel();
+        verify(late, times(0)).execute();
+
+        // OkHttp can still return headers when cancellation races with execute().
+        cancelled.set(false);
+        Call inFlight = mock(Call.class);
+        Response response = mock(Response.class);
+        when(inFlight.execute()).thenAnswer((invocation) -> {
+            cancelled.set(true);
+            return response;
+        });
+        java.util.function.BooleanSupplier duringRequest = cancelled::get;
+        InvocationTargetException after = assertThrows(InvocationTargetException.class, () ->
+            execute.invoke(worker, inFlight, duringRequest)
+        );
+        assertEquals("download_stopped", after.getCause().getMessage());
+        verify(inFlight).cancel();
+        verify(response).close();
     }
 
     @Test
@@ -1168,7 +1306,9 @@ public class AndroidCoreHardeningTest {
                 .when(() -> androidx.work.WorkManager.initialize(any(Context.class), any(androidx.work.Configuration.class)))
                 .thenThrow(new IllegalStateException("already initialized"));
             androidx.work.WorkManager mockWm = mock(androidx.work.WorkManager.class);
-            when(mockWm.getWorkInfosByTag(anyString())).thenThrow(new RuntimeException("workmanager boom"));
+            when(mockWm.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.anyUnfinishedTagQuery())).thenThrow(
+                new RuntimeException("workmanager boom")
+            );
             wmStatic.when(() -> androidx.work.WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
 
             // Should not throw NPE when logger is null even if WorkManager throws; fails closed (true) on error
@@ -1224,6 +1364,51 @@ public class AndroidCoreHardeningTest {
         assertTrue(err.getCause().getMessage().contains("maximum uncompressed size"));
         assertFalse("targetDirectory must be cleaned up on directory inflation failure", bombTarget.exists());
         updater.shutdown(false);
+    }
+
+    @Test
+    public void setNextNotifiesListenersWithBundleAsJSObject() throws Exception {
+        File docs = temporary.newFolder("docs-set-next-payload");
+        File bundleDir = new File(new File(docs, "versions"), "nextPayl01");
+        assertTrue(bundleDir.mkdirs());
+        assertTrue(new File(bundleDir, "index.html").createNewFile());
+
+        SharedPreferences prefs = mock(SharedPreferences.class);
+        SharedPreferences.Editor editor = mock(SharedPreferences.Editor.class);
+        when(editor.putString(anyString(), anyString())).thenReturn(editor);
+        when(editor.commit()).thenReturn(true);
+        BundleInfo existing = new BundleInfo("nextPayl01", "1.2.3", BundleStatus.SUCCESS, new Date(), "");
+        when(prefs.getString("nextPayl01_info", "")).thenReturn(existing.toString());
+        when(prefs.getString("serverBasePath", "public")).thenReturn("public");
+        when(prefs.edit()).thenReturn(editor);
+
+        List<String> events = new ArrayList<>();
+        AtomicReference<Map<String, Object>> payload = new AtomicReference<>();
+        CapgoUpdater updater = new CapgoUpdater(new Logger("test")) {
+            @Override
+            void notifyListeners(final String id, final Map<String, Object> res) {
+                events.add(id);
+                payload.set(res);
+            }
+        };
+        updater.documentsDir = docs;
+        updater.prefs = prefs;
+        updater.CAP_SERVER_PATH = "serverBasePath";
+
+        try {
+            assertTrue(updater.setNextBundle("nextPayl01"));
+
+            assertEquals(Collections.singletonList("setNext"), events);
+            // A raw Map is stringified by the Capacitor bridge instead of reaching JS as an object.
+            Object bundle = payload.get().get("bundle");
+            assertTrue("setNext bundle payload must be a JSObject", bundle instanceof JSObject);
+            JSObject bundleJson = (JSObject) bundle;
+            assertEquals("nextPayl01", bundleJson.getString("id"));
+            assertEquals("1.2.3", bundleJson.getString("version"));
+            assertEquals("pending", bundleJson.getString("status"));
+        } finally {
+            updater.shutdown(false);
+        }
     }
 
     @Test
@@ -1751,7 +1936,7 @@ public class AndroidCoreHardeningTest {
             @SuppressWarnings("unchecked")
             ListenableFuture<List<WorkInfo>> timedOutFuture = mock(ListenableFuture.class);
             when(timedOutFuture.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException("wm slow"));
-            when(mockWm.getWorkInfosByTag("2.5.0")).thenReturn(timedOutFuture);
+            when(mockWm.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery("2.5.0"))).thenReturn(timedOutFuture);
             wmStatic.when(() -> WorkManager.getInstance(any(Context.class))).thenReturn(mockWm);
 
             assertEquals(
@@ -1857,7 +2042,7 @@ public class AndroidCoreHardeningTest {
         WorkManager manager = mock(WorkManager.class);
         ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
         ListenableFuture<List<WorkInfo>> legacy = mock(ListenableFuture.class);
-        when(manager.getWorkInfosByTag(version)).thenReturn(snapshot);
+        when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(version))).thenReturn(snapshot);
         when(manager.getWorkInfosForUniqueWork("bundle_release_ios_stable")).thenReturn(legacy);
         TimeoutException timeout = new TimeoutException("legacy unavailable");
         when(legacy.get(any(Long.class), any(TimeUnit.class))).thenThrow(timeout);
@@ -1949,7 +2134,7 @@ public class AndroidCoreHardeningTest {
             work.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
             when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
-            when(manager.getWorkInfosByTag(anyString())).thenReturn(query);
+            when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.anyUnfinishedTagQuery())).thenReturn(query);
             when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(new MutableLiveData<>());
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
             org.mockito.ArgumentCaptor<androidx.work.OneTimeWorkRequest> request = org.mockito.ArgumentCaptor.forClass(
@@ -2182,7 +2367,7 @@ public class AndroidCoreHardeningTest {
         CompletableFuture<BundleInfo> waiter = new CompletableFuture<>();
         WorkManager manager = mock(WorkManager.class);
         ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
-        when(manager.getWorkInfosByTag(version)).thenReturn(snapshot);
+        when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(version))).thenReturn(snapshot);
         MutableLiveData<List<WorkInfo>> live = new MutableLiveData<>();
         when(manager.getWorkInfosForUniqueWorkLiveData(anyString())).thenReturn(live);
         var cancel = mock(androidx.work.Operation.class);
@@ -2279,7 +2464,7 @@ public class AndroidCoreHardeningTest {
             when(empty.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
             when(manager.getWorkInfosForUniqueWork(DownloadWorkerManager.uniqueDownloadName(id, "1.2.3"))).thenReturn(empty);
         }
-        when(manager.getWorkInfosByTag("1.2.3")).thenReturn(snapshot);
+        when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery("1.2.3"))).thenReturn(snapshot);
         var cancellation = mock(androidx.work.Operation.class);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> cancelled = mock(ListenableFuture.class);
         when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
@@ -2460,7 +2645,7 @@ public class AndroidCoreHardeningTest {
             when(current.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
             when(manager.getWorkInfosForUniqueWork(DownloadWorkerManager.uniqueDownloadName(id, "1.2.3"))).thenReturn(current);
         }
-        when(manager.getWorkInfosByTag("1.2.3")).thenReturn(snapshot);
+        when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery("1.2.3"))).thenReturn(snapshot);
         androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
         ListenableFuture<androidx.work.Operation.State.SUCCESS> delayed = mock(ListenableFuture.class);
         when(manager.cancelWorkById(uuid)).thenReturn(cancellation);
@@ -2622,7 +2807,7 @@ public class AndroidCoreHardeningTest {
             data.setManifest(id, next);
             if ("late".equals(cancel) || lateSuccess || failedLookup) {
                 ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
-                when(manager.getWorkInfosByTag("1.2.3")).thenReturn(snapshot);
+                when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery("1.2.3"))).thenReturn(snapshot);
                 WorkInfo first = mock(WorkInfo.class);
                 UUID original = keptZip ? UUID.randomUUID() : request.getValue().getId();
                 when(first.getId()).thenReturn(original);
@@ -2666,7 +2851,7 @@ public class AndroidCoreHardeningTest {
                     var completion = org.mockito.ArgumentCaptor.forClass(Runnable.class);
                     verify(delayed).addListener(completion.capture(), any());
                     assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
-                    verify(manager).getWorkInfosByTag("1.2.3");
+                    verify(manager).getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery("1.2.3"));
                     Field executorField = DownloadWorkerManager.class.getDeclaredField("cancelExecutor");
                     executorField.setAccessible(true);
                     ((java.util.concurrent.ExecutorService) executorField.get(null)).submit(() -> {}).get(3, TimeUnit.SECONDS);
@@ -2696,11 +2881,13 @@ public class AndroidCoreHardeningTest {
                     else if ("bundle".equals(cancel)) DownloadWorkerManager.cancelBundleDownload(context, id, "1.2.3");
                     else if ("timeout".equals(cancel)) {
                         ListenableFuture<List<WorkInfo>> timeout = mock(ListenableFuture.class);
-                        when(manager.getWorkInfosByTag("1.2.3")).thenReturn(timeout);
+                        when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery("1.2.3"))).thenReturn(
+                            timeout
+                        );
                         when(timeout.get(any(Long.class), any(TimeUnit.class))).thenThrow(new TimeoutException());
                         assertFalse(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, "1.2.3"));
                     } else {
-                        when(manager.getWorkInfosByTag(cancel)).thenReturn(query);
+                        when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(cancel))).thenReturn(query);
                         assertTrue(DownloadWorkerManager.cancelVersionDownloadAndAwait(context, cancel));
                     }
                     if ("all".equals(cancel) || "bundle".equals(cancel)) assertEquals(0, done.getCount());
@@ -3861,7 +4048,7 @@ public class AndroidCoreHardeningTest {
             verify(result).addListener(listener.capture(), any());
             if (crossing) {
                 ListenableFuture<List<WorkInfo>> snapshot = mock(ListenableFuture.class);
-                when(manager.getWorkInfosByTag("1.2.3")).thenReturn(snapshot);
+                when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery("1.2.3"))).thenReturn(snapshot);
                 when(snapshot.get(any(Long.class), any(TimeUnit.class))).thenAnswer((inv) -> {
                     listener.getValue().run();
                     when(finished.getState()).thenReturn(WorkInfo.State.SUCCEEDED);
@@ -4518,7 +4705,7 @@ public class AndroidCoreHardeningTest {
         var listener = org.mockito.ArgumentCaptor.forClass(Runnable.class);
         when(idle.get()).thenReturn(List.of());
         var digest = new AtomicReference<String>();
-        when(manager.getWorkInfosByTag(id)).thenAnswer((inv) -> {
+        when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(id))).thenAnswer((inv) -> {
             // The query has sampled idle. Change ownership before it returns its future.
             if (digest.get() == null) {
                 data.setManifest(id, new JSONArray().put("current"));
@@ -4796,7 +4983,7 @@ public class AndroidCoreHardeningTest {
             managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
             when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
-            when(manager.getWorkInfosByTag(id)).thenReturn(query);
+            when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(id))).thenReturn(query);
             androidx.work.Operation operation = mock(androidx.work.Operation.class);
             ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
             when(operation.getResult()).thenReturn(done);
@@ -5007,7 +5194,7 @@ public class AndroidCoreHardeningTest {
             managers.when(() -> WorkManager.getInstance(context)).thenReturn(manager);
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
             when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(query);
-            when(manager.getWorkInfosByTag(id)).thenReturn(query);
+            when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(id))).thenReturn(query);
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
             androidx.work.Operation operation = mock(androidx.work.Operation.class);
             ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
@@ -5122,7 +5309,7 @@ public class AndroidCoreHardeningTest {
             WorkInfo pending = mock(WorkInfo.class);
             when(pending.getState()).thenReturn(WorkInfo.State.ENQUEUED);
             ListenableFuture<List<WorkInfo>> remaining = mock(ListenableFuture.class);
-            when(manager.getWorkInfosByTag(id)).thenReturn(remaining);
+            when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(id))).thenReturn(remaining);
             when(remaining.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(pending));
             assertTrue(DownloadWorkerManager.cancelBundleDownloadAndAwait(context, id, "1.0"));
             assertNotNull(data.loadManifest(context, id, saved));
@@ -5149,7 +5336,7 @@ public class AndroidCoreHardeningTest {
             when(cancellation.getResult()).thenReturn(mock(ListenableFuture.class));
             when(manager.cancelUniqueWork("bundle_" + selected + "_" + version)).thenReturn(cancellation);
             ListenableFuture<List<WorkInfo>> remaining = mock(ListenableFuture.class);
-            when(manager.getWorkInfosByTag(selected)).thenReturn(remaining);
+            when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(selected))).thenReturn(remaining);
             when(remaining.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
             data.setManifest(selected, new JSONArray());
             String selectedDigest = data.persistManifest(context, selected);
@@ -5191,7 +5378,7 @@ public class AndroidCoreHardeningTest {
                 );
                 ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
                 when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
-                when(manager.getWorkInfosByTag(version)).thenReturn(query);
+                when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(version))).thenReturn(query);
                 ListenableFuture<List<WorkInfo>> unrelated = mock(ListenableFuture.class);
                 when(unrelated.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
                 when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(unrelated);
@@ -5322,7 +5509,7 @@ public class AndroidCoreHardeningTest {
         when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
         ListenableFuture<List<WorkInfo>> empty = mock(ListenableFuture.class);
         when(empty.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of());
-        when(manager.getWorkInfosByTag(anyString())).thenReturn(query);
+        when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.anyUnfinishedTagQuery())).thenReturn(query);
         when(manager.getWorkInfosForUniqueWork(anyString())).thenReturn(empty);
         String name = DownloadWorkerManager.uniqueDownloadName(id, version);
         when(manager.getWorkInfosForUniqueWork(name)).thenReturn(query);
@@ -5373,7 +5560,7 @@ public class AndroidCoreHardeningTest {
             when(work.getState()).thenReturn(WorkInfo.State.RUNNING);
             when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", version, orphan, DownloadService.class.getName()));
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
-            when(manager.getWorkInfosByTag(version)).thenReturn(query);
+            when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(version))).thenReturn(query);
             ListenableFuture<List<WorkInfo>> unique = mock(ListenableFuture.class);
             when(manager.getWorkInfosForUniqueWork("bundle_" + orphan + "_" + version)).thenReturn(unique);
             when(unique.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
@@ -5520,7 +5707,7 @@ public class AndroidCoreHardeningTest {
             when(work.getState()).thenReturn(WorkInfo.State.RUNNING);
             when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", version, orphan, DownloadService.class.getName()));
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
-            when(manager.getWorkInfosByTag(version)).thenReturn(query);
+            when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(version))).thenReturn(query);
             ListenableFuture<List<WorkInfo>> unique = mock(ListenableFuture.class);
             when(manager.getWorkInfosForUniqueWork("bundle_" + orphan + "_" + version)).thenReturn(unique);
             when(unique.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(work));
@@ -5562,7 +5749,7 @@ public class AndroidCoreHardeningTest {
             assertNotNull(data.getManifest(orphan));
             assertTrue(retired.isEmpty());
             // The version can itself look like an ID. A reversed pair of tags must never authorize cleanup.
-            when(manager.getWorkInfosByTag(peer)).thenReturn(query);
+            when(manager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(peer))).thenReturn(query);
             when(work.getTags()).thenReturn(Set.of("capacitor_updater_download", peer, orphan));
             ListenableFuture<List<WorkInfo>> reversed = mock(ListenableFuture.class);
             when(manager.getWorkInfosForUniqueWork("bundle_" + orphan + "_" + peer)).thenReturn(reversed);
@@ -7225,7 +7412,7 @@ public class AndroidCoreHardeningTest {
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
             when(workManager.getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0")).thenReturn(query);
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(List.of(finished));
-            when(workManager.getWorkInfosByTag(id)).thenReturn(query);
+            when(workManager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(id))).thenReturn(query);
             when(query.get()).thenReturn(List.of(finished));
             androidx.work.Operation cancellation = mock(androidx.work.Operation.class);
             ListenableFuture<androidx.work.Operation.State.SUCCESS> done = mock(ListenableFuture.class);
@@ -7281,7 +7468,11 @@ public class AndroidCoreHardeningTest {
                 active.add(other);
             }
             ListenableFuture<List<WorkInfo>> query = mock(ListenableFuture.class);
-            when(manager.getWorkInfosByTag(params.getInputData().getString(DownloadService.ID))).thenReturn(query);
+            when(
+                manager.getWorkInfos(
+                    WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(params.getInputData().getString(DownloadService.ID))
+                )
+            ).thenReturn(query);
             when(query.get(any(Long.class), any(TimeUnit.class))).thenReturn(active);
             return new DownloadService(context, params).doWork();
         }
@@ -7563,7 +7754,7 @@ public class AndroidCoreHardeningTest {
                     assertEquals(BundleStatus.DOWNLOADING, registry.getBundleInfo(id).getStatus());
                     assertNotNull(manager.loadManifest(context, id, digest));
                     verify(workManager).getWorkInfosForUniqueWork("bundle_" + id + "_5.0.0");
-                    when(workManager.getWorkInfosByTag("5.0.0")).thenReturn(query);
+                    when(workManager.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery("5.0.0"))).thenReturn(query);
                     when(queued.getId()).thenReturn(retainedId);
                     manager.setManifest(id, manifest);
                     var kept = mock(androidx.work.WorkContinuation.class);
@@ -7808,7 +7999,7 @@ public class AndroidCoreHardeningTest {
         File docs = temporary.newFolder("two-workers");
         File cache = new File(context.getCacheDir(), "capgo_downloads");
         String id = "shared-id";
-        byte[] first = new byte[65537];
+        byte[] first = new byte[DownloadService.MANIFEST_INLINE_MAX_BYTES + 1];
         new java.util.Random(27).nextBytes(first);
         byte[] second = "second version".getBytes(StandardCharsets.UTF_8);
         var release = new java.util.concurrent.CountDownLatch(1);
@@ -8243,7 +8434,7 @@ public class AndroidCoreHardeningTest {
             assertEquals(BundleStatus.DOWNLOADING, updater.getBundleInfo(id).getStatus());
             assertEquals("capgo_manifest_" + id, updater.prefs.getString(id + CapgoUpdater.MANIFEST_DEST_SUFFIX, null));
             ListenableFuture<List<WorkInfo>> remaining = mock(ListenableFuture.class);
-            when(mockWm.getWorkInfosByTag(id)).thenReturn(remaining);
+            when(mockWm.getWorkInfos(WorkManagerActiveQueryAndDataManagerTest.unfinishedTagQuery(id))).thenReturn(remaining);
             when(remaining.get()).thenReturn(List.of());
             org.mockito.Mockito.doAnswer((inv) -> {
                 inv.<Runnable>getArgument(0).run();
@@ -9535,7 +9726,8 @@ public class AndroidCoreHardeningTest {
         File zipFile = new File(docs, "two-entries.zip");
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
             zos.putNextEntry(new ZipEntry("a.txt"));
-            zos.write("first".getBytes(StandardCharsets.UTF_8));
+            // Make the first entry large enough to advance scaled progress beyond 75%.
+            zos.write("abcdefghijklmnopqrstuvwxyz0123456789".getBytes(StandardCharsets.UTF_8));
             zos.closeEntry();
             zos.putNextEntry(new ZipEntry("b.txt"));
             zos.write("second".getBytes(StandardCharsets.UTF_8));

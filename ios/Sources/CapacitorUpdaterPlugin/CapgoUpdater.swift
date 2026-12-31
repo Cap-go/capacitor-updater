@@ -23,7 +23,7 @@ import UIKit
     #if CAPGO_UPDATER_PREVIEW
     private let PREVIEW_FALLBACK_VERSION: String = "previewFallbackVersion"
     #endif
-    private let PENDING_DELETE_IDS: String = "pendingDeleteIds"
+    private let pendingDeletes = PendingDeleteStore(defaults: .standard)
     private let TEMP_UNZIP_PREFIX: String = "capgo_unzip_"
     /// 32 files in flight on every device. Fewer leaves 2-core phones waiting on per-request latency;
     /// capping by CPU count (8 on 4 cores) was 2-4x slower on emulators limited to 2, 4 and 8 cores.
@@ -52,6 +52,7 @@ import UIKit
     private let deleteLock = NSLock()
     /// Guards every write of the stored next bundle so a compare-and-clear cannot drop a concurrent `next(B)`.
     private let nextBundleLock = NSRecursiveLock()
+    private let rejectedBelowFloorNextBundleIdKey: String = "capgo_rejected_below_floor_next_bundle_id"
     private static let retryAccountingLock = NSLock()
     private let decryptFailureLock = NSLock()
     /// Bundle IDs whose current manifest attempt hit a file decryption failure (attempt-local classification).
@@ -1551,6 +1552,15 @@ import UIKit
         }
     }
 
+    /// Pure version-floor predicate with no logging or stats side effects, for restore eligibility checks.
+    func isVersionBelowBuiltin(_ version: String) -> Bool {
+        guard self.builtinMinimum,
+              let order = CapgoSemanticVersion.compareNumericCore(version, self.versionBuild) else {
+            return false
+        }
+        return order == .orderedAscending
+    }
+
     /// `builtinMinimum`: refuse any bundle version lower than the native app version (`versionBuild`).
     /// Versions that do not parse as semver skip the check so odd native version strings never block updates.
     /// Consecutive identical rejections report one stat per updater instance; every attempt still validates and throws.
@@ -1993,8 +2003,12 @@ import UIKit
     private func unflatFolder(source: URL, dest: URL) throws -> Bool {
         let index: URL = source.appendingPathComponent("index.html")
         do {
-            let files: [String] = try FileManager.default.contentsOfDirectory(atPath: source.path)
-            if files.count == 1 && source.appendingPathComponent(files[0]).isDirectory && !FileManager.default.fileExists(atPath: index.path) {
+            // A root index rules out promotion. Still try listing unreadable roots so permission errors propagate.
+            let hasIndex = FileManager.default.fileExists(atPath: index.path)
+            let files = hasIndex && FileManager.default.isReadableFile(atPath: source.path)
+                ? []
+                : try FileManager.default.contentsOfDirectory(atPath: source.path)
+            if !hasIndex && files.count == 1 && source.appendingPathComponent(files[0]).isDirectory {
                 try FileManager.default.moveItem(at: source.appendingPathComponent(files[0]), to: dest)
                 return true
             } else {
@@ -2522,6 +2536,7 @@ import UIKit
             ? resolvedBundleDirPath
             : "\(resolvedBundleDirPath)/"
 
+        var allFilesCached = true
         for case let fileURL as URL in enumerator {
             autoreleasepool {
                 let resourceValues = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
@@ -2541,6 +2556,15 @@ import UIKit
                     return
                 }
 
+                // After the first miss we need the builtin table anyway, so avoid extra cache probes.
+                lazy var cacheFile = cacheFolder.appendingPathComponent("\(checksum)_\(fileURL.lastPathComponent)", isDirectory: false)
+                if allFilesCached {
+                    if fileManager.fileExists(atPath: cacheFile.path) {
+                        return
+                    }
+                    allFilesCached = false
+                }
+
                 // Builtin is already a permanent reuse source (see isManifestEntryAvailableLocally),
                 // so there's no need to also duplicate this file into the delta cache
                 let builtinLookupName = knownEntry?.originalFileName ?? relativePath
@@ -2554,7 +2578,7 @@ import UIKit
                     return
                 }
 
-                let cacheFile = cacheFolder.appendingPathComponent("\(checksum)_\(fileURL.lastPathComponent)")
+                // Check again on the first miss in case a download finished during the builtin lookup.
                 if fileManager.fileExists(atPath: cacheFile.path) {
                     return
                 }
@@ -2792,10 +2816,21 @@ import UIKit
     // Loaded lazily once per process; missing or invalid JSON is cached as an empty map.
     static let builtinHashesFileName = "ota-builtin-hashes.json"
     private static func isSha256Hex(_ value: String) -> Bool {
-        guard value.count == 64 else { return false }
-        let hex = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
-        return value.unicodeScalars.allSatisfy { hex.contains($0) }
+        var text = value
+        guard text.utf8.count == 64 else { return false }
+        let hex = hexBytes
+        return text.withUTF8 { bytes in
+            bytes.allSatisfy { hex[Int($0)] }
+        }
     }
+
+    private static let hexBytes: [Bool] = {
+        var table = [Bool](repeating: false, count: 256)
+        for byte in "0123456789abcdefABCDEF".utf8 {
+            table[Int(byte)] = true
+        }
+        return table
+    }()
 
     private struct BuiltinHashEntry {
         let hash: String
@@ -5196,7 +5231,7 @@ import UIKit
         if !hadRegistry && !hadFolder {
             logger.error("Cannot delete unknown bundle")
             logger.debug("Bundle ID: \(id)")
-            self.dequeuePendingDelete(id: id)
+            self.pendingDeletes.remove(id)
             return false
         }
 
@@ -5239,7 +5274,7 @@ import UIKit
             return false
         }
         UserDefaults.standard.synchronize()
-        self.dequeuePendingDelete(id: id)
+        self.pendingDeletes.remove(id)
         logger.info("Bundle deleted and confirmed gone")
         logger.debug("Version: \(deleted.getVersionName())")
         self.sendStats(action: "delete", versionName: deleted.getVersionName())
@@ -5255,7 +5290,7 @@ import UIKit
         }
         _ = self.saveBundleInfo(id: id, bundle: nil)
         UserDefaults.standard.synchronize()
-        self.dequeuePendingDelete(id: id)
+        self.pendingDeletes.remove(id)
         self.clearInterruptedDownloadBundle(bundleId: id)
     }
 
@@ -5267,7 +5302,7 @@ import UIKit
     /// delete() marks DELETING before disk work and only clears registry after confirm.
     public func drainPendingDeletes() {
         var pendingIds = Set(self.list(raw: true).filter { $0.isDeleting() }.map { $0.getId() }.filter { !$0.isEmpty })
-        pendingIds.formUnion(self.getPendingDeleteIds())
+        pendingIds.formUnion(self.pendingDeletes.ids())
         for id in pendingIds {
             if Thread.current.isCancelled {
                 logger.warn("drainPendingDeletes was cancelled")
@@ -5275,38 +5310,10 @@ import UIKit
             }
             autoreleasepool {
                 logger.info("Resuming pending delete for bundle: \(id)")
-                if self.delete(id: id, removeInfo: true) {
-                    self.dequeuePendingDelete(id: id)
-                }
+                // delete owns retirement. A second removal could erase a newer retry for this ID.
+                _ = self.delete(id: id, removeInfo: true)
             }
         }
-    }
-
-    private func getPendingDeleteIds() -> Set<String> {
-        guard let raw = UserDefaults.standard.string(forKey: self.PENDING_DELETE_IDS), !raw.isEmpty else {
-            return []
-        }
-        return Set(raw.split(separator: ",").map { String($0) }.filter { !$0.isEmpty })
-    }
-
-    private func enqueuePendingDelete(id: String) {
-        guard !id.isEmpty else { return }
-        var ids = self.getPendingDeleteIds()
-        guard ids.insert(id).inserted else { return }
-        UserDefaults.standard.set(ids.sorted().joined(separator: ","), forKey: self.PENDING_DELETE_IDS)
-        UserDefaults.standard.synchronize()
-    }
-
-    private func dequeuePendingDelete(id: String) {
-        guard !id.isEmpty else { return }
-        var ids = self.getPendingDeleteIds()
-        guard ids.remove(id) != nil else { return }
-        if ids.isEmpty {
-            UserDefaults.standard.removeObject(forKey: self.PENDING_DELETE_IDS)
-        } else {
-            UserDefaults.standard.set(ids.sorted().joined(separator: ","), forKey: self.PENDING_DELETE_IDS)
-        }
-        UserDefaults.standard.synchronize()
     }
 
     public func cleanupDeltaCache() {
@@ -5561,8 +5568,9 @@ import UIKit
         self.setCurrentBundle(bundle: currentBundlePath)
         UserDefaults.standard.set(fallbackBundleId, forKey: self.FALLBACK_VERSION)
         nextBundleLock.lock()
-        if let nextBundleId = state.nextBundleId, !nextBundleId.isEmpty {
-            UserDefaults.standard.set(nextBundleId, forKey: self.NEXT_VERSION)
+        let targetNext = state.nextBundleId.flatMap { $0.isEmpty ? nil : $0 }
+        if let targetNext {
+            UserDefaults.standard.set(targetNext, forKey: self.NEXT_VERSION)
         } else {
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
         }
@@ -5580,8 +5588,9 @@ import UIKit
     /// sending `set_next` stats, or rewriting the bundle's stored status.
     func preserveNextBundleId(_ nextId: String?) {
         nextBundleLock.lock()
-        if let nextId, !nextId.isEmpty {
-            UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
+        let targetNext = nextId.flatMap { $0.isEmpty ? nil : $0 }
+        if let targetNext {
+            UserDefaults.standard.set(targetNext, forKey: self.NEXT_VERSION)
         } else {
             UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
         }
@@ -6153,7 +6162,7 @@ import UIKit
             if !self.saveBundleInfo(id: previousFallbackId, bundle: fallback.setStatus(status: BundleStatus.DELETING.storedValue)) {
                 self.logger.error("Failed to persist DELETING for previous bundle; queueing durable retry")
                 self.logger.debug("Bundle ID: \(previousFallbackId)")
-                self.enqueuePendingDelete(id: previousFallbackId)
+                self.pendingDeletes.insert(previousFallbackId)
             }
             UserDefaults.standard.synchronize()
         }
@@ -6689,6 +6698,11 @@ import UIKit
             statsQueueLock.unlock()
             return
         }
+        // A cleanup burst must not displace earlier reports from the combined retry snapshot.
+        if action == "delete" && statsQueue.count + statsInFlight.count >= CapgoUpdater.maxPendingStats {
+            statsQueueLock.unlock()
+            return
+        }
         if statsQueue.count >= CapgoUpdater.maxPendingStats {
             statsQueue.removeFirst(statsQueue.count - CapgoUpdater.maxPendingStats + 1)
         }
@@ -7182,15 +7196,117 @@ import UIKit
     }
     #endif
 
-    /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).
+    /// Captures the raw stored next bundle ID atomically under `nextBundleLock`.
+    func captureNextBundleId() -> String? {
+        nextBundleLock.lock()
+        defer { nextBundleLock.unlock() }
+        let rawCurrent = UserDefaults.standard.string(forKey: self.NEXT_VERSION)
+        return rawCurrent.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private func clearRejectedBelowFloorMarkerLocked() {
+        guard UserDefaults.standard.object(forKey: self.rejectedBelowFloorNextBundleIdKey) != nil else {
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: self.rejectedBelowFloorNextBundleIdKey)
+        UserDefaults.standard.synchronize()
+    }
+
+    private func isNextBundleEligibleLocked(bundleId: String) -> Bool {
+        if bundleId == BundleInfo.ID_BUILTIN {
+            return true
+        }
+        let hasStoredInfo = self.hasStoredBundleInfo(id: bundleId)
+        let info = self.getBundleInfo(id: bundleId)
+        return hasStoredInfo
+            && !info.isErrorStatus()
+            && !info.isDeleted()
+            && !info.isDeleting()
+            && !self.isVersionBelowBuiltin(info.getVersionName())
+            && self.bundleExists(id: bundleId)
+    }
+
+    /// Restores or clears the pre-preview `next` bundle atomically under `deleteLock` and `nextBundleLock`.
+    /// Discards preview-owned selections by returning the slot to the eligible pre-preview snapshot (or empty
+    /// when there was none), never revives a bundle cleared by `reload()` for `VERSION_BELOW_NATIVE`,
+    /// normalizes a restored non-current bundle back to `PENDING` for readiness protection, clears an
+    /// ineligible or below-floor snapshot, and returns the bundle to emit via `setNext` whenever an eligible
+    /// bundle changes the slot so callers can notify after releasing their own locks.
+    func restoreNextBundleSnapshotOutcome(previousNextBundleId: String?) -> (changed: Bool, notifiedBundle: BundleInfo?) {
+        let normalizedSnapshot = previousNextBundleId.flatMap { $0.isEmpty ? nil : $0 }
+        deleteLock.lock()
+        defer { deleteLock.unlock() }
+        nextBundleLock.lock()
+        defer { nextBundleLock.unlock() }
+        let rawCurrent = UserDefaults.standard.string(forKey: self.NEXT_VERSION)
+        let currentNextId = rawCurrent.flatMap { $0.isEmpty ? nil : $0 }
+        let rawRejected = UserDefaults.standard.string(forKey: self.rejectedBelowFloorNextBundleIdKey)
+        let rejectedNextId = rawRejected.flatMap { $0.isEmpty ? nil : $0 }
+
+        let targetNextId: String?
+        if let normalizedSnapshot, normalizedSnapshot != rejectedNextId {
+            if self.isNextBundleEligibleLocked(bundleId: normalizedSnapshot) {
+                targetNextId = normalizedSnapshot
+            } else {
+                logger?.warn("Clearing ineligible or below-floor pre-preview next bundle: \(normalizedSnapshot)")
+                targetNextId = nil
+            }
+        } else {
+            targetNextId = nil
+        }
+
+        if let targetNextId, targetNextId != BundleInfo.ID_BUILTIN {
+            let currentBundle = self.getCurrentBundle()
+            let isCurrentSuccess = targetNextId == currentBundle.getId()
+                && currentBundle.getStatus() == BundleStatus.SUCCESS.storedValue
+            if !isCurrentSuccess {
+                let targetInfo = self.getBundleInfo(id: targetNextId)
+                if !targetInfo.isUnknown() && targetInfo.getStatus() != BundleStatus.PENDING.storedValue {
+                    self.setBundleStatus(id: targetNextId, status: BundleStatus.PENDING)
+                }
+            }
+        }
+
+        guard currentNextId != targetNextId else {
+            self.clearRejectedBelowFloorMarkerLocked()
+            return (false, nil)
+        }
+        if let targetNextId {
+            UserDefaults.standard.set(targetNextId, forKey: self.NEXT_VERSION)
+        } else {
+            UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        }
+        UserDefaults.standard.removeObject(forKey: self.rejectedBelowFloorNextBundleIdKey)
+        UserDefaults.standard.synchronize()
+        let notifiedBundle = targetNextId.map { self.getBundleInfo(id: $0) }
+        return (true, notifiedBundle)
+    }
+
+    /// Restores or clears the pre-preview `next` bundle and emits `setNext` outside `deleteLock` and `nextBundleLock`
+    /// when an eligible bundle changes the slot.
+    /// Returns true only when `NEXT_VERSION` was modified (cleared or restored).
     @discardableResult
-    func clearNextBundleIfMatches(bundleId: String) -> Bool {
+    func restoreNextBundleSnapshot(previousNextBundleId: String?) -> Bool {
+        let outcome = self.restoreNextBundleSnapshotOutcome(previousNextBundleId: previousNextBundleId)
+        if let notifiedBundle = outcome.notifiedBundle {
+            self.notifyListeners("setNext", ["bundle": notifiedBundle.toJSON()])
+        }
+        return outcome.changed
+    }
+
+    /// Clears the stored next bundle only while it still refers to `bundleId` (atomic with `setNextBundle`).
+    /// When `recordBelowFloorRejection` is true, records `bundleId` so preview exit will not revive it.
+    @discardableResult
+    func clearNextBundleIfMatches(bundleId: String, recordBelowFloorRejection: Bool = false) -> Bool {
         nextBundleLock.lock()
         defer { nextBundleLock.unlock() }
         guard !bundleId.isEmpty, UserDefaults.standard.string(forKey: self.NEXT_VERSION) == bundleId else {
             return false
         }
         UserDefaults.standard.removeObject(forKey: self.NEXT_VERSION)
+        if recordBelowFloorRejection {
+            UserDefaults.standard.set(bundleId, forKey: self.rejectedBelowFloorNextBundleIdKey)
+        }
         UserDefaults.standard.synchronize()
         return true
     }
@@ -7209,6 +7325,9 @@ import UIKit
         }
         nextBundleLock.lock()
         UserDefaults.standard.set(nextId, forKey: self.NEXT_VERSION)
+        if UserDefaults.standard.string(forKey: self.rejectedBelowFloorNextBundleIdKey) == nextId {
+            UserDefaults.standard.removeObject(forKey: self.rejectedBelowFloorNextBundleIdKey)
+        }
         UserDefaults.standard.synchronize()
         nextBundleLock.unlock()
         self.setBundleStatus(id: nextId, status: BundleStatus.PENDING)
