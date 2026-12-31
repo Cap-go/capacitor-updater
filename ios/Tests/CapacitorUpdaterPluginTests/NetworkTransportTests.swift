@@ -1099,17 +1099,25 @@ final class NetworkTransportTests: XCTestCase {
 
     func testManifestPermanentErrorOfOneFileEndsTheProbeOfAnother() throws {
         try withOutageUpdater(files: 2) { updater, download in
+            let started = DispatchSemaphore(value: 0)
             let probing = DispatchSemaphore(value: 0)
+            var isFirstProbePause = true
             updater.onPause = { [weak updater] seconds in
                 guard let updater else { return }
                 // Past the two quick waits: the file probes the outage.
                 if updater.now > 1 {
-                    probing.signal()
+                    if isFirstProbePause {
+                        isFirstProbePause = false
+                        // On a busy machine the queue can start the second file late.
+                        XCTAssertEqual(started.wait(timeout: .now() + 10), .success)
+                        probing.signal()
+                    }
                     Thread.sleep(forTimeInterval: seconds)
                 }
             }
             updater.status = { file, _ in
                 guard file == "file-1.js" else { return nil }
+                started.signal()
                 XCTAssertEqual(probing.wait(timeout: .now() + 10), .success)
                 return 404
             }
