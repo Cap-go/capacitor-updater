@@ -3675,8 +3675,10 @@ import UIKit
                 statSucceeded = leafName.withCString { fstatat(parentFD, $0, &info, AT_SYMLINK_NOFOLLOW) == 0 }
             } else {
                 // Beyond the descriptor cap: open the parent briefly and bind the leaf lookup to that handle after
-                // confirming it is the validated directory generation (no path-only leaf lookup).
-                let tempFD = Self.openLookupDirectory(parentPath)
+                // confirming it is the validated directory generation (no path-only leaf lookup). The handle is opened
+                // through the contained real path, so in-bundle directory symlinks resolve like the cached handles
+                // while `O_NOFOLLOW` still refuses a component swapped after `realpath`.
+                let tempFD = realParentPathInsideRoot(parentPath).map { Self.openLookupDirectory($0) } ?? -1
                 if tempFD >= 0 {
                     defer { Darwin.close(tempFD) }
                     var openedInfo = Darwin.stat()
@@ -3699,15 +3701,25 @@ import UIKit
             return (URL(fileURLWithPath: filePath, isDirectory: false), info.st_dev, info.st_ino)
         }
 
-        private func parentPathStillResolvesInsideRoot(_ parentPath: String, device: dev_t, inode: ino_t) -> Bool {
+        /// `realpath` of `parentPath` when it stays inside the real bundle root, else nil.
+        private func realParentPathInsideRoot(_ parentPath: String) -> String? {
             guard let realParentPtr = Darwin.realpath(parentPath, nil) else {
-                return false
+                return nil
             }
             defer { free(realParentPtr) }
             let realParentPath = String(cString: realParentPtr)
+            guard realParentPath == realRootPath || realParentPath.hasPrefix(realRootPrefix) else {
+                return nil
+            }
+            return realParentPath
+        }
+
+        private func parentPathStillResolvesInsideRoot(_ parentPath: String, device: dev_t, inode: ino_t) -> Bool {
+            guard let realParentPath = realParentPathInsideRoot(parentPath) else {
+                return false
+            }
             var parentInfo = Darwin.stat()
-            return (realParentPath == realRootPath || realParentPath.hasPrefix(realRootPrefix))
-                && fstatat(AT_FDCWD, realParentPath, &parentInfo, 0) == 0
+            return fstatat(AT_FDCWD, realParentPath, &parentInfo, 0) == 0
                 && parentInfo.st_dev == device && parentInfo.st_ino == inode
         }
 

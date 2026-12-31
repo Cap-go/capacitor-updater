@@ -287,6 +287,21 @@ extension ManifestLookupFastPathTests {
         }
     }
 
+    func testInBundleDirectorySymlinkParentsResolveOnBothSidesOfDescriptorCap() throws {
+        let bundle = tempRoot.appendingPathComponent("alias-dirs-bundle")
+        for idx in 0..<80 {
+            let real = bundle.appendingPathComponent("real\(idx)")
+            try fileManager.createDirectory(at: real, withIntermediateDirectories: true)
+            try Data("ok-\(idx)".utf8).write(to: real.appendingPathComponent("file.js"))
+            try fileManager.createSymbolicLink(at: bundle.appendingPathComponent("alias\(idx)"), withDestinationURL: real)
+        }
+        let resolver = try XCTUnwrap(CapgoUpdater.CurrentBundleFileResolver(bundleRoot: bundle))
+        for idx in 0..<80 {
+            // In-bundle directory symlinks stay allowed past the 64 cached handles, like below the cap.
+            XCTAssertNotNil(resolver.resolve(fileName: "alias\(idx)/file.js"), "alias\(idx)")
+        }
+    }
+
     func testCaseVariantCacheKeyParityAt63And64Entries() throws {
         let tag = tempRoot.lastPathComponent
         let lowerHash = makeHash(7001).lowercased()
