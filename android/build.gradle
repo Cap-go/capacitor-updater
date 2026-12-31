@@ -101,6 +101,8 @@ dependencies {
 }
 
 tasks.withType(Test) {
+    // Two test processes keep the debug and release suites inside the 10 minute CI limit.
+    maxParallelForks = 2
     testLogging {
         events "passed", "skipped", "failed", "standardOut", "standardError"
         exceptionFormat "full"
