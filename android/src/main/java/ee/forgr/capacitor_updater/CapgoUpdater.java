@@ -2560,11 +2560,26 @@ public class CapgoUpdater {
         return parsed.newBuilder().addPathSegment("manifest_size").query(null).build().toString();
     }
 
+    private static JSONObject copyManifestEntry(final JSONObject source) throws JSONException {
+        final JSONObject copy = new JSONObject();
+        final Iterator<String> keys = source.keys();
+        while (keys.hasNext()) {
+            final String key = keys.next();
+            final Object value = source.get(key);
+            if (!(value instanceof String) && value != JSONObject.NULL) {
+                // Preserve deep copies and JSON number normalization for nonstandard entries.
+                return new JSONObject(source.toString());
+            }
+            copy.put(key, value);
+        }
+        return copy;
+    }
+
     private JSONObject unavailableBundleSizeResult(final JSONArray manifest, final String error) throws JSONException {
         final JSONObject ret = new JSONObject();
         final JSONArray files = new JSONArray();
         for (int i = 0; i < manifest.length(); i++) {
-            final JSONObject entry = new JSONObject(manifest.getJSONObject(i).toString());
+            final JSONObject entry = copyManifestEntry(manifest.getJSONObject(i));
             entry.put("error", error);
             files.put(entry);
         }
